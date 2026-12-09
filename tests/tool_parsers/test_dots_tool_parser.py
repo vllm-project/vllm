@@ -254,6 +254,90 @@ def test_streaming_flushes_partial_opening_marker_at_eof(
     assert parser.flush_pending_normal_text() == ""
 
 
+def test_non_stream_json_with_embedded_end_token(parser: DotsToolParser) -> None:
+    """JSON argument value that contains the literal end token is parsed correctly."""
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+    end = "</dots_function_call>"
+    text = (
+        f"<dots_function_call>"
+        f'{{"name":"search","arguments":{{"query":"prefix {end} suffix"}}}}'
+        f"{end}"
+    )
+
+    result = parser.extract_tool_calls(text, request)
+
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "query": f"prefix {end} suffix"
+    }
+
+
+def test_non_stream_xml_with_embedded_end_token(parser: DotsToolParser) -> None:
+    """XML parameter value that contains the literal end token is parsed correctly."""
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+    end = "</dots_function_call>"
+    text = (
+        f"<dots_function_call>"
+        f'<invoke name="search">'
+        f'<parameter name="query">prefix {end} suffix</parameter>'
+        f"</invoke>"
+        f"{end}"
+    )
+
+    result = parser.extract_tool_calls(text, request)
+
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "query": f"prefix {end} suffix"
+    }
+
+
+def test_streaming_json_with_embedded_end_token(parser: DotsToolParser) -> None:
+    """Streaming: JSON argument with embedded end token is extracted, not corrupted."""
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+    end = "</dots_function_call>"
+    full_block = (
+        f"<dots_function_call>"
+        f'{{"name":"search","arguments":{{"query":"prefix {end} suffix"}}}}'
+        f"{end}"
+        "Done."
+    )
+
+    messages = _stream(parser, [full_block], request)
+
+    calls = [call for message in messages for call in message.tool_calls]
+    assert len(calls) >= 1
+    assert json.loads(get_function_delta(calls[0]).arguments or "{}") == {
+        "query": f"prefix {end} suffix"
+    }
+    content = "".join(m.content or "" for m in messages)
+    assert "Done." in content
+    assert end not in content
+
+
+def test_streaming_xml_with_embedded_end_token(parser: DotsToolParser) -> None:
+    """Streaming: XML parameter with embedded end token is extracted, not corrupted."""
+    request = _request([_tool("search", {"query": {"type": "string"}})])
+    end = "</dots_function_call>"
+    full_block = (
+        f"<dots_function_call>"
+        f'<invoke name="search">'
+        f'<parameter name="query">prefix {end} suffix</parameter>'
+        f"</invoke>"
+        f"{end}"
+    )
+
+    messages = _stream(parser, [full_block], request)
+
+    calls = [call for message in messages for call in message.tool_calls]
+    assert len(calls) >= 1
+    assert json.loads(get_function_delta(calls[0]).arguments or "{}") == {
+        "query": f"prefix {end} suffix"
+    }
+
+
 def test_streaming_emits_complete_json_before_end_marker_without_duplication(
     parser: DotsToolParser,
 ) -> None:

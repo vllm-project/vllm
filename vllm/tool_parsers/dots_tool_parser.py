@@ -49,11 +49,6 @@ class DotsToolParser(ToolParser):
     tool_call_start_token = "<dots_function_call>"
     tool_call_end_token = "</dots_function_call>"
 
-    _block_regex = re.compile(
-        rf"{re.escape(tool_call_start_token)}\s*(.*?)\s*"
-        rf"{re.escape(tool_call_end_token)}",
-        re.DOTALL,
-    )
     _invoke_regex = re.compile(
         r"<invoke\s+name\s*=\s*(?P<name>[^>]+)>(?P<body>.*?)</invoke>",
         re.DOTALL,
@@ -202,6 +197,56 @@ class DotsToolParser(ToolParser):
     ) -> set[str]:
         return {tool.function.name for tool in tools or []}
 
+    @staticmethod
+    def _find_block_end(buf: str, body_start: int, end_token: str) -> int:
+        """Return the index of the outer *end_token* in *buf*.
+
+        When an argument value embeds the literal end_token, a plain
+        ``str.find`` stops prematurely.  This helper scans forward through all
+        occurrences and returns the first position for which the enclosed
+        content parses as balanced XML (``<invoke …>`` style) or valid JSON.
+        Falls back to the first occurrence so the caller's error path fires
+        when no candidate yields parseable content.  Returns -1 when no
+        end_token is present at all.
+        """
+        first_idx = -1
+        pos = body_start
+        while True:
+            idx = buf.find(end_token, pos)
+            if idx == -1:
+                return first_idx
+            if first_idx == -1:
+                first_idx = idx
+            content = buf[body_start:idx].strip()
+            if content.startswith("<invoke"):
+                invoke_open = content.count("<invoke ") + content.count("<invoke>")
+                invoke_close = content.count("</invoke>")
+                if invoke_open > 0 and invoke_close >= invoke_open:
+                    return idx
+            else:
+                try:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict):
+                        return idx
+                except (json.JSONDecodeError, ValueError):
+                    pass
+            pos = idx + 1
+
+    @staticmethod
+    def _is_partial_block(content: str) -> bool:
+        """Return True when *content* looks like an incomplete tool-call body.
+
+        Used in streaming to detect that a parse failure was caused by a
+        premature ``</dots_function_call>`` embedded inside an argument value
+        rather than by genuinely malformed content.
+        """
+        s = content.strip()
+        if s.startswith("<invoke"):
+            return s.count("<parameter") > s.count("</parameter>")
+        if s.startswith("{"):
+            return s.count("{") > s.count("}")
+        return False
+
     def _validated_call(
         self,
         parsed: dict[str, Any],
@@ -229,9 +274,20 @@ class DotsToolParser(ToolParser):
             )
 
         tool_calls: list[ToolCall] = []
-        for block in self._block_regex.finditer(model_output):
+        pos = marker_index
+        while True:
+            start_idx = model_output.find(self.tool_call_start_token, pos)
+            if start_idx == -1:
+                break
+            body_start = start_idx + len(self.tool_call_start_token)
+            end_idx = self._find_block_end(
+                model_output, body_start, self.tool_call_end_token
+            )
+            if end_idx == -1:
+                break
+            content = model_output[body_start:end_idx]
             try:
-                for parsed in self._parse_block(block.group(1), request.tools):
+                for parsed in self._parse_block(content, request.tools):
                     validated = self._validated_call(parsed, request.tools)
                     if validated is None:
                         continue
@@ -246,6 +302,7 @@ class DotsToolParser(ToolParser):
                     )
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 logger.warning("Failed to parse Dots tool call: %s", exc)
+            pos = end_idx + len(self.tool_call_end_token)
 
         normal_text = model_output[:marker_index].strip()
         if not tool_calls:
@@ -369,8 +426,10 @@ class DotsToolParser(ToolParser):
                 normal_parts.append(self._buffer[:marker_index])
                 self._buffer = self._buffer[marker_index:]
 
-            end_index = self._buffer.find(
-                self.tool_call_end_token, len(self.tool_call_start_token)
+            end_index = self._find_block_end(
+                self._buffer,
+                len(self.tool_call_start_token),
+                self.tool_call_end_token,
             )
             if end_index == -1:
                 self._stream_complete_json_body(request.tools, tool_calls)
@@ -416,6 +475,16 @@ class DotsToolParser(ToolParser):
                     normal_parts.append(content.strip())
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 logger.warning("Failed to parse streamed Dots tool call: %s", exc)
+                if self._is_partial_block(content):
+                    # The end token appeared inside an argument value; put the
+                    # block back so the outer closing tag can resolve it.
+                    self._buffer = (
+                        self.tool_call_start_token
+                        + content
+                        + self.tool_call_end_token
+                        + self._buffer
+                    )
+                    break
                 normal_parts.append(content.strip())
 
             self.current_tool_name_sent = False
