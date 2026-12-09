@@ -10,7 +10,7 @@
 import math
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from io import BytesIO
 from typing import Annotated, Literal, TypeAlias, TypedDict, cast
 
@@ -939,38 +939,6 @@ class NanoNemotronVLDummyInputsBuilder(
         return {**dummy_image, **dummy_video, **dummy_audio}
 
 
-def _build_vision_projector(
-    input_size: int,
-    hidden_size: int,
-    output_size: int,
-    *,
-    quant_config: QuantizationConfig | None,
-    prefix: str,
-) -> nn.Sequential:
-    """RMSNorm -> linear -> ReLU^2 -> linear (state-dict keys `0`, `1`, `3`).
-
-    The linears are ReplicatedLinear, not nn.Linear, so a quantized projector
-    (for example ModelOpt FP8) loads.
-    """
-
-    def linear(index: int, in_features: int, out_features: int) -> ReplicatedLinear:
-        return ReplicatedLinear(
-            in_features,
-            out_features,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.{index}",
-            return_bias=False,
-        )
-
-    return nn.Sequential(
-        RMSNorm(hidden_size=input_size, eps=1e-5),
-        linear(1, input_size, hidden_size),
-        ReLUSquaredActivation(),
-        linear(3, hidden_size, output_size),
-    )
-
-
 def _vision_quant_config(
     quant_config: QuantizationConfig | None, multimodal_config: MultiModalConfig
 ) -> QuantizationConfig | None:
@@ -1849,12 +1817,27 @@ class NemotronH_Nano_VL_V2(
                 if _has_vision_final_layernorm(config)
                 else None
             )
-            self.mlp1 = _build_vision_projector(
-                vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2,
-                config.projector_hidden_size,
-                config.text_config.hidden_size,
+            input_size = vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2
+            linear = partial(
+                ReplicatedLinear,
+                bias=False,
                 quant_config=vision_quant_config,
-                prefix=maybe_prefix(prefix, "mlp1"),
+                return_bias=False,
+            )
+            mlp1_prefix = maybe_prefix(prefix, "mlp1")
+            self.mlp1 = nn.Sequential(
+                RMSNorm(hidden_size=input_size, eps=1e-5),
+                linear(
+                    input_size,
+                    config.projector_hidden_size,
+                    prefix=f"{mlp1_prefix}.1",
+                ),
+                ReLUSquaredActivation(),
+                linear(
+                    config.projector_hidden_size,
+                    config.text_config.hidden_size,
+                    prefix=f"{mlp1_prefix}.3",
+                ),
             )
 
     def get_vit_model_from_radio_config(
