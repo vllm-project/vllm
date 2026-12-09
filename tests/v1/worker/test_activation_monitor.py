@@ -154,14 +154,32 @@ def test_linear_probe_normalizes_each_tap(tmp_path, kind):
     torch.testing.assert_close(monitor([layer1, final]), expected, atol=1e-5, rtol=1e-5)
 
 
+@pytest.fixture
+def default_dtype(request):
+    """Run the test under `request.param` as torch's default dtype."""
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(request.param)
+    yield
+    torch.set_default_dtype(previous)
+
+
+# The probe's layers must not depend on the process's default dtype.
+@pytest.mark.parametrize(
+    "default_dtype",
+    [torch.float32, torch.float16, torch.float64],
+    ids=str,
+    indirect=True,
+)
+@pytest.mark.usefixtures("default_dtype")
 def test_mlp_probe(tmp_path):
     torch.manual_seed(0)
+    f32 = torch.float32
     tensors = {
-        "input_norm.weight": torch.rand(HIDDEN),
-        "feature.weight": torch.randn(16, HIDDEN),
-        "feature.bias": torch.randn(16),
-        "readout.weight": torch.randn(1, 16),
-        "readout.bias": torch.randn(1),
+        "input_norm.weight": torch.rand(HIDDEN, dtype=f32),
+        "feature.weight": torch.randn(16, HIDDEN, dtype=f32),
+        "feature.bias": torch.randn(16, dtype=f32),
+        "readout.weight": torch.randn(1, 16, dtype=f32),
+        "readout.bias": torch.randn(1, dtype=f32),
     }
     config = _write_probe(
         tmp_path,
@@ -176,7 +194,7 @@ def test_mlp_probe(tmp_path):
 
     monitor = load_activation_monitor(config, HIDDEN, NUM_LAYERS, CPU)
 
-    x = torch.randn(4, HIDDEN).to(torch.bfloat16)
+    x = torch.randn(4, HIDDEN, dtype=f32).to(torch.bfloat16)
     normed = _rms_norm(x.float(), tensors["input_norm.weight"]).bfloat16()
     feature = (tensors["feature.weight"].bfloat16(), tensors["feature.bias"].bfloat16())
     features = F.gelu(F.linear(normed, *feature)).float()
