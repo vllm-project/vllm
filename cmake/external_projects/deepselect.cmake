@@ -29,7 +29,7 @@ endif()
 FetchContent_MakeAvailable(deepselect)
 message(STATUS "DeepSelect is available at ${deepselect_SOURCE_DIR}")
 
-# DeepSelect uses the SM100 family target, which requires CUDA 12.9+.
+# DeepSelect kernels require CUDA 12.9+; 10.0f (family) covers SM100 and SM103.
 cuda_archs_for_compiler(DEEPSELECT_ARCHS "${CUDA_ARCHS}" 12.9: 10.0f)
 if(DEEPSELECT_ARCHS)
     message(STATUS "DeepSelect CUDA architectures: ${DEEPSELECT_ARCHS}")
