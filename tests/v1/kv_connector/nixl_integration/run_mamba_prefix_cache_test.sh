@@ -39,18 +39,21 @@ echo "Detected GPU platform: ${GPU_PLATFORM} (using ${GPU_DEVICE_VAR})"
 
 echo "Running Mamba prefix cache test (GPUs: P=$PREFILL_GPU_ID, D=$DECODE_GPU_ID, model=$MODEL, backend=$ATTENTION_BACKEND)"
 
-KV_CONFIG='{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
-
 # Resolve repository root
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=pd_nodes.sh
+source "${SCRIPT_DIR}/pd_nodes.sh"
+
+KV_CONFIG='{"kv_connector":"NixlConnector","kv_role":"kv_both"'$(nixl_extra_config)'}'
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
 trap 'kill $(jobs -pr) 2>/dev/null' SIGINT SIGTERM EXIT
 
 wait_for_server() {
   local port=$1
+  local host=${2:-localhost}
   timeout 600 bash -c "
-    until curl -s localhost:${port}/v1/completions > /dev/null; do
+    until curl -s ${host}:${port}/v1/completions > /dev/null; do
       sleep 1
     done" && return 0 || return 1
 }
@@ -58,6 +61,7 @@ wait_for_server() {
 cleanup_instances() {
   echo "Cleaning up any running vLLM instances..."
   pkill -f "vllm serve" || true
+  pd_stop_remote_servers
   sleep 2
 }
 
@@ -71,54 +75,54 @@ if [[ -n "$ATTENTION_BACKEND" ]]; then
   EXTRA_ARGS+=(--attention-backend "$ATTENTION_BACKEND")
 fi
 
+# Prints the serve command line for one instance, quoted for pd_start_server.
+serve_cmd() {
+  local gpu_id=$1 port=$2 side_channel_port=$3
+  printf '%q ' env "${GPU_DEVICE_VAR}=${gpu_id}" \
+    VLLM_SSM_CONV_STATE_LAYOUT=DS \
+    VLLM_KV_CACHE_LAYOUT=HND \
+    VLLM_NIXL_SIDE_CHANNEL_PORT="$side_channel_port" \
+    vllm serve "$MODEL" \
+    --port "$port" \
+    --enforce-eager \
+    --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
+    --max-model-len 16384 \
+    --block-size 128 \
+    --enable-prefix-caching \
+    --kv-transfer-config "$KV_CONFIG" \
+    "${EXTRA_ARGS[@]}"
+}
+
 # Start prefill instance
 PREFILL_PORT=8001
-env "${GPU_DEVICE_VAR}=${PREFILL_GPU_ID}" \
-VLLM_SSM_CONV_STATE_LAYOUT=DS \
-VLLM_KV_CACHE_LAYOUT=HND \
-VLLM_NIXL_SIDE_CHANNEL_PORT=5559 \
-vllm serve "$MODEL" \
-  --port $PREFILL_PORT \
-  --enforce-eager \
-  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
-  --max-model-len 16384 \
-  --block-size 128 \
-  --enable-prefix-caching \
-  --kv-transfer-config "$KV_CONFIG" \
-  "${EXTRA_ARGS[@]}" &
+pd_start_server prefill "$(serve_cmd "$PREFILL_GPU_ID" "$PREFILL_PORT" 5559)"
 
 # Start decode instance
 DECODE_PORT=8002
-env "${GPU_DEVICE_VAR}=${DECODE_GPU_ID}" \
-VLLM_SSM_CONV_STATE_LAYOUT=DS \
-VLLM_KV_CACHE_LAYOUT=HND \
-VLLM_NIXL_SIDE_CHANNEL_PORT=6000 \
-vllm serve "$MODEL" \
-  --port $DECODE_PORT \
-  --enforce-eager \
-  --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
-  --max-model-len 16384 \
-  --block-size 128 \
-  --enable-prefix-caching \
-  --kv-transfer-config "$KV_CONFIG" \
-  "${EXTRA_ARGS[@]}" &
+pd_start_server decode "$(serve_cmd "$DECODE_GPU_ID" "$DECODE_PORT" 6000)"
 
+PREFILL_HOST=$(pd_host prefill)
+DECODE_HOST=$(pd_host decode)
 echo "Waiting for prefill instance on port $PREFILL_PORT..."
-wait_for_server "$PREFILL_PORT"
+wait_for_server "$PREFILL_PORT" "$PREFILL_HOST"
 echo "Waiting for decode instance on port $DECODE_PORT..."
-wait_for_server "$DECODE_PORT"
+wait_for_server "$DECODE_PORT" "$DECODE_HOST"
 
 # Start proxy
 PROXY_PORT=8192
 python3 "${GIT_ROOT}/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py" \
   --port $PROXY_PORT \
+  --prefiller-hosts "$PREFILL_HOST" \
   --prefiller-ports $PREFILL_PORT \
+  --decoder-hosts "$DECODE_HOST" \
   --decoder-ports $DECODE_PORT &
 
 sleep 5
 
 echo "Running Mamba prefix cache test..."
+PREFILL_HOST=$PREFILL_HOST \
 PREFILL_PORT=$PREFILL_PORT \
+DECODE_HOST=$DECODE_HOST \
 DECODE_PORT=$DECODE_PORT \
 PROXY_PORT=$PROXY_PORT \
 python3 -m pytest -s -v \

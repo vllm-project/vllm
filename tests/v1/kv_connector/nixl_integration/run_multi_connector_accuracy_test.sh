@@ -44,6 +44,8 @@ ATTENTION_BACKEND=${ATTENTION_BACKEND:-}
 VLLM_SERVE_EXTRA_ARGS=${VLLM_SERVE_EXTRA_ARGS:-}
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=pd_nodes.sh
+source "${SCRIPT_DIR}/pd_nodes.sh"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || echo "")
 
@@ -63,7 +65,7 @@ KV_CONFIG_NORMAL='{
   "kv_connector_extra_config":{
     "connectors":[
       {"kv_connector":"NixlConnector","kv_role":"kv_both",
-       "kv_buffer_device":"'$KV_BUFFER_DEVICE'"},
+       "kv_buffer_device":"'$KV_BUFFER_DEVICE'"'$(nixl_extra_config)'},
       {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
        "kv_connector_extra_config":{"cpu_bytes_to_use":1000000000}}
     ]
@@ -95,6 +97,7 @@ wait_for_server() {
   local process_pid=$2
   local process_name=$3
   local endpoint=${4:-/health}
+  local host=${5:-localhost}
   local deadline=$((SECONDS + 1200))
 
   while ((SECONDS < deadline)); do
@@ -104,7 +107,7 @@ wait_for_server() {
       echo "$process_name exited with status $status before becoming ready"
       return 1
     fi
-    if curl -fs "http://localhost:${port}${endpoint}" >/dev/null 2>&1; then
+    if curl -fs "http://${host}:${port}${endpoint}" >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
@@ -159,6 +162,7 @@ cleanup_instances() {
   done
 
   PROCESS_GROUPS=()
+  pd_stop_remote_servers
 }
 
 cleanup_on_exit() {
@@ -222,7 +226,7 @@ run_tests_for_model() {
   if [[ -n "$ATTENTION_BACKEND" ]]; then
     BASE_CMD="${BASE_CMD} --attention-backend $ATTENTION_BACKEND"
   fi
-  start_background_process "$BASE_CMD"
+  start_background_process "$(pd_server_cmd prefill "$BASE_CMD")"
   local prefill_pid=$LAST_PROCESS_PID
 
   # ── Start decode instance ──
@@ -249,20 +253,22 @@ run_tests_for_model() {
   if [[ -n "$ATTENTION_BACKEND" ]]; then
     BASE_CMD="${BASE_CMD} --attention-backend $ATTENTION_BACKEND"
   fi
-  start_background_process "$BASE_CMD"
+  start_background_process "$(pd_server_cmd decode "$BASE_CMD")"
   local decode_pid=$LAST_PROCESS_PID
 
   # ── Wait for servers ──
   echo "Waiting for prefill instance on port $PREFILL_PORT to start..."
-  wait_for_server "$PREFILL_PORT" "$prefill_pid" "Prefill server"
+  wait_for_server "$PREFILL_PORT" "$prefill_pid" "Prefill server" /health \
+    "$(pd_host prefill)"
   echo "Waiting for decode instance on port $DECODE_PORT to start..."
-  wait_for_server "$DECODE_PORT" "$decode_pid" "Decode server"
+  wait_for_server "$DECODE_PORT" "$decode_pid" "Decode server" /health \
+    "$(pd_host decode)"
 
   # ── Start proxy ──
   PROXY_CMD="python3 ${GIT_ROOT}/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py --port 8192"
-  PROXY_CMD+=" --prefiller-hosts localhost"
+  PROXY_CMD+=" --prefiller-hosts $(pd_host prefill)"
   PROXY_CMD+=" --prefiller-ports $PREFILL_PORT"
-  PROXY_CMD+=" --decoder-hosts localhost"
+  PROXY_CMD+=" --decoder-hosts $(pd_host decode)"
   PROXY_CMD+=" --decoder-ports $DECODE_PORT"
 
   echo "Starting proxy server with command: $PROXY_CMD"

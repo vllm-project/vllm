@@ -39,6 +39,8 @@ ATTENTION_BACKEND=${ATTENTION_BACKEND:-}
 VLLM_SERVE_EXTRA_ARGS=${VLLM_SERVE_EXTRA_ARGS:-}
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=pd_nodes.sh
+source "${SCRIPT_DIR}/pd_nodes.sh"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
 # ── KV transfer config ──────────────────────────────────────────────────
@@ -48,7 +50,7 @@ KV_CONFIG='{
   "kv_role":"kv_both",
   "kv_connector_extra_config":{
     "connectors":[
-      {"kv_connector":"NixlConnector","kv_role":"kv_both"},
+      {"kv_connector":"NixlConnector","kv_role":"kv_both"'$(nixl_extra_config)'},
       {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
        "kv_connector_extra_config":{"cpu_bytes_to_use":2147483648}}
     ]
@@ -62,8 +64,9 @@ trap 'kill $(jobs -pr) 2>/dev/null || true' SIGINT SIGTERM EXIT
 
 wait_for_server() {
   local port=$1
+  local host=${2:-localhost}
   timeout 1200 bash -c "
-    until curl -s localhost:${port}/v1/completions > /dev/null; do
+    until curl -s ${host}:${port}/v1/completions > /dev/null; do
       sleep 1
     done" && return 0 || return 1
 }
@@ -72,6 +75,7 @@ cleanup_instances() {
   echo "Cleaning up any running vLLM instances and proxy..."
   pkill -f "vllm serve" || true
   pkill -f "toy_proxy_server.py" || true
+  pd_stop_remote_servers
   sleep 2
 }
 
@@ -116,7 +120,7 @@ run_tests_for_model() {
   if [[ -n "$ATTENTION_BACKEND" ]]; then
     BASE_CMD="${BASE_CMD} --attention-backend $ATTENTION_BACKEND"
   fi
-  eval "$BASE_CMD &"
+  pd_start_server prefill "$BASE_CMD"
 
   # ── Start decode instance ──
   echo "Starting decode instance on GPU $DECODE_GPU, port $DECODE_PORT"
@@ -142,27 +146,32 @@ run_tests_for_model() {
   if [[ -n "$ATTENTION_BACKEND" ]]; then
     BASE_CMD="${BASE_CMD} --attention-backend $ATTENTION_BACKEND"
   fi
-  eval "$BASE_CMD &"
+  pd_start_server decode "$BASE_CMD"
 
   # ── Wait for servers ──
+  local PREFILL_HOST DECODE_HOST
+  PREFILL_HOST=$(pd_host prefill)
+  DECODE_HOST=$(pd_host decode)
   echo "Waiting for prefill instance on port $PREFILL_PORT to start..."
-  wait_for_server "$PREFILL_PORT"
+  wait_for_server "$PREFILL_PORT" "$PREFILL_HOST"
   echo "Waiting for decode instance on port $DECODE_PORT to start..."
-  wait_for_server "$DECODE_PORT"
+  wait_for_server "$DECODE_PORT" "$DECODE_HOST"
 
   # ── Start proxy ──
   echo "Starting proxy server on port $PROXY_PORT"
   python3 "${GIT_ROOT}/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py" \
     --port "$PROXY_PORT" \
-    --prefiller-hosts localhost \
+    --prefiller-hosts "$PREFILL_HOST" \
     --prefiller-ports "$PREFILL_PORT" \
-    --decoder-hosts localhost \
+    --decoder-hosts "$DECODE_HOST" \
     --decoder-ports "$DECODE_PORT" &
   sleep 5
 
   # ── Run edge case tests ──
   echo "Running MultiConnector edge case tests for $model_name"
+  PREFILL_HOST=$PREFILL_HOST \
   PREFILL_PORT=$PREFILL_PORT \
+  DECODE_HOST=$DECODE_HOST \
   DECODE_PORT=$DECODE_PORT \
   PROXY_PORT=$PROXY_PORT \
   BLOCK_SIZE=$BLOCK_SIZE \
