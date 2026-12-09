@@ -1002,7 +1002,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # usage, because the intermediate buffers of size [num_splits,
             # num_heads, num_tokens, head_size] are allocated. Therefore,
             # we only set num_splits when using cuda graphs.
-            max_num_splits = self.max_num_splits
+            # Split KV in the DCP context pass yields NaN when replayed from a
+            # full CUDA graph, so DCP keeps a single split there.
+            max_num_splits = self.max_num_splits if self.dcp_world_size == 1 else 1
 
         if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1
@@ -1775,9 +1777,7 @@ class FlashAttentionImpl(AttentionImpl):
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
-            # Keys are only the new tokens (at most max_query_len), and this
-            # call has no AOT scheduler metadata, so never split KV here.
-            num_splits=1,
+            num_splits=attn_metadata.max_num_splits,
             s_aux=self.sinks,
         )
         assert context_attn_out_cor.shape == query_attn_out.shape
