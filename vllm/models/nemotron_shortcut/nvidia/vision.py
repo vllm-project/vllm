@@ -86,7 +86,6 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from .model import NemotronShortcutForCausalLM, check_sdsa_indexer_loaded
-from .sdsa import SdsaKVCacheGrouping
 
 logger = init_logger(__name__)
 
@@ -1185,7 +1184,6 @@ class NemotronShortcutForConditionalGeneration(
     SupportsMultiModalPruning,
     SupportsPP,
     IsHybrid,
-    SdsaKVCacheGrouping,
 ):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -1395,3 +1393,6 @@ class NemotronShortcutForConditionalGeneration(
         NemotronShortcutForCausalLM.get_mamba_state_shape_from_config
     )
     get_mamba_state_copy_func = NemotronShortcutForCausalLM.get_mamba_state_copy_func
+    get_packed_hybrid_block_size = (
+        NemotronShortcutForCausalLM.get_packed_hybrid_block_size
+    )

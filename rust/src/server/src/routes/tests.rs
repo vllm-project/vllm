@@ -42,8 +42,8 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem, MmModality,
 };
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
-    StopReason, UtilityCallOutput,
+    AuxObject, EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    RequestError, StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
@@ -6261,6 +6261,223 @@ async fn generate_stop_string_cuts_tokens_and_routed_experts() {
     }
 }
 
+/// Like Python, on an engine that writes auxiliary outputs to an object store,
+/// the generate route returns each sample's object listing on its final
+/// choice, or on the final chunk of its choice when streaming.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_returns_aux_objects_of_each_sample_on_final_choice() {
+    for stream in [false, true] {
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let mut ready = default_ready_response();
+        ready.writes_aux_objects = true;
+        let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
+            handshake_address.clone(),
+            b"engine-generate-aux-objects".to_vec(),
+            ready,
+            |dealer, push| {
+                boxed_test_future(async move {
+                    let mut request_ids = Vec::new();
+                    for _ in 0..2 {
+                        request_ids.push(
+                            decode_add_request(&recv_engine_message(dealer).await).request_id,
+                        );
+                    }
+                    for request_id in request_ids {
+                        let mut terminal = request_output(
+                            &request_id,
+                            vec![b'i' as u32],
+                            Some(EngineCoreFinishReason::Length),
+                        );
+                        terminal.aux_objects = Some(vec![AuxObject {
+                            key: format!("job/{request_id}"),
+                            start: 0,
+                            end: 3,
+                        }]);
+                        let outputs = vec![
+                            request_output(&request_id, vec![b'h' as u32], None),
+                            terminal,
+                        ];
+                        for output in outputs {
+                            send_outputs(
+                                push,
+                                RequestBatchOutputs {
+                                    outputs: vec![output],
+                                    ..Default::default()
+                                }
+                                .into(),
+                            )
+                            .await;
+                        }
+                    }
+                })
+            },
+        ));
+        let client = EngineCoreClient::connect(
+            EngineCoreClientConfig::new_single(handshake_address)
+                .with_model_name("test-model")
+                .with_local_input_output_addresses(
+                    Some(ipc.input_endpoint()),
+                    Some(ipc.output_endpoint()),
+                ),
+        )
+        .await
+        .expect("connect client");
+        let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let (status, json) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({
+                "request_id": "aux",
+                "token_ids": [11, 22],
+                "stream": stream,
+                "sampling_params": {"n": 2, "max_tokens": 2}
+            }),
+        )
+        .await;
+        // Checked first: an unexpected error leaves the engine waiting for samples.
+        assert_eq!(status, StatusCode::OK, "stream={stream}: {json}");
+        engine_task.await.expect("mock engine task");
+
+        let choices: Vec<serde_json::Value> = if stream {
+            sse_json_payloads(json["raw"].as_str().expect("SSE body"))
+                .into_iter()
+                .flat_map(|chunk| chunk["choices"].as_array().cloned().unwrap_or_default())
+                .collect()
+        } else {
+            json["choices"].as_array().cloned().expect("choices")
+        };
+        for index in 0..2 {
+            let choice_aux_objects = choices
+                .iter()
+                .filter(|choice| choice["index"] == json!(index))
+                .map(|choice| choice.get("aux_objects").cloned())
+                .collect::<Vec<_>>();
+            let listing = json!([[format!("job/{index}_generate-tokens-aux"), 0, 3]]);
+            let expected = if stream {
+                vec![None, Some(listing)]
+            } else {
+                vec![Some(listing)]
+            };
+            assert_eq!(choice_aux_objects, expected, "stream={stream}: {json}");
+        }
+    }
+}
+
+/// Like Python, an engine that writes auxiliary outputs to an object store
+/// rejects stop strings, which would finish a request before its terminal
+/// output lists the objects; stop token IDs and the OpenAI routes stay
+/// accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_stop_strings_on_an_engine_that_writes_aux_objects() {
+    let generate = |sampling_params: serde_json::Value| {
+        (
+            "/inference/v1/generate",
+            json!({"token_ids": [11, 22], "sampling_params": sampling_params}),
+        )
+    };
+    for (case, writes_aux_objects, (uri, request), expected) in [
+        (
+            "stop string",
+            true,
+            generate(json!({"stop": "!"})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "stop list",
+            true,
+            generate(json!({"stop": ["!", "?"]})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "empty stop list",
+            true,
+            generate(json!({"stop": []})),
+            StatusCode::OK,
+        ),
+        (
+            "stop token IDs",
+            true,
+            generate(json!({"stop_token_ids": [33]})),
+            StatusCode::OK,
+        ),
+        (
+            "inline outputs",
+            false,
+            generate(json!({"stop": ["!"]})),
+            StatusCode::OK,
+        ),
+        // Like Python, which checks the model before the engine sees the
+        // stop strings.
+        (
+            "unknown model",
+            true,
+            (
+                "/inference/v1/generate",
+                json!({"model": "unknown", "token_ids": [11, 22], "sampling_params": {"stop": ["!"]}}),
+            ),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "completions",
+            true,
+            (
+                "/v1/completions",
+                json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello", "stop": ["!"]}),
+            ),
+            StatusCode::OK,
+        ),
+    ] {
+        let mut ready = default_ready_response();
+        ready.writes_aux_objects = writes_aux_objects;
+        let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            format!("engine-generate-aux-objects-stop-{case}").into_bytes(),
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            |_| {},
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let (status, json) = post_json(&mut app, uri, request).await;
+
+        assert_eq!(status, expected, "{case}: {json}");
+        if expected == StatusCode::OK {
+            engine_task.finish().await;
+        } else if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(json["error"]["param"], "stop", "{case}");
+            assert_eq!(
+                json["error"]["message"],
+                "An engine with AuxOutputConfig.object_key_prefix set does not support stop strings; use stop_token_ids.",
+                "{case}"
+            );
+        }
+    }
+}
+
 /// Like Python's `output_mode="text"`, the generate route returns the decoded
 /// text next to every generated token ID: the matched stop string is left out
 /// of the text, text that may begin it is held back while streaming, and
@@ -10697,7 +10914,7 @@ async fn chat_completions_reject_request_body_above_configured_limit() {
         .await
         .expect("call app");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("length limit exceeded"), "{body}");
@@ -10745,6 +10962,126 @@ async fn chat_completions_accept_request_body_above_default_limit_when_unlimited
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     engine_task.await.expect("mock engine task");
+}
+
+/// Compress `body` with the `Content-Encoding` coding `encoding`.
+async fn encode_request_body(encoding: &str, body: &[u8]) -> Vec<u8> {
+    use async_compression::tokio::bufread::{BrotliEncoder, GzipEncoder, ZlibEncoder, ZstdEncoder};
+    use tokio::io::AsyncReadExt as _;
+
+    let mut encoded = Vec::new();
+    let read = match encoding {
+        "gzip" => GzipEncoder::new(body).read_to_end(&mut encoded).await,
+        // HTTP `deflate` is the zlib format (RFC 9110).
+        "deflate" => ZlibEncoder::new(body).read_to_end(&mut encoded).await,
+        "br" => BrotliEncoder::new(body).read_to_end(&mut encoded).await,
+        "zstd" => ZstdEncoder::new(body).read_to_end(&mut encoded).await,
+        _ => panic!("unknown encoding {encoding}"),
+    };
+    read.expect("encode request body");
+    encoded
+}
+
+async fn post_encoded(
+    app: &mut axum::Router,
+    uri: &str,
+    encoding: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("content-encoding", encoding)
+                .body(Body::from(body))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, headers, json)
+}
+
+/// A compressed body reaches the handler as the same JSON as a plain one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_decodes_compressed_request_bodies() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "Hello world" });
+    let (status, plain) = post_json(&mut app, "/tokenize", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+
+    for encoding in ["gzip", "deflate", "br", "zstd", "identity"] {
+        let body = request.to_string().into_bytes();
+        let body = match encoding {
+            "identity" => body,
+            _ => encode_request_body(encoding, &body).await,
+        };
+        let (status, _, decoded) = post_encoded(&mut app, "/tokenize", encoding, body).await;
+        assert_eq!((status, &decoded), (StatusCode::OK, &plain), "{encoding}");
+    }
+}
+
+/// The request body limit caps both the decoded body and the encoded bytes,
+/// including encoded bytes that decode to nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_limit_caps_encoded_and_decoded_bytes() {
+    const LIMIT: usize = 1024;
+    let (chat, _engine_task) = test_chat_with_engine_outputs(
+        b"engine-openai-encoded-body-limit",
+        default_stream_output_specs(),
+    )
+    .await;
+    let mut app = build_router(Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                request_body_limit_bytes: Some(LIMIT),
+                ..Default::default()
+            },
+        ),
+    ));
+    let tokenize = |prompt: String| {
+        json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt })
+            .to_string()
+            .into_bytes()
+    };
+
+    let small = encode_request_body("zstd", &tokenize("hello".to_string())).await;
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", small.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let decoded_over = encode_request_body("zstd", &tokenize("a".repeat(LIMIT))).await;
+    assert!(decoded_over.len() < LIMIT);
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", decoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+
+    // A zstd skippable frame (magic 0x184D2A5?, little-endian length, payload)
+    // decodes to no output, so only the encoded cap rejects it.
+    let mut encoded_over = small;
+    encoded_over.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
+    encoded_over.extend_from_slice(&(LIMIT as u32).to_le_bytes());
+    encoded_over.extend(std::iter::repeat_n(0, LIMIT));
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", encoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}"#]].assert_eq(&body.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_with_malformed_encoding_is_rejected() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hi" }).to_string();
+
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "gzip", request.into_bytes()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: Invalid gzip header","type":"Bad Request","param":null,"code":400}}"#]].assert_eq(&body.to_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14249,6 +14586,7 @@ fn test_llm_info() -> LlmInfo {
         supports_lora: true,
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,
+        writes_aux_objects: false,
         vllm_version: "test".to_string(),
         fingerprint: Some(LlmFingerprint {
             vllm_version: "test".to_string(),
