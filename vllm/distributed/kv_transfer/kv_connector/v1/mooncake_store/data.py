@@ -5,9 +5,10 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Data classes for MooncakeStoreConnector."""
 
+from bisect import bisect_right
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 
@@ -22,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashListWithBlockSize,
@@ -35,7 +37,7 @@ class BlobBlockHashes(Sequence[BlockHash]):
     of materializing all hashes upfront.
     """
 
-    def __init__(self, blob: memoryview, hash_len: int):
+    def __init__(self, blob: bytes | bytearray | memoryview, hash_len: int):
         self._blob = blob
         self._hash_len = hash_len
         self._n = len(blob) // hash_len if hash_len else 0
@@ -52,6 +54,110 @@ class BlobBlockHashes(Sequence[BlockHash]):
             raise IndexError(idx)
         off = idx * self._hash_len
         return BlockHash(self._blob[off : off + self._hash_len])
+
+    def __reduce__(self):
+        blob = self._blob if isinstance(self._blob, bytes) else bytes(self._blob)
+        return (BlobBlockHashes, (blob, self._hash_len))
+
+
+class ChunkedBlockHashes(Sequence[BlockHash]):
+    """Immutable view over incremental block-hash chunks without copying."""
+
+    def __init__(
+        self,
+        chunks: tuple[Sequence[BlockHash], ...],
+        ends: tuple[int, ...],
+    ):
+        self._chunks = chunks
+        self._ends = ends
+
+    def __len__(self) -> int:
+        return self._ends[-1] if self._ends else 0
+
+    def __getitem__(self, idx):
+        total = len(self)
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(total))]
+        if idx < 0:
+            idx += total
+        if not 0 <= idx < total:
+            raise IndexError(idx)
+        if len(self._chunks) == 1:
+            return self._chunks[0][idx]
+        last_start = self._ends[-2]
+        if idx >= last_start:
+            return self._chunks[-1][idx - last_start]
+        chunk_idx = bisect_right(self._ends, idx)
+        chunk_start = self._ends[chunk_idx - 1] if chunk_idx else 0
+        return self._chunks[chunk_idx][idx - chunk_start]
+
+
+def _pack_block_hashes(block_hashes: Sequence[BlockHash]) -> Sequence[BlockHash]:
+    if not block_hashes or isinstance(block_hashes, BlobBlockHashes):
+        return block_hashes
+    hash_len = len(block_hashes[0])
+    if hash_len > 0 and all(len(h) == hash_len for h in block_hashes):
+        return BlobBlockHashes(b"".join(block_hashes), hash_len)
+    return list(block_hashes)
+
+
+def count_leading_nulls(block_ids: list[int]) -> int:
+    if not block_ids or block_ids[0] != NULL_BLOCK_ID:
+        return 0
+    n = len(block_ids)
+    # Fast C path for contiguous leading NULLs (SWA retirement): if all
+    # `total_nulls` entries lie before index `total_nulls`, the tail has none.
+    total_nulls = block_ids.count(NULL_BLOCK_ID)
+    if total_nulls == n or NULL_BLOCK_ID not in block_ids[total_nulls:]:
+        return total_nulls
+    idx = 0
+    while idx < n and block_ids[idx] == NULL_BLOCK_ID:
+        idx += 1
+    return idx
+
+
+def _pack_block_id_group(block_ids: list[int]) -> tuple[int, list[int]]:
+    null_prefix = count_leading_nulls(block_ids)
+    return null_prefix, block_ids[null_prefix:] if null_prefix else block_ids
+
+
+def _unpack_block_id_group(packed: tuple[int, list[int]]) -> list[int]:
+    null_prefix, tail = packed
+    if not null_prefix:
+        return tail
+    return [NULL_BLOCK_ID] * null_prefix + tail
+
+
+@dataclass(slots=True)
+class BlockIdsDelta:
+    """Incremental wire diff for one KV-cache group's block table.
+
+    Reconstructs a group's current `block_ids` from its previous list `prev`:
+    indices `[0, null_prefix)` become `NULL_BLOCK_ID`,
+    `[null_prefix, prefix_len)` are retained from `prev`, and `tail` follows
+    starting at `prefix_len`.
+    """
+
+    null_prefix: int
+    prefix_len: int
+    tail: list[int]
+
+    def apply(self, prev: list[int]) -> list[int]:
+        if not self.null_prefix and not self.tail and self.prefix_len == len(prev):
+            return prev
+        kept = (
+            prev[self.null_prefix : self.prefix_len]
+            if self.prefix_len > self.null_prefix
+            else []
+        )
+        if not self.null_prefix:
+            return kept + self.tail if self.tail else kept
+        result = [NULL_BLOCK_ID] * self.null_prefix
+        if kept:
+            result.extend(kept)
+        if self.tail:
+            result.extend(self.tail)
+        return result
 
 
 class _CompactChunkHashList(BlockHashListWithBlockSize):
@@ -130,7 +236,7 @@ class ChunkedTokenDatabase:
     def process_tokens(
         self,
         token_len: int,
-        block_hashes: list[BlockHash],
+        block_hashes: Sequence[BlockHash],
         mask_num: int = 0,
         *,
         chunk_mask: list[bool] | None = None,
@@ -279,7 +385,7 @@ class ReqMeta:
     req_id: str
     token_len_chunk: int
     block_ids: tuple[list[int], ...]
-    block_hashes: list[BlockHash]
+    block_hashes: Sequence[BlockHash]
 
     can_save: bool | None = None
     load_spec: LoadSpec | None = None
@@ -309,6 +415,29 @@ class ReqMeta:
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
+    # Index of `block_hashes[0]` in the request's full hash sequence when
+    # carrying an incremental wire update decoded by the worker.
+    block_hashes_start: int = 0
+    # Per-group block-table deltas decoded on the worker against its cached
+    # table; `block_ids` is empty on the wire while this is set.
+    block_ids_deltas: tuple[BlockIdsDelta, ...] | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["block_hashes"] = _pack_block_hashes(self.block_hashes)
+        if self.block_ids:
+            state["block_ids"] = tuple(
+                _pack_block_id_group(group) for group in self.block_ids
+            )
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        packed_block_ids = state.get("block_ids")
+        if packed_block_ids:
+            state["block_ids"] = tuple(
+                _unpack_block_id_group(group) for group in packed_block_ids
+            )
+        self.__dict__.update(state)
 
     @staticmethod
     def from_request_tracker(
@@ -317,7 +446,7 @@ class ReqMeta:
         hash_block_size: int,
         load_spec: LoadSpec | None = None,
         skip_save: bool | None = False,
-        block_hashes: list[BlockHash] | None = None,
+        block_hashes: Sequence[BlockHash] | None = None,
         save_partial_tail: bool = False,
         num_prompt_tokens: int | None = None,
     ) -> "ReqMeta | None":
@@ -424,10 +553,20 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         self,
         unfinished_request_ids: set[str],
         preempted_req_ids: set[str],
+        evicted_req_ids: tuple[str, ...] = (),
+        track_wire_state: bool = False,
     ):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        self.evicted_req_ids = evicted_req_ids
+        self.track_wire_state = track_wire_state
+        self._wire_decoded = False
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_wire_decoded"] = False
+        return state
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)

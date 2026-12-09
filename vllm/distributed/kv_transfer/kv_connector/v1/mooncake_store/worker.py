@@ -54,6 +54,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
     BlobBlockHashes,
+    ChunkedBlockHashes,
     ChunkedTokenDatabase,
     MooncakeLookupResult,
     MooncakeStoreConnectorMetadata,
@@ -1634,6 +1635,13 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
     return shared
 
 
+@dataclass(slots=True)
+class _WorkerWireState:
+    hash_chunks: list[Sequence[BlockHash]]
+    hash_ends: list[int]
+    block_ids: tuple[list[int], ...]
+
+
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
@@ -1849,6 +1857,7 @@ class MooncakeStoreWorker:
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
         self._selective_lease: SelectiveLookupLease | None = None
+        self._wire_state: dict[str, _WorkerWireState] = {}
 
         # a capacity-only instance does not need below utils
         if self._capacity_only:
@@ -2600,6 +2609,77 @@ class MooncakeStoreWorker:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
             self._released_regions.discard(addr)
 
+    def bind_connector_metadata(self, metadata: MooncakeStoreConnectorMetadata) -> None:
+        """Hydrate incremental wire deltas into self-contained `ReqMeta` views."""
+        if self._capacity_only or getattr(metadata, "_wire_decoded", False):
+            return
+        metadata._wire_decoded = True
+        if not getattr(metadata, "track_wire_state", False):
+            return
+
+        wire_state = getattr(self, "_wire_state", None)
+        if wire_state is None:
+            wire_state = {}
+            self._wire_state = wire_state
+
+        for req_id in metadata.preempted_req_ids:
+            wire_state.pop(req_id, None)
+
+        for req_meta in metadata.requests:
+            req_id = req_meta.req_id
+            state = wire_state.get(req_id)
+
+            if req_meta.block_hashes_start == 0:
+                chunks: list[Sequence[BlockHash]] = (
+                    [req_meta.block_hashes] if req_meta.block_hashes else []
+                )
+                ends: list[int] = [len(req_meta.block_hashes)] if chunks else []
+            else:
+                if state is None:
+                    raise RuntimeError(
+                        f"Missing cached block hashes for request {req_id} "
+                        f"(expected prefix {req_meta.block_hashes_start})"
+                    )
+                prev_len = state.hash_ends[-1] if state.hash_ends else 0
+                if prev_len != req_meta.block_hashes_start:
+                    raise RuntimeError(
+                        f"Block hash wire offset mismatch for request {req_id}: "
+                        f"cached {prev_len}, got {req_meta.block_hashes_start}"
+                    )
+                chunks = state.hash_chunks
+                ends = state.hash_ends
+                if req_meta.block_hashes:
+                    chunks.append(req_meta.block_hashes)
+                    ends.append(prev_len + len(req_meta.block_hashes))
+
+            if not chunks:
+                full_hashes: Sequence[BlockHash] = ()
+            elif len(chunks) == 1:
+                full_hashes = chunks[0]
+            else:
+                full_hashes = ChunkedBlockHashes(tuple(chunks), tuple(ends))
+            req_meta.block_hashes = full_hashes
+            req_meta.block_hashes_start = 0
+
+            if req_meta.block_ids_deltas is not None:
+                if state is None:
+                    raise RuntimeError(f"Missing cached block IDs for request {req_id}")
+                full_block_ids = tuple(
+                    delta.apply(prev_group)
+                    for delta, prev_group in zip(
+                        req_meta.block_ids_deltas, state.block_ids, strict=True
+                    )
+                )
+                req_meta.block_ids = full_block_ids
+                req_meta.block_ids_deltas = None
+            else:
+                full_block_ids = req_meta.block_ids
+
+            wire_state[req_id] = _WorkerWireState(chunks, ends, full_block_ids)
+
+        for req_id in metadata.evicted_req_ids:
+            wire_state.pop(req_id, None)
+
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
 
@@ -2609,6 +2689,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return
+        self.bind_connector_metadata(metadata)
 
         for request in metadata.requests:
             load_spec = request.load_spec
@@ -2627,6 +2708,7 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only or not self.can_put:
             return
+        self.bind_connector_metadata(metadata)
 
         # A request may be re-admitted in the step reporting its preemption.
         assert self.kv_send_thread is not None
@@ -2989,6 +3071,9 @@ class MooncakeStoreWorker:
         the store itself mounted. Idempotent so it is safe to call from both
         the explicit shutdown path and `__del__`.
         """
+        wire_state = getattr(self, "_wire_state", None)
+        if wire_state is not None:
+            wire_state.clear()
         store = getattr(self, "store", None)
         if store is None:
             return
