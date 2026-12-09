@@ -202,6 +202,7 @@ class SparseDiskWeightTransferEngine(
         # The version of the last target update that finished, which a draft
         # update must match.
         self._finished: int | None = None
+        self._draft_reload_pending = False
 
     def init_transfer_engine(self, init_info: SparseDiskWeightTransferInitInfo) -> None:
         """Check that the model can load through a load plan from its startup
@@ -238,13 +239,17 @@ class SparseDiskWeightTransferEngine(
     def start_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import start_reload
 
-        if self.model is self._default_model:
-            self._finished = None
+        self._draft_reload_pending = self.model is not self._default_model
+        if self._draft_reload_pending:
+            return  # the first chunk carries the version to validate
+        self._finished = None
         start_reload(self.model)
 
     def finish_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import finish_reload
 
+        if self._draft_reload_pending:
+            raise RuntimeError("draft update finished without receiving a version")
         finish_reload(self.model, self.model_config, self.device)
         if self.model is self._default_model:
             self._finished = self._loaded
@@ -274,6 +279,16 @@ class SparseDiskWeightTransferEngine(
                 f"{self._finished}: update the draft model to it, not to "
                 f"{update_info.version}"
             )
+        if self._draft_reload_pending:
+            from vllm.model_executor.model_loader.reload import (
+                check_plannable,
+                start_reload,
+            )
+
+            if copy is None:
+                check_plannable(model)
+            self._draft_reload_pending = False
+            start_reload(model)
         if copy is None:
             copy = self._copies[model] = _HostCopy(self, init_info.base_version)
         with set_default_torch_num_threads():
@@ -300,11 +315,10 @@ class SparseDiskWeightTransferEngine(
         self._loaded = copy.version
 
     def _drop(self, model: torch.nn.Module) -> None:
-        from vllm.v1.kv_offload.cpu.host_register import host_unregister
-
         copy = self._copies.pop(model, None)
-        for ptr in copy.registered if copy else ():
-            host_unregister(ptr)
+        if copy is not None:
+            for ptr in copy.registered:
+                copy.runtime.unregister_host(ptr)
 
     def shutdown(self) -> None:
         for model in list(self._copies):
@@ -323,7 +337,7 @@ class _HostCopy:
         from vllm.model_executor.model_loader.reload import plan_loads
         from vllm.model_executor.model_loader.reload.direct import loadable_tensors
         from vllm.utils.platform_utils import is_pin_memory_available
-        from vllm.v1.kv_offload.cpu.host_register import host_register
+        from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
         started = time.perf_counter()
         self.version = version
@@ -347,16 +361,24 @@ class _HostCopy:
             owned = {_storage(t) for _, t in loadable_tensors(engine._default_model)}
             for m in meta:
                 dest = self.plan.get_dest(m.name)
-                mine = {_storage(t) for _, t in dest or ()}
-                theirs = {_storage(t) for _, t in target.plan.dests.get(m.name, ())}
-                if dest is None or (mine & owned and not mine <= theirs):
+                if dest is not None and not any(_storage(t) in owned for _, t in dest):
+                    continue
+                target_dest = target.plan.dests.get(m.name, ())
+                if dest is None or not all(
+                    any(
+                        box == other_box
+                        and t.dtype == other.dtype
+                        and t.is_set_to(other)
+                        for other_box, other in target_dest
+                    )
+                    for box, t in dest
+                ):
                     raise ValueError(
                         f"the draft model loads {m.name} through load_weights, or "
                         "into target model tensors that the target does not load "
                         "from it"
                     )
-                if mine & owned:
-                    self.shared.append(m.name)
+                self.shared.append(m.name)
         # name -> [(box, offset into its dtype's buffer)]
         self.parts: dict[str, list[tuple[Box, int]]] = {}
         sizes: dict[torch.dtype, int] = {}
@@ -382,10 +404,11 @@ class _HostCopy:
         self._index_geometry()
         # last, so that a failure above leaves no registration behind
         pin = device.type != "cpu" and is_pin_memory_available()
+        self.runtime = get_device_runtime()
         self.registered = [
             b.data_ptr()
             for b in self.buffers.values()
-            if pin and host_register(b.data_ptr(), b.nbytes)
+            if pin and self.runtime.register_host(b.data_ptr(), b.nbytes)
         ]
         logger.info(
             "Built the host copy of %d tensors (%.2f GiB, %s) in %.1f s",
@@ -430,8 +453,9 @@ class _HostCopy:
     ) -> list[tuple[torch.dtype, torch.Tensor, torch.Tensor]]:
         """Check every patch of the open file `f` against the checkpoint and
         find where its values land in this copy, without touching it: (buffer
-        dtype, positions in it, values as same-size integers). A file already
-        `checked` on this worker is read only where this copy has boxes."""
+        dtype, positions in it, values as same-size integers). If `checked` is
+        true, the target already validated this file on this worker. Read
+        indices and values only for tensors this copy needs."""
         metadata = f.metadata() or {}
         if metadata.get("format") != _FORMAT:
             raise ValueError(f"not a {_FORMAT} patch file")

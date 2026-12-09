@@ -107,8 +107,8 @@ and then the draft model, to the same version:
   updated either. This shows only in its load plan, so its first
   `/update_weights` is refused and it stays mid-update until the server
   restarts.
-- Any other refused draft update, like a failed one, leaves the draft model
-  mid-update: update it again, to the target's version, before resuming.
+- The first draft chunk checks its version before changing weights. If the version is refused, keep generation paused and retry the full draft update at the target's last finished version.
+- Setting `draft_lm_head_quantization` selects layerwise reload. In that configuration, `sparse_disk` refuses initialization.
 
 ## Versions and Recovery
 
