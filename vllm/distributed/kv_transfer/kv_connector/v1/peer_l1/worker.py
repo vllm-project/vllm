@@ -336,8 +336,8 @@ class PeerWorker:
             raise ValueError(
                 "PeerL1Connector requires one shared device backing allocation."
             )
-        self._storage = next(iter(storages.values()))
-        if self._storage.device.type != "cuda":
+        storage = self._storage = next(iter(storages.values()))
+        if storage.device.type != "cuda":
             raise ValueError(
                 "PeerL1Connector requires CUDA or ROCm device memory for IPC."
             )
@@ -346,20 +346,14 @@ class PeerWorker:
         local = memory_descriptor(
             self.vllm_config, self.kv_cache_config, self.peer_config
         )
-        if local.backing_bytes > self._storage.nbytes():
+        if local.backing_bytes > storage.nbytes():
             raise ValueError("Peer L1 KV geometry exceeds the local storage.")
         if self.peer_config.instance_id:
             from .rdma import RdmaReadMover
 
-            self._rdma = RdmaReadMover(
-                self.peer_config,
-                self._storage,
-                local,
-            )
+            self._rdma = RdmaReadMover(self.peer_config, storage, local)
         handles = {
-            rank: self._storage._share_cuda_()
-            for rank in range(world)
-            if rank != self.rank
+            rank: storage._share_cuda_() for rank in range(world) if rank != self.rank
         }
         local = replace(local, handles=handles)
         if self._rdma is not None:

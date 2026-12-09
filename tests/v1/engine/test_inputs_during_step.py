@@ -214,10 +214,10 @@ class WakeupConnector(MockKVConnector):
     def has_pending_push_work(self):
         return self.pending.is_set()
 
-    def build_connector_meta(self, output):
+    def build_connector_meta(self, scheduler_output):
         self.pending.clear()
         self.stepped.set()
-        return super().build_connector_meta(output)
+        return super().build_connector_meta(scheduler_output)
 
     def shutdown(self):
         self.stop.set()

@@ -43,9 +43,7 @@ RETIRE_UNPUBLISH_ONLY = 0
 RETIRE_WITHHOLD = 1
 RETIRE_ADOPT_REFERENCE = 2
 
-# Must match RetireResult in native/wire.h.
-RETIRE_FREE = 0
-RETIRE_PINNED = 1
+# Must match RetireResult::TakeReference in native/wire.h.
 RETIRE_TAKE_REFERENCE = 2
 
 
