@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from collections.abc import Sequence
 
 import torch
 
@@ -205,6 +206,16 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
 
 
 class ChannelWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
+    def __init__(
+        self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        super().__init__(c, layer_param_names)
+        # Allocated once: on SM10x/SM12x, cuBLAS can read a scale before the
+        # kernel that fills it has finished (CUB-10409).
+        self._unit_scale = torch.ones(
+            1, dtype=torch.float32, device=current_platform.device_type
+        )
+
     @classmethod
     def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         per_tensor_activation_scales = (
@@ -242,18 +253,14 @@ class ChannelWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
         # For the scaled_mm fallback case, we break this down, since it
         # does not support s_w being a vector.
 
-        # Input scaling factors are no longer optional in _scaled_mm starting
-        # from pytorch 2.5. Allocating a dummy tensor to pass as scales
-        dummy_tensor = torch.ones(1, dtype=torch.float32, device=A.device)
-
         # GEMM
         # This computes C = (X * W).
         # Output in fp32 to allow subsequent ops to happen in-place
         output = torch._scaled_mm(
             A,
             B,
-            scale_a=dummy_tensor,
-            scale_b=dummy_tensor,
+            scale_a=self._unit_scale,
+            scale_b=self._unit_scale,
             out_dtype=torch.float32,
         )
         # A fix for discrepancy in scaled_mm which returns tuple
