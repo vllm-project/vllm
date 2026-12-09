@@ -3,7 +3,7 @@
 """Configuration for activation monitors."""
 
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import huggingface_hub
 import msgspec
@@ -34,14 +34,35 @@ class ProbeModelIdentity(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     revision: str | None = None
 
 
-class RMSNormalization(msgspec.Struct, frozen=True, forbid_unknown_fields=True):  # type: ignore[call-arg]
+class _Normalization(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True, tag_field="type"
+):
+    """A probe's `normalization`, tagged by its `type`."""
+
+    @property
+    def kind(self) -> str:
+        """The normalization's `type` in config.json."""
+        return str(self.__struct_config__.tag)
+
+
+class NoNormalization(_Normalization, frozen=True, tag="none"):
+    """No normalization: `{"type": "none"}`, `{}`, `null` or no field."""
+
+
+class PerTapStandardization(_Normalization, frozen=True, tag="per_tap_standardization"):
+    """`(x - mean) * scale` per tap, folded into a linear probe's weights."""
+
+
+class RMSNormalization(_Normalization, frozen=True, tag="rms_norm"):
     """`rms_norm` normalization. The training-time dtypes are required, not
     guessed: a wrong guess silently shifts scores."""
 
-    type: Literal["rms_norm"]
     epsilon: Annotated[float, msgspec.Meta(gt=0)]
     input_dtype: ProbeDtype
     output_dtype: ProbeDtype
+
+
+Normalization = NoNormalization | PerTapStandardization | RMSNormalization
 
 
 class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):  # type: ignore[call-arg]
@@ -58,8 +79,16 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     hidden_size: int | None = None
     feature_size: int | None = None
     compute_dtype: ProbeDtype = "float32"
-    # A dict, not a union tagged on `type`, since `{}` also means none.
-    normalization: dict[str, Any] | None = None
+    normalization: Normalization = msgspec.field(default_factory=NoNormalization)
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "ProbeSpec":
+        """Decode a probe's `config.json`, where a `normalization` of `null`
+        or `{}` also means none, which the tagged union cannot decode."""
+        obj = msgspec.json.decode(raw)
+        if isinstance(obj, dict) and obj.get("normalization") in (None, {}):
+            obj.pop("normalization", None)
+        return msgspec.convert(obj, cls)
 
     def __post_init__(self) -> None:
         weights = PurePosixPath(self.weights)
@@ -84,36 +113,13 @@ class ProbeSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
             raise ValueError(
                 f"Activation monitor outputs must have unique names: {names}"
             )
-        kind = self.normalization_type
-        if kind not in ("none", "rms_norm", "per_tap_standardization"):
-            raise ValueError(f"Unsupported activation monitor normalization: {kind!r}")
-        unknown = (self.normalization or {}).keys() - {"type"}
-        if kind != "rms_norm" and unknown:
-            raise ValueError(
-                f"Activation monitor {kind} normalization has unknown fields "
-                f"{sorted(unknown)}"
-            )
-        self.rms_norm()  # Checks the rms_norm parameters.
         if self.architecture == "mlp":
             if len(self.tap_ids) != 1:
                 raise ValueError("MLP probes read exactly one tap")
-            if kind == "per_tap_standardization":
-                raise ValueError(f"Unsupported MLP probe normalization: {kind!r}")
-
-    @property
-    def normalization_type(self) -> str:
-        return (self.normalization or {}).get("type", "none")
-
-    def rms_norm(self) -> RMSNormalization | None:
-        """The `rms_norm` parameters, or None for another normalization."""
-        if self.normalization_type != "rms_norm":
-            return None
-        try:
-            return msgspec.convert(self.normalization, RMSNormalization)
-        except msgspec.ValidationError as e:
-            raise ValueError(
-                f"Invalid activation monitor rms_norm normalization: {e}"
-            ) from e
+            if isinstance(self.normalization, PerTapStandardization):
+                raise ValueError(
+                    f"Unsupported MLP probe normalization: {self.normalization.kind!r}"
+                )
 
     def tap_layers(self, num_hidden_layers: int) -> tuple[int, ...]:
         """The aux hidden state layer index of each tap, in tap order."""
@@ -162,7 +168,7 @@ class ActivationMonitorConfig:
             raise ValueError(
                 f"Could not read config.json of activation monitor {self.model} ({e})"
             ) from e
-        self._spec = msgspec.json.decode(raw, type=ProbeSpec)
+        self._spec = ProbeSpec.decode(raw)
 
     @property
     def spec(self) -> ProbeSpec:

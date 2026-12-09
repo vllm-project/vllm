@@ -19,6 +19,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config.activation_monitor import (
     ActivationMonitorConfig,
+    PerTapStandardization,
     ProbeSpec,
     RMSNormalization,
     resolve_probe_file,
@@ -130,7 +131,9 @@ class MLPProbe(nn.Module):
 class ActivationMonitor(nn.Module):
     """A loaded probe and the aux hidden state layers it reads."""
 
-    def __init__(self, spec: ProbeSpec, probe: nn.Module, tap_layers: tuple[int, ...]):
+    def __init__(
+        self, spec: ProbeSpec, probe: nn.Module, tap_layers: tuple[int, ...]
+    ) -> None:
         super().__init__()
         self.spec = spec
         self.probe = probe
@@ -183,8 +186,8 @@ def _build_linear_probe(
     tap_layers: tuple[int, ...],
     hidden_size: int,
 ) -> LinearProbe:
-    kind = spec.normalization_type
-    rms_norm = spec.rms_norm()
+    normalization = spec.normalization
+    kind = normalization.kind
     # Linear checkpoints key their tensors by tap layer; the final-residual
     # tap is the model's layer count.
     parts = {
@@ -215,15 +218,17 @@ def _build_linear_probe(
         layer = f"layers.{key}"
         weight = _check_shape(tensors, f"{layer}.weight", (num_outputs, hidden_size))
         weight = weight.double()
-        if kind == "per_tap_standardization":
+        if isinstance(normalization, PerTapStandardization):
             # Fold (x - mean) * scale into the weight and bias.
             weight = weight * _check_shape(tensors, f"{layer}.scale", hidden).double()
             mean = _check_shape(tensors, f"{layer}.mean", hidden).double()
             bias = bias - weight @ mean
-        elif rms_norm is not None:
+        elif isinstance(normalization, RMSNormalization):
             gains.append(_check_shape(tensors, f"{layer}.gain", hidden))
         weights.append(weight.float())
-    norm = None if rms_norm is None else _ProbeRMSNorm(torch.stack(gains), rms_norm)
+    norm = None
+    if isinstance(normalization, RMSNormalization):
+        norm = _ProbeRMSNorm(torch.stack(gains), normalization)
     return LinearProbe(weights, bias.float(), norm)
 
 
@@ -266,16 +271,16 @@ def load_activation_monitor(
     if spec.architecture == "linear":
         probe: nn.Module = _build_linear_probe(spec, tensors, tap_layers, hidden_size)
     else:
-        rms_norm = spec.rms_norm()
+        normalization = spec.normalization
         required = {"feature.weight", "feature.bias", "readout.weight", "readout.bias"}
-        if rms_norm is not None:
+        if isinstance(normalization, RMSNormalization):
             required.add("input_norm.weight")
         _check_tensor_names(
             tensors,
             required,
             optional=set(),
             context=(
-                f"; MLP probes with {spec.normalization_type} normalization "
+                f"; MLP probes with {normalization.kind} normalization "
                 f"expect {sorted(required)}"
             ),
         )
@@ -293,9 +298,9 @@ def load_activation_monitor(
         _check_shape(tensors, "readout.weight", (num_outputs, feature_size))
         _check_shape(tensors, "readout.bias", (num_outputs,))
         norm = None
-        if rms_norm is not None:
+        if isinstance(normalization, RMSNormalization):
             gain = _check_shape(tensors, "input_norm.weight", (hidden_size,))
-            norm = _ProbeRMSNorm(gain, rms_norm)
+            norm = _ProbeRMSNorm(gain, normalization)
         probe = MLPProbe(tensors, STR_DTYPE_TO_TORCH_DTYPE[spec.compute_dtype], norm)
     # Casting to the compute dtype or folding normalization can overflow.
     for name, tensor in chain(probe.named_parameters(), probe.named_buffers()):
