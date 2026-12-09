@@ -303,6 +303,9 @@ message FinishInfo {
     STOP = 2;  // Stop string/token or EOS encountered
     ABORTED = 3;  // Request aborted/cancelled
     REPETITION = 4;  // Repeated token pattern detected
+    // The engine failed during generation. The RPC then ends with the error's
+    // status, as it does for clients that do not know this value.
+    ERROR = 5;
   }
 
   FinishReason finish_reason = 2;
@@ -327,6 +330,14 @@ message FinishInfo {
   optional string kv_transfer_params_json = 11;
   // Encoder cache connector transfer parameters, as a JSON object.
   optional string ec_transfer_params_json = 12;
+  // The engine's error, if it reported one. Set only with ERROR.
+  EngineError error = 13;
+}
+
+message EngineError {
+  string code = 1;  // "validation_error" when the request itself is invalid
+  string message = 2;
+  bool retryable = 3;  // Whether the request can be resubmitted later
 }
 
 message WeightVersionSpans {

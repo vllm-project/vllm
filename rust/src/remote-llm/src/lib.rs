@@ -22,7 +22,7 @@ use tonic_health::ServingStatus;
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_client::HealthClient;
 use uuid::Uuid;
-use vllm_engine_core_client::protocol::output::StopReason;
+use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
     GenerateRequest, Llm, LlmInfo, NotReady, PromptCacheUsage, Result, WeightVersions,
@@ -292,8 +292,12 @@ async fn generate_outputs_from_proto(
         let finish_reason = terminal.map(finish_reason_from_proto).transpose()?;
         // A worker can send a terminal message followed by a non-OK RPC status.
         if let Some(info) = terminal {
-            if frames.try_next().await?.is_some() {
-                return Err(remote_error("output after finish"));
+            match frames.try_next().await {
+                Ok(None) => {}
+                // The worker ends an `ERROR` finish with the error's status.
+                Err(_) if matches!(finish_reason, Some(FinishReason::Error(_))) => {}
+                Err(error) => return Err(error),
+                Ok(Some(_)) => return Err(remote_error("output after finish")),
             }
             if u64::from(info.num_output_tokens) != output_tokens {
                 return Err(remote_error(format!(
@@ -345,6 +349,13 @@ fn finish_reason_from_proto(info: &pb::FinishInfo) -> Result<FinishReason> {
         Ok(PbFinishReason::Repetition) => Ok(FinishReason::Repetition(stop_reason())),
         Ok(PbFinishReason::Aborted) => Ok(FinishReason::Abort),
         Ok(PbFinishReason::Stop) => Ok(FinishReason::Stop(stop_reason())),
+        Ok(PbFinishReason::Error) => Ok(FinishReason::Error(info.error.as_ref().map(|error| {
+            Box::new(RequestError {
+                code: error.code.clone(),
+                message: error.message.clone(),
+                retryable: error.retryable,
+            })
+        }))),
         _ => Err(remote_error("invalid worker finish reason")),
     }
 }
@@ -626,6 +637,49 @@ mod tests {
                 cache_creation_token_count: 0,
             }
         );
+    }
+
+    /// An `ERROR` finish yields the engine's error with the usage, and the
+    /// status the worker ends it with is expected.
+    #[tokio::test]
+    async fn error_finish_yields_the_engine_error_with_usage() {
+        let [prompt, terminal] = terminal_frames(1);
+        let mut terminal = terminal.unwrap();
+        let finish = terminal.outputs.as_mut().and_then(|out| out.finish_info.as_mut()).unwrap();
+        finish.finish_reason = pb::finish_info::FinishReason::Error as i32;
+        finish.error = Some(pb::EngineError {
+            code: "engine_paused".to_string(),
+            message: "Generation is paused.".to_string(),
+            retryable: true,
+        });
+        let status = Err(status_to_llm_error(Status::unavailable(
+            "Generation is paused.",
+        )));
+        let frames = futures::stream::iter([prompt, Ok(terminal), status]);
+        let output = generate_outputs_from_proto("test".into(), frames).collect_output().await;
+        let output = output.expect("the status after an ERROR finish is expected");
+        expect_test::expect![[r#"
+            (
+                TokenUsage {
+                    prompt_token_count: 0,
+                    output_token_count: 1,
+                    prompt_cache_usage: PromptCacheUsage {
+                        cached_token_count: 0,
+                        cache_creation_token_count: 0,
+                    },
+                },
+                Error(
+                    Some(
+                        RequestError {
+                            code: "engine_paused",
+                            message: "Generation is paused.",
+                            retryable: true,
+                        },
+                    ),
+                ),
+            )
+        "#]]
+        .assert_debug_eq(&(output.usage, output.finish_reason));
     }
 
     #[tokio::test]
