@@ -136,7 +136,9 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         eos_token_ids = get_beam_search_eos_token_ids(
             self.llm_engine.input_processor.generation_config_fields,
             tokenizer.eos_token_id,
+            ignore_eos,
         )
+        stop_token_ids = eos_token_ids.union(params.stop_token_ids or ())
         sort_beams_key = create_sort_beams_key_function(length_penalty)
         instances: list[BeamSearchInstance] = []
 
@@ -181,8 +183,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                     should_stop = self._beam_search_step(
                         instances_batch=instances_batch,
                         base_sampling_params=base_sampling_params,
-                        eos_token_ids=eos_token_ids,
-                        ignore_eos=ignore_eos,
+                        stop_token_ids=stop_token_ids,
                         beam_width=beam_width,
                         sort_beams_key=sort_beams_key,
                         structured_output_backend=structured_output_backend,
@@ -216,8 +217,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         self,
         instances_batch: list[BeamSearchInstance],
         base_sampling_params: SamplingParams,
-        eos_token_ids: set[int],
-        ignore_eos: bool,
+        stop_token_ids: set[int],
         beam_width: int,
         sort_beams_key: Callable,
         structured_output_backend: StructuredOutputBackend | None,
@@ -366,7 +366,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                             cum_logprob=current_beam.cum_logprob + logprob_obj.logprob,
                         )
 
-                        if token_id in eos_token_ids and not ignore_eos:
+                        if token_id in stop_token_ids:
                             instance.completed.append(new_beam)
                         else:
                             instance_new_beams.append(new_beam)
