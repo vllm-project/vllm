@@ -428,6 +428,7 @@ def test_hisparse_shared_host_pool_uses_one_replicated_mmap(
         "barrier": tp_group.barrier,
         "creator_memory_check": hisparse_runtime_module.check_hisparse_host_memory,
         "populate_shard": populate_shard,
+        "unlink_owner": tp_rank == leader_rank,
         "num_segments": hisparse_runtime_module.REGION_SEGMENTS,
     }
     registration_ranges.assert_called_once_with([24, 40], 4, 4 * page)
@@ -504,7 +505,7 @@ def test_shared_host_pool_tracks_successful_registrations(
         assert cudart.cudaHostUnregister.call_args_list == [
             call(ptr) for ptr in reversed(pinned_ptrs)
         ]
-        region.cleanup.assert_called_once_with()
+        region.abort_startup_cleanup.assert_called_once_with()
 
 
 def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):

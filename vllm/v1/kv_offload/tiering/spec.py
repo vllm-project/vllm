@@ -412,9 +412,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             if merged or "backpressure" in tier_cfg:
                 tier_cfg["backpressure"] = merged
 
-        # Scheduler-side mmap (rank=None); kept for cleanup
-        self._scheduler_mmap: SharedOffloadRegion | None = None
-
         # Set by create_worker when canonical_layout is enabled: True when
         # every layer's canonical bytes are parallelism-agnostic (portable),
         # False when some layers use the opaque fallback (exact-topology only)
@@ -447,18 +444,22 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             primary_tier: CPUPrimaryTierOffloadingManager | None = None
             secondary_tiers: list[SecondaryTierManager] = []
             try:
-                # Create scheduler-side SharedOffloadRegion (rank=None) so the
-                # primary tier can eagerly create a memoryview over _base.
-                scheduler_mmap = SharedOffloadRegion(
-                    engine_id=self._engine_id,
-                    num_chunks=self.num_chunks,
-                    rank=None,
-                    kv_bytes_per_chunk=self.kv_bytes_per_chunk,
-                    cpu_page_size=self.cpu_page_size_per_worker,
-                    num_segments=REGION_SEGMENTS,
-                    populate=False,
-                )
-                self._scheduler_mmap = scheduler_mmap
+                if self._scheduler_maps_region:
+                    scheduler_mmap = SharedOffloadRegion(
+                        engine_id=self._engine_id,
+                        num_chunks=self.num_chunks,
+                        rank=None,
+                        kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+                        cpu_page_size=self.cpu_page_size_per_worker,
+                        barrier=(
+                            self._shared_region_barrier
+                            if self.config.parallel.per_rank_engine
+                            else None
+                        ),
+                        unlink_owner=True,
+                        num_segments=REGION_SEGMENTS,
+                        populate=False,
+                    )
 
                 # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
@@ -516,13 +517,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         )
                 elif scheduler_mmap is not None:
                     try:
-                        scheduler_mmap.cleanup()
+                        scheduler_mmap.abort_startup_cleanup()
                     except Exception:
                         logger.exception(
-                            "Failed to clean up scheduler mmap during "
+                            "Failed to abort scheduler mmap during "
                             "initialization cleanup"
                         )
-                self._scheduler_mmap = None
                 raise
 
             logger.info(
@@ -609,10 +609,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             _reject_workers_across_nodes()
         runtime = get_device_runtime()
         worker_index = self.config.parallel.rank
+        engine_rank = worker_index % self._workers_per_engine
         rank = (
             0
             if self.replicated_layout
-            else worker_index // self.config.canonical_kv_replicas
+            else engine_rank // self.config.canonical_kv_replicas
         )
         prefault_shard = self._replicated_prefault_shard
         worker_mmap = SharedOffloadRegion(
@@ -621,6 +622,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             rank=rank,
             kv_bytes_per_chunk=self.kv_bytes_per_chunk,
             cpu_page_size=self.cpu_page_size_per_worker,
+            barrier=self._shared_region_barrier,
+            unlink_owner=not self._scheduler_maps_region and self.worker_rank == 0,
             num_segments=REGION_SEGMENTS,
             populate_shard=None if self.async_init else prefault_shard,
             populate=not self.async_init,
@@ -641,8 +644,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 runtime=runtime,
             )
         except Exception:
-            worker_mmap.cleanup()
+            worker_mmap.abort_startup_cleanup()
             raise
+
+    @property
+    def _scheduler_maps_region(self) -> bool:
+        # Secondary tiers access KV bytes here. Per-rank schedulers rendezvous here.
+        return bool(self.secondary_tier_configs) or self.config.parallel.per_rank_engine
 
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
         """Require a mapping on every ref and record layer portability.

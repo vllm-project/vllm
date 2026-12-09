@@ -609,6 +609,7 @@ def test_transfer(
             engine_id=str(uuid.uuid4()),
             num_chunks=num_cpu_chunks,
             rank=0,
+            unlink_owner=True,
             kv_bytes_per_chunk=kv_bytes_per_chunk,
             cpu_page_size=cpu_page_size,
             registrar=get_device_runtime(),
