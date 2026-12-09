@@ -48,6 +48,7 @@ from vllm.distributed.utils import StatelessProcessGroup
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -64,6 +65,126 @@ from .rebalance_execute import (
 )
 
 logger = init_logger(__name__)
+
+
+@triton.jit(do_not_specialize=["window_step_val"])
+def _update_eplb_load_window_kernel(
+    pass_ptr,
+    pass_stride_layer,
+    window_ptr,
+    window_stride_step,
+    window_stride_layer,
+    window_step_ptr,
+    window_step_val,
+    num_layers,
+    num_experts,
+    window_size,
+    STEP_ON_DEVICE: tl.constexpr,
+    ADVANCE_STEP: tl.constexpr,
+    BLOCK_LAYERS: tl.constexpr,
+    BLOCK_EXPERTS: tl.constexpr,
+):
+    if STEP_ON_DEVICE:
+        step = tl.load(window_step_ptr).to(tl.int64)
+    else:
+        step = tl.cast(window_step_val, tl.int64)
+
+    window_base = window_ptr + step * window_stride_step
+    zeros = tl.zeros([BLOCK_LAYERS, BLOCK_EXPERTS], dtype=pass_ptr.dtype.element_ty)
+
+    for layer_start in range(0, num_layers, BLOCK_LAYERS):
+        layers = (layer_start + tl.arange(0, BLOCK_LAYERS)).to(tl.int64)
+        layer_mask = layers < num_layers
+        for expert_start in range(0, num_experts, BLOCK_EXPERTS):
+            experts = (expert_start + tl.arange(0, BLOCK_EXPERTS)).to(tl.int64)
+            expert_mask = experts < num_experts
+            mask = layer_mask[:, None] & expert_mask[None, :]
+            pass_offs = layers[:, None] * pass_stride_layer + experts[None, :]
+            win_offs = layers[:, None] * window_stride_layer + experts[None, :]
+            vals = tl.load(pass_ptr + pass_offs, mask=mask, other=0)
+            tl.store(
+                window_base + win_offs,
+                vals.to(window_ptr.dtype.element_ty),
+                mask=mask,
+            )
+            tl.store(pass_ptr + pass_offs, zeros, mask=mask)
+
+    if STEP_ON_DEVICE and ADVANCE_STEP:
+        next_step = (step + 1) % tl.cast(window_size, tl.int64)
+        tl.store(window_step_ptr, next_step.to(window_step_ptr.dtype.element_ty))
+
+
+def update_eplb_load_window(
+    expert_load_pass: torch.Tensor,
+    expert_load_window: torch.Tensor,
+    window_step: int | torch.Tensor,
+    *,
+    advance_step: bool = False,
+) -> None:
+    """Copy `expert_load_pass` into `expert_load_window[window_step]` and zero
+    `expert_load_pass` in a single-CTA kernel on CUDA-like devices.
+
+    When `window_step` is a 1-element device tensor and `advance_step=True`,
+    the same CTA increments `window_step` modulo `window_size` on device so
+    the update can be captured inside a CUDA graph without host interaction.
+    """
+    num_layers, num_experts = expert_load_pass.shape
+    window_size = expert_load_window.shape[0]
+    if num_layers == 0 or num_experts == 0:
+        if advance_step and isinstance(window_step, torch.Tensor):
+            window_step.copy_((window_step + 1) % window_size)
+        return
+
+    step_on_device = isinstance(window_step, torch.Tensor)
+    can_use_triton = (
+        HAS_TRITON
+        and expert_load_pass.device.type != "cpu"
+        and current_platform.is_cuda_alike()
+        and expert_load_pass.device == expert_load_window.device
+        and expert_load_pass.stride(-1) == 1
+        and expert_load_window.stride(-1) == 1
+        and (
+            not step_on_device
+            or (
+                window_step.device == expert_load_pass.device
+                and window_step.numel() == 1
+            )
+        )
+    )
+    if can_use_triton:
+        block_experts = min(256, max(16, triton.next_power_of_2(num_experts)))
+        block_layers = min(
+            16,
+            max(1, min(4096 // block_experts, triton.next_power_of_2(num_layers))),
+        )
+        step_ptr = window_step if step_on_device else expert_load_pass
+        step_val = 0 if step_on_device else window_step
+        _update_eplb_load_window_kernel[(1,)](
+            expert_load_pass,
+            expert_load_pass.stride(0),
+            expert_load_window,
+            expert_load_window.stride(0),
+            expert_load_window.stride(1),
+            step_ptr,
+            step_val,
+            num_layers,
+            num_experts,
+            window_size,
+            STEP_ON_DEVICE=step_on_device,
+            ADVANCE_STEP=advance_step,
+            BLOCK_LAYERS=block_layers,
+            BLOCK_EXPERTS=block_experts,
+            num_warps=8,
+        )
+        return
+
+    step_idx = (
+        int(window_step.item()) if isinstance(window_step, torch.Tensor) else window_step
+    )
+    expert_load_window[step_idx].copy_(expert_load_pass)
+    expert_load_pass.zero_()
+    if advance_step and isinstance(window_step, torch.Tensor):
+        window_step.fill_((step_idx + 1) % window_size)
 
 
 def _compute_eplb_load_stats(
@@ -805,10 +926,11 @@ class EplbState:
             should_record = self._should_record_current_step(log_stats=log_stats)
             for eplb_model_state in self.model_states.values():
                 if should_record:
-                    eplb_model_state.expert_load_window[
-                        self.expert_load_window_step
-                    ].copy_(eplb_model_state.expert_load_pass)
-                    eplb_model_state.expert_load_pass.zero_()
+                    update_eplb_load_window(
+                        eplb_model_state.expert_load_pass,
+                        eplb_model_state.expert_load_window,
+                        self.expert_load_window_step,
+                    )
 
             if should_record:
                 self.expert_load_window_step += 1
