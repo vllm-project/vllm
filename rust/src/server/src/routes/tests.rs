@@ -8989,6 +8989,55 @@ async fn render_server_health_generate_is_ready_and_validates_its_query() {
     );
 }
 
+#[tokio::test]
+#[serial]
+async fn render_server_metrics_count_render_requests_by_status() {
+    async fn scrape(app: &mut axum::Router) -> String {
+        let response = app
+            .call(Request::builder().uri("/metrics").body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        String::from_utf8(body.to_vec()).expect("utf8 body")
+    }
+
+    let mut app = test_render_app();
+    let uri = "/v1/chat/completions/render";
+    let before = scrape(&mut app).await;
+    let message = json!([{"role": "user", "content": "hello"}]);
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "render-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "unknown-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+    let after = scrape(&mut app).await;
+
+    let delta = |metric: &str, labels: &str| metric_delta(&before, &after, metric, Some(labels));
+    for (status, expected) in [("2xx", 1.0), ("4xx", 1.0), ("5xx", 0.0)] {
+        let labels = format!("method=\"POST\",status=\"{status}\",handler=\"{uri}\"");
+        assert_eq!(delta("http_requests_total", &labels), expected, "{status}");
+    }
+    assert_eq!(
+        delta(
+            "http_request_duration_seconds_count",
+            &format!("method=\"POST\",handler=\"{uri}\"")
+        ),
+        2.0
+    );
+    // Like Python, scrapes are not counted.
+    assert_eq!(delta("http_requests_total", "handler=\"/metrics\""), 0.0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn health_generate_reports_a_dead_engine() {
