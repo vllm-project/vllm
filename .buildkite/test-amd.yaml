@@ -802,6 +802,8 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/distributed
+  - vllm/model_executor/layers/local_argmax.py
+  - vllm/model_executor/layers/logits_processor.py
   - tests/distributed
   - vllm/platforms/rocm.py
   commands:

@@ -13,6 +13,8 @@ steps:
   - vllm/distributed
   - vllm/v1/attention/ops/cp_common.py
   - "!vllm/distributed/kv_transfer/"
+  - vllm/model_executor/layers/local_argmax.py
+  - vllm/model_executor/layers/logits_processor.py
   - tests/distributed
   commands:
   - pytest -v -s tests/distributed/test_localization.py
@@ -38,6 +40,8 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/distributed
+      - vllm/model_executor/layers/local_argmax.py
+      - vllm/model_executor/layers/logits_processor.py
       - tests/distributed
       - vllm/platforms/rocm.py
       commands:
