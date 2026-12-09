@@ -193,7 +193,7 @@ def test_hisparse_row_mirrors_follow_runner_request_order():
 
 
 def test_hisparse_gpu_slots_select_written_rows_from_async_envelope():
-    """Rejected speculative rows must never become durable host KV."""
+    """Rejected speculative rows must never become host-backed KV."""
     candidates = (
         HiSparseRowMirror((100, 500), 1000, 4),
         HiSparseRowMirror((20, 300), 2000, 4),

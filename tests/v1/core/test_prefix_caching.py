@@ -37,9 +37,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.lora.request import LoRARequest
-from vllm.model_executor.layers.mamba.checkpoint import (
-    compute_mamba_prefill_checkpoints,
-)
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -619,6 +616,7 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     _, num_local, _ = manager.get_computed_blocks(resumed)
     connector = object.__new__(OffloadingConnector)
     connector._kv_cache_config = manager.kv_cache_config
+    connector.connector_scheduler = None
     connector.bind_kv_cache_manager(manager)
     assert num_local == 0
     assert connector._max_loadable_tokens(resumed, num_local) == 0
@@ -657,7 +655,9 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
 
     connector = object.__new__(OffloadingConnector)
     connector._kv_cache_config = manager.kv_cache_config
-    connector.connector_scheduler = SimpleNamespace(get_num_new_matched_tokens=lookup)
+    connector.connector_scheduler = SimpleNamespace(
+        get_num_new_matched_tokens=lookup, bind_core_block_ids=lambda _: None
+    )
     if nested:
         for _ in range(2):
             outer = object.__new__(MultiConnector)
@@ -784,7 +784,7 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     )
     coordinator.update_transfers({}, {restore.transfer_id: 1})
     assert device_blocks[-1].ref_cnt == 1
-    assert coordinator.request_states[request.request_id].durable_pages == set(
+    assert coordinator.request_states[request.request_id].host_backed_pages == set(
         range(num_tokens // HISPARSE_BLOCK_SIZE)
     )
     if num_tokens % HISPARSE_BLOCK_SIZE:
@@ -856,10 +856,10 @@ def test_hisparse_import_promotes_host_pages_when_pool_has_room(has_room):
     gpu_blocks = [pool.blocks[block_id] for block_id in row]
     counts = {t.transfer_id: 1 for t in transfers}
     coordinator.update_transfers(counts, counts)
-    # Promoted pages are durable GPU copies of host pages, so the residency
-    # policy treats them like any other durable page: readable, but releasable.
+    # Promoted pages are host-backed GPU copies of host pages, so the residency
+    # policy treats them like any other host-backed page: readable, but releasable.
     state = coordinator.request_states[request.request_id]
-    assert state.pinned_durable_pages | state.released_pages == set(promoted)
+    assert state.pinned_host_backed_pages | state.released_pages == set(promoted)
 
     manager.free(request)
     assert all(block.ref_cnt == 0 for block in gpu_blocks if not block.is_null)
@@ -956,7 +956,7 @@ def test_hisparse_keeps_device_pages_until_hot_buffer_is_allocated(enable_cachin
     assert all(not m.has_hot_buffer("first") for m in coordinator.hot_managers)
 
     # Once another allocation finishes, A can acquire its hot buffer and
-    # safely release its durable pages for other requests to reuse.
+    # safely release its host-backed pages for other requests to reuse.
     pool.free_blocks(held)
     assert _allocate_scheduled(manager, first, num_new_tokens=1) is not None
     assert all(m.has_hot_buffer("first") for m in coordinator.hot_managers)
@@ -1015,7 +1015,7 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
     )
     assert not coordinator.request_states[
         request.request_id
-    ].pinned_durable_pages & set(range(4))
+    ].pinned_host_backed_pages & set(range(4))
     assert all(
         hot.has_hot_buffer(request.request_id) for hot in coordinator.hot_managers
     )
@@ -1023,7 +1023,9 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
         len(blocks.blocks[hot.kv_cache_group_id]) == 2
         for hot in coordinator.hot_managers
     )
-    assert {4, 5} <= coordinator.request_states[request.request_id].pinned_durable_pages
+    assert {4, 5} <= coordinator.request_states[
+        request.request_id
+    ].pinned_host_backed_pages
 
 
 @pytest.mark.parametrize("shared_pages,admitted", [((), True), ((0,), False)])
@@ -1093,7 +1095,7 @@ def test_hisparse_full_pool_keeps_pages_pinned_until_preemption():
 def test_hisparse_writes_back_prefix_without_allocating_hot_blocks(
     num_device_groups,
 ):
-    """A host prefix becomes visible only when every page is durable.
+    """A host prefix becomes visible only when every page is host-backed.
 
     Completing a later page first must not expose a prefix with a hole.
     """
@@ -1632,9 +1634,9 @@ def test_host_receive_completion_without_transfer_metadata(failed, cancelled):
     )
     state = get_hisparse_coordinator(manager).request_states.get(request.request_id)
     if failed:
-        assert state is None or not state.durable_pages
+        assert state is None or not state.host_backed_pages
     else:
-        assert state is not None and state.durable_pages == {0, 1}
+        assert state is not None and state.host_backed_pages == {0, 1}
     coordinator = get_hisparse_coordinator(manager)
     command = coordinator.build_transfer_command()
     assert command is not None
@@ -1660,7 +1662,7 @@ def test_hisparse_recomputation_does_not_complete_failed_host_import():
     manager.cache_blocks(request, 16)
     assert _allocate_scheduled(manager, request, 16) is not None
     state = get_hisparse_coordinator(manager).request_states.get(request.request_id)
-    assert state is None or 1 not in state.durable_pages
+    assert state is None or 1 not in state.host_backed_pages
 
 
 def test_hisparse_host_import_ignores_unsealed_tail():
@@ -1672,8 +1674,8 @@ def test_hisparse_host_import_ignores_unsealed_tail():
     coordinator.finish_host_import("partial", failed=False)
 
     state = coordinator.request_states["partial"]
-    assert state.durable_pages == {0}
-    assert state.num_durable_prefix_pages == 1
+    assert state.host_backed_pages == {0}
+    assert state.num_host_backed_prefix_pages == 1
 
 
 def test_hisparse_device_request_can_grow_without_hot_capacity():
@@ -1948,7 +1950,7 @@ def test_hisparse_host_backed_request_accepts_local_prefix_hit():
     )
 
 
-def test_hisparse_durable_pages_release_in_write_completion_order():
+def test_hisparse_host_backed_pages_release_in_write_completion_order():
     """The pool reuses unpinned pages in the order their host writes completed."""
     manager = make_hisparse_kv_cache_manager(
         64, 32, enable_caching=True, num_device_groups=2
@@ -2145,11 +2147,11 @@ def test_hisparse_prefill_reads_host_once_it_fills_admission_window(
     assert (request.request_id in hot_manager.hot_buffer_requests) == reads_host
 
 
-def test_hisparse_preempted_prefill_resumes_from_durable_prefix():
+def test_hisparse_preempted_prefill_resumes_from_host_backed_prefix():
     """A prefill preempted mid-way must resume from the pages already on host.
 
     Host writes trail a chunked prefill by a chunk, and host pages were only
-    published once the whole computed prefix was durable. Each chunk moved
+    published once the whole computed prefix was host-backed. Each chunk moved
     that target past the finished writes, so nothing was published before the
     prefill ended: a prefill preempted each time it outgrew the GPU pool
     recomputed from the start forever.
@@ -4954,25 +4956,21 @@ def test_lookahead_checkpoint_has_available_hash(
         assert manager.allocate_slots(request, expected_boundary) is not None
         request.num_computed_tokens = expected_boundary
         manager.new_step_starts()
-    assert manager.allocate_slots(request, len(tokens) - request.num_computed_tokens)
+    new_blocks = manager.allocate_slots(
+        request, len(tokens) - request.num_computed_tokens
+    )
+    assert new_blocks is not None
     checkpoint_hash = request.block_hashes[expected_boundary // 64 - 1]
     blocks = manager.block_pool.get_cached_block(checkpoint_hash, [1])
     assert blocks is not None
     assert blocks[0].block_hash_num_tokens == expected_boundary
     if checkpoint_blocks:
-        offsets, cols = compute_mamba_prefill_checkpoints(
-            [prompt_len],
-            [prompt_len],
-            hash_block_size=64,
-            mamba_block_size=512,
-            checkpoint_alignment=64,
-            cache_hit_alignment_tokens=64,
-            num_hash_lookahead_tokens=lookahead,
-        )
-        assert offsets == [expected_boundary]
-        assert (
-            blocks[0].block_id == manager.get_block_ids(request.request_id)[1][cols[0]]
-        )
+        ckpts, retained = manager.take_mamba_prefill_checkpoints()
+        assert ckpts == {
+            1: {request.request_id: (expected_boundary, blocks[0].block_id)}
+        }
+        assert blocks[0].block_id not in manager.get_block_ids(request.request_id)[1]
+        manager.block_pool.free_blocks(retained)
 
     request.num_computed_tokens = len(tokens)
     manager.free(request)
@@ -5565,7 +5563,7 @@ def test_zero_retention_is_ignored_for_full_attention():
 
 def test_positive_retention_rejects_full_attention():
     kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
-    with pytest.raises(ValueError, match="no sliding-window or Mamba"):
+    with pytest.raises(ValueError, match="no sliding-window"):
         make_kv_cache_manager(
             kv_cache_config,
             max_model_len=8192,
@@ -5573,6 +5571,41 @@ def test_positive_retention_rejects_full_attention():
             hash_block_size=16,
             retention_interval=16,
         )
+
+
+@pytest.mark.parametrize(
+    "group_types",
+    [
+        ["mamba"],
+        ["full", "mamba"],
+        ["full", "sliding_window", "mamba"],
+    ],
+    ids=["pure-mamba", "full-mamba", "full-swa-mamba"],
+)
+@pytest.mark.parametrize("retention_interval", [None, 0, 16, 64, -16])
+def test_mamba_retention_interval_only_allows_zero_or_none(
+    group_types, retention_interval
+):
+    """Mamba and hybrid Mamba models only allow 0 or None retention_interval."""
+    kv_cache_config = _make_hybrid_kv_cache_config(16, 100, group_types)
+    if retention_interval in (0, None):
+        manager = make_kv_cache_manager(
+            kv_cache_config,
+            max_model_len=8192,
+            enable_caching=True,
+            hash_block_size=16,
+            retention_interval=retention_interval,
+        )
+        assert manager.coordinator.retention_interval == retention_interval
+    else:
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            make_kv_cache_manager(
+                kv_cache_config,
+                max_model_len=8192,
+                enable_caching=True,
+                hash_block_size=16,
+                retention_interval=retention_interval,
+            )
 
 
 def test_hybrid_local_kv_retention_interval_survives_recycling():
@@ -6588,13 +6621,12 @@ def test_mamba_reachable_block_mask_sparsifies_retention():
 
     # Dense retention (None) -> no mask, every block cached.
     assert retained(None) is None
-    # interval == block_size -> every block is a boundary -> stays dense.
-    assert retained(block_size) is None
-    # interval 64 = 4 blocks: segment tails at i%4==3 -> {3,7,11,15}; latest
-    # replay boundary 240//16 - 1 = 14. Sparse subset of the 16 blocks.
-    assert retained(64) == {3, 7, 11, 14, 15}
     # interval 0 -> only the latest replay boundary (block 14).
     assert retained(0) == {14}
+    # Any non-zero interval is rejected for Mamba.
+    for invalid in (block_size, 64, -block_size):
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            retained(invalid)
 
 
 def test_mamba_reachable_block_mask_pins_shared_prefix():
@@ -6632,8 +6664,6 @@ def test_mamba_reachable_block_mask_pins_shared_prefix():
     assert retained(0, 96) == {5, 14}
     # A non-aligned boundary floors to the enclosing aligned boundary.
     assert retained(0, 100) == {5, 14}
-    # Coexists with segment tails (interval 64 -> {3,7,11,15} + replay 14).
-    assert retained(64, 96) == {3, 5, 7, 11, 14, 15}
     # Dense retention ignores the hint (nothing to sparsify).
     assert retained(None, 96) is None
     # Out-of-range boundary is a no-op (only replay 14 remains).
@@ -6931,9 +6961,10 @@ def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
-    """A resumed prefill over [0, 95) runs in one pass and exports its checkpoint
-    at 80 into the Mamba block ending at 64. That block must not be cached on
-    free as the decode state at 64, also after later steps were scheduled."""
+    """A resumed prefill over [0, 95) runs in one pass with prompt=50. Under
+    retention_interval=0, neither the skipped block-0 end (64) nor the
+    transient resumed position (80) may be cached; only the reusable prompt
+    replay checkpoint (48) is exported into a detached block."""
     hash_block_size, mamba_block_size = 16, 64
     kv_cache_config = _make_hybrid_kv_cache_config(
         hash_block_size, 100, ["full", "mamba"]
@@ -6982,10 +7013,13 @@ def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_schedulin
     manager.free(req)
 
     # The state at 64 was never computed and the one at 80 is transient, so
-    # nothing here is reusable for the Mamba group.
+    # neither is cached; only the reusable prompt replay checkpoint at 48 is
+    # exported into a detached block.
+    assert manager.block_pool.get_cached_block(req.block_hashes[3], [1]) is None
+    assert manager.block_pool.get_cached_block(req.block_hashes[4], [1]) is None
     probe = make_request("probe", req.all_token_ids[:96], hash_block_size, sha256)
     _, num_hit_tokens, _ = manager.get_computed_blocks(probe)
-    assert num_hit_tokens == 0
+    assert num_hit_tokens == 48
 
 
 @pytest.mark.skip_global_cleanup
@@ -7171,52 +7205,17 @@ def test_mamba_reachable_block_mask_ignores_dcp():
             alignment_tokens=64,
             block_size=spec.spec.block_size,
             manager_config=spec.manager_config,
-            retention_interval=64,  # sparse: one state per 64-token segment
+            retention_interval=0,
             reachable_boundaries=(255,),
             dcp_world_size=dcp_world_size,
         )
         return None if m is None else {i for i, v in enumerate(m) if v}
 
-    # block_size stays 16 regardless of DCP: per_segment = 64 // 16 = 4.
+    # block_size stays 16 regardless of DCP: boundary 192 -> block 11.
     mask_no_dcp = get_mask(dcp_world_size=1)
-    mask_with_dcp = get_mask(dcp_world_size=2)
-
-    assert mask_no_dcp is not None
-    assert mask_with_dcp is not None
-    assert mask_no_dcp == mask_with_dcp, "DCP must not change Mamba retention"
-
-
-def test_mamba_reachable_block_mask_large_dcp_stays_sparse():
-    """A large DCP world size must not scale the Mamba block size, so it can
-    never collapse sparse retention into dense caching."""
-    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-
-    spec = _mamba_layer(
-        block_size=8,
-        shapes=(1, 1),
-        dtypes=(torch.float32,),
-        enable_prefix_caching=True,
-    )
-
-    def get_mask(dcp_world_size):
-        return MambaManager.reachable_block_mask(
-            start_block=0,
-            end_block=16,
-            alignment_tokens=64,
-            block_size=spec.spec.block_size,
-            manager_config=spec.manager_config,
-            retention_interval=64,
-            reachable_boundaries=(255,),
-            dcp_world_size=dcp_world_size,
-        )
-
-    # block_size stays 8 regardless of DCP: per_segment = 64 // 8 = 8, sparse.
-    mask_no_dcp = get_mask(dcp_world_size=1)
-    mask_large_dcp = get_mask(dcp_world_size=16)
-
-    assert mask_no_dcp is not None, "Sparse retention expected"
-    assert mask_large_dcp is not None, "Large DCP must not force dense caching"
-    assert mask_no_dcp == mask_large_dcp, "DCP must not change Mamba retention"
+    assert mask_no_dcp == {11}
+    assert get_mask(dcp_world_size=2) == mask_no_dcp
+    assert get_mask(dcp_world_size=16) == mask_no_dcp
 
 
 def test_swa_shared_prefix_reuse_under_zero_retention():
@@ -7636,3 +7635,101 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+
+
+@pytest.mark.parametrize(
+    (
+        "num_local_tokens",
+        "num_external_tokens",
+        "num_new_tokens",
+        "num_speculative_blocks",
+        "prefill_checkpoint",
+        "evictable_hit",
+    ),
+    [
+        (0, 64, 96, 0, False, False),
+        (0, 64, 96, 2, False, False),
+        (0, 64, 96, 0, True, False),
+        (0, 64, 1, 0, False, False),
+        (0, 60, 100, 0, False, False),
+        (0, 70, 2, 2, False, False),
+        (32, 48, 64, 0, False, False),
+        (32, 48, 64, 2, True, True),
+        (32, 17, 7, 0, False, True),
+        (32, 17, 7, 2, False, False),
+    ],
+)
+def test_mamba_sync_external_hit_fits_its_prediction(
+    num_local_tokens,
+    num_external_tokens,
+    num_new_tokens,
+    num_speculative_blocks,
+    prefill_checkpoint,
+    evictable_hit,
+):
+    """A same-step external hit on a hybrid model takes exactly the blocks
+    that the free-block check reserved for it."""
+    block_size = 16
+    num_blocks = 64
+    config = make_kv_cache_config_hybrid_model(
+        block_size, num_blocks, 0, second_spec_type="mamba"
+    )
+    changes = {"num_speculative_blocks": num_speculative_blocks}
+    if prefill_checkpoint:
+        changes["num_prefill_checkpoint_blocks"] = 1
+        changes["prefill_checkpoint_alignment"] = block_size
+    for group_index in (1, 2):
+        _replace_group(config, group_index, **changes)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    tokens = list(range(12 * block_size))
+    if num_local_tokens:
+        # Leave a local hit: a Mamba state is kept where a chunk ends.
+        warm = make_request(
+            "warm", tokens[:num_local_tokens] + [9999] * 3, block_size, sha256
+        )
+        for n in (num_local_tokens, 3):
+            assert manager.allocate_slots(warm, n) is not None
+            warm.num_computed_tokens += n
+        for group in manager.coordinator.single_type_managers:
+            if isinstance(group, MambaManager):
+                group.cached_blocks_this_step.clear()
+        if evictable_hit:
+            # No request holds the hit blocks, so taking them costs free blocks.
+            warm.status = RequestStatus.FINISHED_STOPPED
+            manager.free(warm)
+
+    req = make_request("req", tokens, block_size, sha256)
+    computed_blocks, num_computed_tokens = manager.get_computed_blocks(req)[:2]
+    assert num_computed_tokens == num_local_tokens
+
+    # Predict exactly as `allocate_slots` does, then pin the pool to it.
+    predicted = manager.coordinator.get_num_blocks_to_allocate(
+        request_id=req.request_id,
+        num_tokens=num_local_tokens + num_external_tokens + num_new_tokens,
+        new_computed_blocks=computed_blocks.blocks,
+        num_encoder_tokens=0,
+        total_computed_tokens=num_local_tokens + num_external_tokens,
+        num_local_computed_tokens=num_local_tokens,
+        num_tokens_main_model=num_local_tokens + num_external_tokens + num_new_tokens,
+        prefill_end=req.num_prompt_tokens,
+        num_prompt_tokens=req.num_prompt_tokens,
+    )
+    pool = manager.block_pool
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - predicted)
+
+    blocks = manager.allocate_slots(
+        req,
+        num_new_tokens,
+        num_new_computed_tokens=num_local_tokens,
+        new_computed_blocks=computed_blocks,
+        num_external_computed_tokens=num_external_tokens,
+    )
+    assert blocks is not None
+    # The prediction is exact: everything reserved was taken.
+    assert pool.get_num_free_blocks() == 0
+    pool.free_blocks(filler)

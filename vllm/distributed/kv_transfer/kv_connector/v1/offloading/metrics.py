@@ -604,7 +604,9 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
             type_str = metric_types.get(key)
             if type_str is None:
                 raise AssertionError(f"Unknown offloading stats key: {key}")
-            assert key in self._offloading_metric_defs
+            if key not in self._offloading_metric_defs:
+                logger.warning_once("Skipping unregistered KV offload metric %r.", key)
+                continue
             for labelvalues, value in label_value_map.items():
                 if type_str == _MetricType.COUNTER:
                     assert isinstance(value, int | float)

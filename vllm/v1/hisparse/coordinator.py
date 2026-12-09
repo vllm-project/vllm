@@ -42,7 +42,7 @@ class _PendingPublication:
     num_pages: int
     retention_interval: int | None
     replay_boundaries: Sequence[int]
-    leased_host_blocks: list[KVCacheBlock] | None = None
+    deferred_free_host_blocks: list[KVCacheBlock] | None = None
     num_cached_blocks: int = 0
 
 
@@ -50,20 +50,20 @@ class _PendingPublication:
 class _HiSparseRequestState:
     """Residency bookkeeping for one request.
 
-    A device page moves through three states: not yet durable (only the GPU
-    copy exists), durable (`durable_pages`: its host copy is complete) and
-    released (`released_pages`: durable, and its allocation reference was
-    released so the pool may evict it). `pinned_durable_pages` tracks durable
-    pages still holding their reference, which only happens before the request
-    can read from host.
+    A device page moves through three states: not yet host-backed (only the
+    GPU copy exists), host-backed (`host_backed_pages`: its host copy is
+    complete) and released (`released_pages`: host-backed, and its allocation
+    reference was released so the pool may evict it).
+    `pinned_host_backed_pages` tracks host-backed pages still holding their
+    reference, which only happens before the request can read from host.
     """
 
-    durable_pages: set[int] = field(default_factory=set)
-    num_durable_prefix_pages: int = 0
+    host_backed_pages: set[int] = field(default_factory=set)
+    num_host_backed_prefix_pages: int = 0
     in_flight_transfers: dict[int, int] = field(default_factory=dict)
     pending_publication: _PendingPublication | None = None
     gpu_copies_recorded_up_to: int = 0
-    pinned_durable_pages: set[int] = field(default_factory=set)
+    pinned_host_backed_pages: set[int] = field(default_factory=set)
     released_pages: set[int] = field(default_factory=set)
     # Prefix pages whose GPU copies are revived after the admitting allocation.
     pages_to_revive: int = 0
@@ -89,8 +89,8 @@ class _PendingTransfer:
 class HiSparseCoordinator:
     """Own HiSparse host allocation, publication, page transfers, and GPU residency.
 
-    Device pages are a write-back cache of the host tier. Once a page's
-    host copy is durable and its request can read from host (it has, or has
+    Device pages are a write-back cache of the host tier. Once a page is
+    host-backed and its request can read from host (it has, or has
     asked for, a hot buffer), the page's allocation reference is released with
     `BlockPool.unpin_blocks`: the block keeps being read, but the pool counts
     it as free and may hand it out, at which point the request stops reading it.
@@ -221,9 +221,9 @@ class HiSparseCoordinator:
         if num_host_pages == 0:
             return
         state = self._get_request_state(request_id)
-        state.durable_pages.update(range(num_host_pages))
-        state.num_durable_prefix_pages = max(
-            num_host_pages, state.num_durable_prefix_pages
+        state.host_backed_pages.update(range(num_host_pages))
+        state.num_host_backed_prefix_pages = max(
+            num_host_pages, state.num_host_backed_prefix_pages
         )
         # Reviving pins copies out of the free pool, so it must wait until the
         # allocation admission counted on has run (see update_residency).
@@ -300,7 +300,7 @@ class HiSparseCoordinator:
                 request_id, page_indices, column
             ):
                 revived.append(block)
-                state.pinned_durable_pages.add(page_idx)
+                state.pinned_host_backed_pages.add(page_idx)
                 if page_idx < state.synced_pages:
                     state.stale_pages.add(page_idx)
         self.gpu_pool.touch(revived)
@@ -407,14 +407,14 @@ class HiSparseCoordinator:
         state: _HiSparseRequestState,
         page_indices: Iterable[int],
     ) -> Iterator[tuple[int, tuple[KVCacheBlock, ...]]]:
-        """Select complete, durable pages outside the active tail."""
+        """Select complete, host-backed pages outside the active tail."""
         num_releasable = self._num_device_pages(request_id) - ACTIVE_TAIL_PAGES
         pages = [
             page_idx
             for page_idx in page_indices
             if page_idx < num_releasable
             and page_idx not in state.in_flight_transfers
-            and page_idx in state.durable_pages
+            and page_idx in state.host_backed_pages
         ]
         if not pages:
             return
@@ -454,18 +454,18 @@ class HiSparseCoordinator:
             released_pages.append(page_idx)
             released.extend(blocks)
         if released:
-            state.pinned_durable_pages.difference_update(released_pages)
+            state.pinned_host_backed_pages.difference_update(released_pages)
             state.released_pages.update(released_pages)
             self.gpu_pool.unpin_blocks(released, self._eviction_watcher)
 
-    def _release_durable_pages(
+    def _release_host_backed_pages(
         self, request_id: str, state: _HiSparseRequestState
     ) -> None:
         # Tail first, so a prefix loses its tail pages before its head.
-        if not state.pinned_durable_pages:
+        if not state.pinned_host_backed_pages:
             return
         self._release_pages(
-            request_id, state, sorted(state.pinned_durable_pages, reverse=True)
+            request_id, state, sorted(state.pinned_host_backed_pages, reverse=True)
         )
 
     def _on_block_evicted(self, block: KVCacheBlock) -> None:
@@ -502,14 +502,14 @@ class HiSparseCoordinator:
             hot_manager.request_hot_buffer(request_id)
 
     def get_num_releasable_blocks(self, request_id: str) -> int:
-        """Durable device blocks a hot-first allocation can release immediately."""
+        """Host-backed device blocks a hot-first allocation can release now."""
         state = self.request_states.get(request_id)
         if state is None:
             return 0
         return sum(
             block.ref_cnt == 1
             for _, blocks in self._iter_releasable_pages(
-                request_id, state, state.pinned_durable_pages
+                request_id, state, state.pinned_host_backed_pages
             )
             for block in blocks
         )
@@ -541,8 +541,8 @@ class HiSparseCoordinator:
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
 
-        A request that can read from host releases every durable sealed page to
-        the pool. One that cannot keeps its pages pinned until the shared pool
+        A request that can read from host releases every host-backed sealed
+        page to the pool. One that cannot keeps its pages pinned until the shared pool
         runs low, or until it holds the device pages admission reserved for
         it, then asks for a hot buffer. Pages remain pinned until that buffer is
         allocated on a subsequent scheduling pass.
@@ -560,7 +560,7 @@ class HiSparseCoordinator:
             for manager in self.hot_managers:
                 manager.request_hot_buffer(request_id)
             return
-        self._release_durable_pages(request_id, state)
+        self._release_host_backed_pages(request_id, state)
 
     # ------------------------------------------------------------------
     # Host publication and page transfers
@@ -593,19 +593,19 @@ class HiSparseCoordinator:
         )
         state = self._get_request_state(request_id)
         budget = max(self.max_transfers_per_step - len(self.transfers_to_send), 0)
-        first_page = max(state.num_durable_prefix_pages, importing_pages)
+        first_page = max(state.num_host_backed_prefix_pages, importing_pages)
         if budget > 0 and first_page < num_pages:
             self._plan_page_transfers(
                 request_id,
                 (
                     page_idx
                     for page_idx in range(first_page, num_pages)
-                    if page_idx not in state.durable_pages
+                    if page_idx not in state.host_backed_pages
                 ),
                 budget,
             )
 
-    def publish_when_durable(
+    def publish_when_host_backed(
         self,
         request: Request,
         num_computed_tokens: int,
@@ -613,7 +613,7 @@ class HiSparseCoordinator:
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
-        """Publish host hashes of the pages that are already durable."""
+        """Publish host hashes of the pages that are already host-backed."""
         manager = self.host_manager
         if manager is None:
             return
@@ -630,10 +630,10 @@ class HiSparseCoordinator:
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
-        self._publish_if_durable(request_id)
+        self._publish_if_host_backed(request_id)
 
-    def _publish_if_durable(self, request_id: str) -> None:
-        """Publish the durable prefix of the pending publication.
+    def _publish_if_host_backed(self, request_id: str) -> None:
+        """Publish the host-backed prefix of the pending publication.
 
         Host writes trail a long prefill by about a chunk, so waiting for the
         whole computed prefix would publish nothing until the prefill ends, and
@@ -648,7 +648,7 @@ class HiSparseCoordinator:
         assert self.host_manager is not None
         num_tokens = min(
             publication.num_computed_tokens,
-            state.num_durable_prefix_pages * self.host_manager.block_size,
+            state.num_host_backed_prefix_pages * self.host_manager.block_size,
         )
         self.host_manager.publish_blocks(
             publication.request,
@@ -657,7 +657,7 @@ class HiSparseCoordinator:
             replay_boundaries=publication.replay_boundaries,
         )
         self._record_gpu_copies(request_id, num_tokens)
-        if state.num_durable_prefix_pages >= publication.num_pages:
+        if state.num_host_backed_prefix_pages >= publication.num_pages:
             state.pending_publication = None
 
     def record_pending_host_import(self, request_id: str, num_tokens: int) -> None:
@@ -712,8 +712,8 @@ class HiSparseCoordinator:
         block_size = self.device_managers[0].block_size
         num_pages = num_computed_tokens // block_size
         state = self._get_request_state(request_id)
-        state.durable_pages = set(range(num_pages))
-        state.num_durable_prefix_pages = num_pages
+        state.host_backed_pages = set(range(num_pages))
+        state.num_host_backed_prefix_pages = num_pages
         if not restore:
             # Skip these pages when indexing GPU copies: their landing blocks
             # were never filled.
@@ -729,7 +729,7 @@ class HiSparseCoordinator:
             self._plan_page_transfers(
                 request_id, pages, budget=len(pages), is_restore=True
             )
-        self._publish_if_durable(request_id)
+        self._publish_if_host_backed(request_id)
 
     def _promote_imported_pages(self, request_id: str, num_pages: int) -> list[int]:
         """Back an import's first `num_pages` host pages with new GPU pages.
@@ -737,7 +737,7 @@ class HiSparseCoordinator:
         Imports land in the host tier. While the GPU pool has room above the
         read-from-host watermark, the imported pages are restored into device
         pages too, so decode reads them like a locally computed prefix. They are
-        durable GPU copies of host pages: the residency policy releases them.
+        host-backed GPU copies of host pages: the residency policy releases them.
 
         Promotion takes only blocks that hold no cached prefix: a host prefix
         hit also needs its prefix-cached indexer blocks, and a promoted page
@@ -803,8 +803,8 @@ class HiSparseCoordinator:
             and page_idx not in state.in_flight_transfers
             and not host_blocks[page_idx].is_null
         )
-        leased_host_blocks: list[KVCacheBlock] = []
-        leased_blocks: list[KVCacheBlock] = []
+        deferred_free_host_blocks: list[KVCacheBlock] = []
+        deferred_free_blocks: list[KVCacheBlock] = []
         while budget > 0 and (pages := list(itertools.islice(candidates, budget))):
             columns = [
                 manager.get_residency_pages(request_id, pages)
@@ -815,8 +815,8 @@ class HiSparseCoordinator:
                     continue
                 host_block = host_blocks[page_idx]
                 budget -= 1
-                leased_host_blocks.append(host_block)
-                leased_blocks.extend(blocks)
+                deferred_free_host_blocks.append(host_block)
+                deferred_free_blocks.extend(blocks)
                 transfer_id = self.next_transfer_id
                 self.next_transfer_id += 1
                 plan = HiSparsePageTransfer(
@@ -835,9 +835,9 @@ class HiSparseCoordinator:
                 )
                 state.in_flight_transfers[page_idx] = transfer_id
                 self.transfers_to_send.append(plan)
-        if leased_blocks:
-            self.host_manager.block_pool.touch(leased_host_blocks)
-            self.gpu_pool.touch(leased_blocks)
+        if deferred_free_blocks:
+            self.host_manager.block_pool.touch(deferred_free_host_blocks)
+            self.gpu_pool.touch(deferred_free_blocks)
 
     # ------------------------------------------------------------------
     # Worker-facing views
@@ -1034,55 +1034,57 @@ class HiSparseCoordinator:
             and pending.worker_completions >= pending.expected_worker_completions
         ]
         completed_request_ids: dict[str, None] = {}
-        durable_runs: list[tuple[str, list[int]]] = []
+        host_backed_runs: list[tuple[str, list[int]]] = []
         for pending in completed:
             self.pending_transfers.pop(pending.transfer_id, None)
             request_id, page_idx = pending.page
             pending.request_state.in_flight_transfers.pop(page_idx, None)
             if self.request_states.get(request_id) is pending.request_state:
                 if not pending.is_restore:
-                    pending.request_state.durable_pages.add(page_idx)
+                    pending.request_state.host_backed_pages.add(page_idx)
                 completed_request_ids[request_id] = None
-                if page_idx in pending.request_state.durable_pages:
-                    pending.request_state.pinned_durable_pages.add(page_idx)
-                    if durable_runs and durable_runs[-1][0] == request_id:
-                        durable_runs[-1][1].append(page_idx)
+                if page_idx in pending.request_state.host_backed_pages:
+                    pending.request_state.pinned_host_backed_pages.add(page_idx)
+                    if host_backed_runs and host_backed_runs[-1][0] == request_id:
+                        host_backed_runs[-1][1].append(page_idx)
                     else:
-                        durable_runs.append((request_id, [page_idx]))
+                        host_backed_runs.append((request_id, [page_idx]))
                     if pending.is_restore:
                         self._record_gpu_copy(request_id, page_idx, pending.host_block)
             elif pending.request_state.pending_publication is not None:
                 if not pending.is_restore:
-                    pending.request_state.durable_pages.add(page_idx)
+                    pending.request_state.host_backed_pages.add(page_idx)
                 self._publish_finished_prefix(pending.request_state)
             assert self.host_manager is not None
             self.host_manager.block_pool.free_blocks([pending.host_block])
-        for request_id, pages in durable_runs:
+        for request_id, pages in host_backed_runs:
             if self._can_read_from_host(request_id):
                 self._release_pages(request_id, self.request_states[request_id], pages)
         for request_id in completed_request_ids:
             state = self.request_states[request_id]
-            while state.num_durable_prefix_pages in state.durable_pages:
-                state.num_durable_prefix_pages += 1
-            self._publish_if_durable(request_id)
+            while state.num_host_backed_prefix_pages in state.host_backed_pages:
+                state.num_host_backed_prefix_pages += 1
+            self._publish_if_host_backed(request_id)
 
     def _publish_finished_prefix(self, state: _HiSparseRequestState) -> None:
         publication = state.pending_publication
         if publication is None or state.in_flight_transfers:
             return
-        blocks = publication.leased_host_blocks
+        blocks = publication.deferred_free_host_blocks
         if blocks is None:
             return
         assert self.host_manager is not None
-        while state.num_durable_prefix_pages in state.durable_pages:
-            state.num_durable_prefix_pages += 1
+        while state.num_host_backed_prefix_pages in state.host_backed_pages:
+            state.num_host_backed_prefix_pages += 1
         # The host group uses full-attention retention. Only sealed pages with
         # completed copies can outlive the request, including on cancellation.
         self.host_manager.block_pool.cache_full_blocks(
             request=publication.request,
             blocks=blocks,
             num_cached_blocks=publication.num_cached_blocks,
-            num_full_blocks=min(state.num_durable_prefix_pages, publication.num_pages),
+            num_full_blocks=min(
+                state.num_host_backed_prefix_pages, publication.num_pages
+            ),
             block_size=self.host_manager.block_size,
             kv_cache_group_id=self.host_manager.kv_cache_group_id,
         )
@@ -1090,7 +1092,7 @@ class HiSparseCoordinator:
         state.pending_publication = None
 
     def free(self, request_id: str) -> None:
-        """Detach the request; its durable pages stay readable GPU copies."""
+        """Detach the request; its host-backed pages stay readable GPU copies."""
         self._on_device_requests.discard(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
@@ -1105,7 +1107,7 @@ class HiSparseCoordinator:
             and state.in_flight_transfers
         ):
             assert self.host_manager is not None
-            publication.leased_host_blocks = self.host_manager.req_to_blocks[
+            publication.deferred_free_host_blocks = self.host_manager.req_to_blocks[
                 request_id
             ][: publication.num_pages]
             publication.num_cached_blocks = self.host_manager.num_cached_block.get(
@@ -1113,7 +1115,7 @@ class HiSparseCoordinator:
             )
             # Completed pages need leases too: another allocation may evict
             # them before the remaining copies finish and the prefix publishes.
-            self.host_manager.block_pool.touch(publication.leased_host_blocks)
+            self.host_manager.block_pool.touch(publication.deferred_free_host_blocks)
         else:
             # Preemption can cancel a scheduled forward after its write-backs were
             # planned, so its copies do not prove that the KV was computed.
@@ -1135,7 +1137,7 @@ class HiSparseCoordinator:
                         block.block_id, (request_id, page_idx)
                     )
                 elif (
-                    page_idx in state.durable_pages
+                    page_idx in state.host_backed_pages
                     and page_idx not in state.in_flight_transfers
                 ):
                     released.append(block)
