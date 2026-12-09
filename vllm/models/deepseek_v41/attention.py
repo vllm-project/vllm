@@ -359,6 +359,37 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """
         raise NotImplementedError
 
+    def _configure_kv_cache_format(self, cache_config: CacheConfig) -> None:
+        # Resolve the kv-cache dtype from this backend's block format. The same
+        # resolution drives the SWA cache tensor dtype below.
+        self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_dsv4_kv_cache_dtype(
+            self._uses_fp8_ds_mla_layout(),
+            cache_config.cache_dtype,
+            cache_config,
+            self.packed_kv_cache_dtype,
+        )
+        self.kv_mxfp8 = _use_v41_mxfp8_kv_record() or (
+            self.supports_sm90_compact_cache
+            and current_platform.is_device_capability_family(90)
+            and self.kv_cache_dtype == "nvfp4_ds_mla"
+        )
+        self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
+        # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
+        # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
+        self.compressed_bytes_per_token = (
+            288 if self.kv_cache_dtype == "nvfp4_ds_mla" else self.swa_bytes_per_token
+        )
+        # One alignment for every page in the block: the block stride is their
+        # sum. V4 needs its 576 B TMA stride; V4.1's is on the SWA block
+        # stride, and 512 is free (its pages are already 512 B multiples).
+        self.kv_page_alignment = 512 if self.kv_mxfp8 else 576
+        if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
+            raise ValueError(
+                "nvfp4_ds_mla needs the V4.1 528/288 KV records, which are only "
+                "supported on SM100, SM80, and the SM90 Hopper compact path "
+                "(without PCP)."
+            )
+
     def _uses_fp8_ds_mla_layout(self) -> bool:
         """Return whether this instance stores fp8 KV in fp8_ds_mla layout."""
         return self.use_fp8_ds_mla_layout
@@ -605,35 +636,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         self.max_model_len = vllm_config.model_config.max_model_len
 
-        # Resolve the kv-cache dtype from this backend's block format. The same
-        # resolution drives the SWA cache tensor dtype below.
-        self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_dsv4_kv_cache_dtype(
-            self._uses_fp8_ds_mla_layout(),
-            cache_config.cache_dtype,
-            cache_config,
-            self.packed_kv_cache_dtype,
-        )
-        self.kv_mxfp8 = _use_v41_mxfp8_kv_record() or (
-            self.supports_sm90_compact_cache
-            and current_platform.is_device_capability_family(90)
-            and self.kv_cache_dtype == "nvfp4_ds_mla"
-        )
-        self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
-        # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
-        # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
-        self.compressed_bytes_per_token = (
-            288 if self.kv_cache_dtype == "nvfp4_ds_mla" else self.swa_bytes_per_token
-        )
-        # One alignment for every page in the block: the block stride is their
-        # sum. V4 needs its 576 B TMA stride; V4.1's is on the SWA block
-        # stride, and 512 is free (its pages are already 512 B multiples).
-        self.kv_page_alignment = 512 if self.kv_mxfp8 else 576
-        if self.kv_cache_dtype == "nvfp4_ds_mla" and not self.kv_mxfp8:
-            raise ValueError(
-                "nvfp4_ds_mla needs the V4.1 528/288 KV records, which are only "
-                "supported on SM100, SM80, and the SM90 Hopper compact path "
-                "(without PCP)."
-            )
+        self._configure_kv_cache_format(cache_config)
 
         swa_bounded_replay = cache_config.swa_bounded_replay
         if (
