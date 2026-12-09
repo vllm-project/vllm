@@ -1005,17 +1005,17 @@ def select_deepseek_v4_mxfp4_moe_backend(
     Falls back through BF16 and other backends.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
+    # TODO: migrate to oracle base method.
+    source = Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
+    if source is not None:
+        return source
+
     if config.use_mxfp4_w4a4_dsv4 or (
         config.activation == MoEActivation.SITU and current_platform.is_rocm()
     ):
         return select_mxfp4_moe_backend(
             config, activation_key=config.qat_activation_key
         )
-
-    # TODO: migrate to oracle base method.
-    source = Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
-    if source is not None:
-        return source
 
     activation_format = config.activation_format
 

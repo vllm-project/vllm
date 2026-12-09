@@ -23,7 +23,6 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     _backend_activation_key,
-    _user_moe_activation_override_is_set,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -186,13 +185,8 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
             else _backend_activation_key(self.mxfp4_backend)
         )
-        inherits_backend_default = (
-            self.activation_quant_key is None
-            and not _user_moe_activation_override_is_set()
-        )
         if (
-            not inherits_backend_default
-            and self.activation_quant_key != kMxfp4Dynamic
+            self.activation_quant_key != kMxfp4Dynamic
             and self.activation_quant_key != backend_key
         ):
             raise NotImplementedError(

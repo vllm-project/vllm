@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     select_mxfp4_moe_backend,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4MoEMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineMoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
@@ -152,7 +153,7 @@ def mxfp4_oracle_config():
     [
         ("w4a4", "AITER_MXFP4_MXFP4"),
         ("fixed-mxfp8", "AITER_MXFP4_MXFP8"),
-        ("online-gpt-oss", "AITER_MXFP4_A_MIXED_MXFP8"),
+        ("gpt-oss-default", "AITER_MXFP4_A_MIXED_MXFP8"),
         ("situv2", "AITER_MXFP4_MXFP4"),
         ("separated-a4w4", "AITER_MXFP4_MXFP4"),
     ],
@@ -166,9 +167,9 @@ def test_mxfp4_dispatches_to_aiter(
     case,
     expected_backend,
 ):
-    """Online MXFP4 selects the AITER variant for the activation and layout."""
+    """MXFP4 selects the AITER variant for the activation and layout."""
     config = _make_w4a4_moe_config(moe_backend=requested_backend)
-    if case == "online-gpt-oss":
+    if case == "gpt-oss-default":
         GptOssConfig(architectures=["GptOssForCausalLM"]).save_pretrained(tmp_path)
         default_vllm_config.model_config = ModelConfig(
             model=str(tmp_path), skip_tokenizer_init=True
@@ -181,13 +182,11 @@ def test_mxfp4_dispatches_to_aiter(
     elif case == "separated-a4w4":
         config.use_mxfp4_w4a4_dsv4 = True
 
-    # Online `None` is an explicit BF16 request, so the fixed-MXFP8 case asks for it.
-    activation_key = {
-        "w4a4": kMxfp4Dynamic,
-        "situv2": kMxfp4Dynamic,
-        "fixed-mxfp8": kMxfp8Dynamic,
-    }.get(case)
-    method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=activation_key)
+    if case == "gpt-oss-default":
+        method = GptOssMxfp4MoEMethod(config)
+    else:
+        activation_key = kMxfp8Dynamic if case == "fixed-mxfp8" else kMxfp4Dynamic
+        method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=activation_key)
     assert method.mxfp4_backend == Mxfp4MoeBackend[expected_backend]
     assert method.experts_cls is not None
 
