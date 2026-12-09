@@ -80,6 +80,32 @@ def test_tracks_bf16_head_through_logits_processor(
 
 
 @requires_cuda
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="a ROCm model")
+def test_dsv41_target_logits_run_on_the_draft_fp8_copy(
+    default_vllm_config, dist_init, monkeypatch
+):
+    from vllm.models.deepseek_v41.amd.model import DeepseekV41LLMForCausalLM
+
+    target = object.__new__(DeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(target)
+    target.lm_head = _target_head(monkeypatch)
+    target.logits_processor = LogitsProcessor(VOCAB)
+    hidden = torch.randn(12, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    bf16 = target.logits_processor(target.lm_head, hidden)
+    assert torch.equal(target.compute_logits(hidden), bf16)
+
+    drafter = torch.nn.Module()
+    drafter.lm_head = quantized_lm_head_copy(target.lm_head, "fp8")
+    target.use_quantized_lm_head(drafter.lm_head)
+
+    fp8 = target.logits_processor(drafter.lm_head, hidden)
+    assert not torch.equal(fp8, bf16)
+    assert torch.equal(target.compute_logits(hidden), fp8)
+    assert torch.equal(target.compute_logits_local(hidden)[:, :VOCAB], fp8)
+    assert drafter.lm_head not in target.modules()
+
+
+@requires_cuda
 @pytest.mark.parametrize("quantization", ["fp8", NVFP4])
 def test_refresh_follows_target_update(
     default_vllm_config, dist_init, monkeypatch, quantization

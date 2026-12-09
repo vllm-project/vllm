@@ -1713,6 +1713,8 @@ class DeepseekV41LLMForCausalLM(
     # The MTP draft head is not LoRA-adapted.
     lora_skip_prefixes = ["mtp."]
 
+    quantized_lm_head: ParallelLMHead | None = None
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1775,23 +1777,26 @@ class DeepseekV41LLMForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def use_quantized_lm_head(self, head: ParallelLMHead) -> None:
+        object.__setattr__(self, "quantized_lm_head", head)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        head = self.quantized_lm_head or self.lm_head
         # amd_kernels route `lm_head` (gemm.bf16_gemm)
-        logits = akr_draft.lm_head_logits(
-            self.logits_processor, self.lm_head, hidden_states
-        )
+        logits = akr_draft.lm_head_logits(self.logits_processor, head, hidden_states)
         if logits is None:
-            logits = self.logits_processor(self.lm_head, hidden_states)
+            logits = self.logits_processor(head, hidden_states)
         return logits
 
     def compute_logits_local(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+        head = self.quantized_lm_head or self.lm_head
+        return self.logits_processor(head, hidden_states, skip_gather=True)
 
     @staticmethod
     def get_model_state_cls():

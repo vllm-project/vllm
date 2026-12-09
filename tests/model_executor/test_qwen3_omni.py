@@ -370,6 +370,7 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         kv_cache_dtype=None,
         draft_load_config=None,
         draft_lm_head_quantization=None,
+        target_lm_head_quantization=None,
         draft_enable_eplb=True,
         resolved_draft_num_redundant_experts=None,
     )
