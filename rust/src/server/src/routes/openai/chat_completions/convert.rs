@@ -132,7 +132,7 @@ pub(super) fn prepare_chat_request(
         &request.tool_choice,
         Some(ToolChoice::Object(ToolChoiceObject::Function { .. }))
     );
-    let return_activation_scores = request.return_activation_scores.unwrap_or(false);
+    let return_activation_scores = request.return_activation_scores;
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
     // behavior. Python's beam search computes none, so echo does not ask for them.
