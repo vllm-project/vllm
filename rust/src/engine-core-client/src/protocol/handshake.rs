@@ -169,6 +169,14 @@ pub struct EngineCoreReadyResponse {
     /// `None` from engines that predate the field.
     #[serde(default)]
     pub device_type: Option<String>,
+    /// The configured KV connectors (`KVTransferConfig.connector_names()`), a
+    /// `MultiConnector`'s children in its place.
+    #[serde(default)]
+    pub kv_connectors: Vec<String>,
+    /// Whether `--kv-cache-metrics` enables the sampled KV-cache residency
+    /// metrics.
+    #[serde(default)]
+    pub kv_cache_metrics: bool,
 }
 
 impl EngineCoreReadyResponse {
