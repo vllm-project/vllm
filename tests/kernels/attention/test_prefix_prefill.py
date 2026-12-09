@@ -438,7 +438,10 @@ def test_rocm_backend_sliding_window_includes_boundary_token(
     sliding_window: int | None, query_len: int
 ) -> None:
     """A window of W must include the current token and W - 1 preceding tokens."""
-    from vllm.v1.attention.backends.rocm_attn import RocmAttentionImpl
+    from vllm.v1.attention.backends.rocm_attn import (
+        RocmAttentionBackend,
+        RocmAttentionImpl,
+    )
     from vllm.v1.attention.ops.paged_attn import PagedAttention
 
     device, dtype = "cuda:0", torch.float16
@@ -451,7 +454,8 @@ def test_rocm_backend_sliding_window_includes_boundary_token(
     _, value_cache = PagedAttention.split_kv_cache(kv_cache, 1, head_size)
     value_cache[..., :seq_len] = value.permute(1, 2, 0)
     scale = torch.tensor(1.0, device=device)
-    metadata = SimpleNamespace(
+    backend = RocmAttentionBackend.__new__(RocmAttentionBackend)
+    vars(backend).update(
         num_actual_tokens=query_len,
         query_start_loc=torch.tensor([0, query_len], dtype=torch.int32, device=device),
         seq_lens=torch.tensor([seq_len], dtype=torch.int32, device=device),
@@ -470,13 +474,14 @@ def test_rocm_backend_sliding_window_includes_boundary_token(
         kv_cache_dtype="auto",
     )
     output = torch.empty_like(query)
-    impl.forward(
-        SimpleNamespace(_k_scale=scale, _v_scale=scale),
+    backend.forward(
+        SimpleNamespace(
+            _k_scale=scale, _v_scale=scale, kv_cache=kv_cache.transpose(0, 1)
+        ),
+        impl,
         query,
         key[-query_len:],
         value[-query_len:],
-        kv_cache.transpose(0, 1),
-        metadata,
         output,
     )
     mask = create_causal_attention_mask_for_sdpa(

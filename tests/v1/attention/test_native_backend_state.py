@@ -24,6 +24,8 @@ from tests.v1.attention.utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
+from vllm.v1.attention.backends.rocm_octave_attn import RocmOctaveAttentionBackend
 from vllm.v1.attention.backends.xpu_attn import XpuAttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -92,6 +94,23 @@ def test_flash_attn_prepare_assigns_the_same_state_on_every_path(
             common.rswa_prefix_lens = torch.zeros(
                 batch.batch_size, dtype=torch.int32, device=device
             )
+        return lambda: backend.prepare(common, for_cudagraph_capture=capture)
+
+    paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+    paths["capture"] = prepare(BATCHES["decode"], capture=True)
+    _check_prepare_paths(backend, paths)
+
+
+@pytest.mark.parametrize(
+    "backend_cls", [RocmAttentionBackend, RocmOctaveAttentionBackend]
+)
+def test_rocm_prepare_assigns_the_same_state_on_every_path(backend_cls):
+    vllm_config = create_vllm_config()
+    spec = create_standard_kv_cache_spec(vllm_config)
+    backend = backend_cls(spec, ["layer.0"], vllm_config, torch.device("cpu"))
+
+    def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
+        common = create_common_attn_metadata(batch, spec.block_size, "cpu")
         return lambda: backend.prepare(common, for_cudagraph_capture=capture)
 
     paths = {name: prepare(batch) for name, batch in BATCHES.items()}

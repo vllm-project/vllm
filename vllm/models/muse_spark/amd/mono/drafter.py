@@ -337,31 +337,31 @@ class DSparkDrafter:
         mode = context.cudagraph_runtime_mode
         if mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
             return f"cudagraph:{mode.name}"
-        metadata = context.attn_metadata
-        if not isinstance(metadata, dict) or not metadata:
+        attn_backends = context.attn_backends
+        if not isinstance(attn_backends, dict) or not attn_backends:
             return "attn-metadata"
         nreq = rows // QUERY_ROWS
         for name in self.layer_names:
-            # the layers' KV cache groups can differ: each its own metadata and slots
-            md: Any = metadata.get(name)
-            if md is None:
+            # the layers' KV cache groups can differ: each its own backend and slots
+            backend: Any = attn_backends.get(name)
+            if backend is None:
                 return "attn-metadata"
             _, _, kv_cache, slots = get_attention_context(name)
             reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads)
             if reason is not None:
                 return reason
             # uniform causal decodes of QUERY_ROWS rows (host counts of the metadata)
-            decode = getattr(md, "decode_metadata", None)
+            decode = getattr(backend, "decode_metadata", None)
             if (
-                getattr(md, "num_prefills", None) != 0
-                or getattr(md, "num_extends", None) != 0
+                getattr(backend, "num_prefills", None) != 0
+                or getattr(backend, "num_extends", None) != 0
                 or decode is None
                 or decode.max_query_len != QUERY_ROWS
-                or md.num_decodes != nreq
-                or not getattr(md, "causal", False)
+                or backend.num_decodes != nreq
+                or not getattr(backend, "causal", False)
             ):
                 return "not-uniform-causal"
-            bt, seq_lens = md.block_table, md.seq_lens
+            bt, seq_lens = backend.block_table, backend.seq_lens
             if (
                 bt.dtype != torch.int32
                 or bt.stride(-1) != 1

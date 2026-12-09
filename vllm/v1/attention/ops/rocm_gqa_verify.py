@@ -32,7 +32,7 @@ from vllm.logger import init_logger
 from vllm.utils.platform_utils import num_compute_units
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionMetadata
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
 logger = init_logger(__name__)
 
@@ -182,7 +182,7 @@ def fast_verify(
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
     output: torch.Tensor,
-    attn_metadata: "AiterFlashAttentionMetadata",
+    attn_state: "AiterFlashAttentionBackend",
     num_decodes: int,
     num_decode_tokens: int,
     decode_max_query_len: int,
@@ -202,7 +202,8 @@ def fast_verify(
         key_cache: `[num_blocks, 16 or 32, kv_heads, 64]` FP8 view of the K cache.
         value_cache: the same for V.
         output: `[tokens, heads, 64]` bf16, the decode rows are written.
-        attn_metadata: the backend's metadata (`seq_lens`, `block_table`).
+        attn_state: the backend instance holding the step (`seq_lens`,
+            `block_table`).
         num_decodes: number of decode requests.
         num_decode_tokens: number of decode tokens.
         decode_max_query_len: longest decode query.
@@ -228,8 +229,8 @@ def fast_verify(
         key_cache,
         value_cache,
         output,
-        attn_metadata.seq_lens,
-        attn_metadata.block_table,
+        attn_state.seq_lens,
+        attn_state.block_table,
     ):
         return False
     fly = _fly()
@@ -238,8 +239,8 @@ def fast_verify(
         key_cache,
         value_cache,
         output[:num_decode_tokens],
-        attn_metadata.seq_lens[:num_decodes],
-        attn_metadata.block_table[:num_decodes],
+        attn_state.seq_lens[:num_decodes],
+        attn_state.block_table[:num_decodes],
         softmax_scale,
         # FlyDSL needs a 1-D descale; `_k_scale` is 0-dim and `view(1)` shares it.
         layer._k_scale.view(1),

@@ -1241,24 +1241,23 @@ def test_rocm_ragged_graph_buffer_view_tracks_source_width(
     assert torch.equal(second_indptr_view, second_indptr)
 
 
-def test_rocm_capture_metadata_sets_adaptive_marker(monkeypatch) -> None:
+@pytest.mark.parametrize("for_cudagraph_capture", [False, True])
+def test_rocm_capture_state_sets_adaptive_marker(
+    monkeypatch, for_cudagraph_capture: bool
+) -> None:
     from vllm.models.deepseek_v4.amd import rocm as rocm_mod
-    from vllm.models.deepseek_v4.sparse_mla import (
-        DeepseekV4SparseMLAMetadataBuilder,
-    )
+    from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
 
-    metadata = SimpleNamespace(for_cudagraph_capture=False)
-    monkeypatch.setattr(
-        DeepseekV4SparseMLAMetadataBuilder,
-        "build_for_cudagraph_capture",
-        lambda *_: metadata,
-    )
-    builder = object.__new__(rocm_mod.DeepseekV4ROCMAiterMLASparseMetadataBuilder)
+    def base_prepare(self, *args, **kwargs) -> None:
+        self.c128a_global_decode_topk_indices = None
+        self.c128a_decode_topk_lens = None
 
-    actual = builder.build_for_cudagraph_capture(SimpleNamespace())
+    monkeypatch.setattr(DeepseekV4SparseMLABackend, "prepare", base_prepare)
+    backend = object.__new__(rocm_mod.DeepseekV4ROCMAiterMLASparseBackend)
 
-    assert actual is metadata
-    assert actual.for_cudagraph_capture is _on_gfx950()
+    backend.prepare(SimpleNamespace(), for_cudagraph_capture)
+
+    assert backend.for_cudagraph_capture is (for_cudagraph_capture and _on_gfx950())
 
 
 @requires_split_decode_arch
@@ -1853,8 +1852,8 @@ def test_dsv4_adaptive_mla_swa_metadata_graph_replay(monkeypatch) -> None:
     """Replay the production ROCm decode path after device-only reallocation."""
     from tests.v1.attention.utils import create_vllm_config
     from vllm.models.deepseek_v4.amd.rocm import (
-        DeepseekV4ROCMAiterMLASparseMetadataBuilder,
-        DeepseekV4ROCMAiterSparseSWAMetadataBuilder,
+        DeepseekV4ROCMAiterMLASparseBackend,
+        DeepseekV4ROCMAiterSparseSWABackend,
     )
     from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
@@ -1905,20 +1904,14 @@ def test_dsv4_adaptive_mla_swa_metadata_graph_replay(monkeypatch) -> None:
         cache_dtype_str="fp8_ds_mla",
         model_version="deepseek_v4",
     )
-    mla_builder = DeepseekV4ROCMAiterMLASparseMetadataBuilder(
+    mla_backend = DeepseekV4ROCMAiterMLASparseBackend(
         mla_spec, ["c128a"], vllm_config, device
     )
-    swa_builder = DeepseekV4ROCMAiterSparseSWAMetadataBuilder(
+    swa_backend = DeepseekV4ROCMAiterSparseSWABackend(
         swa_spec, ["c128a"], vllm_config, device
     )
-    assert (
-        mla_builder.get_cudagraph_support(vllm_config, mla_spec)
-        == AttentionCGSupport.ALWAYS
-    )
-    assert (
-        swa_builder.get_cudagraph_support(vllm_config, swa_spec)
-        == AttentionCGSupport.ALWAYS
-    )
+    assert mla_backend.get_cudagraph_support() == AttentionCGSupport.ALWAYS
+    assert swa_backend.get_cudagraph_support() == AttentionCGSupport.ALWAYS
 
     seq_lens = torch.tensor([520, 528, 536], dtype=torch.int32, device=device)
     seq_lens_cpu = seq_lens.cpu()
@@ -1971,10 +1964,9 @@ def test_dsv4_adaptive_mla_swa_metadata_graph_replay(monkeypatch) -> None:
             positions=positions,
             causal=True,
         )
-        return (
-            mla_builder.build_for_cudagraph_capture(common),
-            swa_builder.build_for_cudagraph_capture(common),
-        )
+        mla_backend.prepare(common, for_cudagraph_capture=True)
+        swa_backend.prepare(common, for_cudagraph_capture=True)
+        return mla_backend, swa_backend
 
     mla_metadata, swa_metadata = build_metadata([8, 8, 8])
     assert mla_metadata.for_cudagraph_capture
@@ -2102,8 +2094,8 @@ def test_dsv41_adaptive_mla_swa_metadata_graph_replay(monkeypatch) -> None:
     """Replay V4.1 ROCm decode after device-only query reallocation."""
     from tests.v1.attention.utils import create_vllm_config
     from vllm.models.deepseek_v41.amd.rocm import (
-        DeepseekV41ROCMAiterMLASparseMetadataBuilder,
-        DeepseekV41ROCMAiterSparseSWAMetadataBuilder,
+        DeepseekV41ROCMAiterMLASparseBackend,
+        DeepseekV41ROCMAiterSparseSWABackend,
         compute_global_topk_ragged_indices_and_indptr,
     )
     from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
@@ -2155,20 +2147,14 @@ def test_dsv41_adaptive_mla_swa_metadata_graph_replay(monkeypatch) -> None:
         cache_dtype_str="fp8_ds_mla",
         model_version="deepseek_v4",
     )
-    mla_builder = DeepseekV41ROCMAiterMLASparseMetadataBuilder(
+    mla_backend = DeepseekV41ROCMAiterMLASparseBackend(
         mla_spec, ["c2a"], vllm_config, device
     )
-    swa_builder = DeepseekV41ROCMAiterSparseSWAMetadataBuilder(
+    swa_backend = DeepseekV41ROCMAiterSparseSWABackend(
         swa_spec, ["c2a"], vllm_config, device
     )
-    assert (
-        mla_builder.get_cudagraph_support(vllm_config, mla_spec)
-        == AttentionCGSupport.ALWAYS
-    )
-    assert (
-        swa_builder.get_cudagraph_support(vllm_config, swa_spec)
-        == AttentionCGSupport.ALWAYS
-    )
+    assert mla_backend.get_cudagraph_support() == AttentionCGSupport.ALWAYS
+    assert swa_backend.get_cudagraph_support() == AttentionCGSupport.ALWAYS
 
     seq_lens = torch.tensor([100, 110, 120], dtype=torch.int32, device=device)
     seq_lens_cpu = seq_lens.cpu()
@@ -2205,10 +2191,9 @@ def test_dsv41_adaptive_mla_swa_metadata_graph_replay(monkeypatch) -> None:
             slot_mapping=slot_mapping,
             causal=True,
         )
-        return (
-            mla_builder.build_for_cudagraph_capture(common),
-            swa_builder.build_for_cudagraph_capture(common),
-        )
+        mla_backend.prepare(common, for_cudagraph_capture=True)
+        swa_backend.prepare(common, for_cudagraph_capture=True)
+        return mla_backend, swa_backend
 
     mla_metadata, swa_metadata = build_metadata([6, 6, 6])
     metadata_ptrs = (
@@ -3132,6 +3117,7 @@ def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
 
     from vllm import _custom_ops as ops
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
         ROCMAiterMLASparseImpl,
     )
 
@@ -3207,7 +3193,8 @@ def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
     impl.index_epoch = 0
     impl.dcp_world_size = 1
 
-    metadata = SimpleNamespace(
+    metadata = ROCMAiterMLASparseBackend.__new__(ROCMAiterMLASparseBackend)
+    metadata.__dict__.update(
         num_actual_tokens=num_q,
         topk_tokens=topk,
         topk_start=0,
@@ -3220,7 +3207,7 @@ def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
     )
     q = torch.randn(num_q, num_heads, d_qk, dtype=torch.bfloat16, device=device) / 8
 
-    output, lse = impl.forward_mqa(q, mla_view, metadata, layer=None)
+    output, lse = metadata.forward_mqa(None, impl, q, mla_view)
     assert lse is None
 
     ref = torch.empty(num_q, num_heads, kv_lora_rank, device=device)

@@ -18,10 +18,7 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionType
 from vllm.v1.attention.backends.rocm_attn import (
     RocmAttentionBackend,
     RocmAttentionImpl,
-    RocmAttentionMetadata,
-    RocmAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import get_num_attention_heads_from_layers
 from vllm.v1.attention.ops.segmented_attention import (
     get_segmented_attention_workspace,
     segmented_attention,
@@ -30,7 +27,7 @@ from vllm.v1.attention.ops.segmented_attention import (
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 if TYPE_CHECKING:
     from vllm.platforms.interface import DeviceCapability
@@ -44,23 +41,6 @@ def is_rdna() -> bool:
     from vllm.platforms.rocm import on_rdna
 
     return on_rdna()
-
-
-class RocmSegmentedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        model_config = vllm_config.model_config
-        self.num_heads_q = get_num_attention_heads_from_layers(
-            vllm_config, layer_names
-        ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
-        self.num_heads_kv = kv_cache_spec.num_kv_heads
-        self.headdim = kv_cache_spec.head_size
 
 
 class RocmSegmentedAttentionBackend(RocmAttentionBackend):
@@ -85,10 +65,6 @@ class RocmSegmentedAttentionBackend(RocmAttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["RocmSegmentedAttentionImpl"]:
         return RocmSegmentedAttentionImpl
-
-    @staticmethod
-    def get_builder_cls() -> type["RocmSegmentedAttentionMetadataBuilder"]:
-        return RocmSegmentedAttentionMetadataBuilder
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
@@ -145,6 +121,57 @@ class RocmSegmentedAttentionBackend(RocmAttentionBackend):
         if kv_cache_dtype in ("fp8", "fp8_e4m3") and not on_gfx12x():
             return "FP8 segmented attention requires gfx12"
         return None
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: "RocmSegmentedAttentionImpl",
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        if output_block_scale is not None:
+            raise NotImplementedError(
+                "fused block_scale output quantization is not supported"
+            )
+        workspace = impl._get_workspace(query.device)
+        num_actual_tokens = self.num_actual_tokens
+        key_cache, value_cache = impl._split_kv_cache(layer.kv_cache)
+        if is_quantized_kv_cache(impl.kv_cache_dtype):
+            key_cache = key_cache.view(impl.fp8_dtype)
+            value_cache = value_cache.view(impl.fp8_dtype)
+            if query.dtype == impl.fp8_dtype and layer._q_scale_float != 1.0:
+                raise NotImplementedError(
+                    "A non-1.0 q_scale with an FP8 query is not supported"
+                )
+
+        segmented_attention(
+            query=query[:num_actual_tokens],
+            key=key[:num_actual_tokens] if key is not None else None,
+            value=value[:num_actual_tokens] if value is not None else None,
+            output=output[:num_actual_tokens],
+            kv_cache_dtype=impl.kv_cache_dtype,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=self.block_table,
+            query_start_loc=self.query_start_loc,
+            seq_lens=self.seq_lens,
+            max_seq_len=self.max_seq_len,
+            max_query_len=self.max_query_len,
+            k_scale=layer._k_scale,
+            v_scale=layer._v_scale,
+            sm_scale=impl.scale,
+            sliding_window=impl.sliding_window[0],
+            output_scale=output_scale,
+            sinks=impl.sinks,
+            causal=self.causal,
+            softcap=impl.logits_soft_cap,
+            workspace=workspace,
+            use_tuned_config=impl._autotune_enabled(),
+        )
 
 
 class RocmSegmentedAttentionImpl(RocmAttentionImpl):
@@ -222,6 +249,12 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             and config.kernel_config.enable_rocm_segmented_attn_autotune
         )
 
+    def reserve_workspace(self) -> None:
+        # Profile runs allocate the same fixed scratch used during graph replay.
+        self._get_workspace(
+            torch.device("cuda", torch.accelerator.current_device_index())
+        )
+
     def _get_workspace(self, device):
         config = self._segmented_attention_config
         assert config is not None
@@ -249,63 +282,6 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             kv_cache[:, 0].unflatten(-1, (num_kv_heads, head_size)),
             kv_cache[:, 1].unflatten(-1, (num_kv_heads, head_size)),
         )
-
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor | None,
-        value: torch.Tensor | None,
-        kv_cache: torch.Tensor,
-        attn_metadata: RocmAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if output_block_scale is not None:
-            raise NotImplementedError(
-                "fused block_scale output quantization is not supported"
-            )
-        # Profile runs allocate the same fixed scratch used during graph replay.
-        workspace = self._get_workspace(query.device)
-        if attn_metadata is None:
-            return output.fill_(0)
-
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        key_cache, value_cache = self._split_kv_cache(kv_cache)
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            key_cache = key_cache.view(self.fp8_dtype)
-            value_cache = value_cache.view(self.fp8_dtype)
-            if query.dtype == self.fp8_dtype and layer._q_scale_float != 1.0:
-                raise NotImplementedError(
-                    "A non-1.0 q_scale with an FP8 query is not supported"
-                )
-
-        segmented_attention(
-            query=query[:num_actual_tokens],
-            key=key[:num_actual_tokens] if key is not None else None,
-            value=value[:num_actual_tokens] if value is not None else None,
-            output=output[:num_actual_tokens],
-            kv_cache_dtype=self.kv_cache_dtype,
-            key_cache=key_cache,
-            value_cache=value_cache,
-            block_table=attn_metadata.block_table,
-            query_start_loc=attn_metadata.query_start_loc,
-            seq_lens=attn_metadata.seq_lens,
-            max_seq_len=attn_metadata.max_seq_len,
-            max_query_len=attn_metadata.max_query_len,
-            k_scale=layer._k_scale,
-            v_scale=layer._v_scale,
-            sm_scale=self.scale,
-            sliding_window=self.sliding_window[0],
-            output_scale=output_scale,
-            sinks=self.sinks,
-            causal=attn_metadata.causal,
-            softcap=self.logits_soft_cap,
-            workspace=workspace,
-            use_tuned_config=self._autotune_enabled(),
-        )
-        return output
 
     def do_kv_cache_update(
         self,

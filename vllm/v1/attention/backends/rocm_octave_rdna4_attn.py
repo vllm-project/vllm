@@ -3,10 +3,15 @@
 """Independent gfx1200/gfx1201 Octave kernels and vLLM serving adapter."""
 
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.config import get_current_vllm_config, get_layers_from_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_layers_from_vllm_config,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
@@ -14,11 +19,7 @@ from vllm.v1.attention.backend import (
     AttentionLayer,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.rocm_octave_attn import (
-    _DECODE_MAX_QUERY_LEN,
-    RocmOctaveMetadata,
-    RocmOctaveMetadataBuilder,
-)
+from vllm.v1.attention.backends.rocm_octave_attn import _DECODE_MAX_QUERY_LEN
 from vllm.v1.attention.backends.utils import find_attention_impl_variant
 from vllm.v1.attention.ops import rocm_octave as sq
 from vllm.v1.attention.ops.rocm_octave_rdna4 import OctaveGeometry, TunedHipOctave
@@ -28,6 +29,11 @@ from vllm.v1.worker.workspace import (
     is_workspace_manager_initialized,
 )
 
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.rocm_octave_attn import (
+        RocmOctaveAttentionBackend,
+    )
+
 logger = init_logger(__name__)
 
 
@@ -36,42 +42,82 @@ def _engine(head_size: int, rope_dim: int, arch: str) -> TunedHipOctave:
     return TunedHipOctave(head_size, rope_dim, arch)
 
 
-class RocmOctaveRdna4MetadataBuilder(RocmOctaveMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        layers = get_layers_from_vllm_config(
-            vllm_config,
-            AttentionLayerBase,  # type: ignore[type-abstract]
-            layer_names,
-        )
-        for layer in layers.values():
-            impl = find_attention_impl_variant(layer.impl, RocmOctaveRdna4AttentionImpl)
-            if impl is not None:
-                impl._reserve_workspace()
+def reserve_workspaces(vllm_config: VllmConfig, layer_names: list[str]) -> None:
+    layers = get_layers_from_vllm_config(
+        vllm_config,
+        AttentionLayerBase,  # type: ignore[type-abstract]
+        layer_names,
+    )
+    for layer in layers.values():
+        impl = find_attention_impl_variant(layer.impl, RocmOctaveRdna4AttentionImpl)
+        if impl is not None:
+            impl._reserve_workspace()
 
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> RocmOctaveMetadata:
-        md = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        requests = md.query_start_loc.numel() - 1
-        prefills = requests - md.num_decodes
-        if (
-            md.max_query_len > _DECODE_MAX_QUERY_LEN
-            and prefills > 0
-            and md.num_actual_tokens - md.num_decode_tokens
-            == prefills * md.max_query_len
-        ):
-            # Host estimates choose a kernel. Device lengths still bound every tile.
-            if requests == 1:
-                md.uniform_prefill_prefix = md.max_seq_len - md.max_query_len
-            elif (lens := common_attn_metadata.seq_lens_cpu_upper_bound) is not None:
-                md.uniform_prefill_prefix = (
-                    int(lens[md.num_decodes : requests].min()) - md.max_query_len
-                )
-        return md
+
+def uniform_prefill_prefix(
+    state: "RocmOctaveAttentionBackend", cm: CommonAttentionMetadata
+) -> int:
+    """The shortest cached prefix of the step's prefills when they share one
+    query length, else 0."""
+    requests = state.query_start_loc.numel() - 1
+    prefills = requests - state.num_decodes
+    if (
+        state.max_query_len > _DECODE_MAX_QUERY_LEN
+        and prefills > 0
+        and state.num_actual_tokens - state.num_decode_tokens
+        == prefills * state.max_query_len
+    ):
+        # Host estimates choose a kernel. Device lengths still bound every tile.
+        if requests == 1:
+            return state.max_seq_len - state.max_query_len
+        if (lens := cm.seq_lens_cpu_upper_bound) is not None:
+            return int(lens[state.num_decodes : requests].min()) - state.max_query_len
+    return 0
+
+
+def forward(
+    state: "RocmOctaveAttentionBackend",
+    impl: "RocmOctaveRdna4AttentionImpl",
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    output: torch.Tensor,
+    output_scale: torch.Tensor | None,
+    output_block_scale: torch.Tensor | None,
+) -> None:
+    if output_scale is not None or output_block_scale is not None:
+        raise NotImplementedError("ROCM_OCTAVE (RDNA4) does not fuse output quant")
+    n = state.num_actual_tokens
+    if n == 0:
+        return
+    q = query[:n].view(n, impl.num_heads, impl.head_size)
+    out = output[:n].view_as(q)
+    ndt = n if state.max_query_len <= _DECODE_MAX_QUERY_LEN else state.num_decode_tokens
+    if ndt:
+        impl._run(
+            out[:ndt],
+            q[:ndt],
+            kv_cache,
+            state.block_table,
+            state.q_to_req[:ndt],
+            state.q_to_klen[:ndt],
+        )
+    if ndt < n:
+        nd = state.num_decodes
+        reqs = state.query_start_loc.numel() - 1
+        impl._run(
+            out[ndt:],
+            q[ndt:],
+            kv_cache,
+            state.block_table[nd:reqs],
+            state.query_start_loc[nd:] - ndt,
+            state.seq_lens[nd:reqs],
+            key=key[ndt:n].view(n - ndt, impl.num_kv_heads, impl.head_size),
+            value=value[ndt:n].view(n - ndt, impl.num_kv_heads, impl.head_size),
+            context_capacity=state.max_seq_len,
+            uniform_prefix=state.uniform_prefill_prefix,
+        )
 
 
 class RocmOctaveRdna4AttentionImpl(AttentionImpl):
@@ -145,6 +191,10 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
                 ((tokens, self.num_heads, self.head_size), torch.float32),
                 ((self._scratch_workspace_bytes,), torch.uint8),
             )
+
+    def reserve_workspace(self) -> None:
+        self._reserve_workspace()
+        self._signs(torch.device("cuda", torch.accelerator.current_device_index()))
 
     def _signs(self, device: torch.device) -> torch.Tensor:
         if self._sign_words is None or self._sign_words.device != device:
@@ -274,55 +324,3 @@ class RocmOctaveRdna4AttentionImpl(AttentionImpl):
         ):
             if tensor is not None:
                 tensor.record_stream(stream)
-
-    def forward(
-        self,
-        layer: AttentionLayer,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: RocmOctaveMetadata | None,
-        output: torch.Tensor | None = None,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        assert output is not None
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError("ROCM_OCTAVE (RDNA4) does not fuse output quant")
-        if attn_metadata is None:
-            self._reserve_workspace()
-            self._signs(query.device)
-            return output.zero_()
-        md = attn_metadata
-        n = md.num_actual_tokens
-        if n == 0:
-            return output
-        q = query[:n].view(n, self.num_heads, self.head_size)
-        out = output[:n].view_as(q)
-        ndt = n if md.max_query_len <= _DECODE_MAX_QUERY_LEN else md.num_decode_tokens
-        if ndt:
-            self._run(
-                out[:ndt],
-                q[:ndt],
-                kv_cache,
-                md.block_table,
-                md.q_to_req[:ndt],
-                md.q_to_klen[:ndt],
-            )
-        if ndt < n:
-            nd = md.num_decodes
-            reqs = md.query_start_loc.numel() - 1
-            self._run(
-                out[ndt:],
-                q[ndt:],
-                kv_cache,
-                md.block_table[nd:reqs],
-                md.query_start_loc[nd:] - ndt,
-                md.seq_lens[nd:reqs],
-                key=key[ndt:n].view(n - ndt, self.num_kv_heads, self.head_size),
-                value=value[ndt:n].view(n - ndt, self.num_kv_heads, self.head_size),
-                context_capacity=md.max_seq_len,
-                uniform_prefix=md.uniform_prefill_prefix,
-            )
-        return output

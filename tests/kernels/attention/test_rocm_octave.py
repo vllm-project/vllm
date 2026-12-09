@@ -837,9 +837,6 @@ def test_prefill_preserves_finite_bf16_values_above_fp16_range(path, kernel):
 def test_uniform_cached_prefill_dispatch_uses_shortest_prefix(kernel):
     from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
     from vllm.config import SchedulerConfig, VllmConfig
-    from vllm.v1.attention.backends.rocm_octave_rdna4_attn import (
-        RocmOctaveRdna4MetadataBuilder,
-    )
     from vllm.v1.kv_cache_interface import AttentionSpec
 
     cfg = VllmConfig(
@@ -850,7 +847,7 @@ def test_uniform_cached_prefill_dispatch_uses_shortest_prefix(kernel):
     spec = AttentionSpec(
         block_size=3264, num_kv_heads=2, head_size=HEAD, dtype=torch.bfloat16
     )
-    builder = RocmOctaveRdna4MetadataBuilder(spec, ["layer"], cfg, torch.device("cpu"))
+    md = RocmOctaveAttentionBackend(spec, ["layer"], cfg, torch.device("cpu"))
     slot_bytes = kernel.layout("octave_k3v4").slot_bytes
     cache = torch.empty((12, 2, 3264, slot_bytes), device="meta", dtype=torch.uint8)
     for chunks, lengths, prefix, path in (
@@ -860,7 +857,7 @@ def test_uniform_cached_prefill_dispatch_uses_shortest_prefix(kernel):
         ([2111, 2112], [18432, 18432], 0, "expanded"),
     ):
         common = create_common_attn_metadata(BatchSpec(lengths, chunks), 3264, "cpu")
-        md = builder.build(0, common)
+        md.prepare(common)
         assert md.uniform_prefill_prefix == prefix
         query = torch.empty(
             (sum(chunks) - md.num_decode_tokens, 12, HEAD), device="meta"

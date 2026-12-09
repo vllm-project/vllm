@@ -361,7 +361,7 @@ def test_fast_verify_other_kv_heads_per_rank(ql, kv_heads, lens, window):
 def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, window):
     """Through the AITER FA backend: a head-64, GQA-8 layer with an FP8 cache takes
     the kernels for a uniform decode batch, plain (no speculative config) or verify
-    (builder map, forward hook), and matches the float32 reference."""
+    (prepared map, forward hook), and matches the float32 reference."""
     from tests.v1.attention.utils import (
         BatchSpec,
         create_common_attn_metadata,
@@ -373,7 +373,6 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
     from vllm.v1.attention.backends.rocm_aiter_fa import (
         AiterFlashAttentionBackend,
         AiterFlashAttentionImpl,
-        AiterFlashAttentionMetadataBuilder,
     )
 
     page, num_blocks = PAGES[-1], 512
@@ -402,7 +401,7 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
             prefix="layer",
             attn_backend=AiterFlashAttentionBackend,
         )
-        builder = AiterFlashAttentionMetadataBuilder(
+        backend = AiterFlashAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["layer"],
             config,
@@ -417,9 +416,9 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
     common = create_common_attn_metadata(
         batch, page, torch.device("cuda"), max_block_idx=num_blocks
     )
-    metadata = builder.build(0, common)
-    decode = metadata.decode_metadata
-    assert metadata.num_decodes == len(lens) and decode is not None
+    backend.prepare(common)
+    decode = backend.decode_metadata
+    assert backend.num_decodes == len(lens) and decode is not None
     assert (decode.verify_map is None) == (window is not None)
     # The kernel applies the window itself: no trimmed block tables.
     assert decode.swa_block_table is None
@@ -439,7 +438,8 @@ def test_backend_runs_uniform_decode_batches_on_the_kernels(monkeypatch, ql, win
 
     monkeypatch.setattr(rocm_gqa_verify, "fast_verify", spy)
     out = torch.full_like(query, float("nan"))
-    impl.forward(layer, query, None, None, kv_cache, metadata, out)
+    layer.kv_cache = kv_cache
+    backend.forward(layer, impl, query, None, None, out)
     assert ran == [True]
     expected = _reference(
         query,
