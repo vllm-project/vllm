@@ -5,12 +5,11 @@ import copy
 import torch
 import torch.nn as nn
 
-from vllm.config import CacheConfig, VllmConfig, replace
+from vllm.config import CacheConfig, SpeculativeConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
-from vllm.v1.kv_cache_interface import get_kv_quant_mode
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     _should_share,
     get_target_lm_head,
@@ -20,34 +19,17 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
 logger = init_logger(__name__)
 
 
-def resolve_dflash_kv_cache_dtype(vllm_config: VllmConfig) -> str | None:
-    """Resolve KV cache dtype for a DFlash/DFlash2 drafter.
-
-    Explicit ``speculative_config.kv_cache_dtype`` always wins. Otherwise
-    target NVFP4 formats (``nvfp4``, ``nvfp4_4over6``) fall back to ``"auto"``
-    (draft model dtype) because FlashAttention/TritonAttention reject NVFP4 and
-    FlashInfer rejects non-causal NVFP4 attention.
-    """
-    speculative_config = vllm_config.speculative_config
-    assert speculative_config is not None
-    if speculative_config.kv_cache_dtype is not None:
-        return speculative_config.kv_cache_dtype
-    target_cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", None)
-    if (
-        target_cache_dtype is not None
-        and get_kv_quant_mode(target_cache_dtype).is_nvfp4
-    ):
-        return "auto"
-    return target_cache_dtype
-
-
 def _draft_cache_config(vllm_config: VllmConfig) -> CacheConfig:
     cache_config = vllm_config.cache_config
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
     target_cache_dtype = getattr(cache_config, "cache_dtype", None)
-    draft_cache_dtype = resolve_dflash_kv_cache_dtype(vllm_config)
+    draft_cache_dtype = SpeculativeConfig.resolve_kv_cache_dtype(
+        speculative_config, target_cache_dtype
+    )
     if draft_cache_dtype is None or draft_cache_dtype == target_cache_dtype:
         return cache_config
-    if vllm_config.speculative_config.kv_cache_dtype is None:
+    if getattr(speculative_config, "kv_cache_dtype", None) is None:
         logger.info_once(
             "DFlash drafter does not inherit target NVFP4 KV cache (%s); "
             "falling back to kv_cache_dtype=%r.",
