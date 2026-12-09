@@ -45,8 +45,9 @@ def _repeat_single_frame(
     frames: DecodedFrames, metadata: dict[str, Any]
 ) -> DecodedFrames:
     """Repeat a lone frame. GLM video processors reject a single frame; HF's
-    `sample_frames` avoids it by padding to an even count, but the decoders
-    drop repeated indices. Longer odd-length videos are padded by the processor.
+    `sample_frames` avoids it by padding to an even count, but the OpenCV
+    decoder drops repeated indices. Longer odd-length videos are padded by the
+    processor.
     """
     if len(frames) != 1:
         return frames
@@ -723,6 +724,7 @@ class DynamicVideoBackend(VideoBackend):
     """
 
     _sampling_suffix: ClassVar[str] = "_dynamic"
+    _DEFAULT_FPS: ClassVar[float] = 2.0
 
     @classmethod
     def _prepare_source(cls, source: VideoSourceMetadata) -> VideoSourceMetadata:
@@ -750,16 +752,15 @@ class DynamicVideoBackend(VideoBackend):
         duration = source.duration
         original_fps = source.original_fps
         max_duration = target.max_duration
-        # fps <= 0 means unset; 2 matches load_bytes and HF
-        fps = target.fps if target.fps > 0 else 2
+        fps = target.fps if target.fps > 0 else cls._DEFAULT_FPS
         max_frame_idx = source.total_frames_num - 1
 
         # Refer to:
-        # https://github.com/huggingface/transformers/blob/v4.55.4/src/transformers/models/glm4v/video_processing_glm4v.py#L103-L140
+        # https://github.com/huggingface/transformers/blob/v5.17.0/src/transformers/models/glm4v/video_processing_glm4v.py#L121-L169
         frame_indices_list: list[int]
         if duration <= max_duration:
-            # Sample at least one frame, as HF does.
-            n = max(int(math.floor(duration * fps)), 1)
+            # Sample at least one frame of a non-empty video, as HF does.
+            n = max(int(math.floor(duration * fps)), min(total_frames_num, 1))
             frame_indices_list = sorted(
                 {
                     min(max_frame_idx, int(math.ceil(i * original_fps / fps)))
