@@ -111,6 +111,7 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseImpl,
     FlashMLASparseMetadata,
     FlashMLASparseMetadataBuilder,
+    _localize_prefill_chunks,
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.backends.mla.index_group import (
@@ -138,6 +139,65 @@ from vllm.v1.hisparse.runtime import (
     hisparse_prefill_staging_remap,
 )
 from vllm.v1.hisparse.types import SparseKVRowMirror
+
+
+def _make_prefill_chunk(chunk_cls, req_start_idx, num_reqs, chunk_tot_seqlen):
+    return chunk_cls(
+        tokens_slice=slice(0, 0),
+        block_table=torch.zeros((num_reqs, 1), dtype=torch.int32),
+        req_start_idx=req_start_idx,
+        workspace_starts=torch.zeros(num_reqs, dtype=torch.int32),
+        chunk_tot_seqlen=chunk_tot_seqlen,
+        seq_lens=None,
+    )
+
+
+def test_localize_prefill_chunks_matches_rank_token_ranges():
+    chunk_cls = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk
+    # One decode token, then prefill requests of 10, 15 and 15 tokens.
+    query_start_loc = torch.tensor([0, 1, 11, 26, 41], dtype=torch.int32)
+    chunks = [
+        _make_prefill_chunk(chunk_cls, 0, 2, 25),
+        _make_prefill_chunk(chunk_cls, 2, 1, 15),
+    ]
+    local_ids = torch.tensor([0, 3, 9, 12, 24, 30, 39], dtype=torch.int32).numpy()
+
+    request_ids, ranges = _localize_prefill_chunks(
+        query_start_loc, num_decodes=1, chunks=chunks, local_ids=local_ids
+    )
+
+    assert request_ids.tolist() == [0, 0, 0, 1, 1, 2, 2]
+    assert ranges == [(0, 0, 5), (1, 5, 7)]
+
+
+def test_localize_prefill_chunks_skips_chunks_without_local_tokens():
+    chunk_cls = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk
+    query_start_loc = torch.tensor([0, 10, 20], dtype=torch.int32)
+    chunks = [
+        _make_prefill_chunk(chunk_cls, 0, 1, 10),
+        _make_prefill_chunk(chunk_cls, 1, 1, 10),
+    ]
+    local_ids = torch.tensor([0, 4, 9], dtype=torch.int32).numpy()
+
+    request_ids, ranges = _localize_prefill_chunks(
+        query_start_loc, num_decodes=0, chunks=chunks, local_ids=local_ids
+    )
+
+    assert request_ids.tolist() == [0, 0, 0]
+    assert ranges == [(0, 0, 3)]
+
+
+def test_localize_prefill_chunks_rejects_uncovered_tokens():
+    chunk_cls = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk
+    query_start_loc = torch.tensor([0, 10, 20], dtype=torch.int32)
+    chunks = [_make_prefill_chunk(chunk_cls, 0, 1, 10)]
+    local_ids = torch.tensor([0, 10], dtype=torch.int32).numpy()
+
+    with pytest.raises(AssertionError, match="cover every local token"):
+        _localize_prefill_chunks(
+            query_start_loc, num_decodes=0, chunks=chunks, local_ids=local_ids
+        )
+
 
 if current_platform.is_rocm():
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
@@ -4440,6 +4500,7 @@ def test_hisparse_prefill_staging_plan_masks_unused_blocks():
         seq_lens=torch.tensor([5, 8], dtype=torch.int32),
         block_size=4,
         staging_block_capacity=4,
+        first_request=0,
     )
 
     assert (plan.block_table[:, 2] == 0).all()
@@ -4459,7 +4520,7 @@ def test_hisparse_prefill_staging_plan_resolves_resident_sources():
     block_table = torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32)
     seq_lens = torch.tensor([5, 8], dtype=torch.int32)
     plan = build_hisparse_prefill_staging_plan(
-        block_table, seq_lens, block_size, staging_block_capacity=4
+        block_table, seq_lens, block_size, staging_block_capacity=4, first_request=0
     )
     # Two resident pages per host block; 0 entries are null (not resident).
     resident_table = torch.tensor(
@@ -4519,6 +4580,7 @@ def test_hisparse_prefill_resident_sources_follow_each_resident_group():
         torch.tensor([8], dtype=torch.int32),
         block_size,
         staging_block_capacity=2,
+        first_request=0,
     )
     # The prefill runs in request state row 1; one table holds both groups.
     # Rows are wide so that a cache keyed on a freed per-call gather of a row
@@ -4556,7 +4618,7 @@ def test_hisparse_gather_prefill_cache_prefers_resident_rows(row_width, kv_dtype
     block_table = torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32, device=device)
     seq_lens = torch.tensor([5, 8], dtype=torch.int32, device=device)
     plan = build_hisparse_prefill_staging_plan(
-        block_table, seq_lens, block_size, staging_block_capacity=4
+        block_table, seq_lens, block_size, staging_block_capacity=4, first_request=0
     )
     resident_table = torch.tensor(
         [[11, 12, 0, 13, 0, 0], [21, 0, 22, 23, 0, 0]],
@@ -4621,7 +4683,7 @@ def test_hisparse_staged_prefill_cache_backs_min_attention_rows():
     block_table = torch.tensor([[3, 1]], dtype=torch.int32, device=device)
     seq_lens = torch.tensor([100], dtype=torch.int32, device=device)
     plan = build_hisparse_prefill_staging_plan(
-        block_table, seq_lens, block_size, staging_block_capacity=2
+        block_table, seq_lens, block_size, staging_block_capacity=2, first_request=0
     )
     host_cache = torch.zeros(4, block_size, row_width).pin_memory()
 
@@ -5495,6 +5557,120 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("hy_v4_sinks", [False, True])
+def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
+    workspace_init, hy_v4_sinks
+):
+    """A non-ShardQ HiSparse call pads to its own width even when the q
+    workspace is sized for every TP rank's heads. Run the same 16-head call
+    with 64- and 128-head workspaces, also through HY V4's sink-aware kernel
+    wrapper, and require identical results."""
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
+    from vllm.v1.attention.ops import flashmla
+
+    supported, reason = flashmla.is_flashmla_sparse_supported()
+    if not supported:
+        pytest.skip(reason)
+
+    num_tokens = 16
+    local_heads = 16
+    padded_heads = 64
+    head_dim = 512
+    q_head_size = 576
+    device = torch.device("cuda")
+
+    impl: FlashMLASparseImpl
+    if hy_v4_sinks:
+        hy_v4_impl = object.__new__(HYV4FlashMLASparseImpl)
+        hy_v4_impl.sinks = torch.linspace(-1, 1, local_heads, device=device)
+        hy_v4_impl._sinks_full = None
+        hy_v4_impl._decode_rows = 0
+        impl = hy_v4_impl
+    else:
+        impl = object.__new__(FlashMLASparseImpl)
+    impl.prefill_padding = 64
+    impl.softmax_scale = 0.1
+    impl._sm_count = 128  # 16 tokens <= 128 forces the padding branch
+
+    gen = torch.Generator(device=device).manual_seed(0)
+    q = torch.randn(
+        num_tokens, local_heads, q_head_size, generator=gen, device=device
+    ).bfloat16()
+    kv = torch.randn(128, 1, q_head_size, generator=gen, device=device).bfloat16()
+    indices = torch.arange(128, dtype=torch.int32, device=device).expand(
+        num_tokens, 1, -1
+    )
+    lengths = torch.tensor([1, 127, 128], dtype=torch.int32, device=device)[
+        torch.arange(num_tokens, device=device) % 3
+    ]
+
+    def run(workspace_heads):
+        impl.workspace_specs = [
+            ((num_tokens * workspace_heads * q_head_size,), torch.bfloat16),
+            ((num_tokens * workspace_heads * head_dim,), torch.bfloat16),
+            ((num_tokens, local_heads, head_dim), torch.bfloat16),
+        ]
+        out = torch.full(
+            (num_tokens, padded_heads, head_dim),
+            123.0,
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        output, lse = impl._bf16_flash_mla_kernel(q, kv, indices, lengths, out=out)
+        assert output.shape == (num_tokens, local_heads, head_dim)
+        assert lse.shape == (num_tokens, local_heads)
+        return output.clone(), lse.clone()
+
+    # 64 heads is the narrowest kernel width supported on both SM90 and SM100.
+    reference, reference_lse = run(64)
+    output, lse = run(128)
+    torch.testing.assert_close(output, reference, atol=0, rtol=0)
+    torch.testing.assert_close(lse, reference_lse, atol=0, rtol=0)
+
+
+def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
+    """The ShardQ-local call reads its output through padded_out[:, :heads].
+    On the SM90 small-head kernel, the kernel must write that strided layout
+    rather than a packed one."""
+    from vllm.v1.attention.ops import flashmla
+
+    supported, reason = flashmla.is_flashmla_sparse_supported()
+    if not supported:
+        pytest.skip(reason)
+    if not current_platform.is_device_capability_family(90):
+        pytest.skip("small-head sparse prefill kernel is SM90-only")
+
+    num_tokens = 16
+    heads = 32
+    head_dim = 512
+    q_head_size = 576
+    device = torch.device("cuda")
+
+    impl = object.__new__(FlashMLASparseImpl)
+    impl.prefill_padding = 64
+    impl.softmax_scale = 0.1
+    impl._sm_count = 1  # 16 tokens > 2 * 1 selects the small-head kernel
+    assert impl._should_use_bf16_small_head_kernel(num_tokens, heads)
+
+    gen = torch.Generator(device=device).manual_seed(0)
+    q = torch.randn(
+        num_tokens, heads, q_head_size, generator=gen, device=device
+    ).bfloat16()
+    kv = torch.randn(128, 1, q_head_size, generator=gen, device=device).bfloat16()
+    indices = torch.arange(128, dtype=torch.int32, device=device).expand(
+        num_tokens, 1, -1
+    )
+
+    reference, _ = impl._bf16_flash_mla_kernel(q, kv, indices)
+    padded_out = torch.full(
+        (num_tokens, 64, head_dim), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    attn_out = padded_out[:, :heads]
+    output, _ = impl._bf16_flash_mla_kernel(q, kv, indices, out=padded_out)
+    attn_out.copy_(output)
+    torch.testing.assert_close(attn_out, reference, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("use_mixed_batch", [False, True])
 def test_flashmla_fp8_paths_accept_decode_subset(monkeypatch, use_mixed_batch: bool):
     num_decode_tokens = 2
@@ -5957,6 +6133,7 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     plan = SimpleNamespace(
         block_table=torch.tensor([[0]], dtype=torch.int32),
         ensure_gpu_sources=MagicMock(),
+        first_request=0,
     )
     staged = torch.empty((1, 1, 8))
     calls = []
@@ -5975,6 +6152,14 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
         view=SimpleNamespace(cache=resident_cache, block_size=1),
         block_table=resident_block_table,
     )
+    ensure_offsets = []
+    original_ensure = cache.ensure_prefill_gpu_sources
+
+    def record_ensure(plan):
+        ensure_offsets.append(plan.first_request)
+        return original_ensure(plan)
+
+    cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
     index_group = object.__new__(HiSparseMLAIndexGroup)
     index_group.caches = [cache]
     source = torch.empty((1, 1, 8))
@@ -5994,6 +6179,15 @@ def test_hisparse_prefill_reuses_builder_staging_plan():
     assert block_table is plan.block_table
     torch.testing.assert_close(request_ids, metadata.req_id_per_token)
     assert calls == [(source, plan, resident_cache)]
+    assert ensure_offsets == [0]
+
+    cache.runtime.request_state_indices = torch.tensor([0, 1, 2], dtype=torch.int32)
+    plan.first_request = 1
+    metadata.req_id_per_token = torch.tensor([1, 2], dtype=torch.int32)
+    _, _, request_ids = index_group.stage_prefill_rows(0, source, metadata)
+    torch.testing.assert_close(request_ids, torch.tensor([0, 1], dtype=torch.int32))
+    assert ensure_offsets == [0, 1]
+    assert calls[-1] == (source, plan, resident_cache)
 
 
 class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMetadata]):
@@ -6117,9 +6311,17 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
         view=SimpleNamespace(cache=resident_cache, block_size=4),
         block_table=torch.tensor([[2, 3]], dtype=torch.int32),
         runtime=SimpleNamespace(
-            request_state_indices=torch.tensor([0], dtype=torch.int32),
+            request_state_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
         ),
     )
+    ensure_offsets = []
+    original_ensure = cache.ensure_prefill_gpu_sources
+
+    def record_ensure(plan):
+        ensure_offsets.append(plan.first_request)
+        return original_ensure(plan)
+
+    cache.ensure_prefill_gpu_sources = record_ensure  # type: ignore[method-assign]
     index_group = object.__new__(HiSparseMLAIndexGroup)
     index_group.caches = [cache]
     index_group.prefill_stream = prefill_stream
@@ -6133,11 +6335,9 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
         row_ids=torch.arange(8, dtype=torch.int32).view(1, -1),
         gpu_row_ids=torch.full((1, 8), -1, dtype=torch.int32),
         ensure_gpu_sources=MagicMock(),
+        first_request=1,
     )
-    metadata = SimpleNamespace(
-        prefill=SimpleNamespace(host_staging_plan=plan),
-        num_decodes=0,
-    )
+    metadata = SimpleNamespace(prefill=SimpleNamespace(host_staging_plan=plan))
 
     result = index_group.gather_fp8_prefill(
         0,
@@ -6154,6 +6354,7 @@ def test_hisparse_fp8_prefill_gather_uses_dedicated_stream(monkeypatch):
     ready.record.assert_called_once_with(prefill_stream)
     assert result is ready
     gather.assert_called_once()
+    assert ensure_offsets == [1]
     args = gather.call_args
     assert args.args[0] is resident_cache
     assert args.args[1] is dst
