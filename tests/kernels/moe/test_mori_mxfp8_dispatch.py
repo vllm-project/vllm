@@ -194,10 +194,6 @@ def _dsv41_flash_experts_quant_config(
         lambda: vllm_config,
     )
     monkeypatch.setattr(
-        "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config",
-        lambda: vllm_config,
-    )
-    monkeypatch.setattr(
         "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config_or_none",
         lambda: vllm_config,
     )
