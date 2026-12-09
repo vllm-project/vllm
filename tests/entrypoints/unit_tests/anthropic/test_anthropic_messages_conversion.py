@@ -2685,3 +2685,161 @@ class TestWatermarking:
         params = _convert(request).to_sampling_params(16, {})
 
         assert params.watermarking is watermarking
+
+
+# ======================================================================
+# System message non-text content validation & warning (Issue #61172)
+# ======================================================================
+
+
+@pytest.mark.usefixtures("disable_log_dedup")
+class TestUnsupportedSystemContentWarning:
+    """Warn instead of silently dropping unsupported Anthropic system blocks."""
+
+    _WARNING = "should only contain text content"
+
+    @staticmethod
+    def _tool_change_request(*extra_blocks: dict) -> AnthropicMessagesRequest:
+        return _make_request(
+            [
+                {"role": "user", "content": "Hello"},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Tools changed."},
+                        {
+                            "type": "tool_addition",
+                            "tool": {"type": "tool_reference", "name": "search"},
+                        },
+                        {
+                            "type": "tool_addition",
+                            "tool": {
+                                "type": "tool_definition",
+                                "definition": {"name": "db_query", "input_schema": {}},
+                            },
+                        },
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": "bash"},
+                        },
+                        *extra_blocks,
+                    ],
+                },
+            ],
+            tools=[
+                {"name": "bash", "input_schema": {}},
+                {"name": "search", "input_schema": {}, "defer_loading": True},
+            ],
+        )
+
+    @staticmethod
+    def _assert_tool_changes_applied(result) -> None:
+        assert {t.function.name: t.function.defer_loading for t in result.tools} == {
+            "search": None,
+            "db_query": None,
+        }
+
+    @pytest.mark.parametrize("merge_inline_system", [False, True])
+    def test_tool_change_blocks_do_not_warn(self, caplog, merge_inline_system):
+        """Tool-change blocks in inline system messages do not trigger warnings."""
+        with caplog.at_level("WARNING"):
+            result = _convert(
+                self._tool_change_request(), merge_inline_system=merge_inline_system
+            )
+        self._assert_tool_changes_applied(result)
+        system_msgs = [m for m in result.messages if m["role"] == "system"]
+        assert [m["content"] for m in system_msgs] == ["Tools changed."]
+        assert not any(self._WARNING in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("merge_inline_system", [False, True])
+    def test_only_ignored_block_warns_next_to_tool_changes(
+        self, caplog, merge_inline_system
+    ):
+        """Only unsupported non-text blocks warn when paired with tool changes."""
+        image = {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "aGk="},
+        }
+        with caplog.at_level("WARNING"):
+            result = _convert(
+                self._tool_change_request(image),
+                merge_inline_system=merge_inline_system,
+            )
+        self._assert_tool_changes_applied(result)
+        warnings = [
+            r.getMessage() for r in caplog.records if self._WARNING in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "'image'" in warnings[0]
+
+    def test_top_level_image_block_warns_and_ignored(self, caplog):
+        """Warn when ignoring an image block in top-level system content."""
+        request = _make_request(
+            [{"role": "user", "content": "Hello"}],
+            system=[
+                {"type": "text", "text": "You are a helpful assistant."},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": "iVBORw0KGgo=",
+                    },
+                },
+            ],
+        )
+        with caplog.at_level("WARNING"):
+            result = _convert(request)
+        system_msg = result.messages[0]
+        assert system_msg["role"] == "system"
+        assert system_msg["content"] == "You are a helpful assistant."
+        assert any(
+            self._WARNING in r.getMessage() and "image" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_inline_system_image_block_warns_and_ignored(self, caplog):
+        """Warn when ignoring an image block in inline system messages."""
+        request = _make_request(
+            [
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Be concise."},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "aGVsbG8=",
+                            },
+                        },
+                    ],
+                },
+                {"role": "user", "content": "Hello"},
+            ],
+        )
+        with caplog.at_level("WARNING"):
+            result = _convert(request)
+        system_msgs = [m for m in result.messages if m["role"] == "system"]
+        assert system_msgs
+        assert all(m["content"] == "Be concise." for m in system_msgs)
+        assert any(
+            self._WARNING in r.getMessage() and "image" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_text_only_system_does_not_warn(self, caplog):
+        """Plain strings and text blocks in system content do not warn."""
+        request_str = _make_request(
+            [{"role": "user", "content": "Hello"}],
+            system="Plain text prompt.",
+        )
+        request_blocks = _make_request(
+            [{"role": "user", "content": "Hello"}],
+            system=[{"type": "text", "text": "Text block prompt."}],
+        )
+        with caplog.at_level("WARNING"):
+            _convert(request_str)
+            _convert(request_blocks)
+        assert not any(self._WARNING in r.getMessage() for r in caplog.records)

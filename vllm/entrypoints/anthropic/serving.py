@@ -456,6 +456,30 @@ class AnthropicServingMessages(OpenAIServingChat):
         cls._convert_tools(anthropic_request, req)
         return req
 
+    @staticmethod
+    def _extract_system_block_text(
+        block: Any,
+        *,
+        allow_tool_changes: bool = False,
+    ) -> str | None:
+        """Extract text from a system content block, warning on ignored types."""
+        if allow_tool_changes and block.type in ("tool_addition", "tool_removal"):
+            # Applied to request tools downstream in _resolve_tools.
+            return None
+        if block.type != "text":
+            logger.warning_once(
+                "Anthropic system messages should only contain "
+                "text content. Found content type: '%s'; it will "
+                "be ignored.",
+                block.type,
+            )
+            return None
+        # Strip Claude Code's attribution header which contains
+        # a per-request hash that defeats prefix caching.
+        if not block.text or block.text.startswith("x-anthropic-billing-header"):
+            return None
+        return block.text
+
     @classmethod
     def _convert_system_message(
         cls,
@@ -473,12 +497,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                 system_parts.append(anthropic_request.system)
             else:
                 for block in anthropic_request.system:
-                    if block.type == "text" and block.text:
-                        # Strip Claude Code's attribution header which contains
-                        # a per-request hash that defeats prefix caching.
-                        if block.text.startswith("x-anthropic-billing-header"):
-                            continue
-                        system_parts.append(block.text)
+                    text = cls._extract_system_block_text(block)
+                    if text:
+                        system_parts.append(text)
 
         # When the template requires system-first ordering, extract inline
         # system messages from the messages array and merge them into the
@@ -504,10 +525,9 @@ class AnthropicServingMessages(OpenAIServingChat):
             return text
         parts: list[str] = []
         for block in msg.content:
-            if block.type == "text" and block.text:
-                if block.text.startswith("x-anthropic-billing-header"):
-                    continue
-                parts.append(block.text)
+            text = cls._extract_system_block_text(block, allow_tool_changes=True)
+            if text:
+                parts.append(text)
         return "".join(parts) if parts else None
 
     @classmethod
