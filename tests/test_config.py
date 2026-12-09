@@ -148,6 +148,7 @@ def test_dspark_adaptive_verification_separates_graph_cache():
         # Per-tensor FP8 is refused for the Muse Spark draft.
         ("MuseSparkDSparkModel", "quantization", "fp8"),
         ("MuseSparkDSparkModel", "quantization", "fp8_per_tensor"),
+        ("DSparkV41DraftModel", "target_lm_head_quantization", "fp8"),
     ],
 )
 def test_dspark_refuses_unsupported_draft_quantization(architecture, field, value):
