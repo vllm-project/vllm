@@ -237,8 +237,11 @@ class Sampler:
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
 
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        # Copy logits to a new FP32 tensor. It must be contiguous even for one
+        # row: Triton specializes the sampling kernels on the row stride.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,

@@ -404,24 +404,20 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 text = self.tokenizer.decode(sliced_timestamp_tokens[1:-1])
                 text_bytes = text.encode("utf-8")
 
-                casting_segment = cast(
-                    SpeechToTextSegment,
-                    segment_class(
-                        id=len(segments),
-                        seek=int(start_time),
-                        start=start_time + BASE_OFFSET * start_timestamp,
-                        end=start_time + BASE_OFFSET * end_timestamp,
-                        temperature=request.temperature,
-                        text=text,
-                        # The compression ratio measures
-                        # how compressible the generated text is.
-                        # A higher ratio indicates more repetitive content,
-                        # which is a strong sign of hallucination in outputs.
-                        compression_ratio=len(text_bytes)
-                        / len(zlib.compress(text_bytes)),
-                        tokens=sliced_timestamp_tokens[1:-1],
-                        avg_logprob=avg_logprob / (idx - last_timestamp_start),
-                    ),
+                casting_segment = segment_class(
+                    id=len(segments),
+                    seek=int(start_time),
+                    start=start_time + BASE_OFFSET * start_timestamp,
+                    end=start_time + BASE_OFFSET * end_timestamp,
+                    temperature=request.temperature,
+                    text=text,
+                    # The compression ratio measures
+                    # how compressible the generated text is.
+                    # A higher ratio indicates more repetitive content,
+                    # which is a strong sign of hallucination in outputs.
+                    compression_ratio=len(text_bytes) / len(zlib.compress(text_bytes)),
+                    tokens=sliced_timestamp_tokens[1:-1],
+                    avg_logprob=avg_logprob / (idx - last_timestamp_start),
                 )
                 segments.append(casting_segment)
                 last_timestamp_start = idx
