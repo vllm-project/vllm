@@ -569,10 +569,20 @@ def composed_match(peer_config, *, pd_tokens):
 @pytest.mark.parametrize("peer_config", [{"moe": True}], indirect=True)
 def test_pd_selection_cancels_the_peer_grant(peer_config):
     with composed_match(peer_config, pd_tokens=16) as match:
-        blocks = match.allocate(16)
+        match.allocate(16)
         assert not match.peer.build_connector_meta(None).jobs
         wait_until(lambda: match.owner.refs == 0)
         assert match.peer.get_num_new_matched_tokens(match.request, 0) == (64, False)
+
+
+@pytest.mark.parametrize("peer_config", [{"moe": True}], indirect=True)
+def test_peer_rejects_allocation_for_a_different_prefix_length(peer_config):
+    with composed_match(peer_config, pd_tokens=0) as match:
+        assert match.peer.get_num_new_matched_tokens(match.request, 0) == (64, False)
+        blocks = match.manager.allocate_slots(
+            match.request, 67, delay_cache_blocks=True
+        )
+        assert blocks is not None
         with pytest.raises(RuntimeError, match="allocation differs"):
             match.peer.update_state_after_alloc(match.request, blocks, 16)
 
@@ -1562,27 +1572,11 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
         resolver.close()
 
 
-@pytest.mark.parametrize(
-    "difference",
-    [
-        "kv_compatibility_id",
-        "hash_settings",
-        "partial",
-    ],
-)
-def test_resolver_rejects_incompatible_or_inconsistent_members(tcp_members, difference):
-    auth = tcp_members.credential
-    owner, member = tcp_members.create()
-    local = replace(member, instance_id="reader")
-    if difference == "partial":
-        owner.set_descriptors(
-            msgspec.json.encode(member),
-            msgspec.json.encode(Manifest(1, "source", (member,), 2)),
-        )
-    else:
-        local = replace(local, **{difference: "incompatible"})
+def assert_undiscovered(member, local, credential):
     resolver = Resolver(
-        PeerL1Config(instance_id="reader", seeds=(member.endpoint,), credential=auth),
+        PeerL1Config(
+            instance_id="reader", seeds=(member.endpoint,), credential=credential
+        ),
         local,
     )
     try:
@@ -1590,6 +1584,24 @@ def test_resolver_rejects_incompatible_or_inconsistent_members(tcp_members, diff
         assert resolver.snapshot() is None
     finally:
         resolver.close()
+
+
+@pytest.mark.parametrize("field", ["kv_compatibility_id", "hash_settings"])
+def test_resolver_rejects_incompatible_members(tcp_members, field):
+    _, member = tcp_members.create()
+    local = replace(member, instance_id="reader", **{field: "incompatible"})
+    assert_undiscovered(member, local, tcp_members.credential)
+
+
+def test_resolver_rejects_incomplete_membership(tcp_members):
+    owner, member = tcp_members.create()
+    owner.set_descriptors(
+        msgspec.json.encode(member),
+        msgspec.json.encode(Manifest(1, "source", (member,), 2)),
+    )
+    assert_undiscovered(
+        member, replace(member, instance_id="reader"), tcp_members.credential
+    )
 
 
 def test_resolver_replaces_epoch_without_releasing_the_new_owner_grant(
@@ -2144,7 +2156,7 @@ def test_native_closed_handles_raise_python_errors(operation):
 
 
 @pytest.mark.parametrize(
-    "failure,message", [(1, "bad_alloc"), (2, "peer L1: unknown exception")]
+    "failure,message", [(1, ".*bad_alloc.*"), (2, "peer L1: unknown exception")]
 )
 def test_rpc_exceptions_are_reported_to_python(
     native_allocation_probe, failure, message
@@ -2168,7 +2180,7 @@ def test_rpc_exceptions_are_reported_to_python(
             == -1
         )
         error = lib.l1_owner_error().decode()
-        assert message in error
+        assert re.fullmatch(message, error)
     finally:
         lib.fail_connection(0)
 
@@ -2766,6 +2778,7 @@ int main() {
             str(binary),
         ],
         check=True,
+        timeout=120,
     )
     subprocess.run([str(binary)], check=True, timeout=60)
 
@@ -3240,6 +3253,11 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
         wait_until(lambda: loser.refs == 0)
         assert winner.refs == (40 if authorized else 10)
         reader.finished(request.request_id)
+        wait_until(lambda: winner.refs == 0)
+        monkeypatch.setattr(NativeOwnerChannel, "_rpc", rpc)
+        probe = make_request("after-rpc", request.prompt_token_ids, 4, sha256)
+        assert reader.match(probe, 0) == ((128, True) if authorized else (32, False))
+        reader.finished(probe.request_id)
         reader.close()
         assert winner.refs == 0
 
