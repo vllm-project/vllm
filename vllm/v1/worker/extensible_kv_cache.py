@@ -445,25 +445,42 @@ def set_torch_memory_limit(device: torch.device, num_bytes: int | None) -> None:
     torch.cuda.set_per_process_memory_fraction(fraction, device)
 
 
-def cap_torch_memory(device: torch.device, *, keep_free_bytes: int = 0) -> int:
+def cap_torch_memory(
+    device: torch.device, *, keep_free_bytes: int = 0, max_bytes: int | None = None
+) -> int:
     """Cap torch's caching allocator beside a KV cache allocated at its final
     size, i.e. not extensible, as `measure_kv_cache_blocks` caps it beside an
     extensible one: torch may grow into the memory free on device, less
     keep_free_bytes (e.g. multimodal IPC memory) and
-    KV_CACHE_NON_TORCH_RESERVE_BYTES for allocations outside it. Returns the
-    limit."""
-    left_free = (
-        current_platform.free_device_memory(device)
-        - keep_free_bytes
-        - KV_CACHE_NON_TORCH_RESERVE_BYTES
+    KV_CACHE_NON_TORCH_RESERVE_BYTES for allocations outside it, and no further
+    than max_bytes. Returns the limit."""
+    keep_free = keep_free_bytes + KV_CACHE_NON_TORCH_RESERVE_BYTES
+    free = current_platform.free_device_memory(device)
+    if free < keep_free:
+        # Free segments torch caches count as reserved, not free: hand them
+        # back so the memory kept free exists.
+        torch.accelerator.empty_cache()
+        free = current_platform.free_device_memory(device)
+        if free < keep_free:
+            logger.warning(
+                "Only %s GiB is free after warmup, %s GiB short of the %s GiB "
+                "kept for allocations outside torch's caching allocator; lower "
+                "the KV cache size to keep it.",
+                format_gib(free),
+                format_gib(keep_free - free),
+                format_gib(keep_free),
+            )
+    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(
+        free - keep_free, 0
     )
-    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
+    if max_bytes is not None:
+        torch_memory_limit = min(torch_memory_limit, max_bytes)
     set_torch_memory_limit(device, torch_memory_limit)
     logger.info(
         "Torch may reserve up to %s GiB, keeping %s GiB free for allocations "
         "outside its caching allocator.",
         format_gib(torch_memory_limit),
-        format_gib(KV_CACHE_NON_TORCH_RESERVE_BYTES),
+        format_gib(keep_free),
     )
     return torch_memory_limit
 

@@ -125,7 +125,6 @@ from vllm.v1.worker.extensible_kv_cache import (
     measure_kv_cache_blocks,
     pad_kv_cache_segments,
     registers_kv_cache_memory,
-    set_torch_memory_limit,
 )
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
@@ -245,11 +244,10 @@ class Worker(WorkerBase):
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
         self._weight_update_kv_cache_loan = ExitStack()
-        # Taken from the KV cache for frontend multimodal IPC, which torch's
-        # memory cap keeps free.
-        self._mm_ipc_reserved_bytes = 0
-        # Cap set on torch's caching allocator beside a non-extensible KV cache.
+        # Cap set on torch's caching allocator beside a non-extensible KV cache,
+        # and the per-process memory fraction it replaced.
         self._torch_memory_limit: int | None = None
+        self._prior_torch_memory_fraction = 1.0
 
         # Worker profiler. Enabled and configured through profiler_config.
         # Profiler wrapper is created lazily in profile() when start is called,
@@ -757,13 +755,11 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            remaining = reserve_mm_ipc_gpu_memory(
+            return reserve_mm_ipc_gpu_memory(
                 kv_cache_memory_bytes,
                 self.model_config.multimodal_config,
                 getattr(self.parallel_config, "_api_process_count", 1),
             )
-            self._mm_ipc_reserved_bytes = kv_cache_memory_bytes - remaining
-            return remaining
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
@@ -888,14 +884,11 @@ class Worker(WorkerBase):
                 "re-enabling it (the default as of v0.21.0)."
             )
 
-        kv_cache_memory_bytes = int(self.available_kv_cache_memory_bytes)
-        remaining = reserve_mm_ipc_gpu_memory(
-            kv_cache_memory_bytes,
+        return reserve_mm_ipc_gpu_memory(
+            int(self.available_kv_cache_memory_bytes),
             self.model_config.multimodal_config,
             getattr(self.parallel_config, "_api_process_count", 1),
         )
-        self._mm_ipc_reserved_bytes = kv_cache_memory_bytes - remaining
-        return remaining
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -1315,12 +1308,41 @@ class Worker(WorkerBase):
         kernel first needs it.
         """
         # Sleep mode frees memory torch still counts as reserved, so a cap
-        # would keep colocated code from using it.
-        if not current_platform.is_cuda_alike() or self.model_config.enable_sleep_mode:
+        # would keep colocated code from using it. cudaMallocAsync checks the
+        # fraction against live allocations, not against what it reserves.
+        if (
+            not current_platform.is_cuda_alike()
+            or self.model_config.enable_sleep_mode
+            or torch.cuda.memory.get_allocator_backend() != "native"
+        ):
             return
-        self._torch_memory_limit = cap_torch_memory(
-            self.device, keep_free_bytes=self._mm_ipc_reserved_bytes
+        # The fraction applies to the whole process: stay within one the host
+        # process set, and restore it at shutdown.
+        self._prior_torch_memory_fraction = torch.cuda.get_per_process_memory_fraction(
+            self.device
         )
+        total = torch.accelerator.get_memory_info(self.device)[1]
+        # From the config rather than from profiling, which ranks added by an
+        # elastic EP scale-up skip.
+        mm_ipc_bytes = total - reserve_mm_ipc_gpu_memory(
+            total,
+            self.model_config.multimodal_config,
+            getattr(self.parallel_config, "_api_process_count", 1),
+        )
+        self._torch_memory_limit = cap_torch_memory(
+            self.device,
+            keep_free_bytes=mm_ipc_bytes,
+            max_bytes=int(self._prior_torch_memory_fraction * total),
+        )
+
+    def _restore_torch_memory_fraction(self) -> None:
+        """Lift the cap, back to the fraction it replaced."""
+        if getattr(self, "_torch_memory_limit", None) is None:
+            return
+        torch.cuda.set_per_process_memory_fraction(
+            self._prior_torch_memory_fraction, self.device
+        )
+        self._torch_memory_limit = None
 
     def _maybe_activate_jit_monitor(self) -> None:
         # When JIT warmup is disabled (e.g. enforce_eager), runtime JIT
@@ -1917,9 +1939,7 @@ class Worker(WorkerBase):
             unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
         # The process may start another engine, which must not inherit the cap.
-        if getattr(self, "_torch_memory_limit", None) is not None:
-            set_torch_memory_limit(self.device, None)
-            self._torch_memory_limit = None
+        self._restore_torch_memory_fraction()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to
