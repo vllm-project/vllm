@@ -156,11 +156,15 @@ pub struct EngineCoreOutput {
     /// engine has a `watermark_config`.
     #[serde(default)]
     pub watermarking: Option<bool>,
-    /// Object listing `(key, start, end)` of the request's auxiliary outputs,
-    /// set on its final output when `AuxOutputConfig.object_key_prefix` is set.
+    /// Object listing of the request's auxiliary outputs, set on its final
+    /// output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
-    pub aux_objects: Option<Vec<(String, u64, u64)>>,
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
+
+/// One entry `(key, start, end)` of an auxiliary-output object listing: token
+/// positions `[start, end)` are the first rows of the object `key`.
+pub type AuxObject = (String, u64, u64);
 
 /// A request-level error that does not mark the engine as unhealthy.
 ///
