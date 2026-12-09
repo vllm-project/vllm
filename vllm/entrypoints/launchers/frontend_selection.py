@@ -238,20 +238,11 @@ def resolve_frontend(args: argparse.Namespace) -> FrontendDecision:
     return FrontendDecision("rust", "auto")
 
 
-def _starts_headless(args: argparse.Namespace) -> bool:
-    """Whether `ServeSubcommand.cmd` runs `run_headless`, which launches no
-    frontend."""
-    if getattr(args, "grpc", False) or args.data_parallel_multi_port_external_lb:
-        return False
-    return args.headless or (
-        args.api_server_count is not None and args.api_server_count < 1
-    )
-
-
-def select_frontend(args: argparse.Namespace) -> None:
+def select_frontend(args: argparse.Namespace, *, headless: bool) -> None:
     """Resolve the frontend once and write it back to `VLLM_USE_RUST_FRONTEND`
-    as `0` or `1`, which every later reader and child process sees."""
-    if _starts_headless(args):
+    as `0` or `1`, which every later reader and child process sees. `headless`
+    is whether the start launches no frontend."""
+    if headless:
         # No frontend to choose: whatever starts the frontend that serves these
         # engines decides, such as `vllm-rs serve`, which passes
         # `VLLM_USE_RUST_FRONTEND=1` to its engine. Under `auto`, only an engine

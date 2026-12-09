@@ -47,6 +47,19 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 """
 
 
+def starts_headless(args: argparse.Namespace) -> bool:
+    """Whether `vllm serve` runs `run_headless`, which launches no frontend.
+
+    `ServeSubcommand.cmd` routes with it, after filling in the default
+    `--api-server-count` (at least 1), and `validate` hands it to the frontend
+    selection before that."""
+    if getattr(args, "grpc", False) or args.data_parallel_multi_port_external_lb:
+        return False
+    return args.headless or (
+        args.api_server_count is not None and args.api_server_count < 1
+    )
+
+
 class ServeSubcommand(CLISubcommand):
     """The `serve` subcommand for the vLLM CLI."""
 
@@ -148,7 +161,7 @@ class ServeSubcommand(CLISubcommand):
 
         if is_multi_port:
             run_dp_supervisor(args)
-        elif args.api_server_count < 1:
+        elif starts_headless(args):
             run_headless(args)
         elif args.api_server_count > 1 or rust_frontend_path:
             run_multi_api_server(args)
@@ -162,7 +175,7 @@ class ServeSubcommand(CLISubcommand):
         # so they can run before `auto` is resolved; everything after reads the
         # resolved value.
         validate_parsed_serve_args(args)
-        select_frontend(args)
+        select_frontend(args, headless=starts_headless(args))
 
     def subparser_init(
         self, subparsers: argparse._SubParsersAction

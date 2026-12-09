@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 import vllm.envs as envs
+from vllm.entrypoints.cli.serve import starts_headless
 from vllm.entrypoints.common.cli_args import make_arg_parser
 from vllm.entrypoints.launchers import frontend_selection
 from vllm.entrypoints.launchers.frontend_selection import (
@@ -304,20 +305,33 @@ def test_frontend_neutral_general_plugin(stub, monkeypatch, group, dist, expecte
         assert decision == FrontendDecision("python", "auto", expected)
 
 
-@pytest.mark.parametrize("argv", [["--headless"], ["--api-server-count", "0"]])
+@pytest.mark.parametrize(
+    ("argv", "headless"),
+    [
+        ([], False),
+        (["--api-server-count", "2"], False),
+        (["--headless"], True),
+        (["--api-server-count", "0"], True),
+        # `ServeSubcommand.cmd` routes these before a headless start.
+        (["--grpc", "--headless"], False),
+        (["--data-parallel-multi-port-external-lb", "--headless"], False),
+    ],
+)
+def test_starts_headless(argv, headless):
+    assert starts_headless(serve_args(*argv)) is headless
+
+
 @pytest.mark.parametrize(
     ("env", "facts", "resolved"),
     [("0", None, "0"), ("1", None, "1"), ("auto", TEXT, "0"), ("auto", RUST_ONLY, "1")],
 )
-def test_headless_start_chooses_no_frontend(
-    stub, monkeypatch, argv, env, facts, resolved
-):
+def test_headless_start_chooses_no_frontend(stub, monkeypatch, env, facts, resolved):
     """A headless start launches no frontend: a forced value stays, and `auto`
     is `1` only for an engine processor that needs it, with no dry run and no
     log."""
     stub(env, facts, "unreached")
     monkeypatch.setattr(frontend_selection, "logger", None)
-    select_frontend(serve_args(*argv))
+    select_frontend(serve_args(), headless=True)
     assert os.environ["VLLM_USE_RUST_FRONTEND"] == resolved
 
 
@@ -339,7 +353,7 @@ def test_rust_only_model_requires_rust_with_media_on(monkeypatch, argv, requires
 def test_select_frontend_writes_back_the_decision(stub, dry_run, resolved):
     """Every later reader and child process sees a forced value."""
     stub("auto", TEXT, dry_run)
-    select_frontend(serve_args())
+    select_frontend(serve_args(), headless=False)
     assert os.environ["VLLM_USE_RUST_FRONTEND"] == resolved
     assert envs.VLLM_USE_RUST_FRONTEND is (resolved == "1")
 
