@@ -578,23 +578,23 @@ class _FusedAttention:
         table = self.tables.get(key)
         if table is not None:
             return table
-        host = torch.zeros(self.words, dtype=torch.int64)
-        n = self.af.DESC_WORDS
-        for i, w in rows.items():
-            host[i * n : (i + 1) * n] = torch.tensor(w, dtype=torch.int64)
-        table = torch.zeros(self.words, dtype=torch.int64, device=self.device)
+        # The copy's source is pinned and kept alive, so the copy does not
+        # block the host, whether captured or run eagerly.
         if torch.cuda.is_current_stream_capturing():
             if not self._pinned:
                 raise RuntimeError(
                     "Muse Spark monokernel: more fused-attention tables than "
                     "pinned buffers"
                 )
-            pinned = self._pinned.pop()
-            pinned.copy_(host)
-            self._keep.append(pinned)
-            table.copy_(pinned, non_blocking=True)
+            host = self._pinned.pop()
         else:
-            table.copy_(host)
+            host = torch.zeros(self.words, dtype=torch.int64, pin_memory=True)
+        n = self.af.DESC_WORDS
+        for i, w in rows.items():
+            host[i * n : (i + 1) * n] = torch.tensor(w, dtype=torch.int64)
+        self._keep.append(host)
+        table = torch.zeros(self.words, dtype=torch.int64, device=self.device)
+        table.copy_(host, non_blocking=True)
         self.tables[key] = table
         return table
 
