@@ -20,9 +20,12 @@ use super::validate::{validate_messages_input, validate_messages_request};
 use crate::error::{ApiError, chat_request_error, invalid_request};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::types::VllmXargs;
-use crate::utils::{ResolvedRequestContext, resolve_session_id};
+use crate::utils::{
+    ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params, resolve_session_id,
+    strip_billing_header_line,
+};
 
-pub(super) fn prepare_messages_request(
+pub(in crate::routes) fn prepare_messages_request(
     body: MessagesRequest,
     model: &LoraModelResolution,
     mut request_context: ResolvedRequestContext,
@@ -40,7 +43,13 @@ pub(super) fn prepare_messages_request(
     request.sampling_params.top_p = body.top_p;
     request.sampling_params.top_k = body.top_k;
     request.sampling_params.watermarking = body.watermarking;
-    request.sampling_params.vllm_xargs = body.vllm_xargs.map(VllmXargs::into_inner);
+    request.sampling_params.vllm_xargs = merge_kv_transfer_params(
+        merge_ec_transfer_params(
+            body.vllm_xargs.map(VllmXargs::into_inner),
+            body.ec_transfer_params.as_ref(),
+        ),
+        body.kv_transfer_params.as_ref(),
+    );
     request.decode_options.stop_strings = body.stop_sequences;
     request.decode_options.min_tokens = body.min_tokens.unwrap_or(0);
     request.intermediate = body.stream == Some(true);
@@ -152,7 +161,7 @@ fn resolve_tool_context(
                 ToolChoiceKind::None => ChatToolChoice::None,
                 ToolChoiceKind::Tool { name } => ChatToolChoice::Function { name },
             }),
-            !choice.disable_parallel_tool_use,
+            !choice.disable_parallel_tool_use.unwrap_or(false),
         ),
         None => (None, true),
     };
@@ -352,22 +361,10 @@ impl From<OutputEffort> for EffortValue {
 impl TextContent {
     /// Strip leading billing header lines and return whether content remains.
     fn strip_billing_headers(&mut self) -> bool {
-        fn strip_leading_billing_header(text: &mut String) -> bool {
-            if text.starts_with("x-anthropic-billing-header:") {
-                if let Some(header_line_end) = text.find('\n') {
-                    text.replace_range(..=header_line_end, "");
-                } else {
-                    text.clear();
-                }
-            }
-            !text.is_empty()
-        }
-
         match self {
-            Self::Text(text) => strip_leading_billing_header(text),
+            Self::Text(text) => strip_billing_header_line(text),
             Self::Blocks(blocks) => {
-                blocks
-                    .retain_mut(|TextBlock::Text { text, .. }| strip_leading_billing_header(text));
+                blocks.retain_mut(|TextBlock::Text { text, .. }| strip_billing_header_line(text));
                 !blocks.is_empty()
             }
         }
