@@ -187,6 +187,7 @@ class MistralLarge4Model(nn.Module, EagleModelMixin):
             index_group_builder = SparseMLAIndexGroupBuilder(
                 topk_indices_buffer,
                 get_sparse_mla_index_group_max_rows(vllm_config),
+                ubatch_rows=True,
             )
         # Never-written latent inputs for KV-sharing layers and the zero rope
         # key of NoPE layers.
