@@ -777,6 +777,25 @@ def test_merge_widths_cover_every_step_width(tp, draft):
     assert all(SLICES + 2 * rows <= BLOCKS for rows in widths)
 
 
+def test_tp2_merges_the_target_layers_at_up_to_four_requests(monkeypatch):
+    """At TP2 on gfx950 the target's runner merges K2 + K1 at the step widths
+    of 1..4 requests of 5 drafts, where its builds are tuned."""
+    from vllm.models.deepseek_v41.amd.mono import layer, runner
+
+    monkeypatch.setattr(layer, "GFX942", False)
+    monkeypatch.setattr(runner, "GFX942", False)
+    stub = SimpleNamespace(
+        merge_widths=md.MERGE_WIDTHS[(2, False)],
+        build=lambda rows, ratio: layer.MonoBuild(rows, 2, ratio),
+    )
+    merged = [
+        rows
+        for rows in range(1, md.MAX_ROWS + 1)
+        if runner.DSV41MonoLayer.merges(stub, rows)
+    ]
+    assert merged == [6, 12, 18, 24]
+
+
 @pytest.mark.parametrize("tp", [2, 4, 8])
 def test_ug_groups_are_one_or_two(tp):
     from vllm.models.deepseek_v41.amd.mono.runner import ug_groups_at
