@@ -1548,7 +1548,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1")
     ),
     # If set, the draft model's all-reduces (speculative decoding) skip
-    # quantized QuickReduce, for drafts whose acceptance drops under it
+    # QuickReduce, whose FP16 math saturates on drafts with activations
+    # beyond the FP16 range and drops their acceptance
     "VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION": lambda: (
         os.getenv("VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION", "False").lower()
         in ("true", "1")

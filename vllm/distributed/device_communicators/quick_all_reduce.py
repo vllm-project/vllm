@@ -368,11 +368,7 @@ class QuickAllReduce:
 
     def should_quick_allreduce(self, inp: torch.Tensor):
         """Check if quickreduce is available."""
-        if self.disabled or (
-            self.draft_full_precision
-            and _in_draft.get()
-            and self.qr_quant_level != QuickReduceRegime.FP
-        ):
+        if self.disabled or (self.draft_full_precision and _in_draft.get()):
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False

@@ -172,7 +172,7 @@ def test_should_quick_allreduce_uses_min_size_override():
     assert quick_reduce.should_quick_allreduce(below_builtin_min)
 
 
-def test_draft_full_precision_skips_quantized_levels_in_draft_only():
+def test_draft_full_precision_skips_quick_reduce_in_draft_only():
     quick_reduce = _make_quick_allreduce_for_test(min_size_mb=0)
     inp = torch.empty(8, dtype=torch.float16)
 
@@ -181,10 +181,10 @@ def test_draft_full_precision_skips_quantized_levels_in_draft_only():
 
     quick_reduce.draft_full_precision = True
     assert quick_reduce.should_quick_allreduce(inp)
-    with draft_quick_reduce():
-        assert not quick_reduce.should_quick_allreduce(inp)
-        quick_reduce.qr_quant_level = QuickReduceRegime.FP
-        assert quick_reduce.should_quick_allreduce(inp)
+    for level in (QuickReduceRegime.INT4, QuickReduceRegime.FP):
+        quick_reduce.qr_quant_level = level
+        with draft_quick_reduce():
+            assert not quick_reduce.should_quick_allreduce(inp)
 
 
 def test_quick_allreduce_min_size_env_unset(
