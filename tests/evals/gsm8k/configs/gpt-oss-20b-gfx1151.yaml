@@ -1,0 +1,19 @@
+# GPT-OSS without --enforce-eager on Strix Halo (gfx1151). GPQA always adds
+# --enforce-eager, so this is the run that goes through torch.compile and CUDA
+# graphs. Backends are auto-selected. The AITER step sets VLLM_ROCM_USE_AITER=1
+# on the command.
+model_name: "openai/gpt-oss-20b"
+# Provisional until measured on gfx1151. gpt-oss scores low on 5-shot
+# completions GSM8K (about 0.30 on MI355), so this catches a broken path, not
+# a small accuracy drift.
+accuracy_threshold: 0.30
+tolerance: 0.05
+num_questions: 1319
+num_fewshot: 5
+# The default 600 s also counts the time a request waits for a connection.
+rocm_request_timeout_seconds: 1800
+# Strix Halo shares its memory with the CPU, and an unset utilization
+# resolves to 1.0. 0.6 is what the Strix Halo GPQA steps run with.
+server_args: >-
+  --max-model-len 8192
+  --gpu-memory-utilization 0.6

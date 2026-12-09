@@ -6502,3 +6502,95 @@ steps:
   - tests/evals/gpt_oss/
   commands:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (Strix Halo) GSM8K Eval (GPT-OSS)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151.txt
+
+- label: ":amd: (Strix Halo) GSM8K Eval (GPT-OSS) (AITER)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1151.txt
+
+- label: ":amd: (R9700) GSM8K Eval (GPT-OSS)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (R9700) GSM8K Eval (GPT-OSS) (AITER)"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/compilation/
+  - vllm/kernels/aiter_ops.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gsm8k/
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-gfx1201.txt

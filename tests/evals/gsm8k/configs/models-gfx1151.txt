@@ -1,0 +1,2 @@
+# GFX1151 (Strix Halo) model configurations for GSM8K evaluation
+gpt-oss-20b-gfx1151.yaml
