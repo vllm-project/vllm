@@ -7,13 +7,13 @@ import pickle
 import secrets
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing import shared_memory
 from multiprocessing.synchronize import Lock as LockType
-from typing import Any
+from typing import Any, TypeAlias
 from unittest.mock import patch
 
 import torch
@@ -21,6 +21,8 @@ import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+ShmObjectReference: TypeAlias = tuple[int, int, list[int], str]
 
 
 class SingleWriterShmRingBuffer:
@@ -647,6 +649,23 @@ class SingleWriterShmObjectStorage:
             payload,
             hashlib.sha256,
         ).digest()
+
+    def retain_references(
+        self, references: Sequence[ShmObjectReference], count: int
+    ) -> None:
+        """Reserve more reads for each occurrence of an issued handle."""
+        for address, monotonic_id, signature, key in references:
+            self.verify_signature(key, address, monotonic_id, signature)
+        for _, monotonic_id, _, _ in references:
+            self.writer_flag[monotonic_id] += count
+
+    def release_references(
+        self, references: Sequence[ShmObjectReference], count: int
+    ) -> None:
+        """Release references that can no longer reach a reader."""
+        for address, monotonic_id, _, key in references:
+            if self.key_index.get(key) == (address, monotonic_id):
+                self.writer_flag[monotonic_id] -= count
 
     def increment_writer_flag(self, id: int) -> None:
         """Set the in-use flag for the writer."""
