@@ -582,5 +582,5 @@ class LlamaNemotronVLForSequenceClassification(
 
         pooler_config = vllm_config.model_config.pooler_config
         assert pooler_config is not None
-        classifier = self.language_model.classifier
+        classifier = self.language_model.score
         self.pooler = DispatchPooler.for_seq_cls(pooler_config, classifier=classifier)
