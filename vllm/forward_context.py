@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -16,6 +16,12 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ubatch_utils import UBatchSlices
+
+if TYPE_CHECKING:
+    from vllm.lora.ops.triton_ops.lora_kernel_metadata import LoRAKernelMeta
+    from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+
+    LoRATokenMappingOverride = tuple[PunicaWrapperBase, LoRAKernelMeta]
 
 logger = init_logger(__name__)
 
@@ -159,6 +165,7 @@ class ForwardContext:
     # tokens. Consumers can use it to skip work for padded tokens. None when
     # the producer does not set it.
     is_padding: torch.Tensor | None = None
+    lora_token_mapping_override: "LoRATokenMappingOverride | None" = None
 
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
@@ -214,6 +221,16 @@ def is_forward_context_available() -> bool:
     return _forward_context is not None
 
 
+def get_lora_token_mapping_override(
+    wrapper: "PunicaWrapperBase",
+) -> "LoRAKernelMeta | None":
+    if _forward_context is not None:
+        override = _forward_context.lora_token_mapping_override
+        if override is not None and override[0] is wrapper:
+            return override[1]
+    return None
+
+
 def in_piecewise_cudagraph() -> bool:
     """Whether the current forward runs in piecewise cudagraph mode (graph
     segments separated by eager breaks), at capture or replay time."""
@@ -234,6 +251,7 @@ def create_forward_context(
     additional_kwargs: dict[str, Any] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    lora_token_mapping_override: "LoRATokenMappingOverride | None" = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -252,6 +270,7 @@ def create_forward_context(
         skip_compiled=skip_compiled,
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
+        lora_token_mapping_override=lora_token_mapping_override,
     )
 
 

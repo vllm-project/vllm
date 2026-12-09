@@ -10,12 +10,14 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, LoRAConfig
 from vllm.forward_context import (
     BatchDescriptor,
     ForwardContext,
     override_forward_context,
 )
+from vllm.lora.layers import LoRAMapping
+from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
@@ -47,7 +49,6 @@ GROUPS = SimpleNamespace(
         ),
     ]
 )
-BLOCK_TABLES = (torch.zeros(4, 4, device=DEVICE),) * 2
 
 # decode (1 token), trimmed prefill (300 of 300), untrimmed prefill (100 of 300)
 QUERY_LENS = [1, 300, 100]
@@ -68,6 +69,7 @@ def state(monkeypatch, request):
     cfg.scheduler_config.max_num_batched_tokens = 1024
     cfg.scheduler_config.max_num_scheduled_tokens = None
     cfg.scheduler_config.long_prefill_token_threshold = 0
+    cfg.lora_config = None
     cfg.speculative_config = None
     cfg.parallel_config.data_parallel_size = 1
     cfg.parallel_config.enable_expert_parallel = False
@@ -130,6 +132,10 @@ def _input_batch(
     )
 
 
+def _block_tables() -> tuple[torch.Tensor, ...]:
+    return (torch.zeros(4, 4, device=DEVICE),) * 2
+
+
 def _slot_mappings(num_tokens: int) -> torch.Tensor:
     return torch.stack([torch.arange(num_tokens), torch.arange(num_tokens) * 10]).to(
         DEVICE
@@ -142,7 +148,7 @@ def _prepare(state, batch, cg_mode):
     state.prepare_attn(
         batch,
         cg_mode,
-        BLOCK_TABLES,
+        _block_tables(),
         _slot_mappings(batch.num_tokens_after_padding),
         [],
         GROUPS,
@@ -344,7 +350,9 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
             global_batch, BatchExecutionDescriptor(CUDAGraphMode.NONE, 514, None)
         )
         slots = _slot_mappings(2 * batch.num_tokens_after_padding)
-        state.prepare_attn(batch, CUDAGraphMode.NONE, BLOCK_TABLES, slots, [], GROUPS)
+        state.prepare_attn(
+            batch, CUDAGraphMode.NONE, _block_tables(), slots, [], GROUPS
+        )
         replay = state.decoder_replay_layers.replay_batch
         assert replay is not None and replay.num_padded == 129
         assert replay.rows.tolist() == expected_rows
@@ -361,7 +369,7 @@ def test_pcp_replay_keeps_global_tail_after_prefix_hit(state, monkeypatch):
         assert replay.forward_context.is_padding.sum() == 2 * (129 - len(expected_rows))
     # No request trims: every rank keeps the whole batch.
     state._keeps_rows_np[1] = True
-    state.prepare_attn(batch, CUDAGraphMode.NONE, BLOCK_TABLES, slots, [], GROUPS)
+    state.prepare_attn(batch, CUDAGraphMode.NONE, _block_tables(), slots, [], GROUPS)
     assert state.decoder_replay_layers.replay_batch is None
 
 
@@ -441,13 +449,13 @@ def test_whole_batch_forwards_get_no_replay_batch(state):
 @pytest.fixture
 def dp_state(state, monkeypatch):
     """`state` on DP rank 0 of 2; `state.other` sets what rank 1 reports
-    (trims, replay tokens)."""
+    (trims, replay tokens, has adapter)."""
     import vllm.models.deepseek_v41.nvidia.model_state as module
 
     state.vllm_config.parallel_config.data_parallel_size = 2
     state.vllm_config.parallel_config.data_parallel_rank = 0
     state.vllm_config.parallel_config.is_moe_model = True
-    state.other = (False, 0)
+    state.other = (False, 0, False)
 
     def all_reduce(tensor, group):
         tensor[:, 1] = torch.tensor(state.other, dtype=torch.int32)
@@ -460,10 +468,10 @@ def dp_state(state, monkeypatch):
 def test_dp_ranks_replay_together(dp_state):
     """A trimming rank makes the others replay too, on every rank's count."""
     short = _input_batch([100, 100], [100, 100], [True, True])
-    dp_state.other = (False, 200)
+    dp_state.other = (False, 200, False)
     assert _prepare(dp_state, short, CUDAGraphMode.NONE) == (None, None)
 
-    dp_state.other = (True, 300)  # rank 1 trims to 300 rows
+    dp_state.other = (True, 300, False)  # rank 1 trims to 300 rows
     replay, build = _prepare(dp_state, short, CUDAGraphMode.NONE)
     assert replay is not None
     assert replay.rows.tolist() == list(range(200))  # this rank keeps every row
@@ -471,10 +479,36 @@ def test_dp_ranks_replay_together(dp_state):
     assert dp_metadata.num_tokens_across_dp_cpu.tolist() == [200, 300]
 
 
+def test_replay_lora_uses_kept_rows_and_peer_adapter_presence(dp_state):
+    config = LoRAConfig(max_loras=2, max_lora_rank=8)
+    punica = PunicaWrapperGPU(1024, 16, DEVICE, lora_config=config)
+    vision = PunicaWrapperGPU(1024, 16, DEVICE, lora_config=config)
+    dp_state.set_language_lora_wrapper(punica)
+    batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
+
+    for adapters, peer_has_lora, lora_case, expected in (
+        ((0,) * 401, False, 0, [-1] * 229),
+        ((0,) * 401, True, 3, [-1] * 229),
+        ((0,) + (2,) * 300 + (1,) * 100, False, 3, [-1] + [1] * 128 + [0] * 100),
+    ):
+        dp_state.other = (True, 229, peer_has_lora)
+        punica.update_metadata(
+            LoRAMapping(adapters, (0,)), [1, 2], max_loras=3, vocab_size=64
+        )
+        replay, _ = _prepare(dp_state, batch, CUDAGraphMode.NONE)
+        context = replay.forward_context
+        assert context.batch_descriptor.num_active_loras == lora_case
+        with override_forward_context(context):
+            meta = punica.token_mapping_meta
+            assert meta.no_lora_flag_cpu.item() == (lora_case == 0)
+            assert meta.token_lora_mapping[: replay.rows.numel()].tolist() == expected
+            assert vision.token_mapping_meta is vision.full_token_mapping_meta
+
+
 def test_idle_dp_rank_dummy_trims_with_its_peers(dp_state):
     """An idle rank's dummy keeps one row, so peers do not wait on its replay."""
     dummy = _input_batch([256, 256], [256, 256], [False, False])
-    dp_state.other = (True, 129)
+    dp_state.other = (True, 129, False)
     replay, _ = _prepare(dp_state, dummy, CUDAGraphMode.NONE)
     assert replay is not None and replay.rows.shape[0] == 1
     dp_metadata = replay.forward_context.dp_metadata
@@ -517,6 +551,7 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     cfg.scheduler_config.max_num_batched_tokens = 1024
     cfg.parallel_config.data_parallel_size = 1
     cfg.parallel_config.prefill_context_parallel_size = 1
+    cfg.lora_config = None
     cfg.compilation_config.fast_moe_cold_start = False
     cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     layers = SimpleNamespace(
@@ -551,7 +586,7 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
     state.prepare_attn(
         batch,
         CUDAGraphMode.NONE,
-        BLOCK_TABLES,
+        _block_tables(),
         _slot_mappings(batch.num_tokens_after_padding),
         [],
         groups,
@@ -568,7 +603,7 @@ def test_dp_ranks_pad_to_one_replay_graph(dp_state):
     dp_state.replay_cudagraphs.dispatch.return_value = BatchExecutionDescriptor(
         CUDAGraphMode.PIECEWISE, 512, None
     )
-    dp_state.other = (True, 300)
+    dp_state.other = (True, 300, False)
     batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
     replay, _ = _prepare(dp_state, batch, CUDAGraphMode.NONE)
     assert dp_state.replay_cudagraphs.dispatch.call_args.args[:2] == (3, 300)

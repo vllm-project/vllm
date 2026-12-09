@@ -23,7 +23,13 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
     """Breakable PIECEWISE graphs of the replay layers keyed by the replay batch's
     padded size. They read the layer inputs from static buffers."""
 
-    def __init__(self, vllm_config: VllmConfig, device, layers: DecoderReplayLayers):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        layers: DecoderReplayLayers,
+        lora_case: int = 0,
+    ):
         compilation = copy(vllm_config.compilation_config)
         scheduler = vllm_config.scheduler_config
         sizes = compilation.decoder_replay_cudagraph_capture_sizes
@@ -53,7 +59,11 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         replay_config = copy(vllm_config)
         replay_config.compilation_config = compilation
         super().__init__(
-            replay_config, device, CUDAGraphMode.PIECEWISE, {1: scheduler.max_num_seqs}
+            replay_config,
+            device,
+            CUDAGraphMode.PIECEWISE,
+            {1: scheduler.max_num_seqs},
+            lora_capture_cases=[0, lora_case] if lora_case else [0],
         )
         self.layers = layers
         self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(

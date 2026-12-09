@@ -10,6 +10,7 @@ from typing import Any, final
 
 import torch
 
+from vllm.forward_context import get_lora_token_mapping_override
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_torch
 from vllm.lora.utils import get_captured_lora_counts
@@ -56,7 +57,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             self.max_loras, self.lora_config.specialize_active_lora
         )
 
-        self.token_mapping_meta = LoRAKernelMeta.make(
+        self.full_token_mapping_meta = LoRAKernelMeta.make(
             self.max_loras,
             max_num_batched_tokens,
             device=device,
@@ -92,8 +93,30 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         # TODO avoid gpu<->cpu sync here
         with gpu_sync_allowed():
             # Prepare cuda kernel metadata tensors
-            self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
+            self.full_token_mapping_meta.prepare_tensors(self.token_lora_indices)
             self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+
+    @property
+    def token_mapping_meta(self) -> "LoRAKernelMeta":
+        return get_lora_token_mapping_override(self) or self.full_token_mapping_meta
+
+    def has_active_lora(self) -> bool:
+        return not self.full_token_mapping_meta.no_lora_flag_cpu.item()
+
+    def prepare_replay_lora(
+        self,
+        meta: "LoRAKernelMeta",
+        rows: torch.Tensor,
+        num_tokens: int,
+        *,
+        has_lora: bool,
+        dummy: bool,
+    ) -> None:
+        meta.no_lora_flag_cpu.fill_(not has_lora)
+        mapping = self.full_token_mapping_meta.token_lora_mapping
+        meta.prepare_replay(
+            mapping if has_lora and not dummy else None, rows, num_tokens
+        )
 
     def add_shrink(
         self,
@@ -290,7 +313,11 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             and x.dtype == lora_a_stacked.dtype == lora_b_stacked.dtype == y.dtype
         ):
             lora_grouped_linear_torch(
-                y, x, lora_a_stacked, lora_b_stacked, self.token_lora_indices
+                y,
+                x,
+                lora_a_stacked,
+                lora_b_stacked,
+                self.token_mapping_meta.token_lora_mapping,
             )
             return
 

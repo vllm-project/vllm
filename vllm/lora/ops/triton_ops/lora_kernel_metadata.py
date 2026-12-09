@@ -97,6 +97,35 @@ class LoRAKernelMeta:
             else [],
         )
 
+    @classmethod
+    def make_fixed_slots(
+        cls, max_loras: int, max_num_tokens: int, device: torch.device
+    ) -> "LoRAKernelMeta":
+        """Keep one launch shape for every adapter mix, including padding."""
+        meta = cls.make(max_loras, max_num_tokens, device)
+        torch.arange(-1, max_loras, out=meta.active_lora_ids)
+        meta.num_active_loras_cpu.copy_(meta.default_num_active_loras_cpu)
+        return meta
+
+    def prepare_replay(
+        self, mapping: torch.Tensor | None, rows: torch.Tensor, num_tokens: int
+    ) -> None:
+        """Gather token slots and regroup them without reading GPU data on the host."""
+        slots = self.token_lora_mapping[:num_tokens]
+        num_rows = rows.numel() if mapping is not None else 0
+        if mapping is not None:
+            torch.index_select(mapping, 0, rows, out=slots[:num_rows])
+        slots[num_rows:].fill_(-1)
+
+        sorted_slots, order = torch.sort(slots, stable=True)
+        self.token_indices_sorted_by_lora_ids[:num_tokens].copy_(order)
+        starts = self.lora_token_start_loc
+        torch.searchsorted(
+            sorted_slots, self.active_lora_ids, out_int32=True, out=starts[:-1]
+        )
+        starts[-1:].fill_(num_tokens)
+        torch.sub(starts[1:], starts[:-1], out=self.num_tokens_per_lora)
+
     def _reset(self):
         self.active_lora_ids.fill_(-1)
         self.num_tokens_per_lora.fill_(0)
