@@ -95,12 +95,13 @@ def in_place_draft_refresh_supported(vllm_config: VllmConfig) -> bool:
     under it the later draft steps would write the drafter's K/V and indexer
     keys at the first step's slots. There the speculator rebuilds the metadata
     per draft step instead. The layout is read from the cache config, as the
-    engine resolved it; an unresolved layout is the default layer-compact one.
+    engine resolved it; an unresolved layout counts as block-outer, the only
+    layout the SDSA caches take (SDSA_KV_CACHE_LAYOUTS).
     """
     try:
         layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     except ValueError:
-        return True
+        return False
     if layout.is_block_outermost:
         logger.info_once(
             "SDSA: the %s KV cache layout is block-outer, so draft decode "
@@ -185,8 +186,9 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # The SDSA builders refresh draft decode metadata in place, so MTP
-        # records all draft decode steps in one CUDA graph.
+        # In place (MTP then records all draft decode steps in one CUDA graph)
+        # only under a layout that keeps the slots, which the block-outer SDSA
+        # caches do not.
         self.supports_draft_decode_metadata_update = in_place_draft_refresh_supported(
             vllm_config
         )

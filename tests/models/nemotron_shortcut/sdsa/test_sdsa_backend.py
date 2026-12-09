@@ -676,11 +676,14 @@ def test_decode_cudagraph_replays_changed_metadata(
 
 @pytest.mark.parametrize("rows", [1, 4])
 @torch.inference_mode()
-def test_draft_refresh_matches_a_build(rows, workspace_init) -> None:
+def test_draft_refresh_matches_a_build(rows, monkeypatch, workspace_init) -> None:
     """A draft decode step's in-place refresh of a decode batch's metadata
     (update_draft_decode_metadata, after the drafter advanced its lengths on
     the device) writes what a build of the new lengths writes, also after
-    another step's build reused the builders' buffers."""
+    another step's build reused the builders' buffers. The refresh runs only
+    under a layout that keeps the slots (not the block-outer SDSA caches'), so
+    the test stands in for one."""
+    monkeypatch.setattr(backend, "in_place_draft_refresh_supported", lambda c: True)
     config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=False)
     worker = worker_config(20, 20480, 3 * rows + 300, drafts=rows - 1)
     fixture = SdsaFixture(worker, config, slack=rows - 1)
