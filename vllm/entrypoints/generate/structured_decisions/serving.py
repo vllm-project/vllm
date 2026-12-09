@@ -13,7 +13,7 @@ from vllm.entrypoints.openai.decisions.question_types import (
     build_question,
 )
 from vllm.entrypoints.openai.decisions.serving import BaseServingDecisions
-from vllm.entrypoints.openai.decisions.strategies import DecisionLimits
+from vllm.entrypoints.openai.decisions.strategies import DecisionLimits, state_text
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 
 from .protocol import (
@@ -104,11 +104,14 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 if raw_request is None
                 else await self._get_trace_headers(raw_request.headers)
             )
+            state = self.strategy.render_state(request.state)
+            if self.request_logger is not None:
+                self._log_inputs(request_id, state_text(state), None, lora_request)
             read_fn = self.strategy.read_joint if joint else self.strategy.read
             reads = await read_fn(
                 questions,
                 request.instructions,
-                self.strategy.render_state(request.state),
+                state,
                 request_id=request_id,
                 chat_template_kwargs=request.chat_template_kwargs,
                 lora_request=lora_request,
@@ -116,6 +119,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
                 media=media,
+                data_parallel_rank=self._get_data_parallel_rank(raw_request),
                 **read_kwargs,
             )
         except StructuredDecisionError as e:

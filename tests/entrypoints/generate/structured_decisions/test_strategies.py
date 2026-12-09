@@ -477,10 +477,14 @@ async def test_state_is_prefilled_once_before_the_reads(
     request = StructuredDecisionRequest(
         state="word " * state_words, questions=questions, cache_salt="tenant"
     )
-    response = await serving.create_decision(request)
+    raw_request = Request(
+        {"type": "http", "headers": [(b"x-data-parallel-rank", b"1")]}
+    )
+    response = await serving.create_decision(request, raw_request)
     assert isinstance(response, StructuredDecisionResponse)
     calls = engine.generate.call_args_list
     assert len(calls) == n_questions + warms
+    assert all(call.kwargs.get("data_parallel_rank") == 1 for call in calls)
     if not warms:
         return
     warm, reads = calls[0], calls[1:]
@@ -1090,12 +1094,14 @@ def decision_server(engine_and_renderer):
         def __init__(self):
             self.admitted = []
             self.generated = []
+            self.ranks = []
 
         def check_admission(self, count):
             self.admitted.append(count)
 
         async def generate(self, prompt, params, request_id, **kwargs):
             self.generated.append(prompt)
+            self.ranks.append(kwargs.get("data_parallel_rank"))
             if self.failure == "bad_request":
                 raise ValueError("Invalid generation input")
             if self.failure == "no_result":
@@ -1239,19 +1245,23 @@ def test_generation_failures_are_server_errors(decision_server, endpoint, failur
     assert len(server.engine.generated) == 1
 
 
-def test_decisions_logging_includes_receipt_and_body(
-    decision_server, caplog, monkeypatch
+@pytest.mark.parametrize("endpoint", ["decisions", "systemone"])
+def test_request_logging_includes_receipt_input_and_body(
+    decision_server, caplog, monkeypatch, endpoint
 ):
     logger_name = "vllm.entrypoints.serve.utils.request_logger"
     monkeypatch.setattr(logging.getLogger(logger_name), "propagate", True)
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         response = decision_server.client.post(
-            "/v1/decisions", json=decision_body("decisions")
+            f"/v1/{endpoint}", json=decision_body(endpoint, count=2)
         )
     assert response.status_code == 200, response.text
-    assert "Received request decision-test-request" in caplog.text
-    assert "evidence" in caplog.text
-    assert '"safety_identifier":"test-user"' in caplog.text
+    assert caplog.text.count("Received request decision-test-request") == 1
+    assert "Request decision-test-request details: prompt: 'evidence'" in caplog.text
+    if endpoint == "decisions":
+        assert '"safety_identifier":"test-user"' in caplog.text
+    else:
+        assert '"state":"evidence"' in caplog.text
 
 
 def test_prompts_retain_question_order(decision_server):
@@ -1260,6 +1270,20 @@ def test_prompts_retain_question_order(decision_server):
     assert response.status_code == 200, response.text
     for i, prompt in enumerate(server.engine.generated):
         assert f"Question {i}" in server.tokenizer.decode(prompt["prompt_token_ids"])
+
+
+@pytest.mark.parametrize("endpoint", ["decisions", "systemone"])
+@pytest.mark.parametrize("header,rank", [(None, None), ("1", 1)])
+def test_data_parallel_rank_reaches_every_read(decision_server, endpoint, header, rank):
+    """The X-data-parallel-rank header pins each question's read to that rank."""
+    server = decision_server
+    response = server.client.post(
+        f"/v1/{endpoint}",
+        json=decision_body(endpoint, 2),
+        headers={} if header is None else {"X-data-parallel-rank": header},
+    )
+    assert response.status_code == 200, response.text
+    assert server.engine.ranks == [rank] * 2
 
 
 DGEMMA = "google/diffusiongemma-26B-A4B-it"
@@ -1435,7 +1459,10 @@ async def test_joint_read_splits_by_the_served_canvas(dgemma, served, count, can
         },
         joint=True,
     )
-    response = await serving.create_decision(request)
+    raw_request = Request(
+        {"type": "http", "headers": [(b"x-data-parallel-rank", b"1")]}
+    )
+    response = await serving.create_decision(request, raw_request)
     assert isinstance(response, StructuredDecisionResponse)
     engine.check_admission.assert_called_once_with(canvases)
     assert response.joint is not None
@@ -1448,6 +1475,7 @@ async def test_joint_read_splits_by_the_served_canvas(dgemma, served, count, can
     tokenizer = strategy._tokenizer()
     number = 1
     for call, read in zip(calls, split):
+        assert call.kwargs.get("data_parallel_rank") == 1
         # Numbering runs on across canvases.
         prompt = tokenizer.decode(call.args[0]["prompt_token_ids"])
         assert f"Question {number}: Is {number - 1} even?" in prompt
@@ -1818,7 +1846,7 @@ def knowline_reader(knowline_context, request):
         weights = {357: 0.125, 417: 0.25, 189643: 0.5}
         lps = {
             t: Logprob(math.log(weights.get(t, 0.0001)))
-            for t in params.logprob_token_ids
+            for t in params.logprob_token_ids or []
         }
         if getattr(request, "param", None) == "nonfinite":
             lps = dict.fromkeys(lps, Logprob(-math.inf))
@@ -1831,7 +1859,7 @@ def knowline_reader(knowline_context, request):
     return KnowLineStrategy(knowline_context)
 
 
-async def read_knowline(strategy, questions, state="state"):
+async def read_knowline(strategy, questions, state="state", data_parallel_rank=None):
     return await strategy.read(
         questions,
         None,
@@ -1840,6 +1868,7 @@ async def read_knowline(strategy, questions, state="state"):
         chat_template_kwargs=None,
         lora_request=None,
         priority=0,
+        data_parallel_rank=data_parallel_rank,
     )
 
 
@@ -1942,6 +1971,23 @@ async def test_knowline_reads_the_requested_label_ids(
 
 
 @pytest.mark.asyncio
+async def test_knowline_data_parallel_rank_reaches_the_warm_and_every_read(
+    knowline_reader, knowline_context
+):
+    engine = knowline_context.engine_client
+    engine.model_config = SimpleNamespace(is_hybrid=True)
+    engine.vllm_config.cache_config.enable_prefix_caching = True
+    questions = [knowline_question("noul"), knowline_question("noul", qid="other")]
+    await read_knowline(
+        knowline_reader, questions, state="word " * 200, data_parallel_rank=1
+    )
+    ranks = [
+        call.kwargs.get("data_parallel_rank") for call in engine.generate.call_args_list
+    ]
+    assert ranks == [1, 1, 1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("knowline_reader", ["nonfinite"], indirect=True)
 async def test_knowline_rejects_nonfinite_logprobs(knowline_reader):
     with pytest.raises(GenerationError, match="no finite label logprob"):
@@ -1999,6 +2045,29 @@ async def test_knowline_trusted_request_template(
     prompt = engine.generate.call_args.args[0]
     text = knowline_tokenizer.decode(prompt["prompt_token_ids"])
     assert text.startswith("MARKER-42-EVAL")
+
+
+@pytest.mark.asyncio
+async def test_knowline_request_logging_serializes_non_string_state(
+    knowline_reader, caplog, monkeypatch
+):
+    logger_name = "vllm.entrypoints.serve.utils.request_logger"
+    monkeypatch.setattr(logging.getLogger(logger_name), "propagate", True)
+    engine = knowline_reader.context.engine_client
+    service = serving(engine, knowline_reader)
+    service.request_logger = RequestLogger(max_log_len=None)
+    request = StructuredDecisionRequest(
+        model=engine.model_config.model,
+        request_id="r",
+        state={"messages": [{"role": "user", "content": "Billed twice"}]},
+        questions={"q": {"type": "noul"}},
+    )
+    with caplog.at_level(logging.DEBUG, logger=logger_name):
+        response = await service.create_decision(request)
+    assert not isinstance(response, ErrorResponse), response
+    assert "Received request decision-r" in caplog.text
+    assert "Request decision-r details: prompt:" in caplog.text
+    assert "Billed twice" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2338,14 +2407,19 @@ async def test_nemotron_reads_the_checkpoint_prompt_on_both_apis(nemotron):
     state = 'He said "my card was charged twice" (é).'
 
     async def decide(*names):
+        raw_request = Request(
+            {"type": "http", "headers": [(b"x-data-parallel-rank", b"1")]}
+        )
         response = await nemotron.systemone.create_decision(
             StructuredDecisionRequest(
                 model="Qwen/Qwen3-0.6B",
                 state=state,
                 questions={name: NEMOTRON_QUESTIONS[name] for name in names},
-            )
+            ),
+            raw_request,
         )
         assert isinstance(response, StructuredDecisionResponse)
+        assert nemotron.engine.generate.call_args.kwargs.get("data_parallel_rank") == 1
         (ids,), (params,) = nemotron_reads(nemotron)
         return response, ids, params
 
