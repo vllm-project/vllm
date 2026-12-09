@@ -224,6 +224,7 @@ def test_transport_requires_suspension_and_no_nvls(
         "VLLM_ALLREDUCE_USE_FLASHINFER": "0",
         "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
         "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": "0",
+        "VLLM_ALLREDUCE_USE_PINNED_HOST": "0",
         "VLLM_USE_NCCL_SYMM_MEM": "0",
     }
     for key, value in env.items():
