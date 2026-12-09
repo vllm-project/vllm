@@ -164,8 +164,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         from vllm.v1.core.single_type_kv_cache_manager import (
             CrossAttentionManager,
+            FullAttentionManager,
             MambaManager,
         )
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
         unsupported: list[str] = []
         store_group_ids = kv_cache_config.prefix_cacheable_group_ids
@@ -173,8 +175,10 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "MooncakeStore requires at least one prefix-cacheable KV cache group"
             )
+        pcp = vllm_config.parallel_config.prefill_context_parallel_size
         for group_id in store_group_ids:
-            config = kv_cache_config.kv_cache_groups[group_id].manager_config
+            group = kv_cache_config.kv_cache_groups[group_id]
+            config = group.manager_config
             if issubclass(config.manager_cls, CrossAttentionManager):
                 unsupported.append(f"group {group_id}: cross-attention")
             params = config.params
@@ -183,9 +187,18 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 and not params.enable_prefix_caching
             ):
                 unsupported.append(f"group {group_id}: Mamba without prefix caching")
-        pcp = vllm_config.parallel_config.prefill_context_parallel_size
-        if len(store_group_ids) > 1 and pcp > 1:
-            unsupported.append(f"PCP > 1 (pcp={pcp}) with hybrid attention")
+            if len(store_group_ids) > 1 and pcp > 1:
+                supports_hybrid_pcp = all(
+                    isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs
+                ) and (
+                    issubclass(config.manager_cls, FullAttentionManager)
+                    or not group.dcp_sharded
+                )
+                if not supports_hybrid_pcp:
+                    unsupported.append(
+                        f"group {group_id}: PCP > 1 (pcp={pcp}) "
+                        "requires full or replicated sliding-window MLA"
+                    )
         if unsupported:
             raise ValueError(
                 "MooncakeStoreConnector does not support: " + "; ".join(unsupported)
