@@ -168,10 +168,10 @@ def _extends_dflash(architecture, config_name):
 def test_monitor_rejects_unsupported_speculation(
     tmp_path, monkeypatch, method, kwargs, match
 ):
-    monkeypatch.setattr(
-        speculator_config_module,
-        "_CUSTOM_CONFIGS",
-        {"custom_eagle3": _CustomEagle3SpeculatorConfig},
+    # Register the custom method for this test only.
+    monkeypatch.setattr(speculator_config_module, "_CUSTOM_CONFIGS", {})
+    speculator_config_module.register_speculative_method(
+        "custom_eagle3", _CustomEagle3SpeculatorConfig
     )
     spec_config = _speculative_config(tmp_path, method, **kwargs)
     config = _monitor_config(tmp_path)
