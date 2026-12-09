@@ -52,6 +52,9 @@ TOOL_FIELD = "tool_calls"
 _THINKING_FIELD = "thinking"
 _REASONING_FIELDS = (REASONING_FIELD, _THINKING_FIELD)
 _SUPPORTED_FIELDS = frozenset({*_REASONING_FIELDS, CONTENT_FIELD, TOOL_FIELD})
+# Prompt tails, in tokens, searched for the start anchor before decoding the whole
+# prompt.
+_PROMPT_WINDOWS = (64, 512, 4096)
 
 
 def _tool_dict(tool: Any) -> dict[str, Any]:
@@ -91,6 +94,23 @@ def _decode(tokenizer: TokenizerLike, token_ids: Sequence[int]) -> str:
         )
     except TypeError:
         return tokenizer.decode(token_ids, skip_special_tokens=False)
+
+
+def _decode_prompt(
+    tokenizer: TokenizerLike, template: ResponseTemplate, token_ids: Sequence[int]
+) -> str:
+    """The end of the prompt from before its last start anchor: the parser drops
+    the prompt before the anchor, so only that is decoded."""
+    for window in _PROMPT_WINDOWS:
+        if window >= len(token_ids):
+            break
+        text = _decode(tokenizer, token_ids[-window:])
+        # The first character of a suffix can decode differently.
+        if any(
+            anchor.start() > 0 for anchor in template.start_anchor_re.finditer(text)
+        ):
+            return text
+    return _decode(tokenizer, token_ids)
 
 
 def resolve_response_template(
@@ -381,7 +401,9 @@ class ResponseTemplateReasoningParser(ReasoningParser):
         try:
             parser = ResponseParser(
                 self.response_template,
-                prefix=_decode(self.model_tokenizer, input_ids),
+                prefix=_decode_prompt(
+                    self.model_tokenizer, self.response_template, input_ids
+                ),
             )
         except Exception:
             return False
@@ -671,7 +693,9 @@ class ResponseTemplateParser(Parser):
         if prompt_token_ids == self._prompt_token_ids:
             return
         self._prompt_token_ids = prompt_token_ids
-        self._prefix = _decode(self.model_tokenizer, prompt_token_ids)
+        self._prefix = _decode_prompt(
+            self.model_tokenizer, self.response_template, prompt_token_ids
+        )
         self._stream = None
         self._reasoning_counter = None
 
