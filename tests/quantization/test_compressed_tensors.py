@@ -18,14 +18,16 @@ from compressed_tensors.quantization import (
 
 from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import load_model_without_vllm_runner
-from vllm.config import VllmConfig, set_current_vllm_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
-    Fp8BlockScaledMMLinearKernel,
+    Fp8BlockLinearKernel,
+    TorchW8A16Fp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
@@ -59,6 +61,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     kFp8Dynamic128Sym,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -66,6 +69,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
+from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 
 # AITER only supports per-channel-per-channel INT8 gemm
@@ -356,6 +360,68 @@ def test_compressed_tensors_fp8(monkeypatch, dist_init, workspace_init):
     assert torch.isfinite(logits).all()
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="TorchW8A16Fp8LinearKernel serves FP8 weight-only on ROCm",
+)
+@pytest.mark.parametrize("strategy", ["channel", "tensor"])
+@pytest.mark.parametrize(
+    "widths,k", [([768, 768], 1536), ([512, 256], 1024), ([1024], 384)]
+)
+@override_parallel_groups(SingleRankGroup())
+def test_compressed_tensors_w8a16_fp8_torch_kernel(
+    default_vllm_config, strategy, widths, k
+):
+    """FP8 weight-only checkpoints dequantize the (K, N) weight the scheme
+    hands over, scaling each output channel. The square fused layer catches a
+    scale applied along K, which a shape check would miss."""
+    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    n = sum(widths)
+    weights = QuantizationArgs(
+        num_bits=8, type="float", strategy=strategy, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "float-quantized", "config_groups": {}}
+    )
+    scheme = config._get_scheme_from_parts(weights, None)
+    assert isinstance(scheme, CompressedTensorsW8A16Fp8)
+
+    set_random_seed(0)
+    layer = torch.nn.Module()
+    with torch.device(current_platform.device_type):
+        scheme.create_weights(
+            layer,
+            input_size_per_partition=k,
+            output_partition_sizes=widths,
+            input_size=k,
+            output_size=n,
+            params_dtype=torch.bfloat16,
+            weight_loader=None,
+        )
+        if strategy == "channel":
+            layer.weight_scale.copy_(torch.rand(n, 1) * 1e-2 + 1e-3)
+            channel_scale = layer.weight_scale.view(-1)
+        else:
+            shard_scales = torch.rand(len(widths)) * 1e-2 + 1e-3
+            layer.weight_scale.copy_(shard_scales)
+            channel_scale = shard_scales.repeat_interleave(torch.tensor(widths))
+        layer.weight.copy_(torch.randn(n, k).to(torch.float8_e4m3fn))
+        x = torch.randn(16, k, dtype=torch.bfloat16)
+    assert isinstance(scheme.linear_kernel, TorchW8A16Fp8LinearKernel)
+    ref_weight = layer.weight.float() * channel_scale[:, None]
+
+    scheme.process_weights_after_loading(layer)
+
+    assert layer.weight.shape == (n, k)
+    assert torch.equal(layer.weight, ref_weight.to(torch.bfloat16))
+    torch.testing.assert_close(
+        scheme.apply_weights(layer, x).float(),
+        x.float() @ ref_weight.t(),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
 def test_compressed_tensors_w8a8_fp8_moe_forwards_swiglu_params():
     quant_method = object.__new__(CompressedTensorsW8A8Fp8MoEMethod)
     quant_method.input_quant = QuantizationArgs(
@@ -500,7 +566,7 @@ def test_compressed_tensors_nvfp4(args, dist_init, workspace_init):
 )
 @pytest.mark.parametrize(
     "args",
-    [("vllm-project/TinyLlama-1.1B-Chat-v1.0-W4A8-e2e", CompressedTensorsW4A8Fp8)],
+    [("vllm/TinyLlama-1.1B-Chat-v1.0-W4A8-e2e", CompressedTensorsW4A8Fp8)],
 )
 def test_compressed_tensors_w4a8_fp8(vllm_runner, args):
     model, scheme = args
@@ -588,11 +654,11 @@ def test_compressed_tensors_fp8_block_enabled(
     assert isinstance(qkv_proj.quant_method, CompressedTensorsLinearMethod)
     assert isinstance(qkv_proj.scheme, CompressedTensorsW8A8Fp8)
     if linear_backend == "marlin":
-        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFp8LinearKernel)
         assert qkv_proj.weight.dtype is torch.int32
         assert qkv_proj.weight_scale.dtype is qkv_proj.orig_dtype
     else:
-        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockLinearKernel)
         assert qkv_proj.weight.dtype is fp8_dtype
         assert qkv_proj.weight_scale.dtype is torch.float32
     assert len(qkv_proj.weight.shape) == 2
@@ -1100,7 +1166,7 @@ def test_scheme_selection(
 )
 def test_compressed_tensors_mxfp8_moe_setup(vllm_runner):
     """Verify MXFP8 scheme, dtypes, and generation for a MoE model."""
-    model_path = "vllm-project/Qwen3-30B-A3B-MXFP8"
+    model_path = "vllm/Qwen3-30B-A3B-MXFP8"
     with vllm_runner(
         model_path,
         enforce_eager=True,
@@ -1332,6 +1398,51 @@ def test_mxfp4_linear_with_fp8_inputs_requests_fp8_activations():
 
     assert isinstance(scheme, CompressedTensorsW4A8Mxfp4)
     assert scheme.kernel.config.activation_quant_key == kFp8Dynamic128Sym
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm MXFP4 kernels")
+def test_mxfp4_a16_linear_activations_on_rocm():
+    """Weight-only MXFP4 layers keep 16-bit activations unless the GPU computes
+    MXFP4 natively, where they keep the W4A4 kernel."""
+    weights = QuantizationArgs(
+        num_bits=4, type="float", strategy="group", group_size=32, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "mxfp4-pack-quantized", "config_groups": {}}
+    )
+    with set_current_vllm_config(VllmConfig()):
+        scheme = config._get_scheme_from_parts(weights, None)
+
+    assert isinstance(scheme, CompressedTensorsW4A4Mxfp4)
+    expected = kMxfp4Dynamic if current_platform.supports_mx() else None
+    assert scheme.kernel.config.activation_quant_key == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernels")
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mxfp4_a16_moe_uses_flashinfer_trtllm_with_swiglu_clamp(monkeypatch):
+    """Weight-only MXFP4 MoE on SM100 keeps BF16 activations on FlashInfer
+    TRTLLM instead of CUTLASS W4A4, and TRTLLM gets the SwiGLU clamp, which it
+    reads only from the quant config."""
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsBase,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+
+    monkeypatch.setattr(
+        TrtLlmMxfp4ExpertsBase, "_supports_current_device", lambda: True
+    )
+    layer = _mxfp4_moe_layer(monkeypatch, input_activations=None)
+    layer.swiglu_limit = 10.0
+
+    method = layer.quant_method
+    assert isinstance(method, PackedMxfp4MoEMethod)
+    assert method.activation_key is None
+    assert method.mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16
+    quant_config = method.get_fused_moe_quant_config(layer)
+    assert quant_config is not None
+    assert quant_config.gemm1_clamp_limit == 10.0
 
 
 def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(monkeypatch):

@@ -243,12 +243,15 @@ class MoEMixin(MixtureOfExperts, Base):
     mlp_layers: list[nn.Module]
     """MoE blocks whose experts were replaced, for the `MixtureOfExperts` methods."""
 
-    # Redeclared because `recursive_replace` assigns it below the first read
+    # Redeclared because `replace_modules` assigns it below the first read
     num_local_physical_experts: int
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
-        if vllm_config.model_config.hf_config.model_type == "aria":
-            self.check_version("5.18.0", "Aria")
+        model_type = vllm_config.model_config.hf_config.model_type
+        if model_type == "axk1":
+            self.check_version("5.23.0", "A.X-K1")
+        elif model_type == "param2moe":
+            self.check_version("5.25.0", "Param2MoE")
         # Skip MixtureOfExperts.__init__ and call the next class in MRO
         super(MixtureOfExperts, self).__init__(vllm_config=vllm_config, prefix=prefix)
 
@@ -308,7 +311,7 @@ class MoEMixin(MixtureOfExperts, Base):
             shared_expert_gate=fuser.shared_expert_gate(moe_block, prefix),
         )
 
-    def recursive_replace(self):
+    def replace_modules(self):
         """Initialize the MoE layers."""
         experts_name = "experts"
         text_config = self.text_config
@@ -451,16 +454,8 @@ class MoEMixin(MixtureOfExperts, Base):
                         is_fused_checkpoint_transposed=is_transposed,
                         routed_experts_cls=TransformersRoutedExperts,
                     )
-                    # Transformers decoder layers do not compensate for dividing
-                    # the shared output by the scaling factor, which only
-                    # RoutedScaleMode.OUTPUT_FP16_GUARD does (in FP16).
-                    divides_shared_output = (
-                        routed_scaling_factor != 1.0
-                        and routed_scale_mode is RoutedScaleMode.OUTPUT_FP16_GUARD
-                        and self.model_config.dtype == torch.float16
-                    )
                     fuser = MoEBlockFuser.match(
-                        moe_block, experts_name, divides_shared_output
+                        moe_block, experts_name, routed_scaling_factor
                     )
                     if fuser is not None:
                         # MoE block forward is fully replaced.
@@ -563,7 +558,7 @@ class MoEMixin(MixtureOfExperts, Base):
         _recursive_replace(self.model, prefix="model")
         self._pre_decoder_layer_replace = _recursive_replace
         # Continue with the replacement of layers in Base
-        super().recursive_replace()
+        super().replace_modules()
         self.num_moe_layers = len(self.moe_layers)
         # Validates and logs the per-layer shared expert fusion
         moe_classes = tuple({type(moe_block) for moe_block in self.mlp_layers})

@@ -11,8 +11,10 @@ use std::sync::Arc;
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use futures::future::Either;
 use futures::{StreamExt as _, future, pin_mut};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
@@ -35,7 +37,10 @@ use super::utils::logprobs::{
 use super::utils::metrics::PerRequestMetrics;
 use super::utils::types::{StreamResponseEnvelope, Usage};
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_submit_error};
+use crate::error::{
+    ApiError, bail_invalid_request, bail_server_error, engine_error, server_error,
+    text_request_error,
+};
 use crate::lora::LoraModelResolution;
 use crate::render::RenderContext;
 use crate::routes::openai::completions::types::{
@@ -47,7 +52,6 @@ use crate::routes::openai::utils::choices::{
 };
 use crate::routes::openai::utils::types::LogProbs;
 use crate::routes::openai::utils::usage::ContinuousUsage;
-use crate::routes::openai::utils::validated_json::ValidatedJson;
 use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
@@ -57,7 +61,10 @@ use crate::utils::{
     unix_timestamp,
 };
 
-/// Lower a completions request into one text request per prompt.
+/// Lower a completions request into one text request per prompt for
+/// `/v1/completions/render`.
+///
+/// Render-only: rejects beam search, which a `GenerateRequest` cannot carry.
 pub(crate) fn lower_completion_request(
     request: CompletionRequest,
     lora_resolution: &LoraModelResolution,
@@ -65,6 +72,12 @@ pub(crate) fn lower_completion_request(
     processors: &impl RenderContext,
 ) -> Result<Vec<TextRequest>, ApiError> {
     let prepared = prepare_completion_request(request, lora_resolution, ctx, processors)?;
+    if prepared.beam_search.is_some() {
+        bail_invalid_request!(
+            param = "use_beam_search",
+            "Beam search is not supported by the render endpoint"
+        );
+    }
     Ok(prepared.prompts.into_iter().map(|prompt| prompt.text_request).collect())
 }
 
@@ -73,13 +86,20 @@ pub(crate) fn lower_completion_request(
 pub async fn completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ValidatedJson(body): ValidatedJson<CompletionRequest>,
+    body: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let Json(body) = body?;
     let stream = body.stream;
-    let request_context = resolve_request_context(&headers, body.request_id.as_deref())?;
+    let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model_with_loras(requested_model).await;
 
+    // Each prompt of a batch becomes its own engine request, so the bound sits
+    // here, where they fan out; render leaves it to this route, like `n`.
+    validate::validate_prompt_count(
+        body.prompt.as_ref(),
+        state.api_server_options.max_completion_prompts,
+    )?;
     let prepared =
         prepare_completion_request(body, &lora_resolution, request_context, state.as_ref())?;
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
@@ -99,7 +119,7 @@ pub async fn completions(
             .return_tokens_as_token_ids
             .unwrap_or(state.api_server_options.default_return_tokens_as_token_ids)
     {
-        return Err(text_submit_error(
+        return Err(text_request_error(
             "invalid completion request",
             vllm_text::Error::TokenizerUnavailable,
         ));
@@ -113,6 +133,43 @@ pub async fn completions(
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
     let tokenizer = state.chat.text().tokenizer();
+    // Collect one choice's response. `Either` lets beam search streams share it.
+    let collect_choice = |text_stream, echo| {
+        collect_completion(
+            text_stream,
+            echo,
+            tokenizer.clone(),
+            prepared.request_id.clone(),
+            prepared.response_model.clone(),
+            created,
+            state.system_fingerprint.clone(),
+            api_server_options,
+            prepared.options.clone(),
+        )
+    };
+    if let Some(params) = prepared.beam_search {
+        // Like Python, each prompt of a batch runs its own search. Each prompt
+        // collects its own beams, so a failed prompt drops the other searches
+        // at once, which aborts their steps.
+        let responses = future::try_join_all(prepared.prompts.into_iter().map(
+            |PreparedPrompt { text_request, echo }| {
+                let search = state.chat.text().beam_search(text_request, params);
+                async move {
+                    let beams = search
+                        .await
+                        .map_err(|error| text_request_error("failed to run beam search", error))?;
+                    future::try_join_all(
+                        (beams.into_iter())
+                            .map(|beam| collect_choice(Either::Right(beam), echo.clone())),
+                    )
+                    .await
+                }
+            },
+        ))
+        .instrument(request_span)
+        .await?;
+        return Ok(Json(merge_batch_choice_responses(responses)).into_response());
+    }
     // A failed submission drops the streams of the earlier prompts, which
     // aborts them.
     let mut streams_by_prompt = Vec::with_capacity(prepared.prompts.len());
@@ -123,7 +180,7 @@ pub async fn completions(
             .generate_n(text_request, prepared.n)
             .instrument(request_span.clone())
             .await
-            .map_err(|error| text_submit_error("failed to submit completion request", error))?;
+            .map_err(|error| text_request_error("failed to submit completion request", error))?;
         streams_by_prompt.push((echo, text_streams));
     }
 
@@ -159,19 +216,10 @@ pub async fn completions(
     } else {
         let responses =
             future::try_join_all(streams_by_prompt.into_iter().map(|(echo, text_streams)| {
-                future::try_join_all(text_streams.into_iter().map(|text_stream| {
-                    collect_completion(
-                        text_stream,
-                        echo.clone(),
-                        tokenizer.clone(),
-                        prepared.request_id.clone(),
-                        prepared.response_model.clone(),
-                        created,
-                        state.system_fingerprint.clone(),
-                        api_server_options,
-                        prepared.options.clone(),
-                    )
-                }))
+                future::try_join_all(
+                    (text_streams.into_iter())
+                        .map(|text_stream| collect_choice(Either::Left(text_stream), echo.clone())),
+                )
             }))
             .instrument(request_span.clone())
             .await?;
@@ -254,7 +302,7 @@ async fn collect_completion(
     let collected = stream
         .collect_output()
         .await
-        .map_err(|error| server_error!("completion stream failed: {}", error.to_report_string()))?;
+        .map_err(|error| text_request_error("completion stream failed", error))?;
     let finish_reason = collected.finish_reason.clone();
     let stop_reason = finish_reason.as_stop_reason().map(stop_reason_to_json);
     let finish_reason = completion_finish_reason_to_openai(&finish_reason)?.to_string();
@@ -313,6 +361,7 @@ async fn collect_completion(
         collected.timestamps,
         collected.usage.output_token_count,
         collected.spec_decode_metrics,
+        None,
     );
     let usage = Usage::from_token_usage(collected.usage, enable_prompt_tokens_details, None);
 
@@ -400,6 +449,7 @@ async fn completion_chunk_stream(
     // for stop strings or incomplete UTF-8 lags the tokens.
     let mut next_text_offset = 0_u32;
     let mut first_chunk = true;
+    let mut first_content_token_ts = None;
     // The prompt chunk of the first update, or the error building it, goes
     // out with that update's text, so an engine error on the update ends the
     // stream alone, like Python.
@@ -478,6 +528,7 @@ async fn completion_chunk_stream(
                 decoded,
                 sampled:
                     SampledDelta {
+                        timestamp,
                         token_ids,
                         logprobs,
                         ..
@@ -492,6 +543,13 @@ async fn completion_chunk_stream(
                 }
                 if let Some(chunk) = pending_prompt_chunk.take() {
                     yield_chunk!(chunk?);
+                }
+                if first_content_token_ts.is_none()
+                    && !prompt_only
+                    && !delta.is_empty()
+                    && timestamp > 0.0
+                {
+                    first_content_token_ts = Some(timestamp);
                 }
                 // Prompt-only streaming already emitted the echoed prompt in the Start chunk.
                 // The one generated token is only used to drive the engine to a finished event,
@@ -537,6 +595,7 @@ async fn completion_chunk_stream(
                                 finished.timestamps,
                                 finished.usage.output_token_count,
                                 finished.spec_decode_metrics,
+                                first_content_token_ts,
                             );
                             y.yield_ok(CompletionSseChunk::Usage(usage_chunk(
                                 &envelope,
@@ -637,6 +696,7 @@ async fn completion_chunk_stream(
                             finished.timestamps,
                             finished.usage.output_token_count,
                             finished.spec_decode_metrics,
+                            first_content_token_ts,
                         );
                         y.yield_ok(CompletionSseChunk::Usage(usage_chunk(
                             &envelope,
@@ -657,7 +717,7 @@ async fn completion_chunk_stream(
                     error = %error.as_report(),
                     "completion stream failed"
                 );
-                bail_server_error!("{}", error.to_report_string());
+                return Err(text_request_error("completion stream failed", error));
             }
         }
     }
@@ -804,6 +864,7 @@ mod tests {
         DecodedTextEvent::TextDelta {
             decoded: DecodedText::unattributed(text),
             sampled: SampledDelta {
+                timestamp: finished.as_ref().map_or(0.0, |value| value.timestamps.last_token_ts),
                 token_ids,
                 logprobs,
                 sampling_mask: None,
@@ -860,6 +921,7 @@ mod tests {
             stream::iter(vec![
                 Ok(DecodedTextEvent::Start {
                     prompt_token_ids: vec![1].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: None,
                     prompt_token_id_logprobs: None,
                 }),
@@ -950,9 +1012,10 @@ mod tests {
 
     #[tokio::test]
     async fn completion_chunk_stream_maps_streaming_logprobs() {
-        let stream = stream::iter(vec![
+        let mut outputs = vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2, 3, 4, 5].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1030,7 +1093,12 @@ mod tests {
                     routed_experts: None,
                 }),
             )),
-        ]);
+        ];
+        // Decoding can release text later than the first generated token.
+        if let Ok(DecodedTextEvent::TextDelta { sampled, .. }) = &mut outputs[1] {
+            sampled.timestamp = 10.75;
+        }
+        let stream = stream::iter(outputs);
 
         let chunks = completion_chunk_stream(
             stream,
@@ -1111,6 +1179,7 @@ mod tests {
             CompletionSseChunk::Usage(chunk) => {
                 assert!(chunks[..3].iter().all(|chunk| chunk_response(chunk).metrics.is_none()));
                 let metrics = chunk.metrics.as_ref().expect("per-request metrics");
+                assert!((metrics.time_to_first_content_token_ms.unwrap() - 550.0).abs() < 1e-9);
                 assert!((metrics.queue_time_ms.unwrap() - 200.0).abs() < 1e-9);
                 assert!((metrics.tokens_per_second.unwrap() - 2.5).abs() < 1e-9);
                 assert_eq!(
@@ -1171,6 +1240,7 @@ mod tests {
             let last = deltas.len() - 1;
             let events = std::iter::once(Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }))
@@ -1225,6 +1295,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1295,6 +1366,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1366,6 +1438,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1425,6 +1498,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9707].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1487,6 +1561,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1508,7 +1583,12 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
-                    timestamps: Default::default(),
+                    timestamps: vllm_llm::RequestTimestamps {
+                        queued_ts: 10.0,
+                        scheduled_ts: 10.2,
+                        first_token_ts: 10.5,
+                        last_token_ts: 10.5,
+                    },
                 }),
             )),
         ]);
@@ -1521,7 +1601,10 @@ mod tests {
             "model".to_string(),
             1,
             None,
-            ApiServerOptions::default(),
+            ApiServerOptions {
+                enable_per_request_metrics: true,
+                ..Default::default()
+            },
             ResponseOptions {
                 include_usage: true,
                 prompt_only: true,
@@ -1559,6 +1642,9 @@ mod tests {
         match &chunks[2] {
             CompletionSseChunk::Usage(chunk) => {
                 let usage = chunk.usage.as_ref().expect("usage");
+                let metrics = chunk.metrics.as_ref().expect("metrics");
+                assert!(metrics.time_to_first_token_ms.is_some());
+                assert_eq!(metrics.time_to_first_content_token_ms, None);
                 assert_eq!(usage.prompt_tokens, 2);
                 assert_eq!(usage.completion_tokens, Some(1));
                 assert_eq!(usage.total_tokens, 3);
@@ -1572,6 +1658,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9707].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1666,6 +1753,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.clone().into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1717,6 +1805,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1775,6 +1864,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![9707].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1837,6 +1927,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: b'H'.into(),
                     first_token: "H".to_string(),
@@ -1883,6 +1974,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             }),
@@ -1929,6 +2021,7 @@ mod tests {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids: vec![1, 2].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
                     first_token_id: 1,
                     first_token: "he".to_string(),
@@ -1990,7 +2083,10 @@ mod tests {
                 assert_eq!(chunk.choices[0].text, "hello");
                 let logprobs = chunk.choices[0].logprobs.as_ref().expect("logprobs");
                 assert_eq!(logprobs.tokens, vec!["he".to_string(), "llo".to_string()]);
-                assert_eq!(logprobs.token_logprobs, vec![None, Some(-0.2)]);
+                assert_eq!(
+                    logprobs.token_logprobs,
+                    vec![None, Some(f64::from(-0.2_f32))]
+                );
                 assert_eq!(logprobs.text_offset, vec![0, 2]);
             }
             CompletionSseChunk::Usage(_) => panic!("expected prompt chunk"),

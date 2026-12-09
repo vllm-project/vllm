@@ -18,9 +18,6 @@ from vllm.v1.worker.cpu.logits_processors import (
 )
 from vllm.v1.worker.cpu.states import CPURequestState
 
-if current_platform.is_cpu():
-    import vllm._C  # noqa: F401
-
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cpu()
     or HAS_TRITON
@@ -51,14 +48,14 @@ def _make_req_states() -> tuple[CPURequestState, int]:
     return req_states, req_states.req_id_to_index["req"]
 
 
-def _context(req_idx: int, input_id: int = COMMITTED_OUTPUT[-1]) -> LogitsContext:
+def _context(req_idx: int, ids=(COMMITTED_OUTPUT[-1],), rows=None) -> LogitsContext:
     return LogitsContext(
-        expanded_idx_mapping=torch.tensor([req_idx], dtype=torch.int64),
+        expanded_idx_mapping=torch.tensor(rows or [req_idx] * len(ids)),
         idx_mapping=torch.tensor([req_idx], dtype=torch.int64),
         idx_mapping_np=np.array([req_idx], dtype=np.intp),
-        expanded_local_pos=torch.zeros(1, dtype=torch.int32),
-        input_ids=torch.tensor([input_id], dtype=torch.int32),
-        pos=torch.zeros(1, dtype=torch.int32),
+        expanded_local_pos=torch.arange(len(ids), dtype=torch.int32),
+        input_ids=torch.tensor(ids, dtype=torch.int32),
+        pos=torch.zeros(len(ids), dtype=torch.int32),
         seq_lens_upper_bound_np=np.ones(1, dtype=np.int64),
     )
 
@@ -78,11 +75,12 @@ def _reference_penalties(
         logits[token_id] -= frequency * count + presence
 
 
-def test_cpu_penalties_match_reference() -> None:
+@pytest.mark.parametrize("repetition", [1.7, 1.0])
+def test_cpu_penalties_match_reference(repetition: float) -> None:
     req_states, req_idx = _make_req_states()
     state = CPUPenalties(None, LogitsProcRequestState.from_request_state(req_states))
     params = SamplingParams(
-        repetition_penalty=1.7,
+        repetition_penalty=repetition,
         frequency_penalty=0.4,
         presence_penalty=-0.25,
     )
@@ -107,9 +105,10 @@ def test_cpu_penalties_match_reference() -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("repetitions", [(1.5, 1.2), (1.0, 1.2), (1.0, 1.0)])
 @pytest.mark.parametrize("placeholder_request", ["first", "second"])
 def test_cpu_penalties_keep_request_rows_independent(
-    placeholder_request: str,
+    placeholder_request: str, repetitions: tuple[float, float]
 ) -> None:
     req_states = CPURequestState(
         max_num_reqs=4,
@@ -137,12 +136,12 @@ def test_cpu_penalties_keep_request_rows_independent(
     second_idx = req_states.req_id_to_index["second"]
     state = CPUPenalties(None, LogitsProcRequestState.from_request_state(req_states))
     first_params = SamplingParams(
-        repetition_penalty=1.5,
+        repetition_penalty=repetitions[0],
         frequency_penalty=0.25,
         presence_penalty=0.1,
     )
     second_params = SamplingParams(
-        repetition_penalty=1.2,
+        repetition_penalty=repetitions[1],
         frequency_penalty=-0.5,
         presence_penalty=0.3,
     )
@@ -199,6 +198,8 @@ def test_cpu_penalties_clear_reused_slot() -> None:
         ([[7, 8, 60]], {60}),
         ([[8, 8, 50]], set()),
         ([[70]], {70}),
+        ([[5, 7, 7, 8, 60]], set()),
+        ([[70], [8, 61], [7, 8, 62], [6, 8, 63]], {70, 61, 62}),
     ],
 )
 def test_cpu_bad_words_match_committed_output_prefix(
@@ -218,9 +219,26 @@ def test_cpu_bad_words_match_committed_output_prefix(
 def test_cpu_bad_words_clear_reused_slot() -> None:
     req_states, req_idx = _make_req_states()
     state = CPUBadWords(None, LogitsProcRequestState.from_request_state(req_states))
-    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=[[7, 8, 60]]))
+    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=[[8, 60]]))
+    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=[[7, 8, 61]]))
+    logits = state.apply(torch.zeros((1, VOCAB_SIZE)), _context(req_idx))
+    assert torch.isinf(logits).nonzero().tolist() == [[0, 61]]
     state.add_request(req_idx, SamplingParams())
 
     logits = torch.zeros((1, VOCAB_SIZE))
     state.apply(logits, _context(req_idx))
     assert not torch.isinf(logits).any()
+
+
+def test_cpu_bad_words_match_across_committed_and_expanded_rows() -> None:
+    req_states, req_idx = _make_req_states()
+    state = CPUBadWords(None, LogitsProcRequestState.from_request_state(req_states))
+    bad_words = [[8, 9, 10, 64], [7, 8, 65], [9, 66], [67]]
+    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=bad_words))
+    ctx = _context(req_idx, (8, 9, 10, 0, 0), [req_idx] * 3 + [-1, req_idx - 1])
+
+    actual = state.apply(torch.zeros((5, VOCAB_SIZE)), ctx)
+    expected = torch.zeros_like(actual)
+    for row, token_ids in enumerate([[65, 67], [66, 67], [64, 67]]):
+        expected[row, token_ids] = -torch.inf
+    torch.testing.assert_close(actual, expected)

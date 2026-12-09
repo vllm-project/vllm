@@ -23,7 +23,7 @@ from vllm.config.quantization import (
     resolve_quantization_config,
 )
 from vllm.logger import _print_warning_once
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
@@ -205,9 +205,7 @@ def _write_minimal_moe_config(
         "rope_theta": 10000,
         "quantization_config": _QUARK_MXFP4_CONFIG,
     }
-    if architecture == "AXK1ForCausalLM":
-        config["model_type"] = "axk1"
-    elif architecture == "MiniMaxM3SparseForCausalLM":
+    if architecture == "MiniMaxM3SparseForCausalLM":
         text_config = {
             **config,
             "model_type": "minimax_m3_text",
@@ -486,7 +484,6 @@ def test_online_shared_expert_reload_compatibility(
 @pytest.mark.parametrize(
     "architecture",
     [
-        "AXK1ForCausalLM",
         "DeepseekForCausalLM",
         "DeepseekV2ForCausalLM",
         "DeepseekV32ForCausalLM",
@@ -1354,11 +1351,7 @@ def test_nvfp4_moe_requantization_on_rocm(
     workspace_init,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """NVFP4 routed experts must be requantized online on ROCm.
-
-    NVFP4 -> MXFP4 requantization with `--moe-backend aiter` skips the NVFP4 oracle:
-    `aiter` is not an NVFP4 backend.
-    """
+    """Keep shipped NVFP4 experts in emulation or requantize them for AITER."""
     _enable_aiter(monkeypatch)
     if not requantize:
         _write_minimal_moe_config(
@@ -1367,17 +1360,20 @@ def test_nvfp4_moe_requantization_on_rocm(
             _MINIMAX_NVFP4_ROUTED_MXFP8_SHARED_QUANT_CONFIG,
         )
         _use_checkpoint_quantization(monkeypatch)
-        with pytest.raises(
-            NotImplementedError,
-            match="NVFP4 MoE experts .* is not supported on ROCm",
-        ):
-            load_model_without_vllm_runner(
-                str(tmp_path),
-                dtype="bfloat16",
-                model_loader_cls=DummyModelLoader,
-            )
+        model, _ = load_model_without_vllm_runner(
+            str(tmp_path),
+            dtype="bfloat16",
+            model_loader_cls=DummyModelLoader,
+        )
+        experts = next(m for m in model.modules() if isinstance(m, RoutedExperts))
+        method = experts.quant_method
+        assert isinstance(method, CompressedTensorsW4A4Nvfp4MoEMethod)
+        assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+        assert method.per_token_activation
+        assert experts.w13_weight.dtype == experts.w2_weight.dtype == torch.uint8
         return
 
+    # AITER is not an NVFP4 backend; requantization must skip the NVFP4 oracle.
     if not ROCM_GFX950:
         pytest.skip("AITER MXFP4 MoE requires gfx950")
     default_vllm_config.model_config = ModelConfig()
