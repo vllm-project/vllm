@@ -950,11 +950,7 @@ class MuseSparkAttention(nn.Module):
             xs = shard.gather(xs)
         qkv, _ = self.qkv_proj(fp8_dense.fp8_input(xq, xs, self.o_proj.weight.dtype))
         q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
-        if self.fused_qk_norm_rope_kv_insert:
-            attn_output = self.attn(q, None, None)
-        else:
-            attn_output = self.attn(q, k, v)
-        return self.back(attn_output, og, shard)
+        return self.back(*self._attend(q, k, v, og), shard)
 
     def build_ulysses_weights(self, output_only: bool = False) -> int:
         """Build the full FP8 weights `forward_ulysses` uses; returns the bytes they
