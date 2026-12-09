@@ -111,6 +111,7 @@ from vllm.model_executor.models.utils import (
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
+    sp_reduce_scatter,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -127,24 +128,57 @@ if TYPE_CHECKING:
     from .specialized_decode.moe import FusedMoeDecode
 
 
+def _residual_sp_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether the residual stream may be sharded across TP ranks."""
+    parallel_config = vllm_config.parallel_config
+    speculative_config = vllm_config.speculative_config
+    return (
+        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
+        and parallel_config.tensor_parallel_size > 1
+        and parallel_config.pipeline_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        # DP+EP sequence-parallel MoE has its own all-gather / reduce-scatter.
+        and not parallel_config.use_sequence_parallel_moe
+        # LoRA wrappers bypass the projections the SP flow calls directly.
+        and vllm_config.lora_config is None
+        and vllm_config.attention_config.hisparse_config is None
+        and (
+            speculative_config is None or not speculative_config.uses_aux_hidden_states
+        )
+        and not envs.VLLM_BATCH_INVARIANT
+    )
+
+
 class Qwen3_5SparseMoeBlock(Qwen3NextSparseMoeBlock):
     _decode: "FusedMoeDecode | None" = None
+
+    def __init__(self, *args, residual_sp: bool = False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.residual_sp = residual_sp
 
     @property
     def _xpu_moe_shared_fused_plan(self) -> "XpuFusedMoeWithSharedExpert | None":
         return self._decode.plan if self._decode is not None else None
+
+    def _routed(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        output = self._decode.run(hidden_states) if self._decode is not None else None
+        return super().forward(hidden_states) if output is None else output
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
-        if already_sequence_parallel or self._decode is None:
-            return super().forward(hidden_states, already_sequence_parallel)
-        output = self._decode.run(hidden_states)
-        if output is None:
-            return super().forward(hidden_states, already_sequence_parallel)
-        return output
+        if already_sequence_parallel:
+            return super().forward(hidden_states, True)
+        if not self.residual_sp:
+            return self._routed(hidden_states)
+        # `experts` leaves a TP partial (reduce_results=False); reduce it here.
+        if is_residual_sp_active():
+            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
+            return sp_reduce_scatter(self._routed(hidden_states))
+        return tensor_model_parallel_all_reduce(self._routed(hidden_states))
 
 
 def get_full_num_tokens() -> int:
@@ -266,10 +300,12 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             raise ValueError(f"Invalid layer_type {self.layer_type}")
 
         if config.model_type == "qwen3_5_moe_text":
+            residual_sp = _residual_sp_enabled(vllm_config)
             self.mlp = Qwen3_5SparseMoeBlock(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
-                reduce_results=not self.use_fused_allreduce_norm,
+                reduce_results=not (self.use_fused_allreduce_norm or residual_sp),
+                residual_sp=residual_sp,
             )
         elif config.model_type == "qwen3_5_text":
             self.mlp = Qwen3_5NextMLP(
@@ -352,7 +388,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
         parallel_config = vllm_config.parallel_config
-        speculative_config = vllm_config.speculative_config
         compilation_config = vllm_config.compilation_config
         # SP stays off up to the largest graph capture size so captured graphs
         # never see a sharded stream.
@@ -367,23 +402,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         self.use_sequence_parallel_moe = getattr(
             self.layers[self.start_layer], "use_attn_reduce_scatter_for_moe", False
         )
-        # Dense Qwen3.5 may shard its residual stream; other setups run plain TP.
-        self.use_residual_sequence_parallel = (
-            envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
-            and parallel_config.tensor_parallel_size > 1
-            and parallel_config.pipeline_parallel_size == 1
-            and parallel_config.prefill_context_parallel_size == 1
-            and parallel_config.decode_context_parallel_size == 1
-            and config.model_type == "qwen3_5_text"
-            # LoRA wrappers bypass the projections the SP flow calls directly.
-            and vllm_config.lora_config is None
-            and vllm_config.attention_config.hisparse_config is None
-            and (
-                speculative_config is None
-                or not speculative_config.uses_aux_hidden_states
-            )
-            and not envs.VLLM_BATCH_INVARIANT
-        )
+        self.use_residual_sequence_parallel = _residual_sp_enabled(vllm_config)
         # Mirror of the decoder layers' flag (uniform across layers): when
         # True, every layer returns its MLP/MoE output as an un-reduced TP
         # partial, so the final norm and eagle aux captures must all-reduce.
