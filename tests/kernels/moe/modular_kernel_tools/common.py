@@ -230,6 +230,8 @@ class Config:
             enable_sleep_mode=False,
             sleep_mode_backend="cumem",
             sleep_mode_offload_cudagraph=False,
+            # No --quantization-config: MXFP4 quant configs read the override.
+            quantization_config=None,
         )
         vllm_config.parallel_config.data_parallel_size = self.world_size
         vllm_config.parallel_config.enable_expert_parallel = True
@@ -810,12 +812,7 @@ def _make_gscale(num_experts: int) -> torch.Tensor:
     )
 
 
-def make_modular_kernel(
-    config: Config,
-    vllm_config: VllmConfig,
-    quant_config: FusedMoEQuantConfig,
-) -> mk.FusedMoEKernel:
-    # make moe config
+def make_moe_config(config: Config, vllm_config: VllmConfig) -> FusedMoEConfig:
     moe_parallel_config: FusedMoEParallelConfig = FusedMoEParallelConfig.make(
         tp_size_=get_tensor_model_parallel_world_size(),
         pcp_size_=get_pcp_group().world_size,
@@ -847,6 +844,17 @@ def make_modular_kernel(
         swiglu_alpha=config.swiglu_alpha,
         swiglu_beta=config.swiglu_beta,
     )
+    return moe
+
+
+def make_modular_kernel(
+    config: Config,
+    vllm_config: VllmConfig,
+    quant_config: FusedMoEQuantConfig,
+    moe: FusedMoEConfig | None = None,
+) -> mk.FusedMoEKernel:
+    if moe is None:
+        moe = make_moe_config(config, vllm_config)
 
     prepare_finalize = maybe_make_prepare_finalize(
         moe=moe,
@@ -1025,15 +1033,18 @@ def run_modular_kernel(
     else:
         gscale = None
 
+    moe = make_moe_config(config, vllm_config)
     if config.weight_dtype == "mxfp4":
         from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
             make_mxfp4_moe_quant_config,
         )
 
+        # moe_config gives the DSV4 A4W4 case production's W4A16 config.
         quant_config = make_mxfp4_moe_quant_config(
             config.mxfp4_backend,
             w1_scale=rank_weights.w1_scale,
             w2_scale=rank_weights.w2_scale,
+            moe_config=moe,
         )
     else:
         quant_config = FusedMoEQuantConfig.make(
@@ -1054,7 +1065,7 @@ def run_modular_kernel(
             per_out_ch_quant=config.is_per_out_ch_quant,
         )
 
-    mk = make_modular_kernel(config, vllm_config, quant_config)
+    mk = make_modular_kernel(config, vllm_config, quant_config, moe)
 
     # impls might update the tensor in place
     hidden_states = rank_tensors.hidden_states.clone()

@@ -148,6 +148,7 @@ InTreeMoEBackend = Literal[
     "aiter_mxfp4_a_mixed_mxfp8",
     "aiter_mxfp4_bf16",
     "aiter_mxfp4_mxfp8",
+    "aiter_mxfp4_mxfp4",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
     "aiter_flydsl_mxfp4",
