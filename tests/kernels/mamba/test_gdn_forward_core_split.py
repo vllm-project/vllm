@@ -115,29 +115,28 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
     return out
 
 
+requires_flashinfer_gdn = pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability(90)
+        or (
+            current_platform.get_cuda_runtime_major() >= 13
+            and (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            )
+        )
+    ),
+    reason="FlashInfer GDN needs SM90, or SM100/SM120 with CUDA 13.",
+)
+
+
 @pytest.mark.parametrize(
     "model,backend",
     [
         ("qwen", None),
         ("olmo", None),
-        pytest.param(
-            "qwen",
-            "flashinfer",
-            marks=pytest.mark.skipif(
-                not current_platform.is_cuda()
-                or not (
-                    current_platform.is_device_capability(90)
-                    or (
-                        current_platform.get_cuda_runtime_major() >= 13
-                        and (
-                            current_platform.is_device_capability_family(100)
-                            or current_platform.is_device_capability_family(120)
-                        )
-                    )
-                ),
-                reason="FlashInfer GDN needs SM90, or SM100/SM120 with CUDA 13.",
-            ),
-        ),
+        pytest.param("qwen", "flashinfer", marks=requires_flashinfer_gdn),
     ],
 )
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
@@ -259,3 +258,98 @@ def test_forward_core_split_matches_unified(
     torch.testing.assert_close(
         split_layer.kv_cache[1], unified_layer.kv_cache[1], atol=atol, rtol=rtol
     )
+
+
+@requires_flashinfer_gdn
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "num_decodes,prefill_lens",
+    # Many short prefills take FlashInfer's regular route, a few with 8k tokens
+    # its context-parallel route.
+    [(2, [13] * 48), (0, [300, 8192])],
+)
+@torch.inference_mode()
+def test_flashinfer_prefill_correctness(
+    dist_init, state_dtype, num_decodes, prefill_lens
+):
+    """FlashInfer reads and writes the prefill states in place in the cache,
+    Triton/FLA, the reference, gathers and scatters them. Every other prefill
+    is fresh: it starts from the zero state, not from the stale state in its
+    slot. The slots outside the batch, such as the null slot, keep their
+    contents."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(0)
+
+    def randn(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, device=device, generator=gen).to(dtype)
+
+    batch = BatchSpec(
+        seq_lens=[64] * num_decodes
+        + [length + 37 * (i % 2) for i, length in enumerate(prefill_lens)],
+        query_lens=[1] * num_decodes + list(prefill_lens),
+    )
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, device, arange_block_indices=True
+    )
+    # Block zero is the null slot, not a live request's recurrent state.
+    common = common.replace(block_table_tensor=common.block_table_tensor + 1)
+    pool_size = int(common.block_table_tensor.max().item()) + 1
+    config = _make_vllm_config("qwen", "triton").model_config.hf_text_config
+    h, hv = config.linear_num_key_heads, config.linear_num_value_heads
+    k, v = config.linear_key_head_dim, config.linear_value_head_dim
+    conv_dim = 2 * h * k + hv * v
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, h, hv, k, v, 4, 0
+    )
+    num_tokens = batch.compute_num_tokens()
+    conv_state = randn(pool_size, *conv_shape) * 0.05
+    ssm_state = randn(pool_size, *ssm_shape, dtype=state_dtype)
+    ssm_state[0] = 0
+    # Slow decay, so that a stale state read by a fresh prefill shows.
+    a_log = randn(hv, dtype=torch.float32) * 0.1 - 8
+    dt_bias = randn(hv, dtype=torch.float32) * 0.1
+    conv_weight = randn(conv_dim, 1, 4) * 0.1
+    mixed_qkv = randn(num_tokens, conv_dim) * 0.1
+    a = randn(num_tokens, hv) * 0.1
+    b = randn(num_tokens, hv) * 0.1
+
+    results = []
+    for backend in ("triton", "flashinfer"):
+        cfg = _make_vllm_config("qwen", backend)
+        cfg.cache_config.mamba_ssm_cache_dtype = (
+            "float32" if state_dtype == torch.float32 else "bfloat16"
+        )
+        builder = GDNAttentionMetadataBuilder(
+            MambaSpec(
+                block_size=BLOCK_SIZE,
+                shapes=(conv_shape, ssm_shape),
+                dtypes=(torch.bfloat16, state_dtype),
+            ),
+            [PREFIX],
+            cfg,
+            device,
+        )
+        assert builder.gdn_prefill_backend == backend
+        with set_current_vllm_config(cfg):
+            meta = builder.build(0, common)
+        layer = _build_layer(
+            cfg,
+            "qwen",
+            conv_state.clone(),
+            ssm_state.clone(),
+            a_log,
+            dt_bias,
+            conv_weight,
+        )
+        out = _run_forward_core(layer, cfg, meta, mixed_qkv, b, a)
+        results.append((out, *layer.kv_cache))
+
+    (out_ref, conv_ref, ssm_ref), (out, conv, ssm) = results
+    atol = rtol = 2e-2 if state_dtype == torch.float32 else 6e-2
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(conv, conv_ref, atol=0, rtol=0)
+    assert meta.non_spec_state_indices_tensor is not None
+    in_batch = torch.zeros(pool_size, dtype=torch.bool, device=device)
+    in_batch[meta.non_spec_state_indices_tensor.long()] = True
+    torch.testing.assert_close(ssm[in_batch], ssm_ref[in_batch], atol=atol, rtol=rtol)
+    assert torch.equal(ssm[~in_batch], ssm_state[~in_batch])
