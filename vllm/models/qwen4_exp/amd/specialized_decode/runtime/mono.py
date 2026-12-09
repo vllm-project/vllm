@@ -85,7 +85,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     """Why `--monokernel` cannot serve this deployment (empty: it can)."""
     from vllm.platforms import current_platform
 
-    from .mono import config as C
+    from ..mono import config as C
 
     reasons = []
     pc, mc, cc = (
@@ -251,7 +251,7 @@ def routed_experts(experts):
 def moe_format(experts) -> tuple[str | None, str | None]:
     """(format, None) of a layer's routed experts the kernel reads, or (None, why).
     `experts`: the MoE block's FusedMoE / MoERunner."""
-    from .mono import config as C
+    from ..mono import config as C
 
     re_ = routed_experts(experts)
     router = getattr(experts, "router", experts)
@@ -294,7 +294,7 @@ class MonoDecode:
     """The specialized decode of one Qwen4ExpModel."""
 
     def __init__(self, model, vllm_config: VllmConfig):
-        from .mono import config as C
+        from ..mono import config as C
 
         self.model = model
         t = vllm_config.model_config.hf_text_config
@@ -606,7 +606,7 @@ class MonoDecode:
             return self._forward_full(step, input_ids)
         from vllm.forward_context import get_forward_context
 
-        from .mono import packing as P
+        from ..mono import packing as P
 
         model = self.model
         md = get_forward_context().attn_metadata
@@ -1094,7 +1094,7 @@ def full_plan(layer_types: list[str], ple_layers: set[int]) -> list[list[int]]:
 
 def _qsa_reasons(i: int, attn, max_model_len: int) -> list[str]:
     """What the full mode assumes of a loaded QSA layer."""
-    from .mono import layout as LY
+    from ..mono import layout as LY
 
     idx = attn.indexer
     checks = (
@@ -1117,9 +1117,9 @@ def _qsa_reasons(i: int, attn, max_model_len: int) -> list[str]:
 
 def _ple_reasons(i: int, ple) -> list[str]:
     """What the full mode assumes of a loaded PLE block."""
-    from .mono import config as C
-    from .mono import layout as LY
-    from .mono.packing import ple_table
+    from ..mono import config as C
+    from ..mono import layout as LY
+    from ..mono.packing import ple_table
 
     emb = ple.ple_embedding
     w = ple_table(emb.ngram_embedding)
@@ -1186,7 +1186,7 @@ class _QsaGeometry:
 
     def caches(self, attn, md: dict, R: int):
         """(cache row, seq_lens) of QSA layer `attn` this step, or None."""
-        from .mono import layout as LY
+        from ..mono import layout as LY
 
         idx = attn.indexer
         main = md.get(attn.layer_name)
@@ -1265,7 +1265,7 @@ class _TableCache:
         self.captured: set = set()
 
     def get(self, key, build):
-        from .mono import runner
+        from ..mono import runner
 
         got = self.tables.get(key)
         if torch.cuda.is_current_stream_capturing():
@@ -1501,6 +1501,10 @@ def build_specialized_decode(model, vllm_config: VllmConfig) -> MonoDecode | Non
     every reason the deployment is unsupported."""
     kc = getattr(vllm_config, "kernel_config", None)
     if kc is None or not getattr(kc, "monokernel", False):
+        return None
+    # TP2 is served by the wide specialized decode (initialized on
+    # Qwen4ExpForCausalLM before Qwen4ExpModel).
+    if vllm_config.parallel_config.tensor_parallel_size == 2:
         return None
     reasons = unsupported(vllm_config)
     if reasons:
