@@ -370,11 +370,10 @@ class NativeOwner:
     def set_gate(self, open: bool) -> None:
         self._lib.l1_owner_gate(self._handle, open)
 
-    def admission_reserve(self) -> int:
-        return self._lib.l1_owner_reserve(self._handle)
-
-    def trim_admission_reserve(self, max_reserve: int) -> int:
-        """Trim unused credits under the same lock as incoming acquires."""
+    def admission_reserve(self, max_reserve: int = -1) -> int:
+        """Read or trim unused credits under the same lock as incoming acquires."""
+        if max_reserve < 0:
+            return self._lib.l1_owner_reserve(self._handle)
         return self._lib.l1_owner_trim_reserve(self._handle, max_reserve)
 
     def pending(self) -> bool:

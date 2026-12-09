@@ -37,12 +37,7 @@ logger = init_logger(__name__)
 
 
 class BlockLeaseGuard(Protocol):
-    """Protect cached blocks while external readers access their contents.
-
-    A guard may also implement `on_uncached_batch(blocks)`. It receives
-    cached blocks already popped for reuse, in FIFO order, and returns the
-    block IDs to withhold.
-    """
+    """Protect cached blocks held by external readers."""
 
     def on_cached(
         self,
@@ -54,21 +49,16 @@ class BlockLeaseGuard(Protocol):
         """Observe a cached key and that key's token boundary, if known."""
         ...
 
-    def on_uncached(self, block: KVCacheBlock, *, popped: bool) -> bool:
-        """Retire aliases and report pins, withholding unreferenced rows.
-
-        `popped` means allocation already removed the row from the free queue.
-        Otherwise the pool removes an unreferenced row if this returns True.
-        Return withheld rows only through `BlockPool.return_withheld`.
-        """
+    def on_uncached(self, block: KVCacheBlock) -> bool:
+        """Retire aliases and report whether the block is pinned."""
         ...
 
-    def admission_reserve(self) -> int:
-        """Free blocks reserved against new external pins during allocation."""
+    def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
+        """Retire popped cached blocks and return the IDs to withhold."""
         ...
 
-    def trim_admission_reserve(self, max_reserve: int) -> None:
-        """Give unused external pin credits back to a pending allocation."""
+    def admission_reserve(self, max_reserve: int) -> int:
+        """Return reserved capacity, trimming unused credits to a nonnegative limit."""
         ...
 
     def reset_scope(self) -> AbstractContextManager[bool]:
@@ -786,22 +776,16 @@ class BlockPool:
     def _get_new_blocks_guarded(self, num_blocks: int) -> list[KVCacheBlock]:
         # Retirement can withhold rows, so guarded allocation may need another batch.
         assert self.lease_guard is not None
-        retire_batch = getattr(self.lease_guard, "on_uncached_batch", None)
         ret: list[KVCacheBlock] = []
         while len(ret) < num_blocks:
             batch = self.free_block_queue.popleft_n(num_blocks - len(ret))
-            withheld = None
-            if retire_batch is not None and len(batch) > 1:
-                withheld = retire_batch([b for b in batch if b.block_hash is not None])
+            withheld = self.lease_guard.on_uncached_batch(
+                [block for block in batch if block.block_hash is not None]
+            )
             for block in batch:
                 if block.block_hash is not None:
-                    pinned = (
-                        self.lease_guard.on_uncached(block, popped=True)
-                        if withheld is None
-                        else block.block_id in withheld
-                    )
                     self._evict_cached_block(block)
-                    if pinned:
+                    if block.block_id in withheld:
                         continue
                 assert block.ref_cnt == 0
                 block.ref_cnt = 1
@@ -856,7 +840,7 @@ class BlockPool:
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """Reset cached hash metadata and return whether a key was evicted."""
         if self.lease_guard is not None and block.block_hash is not None:
-            pinned = self.lease_guard.on_uncached(block, popped=False)
+            pinned = self.lease_guard.on_uncached(block)
             if pinned and block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
         return self._evict_cached_block(block)
@@ -1029,25 +1013,14 @@ class BlockPool:
 
         return True
 
-    def get_num_free_blocks(self) -> int:
-        """Get the number of free blocks in the pool.
-
-        Returns:
-            The number of free blocks.
-
-        """
+    def get_num_free_blocks(self, required: int = 0) -> int:
+        """Return allocatable capacity, reclaiming unused credits if required."""
         free = self.free_block_queue.num_free_blocks
         if self.lease_guard is not None:
-            free = max(0, free - self.lease_guard.admission_reserve())
-        return free
-
-    def get_num_free_blocks_for_admission(self, required: int) -> int:
-        """Try to return unused lease credits when physical free rows suffice."""
-        free = self.get_num_free_blocks()
-        physical_free = self.free_block_queue.num_free_blocks
-        if self.lease_guard is not None and free < required <= physical_free:
-            self.lease_guard.trim_admission_reserve(physical_free - required)
-            free = self.get_num_free_blocks()
+            reserve = self.lease_guard.admission_reserve(
+                free - required if required > 0 else -1
+            )
+            free = max(0, free - reserve)
         return free
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:

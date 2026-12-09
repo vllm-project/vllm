@@ -456,7 +456,7 @@ class PeerScheduler:
                 self._pending[row] = first_step, aliases
             aliases[key] = step
 
-    def on_uncached(self, block: KVCacheBlock, *, popped: bool) -> bool:
+    def on_uncached(self, block: KVCacheBlock) -> bool:
         """Remove aliases before reuse; return whether external pins prevent reuse.
 
         Adopt a pool reference for pinned in-use rows before local free, or
@@ -489,7 +489,7 @@ class PeerScheduler:
     def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
         """Retire cached rows already popped from the free queue."""
         if len(blocks) < 8:
-            return {b.block_id for b in blocks if self.on_uncached(b, popped=True)}
+            return {b.block_id for b in blocks if self.on_uncached(b)}
         for block in blocks:
             if self._decode_order is not None:
                 self._decode_order.forget(block)
@@ -503,12 +503,10 @@ class PeerScheduler:
         assert self._reserve >= 0
         return withheld
 
-    def admission_reserve(self) -> int:
+    def admission_reserve(self, max_reserve: int) -> int:
+        if 0 <= max_reserve < self._reserve and self._owner is not None:
+            self._reserve = self._owner.admission_reserve(max_reserve)
         return self._reserve
-
-    def trim_admission_reserve(self, max_reserve: int) -> None:
-        if self._owner is not None:
-            self._reserve = self._owner.trim_admission_reserve(max_reserve)
 
     @contextmanager
     def reset_scope(self):
@@ -1290,7 +1288,7 @@ class PeerScheduler:
     def finished(self, request_id: str) -> None:
         """Cancel unsubmitted grants; submitted copies keep their cleanup state."""
         self._decode_requests.pop(request_id, None)
-        if self.decode_only:
+        if self.decode_only and not self._decode_maintenance:
             self._decode_maintenance = True
             if self._engine_wakeup is not None:
                 self._engine_wakeup()

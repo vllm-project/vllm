@@ -7212,13 +7212,18 @@ class _ExternalLeases:
     def on_cached(self, block, key, *, num_tokens):
         self.cached.append((block.block_id, key, num_tokens))
 
-    def on_uncached(self, block, *, popped=False):
+    def on_uncached(self, block):
         pinned = block.block_id in self.pins
         if pinned and block.ref_cnt == 0:
             self.withheld.append(block)
         return pinned
 
-    def admission_reserve(self):
+    def on_uncached_batch(self, blocks):
+        return {b.block_id for b in blocks if self.on_uncached(b)}
+
+    def admission_reserve(self, max_reserve):
+        if max_reserve >= 0:
+            self.window = min(self.window, max_reserve + len(self.withheld))
         return self.window - len(self.withheld)
 
     @contextmanager
@@ -7230,33 +7235,22 @@ class _ExternalLeases:
             self.frozen = False
 
 
-def test_external_leases_preserve_multigroup_admission():
-    """Using the entire window in group one leaves group two allocatable."""
-    pool = BlockPool(101, enable_caching=True, hash_block_size=4)
-    leases = _ExternalLeases(window=10)
+def test_external_leases_withhold_pinned_blocks_on_reuse():
+    pool = BlockPool(4, enable_caching=True, hash_block_size=4)
+    leases = _ExternalLeases(window=1)
     pool.lease_guard = leases
-    blocks = pool.get_new_blocks(90)
-    request = make_request("lease", list(range(360)), 4, sha256)
-    pool.cache_full_blocks(request, blocks, 0, 90, 4, 3)
+    blocks = pool.get_new_blocks(2)
+    request = make_request("lease", list(range(8)), 4, sha256)
+    pool.cache_full_blocks(request, blocks, 0, 2, 4, 3)
     assert leases.cached == [
         (block.block_id, make_block_hash_with_group_id(key, 3), (i + 1) * 4)
         for i, (block, key) in enumerate(zip(blocks, request.block_hashes))
     ]
     pool.free_blocks(blocks)
-    leases.pins.update(block.block_id for block in blocks[:10])
-    assert pool.get_num_free_blocks() == 90
-    first = pool.get_new_blocks(45)
-    assert len(leases.withheld) == 10
-    assert pool.get_num_free_blocks() == 45
-    second = pool.get_new_blocks(45)
-    assert not leases.pins.intersection(b.block_id for b in first + second)
-    assert pool.get_num_free_blocks() == 0
-    leases.pins.clear()
-    pool.return_withheld(leases.withheld)
-    leases.withheld.clear()
-    pool.free_blocks(first + second)
-    assert pool.free_block_queue.num_free_blocks == 100
-    assert pool.get_usage() == 0
+    leases.pins.add(blocks[0].block_id)
+    assert pool.get_num_free_blocks() == 2
+    assert pool.get_new_blocks(2) == [pool.blocks[3], blocks[1]]
+    assert leases.withheld == [blocks[0]]
 
 
 def test_external_leases_reset_scope():
@@ -7291,18 +7285,6 @@ def test_external_leases_evict_pinned_free_block():
     assert pool.free_block_queue.num_free_blocks == 1
     assert pool.get_new_blocks(1) == [block]
     assert pool.free_block_queue.num_free_blocks == 0
-
-
-@pytest.mark.parametrize("caching", [False, True])
-def test_unpin_keeps_unhashed_blocks_last(caching):
-    pool = BlockPool(5, enable_caching=caching, hash_block_size=4)
-    block = pool.get_new_blocks(1)[0]
-    reused: list[KVCacheBlock] = []
-    pool.unpin_blocks([block], reused.append)
-    assert pool.get_new_blocks(3) == pool.blocks[2:]
-    assert not reused
-    assert pool.get_new_blocks(1) == [block]
-    assert reused == [block]
 
 
 class _ReleaseClassifier:

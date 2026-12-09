@@ -549,7 +549,7 @@ def test_publication_preserves_row_order_across_watermarks(
     peer.build()
     peer.on_cached(first, a, num_tokens=16)
     peer.on_cached(first, b, num_tokens=16)
-    peer.on_uncached(discarded, popped=False)
+    peer.on_uncached(discarded)
     peer.build()
     if intermediate:
         complete(1)
@@ -1189,7 +1189,7 @@ def test_adaptive_window_preserves_multigroup_allocation(
 ):
     peer, pool, channel = adaptive_peer(free, maximum)
     effective = min(maximum, free // 9)
-    assert peer.admission_reserve() == effective
+    assert peer.admission_reserve(-1) == effective
     # Publish before the test window, then return rows to the queue head.
     blocks, keys = _publish_blocks(
         peer, pool, min(effective, 9) if in_use else effective
@@ -1204,14 +1204,14 @@ def test_adaptive_window_preserves_multigroup_allocation(
     first = pool.get_new_blocks(available // 2)
     assert not {b.block_id for b in blocks}.intersection(b.block_id for b in first)
     if not in_use:
-        assert peer.admission_reserve() == peer._owner.admission_reserve() == 0
+        assert peer.admission_reserve(-1) == peer._owner.admission_reserve() == 0
     second = pool.get_new_blocks(available - len(first))
     assert len(first) + len(second) == available
     assert pool.get_num_free_blocks() == 0
     peer.build()
     assert all(block.ref_cnt == (2 if in_use else 0) for block in blocks)
     if in_use and blocks:
-        assert peer.admission_reserve() == 1
+        assert peer.admission_reserve(-1) == 1
         assert pool.get_num_free_blocks() == 9
     pool.free_blocks(first + second)
     if in_use:
@@ -1233,13 +1233,13 @@ def test_batch_eviction_withholds_only_pinned_rows_in_pool_order(adaptive_peer):
     pool.free_blocks(blocks, evict_first=True)
     pinned = (0, 64, 129)
     grant = channel.acquire_exact([keys[i] for i in pinned])
-    reserve = peer.admission_reserve()
+    reserve = peer.admission_reserve(-1)
     allocated = pool.get_new_blocks(len(blocks))
     reusable = [b for i, b in enumerate(blocks) if i not in pinned]
     assert allocated[: len(reusable)] == reusable
     assert all(blocks[i] not in allocated for i in pinned)
     assert all(b.block_hash is None for b in blocks)
-    assert peer.admission_reserve() == reserve - len(pinned)
+    assert peer.admission_reserve(-1) == reserve - len(pinned)
     assert channel.acquire_exact([keys[64]]) is None
     channel.cancel_unsubmitted(grant.sequence)
     wait_until(lambda: not channel.cleanup.pending)
@@ -1299,7 +1299,7 @@ def test_deferred_free_rows_keep_half_the_owner_headroom(
         channel.acquire_exact(keys, defer=True, sequence=denied.value.sequence) is None
     )
     assert pool.free_block_queue.num_free_blocks == free - count - fast_rows
-    assert source.admission_reserve() == min(maximum, (free - count - fast_rows) // 9)
+    assert source.admission_reserve(-1) == min(maximum, (free - count - fast_rows) // 9)
     release_grant(channel.cleanup, grant)
     if immediate is not None:
         release_grant(channel.cleanup, immediate)
@@ -3498,7 +3498,7 @@ def test_allocate_slots_reclaims_unused_peer_credits(
     initial = min(maximum, free // 9)
     assert manager.watermark_blocks == watermark
     assert pool.get_num_free_blocks() == free - initial
-    assert peer.admission_reserve() == initial
+    assert peer.admission_reserve(-1) == initial
     request = make_request("trim-reserve", list(range(16 * rows)), 16, sha256)
     allocated = manager.allocate_slots(
         request,
@@ -3508,8 +3508,8 @@ def test_allocate_slots_reclaims_unused_peer_credits(
     )
     assert allocated is not None
     assert len(allocated.blocks[0]) == chunk
-    assert peer.admission_reserve() == free - rows - watermark - reserved
-    assert peer._owner.admission_reserve() == peer.admission_reserve()
+    assert peer.admission_reserve(-1) == free - rows - watermark - reserved
+    assert peer._owner.admission_reserve() == peer.admission_reserve(-1)
     manager.free(request)
     peer.build()
-    assert peer.admission_reserve() == initial
+    assert peer.admission_reserve(-1) == initial

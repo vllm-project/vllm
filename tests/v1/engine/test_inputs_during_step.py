@@ -182,31 +182,6 @@ def test_stop_on_add_returns_at_first_add():
     )
 
 
-@pytest.mark.parametrize("notify_before_get", [True, False])
-def test_connector_wakeup_closes_idle_queue_race(notify_before_get):
-    """A notification both before and during a blocking get wakes the engine."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vllm.v1.engine.core import _ConnectorWakeup
-
-    inputs: queue.Queue = queue.Queue()
-    wakeup = _ConnectorWakeup(inputs)
-    with ThreadPoolExecutor(1) as executor:
-        if notify_before_get:
-            wakeup.notify()
-        waiting = executor.submit(inputs.get, True, 5)
-        wakeup.notify()
-        assert waiting.result(timeout=5) == (
-            EngineCoreRequestType.WAKEUP,
-            None,
-        )
-        wakeup.notify()
-        assert inputs.empty()
-        wakeup.consume()
-        wakeup.notify()
-        assert inputs.get_nowait()[0] == EngineCoreRequestType.WAKEUP
-
-
 class WakeupConnector(MockKVConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
