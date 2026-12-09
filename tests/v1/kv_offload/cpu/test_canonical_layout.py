@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ctypes
+import mmap
 import time
 import uuid
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -15,10 +18,14 @@ from vllm.v1.kv_offload.base import (
     CopyRun,
     GPULoadStoreSpec,
 )
+from vllm.v1.kv_offload.config import OffloadingGroupConfig
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.worker import (
+    CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
     _build_copy_plan,
     _canonical_block_sizes,
@@ -293,5 +300,103 @@ def test_cross_topology_roundtrip(writer_tp: int, reader_tp: int):
                 f"tp={writer_tp} writers' ground truth"
             )
     finally:
+        for region in regions:
+            region.cleanup()
+
+
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2, 3])
+def test_per_group_copy_descriptors_roundtrip_on_cpu(tmp_path, blocks_per_chunk):
+    """Shared device tensors must map to separate replicated and split CPU rows."""
+    groups = (
+        OffloadingGroupConfig(
+            2, ("replicated",), 0, kv_bytes_per_block=32, replicated_layout=True
+        ),
+        OffloadingGroupConfig(2, ("split",), 1, kv_bytes_per_block=32),
+    )
+    workers = []
+    caches = []
+    regions = []
+    try:
+        for rank in range(2):
+            region = SharedOffloadRegion(
+                engine_id="group-test",
+                num_chunks=4,
+                rank=0,
+                kv_bytes_per_chunk=mmap.PAGESIZE,
+                cpu_page_size=mmap.PAGESIZE,
+                mmap_path=str(tmp_path / "group.mmap"),
+                populate=False,
+            )
+            regions.append(region)
+            tensors = [
+                torch.zeros(2 * blocks_per_chunk, 16, dtype=torch.int8)
+                for _ in range(2)
+            ]
+            cache = CanonicalKVCaches(
+                [CanonicalKVCacheTensor(tensor, 16) for tensor in tensors],
+                [
+                    [CanonicalKVCacheRef(0, 16), CanonicalKVCacheRef(1, 16)]
+                    for _ in groups
+                ],
+            )
+            caches.append(cache)
+            runtime = MagicMock(spec=DeviceRuntime)
+            runtime.create_copy_engine.return_value = MagicMock(spec=CopyEngine)
+            workers.append(
+                CPUOffloadingWorker(
+                    cache,
+                    blocks_per_chunk,
+                    4,
+                    region,
+                    groups=groups,
+                    rank=rank,
+                    runtime=runtime,
+                )
+            )
+
+        def transfer(rank, group_idx, store):
+            cache = caches[rank]
+            for index, tensor in enumerate(cache.tensors):
+                tensor.tensor.fill_(
+                    (11 + rank if group_idx == 0 else 20 + rank) + 30 * index
+                    if store
+                    else 0
+                )
+            worker = workers[rank]
+            planner = worker._store_handler if store else worker._load_handler
+            count = blocks_per_chunk + 1
+            sizes = tuple(count if idx == group_idx else 0 for idx in range(2))
+            spec = GPULoadStoreSpec(
+                list(range(count)), group_sizes=sizes, block_indices=(0, 0)
+            )
+            pointers = resolve_device_pointers(spec, cache)
+            src, dst, lengths = [np.zeros(2 * count, dtype=np.uint64) for _ in range(3)]
+            count, _ = planner._fill_ops(
+                pointers,
+                CPULoadStoreSpec([2 * group_idx, 2 * group_idx + 1]),
+                src,
+                dst,
+                lengths,
+            )
+            for source, target, length in zip(
+                src[:count], dst[:count], lengths[:count]
+            ):
+                ctypes.memmove(int(target), int(source), int(length))
+            return count
+
+        for rank in range(2):
+            assert transfer(rank, 0, True) == (
+                2 * (blocks_per_chunk + 1) if rank == 0 else 0
+            )
+            assert transfer(rank, 1, True) == 2 * (blocks_per_chunk + 1)
+        for rank in range(2):
+            for group_idx in range(2):
+                assert transfer(rank, group_idx, False) == 2 * (blocks_per_chunk + 1)
+                for index, tensor in enumerate(caches[rank].tensors):
+                    expected = (11 if group_idx == 0 else 20 + rank) + 30 * index
+                    assert torch.all(tensor.tensor[: blocks_per_chunk + 1] == expected)
+    finally:
+        for worker in workers:
+            worker.shutdown()
         for region in regions:
             region.cleanup()

@@ -184,7 +184,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         self.num_chunks = 0
         self.kv_bytes_per_chunk = 0
         self.cpu_page_size_per_worker = 0
-        self.replicated_layout = config.replicated_layout and self._uses_shared_region()
+        self.replicated_layout = (
+            config.replicated_layout or any(g.replicated_layout for g in config.groups)
+        ) and self._uses_shared_region()
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
             # Replicated workers share one row per host. The configured budget
@@ -194,6 +196,11 @@ class CPUOffloadingSpec(OffloadingSpec):
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
+            if self.replicated_layout and not config.replicated_layout:
+                kv_bytes_per_block = max(
+                    g.kv_bytes_per_block * (1 if g.replicated_layout else world_size)
+                    for g in config.groups
+                )
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
             # calculate cpu_page_size_per_worker
@@ -338,6 +345,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 prefault_shard=prefault_shard,
                 pin_pace=self.async_init_pin_pace,
                 runtime=runtime,
+                groups=(
+                    self.config.groups
+                    if self.replicated_layout and not self.config.replicated_layout
+                    else ()
+                ),
+                rank=self.config.parallel.rank,
             )
         except Exception:
             if mmap_region is not None:
