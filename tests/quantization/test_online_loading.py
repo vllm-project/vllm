@@ -16,6 +16,7 @@ class _Experts(torch.nn.Module):
     """Local slots 0 and 1 of 6, for 4 logical experts; records what the
     checkpoint loaders receive."""
 
+    weight_loader = RoutedExperts.weight_loader
     _eplb_slots = RoutedExperts._eplb_slots
     _has_local_slot = RoutedExperts._has_local_slot
 
@@ -33,15 +34,19 @@ class _Experts(torch.nn.Module):
                 param = torch.nn.Parameter(
                     torch.empty(0, device=current_platform.device_type), False
                 )
-                param.weight_loader = self._load
+                param.weight_loader = self.weight_loader
                 self.register_parameter(p + n, param)
         self.method = SimpleNamespace(process_weights_after_loading=lambda _: None)
 
     def _map_global_expert_id_to_local_expert_id(self, expert_id):
         return expert_id if expert_id in (0, 1) else -1
 
-    def _load(self, param, loaded_weight, weight_name, shard_id, expert_id, **_):
-        self.loaded[weight_name, shard_id, expert_id] = loaded_weight.clone()
+    def _load_expert_weight(
+        self, param, loaded_weight, weight_name, shard_id, slot, *_
+    ):
+        if self._map_global_expert_id_to_local_expert_id(slot) == -1:
+            return False
+        self.loaded[weight_name, shard_id, slot] = loaded_weight.clone()
         return True
 
     def send(self, shard_id, expert_id, value):
@@ -87,21 +92,27 @@ class TestNvfp4Pairing:
         experts.method.process_weights_after_loading(experts)
 
     @pytest.mark.parametrize(
-        "logical_to_physical,local",
-        [(None, {0, 1}), ([[2, -1], [3, -1], [4, 1], [0, 5]], {2, 3})],
+        "logical_to_physical,slots",
+        [(None, {0: 0, 1: 1}), ([[2, -1], [3, -1], [4, 1], [0, 5]], {0: 3, 1: 2})],
         # after EPLB, slot 0 holds moved expert 3 and slot 1 a replica of 2
         ids=["initial", "eplb-moved"],
     )
-    def test_only_local_experts_load(self, experts, logical_to_physical, local):
+    def test_only_local_experts_load(self, experts, logical_to_physical, slots):
         if logical_to_physical is not None:
             experts.eplb_state = SimpleNamespace(
                 logical_to_physical_map=torch.tensor(logical_to_physical)
             )
         for expert_id in range(6):
             # other ranks' experts are neither buffered nor loaded
-            assert experts.send("w1", expert_id, 1.0) is (expert_id in local)
+            local = expert_id in slots.values()
+            assert experts.send("w1", expert_id, expert_id + 1.0) is local
             experts.send("w3", expert_id, 3.0)
-        assert {expert_id for *_, expert_id in experts.loaded} == local
+        loaded = {
+            slot: int(w.flatten()[0].item()) - 1
+            for (name, shard, slot), w in experts.loaded.items()
+            if (name, shard) == ("w13_weight", "w1")
+        }
+        assert loaded == slots
         experts.method.process_weights_after_loading(experts)
 
     def test_lone_half_fails_post_load(self, experts):
