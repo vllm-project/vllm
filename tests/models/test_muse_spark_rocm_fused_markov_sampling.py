@@ -597,3 +597,64 @@ def test_vocab_sharded_steps_draw_the_full_vocabulary_tokens(
         outside[start:end] = False
         assert not steps[..., outside].any(), rank
         _assert_within_one_ulp(gathered[slots], ref_cache)
+
+
+class _MonokernelHook:
+    """Stands in for the monokernel's Markov hook (`ops.fused_markov`): records
+    its calls and leaves the steps to the stock loop."""
+
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+        self.calls.append(num_reqs)
+        return False
+
+
+def _monokernel_config(vocab_sharded: bool) -> SimpleNamespace:
+    return SimpleNamespace(
+        kernel_config=SimpleNamespace(monokernel=True),
+        parallel_config=SimpleNamespace(enable_batch_sharded_sampling=False),
+        speculative_config=SimpleNamespace(vocab_sharded_verification=vocab_sharded),
+    )
+
+
+@_rocm_only
+@pytest.mark.parametrize("num_reqs", [1, MAX_REQS])
+def test_monokernel_steps_on_full_rows_draft_through_the_monokernel_hook(num_reqs):
+    """Under --monokernel the fused sampler is installed only with
+    vocab-sharded verification, with the monokernel's hook as its fallback (as
+    the DSpark draft does). When verification reads full rows, every step goes
+    to that hook and drafts the stock loop's tokens and cached logits."""
+    from vllm.models.muse_spark.amd.ops.fused_markov_sampling import (
+        MuseSparkFusedMarkov,
+        use_fused_markov_sampling,
+    )
+
+    spec = _speculator(
+        torch.device("cuda"), 1.0, seed=13 + num_reqs, cache_dtype=torch.bfloat16
+    )
+    assert spec.draft_logits is not None and spec.draft_logits.vocab_shard is None
+    from vllm.platforms.rocm import on_gfx950
+
+    # The monokernel's own hook drafts unless verification runs on shards.
+    assert not use_fused_markov_sampling(_monokernel_config(vocab_sharded=False))
+    assert use_fused_markov_sampling(_monokernel_config(vocab_sharded=True)) == (
+        on_gfx950()
+    )
+    mono = _MonokernelHook()
+    hook = MuseSparkFusedMarkov(spec.model, fallback=mono).sample
+
+    def run() -> list[torch.Tensor]:
+        assert spec.draft_logits is not None
+        spec.draft_tokens.fill_(-1)
+        spec.draft_logits.values.zero_()
+        DSparkSpeculator._sample_sequential(spec, num_reqs, _hidden(spec))
+        torch.accelerator.synchronize()
+        return [spec.draft_tokens[:num_reqs].clone(), spec.draft_logits.values.clone()]
+
+    expected = run()
+    spec.model.sample_sequential = hook
+    for got, want in zip(run(), expected):
+        torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+    assert mono.calls == [num_reqs]
