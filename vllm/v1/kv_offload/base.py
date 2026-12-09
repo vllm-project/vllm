@@ -241,8 +241,10 @@ class OffloadingEvent:
     removal_expected: bool = False
     # Failed allocations release metadata without announcing a public eviction.
     metadata_only: bool = False
-    # Originating request context for a stored event.
-    req_context: ReqContext | None = field(default=None, repr=False, compare=False)
+    # Originating request ID and per-key end-token positions for stored events.
+    # A key without a recorded position has None.
+    req_id: str | None = None
+    positions: list[int | None] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +272,8 @@ class StepResult:
     """What on_step_end() reports to the connector."""
 
     # Whether the engine must keep stepping with no requests scheduled.
+    # Must stay True while any job the manager runs can still emit stored
+    # events: once False, the connector drops the contexts of removed requests.
     pending: bool = False
     # Events collected since the previous StepResult, in emission order.
     events: list[OffloadingEvent] = field(default_factory=list)
@@ -417,7 +421,8 @@ class OffloadingManager(ABC):
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
-        The caller commits only keys `lookup` reported HIT.
+        Keys may still be HIT_PENDING; the caller loads them only once all
+        are readable.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
