@@ -309,14 +309,14 @@ class FlintAttention(nn.Module):
         # and then calls the attention backend directly. Imported here so the
         # module imports on platforms without FlashInfer.
         from vllm.v1.attention.backends.flashinfer import (
+            FlashInferBackend,
             FlashInferImpl,
-            FlashInferMetadata,
             FlashInferTrtllmAPIDecode,
         )
 
         impl = self.attn.impl
         assert isinstance(impl, FlashInferImpl), "Flint requires FlashInfer attention"
-        self._metadata_cls = FlashInferMetadata
+        self._backend_cls = FlashInferBackend
         self._decode_cls = FlashInferTrtllmAPIDecode
         assert get_current_vllm_config().model_config.dtype == torch.bfloat16
         assert self.attn.kv_cache_dtype in ("auto", "bfloat16")
@@ -391,28 +391,28 @@ class FlintAttention(nn.Module):
         return k_cache, v_cache, slot_mapping.get(self.attn.layer_name)
 
     def _decode_plan(self) -> tuple | None:
-        """(decode metadata, num_decodes, window) when the batch is pure
+        """(decode record, num_decodes, window) when the batch is pure
         single-token decode of at most `max_decode_batch` requests (the Flint
         decode attention kernel), else None. K/V are already in the cache."""
-        forward_metadata = get_forward_context().attn_metadata
-        attn_metadata = (
-            forward_metadata.get(self.attn.layer_name)
-            if isinstance(forward_metadata, dict)
-            else forward_metadata
+        attn_backends = get_forward_context().attn_backends
+        backend = (
+            attn_backends.get(self.attn.layer_name)
+            if isinstance(attn_backends, dict)
+            else None
         )
         if (
-            not isinstance(attn_metadata, self._metadata_cls)  # profiling run
-            or attn_metadata.num_prefills != 0
-            or not 0 < attn_metadata.num_decodes <= self.max_decode_batch
-            or attn_metadata.num_decode_tokens != attn_metadata.num_decodes
+            not isinstance(backend, self._backend_cls)  # profiling run
+            or backend.num_prefills != 0
+            or not 0 < backend.num_decodes <= self.max_decode_batch
+            or backend.num_decode_tokens != backend.num_decodes
         ):
             return None
-        decode = attn_metadata.decode
+        decode = backend.decode
         assert isinstance(decode, self._decode_cls)
         assert decode.q_len_per_req == 1 and decode.dcp_query_start_loc is None
         left = self.impl.window_left
         window = left + 1 if left >= 0 else None
-        return decode, attn_metadata.num_decodes, window
+        return decode, backend.num_decodes, window
 
     def _run_decode_attention(
         self, q: torch.Tensor, out: torch.Tensor, decode, n: int, window: int | None

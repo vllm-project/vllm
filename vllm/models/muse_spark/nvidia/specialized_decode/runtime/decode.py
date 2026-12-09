@@ -101,22 +101,24 @@ def provider_requirements(vllm_config) -> str | None:
     return reason if reason is not None else flashinfer_ops.unsupported(vllm_config)
 
 
-def layer_metadata(layer, context):
-    """The layer's attention metadata in this forward context, or None."""
-    md = context.attn_metadata
-    if isinstance(md, list):
+def layer_backend(layer, context):
+    """The layer's attention backend instance in this forward context, or None."""
+    attn_backends = context.attn_backends
+    if isinstance(attn_backends, list):
         # Speculative decoding: [0] is the target model's.
-        md = md[0] if md else None
-    return md.get(layer.self_attn.attn.layer_name) if isinstance(md, dict) else None
-
-
-def decode_metadata(layer, context, q: int, b: int):
-    """The layer's metadata if this step is one request verifying all b = q tokens,
-    else None."""
-    md = layer_metadata(layer, context)
-    if md is None or md.num_prefills or md.num_decodes != 1:
+        attn_backends = attn_backends[0] if attn_backends else None
+    if not isinstance(attn_backends, dict):
         return None
-    return md if md.num_decode_tokens == q == b else None
+    return attn_backends.get(layer.self_attn.attn.layer_name)
+
+
+def decode_backend(layer, context, q: int, b: int):
+    """The layer's backend if this step is one request verifying all b = q tokens,
+    else None."""
+    backend = layer_backend(layer, context)
+    if backend is None or backend.num_prefills or backend.num_decodes != 1:
+        return None
+    return backend if backend.num_decode_tokens == q == b else None
 
 
 class DecodeLayer(NamedTuple):
@@ -323,14 +325,14 @@ class SpecializedDecode:
         context = get_forward_context()
         if context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
             return self.captured(b, "PIECEWISE graph")
-        metadata = tuple(
-            decode_metadata(layer, context, self.q, b) for layer in self.layers
+        backends = tuple(
+            decode_backend(layer, context, self.q, b) for layer in self.layers
         )
-        if any(md is None for md in metadata):
+        if any(backend is None for backend in backends):
             return self.captured(b, "not one request verifying all tokens")
-        if not all(flashinfer_ops.trtllm_decode(md) for md in metadata):
+        if not all(flashinfer_ops.trtllm_decode(backend) for backend in backends):
             return self.captured(b, "decode metadata other than the TRT-LLM form")
-        step = Step(self.q, positions, metadata, context.slot_mapping)
+        step = Step(self.q, positions, backends, context.slot_mapping)
         x = self.attention_input[:b]
         if any(
             layer.attention.front_call(step, x) is None for layer in self.decode_layers
@@ -367,12 +369,12 @@ class SpecializedDecode:
         # The first layer's front takes the embedded tokens, each input
         # boundary its slot.
         inputs = (x.contiguous(), *self.slots)
-        for layer, source, metadata in zip(self.decode_layers, inputs, step.metadata):
+        for layer, source, backend in zip(self.decode_layers, inputs, step.backends):
             aux = None if layer.aux is None else layer.aux[:b]
             layer.boundary.run(source, stream, attention_input, aux)
             if aux is not None:
                 aux_out.append(aux)
-            partial = layer.attention.run(step, metadata, attention_input)
+            partial = layer.attention.run(step, backend, attention_input)
             layer.attention_boundary.run(partial, stream, moe_input)
             layer.moe.run(moe_input)
         output = self.output[:b]

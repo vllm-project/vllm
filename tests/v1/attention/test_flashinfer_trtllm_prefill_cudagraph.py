@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FlashInfer GQA builder: TRTLLM prefill metadata must be CUDA-graph safe."""
+"""FlashInfer GQA backend: TRTLLM prefill state must be CUDA-graph safe."""
 
 import pytest
 
@@ -18,19 +18,16 @@ from tests.v1.attention.utils import (
 )
 from vllm.config import SpeculativeConfig, set_current_vllm_config
 from vllm.v1.attention.backends import flashinfer as flashinfer_backend
-from vllm.v1.attention.backends.flashinfer import (
-    FlashInferMetadataBuilder,
-    TRTLLMPrefill,
-)
+from vllm.v1.attention.backends.flashinfer import FlashInferBackend, TRTLLMPrefill
 from vllm.v1.attention.backends.utils import PerLayerParameters
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 
 def test_trtllm_prefill_query_offsets_use_a_persistent_buffer(monkeypatch):
-    """A uniform batch wider than reorder_batch_threshold (e.g. the draft-model
+    """A uniform batch wider than decode_threshold (e.g. the draft-model
     prefill, num_speculative_tokens + 2 tokens per request) takes the TRTLLM
     prefill path and can be captured in a FULL CUDA graph. The graph keeps the
-    address of cum_seq_lens_q from capture time, so every build must write the
+    address of cum_seq_lens_q from capture time, so every step must write the
     offsets into the same buffer instead of allocating a new tensor.
     """
     vllm_config = create_vllm_config(max_model_len=1024, max_num_seqs=8)
@@ -61,12 +58,10 @@ def test_trtllm_prefill_query_offsets_use_a_persistent_buffer(monkeypatch):
     )
     device = torch.device("cuda")
     with set_current_vllm_config(vllm_config):
-        builder = FlashInferMetadataBuilder(
-            kv_cache_spec, ["layer.0"], vllm_config, device
-        )
-    query_len = builder.reorder_batch_threshold + 1
+        backend = FlashInferBackend(kv_cache_spec, ["layer.0"], vllm_config, device)
+    query_len = backend.decode_threshold + 1
 
-    # Keep every build's offsets alive so a fresh allocation cannot reuse the
+    # Keep every step's offsets alive so a fresh allocation cannot reuse the
     # previous address.
     offsets = []
     for num_reqs in (4, 3):
@@ -75,12 +70,12 @@ def test_trtllm_prefill_query_offsets_use_a_persistent_buffer(monkeypatch):
             block_size,
             device,
         )
-        metadata = builder.build(0, common)
-        assert metadata.num_decodes == 0
-        assert isinstance(metadata.prefill, TRTLLMPrefill)
-        cum_seq_lens_q = metadata.prefill.cum_seq_lens_q
+        backend.prepare(common)
+        assert backend.num_decodes == 0
+        assert isinstance(backend.prefill, TRTLLMPrefill)
+        cum_seq_lens_q = backend.prefill.cum_seq_lens_q
         expected = torch.arange(num_reqs + 1, dtype=torch.int32) * query_len
         torch.testing.assert_close(cum_seq_lens_q.cpu(), expected)
         offsets.append(cum_seq_lens_q)
     pointers = {t.data_ptr() for t in offsets}
-    assert len(pointers) == 1, "cum_seq_lens_q moved between builds"
+    assert len(pointers) == 1, "cum_seq_lens_q moved between steps"

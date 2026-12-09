@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -448,21 +449,14 @@ def test_query_fusion_respects_attention_metadata(
     decode_dtype,
     expected_fp8,
 ):
-    from vllm.v1.attention.backends.flashinfer import FlashInferMetadata
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
 
-    metadata = FlashInferMetadata(
-        kv_cache_layout=None,
-        num_actual_tokens=2,
-        q_data_type_prefill=prefill_dtype,
-        q_data_type_decode=decode_dtype,
-        num_decodes=decode_tokens,
-        num_decode_tokens=decode_tokens,
-        num_prefills=int(prefill_tokens > 0),
-        num_prefill_tokens=prefill_tokens,
-        causal=True,
-        prefill=None,
-        decode=None,
-    )
+    metadata: Any = object.__new__(FlashInferBackend)
+    metadata.num_actual_tokens = 2
+    metadata.q_data_type_prefill = prefill_dtype
+    metadata.q_data_type_decode = decode_dtype
+    metadata.num_decode_tokens = decode_tokens
+    metadata.num_prefill_tokens = prefill_tokens
     layer = SimpleNamespace(
         attn_backend=SimpleNamespace(get_name=lambda: "FLASHINFER"),
         kv_cache_dtype="fp8",

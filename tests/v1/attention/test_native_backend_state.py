@@ -135,3 +135,43 @@ def test_xpu_prepare_assigns_the_same_state_on_every_path():
     _check_prepare_paths(
         backend, {name: prepare(batch) for name, batch in BATCHES.items()}
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer needs CUDA")
+@pytest.mark.parametrize("use_trtllm_attention", [None, False])
+def test_flashinfer_prepare_assigns_the_same_state_on_every_path(
+    monkeypatch, use_trtllm_attention
+):
+    pytest.importorskip("flashinfer")
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.attention.backends import flashinfer
+    from vllm.v1.attention.backends.utils import PerLayerParameters
+
+    monkeypatch.setattr(
+        flashinfer,
+        "get_per_layer_parameters",
+        lambda *args: {
+            "layer.0": PerLayerParameters(
+                window_left=-1, logits_soft_cap=0.0, sm_scale=0.125
+            )
+        },
+    )
+    vllm_config = create_vllm_config()
+    vllm_config.attention_config.use_trtllm_attention = use_trtllm_attention
+    spec = create_standard_kv_cache_spec(vllm_config)
+    device = torch.device("cuda")
+    with set_current_vllm_config(vllm_config):
+        backend = flashinfer.FlashInferBackend(spec, ["layer.0"], vllm_config, device)
+
+    def prepare(batch: BatchSpec, capture: bool = False) -> Callable[[], None]:
+        common = create_common_attn_metadata(batch, spec.block_size, device)
+
+        def run() -> None:
+            with set_current_vllm_config(vllm_config):
+                backend.prepare(common, for_cudagraph_capture=capture)
+
+        return run
+
+    paths = {name: prepare(batch) for name, batch in BATCHES.items()}
+    paths["capture"] = prepare(BATCHES["decode"], capture=True)
+    _check_prepare_paths(backend, paths)
