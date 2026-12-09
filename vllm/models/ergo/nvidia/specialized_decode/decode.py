@@ -55,10 +55,12 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.gemm.unpooler impo
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import aux_stream
+from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
 from ..moe import ErgoMLP, ErgoMoE
 from . import MAX_TOKENS, DecodeConfig
 from . import qkv_front as qf
+from . import swa_attention as swa
 from .boundary import BoundBoundary, FusedBoundary, H
 from .routing import EXPERTS, TOP_K, ErgoRouting, compiled_router
 
@@ -202,6 +204,9 @@ class SpecializedDecode:
         self.attention_input = buffer("attention_input", H, torch.bfloat16)
         self.ffn_input = buffer("ffn_input", H, torch.bfloat16)
         self.query = buffer("query", layers[0].attention.q_size, torch.bfloat16)
+        self.attn_out = buffer("attn_out", layers[0].attention.q_size, torch.bfloat16)
+        # Per attention layer: why it runs the stock attention (None: ours).
+        self.attn_fallback: dict[str, str | None] = {}
         qf.prepare(rows=(self.q,))
         shared = layers[-1].feed_forward.shared_up_proj.weight.shape[0]
         self.shared_up = buffer("shared_up", shared, torch.bfloat16)
@@ -259,7 +264,18 @@ class SpecializedDecode:
         )
 
     def prepare_kv(self) -> None:
-        pass
+        """Compiles the SWA kernel for the sliding layers whose KV cache it
+        supports and records why any other layer keeps the stock attention."""
+        for layer in self.layers:
+            attn = layer.attention.attn
+            kv_cache, window = attn.kv_cache, attn.sliding_window
+            if window is None:  # global layers keep the stock attention
+                continue
+            heads = layer.attention.q_size // (kv_cache.shape[-1] // 2)
+            reason = swa.unsupported(kv_cache, window, self.q, heads)
+            if reason is None:
+                swa.compile_swa(window, kv_cache.shape[2], self.q)
+            self.attn_fallback[attn.layer_name] = reason
 
     def plan(self, positions: torch.Tensor) -> bool:
         """Whether this step runs the specialized decode: inside a CUDA graph
@@ -302,15 +318,18 @@ class SpecializedDecode:
     def captured(self, b: int, fallback: str | None) -> bool:
         outcome = f"stock forward ({fallback})" if fallback else "specialized decode"
         message = f"Ergo decode graph for {b} tokens: {outcome}"
+        self.log_once(message)
+        return fallback is None
+
+    def log_once(self, message: str) -> None:
         if message not in self.logged:
             self.logged.add(message)
             logger.info(message)
-        return fallback is None
 
     def attention(self, layer: DecodeLayer, positions, x: torch.Tensor) -> None:
         attention = layer.attention
         attn, rope, b = attention.attn, attention.rotary_emb, x.shape[0]
-        _, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
+        md, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
         q = qf.qkv_front(
             x,
             attention.wqkv.weight,
@@ -324,8 +343,32 @@ class SpecializedDecode:
             attention.eps,
             inverse_scales(attn) if qf.kv_kind(kv_cache) == "fp8" else (1.0, 1.0),
         )
-        # The front inserted K/V: the stock attention reads the cache only.
-        layer.wo.run(attn(q, None, None), self.partial[:b])
+        # The front inserted K/V: the attention reads the cache only.
+        if attn.sliding_window is None:  # global layers keep the stock attention
+            layer.wo.run(attn(q, None, None), self.partial[:b])
+            return
+        fallback = self.attn_fallback.get(attn.layer_name, "KV cache not prepared")
+        decode = getattr(md, "decode", None)
+        if fallback is None and not isinstance(decode, FlashInferTrtllmAPIDecode):
+            fallback = "no trtllm decode metadata"
+        outcome = f"stock ({fallback})" if fallback else "specialized"
+        self.log_once(f"Ergo decode graph SWA attention for {b} tokens: {outcome}")
+        if fallback is not None:
+            attn_out = attn(q, None, None)
+        else:
+            assert isinstance(decode, FlashInferTrtllmAPIDecode)
+            b_pad = swa.padded_tokens(b)
+            attn_out = swa.ergo_swa(
+                self.query[:b_pad],
+                kv_cache,
+                decode.block_tables,
+                decode.seq_lens,
+                self.attn_out[:b_pad],
+                float(attn.impl.scale),
+                attn.sliding_window,
+                b,
+            )
+        layer.wo.run(attn_out, self.partial[:b])
 
     def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> tuple:
         """This rank's FFN: (the dense partial to publish, None) or, for MoE,

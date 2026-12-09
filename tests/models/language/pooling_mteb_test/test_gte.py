@@ -31,7 +31,7 @@ MODELS = [
     EmbedModelInfo("vllm/gte-large-zh", architecture="BertModel", enable_test=False),
     EmbedModelInfo("vllm/gte-base-zh", architecture="BertModel", enable_test=False),
     EmbedModelInfo("vllm/gte-small-zh", architecture="BertModel", enable_test=False),
-    ########### NewModel
+    ########### GteModel
     # These three architectures are almost the same, but not exactly the same.
     # For example,
     # - whether to use token_type_embeddings
@@ -39,11 +39,9 @@ MODELS = [
     # So only test one (the most widely used) model
     EmbedModelInfo(
         "Alibaba-NLP/gte-multilingual-base",
-        trust_remote_code=True,
-        architecture="GteNewModel",
+        architecture="GteModel",
         mteb_score=0.775074696,
         mteb_tol=2e-3,
-        hf_overrides={"architectures": ["GteNewModel"]},
         seq_pooling_type="CLS",
         attn_type="encoder_only",
         is_prefix_caching_supported=False,
@@ -52,16 +50,12 @@ MODELS = [
     ),
     EmbedModelInfo(
         "Alibaba-NLP/gte-base-en-v1.5",
-        trust_remote_code=True,
-        architecture="GteNewModel",
-        hf_overrides={"architectures": ["GteNewModel"]},
+        architecture="GteModel",
         enable_test=False,
     ),
     EmbedModelInfo(
         "Alibaba-NLP/gte-large-en-v1.5",
-        trust_remote_code=True,
-        architecture="GteNewModel",
-        hf_overrides={"architectures": ["GteNewModel"]},
+        architecture="GteModel",
         enable_test=False,
     ),
     ########### Qwen2ForCausalLM
