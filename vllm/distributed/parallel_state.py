@@ -63,6 +63,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config.parallel import ParallelGroup
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -1604,11 +1605,39 @@ def _replace_active_groups(
 
 
 _TP: GroupCoordinator | None = None
+# The TP, PCP and DCP groups of the parallelism groups sized unlike the rest
+# of the model.
+_TP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_PCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_DCP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+# Object IDs of parallelism group coordinators that a layer has asked for.
+_QUERIED_GROUP_IDS: set[int] = set()
 
 
-def get_tp_group() -> GroupCoordinator:
+def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
+    """The TP group of the layers in `parallel_group`, by default the model's."""
     assert _TP is not None, "tensor model parallel group is not initialized"
-    return _TP
+    group = _TP_BY_PARALLEL_GROUP.get(parallel_group)
+    if group is None:
+        return _TP
+    _QUERIED_GROUP_IDS.add(id(group))
+    return group
+
+
+def warn_unqueried_parallel_groups() -> None:
+    """Warn about each parallelism group sized unlike the rest of the model
+    that no layer of the model has asked for."""
+    groups = {
+        id(group): group
+        for group in (*_TP_BY_PARALLEL_GROUP.values(), *_DCP_BY_PARALLEL_GROUP.values())
+    }
+    for group_id, group in groups.items():
+        if group_id not in _QUERIED_GROUP_IDS:
+            logger.warning(
+                "No layer of the model uses the parallelism group %s; its size has "
+                "no effect.",
+                group.unique_name.partition(":")[0],
+            )
 
 
 _ETP: GroupCoordinator | None = None
@@ -1640,9 +1669,14 @@ def get_engram_dp_size() -> int:
 _DCP: GroupCoordinator | None = None
 
 
-def get_dcp_group() -> GroupCoordinator:
+def get_dcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
+    """The DCP group of the layers in `parallel_group`, by default the model's."""
     assert _DCP is not None, "decode context model parallel group is not initialized"
-    return _DCP
+    group = _DCP_BY_PARALLEL_GROUP.get(parallel_group)
+    if group is None:
+        return _DCP
+    _QUERIED_GROUP_IDS.add(id(group))
+    return group
 
 
 def get_dcp_world_size_and_rank(enabled: bool = True) -> tuple[int, int]:
@@ -1727,9 +1761,10 @@ def get_eplb_group() -> GroupCoordinator:
 _PCP: GroupCoordinator | None = None
 
 
-def get_pcp_group() -> GroupCoordinator:
+def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
+    """The PCP group of the layers in `parallel_group`, by default the model's."""
     assert _PCP is not None, "prefill context parallel group is not initialized"
-    return _PCP
+    return _PCP_BY_PARALLEL_GROUP.get(parallel_group, _PCP)
 
 
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
@@ -1765,12 +1800,14 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
         and _aiter_registers_graph_buffers(tp)
         and not _aiter_registers_graph_buffers(dp)
     )
-    with (
-        non_expandable_allocations() if non_expandable else nullcontext(),
-        tp.graph_capture(context),
-        pp.graph_capture(context),
-        dp.graph_capture(context),
-    ):
+    with contextlib.ExitStack() as stack:
+        if non_expandable:
+            stack.enter_context(non_expandable_allocations())
+        unique_groups = {
+            id(group): group for group in (tp, *_TP_BY_PARALLEL_GROUP.values(), pp, dp)
+        }
+        for group in unique_groups.values():
+            stack.enter_context(group.graph_capture(context))
         yield context
 
 
@@ -2227,6 +2264,53 @@ def initialize_model_parallel(
         use_message_queue_broadcaster=True,
         group_name="tp",
     )
+    tp_ranks = local_all_ranks if enable_elastic_ep else all_ranks
+    for group, size in parallel_config.tensor_parallel_group_sizes.items():
+        if size < tensor_model_parallel_size:
+            ranks = tp_ranks.reshape(-1, size, tensor_model_parallel_size // size)
+            _TP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                ranks.transpose(1, 2).reshape(-1, size).tolist(),
+                get_world_group().local_rank,
+                backend,
+                group_name=f"tp.{group}",
+            )
+        elif size > tensor_model_parallel_size:
+            # Span PCP and then DP within each pipeline stage.
+            ranks = (
+                local_all_ranks
+                if enable_elastic_ep
+                else all_ranks.transpose(1, 2)  # ExternalDP x PP x DP x PCP x TP
+            )
+            _TP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                ranks.reshape(-1, size).tolist(),
+                get_world_group().local_rank,
+                backend,
+                group_name=f"tp.{group}",
+            )
+    for group, size in parallel_config.prefill_context_parallel_group_sizes.items():
+        if size == prefill_context_model_parallel_size:
+            continue
+        if size == 1:
+            _PCP_BY_PARALLEL_GROUP[group] = (
+                _TP
+                if tensor_model_parallel_size == 1
+                else init_model_parallel_group(
+                    [[r] for r in range(world_size)],
+                    get_world_group().local_rank,
+                    backend,
+                    use_device_communicator=False,
+                    group_name=f"pcp.{group}",
+                )
+            )
+        elif size == tensor_model_parallel_size:
+            _PCP_BY_PARALLEL_GROUP[group] = _TP
+        elif size > 1:
+            _PCP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                tp_ranks.reshape(-1, size).tolist(),
+                get_world_group().local_rank,
+                backend,
+                group_name=f"pcp.{group}",
+            )
 
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"
@@ -2568,22 +2652,31 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _TP, _ETP
+    global _TP, _ETP, _DCP, _PCP
 
     if _ETP and _ETP is not _TP:
         _ETP.destroy()
     _ETP = None
 
+    for groups in (
+        _TP_BY_PARALLEL_GROUP,
+        _PCP_BY_PARALLEL_GROUP,
+        _DCP_BY_PARALLEL_GROUP,
+    ):
+        for group in {id(g): g for g in groups.values()}.values():
+            if group not in (_TP, _PCP, _DCP):
+                group.destroy()
+        groups.clear()
+    _QUERIED_GROUP_IDS.clear()
+
     if _TP:
         _TP.destroy()
     _TP = None
 
-    global _DCP
     if _DCP:
         _DCP.destroy()
     _DCP = None
 
-    global _PCP
     if _PCP:
         _PCP.destroy()
     _PCP = None

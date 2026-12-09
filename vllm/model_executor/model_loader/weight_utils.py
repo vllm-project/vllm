@@ -30,7 +30,7 @@ from tqdm.auto import tqdm
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
 from vllm import envs
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, ParallelGroup
 from vllm.config.load import (
     DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
     DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
@@ -40,6 +40,7 @@ from vllm.distributed import (
     get_node_count,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     get_world_group,
     in_single_pp_stage,
     model_parallel_is_initialized,
@@ -1621,11 +1622,16 @@ def make_attention_sink(
     return sink
 
 
-def sharded_weight_loader(shard_axis: int) -> LoaderFunction:
+def sharded_weight_loader(
+    shard_axis: int, parallel_group: ParallelGroup | None = None
+) -> LoaderFunction:
     """Create a weight loader that shards the weights along the given axis"""
 
     def loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        tp_rank = get_tensor_model_parallel_rank()
+        if parallel_group is not None and model_parallel_is_initialized():
+            tp_rank = get_tp_group(parallel_group).rank_in_group
+        else:
+            tp_rank = get_tensor_model_parallel_rank()
 
         shard_size = param.data.shape[shard_axis]
         start_idx = tp_rank * shard_size

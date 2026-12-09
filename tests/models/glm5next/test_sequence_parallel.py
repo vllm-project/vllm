@@ -41,8 +41,15 @@ def _fake_tensor_parallel_world(monkeypatch) -> None:
             module, "get_tensor_model_parallel_world_size", lambda: TP_SIZE
         )
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(linear, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(
-        linear, "tensor_model_parallel_all_reduce", _forbidden_all_reduce
+        linear,
+        "get_tp_group",
+        lambda *_args: SimpleNamespace(
+            world_size=TP_SIZE,
+            rank_in_group=1,
+            all_reduce=_forbidden_all_reduce,
+        ),
     )
 
 

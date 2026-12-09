@@ -39,6 +39,7 @@ from vllm.config import (
     ModelConfig,
     ObservabilityConfig,
     ParallelConfig,
+    ParallelGroup,
     PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -1902,6 +1903,51 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     not reach the platform probe that picks one for us."""
     kwargs.setdefault("distributed_executor_backend", "mp")
     return ParallelConfig(**kwargs)
+
+
+def test_mamba_parallel_group_sizes():
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        tensor_parallel_group_sizes={"mamba": 4},
+        prefill_context_parallel_group_sizes={"mamba": 1},
+    )
+    mamba = config.for_group(ParallelGroup.MAMBA)
+    assert mamba.tensor_parallel_size == 4
+    assert mamba.prefill_context_parallel_size == 1
+    assert config.for_group(None).tensor_parallel_size == 2
+    assert config.for_group(None).prefill_context_parallel_size == 2
+
+    # Specifying one side of the Mamba group under PCP fills the required pair.
+    config = _parallel_config(
+        prefill_context_parallel_size=4,
+        tensor_parallel_group_sizes={"mamba": 4},
+    )
+    mamba = config.for_group(ParallelGroup.MAMBA)
+    assert mamba.tensor_parallel_size == 4
+    assert mamba.prefill_context_parallel_size == 1
+
+    with pytest.raises(ValueError, match=r"tp\.mamba=2 must be one of \[4\]"):
+        _parallel_config(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            tensor_parallel_group_sizes={"mamba": 2},
+        )
+    with pytest.raises(ValueError, match=r"tp\.mamba=1 must be one of \[4\]"):
+        _parallel_config(
+            prefill_context_parallel_size=4,
+            tensor_parallel_group_sizes={"mamba": 1},
+        )
+    with pytest.raises(ValueError, match=r"pcp\.mamba=2 must be 1"):
+        _parallel_config(
+            prefill_context_parallel_size=4,
+            prefill_context_parallel_group_sizes={"mamba": 2},
+        )
+    with pytest.raises(ValueError, match=r"dcp\.mamba=2 must be 1"):
+        _parallel_config(
+            tensor_parallel_size=4,
+            decode_context_parallel_group_sizes={"mamba": 2},
+        )
 
 
 @pytest.fixture

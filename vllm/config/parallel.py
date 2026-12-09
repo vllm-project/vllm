@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+import enum
 import os
 import socket
 from collections.abc import Callable, Sequence
@@ -10,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import regex as re
 import torch
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PositiveInt, field_validator, model_validator
 from torch.distributed import ProcessGroup, ReduceOp, Store
 
 import vllm.envs as envs
@@ -41,6 +43,24 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
     return (-num_logical_experts) % ep_size
 
 
+class ParallelGroup(enum.StrEnum):
+    """Layers whose parallelism can differ from the rest of the model's. A group
+    is named by its path, and one without a size of its own uses its parent's."""
+
+    MAMBA = "mamba"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "ParallelGroup | None":
+        # `-tp.<group>` names a group by the last component of its path.
+        return next((g for g in cls if g.rpartition(".")[2] == value), None)
+
+    @property
+    def parent(self) -> "ParallelGroup | None":
+        path = self.rpartition(".")[0]
+        return ParallelGroup(path) if path else None
+
+
+ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
@@ -253,9 +273,15 @@ class ParallelConfig:
     """Number of pipeline parallel groups."""
     tensor_parallel_size: int = Field(default=1, ge=1)
     """Number of tensor parallel groups."""
+    tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
+    """TP size of a parallelism group's layers (`-tp.<group>`)."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
+    prefill_context_parallel_group_sizes: ParallelGroupSizes = Field(
+        default_factory=dict
+    )
+    """PCP size of a parallelism group's layers (`-pcp.<group>`)."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
@@ -560,6 +586,10 @@ class ParallelConfig:
     either spans the PCP axis or the full TP x PCP block. GQA models whose
     attention kernels and KV cache layout support groups spanning whole KV
     heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
+    decode_context_parallel_group_sizes: ParallelGroupSizes = Field(
+        default_factory=dict
+    )
+    """DCP size of a parallelism group's layers (`-dcp.<group>`)."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -766,6 +796,27 @@ class ParallelConfig:
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
+        allowed_tp_sizes = {
+            ParallelGroup.MAMBA: {tp * pcp},
+        }
+        for group, size in self.tensor_parallel_group_sizes.items():
+            allowed = allowed_tp_sizes.get(group, {tp})
+            if size not in allowed:
+                raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
+        for group, qp in self.prefill_context_parallel_group_sizes.items():
+            if qp == 1:
+                continue
+            raise ValueError(f"pcp.{group}={qp} must be 1.")
+        for group, group_dcp in self.decode_context_parallel_group_sizes.items():
+            if group_dcp == 1:
+                continue
+            raise ValueError(f"dcp.{group}={group_dcp} must be 1.")
+        if pcp > 1 and (
+            ParallelGroup.MAMBA in self.tensor_parallel_group_sizes
+            or ParallelGroup.MAMBA in self.prefill_context_parallel_group_sizes
+        ):
+            self.tensor_parallel_group_sizes.setdefault(ParallelGroup.MAMBA, tp * pcp)
+            self.prefill_context_parallel_group_sizes.setdefault(ParallelGroup.MAMBA, 1)
         if pcp == 1:
             # DCP reuses the TP ranks when PCP is disabled.
             if tp % dcp != 0:
@@ -779,6 +830,28 @@ class ParallelConfig:
             )
 
         return self
+
+    def for_group(self, group: ParallelGroup | None) -> Self:
+        """This config with the sizes of the layers in parallelism group
+        `group`: each its own, or else its parent's."""
+        if group is None:
+            return self
+        parent = self.for_group(group.parent)
+        config = copy.copy(self)
+        config.prefill_context_parallel_size = (
+            self.prefill_context_parallel_group_sizes.get(
+                group, parent.prefill_context_parallel_size
+            )
+        )
+        config.decode_context_parallel_size = (
+            self.decode_context_parallel_group_sizes.get(
+                group, parent.decode_context_parallel_size
+            )
+        )
+        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
+            group, parent.tensor_parallel_size
+        )
+        return config
 
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.
