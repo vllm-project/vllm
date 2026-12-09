@@ -575,17 +575,11 @@ steps:
 - label: ":intel: (BMG) Examples"
   key: examples-intel
   timeout_in_minutes: 60
+  device: intel_gpu_k8s
   num_devices: 1
-  device: intel_gpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  no_plugin: true
-  working_dir: "."
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
   env:
-    REGISTRY: "public.ecr.aws/q9t5s3a7"
-    REPO: "vllm-ci-test-repo"
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/entrypoints
@@ -593,8 +587,6 @@ steps:
     - examples/
     - tests/examples/
   commands:
-    - >-
-      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      uv pip install --no-deps tensorizer &&
-      pytest -v -s tests/examples/test_offline_examples.py -k "not llama2-13b"'
+    - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - uv pip install --no-deps tensorizer
+    - pytest -v -s tests/examples/test_offline_examples.py -k "not llama2-13b"
