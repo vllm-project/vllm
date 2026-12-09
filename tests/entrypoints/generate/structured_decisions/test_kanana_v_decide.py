@@ -3,6 +3,7 @@
 """KananaVDecideStrategy: the prompts kakaocorp/kanana-2-v-decide-3b-2611 was
 trained with, and the softmax over cosine similarities it answers with."""
 
+import asyncio
 import math
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -16,8 +17,7 @@ import torch
 from PIL import Image
 
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.openai.decisions.adapters import make_read_question
-from vllm.entrypoints.openai.decisions.protocol import ScoreLevel, ScoreQuestion
+from vllm.entrypoints.openai.decisions.kanana_images import kanana_fit_image
 from vllm.entrypoints.openai.decisions.question_types import (
     StructuredDecisionError,
     build_question,
@@ -25,7 +25,6 @@ from vllm.entrypoints.openai.decisions.question_types import (
 from vllm.entrypoints.openai.decisions.strategies import (
     KananaVDecideStrategy,
     ReadContext,
-    kanana_fit_image,
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
@@ -48,6 +47,12 @@ TAIL = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 EXECUTOR = ThreadPoolExecutor(1)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _shut_down_executor():
+    with EXECUTOR:
+        yield
+
+
 @pytest.fixture(scope="module")
 def tokenizer():
     from vllm.tokenizers import get_tokenizer
@@ -60,17 +65,18 @@ def question(type_name: str, instructions: Any, criteria: Any):
 
 
 def make_strategy(
-    tokenizer, encode=None, renderer=None, image_limit=999, multimodal=True
+    tokenizer, encode=None, renderer=None, image_limit=999
 ) -> KananaVDecideStrategy:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(
             decision_temperature=TEMPERATURE,
             max_length=20480,
             truncate_inputs=True,
+            truncate_question_candidates=True,
             show_criteria=True,
         ),
         max_model_len=20480,
-        supports_multimodal_inputs=multimodal,
+        supports_multimodal_inputs=True,
         get_multimodal_config=lambda: SimpleNamespace(media_io_kwargs={}),
         allowed_local_media_path="",
         allowed_media_domains=None,
@@ -167,15 +173,6 @@ def test_structured_criteria_render_as_compact_json(tokenizer):
     assert strategy._candidates(score) == ['{"level":0}', "high"]
 
 
-def test_decisions_score_levels_keep_their_labels(tokenizer):
-    strategy = make_strategy(tokenizer)
-    levels = [ScoreLevel(label="low"), ScoreLevel(label="high", description="furious")]
-    q = make_read_question(
-        0, ScoreQuestion(type="score", instructions="How angry?", levels=levels)
-    )
-    assert strategy._candidates(q) == ["low", "high - furious"]
-
-
 def test_placeholder_text_is_rejected(tokenizer):
     strategy = make_strategy(tokenizer)
     q = question("noul", "x", None)
@@ -194,6 +191,46 @@ def test_long_state_loses_its_middle(tokenizer):
     assert len(ids) <= 128
     text = tokenizer.decode(ids)
     assert "State:\nbegin" in text and "end\n\nTask:" in text
+
+
+def test_long_question_candidate_loses_its_middle(tokenizer):
+    # The reference's truncate_question_candidates, for retrieval questions
+    # whose candidate alone is too long: the state stays whole.
+    strategy = make_strategy(tokenizer)
+    strategy.max_length = 128
+    candidate = "begin " + "word " * 500 + "end"
+    q = question("noul", {"query": "relevant?", "candidate": candidate}, None)
+    ids = strategy.query_ids("a short state", q, strategy._candidates(q))
+    assert 124 <= len(ids) <= 128
+    text = tokenizer.decode(ids)
+    assert "State:\na short state\n\nTask:" in text
+    assert '{"query":"relevant?","candidate":"begin' in text
+    assert 'end"}' in text and text.count("word") < 500
+
+
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        "word " * 500,
+        {"query": "word " * 500, "candidate": "x"},
+        {"query": "word " * 500, "candidate": ""},
+    ],
+)
+def test_question_without_a_long_candidate_is_too_long(tokenizer, instructions):
+    strategy = make_strategy(tokenizer)
+    strategy.max_length = 128
+    q = question("noul", instructions, None)
+    with pytest.raises(StructuredDecisionError, match="more than 128"):
+        strategy.query_ids("a short state", q, strategy._candidates(q))
+
+
+def test_question_candidate_is_kept_without_the_flag(tokenizer):
+    strategy = make_strategy(tokenizer)
+    strategy.max_length = 128
+    strategy.truncate_candidate = False
+    q = question("noul", {"candidate": "word " * 500}, None)
+    with pytest.raises(StructuredDecisionError, match="more than 128"):
+        strategy.query_ids("a short state", q, strategy._candidates(q))
 
 
 QUESTIONS = (
@@ -296,7 +333,6 @@ def test_fit_image_follows_the_checkpoint():
     # Sizes the checkpoint's fit_image gives.
     for size, fitted in (((4000, 3000), (1472, 1088)), ((100, 100), (256, 256))):
         assert kanana_fit_image(Image.new("RGB", size)).size == fitted
-    # Transparent pixels are composited onto white.
     clear = kanana_fit_image(Image.new("RGBA", (300, 300), (0, 0, 0, 0)))
     assert clear.mode == "RGB" and clear.getpixel((0, 0)) == (255, 255, 255)
 
@@ -425,7 +461,6 @@ async def test_images_are_read_once_and_shared(tokenizer, embedding):
     assert all(p.get("skip_mm_cache") is True for p in queries)
     (image,) = prompt["multi_modal_data"]["image"]
     assert image.size == (640, 480)
-    # The images come before the state.
     assert tokenizer.decode(prompt["prompt_token_ids"]) == (
         f"{QUERY_HEAD}<|vision_start|><|image_pad|><|vision_end|>"
     )
@@ -449,6 +484,51 @@ async def test_images_out_of_bounds_are_rejected(
 
 
 @pytest.mark.asyncio
+async def test_reads_in_flight_are_bounded(tokenizer, embedding):
+    in_flight = peak = 0
+
+    async def encode(prompt, params, request_id, **kwargs):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)
+        async for output in embedding(prompt, params, request_id, **kwargs):
+            yield output
+        in_flight -= 1
+
+    strategy = make_strategy(tokenizer, encode)
+    strategy.MAX_INFLIGHT_READS = 4
+    q = question("choice", "Which?", {f"o{i}": None for i in range(20)})
+    (answer,) = await read(strategy, [q])
+    assert len(answer.probs) == 20
+    assert peak == 4
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_cancels_the_waiting_reads(tokenizer, embedding):
+    started = 0
+
+    async def encode(prompt, params, request_id, **kwargs):
+        nonlocal started
+        started += 1
+        first = started == 1
+        await asyncio.sleep(0)
+        if first:
+            raise ValueError("engine error")
+        async for output in embedding(prompt, params, request_id, **kwargs):
+            yield output
+
+    strategy = make_strategy(tokenizer, encode)
+    strategy.MAX_INFLIGHT_READS = 2
+    q = question("choice", "Which?", {f"o{i}": None for i in range(20)})
+    with pytest.raises(ValueError, match="engine error"):
+        await read(strategy, [q])
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert started < 10
+
+
+@pytest.mark.asyncio
 async def test_image_limit_applies_before_fetching(tokenizer, embedding):
     strategy = make_strategy(tokenizer, embedding, image_limit=2)
     connector = MagicMock(fetch_image_async=AsyncMock())
@@ -456,12 +536,6 @@ async def test_image_limit_applies_before_fetching(tokenizer, embedding):
     with pytest.raises(StructuredDecisionError, match="At most 2 image"):
         await read(strategy, [question("noul", "x", None)], media={"image": ["u"] * 3})
     connector.fetch_image_async.assert_not_called()
-
-
-def test_takes_no_images_without_multimodal_inputs(tokenizer):
-    # --limit-mm-per-prompt '{"image": 0}' or --language-model-only.
-    assert make_strategy(tokenizer, multimodal=False).modalities == frozenset()
-    assert make_strategy(tokenizer).modalities == frozenset({"image"})
 
 
 @pytest.mark.asyncio

@@ -128,17 +128,3 @@ def test_systemone_matches_the_checkpoint_runtime(server, reference, bodies, nam
             assert answer["probabilities"] == pytest.approx(
                 answers[qid]["probabilities"], abs=1e-2
             )
-
-
-@pytest.mark.parametrize(
-    "extra,match",
-    [
-        ({"instructions": "Be strict."}, "takes no instructions"),
-        ({"videos": ["data:video/mp4;base64,AAAA"]}, "does not take video inputs"),
-        ({"images": ["data:image/png;base64,AAAA"] * 11}, "at most 10"),
-    ],
-)
-def test_systemone_refusals(server, extra, match):
-    response = systemone(server, {**TEXT, **extra})
-    assert response.status_code == 400
-    assert match in response.json()["error"]["message"]

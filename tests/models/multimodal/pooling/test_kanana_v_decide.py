@@ -16,7 +16,8 @@ import vllm.envs as envs
 from tests.models.utils import check_embeddings_close
 from tests.utils import ROCM_ENGINE_KWARGS
 from vllm.assets.image import ImageAsset
-from vllm.entrypoints.openai.decisions.strategies import kanana_fit_image
+from vllm.entrypoints.openai.decisions.kanana_images import kanana_fit_image
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.model_executor.offloader import get_offloader, set_offloader
 
 MODEL = "kakaocorp/kanana-2-v-decide-3b-2611"
@@ -177,3 +178,19 @@ def test_cpu_offload_reaches_the_gated_attention(vllm_runner, monkeypatch):
         envs.disable_envs_cache()
     assert sum(offloaded.values()) >= (budget - 0.01) * 2**30
     assert any(".attn." in name for name in offloaded)
+
+
+def test_no_image_limit_skips_the_tower(vllm_runner, enable_pickle):
+    with vllm_runner(
+        MODEL,
+        runner="pooling",
+        dtype="bfloat16",
+        max_model_len=2048,
+        enforce_eager=True,
+        limit_mm_per_prompt={"image": 0},
+        revision=REVISION,
+        trust_remote_code=True,
+        **ROCM_ENGINE_KWARGS,
+    ) as vllm_model:
+        towers = vllm_model.apply_model(lambda model: type(model.visual))
+    assert towers == [StageMissingLayer]

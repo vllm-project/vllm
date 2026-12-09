@@ -67,6 +67,7 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
 from . import slot_prompt
+from .kanana_images import kanana_fit_image
 from .question_types import (
     LABELS,
     QUESTION_TYPES,
@@ -2238,51 +2239,6 @@ class SlotLMStrategy(NextTokenStrategy):
         ]
 
 
-def kanana_smart_resize(
-    height: int, width: int, min_pixels: int, max_pixels: int, factor: int = 32
-) -> tuple[int, int]:
-    """The nearest size with both sides divisible by `factor` and the pixel
-    count within the bounds."""
-    h_bar = max(factor, round(height / factor) * factor)
-    w_bar = max(factor, round(width / factor) * factor)
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((height * width) / max_pixels)
-        h_bar = math.floor(height / beta / factor) * factor
-        w_bar = math.floor(width / beta / factor) * factor
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (height * width))
-        h_bar = math.ceil(height * beta / factor) * factor
-        w_bar = math.ceil(width * beta / factor) * factor
-    return h_bar, w_bar
-
-
-def kanana_fit_image(image: Image.Image) -> Image.Image:
-    """The image as RGB in the size range the model was trained with: PIL
-    bicubic to 4,096-1,638,400 pixels, then torchvision bicubic with
-    antialiasing to at least 65,536 pixels, both sides divisible by 32."""
-    if image.mode == "RGBA":
-        canvas = Image.new("RGB", image.size, (255, 255, 255))
-        canvas.paste(image, mask=image.split()[3])
-        image = canvas
-    else:
-        image = image.convert("RGB")
-    h1, w1 = kanana_smart_resize(image.height, image.width, 4 * 32**2, 1638400)
-    image = image.resize((w1, h1), resample=Image.Resampling.BICUBIC)
-    h2, w2 = kanana_smart_resize(h1, w1, 65536, 16777216)
-    if (h2, w2) != (h1, w1):
-        from torchvision.transforms.v2 import functional as tvF
-
-        pixels = torch.from_numpy(np.asarray(image, dtype=np.uint8).copy())
-        pixels = tvF.resize(
-            pixels.permute(2, 0, 1).contiguous(),
-            [h2, w2],
-            interpolation=tvF.InterpolationMode.BICUBIC,
-            antialias=True,
-        )
-        image = Image.fromarray(pixels.permute(1, 2, 0).numpy())
-    return image
-
-
 class KananaVDecideStrategy(ReadStrategy):
     """Kanana-2-v-decide embedding models. Each question is one embed read of
     the state and the question, and each candidate answer is one embed read of
@@ -2308,6 +2264,9 @@ class KananaVDecideStrategy(ReadStrategy):
     MAX_SHOWN_CHOICES = 255
     MAX_ASPECT_RATIO = 200
     CANDIDATES_PER_JOB = 64
+    #: Embed reads one request keeps in flight, so a request with many
+    #: options does not queue all its reads ahead of other requests.
+    MAX_INFLIGHT_READS = 256
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
@@ -2316,6 +2275,9 @@ class KananaVDecideStrategy(ReadStrategy):
         self.temperature = float(hf_config.decision_temperature)
         self.max_length = min(int(hf_config.max_length), model_config.max_model_len)
         self.truncate = hf_config.truncate_inputs
+        self.truncate_candidate = self.truncate and bool(
+            hf_config.truncate_question_candidates
+        )
         self.show_criteria = hf_config.show_criteria
         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
         if model_config.supports_multimodal_inputs:
@@ -2393,9 +2355,6 @@ class KananaVDecideStrategy(ReadStrategy):
         """Each option's description as the request gave it, so objects and
         lists render as compact JSON rather than Python reprs."""
         criteria = q.raw[1] if q.raw is not None else None
-        if q.raw is None and q.type.name == "score":
-            # /v1/decisions score levels: the label and its description.
-            return [o.text for o in q.options]
         if q.type.name == "noul":
             criteria = criteria or {}
             return [criteria.get("true"), criteria.get("false")]
@@ -2459,11 +2418,15 @@ class KananaVDecideStrategy(ReadStrategy):
             code = chr(ord("A") + remainder) + code
         return code
 
-    def _suffix(self, q: Question, candidates: list[str]) -> str:
+    def _suffix(
+        self, q: Question, candidates: list[str], instructions: str | None = None
+    ) -> str:
         """The task, question and options after the state."""
         kind = q.type.name
         suffix = f"\n\nTask:\n{kind}"
-        if instructions := self._instructions(q):
+        if instructions is None:
+            instructions = self._instructions(q)
+        if instructions:
             suffix += f"\n\nQuestion:\n{instructions}"
         shown: list[str] = []
         if kind == "score":
@@ -2556,19 +2519,85 @@ class KananaVDecideStrategy(ReadStrategy):
         image_tokens: int = 0,
     ) -> list[int]:
         """The query's ids with one placeholder per image. Too long a state
-        loses its middle."""
+        loses its middle; if the rest alone is too long, a structured question's
+        `instructions.candidate` loses its middle instead."""
         suffix = self._suffix(q, candidates)
-        ids = self._fit(
-            state,
-            lambda s: self._chat_ids(
-                self.QUERY_INSTRUCTION, self._query_content(s, suffix, num_images)
-            ),
-            image_tokens - num_images,
-            middle=True,
-            what=f"question {q.id!r}",
-        )
+        try:
+            ids = self._fit(
+                state,
+                lambda s: self._chat_ids(
+                    self.QUERY_INSTRUCTION, self._query_content(s, suffix, num_images)
+                ),
+                image_tokens - num_images,
+                middle=True,
+                what=f"question {q.id!r}",
+            )
+        except StructuredDecisionError:
+            if not self.truncate_candidate:
+                raise
+            ids = self._shorten_candidate(
+                state, q, candidates, num_images, image_tokens
+            )
         self._check_placeholders(ids, num_images, f"question {q.id!r}")
         return ids
+
+    def _shorten_candidate(
+        self,
+        state: str,
+        q: Question,
+        candidates: list[str],
+        num_images: int,
+        image_tokens: int,
+    ) -> list[int]:
+        """The reference's truncate_question_candidates: with the whole state,
+        `instructions.candidate` keeps its beginning and end, as many tokens as
+        fit. A question without that string fails as too long."""
+        instructions = q.raw[0] if q.raw is not None else None
+        extra = image_tokens - num_images
+
+        def ids_for(text: str) -> list[int]:
+            suffix = self._suffix(q, candidates, text)
+            content = self._query_content(state, suffix, num_images)
+            return self._chat_ids(self.QUERY_INSTRUCTION, content)
+
+        whole = len(ids_for(self._instructions(q))) + extra
+        too_long = StructuredDecisionError(
+            f"question {q.id!r}: {whole} tokens, more than {self.max_length}"
+        )
+        if not isinstance(instructions, dict) or not isinstance(
+            instructions.get("candidate"), str
+        ):
+            raise too_long
+        original = self.tokenizer.encode(
+            instructions["candidate"], add_special_tokens=False
+        )
+        if not original:
+            raise too_long
+
+        def shortened(keep: int) -> list[int]:
+            head, tail = (keep + 1) // 2, keep // 2
+            # The two ends are decoded apart, as the reference does.
+            body = self.tokenizer.decode(original[:head])
+            if tail:
+                body += self.tokenizer.decode(original[len(original) - tail :])
+            text = self._text({**instructions, "candidate": body}, "instructions")
+            return ids_for(text)
+
+        def fits(keep: int) -> bool:
+            return len(shortened(keep)) + extra <= self.max_length
+
+        if not fits(0):
+            raise too_long
+        low, high = 0, len(original)
+        while low < high:
+            keep = (low + high + 1) // 2
+            if fits(keep):
+                low = keep
+            else:
+                high = keep - 1
+        if low == 0:
+            raise too_long
+        return shortened(low)
 
     def candidate_ids(self, text: str) -> list[int]:
         """A candidate's ids. Too long a candidate loses its end."""
@@ -2813,9 +2842,24 @@ class KananaVDecideStrategy(ReadStrategy):
             vector = result.outputs.data.float().numpy()
             return vector / np.linalg.norm(vector)
 
-        vectors = await asyncio.gather(
-            *(embed(n, inputs) for n, inputs in enumerate(engine_inputs))
-        )
+        # A few workers take the reads in order, so at most
+        # MAX_INFLIGHT_READS are in flight and a failure stops the rest.
+        vectors: list[Any] = [None] * len(engine_inputs)
+        pending = iter(enumerate(engine_inputs))
+
+        async def worker() -> None:
+            for n, inputs in pending:
+                vectors[n] = await embed(n, inputs)
+
+        workers = [
+            asyncio.create_task(worker())
+            for _ in range(min(self.MAX_INFLIGHT_READS, len(engine_inputs)))
+        ]
+        try:
+            await asyncio.gather(*workers)
+        finally:
+            for task in workers:
+                task.cancel()
         queries, docs = vectors[: len(questions)], vectors[len(questions) :]
 
         reads = []

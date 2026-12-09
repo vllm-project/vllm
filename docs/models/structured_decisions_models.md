@@ -410,10 +410,11 @@ vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code
   400. Unlike the reference, images are turned upright by their EXIF
   orientation, so a rotated photo can read differently.
 - A state longer than the checkpoint's `max_length` (or `--max-model-len`,
-  if smaller) loses its middle, as the reference does. A question whose
-  images, task, question and options alone exceed it returns 400; the
-  reference's `truncate_question_candidates`, which shortens a structured
-  `instructions.candidate` instead, is not supported.
+  if smaller) loses its middle, as the reference does. If the images, task,
+  question and options alone exceed it, a structured question's
+  `instructions.candidate` string loses its middle instead and the state stays
+  whole, as the reference's `truncate_question_candidates` does; any other
+  such question returns 400.
 - A choice can have up to 1024 options; one with more than 255 is scored
   without listing them in the prompt.
 - `instructions` returns 400, since the prompt is fixed.

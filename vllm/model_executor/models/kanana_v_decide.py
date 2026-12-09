@@ -80,7 +80,6 @@ class KananaVDecideVisionAttention(Qwen2_5_VisionAttention):
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         x, _ = self.qkv(x)
-        seq_len, batch_size, _ = x.shape
         heads = self.num_attention_heads_per_partition
         size = heads * self.hidden_size_per_attention_head
         query_gate, k, v = x.split([2 * size, size, size], dim=-1)
@@ -164,10 +163,7 @@ class KananaVDecideProcessingInfo(Qwen3VLProcessingInfo):
         return {k: options[k] for k in keys if k in options}
 
     @cached_property
-    def _default_processor(self) -> Qwen3VLProcessor:
-        return self._build_processor()
-
-    def _build_processor(self, **kwargs: object) -> Qwen3VLProcessor:
+    def _processor(self) -> Qwen3VLProcessor:
         tokenizer = self.get_tokenizer()
         return self.ctx.init_processor(
             Qwen3VLProcessor,
@@ -175,11 +171,11 @@ class KananaVDecideProcessingInfo(Qwen3VLProcessingInfo):
             video_processor=Qwen3VLVideoProcessor(),
             tokenizer=tokenizer,
             chat_template=getattr(tokenizer, "chat_template", None),
-            **kwargs,
         )
 
     def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
-        return self._build_processor(**kwargs) if kwargs else self._default_processor
+        # Qwen3VLProcessor.__init__ ignores **kwargs; call kwargs apply per call.
+        return self._processor
 
     def get_supported_mm_limits(self):
         return {"image": None}
@@ -205,7 +201,7 @@ class _KananaVDecideBackbone(Qwen3VLForConditionalGeneration):
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
         self._init_video_pruning(multimodal_config)
 
-        with self._mark_tower_model(vllm_config, {"image", "video"}):
+        with self._mark_tower_model(vllm_config, "image"):
             self.visual = KananaVDecideVisionTransformer(
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
