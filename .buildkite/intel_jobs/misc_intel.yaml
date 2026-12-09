@@ -677,5 +677,4 @@ steps:
     - tests/examples/
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    - uv pip install --no-deps tensorizer
     - pytest -v -s tests/examples/test_offline_examples.py -k "not llama2-13b"
