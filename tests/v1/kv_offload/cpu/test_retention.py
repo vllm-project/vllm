@@ -17,13 +17,14 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu import hints as hints_module
 from vllm.v1.kv_offload.cpu import retention as retention_module
-from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
+from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.hints import CPUActions, parse_cpu_actions
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
 _TRIGGER = StoreTrigger.ON_COMPUTE
-_STEP = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+_STEP = ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
 _IDS = itertools.count()
 
 
@@ -106,6 +107,7 @@ def _act(
     *,
     lease_id: object = ...,
     ttl_s: object = ...,
+    scope: object = ...,
     version: str = "1.0",
 ) -> KvHintAction:
     payload: dict[str, object] = {}
@@ -113,6 +115,8 @@ def _act(
         payload["lease_id"] = lease_id
     if ttl_s is not ...:
         payload["ttl_s"] = ttl_s
+    if scope is not ...:
+        payload["scope"] = scope
     return KvHintAction(action_id or f"a{next(_IDS)}", kind, version, payload)
 
 
@@ -175,7 +179,7 @@ def _reuse(
 
 def test_parse_skips_invalid_actions() -> None:
     bad_proto = _env([_act("cpu.retain", lease_id="L1")], "0.2")
-    assert parse_cpu_actions(bad_proto) == ([], {})
+    assert parse_cpu_actions(bad_proto) == CPUActions()
 
     retain = "cpu.retain"
     max_len = hints_module.MAX_LEASE_ID_LEN
@@ -183,7 +187,6 @@ def test_parse_skips_invalid_actions() -> None:
         [
             KvHintAction("o1", "kvcr.retain", "1.0", {}),  # other tier: silent
             KvHintAction("u1", "cpu.unknown_op", "1.0", {}),
-            KvHintAction("u2", "cpu.invalidate", "1.0", {"lease_id": "L1"}),
             _act(retain, lease_id="L1", version="0.1"),
             _act(retain, lease_id="L1", version="2.0"),
             _act(retain, lease_id="L1", version=""),
@@ -191,6 +194,9 @@ def test_parse_skips_invalid_actions() -> None:
             _act(retain, lease_id="x" * (max_len + 1)),
             _act(retain, lease_id=123),
             _act(retain),  # no lease_id
+            _act("cpu.invalidate"),  # neither lease_id nor scope
+            _act("cpu.invalidate", scope="session"),
+            _act("cpu.invalidate", lease_id="L1", scope="request"),
             *(
                 _act(retain, lease_id=f"T{i}", ttl_s=ttl)
                 for i, ttl in enumerate((0, -1, True, "60", float("nan"), float("inf")))
@@ -199,7 +205,9 @@ def test_parse_skips_invalid_actions() -> None:
             _act(retain, lease_id="y" * max_len, ttl_s=5),
         ]
     )
-    assert parse_cpu_actions(envelope) == ([], {"L1": 30.0, "y" * max_len: 5.0})
+    assert parse_cpu_actions(envelope) == CPUActions(
+        retains={"L1": 30.0, "y" * max_len: 5.0}
+    )
 
 
 def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
@@ -207,15 +215,14 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
     retain_then_release = _env(
         [_act(retain, lease_id="L1"), _act(release, lease_id="L1")]
     )
-    assert parse_cpu_actions(retain_then_release) == (["L1"], {})
+    assert parse_cpu_actions(retain_then_release) == CPUActions(releases=["L1"])
 
     # A release before a retain does not cancel it; a null ttl_s uses the default.
     release_then_retain = _env(
         [_act(release, lease_id="L2"), _act(retain, lease_id="L2", ttl_s=None)]
     )
-    assert parse_cpu_actions(release_then_retain) == (
-        ["L2"],
-        {"L2": hints_module.DEFAULT_RETENTION_TTL_S},
+    assert parse_cpu_actions(release_then_retain) == CPUActions(
+        releases=["L2"], retains={"L2": hints_module.DEFAULT_RETENTION_TTL_S}
     )
 
     # Repeated retains keep the longest TTL; a repeated action_id is dropped.
@@ -226,7 +233,19 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
             _act(retain, "a1", lease_id="L5", ttl_s=10),
         ]
     )
-    assert parse_cpu_actions(repeated) == ([], {"L3": 100.0, "L4": 10.0})
+    assert parse_cpu_actions(repeated) == CPUActions(retains={"L3": 100.0, "L4": 10.0})
+
+    # An invalidate drops earlier retains of its lease, like a release.
+    invalidates = _env(
+        [
+            _act(retain, lease_id="L6"),
+            _act("cpu.invalidate", lease_id="L6"),
+            _act("cpu.invalidate", scope="request"),
+        ]
+    )
+    assert parse_cpu_actions(invalidates) == CPUActions(
+        invalidations=["L6"], invalidate_request=True
+    )
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
@@ -521,3 +540,312 @@ def test_reset_cache_drops_leases_and_pending_retains(clock: _FakeClock) -> None
     mgr.on_request_finished(active)
     assert _store(mgr, [k3]) == [k1]
     assert _store(mgr, [_key(4)]) == [k2]
+
+
+# --- retained / hint-free gauges -------------------------------------------
+
+
+def _retained(mgr: CPUOffloadingManager) -> int:
+    return mgr._retention.resident_retained
+
+
+def _gauges(mgr: CPUOffloadingManager) -> dict[str, int | float]:
+    stats = mgr.get_stats()
+    assert stats is not None
+    return stats.reduce()
+
+
+def _resident_perc(mgr: CPUOffloadingManager) -> float:
+    return (mgr._num_allocated_chunks - len(mgr._free_list)) / mgr._num_chunks
+
+
+def _assert_split(mgr: CPUOffloadingManager) -> None:
+    """Both gauges describe the same pool: retained KV inside resident KV."""
+    gauges = _gauges(mgr)
+    retained = gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC]
+    resident = gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC]
+    assert resident == pytest.approx(_resident_perc(mgr))
+    assert retained == pytest.approx(_retained(mgr) / mgr._num_chunks)
+    assert retained <= resident
+
+
+def test_retained_gauge_tracks_grant_evict_restore(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="L1")
+    _store(mgr, [k2], retain="L2")
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+    # The cache is full and fully retained, so the next store evicts a retained
+    # chunk: the gauge must not keep counting a chunk that left the cache.
+    assert _store(mgr, [k3]) == [k1]
+    assert _retained(mgr) == 1
+    _assert_split(mgr)
+
+    # L1 still names k1, so re-storing it makes the chunk retained again while
+    # the eviction takes the unretained k3.
+    assert _store(mgr, [k1]) == [k3]
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_retained_gauge_clears_on_release_and_expiry(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=4, cache_policy=policy)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1, k2], retain="L1")
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+    _send(mgr, _act("cpu.release", lease_id="L1"))
+    assert _retained(mgr) == 0
+    _assert_split(mgr)
+
+    _store(mgr, [k1], retain="L2", ttl_s=10.0)
+    assert _retained(mgr) == 1
+    clock.advance(11.0)
+    mgr.on_schedule_end(_STEP)
+    assert _retained(mgr) == 0
+    _assert_split(mgr)
+
+
+def test_retained_gauge_counts_a_chunk_once_under_two_leases(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=4)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1, k2], retain="L1")
+    assert _retained(mgr) == 2
+
+    # A second lease over a chunk that already carries one raises lease_cnt but
+    # must not count the chunk twice.
+    _reuse(mgr, [k1], _act("cpu.retain", lease_id="L2"))
+    assert mgr._retention._key_to_leases[k1] == {"L1", "L2"}
+    assert _retained(mgr) == 2
+    _assert_split(mgr)
+
+    # Dropping L1 leaves only L2's chunk counted: k2 had no other lease.
+    _send(mgr, _act("cpu.release", lease_id="L1"))
+    assert _retained(mgr) == 1
+    _assert_split(mgr)
+    _send(mgr, _act("cpu.release", lease_id="L2"))
+    assert _retained(mgr) == 0
+    _assert_split(mgr)
+
+
+def test_retained_gauge_resets_with_the_cache() -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    _store(mgr, [_key(1)], retain="L1")
+    assert _retained(mgr) == 1
+    mgr.reset_cache()
+    assert _retained(mgr) == 0
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+
+def test_resident_gauge_measures_resident_kv_not_transfers(
+    clock: _FakeClock,
+) -> None:
+    """The two gauges must cover the whole resident set, not chunks in flight.
+
+    `CPU_CACHE_USAGE_PERC` subtracts evictable chunks, so a retained chunk that
+    nobody is reading is invisible to it. Here one retained chunk is ready and
+    one chunk is write-pending: half the pool holds KV, while `usage` reports a
+    quarter because only the pending one counts as in flight.
+    """
+    mgr = CPUOffloadingManager(num_chunks=4)
+    _store(mgr, [_key(1)], retain="L1")
+    _store(mgr, [_key(2)], complete=False)
+    assert mgr._num_evictable_cache_chunks == 1
+    assert mgr._retention.resident_retained == 1
+
+    gauges = _gauges(mgr)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == pytest.approx(1 / 4)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == pytest.approx(1 / 4)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == pytest.approx(1 / 2)
+    _assert_split(mgr)
+
+
+def test_retained_above_resident_fails_the_stats_assertion() -> None:
+    """A retained key with no resident chunk behind it is a bookkeeping bug.
+
+    Retained keys are a subset of the resident chunks, so the invariant is
+    cheap to check and must fail loudly rather than report a share that no
+    chunk backs.
+    """
+    mgr = CPUOffloadingManager(num_chunks=4)
+    _store(mgr, [_key(1)], retain="L1")
+    mgr._retention._retained_resident.add(_key(9))
+
+    with pytest.raises(AssertionError):
+        mgr.get_stats()
+
+
+def _removed(mgr: CPUOffloadingManager) -> list[list[OffloadKey]]:
+    return [list(event.keys) for event in mgr.take_events() if event.removed]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_invalidate_lease_frees_its_idle_chunks(clock: _FakeClock, policy: str) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy, enable_events=True)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1], retain="L1")
+    _store(mgr, [k2])
+    _removed(mgr)
+
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
+    assert _removed(mgr) == [[k1]]
+    # One free chunk plus evictable k2: two of three new keys fit.
+    assert _store(mgr, [_key(3), _key(4), _key(5)]) == [k2]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_invalidate_keeps_keys_another_lease_retains(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1, k2], retain="L1")
+    _reuse(mgr, [k1], _act("cpu.retain", lease_id="L2"))
+
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    assert mgr.lookup(k1, _ctx()) is LookupResult.HIT
+    assert mgr.lookup(k2, _ctx()) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_invalidate_removes_a_loading_chunk_when_its_load_completes(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy, enable_events=True)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1], retain="L1")
+    _store(mgr, [k2])
+    loader = _ctx(keys=[k1])
+    mgr.on_new_request(loader)
+    mgr.prepare_load([k1], loader)
+    _removed(mgr)
+
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
+    assert _removed(mgr) == []
+    mgr.complete_load([k1], loader)
+    assert _removed(mgr) == [[k1]]
+    assert _store(mgr, [_key(3), _key(4), _key(5)]) == [k2]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_request_invalidate_drops_only_the_keys_it_stored(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=3, cache_policy=policy)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1])
+    req = _ctx(_act("cpu.invalidate", scope="request"), keys=[k1, k2, k3])
+    mgr.on_new_request(req)
+    mgr.prepare_load([k1], req)
+    mgr.complete_load([k1], req)
+    out = mgr.prepare_store([k2, k3], req, trigger=_TRIGGER)
+    assert out is not None
+    assert mgr.complete_store([k2], req, trigger=_TRIGGER) == []
+    # k3 is still being written when the request finishes.
+    mgr.on_request_finished(req)
+    # The store completion reports k3 as dropped.
+    assert mgr.complete_store([k3], req, trigger=_TRIGGER) == [k3]
+    stats = mgr.get_stats()
+    assert stats is not None
+    # Only k2 was ready when it was dropped.
+    lifetimes = stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_LIFETIME]
+    assert len(lifetimes[("invalidation",)]) == 1
+
+    assert [mgr.lookup(k, _ctx()) for k in (k1, k2, k3)] == [
+        LookupResult.HIT,
+        LookupResult.MISS,
+        LookupResult.MISS,
+    ]
+    # Both dropped chunks are free: three new keys fit by evicting only k1.
+    assert _store(mgr, [_key(4), _key(5), _key(6)]) == [k1]
+
+
+def test_only_a_request_scoped_invalidate_records_stored_keys(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2 = _key(1), _key(2)
+    plain = _ctx(_act("cpu.retain", lease_id="L1"), keys=[k1])
+    scoped = _ctx(_act("cpu.invalidate", scope="request"), keys=[k2])
+    for req, key in ((plain, k1), (scoped, k2)):
+        mgr.on_new_request(req)
+        assert mgr.prepare_store([key], req, trigger=_TRIGGER) is not None
+    assert mgr._request_accesses[plain.req_id].stored_keys is None
+    assert mgr._request_accesses[scoped.req_id].stored_keys == {k2}
+
+
+def test_retain_skips_the_keys_a_request_invalidates(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1])
+    req = _ctx(
+        _act("cpu.retain", lease_id="L1"),
+        _act("cpu.invalidate", scope="request"),
+        keys=[k1, k2],
+    )
+    mgr.on_new_request(req)
+    mgr.prepare_load([k1], req)
+    mgr.complete_load([k1], req)
+    out = mgr.prepare_store([k2], req, trigger=_TRIGGER)
+    assert out is not None
+    mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+    mgr.on_request_finished(req)
+
+    # L1 retains the reused k1 but not k2, even once k2 is stored again.
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k2]
+
+
+def test_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1 = _key(1)
+    _store(mgr, [k1], retain="L1", ttl_s=10.0)
+    clock.advance(10.0)
+    # No on_schedule_end has swept L1 yet.
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    assert mgr.lookup(k1, _ctx()) is LookupResult.HIT
+
+
+def test_request_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=1)
+    k1, k2 = _key(1), _key(2)
+    _store(mgr, [k1], retain="L1", ttl_s=10.0)
+    _store(mgr, [k2])  # evicts k1, which L1 still lists
+    req = _ctx(_act("cpu.invalidate", scope="request"), keys=[k1])
+    mgr.on_new_request(req)
+    out = mgr.prepare_store([k1], req, trigger=_TRIGGER)
+    assert out is not None
+    mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+    clock.advance(10.0)
+    # No on_schedule_end has swept L1 yet.
+    mgr.on_request_finished(req)
+    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
+
+
+def test_invalidated_loading_chunk_is_not_retained_when_offered(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="L1")
+    loader = _ctx(keys=[k1])
+    mgr.on_new_request(loader)
+    mgr.prepare_load([k1], loader)
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    _store(mgr, [k1], retain="L2")
+    mgr.complete_load([k1], loader)
+
+    # L2 does not cover k1, so a new k1 is still the LRU victim.
+    _store(mgr, [k1])
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k1]

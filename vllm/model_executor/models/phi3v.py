@@ -31,7 +31,6 @@ from transformers import (
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -74,8 +73,6 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 # Cannot find the following 2 numbers from hf config.
 _IMAGE_TOKEN_ID = 32044
@@ -181,7 +178,6 @@ class Phi3HDImageEmbedding(nn.Module):
         )
 
         image_dim_out = config.img_processor["image_dim_out"]
-        self.num_img_tokens = config.img_processor["num_img_tokens"]
 
         self.image_dim_out = image_dim_out
 
@@ -348,7 +344,7 @@ class Phi3VProcessingInfo(BaseProcessingInfo):
         image_height: int,
         processor: ProcessorMixin,
     ) -> int:
-        return processor.calc_num_image_tokens_from_image_size(  # type: ignore
+        return processor.calc_num_image_tokens_from_image_size(
             width=image_width,
             height=image_height,
         )
@@ -363,7 +359,7 @@ class Phi3VDummyInputsBuilder(BaseDummyInputsBuilder[Phi3VProcessingInfo]):
         num_images = mm_counts.get("image", 0)
 
         hf_processor = self.info.get_hf_processor()
-        image_tokens: list[str] = hf_processor.img_tokens  # type: ignore
+        image_tokens: list[str] = hf_processor.img_tokens
 
         return "".join(image_tokens[:num_images])
 
@@ -408,7 +404,7 @@ class Phi3VMultiModalProcessor(BaseMultiModalProcessor[Phi3VProcessingInfo]):
     ) -> Sequence[PromptUpdate]:
         hf_processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
         tokenizer = self.info.get_tokenizer()
-        image_tokens: list[str] = hf_processor.img_tokens  # type: ignore
+        image_tokens: list[str] = hf_processor.img_tokens
 
         def get_image_token_ids(item_idx: int) -> list[int]:
             return cached_encode(
@@ -454,7 +450,7 @@ class Phi3VMultiModalProcessor(BaseMultiModalProcessor[Phi3VProcessingInfo]):
         if cached_update.modality == "image":
             hf_processor = self.info.get_hf_processor()
             tokenizer = self.info.get_tokenizer()
-            image_tokens: list[str] = hf_processor.img_tokens  # type: ignore
+            image_tokens: list[str] = hf_processor.img_tokens
             new_update = new_update.with_target(
                 cached_encode(
                     tokenizer, image_tokens[new_item_idx], add_special_tokens=False
