@@ -304,10 +304,23 @@ def use_shared_hisparse_host_pool(vllm_config: VllmConfig) -> bool:
     )
 
 
-def get_hisparse_host_leader_rank(vllm_config: VllmConfig) -> int:
-    """TP rank that creates and writes this node's shared host pool."""
+def get_hisparse_host_leader_rank(
+    vllm_config: VllmConfig, tp_rank: int | None = None
+) -> int:
+    """TP rank that creates and writes this node's shared host pool.
+
+    Args:
+        vllm_config: Engine config; its `local_world_size` sets the node size.
+        tp_rank: TP rank to resolve; defaults to this process's TP rank.
+
+    Returns:
+        The first TP rank on `tp_rank`'s node.
+
+    """
+    if tp_rank is None:
+        tp_rank = get_tensor_model_parallel_rank()
     local_world_size = vllm_config.parallel_config.local_world_size
-    return get_tensor_model_parallel_rank() // local_world_size * local_world_size
+    return tp_rank // local_world_size * local_world_size
 
 
 def get_hisparse_host_block_stride(
@@ -448,6 +461,7 @@ class HiSparsePrefillStagingPlan:
     dst_rows: torch.Tensor
     miss_mask: torch.Tensor
     block_size: int
+    first_request: int
     # Host rows with a GPU-resident copy (adopted shadow pages): the flat
     # resident-cache row to read instead of DMAing from host, -1 for misses.
     gpu_row_ids: torch.Tensor | None = None
@@ -531,6 +545,7 @@ def build_hisparse_prefill_staging_plan(
     seq_lens: torch.Tensor,
     block_size: int,
     staging_block_capacity: int,
+    first_request: int,
 ) -> HiSparsePrefillStagingPlan:
     """Build an asynchronous layer-independent host-cache staging remap."""
     device = block_table.device
@@ -564,6 +579,7 @@ def build_hisparse_prefill_staging_plan(
         dst_rows=dst_rows,
         miss_mask=valid_rows.to(torch.int32),
         block_size=block_size,
+        first_request=first_request,
     )
 
 
@@ -1123,17 +1139,15 @@ def update_hisparse_residency(
             block_ids, update.block_ids, strict=True
         ):
             group_block_ids.extend(update_block_ids)
-    host_values = np.empty((len(pages), 2 + num_groups), dtype=np.int32)
-    host_values[:, 0] = np.repeat(
-        rows, [len(update.pages) for update in updates.values()]
-    )
-    host_values[:, 1] = pages
-    host_values[:, 2:] = np.asarray(block_ids, dtype=np.int32).T
+    host_values = np.empty((2 + num_groups, len(pages)), dtype=np.int32)
+    host_values[0] = np.repeat(rows, [len(update.pages) for update in updates.values()])
+    host_values[1] = pages
+    host_values[2:] = block_ids
     values = async_tensor_h2d(
         host_values, device=request_state_indices.device, dtype=torch.int32
     )
-    state_rows = request_state_indices[values[:, 0]]
-    residency[:, state_rows, values[:, 1]] = values[:, 2:].T
+    state_rows = request_state_indices[values[0]]
+    residency[:, state_rows, values[1]] = values[2:]
 
 
 class HiSparseCacheHandle:
@@ -1237,25 +1251,22 @@ class HiSparseCacheHandle:
         self.block_table = block_table
         self.slot_mapping = slot_mapping
 
-    def ensure_prefill_gpu_sources(
-        self, plan: HiSparsePrefillStagingPlan, num_decodes: int
-    ) -> None:
+    def ensure_prefill_gpu_sources(self, plan: HiSparsePrefillStagingPlan) -> None:
         assert self.view is not None and self.block_table is not None
         state_indices = self.runtime.request_state_indices
         assert state_indices is not None
         plan.ensure_gpu_sources(
-            self.block_table, state_indices[num_decodes:], self.view.block_size
+            self.block_table,
+            state_indices[plan.first_request :],
+            self.view.block_size,
         )
 
     def stage_prefill_rows(
-        self,
-        source_cache: torch.Tensor,
-        plan: HiSparsePrefillStagingPlan,
-        num_decodes: int,
+        self, source_cache: torch.Tensor, plan: HiSparsePrefillStagingPlan
     ) -> torch.Tensor:
         resident_cache = None
         if self.view is not None and self.block_table is not None:
-            self.ensure_prefill_gpu_sources(plan, num_decodes)
+            self.ensure_prefill_gpu_sources(plan)
             resident_cache = self.view.cache
         return self.runtime.gather_prefill_cache(
             source_cache, plan, resident_cache=resident_cache

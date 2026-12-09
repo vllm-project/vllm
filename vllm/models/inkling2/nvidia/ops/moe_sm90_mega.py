@@ -82,7 +82,9 @@ class Inkling2LocalMegaMoEExperts(Inkling2MegaMoEExperts):
     """Each rank launches alone over its own experts (`Inkling2Experts`
     shards them over the TP group) and returns its partial sum."""
 
-    _group = staticmethod(mega_rank_group)
+    @staticmethod
+    def _group() -> GroupCoordinator:
+        return mega_rank_group()
 
     def _mean_num_tokens(self, num_tokens: int) -> int:
         # About 1 / tp of the tokens' slots land on this rank's experts.
