@@ -57,10 +57,9 @@ alignas(64) constexpr uint16_t kFp4Bf16[32] = {
     0,      0,      0,      0,      0,      0,      0,      0,
     0,      0,      0,      0,      0,      0,      0,      0};
 
-// 16 packed bytes -> 32 nibble indices, low nibbles then high nibbles. That
-// yields the group's elements in the order 0,2,..,30,1,3,..,31 rather than
-// 0..31, but costs four instructions fewer than interleaving them; Q and the
-// accumulator are held in the same order so nothing has to be put back.
+// 16 packed bytes -> 32 nibble indices, low then high. That yields the group
+// in the order 0,2,..,30,1,3,..,31, four instructions cheaper than 0..31; Q
+// and the accumulator are held the same way so nothing has to be put back.
 inline __m512i nibble_indices(const uint8_t* __restrict__ codes) {
   const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes));
   const __m128i m = _mm_set1_epi8(0x0F);
@@ -203,10 +202,9 @@ inline void qk_dots_block(const uint8_t* __restrict__ blk, int64_t bsz_stride,
                         head_dim, scale, out_logits, out_stride);
 }
 
-// The whole block runs under one set of accumulator registers, so the output
-// is touched once per block instead of once per token. One KV head's block is
-// block_size * slot_size bytes, already resident from the QK pass, which is
-// what makes the strided walk over tokens cheap.
+// Group outermost so the accumulator stays in registers for the whole block
+// and the output is touched once per block, not once per token. The block is
+// already resident from the QK pass, so walking it once per group is cheap.
 template <int NJ, int HD>
 inline void pv_accum_lanes(const uint8_t* __restrict__ blk, int64_t bsz_stride,
                            int64_t v_codes_off, int64_t v_scales_off,
@@ -215,9 +213,6 @@ inline void pv_accum_lanes(const uint8_t* __restrict__ blk, int64_t bsz_stride,
                            float* __restrict__ acc) {
   const int64_t head_dim = HD ? HD : head_dim_rt;
   const int64_t ngroup = head_dim / kGroupSize;
-  // Group outermost: the accumulator then lives in registers for the whole
-  // block and is touched once, which beats reading each slot once even though
-  // this walks the block once per group.
   for (int64_t g = 0; g < ngroup; ++g) {
     __m512 acc_lo[NJ], acc_hi[NJ];
   #pragma GCC unroll 8
@@ -247,10 +242,6 @@ inline void pv_accum_lanes(const uint8_t* __restrict__ blk, int64_t bsz_stride,
   }
 }
 
-// The whole block runs under one set of accumulator registers, so the output
-// is touched once per block instead of once per token. One KV head's block is
-// block_size * slot_size bytes, already resident from the QK pass, which is
-// what makes the strided walk over tokens cheap.
 template <int HD>
 inline void pv_accum_block_hd(
     const uint8_t* __restrict__ blk, int64_t bsz_stride, int64_t v_codes_off,
@@ -525,11 +516,9 @@ void ultraquant_store(const torch::Tensor& key,    // [num_tokens, Hk, D]
   const int64_t bsz_stride = kv_cache.stride(2);
   const float c = static_cast<float>(constant_c);
 
-  // One oneDNN GEMM beats a per-token butterfly here by ~4x at prefill shapes,
-  // and the rotation is only defined on K. Staying in bf16 end to end keeps
-  // the GEMM on the bf16 units and spares two full-size fp32 buffers; the
-  // encoder widens in register. Rounding the rotation to bf16 costs 1.7e-3,
-  // which moves the format's own 0.336 reconstruction error to 0.337.
+  // Staying in bf16 keeps the GEMM on the bf16 units and spares two full-size
+  // fp32 buffers. Rounding the rotation to bf16 costs 1.7e-3, which moves the
+  // format's own 0.336 reconstruction error to 0.337.
   const bool bf16_path = key.scalar_type() == at::ScalarType::BFloat16 &&
                          value.scalar_type() == at::ScalarType::BFloat16;
   if (bf16_path) {

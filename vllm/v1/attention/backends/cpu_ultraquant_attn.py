@@ -3,11 +3,8 @@
 """UltraQuant 4-bit KV-cache attention on CPU.
 
 The slot layout is the one in `v1/attention/ops/ultraquant/format.py`, so a
-cache written here is byte-identical to the GPU backend's. Only the seams
-differ: the store and decode kernels are the AVX-512 ops in
-`csrc/cpu/ultraquant.cpp`, a first prefill chunk attends the unquantized
-K/V it was handed, and a continuation chunk stages the dequantized prefix
-into a bf16 page so vLLM's own CPU attention kernel can run over it.
+cache written here is byte-identical to the GPU backend's; only the kernels
+and the prefill staging differ.
 """
 
 from dataclasses import dataclass, field, fields, replace
@@ -42,18 +39,17 @@ from vllm.v1.attention.ops.ultraquant.reference import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
-# Reading the 4-bit cache in place re-reads it once per query row, so it beats
-# dequantizing the prefix into a bf16 page only while the chunk is a small
-# fraction of the context. An eighth is where the two cross on Turin, which is
-# why this is a ratio and not the flat token count the GPU backend uses.
+# Reading the cache in place re-reads it once per query row, so it beats
+# dequantizing the prefix only while the chunk is a small fraction of the
+# context. The two cross at an eighth on Turin, hence a ratio and not the
+# flat token count the GPU backend uses.
 _CONTINUATION_DECODE_RATIO = 8
 
 
 class _PrefillPlan(NamedTuple):
     """How the prefill group is laid out in the staging page.
 
-    None of it depends on the layer, so the builder computes it once per step
-    rather than letting all 32 layers rebuild the same tensors.
+    None of it depends on the layer, so the builder computes it once per step.
     """
 
     lens: torch.Tensor
@@ -98,8 +94,7 @@ class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
 
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["ultraquant_4bit"]
     # The decode kernel takes a bf16 query and the staging page is bf16, so the
-    # fp16 and fp32 the parent allows cannot be served; the GPU backend narrows
-    # this the same way.
+    # fp16 and fp32 the parent allows cannot be served.
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
 
     @staticmethod
@@ -121,9 +116,8 @@ class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # Head-major block interiors, as the kernels index them, and as
-        # CPU_ATTN wants: the boundary layers it keeps at the native dtype
-        # share one cache layout with the quantized ones.
+        # Head-major, as the kernels index them: the boundary layers kept at
+        # the native dtype share one cache layout with the quantized ones.
         return (KVCacheLayout.LBHNC,)
 
     @classmethod
@@ -186,11 +180,9 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._scratch: torch.Tensor | None = None
-        # Chunked prefill bounds both staging routes -- a chunk stages at most
-        # max_num_batched_tokens, and the dequant route is taken only when
-        # ctx < RATIO * q_len -- so the page can be sized once here. Without
-        # it the bound is max_model_len, which is worth growing into on demand
-        # rather than reserving up front.
+        # Chunked prefill bounds both staging routes, so the page is sized
+        # once here. Without it the bound is max_model_len, worth growing
+        # into on demand rather than reserving up front.
         sched = self.vllm_config.scheduler_config
         if sched.enable_chunked_prefill:
             tokens = min(
@@ -200,9 +192,8 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
             self._scratch = self._alloc(cdiv(tokens, self.block_size))
 
     def _alloc(self, blocks: int) -> torch.Tensor:
-        """Zero-filled: the kernel reads the unwritten tail of a prompt's last
-        block and masks it only in the scores, so a stale finite value there is
-        harmless but an uninitialized NaN reaches the output.
+        """Zero-filled: the kernel reads a prompt's last block past its end and
+        masks it only in the scores, so an uninitialized NaN would survive.
         """
         return torch.zeros(
             (blocks, self.num_kv_heads, self.block_size, 2 * self.head_dim),
@@ -259,13 +250,10 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
         if hi - lo != sum(lens):
             return None
         plan = _prefill_layout(lens, self.block_size)
-        # Declared as the config's dtype union, but resolved to a torch dtype
-        # long before a builder exists.
+        # Declared as the config's dtype union, resolved long before a builder.
         dtype = self.dtype
         assert isinstance(dtype, torch.dtype)
-        # The kernel reads the same ISA and dtype for every layer in the group
-        # -- the builder hands each layer its own `isa` -- so this is one call
-        # per step rather than one per layer.
+        # Same ISA and dtype for every layer in the group, so one call a step.
         return plan._replace(
             scheduler_metadata=ops.cpu_attn_get_scheduler_metadata(
                 num_reqs=plan.lens.numel(),
@@ -289,14 +277,10 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
         qsl: list[int],
         seq_lens: list[int],
     ) -> torch.Tensor | None:
-        """One bf16 paged buffer for the group's staged K/V, preallocated under
-        chunked prefill and otherwise grown as needed.
-        """
+        """One bf16 paged buffer for the group's staged K/V."""
         bs = self.block_size
-        # A scattered prefill group is staged a request at a time, so the
-        # contiguous case bounds both; a continuation stages its whole context,
-        # but only on the dequant route -- the in-place one reads the 4-bit
-        # cache, and sizing for it would grow the page toward max_model_len.
+        # Only the dequant route stages a continuation's context; sizing for
+        # the in-place rows too would grow the page toward max_model_len.
         staged_ctx = (
             seq_lens[r]
             for r in cont_rows
@@ -331,13 +315,11 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
             )
         cpu = torch.device("cpu")
         self.rotation = hadamard_matrix(self.head_size, cpu, torch.float32)
-        # The decode query wants the transpose, but the Sylvester Hadamard is
-        # symmetric and hadamard_matrix caches per dtype, so this is both the
-        # transpose and the same matrix the store's bf16 path rotates K with.
+        # The query wants the transpose, but a Sylvester Hadamard is symmetric,
+        # so this is also the matrix the store's bf16 path rotates K with.
         self.rotation_t = hadamard_matrix(self.head_size, cpu, torch.bfloat16)
-        # Every FP8 E4M3 bit pattern as bf16. Torch's own fp8->bf16 conversion
-        # is scalar and costs more than the rotation it follows; a 256-entry
-        # gather gives the identical bytes.
+        # Every FP8 E4M3 bit pattern as bf16. Torch's own conversion is scalar
+        # and costs more than the rotation it follows; a gather is identical.
         self.fp8_widen = (
             torch.arange(256, dtype=torch.uint8)
             .view(torch.float8_e4m3fn)
@@ -395,9 +377,8 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         prefill_rows = attn_metadata.prefill_rows
         cont_rows = attn_metadata.cont_rows
         decode_rows = attn_metadata.decode_rows
-        # Both staging routes share the one page the builder sized for them.
-        # It is None when nothing in the batch stages, which is every
-        # continuation row taking the in-place route and no prefill row.
+        # The page is None when nothing stages: no prefill row, and every
+        # continuation row taking the in-place route.
         if prefill_rows or cont_rows:
             scratch = attn_metadata.scratch
 
@@ -484,9 +465,8 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
     ) -> None:
         """Attend the unquantized K/V of prompts that have no prior context.
 
-        The UltraQuant cache holds nothing these requests can read yet, so the
-        raw tensors are the exact inputs. Staging them into a bf16 scratch page
-        buys vLLM's own CPU attention kernel, which beats per-request SDPA.
+        Staging into a bf16 page buys vLLM's own CPU attention kernel, which
+        beats per-request SDPA.
         """
         kc, vc = self._split_scratch(scratch[: plan.num_blocks])
         ops.cpu_attn_reshape_and_cache(key, value, kc, vc, plan.slot_mapping, layer.isa)  # type: ignore
@@ -579,9 +559,8 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
     ) -> None:
         """Attend a chunk whose prefix is already in the 4-bit cache.
 
-        The store ran before this call, so a short chunk is just its own rows
-        of a decode batch, reading the cache in place; only a long one earns
-        back the cost of dequantizing the prefix into a bf16 page.
+        The store ran first, so a short chunk is just its own rows of a decode
+        batch; only a long one earns back dequantizing the prefix.
         """
         q_len = query.size(0)
         if q_len * _CONTINUATION_DECODE_RATIO <= ctx_len:
@@ -596,8 +575,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         assert scratch is not None
 
         # Rotating the query and this chunk's K costs less than un-rotating the
-        # cached prefix and leaves the scores unchanged, the Hadamard being
-        # orthonormal.
+        # prefix, and leaves the scores unchanged: the Hadamard is orthonormal.
         block_size = kv_cache.size(2)
         prefix_len = ctx_len - q_len
         pre_blocks = (prefix_len + block_size - 1) // block_size
@@ -638,10 +616,9 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         seq_lens: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
-        # The format feeds Q through the rotation and FP8 E4M3 before the dot,
-        # so the kernel sees exactly what the reference decoder does. Three
-        # bf16 ops rather than four fp32 ones: the kernel dots in bf16 anyway,
-        # and FP8 E4M3 keeps only 3 mantissa bits regardless.
+        # The format feeds Q through the rotation and FP8 E4M3 before the dot.
+        # In bf16 rather than fp32: the kernel dots in bf16 anyway, and E4M3
+        # keeps only 3 mantissa bits regardless.
         q = (query @ self.rotation_t).to(torch.float8_e4m3fn)
         q = self.fp8_widen[q.view(torch.uint8).int()]
 

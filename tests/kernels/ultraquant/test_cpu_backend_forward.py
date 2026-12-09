@@ -55,10 +55,8 @@ pytestmark = pytest.mark.skipif(
 
 BLOCK_SIZE = 32
 # The quantization cancels against the reference below, so a row that reads
-# nothing back out of the cache is left with only bf16 staging and the
-# softmax's vectorised exp. A row that does read the cache back also carries
-# the store's bf16 K rotation against the reference's fp32 one, which is the
-# term test_decode_in_backend_precision measures.
+# nothing back out of the cache carries only bf16 staging and the softmax's
+# vectorised exp; one that does also carries the store's bf16 K rotation.
 _TOL_EXACT = 5e-3
 _TOL_QUANTIZED = 8e-2
 
@@ -380,13 +378,9 @@ def _run_batch(
                     f"{layer.layer_name} req {req} ({route.kind}, "
                     f"q={query_lens[req]} ctx={seq_lens[req]}): rel err {err:.4f}"
                 )
-                # The quantized tolerance is wide enough to swallow a causal
-                # off-by-one, so the routes that build their own seq_lens are
-                # held to fitting the right boundary better than a short one.
-                # Only the short direction is testable: a row at the end of its
-                # context has no later token, so widening it changes nothing.
-                # A row whose context is its own single token has no boundary
-                # to get wrong, and shortening it would attend nothing at all.
+                # The quantized tolerance would swallow a causal off-by-one, so
+                # a row must fit its own boundary better than one a token short.
+                # Widening is degenerate: the last row has no later token.
                 if route.kind in ("decode", "cont_decode") and (
                     seq_lens[req] - query_lens[req] >= 1
                 ):
