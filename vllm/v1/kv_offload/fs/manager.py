@@ -17,6 +17,8 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -50,7 +52,9 @@ class FSOffloadingManager(OffloadingManager):
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
         # Keys whose store is in flight; their files may be incomplete.
         self._storing: set[OffloadKey] = set()
-        self._fs_lookup = FsAsyncLookupManager(file_mapper, tier_type="fs")
+        self._fs_lookup = FsAsyncLookupManager(
+            file_mapper, tier_type="fs", all_ranks=True
+        )
 
     def _remember(self, key: OffloadKey) -> None:
         self._index[key] = None
@@ -113,7 +117,6 @@ class FSOffloadingManager(OffloadingManager):
             evicted_keys=[],
         )
 
-    @override
     def complete_store(
         self,
         keys: Collection[OffloadKey],
@@ -130,8 +133,27 @@ class FSOffloadingManager(OffloadingManager):
             self._fs_lookup.mark_present(keys)
 
     @override
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        for transfer in context.transfers:
+            if transfer.trigger is not None:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success,
+                )
+            elif not transfer.success:
+                # Forget keys whose files could not be read, so later requests
+                # miss and store them again instead of repeating the load.
+                for key in transfer.keys:
+                    self._index.pop(key, None)
+                self._fs_lookup.mark_miss(transfer.keys)
+        return StepResult()
+
+    @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         self._fs_lookup.flush()
+        return False
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
