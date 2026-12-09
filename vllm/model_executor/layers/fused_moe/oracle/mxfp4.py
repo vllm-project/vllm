@@ -2293,7 +2293,9 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
-    if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+    if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8 or (
+        mxfp4_backend == Mxfp4MoeBackend.XPU and envs.VLLM_XPU_MOE_USE_MXFP4_MXFP8
+    ):
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
