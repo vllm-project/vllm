@@ -255,16 +255,15 @@ def _create_backend_impl(
     return backend_class, impl, layer
 
 
-def _create_metadata_builder(
+def _create_backend_instance(
     backend_class,
     kv_cache_spec: AttentionSpec,
     vllm_config: VllmConfig,
     device: torch.device,
     backend_name: str = "",
 ):
-    """Create metadata builder instance."""
+    """Create the backend instance holding the per-step state."""
     layer_names = ["layer_0"]
-    builder_cls = backend_class.get_builder_cls()
 
     # Flashinfer needs get_per_layer_parameters mocked since we don't have
     # real model layers registered
@@ -288,19 +287,9 @@ def _create_metadata_builder(
             "vllm.v1.attention.backends.flashinfer.get_per_layer_parameters",
             mock_get_per_layer_parameters,
         ):
-            return builder_cls(
-                kv_cache_spec=kv_cache_spec,
-                layer_names=layer_names,
-                vllm_config=vllm_config,
-                device=device,
-            )
+            return backend_class(kv_cache_spec, layer_names, vllm_config, device)
 
-    return builder_cls(
-        kv_cache_spec=kv_cache_spec,
-        layer_names=layer_names,
-        vllm_config=vllm_config,
-        device=device,
-    )
+    return backend_class(kv_cache_spec, layer_names, vllm_config, device)
 
 
 # ============================================================================
@@ -403,13 +392,13 @@ def _create_kv_cache(
 
 def _run_single_benchmark(
     config: BenchmarkConfig,
+    backend,
     impl,
     layer,
     q_list: list,
     k_list: list,
     v_list: list,
     cache_list: list,
-    attn_metadata,
     device: torch.device,
     dtype: torch.dtype,
 ) -> tuple:
@@ -426,15 +415,8 @@ def _run_single_benchmark(
 
     def benchmark_fn():
         for i in range(config.num_layers):
-            impl.forward(
-                layer,
-                q_list[i],
-                k_list[i],
-                v_list[i],
-                cache_list[i],
-                attn_metadata,
-                output=out,
-            )
+            layer.kv_cache = cache_list[i]
+            backend.forward(layer, impl, q_list[i], k_list[i], v_list[i], out)
 
     if config.ncu_profile:
         run_ncu_profile(benchmark_fn)
@@ -522,20 +504,14 @@ def run_attention_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
 
             kv_cache_spec = backend_class.customize_spec(_kv_cache_spec(config, dtype))
 
-            builder = _create_metadata_builder(
+            backend = _create_backend_instance(
                 backend_class, kv_cache_spec, vllm_config, device, config.backend
             )
-
-            attn_metadata = builder.build(
-                common_prefix_len=0,
-                common_attn_metadata=common_metadata,
-            )
+            backend.prepare(common_metadata)
 
             # Override num_splits for split-K testing (FlashAttention only)
-            if config.num_splits is not None and hasattr(
-                attn_metadata, "max_num_splits"
-            ):
-                attn_metadata.max_num_splits = config.num_splits
+            if config.num_splits is not None and hasattr(backend, "max_num_splits"):
+                backend.max_num_splits = config.num_splits
 
             # Only quantize queries when the impl supports it
             quantize_query = config.kv_cache_dtype.startswith("fp8") and getattr(
@@ -551,13 +527,13 @@ def run_attention_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
 
             timing_stats, mem_stats = _run_single_benchmark(
                 config,
+                backend,
                 impl,
                 layer,
                 q_list,
                 k_list,
                 v_list,
                 cache_list,
-                attn_metadata,
                 device,
                 dtype,
             )

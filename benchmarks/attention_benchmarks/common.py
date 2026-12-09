@@ -200,7 +200,7 @@ class MockLayer(AttentionLayerBase):
         self._k_scale_float = float(self._k_scale.item())
         self._v_scale_float = float(self._v_scale.item())
         self._q_scale_float = float(self._q_scale.item())
-        # AttentionImpl for metadata builders to query
+        # AttentionImpl for attention backends to query
         self.impl = impl
         # KV cache spec for get_kv_cache_config
         self._kv_cache_spec = kv_cache_spec
