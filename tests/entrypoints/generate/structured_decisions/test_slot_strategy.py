@@ -141,7 +141,7 @@ def make_strategy(
     return SlotLMStrategy(context), engine
 
 
-async def read(strategy, request: StructuredDecisionRequest):
+async def read(strategy, request: StructuredDecisionRequest, **kwargs):
     questions = parse_questions(request, strategy.limits())
     reads = await strategy.read(
         questions,
@@ -152,6 +152,7 @@ async def read(strategy, request: StructuredDecisionRequest):
         lora_request=None,
         priority=0,
         cache_salt=request.cache_salt,
+        **kwargs,
     )
     return questions, reads
 
@@ -195,6 +196,17 @@ async def test_prefix_ends_at_the_state_block(tokenizer):
         assert call.args[0]["prompt_token_ids"][: len(prefix)] == prefix
         assert call.args[1].extra_args == {"prefix_lm_len": len(prefix)}
         assert call.args[0]["cache_salt"] == salt
+
+
+@pytest.mark.asyncio
+async def test_data_parallel_rank_reaches_the_prefill_and_every_read(tokenizer):
+    """The reads go to the rank that prefilled their shared prefix."""
+    strategy, engine = make_strategy(tokenizer, prefix_caching=True)
+    questions = {k: PROBE_QUESTIONS[k] for k in "ab"}
+    request = StructuredDecisionRequest(state="word " * 200, questions=questions)
+    await read(strategy, request, data_parallel_rank=1)
+    ranks = [c.kwargs["data_parallel_rank"] for c in engine.generate.call_args_list]
+    assert ranks == [1, 1, 1]
 
 
 @pytest.mark.asyncio
