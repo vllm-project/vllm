@@ -214,6 +214,10 @@ class AiterW4A8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_current_device() -> bool:
         if not rocm_aiter_ops.is_enabled():
             return False

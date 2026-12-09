@@ -26,6 +26,10 @@ class AiterFlydslMxfp4Experts(AiterExperts):
     (a4w4), selected by VLLM_ROCM_USE_AITER_MOE_SITUV2."""
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,

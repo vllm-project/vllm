@@ -756,7 +756,7 @@ def _patch_hopper_cuda_platform(has_cutedsl_moe_bf16: bool = True):
             None,
         ),
         ("flashinfer_cutedsl", torch.float32, False, None, "torch.float32"),
-        ("flashinfer_cutedsl", torch.bfloat16, True, None, "expert biases"),
+        ("flashinfer_cutedsl", torch.bfloat16, True, None, "expert bias"),
     ],
 )
 def test_select_flashinfer_cutedsl_sm90_backend(
@@ -779,6 +779,18 @@ def test_select_flashinfer_cutedsl_sm90_backend(
             return
         selected_backend, _ = select_unquantized_moe_backend(moe_config=moe_config)
     assert selected_backend == expected_backend
+
+
+def test_flashinfer_cutlass_rejects_unquantized_expert_bias():
+    """FlashInfer CUTLASS applies expert biases only on its MXFP4 path."""
+    with contextlib.ExitStack() as stack:
+        for p in _patch_hopper_cuda_platform():
+            stack.enter_context(p)
+        moe_config = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
+        moe_config.moe_backend = "flashinfer_cutlass"
+        moe_config.has_bias = True
+        with pytest.raises(ValueError, match="expert bias only with mxfp4 weights"):
+            select_unquantized_moe_backend(moe_config=moe_config)
 
 
 @pytest.mark.parametrize(
