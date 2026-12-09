@@ -3325,13 +3325,21 @@ __launch_bounds__(NUM_THREADS) void paged_attention_ll4mi_reduce_kernel(
 
   const float inv_global_exp_sum =
       __fdividef(1.0f, shared_global_exp_sum + 1e-6f);
+  const float out_scale =
+      (fp8_out_scale_ptr != nullptr) ? 1.0f / (*fp8_out_scale_ptr) : 1.0f;
   acc *= inv_global_exp_sum;
-
+  acc *= out_scale;
   const int64_t query_start_off = static_cast<int64_t>(
       query_start_loc_ptr ? query_start_loc_ptr[seq_idx] : seq_idx);
   OUTT* out_ptr = out + query_start_off * num_heads * HEAD_SIZE +
                   static_cast<int64_t>(head_idx) * HEAD_SIZE;
-  out_ptr[threadIdx.x] = from_float<scalar_t>(acc);
+  if constexpr (std::is_same<OUTT, bit8_t>::value) {
+    out_ptr[threadIdx.x] =
+        __hip_cvt_float_to_fp8(acc, vllm::fp8::fp8_type::__default_saturation,
+                               vllm::fp8::fp8_type::__default_interpret);
+  } else {
+    out_ptr[threadIdx.x] = from_float<scalar_t>(acc);
+  }
 }
 
 #else
@@ -3608,7 +3616,7 @@ void paged_attention_custom_launcher_navi(
     at::Tensor& block_tables, at::Tensor& seq_lens,
     const std::optional<at::Tensor>& query_start_loc, int max_seq_len,
     const std::optional<at::Tensor>& alibi_slopes, at::Tensor& k_scale,
-    at::Tensor& v_scale) {
+    at::Tensor& v_scale, const std::optional<at::Tensor>& fp8_out_scale) {
   int num_seqs = block_tables.size(0);
   int num_heads = query.size(1);
   int head_size = query.size(2);
@@ -3638,8 +3646,11 @@ void paged_attention_custom_launcher_navi(
 
   const float* k_scale_ptr = reinterpret_cast<const float*>(k_scale.data_ptr());
   const float* v_scale_ptr = reinterpret_cast<const float*>(v_scale.data_ptr());
-  // NOTE: Navi does not support fp8.
-  const auto fp8_out_scale_ptr = nullptr;
+  // NOTE: fp8_out_scale is optional.
+  const auto fp8_out_scale_ptr =
+      fp8_out_scale
+          ? static_cast<const float*>(fp8_out_scale.value().data_ptr())
+          : nullptr;
   OUTT* out_ptr = reinterpret_cast<OUTT*>(out.data_ptr());
 
   const int max_ctx_blocks = DIVIDE_ROUND_UP(max_seq_len, BLOCK_SIZE);
@@ -3832,7 +3843,7 @@ void paged_attention_custom_launcher_navi(
                                            ALIBI_ENABLED, MFMA_TYPE, false>( \
           out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache, \
           num_kv_heads, scale, block_tables, seq_lens, query_start_loc,      \
-          max_seq_len, alibi_slopes, k_scale, v_scale);                      \
+          max_seq_len, alibi_slopes, k_scale, v_scale, fp8_out_scale);       \
     }
 #endif
 
