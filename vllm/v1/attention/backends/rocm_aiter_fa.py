@@ -20,7 +20,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -45,6 +45,7 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVQuantMode,
     is_quantized_kv_cache,
 )
 
@@ -1299,6 +1300,72 @@ class AiterFlashAttentionImpl(AttentionImpl):
             layer._v_scale.expand(descale_shape),
         )
 
+    def _non_causal_decode(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: AiterFlashAttentionMetadata,
+        num_decodes: int,
+        max_query_len: int,
+        k_descale: torch.Tensor | None,
+        v_descale: torch.Tensor | None,
+    ) -> None:
+        from vllm.v1.attention.ops.triton_unified_attention import (
+            MAX_3D_QUERY_LEN,
+            unified_attention,
+        )
+
+        # Split-K scratch, sized for this call; up to 128 Q-block x KV-head
+        # programs the 2D grid would under-fill the GPU (as in TRITON_ATTN).
+        num_tokens, num_heads, _ = query.shape
+        seq_threshold_3d = 128 // self.num_kv_heads
+        num_segments = 16
+        segm_output: torch.Tensor | None = None
+        segm_max: torch.Tensor | None = None
+        segm_expsum: torch.Tensor | None = None
+        if max_query_len <= MAX_3D_QUERY_LEN:
+            segm_output = torch.empty(
+                (num_tokens, num_heads, num_segments, next_power_of_2(self.head_size)),
+                dtype=torch.float32,
+                device=query.device,
+            )
+            segm_max = torch.empty(
+                (num_tokens, num_heads, num_segments),
+                dtype=torch.float32,
+                device=query.device,
+            )
+            segm_expsum = torch.empty_like(segm_max)
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=output,
+            cu_seqlens_q=attn_metadata.query_start_loc[: num_decodes + 1],
+            max_seqlen_q=max_query_len,
+            seqused_k=attn_metadata.seq_lens[:num_decodes],
+            max_seqlen_k=attn_metadata.max_seq_len,
+            softmax_scale=self.scale,
+            causal=False,
+            window_size=self.sliding_window,
+            block_table=attn_metadata.block_table[:num_decodes],
+            softcap=self.logits_soft_cap,
+            q_descale=None,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            seq_threshold_3D=seq_threshold_3d,
+            num_par_softmax_segments=num_segments,
+            softmax_segm_output=segm_output,
+            softmax_segm_max=segm_max,
+            softmax_segm_expsum=segm_expsum,
+            alibi_slopes=self.alibi_slopes,
+            sinks=self.sinks,
+            kv_quant_mode=KVQuantMode.FP8_PER_TENSOR
+            if k_descale is not None
+            else KVQuantMode.NONE,
+        )
+
     def extend_for_sliding_window(
         self,
         attn_metadata: AiterFlashAttentionMetadata,
@@ -1733,36 +1800,20 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     "window, sinks, or speculative decoding (multi-token decode)."
                 )
                 if not attn_metadata.causal:
-                    from aiter.ops.triton.attention.mha_v3 import (
-                        flash_attn_with_kvcache,
-                    )
-
-                    decode_query = query[:num_decode_tokens].reshape(
+                    # Non-causal multi-token decode (e.g. DFlash drafts). AITER's
+                    # unified_attention is causal only and its mha_v3 kvcache
+                    # path rejects a BF16 query with an FP8 cache; vLLM's Triton
+                    # kernel takes both, split-K over the KV for small batches.
+                    self._non_causal_decode(
+                        query[:num_decode_tokens],
+                        key_cache,
+                        value_cache,
+                        output[:num_decode_tokens],
+                        attn_metadata,
                         num_decodes,
                         decode_max_query_len,
-                        query.shape[1],
-                        query.shape[2],
-                    )
-                    decode_out = flash_attn_with_kvcache(
-                        q=decode_query,
-                        k_cache=key_cache,
-                        v_cache=value_cache,
-                        cache_seqlens=attn_metadata.seq_lens[:num_decodes],
-                        softmax_scale=self.scale,
-                        causal=attn_metadata.causal,
-                        window_size=self.sliding_window,
-                        softcap=self.logits_soft_cap,
-                        q_descale=None,
-                        k_descale=k_descale,
-                        v_descale=v_descale,
-                        page_table=attn_metadata.block_table[:num_decodes],
-                    )
-                    output[:num_decode_tokens].copy_(
-                        decode_out.reshape(
-                            num_decode_tokens,
-                            query.shape[1],
-                            query.shape[2],
-                        )
+                        k_descale,
+                        v_descale,
                     )
                 else:
                     # Non-uniform query lengths can appear in real serving
