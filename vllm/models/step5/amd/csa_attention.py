@@ -10,6 +10,7 @@ import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
     maybe_save_kv_layer,
     maybe_wait_kv_layer_load,
 )
@@ -126,6 +127,11 @@ def step5_csa_attention(
             topk_lengths=decode.topk_lengths,
             sort=False,
         )
+        maybe_notify_indexer_topk_ready(
+            layer.sparse_summary_cache.layer_name,
+            regions.view(n, groups, -1),
+            head_major=False,
+        )
         maybe_wait_kv_layer_load(layer.attn.layer_name)
         sparse_decode_attention(
             query[:n].reshape(rows, -1, layer.head_dim),
@@ -188,6 +194,11 @@ def step5_csa_attention(
                     sort=False,
                 )
             start = end
+    maybe_notify_indexer_topk_ready(
+        layer.sparse_summary_cache.layer_name,
+        regions,
+        head_major=False,
+    )
     maybe_wait_kv_layer_load(layer.attn.layer_name)
     key_cache, value_cache = kv_cache.transpose(1, 2).split(layer.head_dim, dim=-1)
     sparse_attention_paged(

@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared helpers for the glm5next sparse attention indexer (kpool) layers."""
 
+from typing import Any
+
 import torch
 
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
     maybe_save_kv_layer,
 )
 
@@ -198,7 +201,27 @@ def _finish_kpool_kv_transfer(
     raw_kv_cache: torch.Tensor,
     tail_prefix: str | None,
     tail_kv_cache: torch.Tensor | None,
+    *,
+    topk_indices_buffer: torch.Tensor | None = None,
+    prefill_metadata: Any = None,
+    default_num_rows: int = 0,
+    topk_tokens: int = 0,
+    index_kpool: int = 1,
 ) -> None:
     maybe_save_kv_layer(k_cache_prefix, raw_kv_cache)
     if tail_prefix is not None and tail_kv_cache is not None:
         maybe_save_kv_layer(tail_prefix, tail_kv_cache)
+    if topk_indices_buffer is not None:
+        gather_idx = (
+            getattr(prefill_metadata, "shardq_gather_indices", None)
+            if prefill_metadata is not None
+            else None
+        )
+        rows = gather_idx.shape[0] if gather_idx is not None else default_num_rows
+        col_end = min(
+            topk_indices_buffer.shape[1],
+            topk_tokens + max(0, index_kpool - 1),
+        )
+        maybe_notify_indexer_topk_ready(
+            k_cache_prefix, topk_indices_buffer[:rows, :col_end]
+        )

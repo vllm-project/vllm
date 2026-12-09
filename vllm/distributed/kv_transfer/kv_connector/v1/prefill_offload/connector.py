@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PrefillOffloadConnector: Disaggregated Prefill layerwise DDR offload & B-room reuse
-(`PR-1`).
+"""PrefillOffloadConnector: Unified Disaggregated Prefill layerwise reuse, sparse load
+& hybrid confluence (`PR-3`).
 """
 
 from __future__ import annotations
@@ -22,7 +22,10 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from .base_scheduler import BasePrefillOffloadScheduler
 from .base_worker import BasePrefillOffloadWorker
 from .config import PrefillOffloadConfig
-from .layer_reuse import LayerReuseSchedulerMixin, LayerReuseWorkerMixin
+from .hybrid_confluence import (
+    HybridConfluenceSchedulerMixin,
+    HybridConfluenceWorkerMixin,
+)
 from .metadata import PrefillOffloadMetadata, PrefillOffloadWorkerMetadata
 from .pd_ddr_bridge import DDRLayerRegionDescriptor, RequestDDRExport
 
@@ -43,25 +46,32 @@ _LAYERWISE_BUILDER_QUALNAME = (
 )
 
 
-class PrefillOffloadScheduler(LayerReuseSchedulerMixin, BasePrefillOffloadScheduler):
-    """Scheduler manager for `PR-1` (`LayerReuse` over
-    `BasePrefillOffloadScheduler`).
+class PrefillOffloadScheduler(
+    HybridConfluenceSchedulerMixin, BasePrefillOffloadScheduler
+):
+    """Unified scheduler state machine combining LayerReuse, SparseLoad, and
+    RouteSelector (`PR-3`).
     """
 
 
-class PrefillOffloadWorker(LayerReuseWorkerMixin, BasePrefillOffloadWorker):
-    """Worker handler for `PR-1` (`LayerReuse` over `BasePrefillOffloadWorker`)."""
+class PrefillOffloadWorker(HybridConfluenceWorkerMixin, BasePrefillOffloadWorker):
+    """Unified worker engine combining LayerReuse, SparseLoad, and HybridConfluence
+    (`PR-3`).
+    """
 
 
 class PrefillOffloadConnector(KVConnectorBase_V1, SupportsHMA):
-    """Layerwise host-DDR KV offload and `B`-room HBM slot reuse connector (`PR-1`).
+    """Unified layerwise host-DDR offload, `B`-room slot reuse & sparse load connector
+    (`PR-3`).
 
     Supports multi-group HMA architectures (`Main`, `Indexer`, `SlidingWindow`),
     `B`-room layerwise HBM slot reuse across `Main` (`B_main`), `Indexer`
-    (`B_idx`), and `SlidingWindow`/`CircularBuffer` (`B_swa`) groups, zero-copy
-    P-DDR -> D-GPU external PD bridging (`enable_pd_ddr_bridge=True`), raw-byte
-    GPU/CPU transfers across Hopper (H), Blackwell (B), and Rubin (R), and
-    partial boundary page merging under unaligned Chunked Prefill with zero
+    (`B_idx`), and `SlidingWindow`/`CircularBuffer` (`B_swa`) groups (`PR-1`),
+    on-demand Top-K sparse H2D loading (`enable_sparse_load=True`, `PR-2`),
+    heterogeneous early/late-bus mixed-batch routing (`RouteSelector`, `PR-3`),
+    zero-copy P-DDR -> D-GPU external PD bridging (`enable_pd_ddr_bridge=True`),
+    raw-byte GPU/CPU transfers across Hopper (H), Blackwell (B), and Rubin (R),
+    and partial boundary page merging under unaligned Chunked Prefill with zero
     `vllm/v1/core/` modifications.
     """
 
@@ -160,6 +170,18 @@ class PrefillOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.worker_handler is not None:
             self.worker_handler.save_kv_layer_write(
                 layer_name, kv_layer, attn_metadata, **kwargs
+            )
+
+    def on_indexer_topk_ready(
+        self,
+        indexer_layer_name: str,
+        topk_indices: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if self.worker_handler is not None:
+            self.worker_handler.on_indexer_topk_ready(
+                indexer_layer_name, topk_indices, attn_metadata, **kwargs
             )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -294,3 +316,10 @@ class PrefillOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             return self.scheduler_manager.reset_cache()
         return None
+
+
+__all__ = [
+    "PrefillOffloadConnector",
+    "PrefillOffloadScheduler",
+    "PrefillOffloadWorker",
+]

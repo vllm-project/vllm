@@ -162,6 +162,45 @@ def maybe_save_kv_layer_write(
         save_fn(layer_name, resolved_cache, layer_md)
 
 
+def maybe_notify_indexer_topk_ready(
+    indexer_layer_name: str,
+    topk_indices: torch.Tensor | None,
+    *,
+    head_major: bool = False,
+) -> None:
+    """Hook ②: notify active V1 connector when a sparse indexer writes `topk_indices`.
+
+    Callers may pass either `shardq_rows` or `hidden_states` row-sliced tensors;
+    connectors must truncate against `attn_metadata.prefill.shardq_gather_indices`
+    when active.
+    """
+    if (
+        topk_indices is None
+        or topk_indices.numel() == 0
+        or not has_kv_transfer_group()
+        or not is_v1_kv_transfer_group()
+        or _is_capturing_cudagraph()
+    ):
+        return
+    connector = get_kv_transfer_group()
+    if not connector.has_connector_metadata():
+        return
+    hook = getattr(connector, "on_indexer_topk_ready", None)
+    if not callable(hook):
+        return
+    layer_md = (
+        _lookup_layer_attn_metadata(get_forward_context(), indexer_layer_name)
+        if is_forward_context_available()
+        else None
+    )
+    hook(
+        indexer_layer_name,
+        topk_indices,
+        layer_md,
+        head_major=head_major,
+    )
+
+
 def maybe_save_kv_layer(
     layer_name: str,
     kv_cache: torch.Tensor | None = None,

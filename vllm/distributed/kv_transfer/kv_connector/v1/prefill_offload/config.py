@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Configuration and validation for PrefillOffloadConnector (`PR-1` Layerwise Slot
-Reuse).
-"""
+"""Unified configuration for PrefillOffloadConnector (`PR-3` Hybrid Confluence)."""
 
 from __future__ import annotations
 
@@ -13,8 +11,12 @@ from .base_config import (
     DEFAULT_DDR_CAPACITY_BYTES,
     BasePrefillOffloadConfig,
     _parse_min_int,
+    _parse_optional_min_int,
+    _parse_unit_float,
     parse_base_config_kwargs,
 )
+from .route_selector import RouteThresholdRule, parse_route_threshold_rules
+from .sparse_load import _infer_default_sparse_min_history_tokens
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -24,19 +26,34 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class PrefillOffloadConfig(BasePrefillOffloadConfig):
-    """Validated runtime settings for PrefillOffloadConnector (`PR-1` Layerwise Reuse).
+    """Validated runtime settings for PrefillOffloadConnector (`PR-3` Hybrid
+    Confluence).
 
     Supports TP + PP + DP/EP on NVIDIA Hopper (H), Blackwell (B), Rubin (R),
     and CPU fallback environments. Context Parallelism (PCP/DCP > 1) is
     explicitly rejected.
     """
 
+    # Module 1: Layerwise Slot Reuse (`B_main`, `B_idx`, `B_swa`)
     enable_layerwise_reuse: bool = False
     num_layerwise_rooms: int = 3
     enable_indexer_layerwise_reuse: bool = False
     num_indexer_rooms: int = 3
     enable_swa_layerwise_reuse: bool = False
     num_swa_rooms: int = 3
+
+    # Module 2: On-Demand Sparse Load
+    enable_sparse_load: bool = False
+    sparse_min_history_tokens: int = 256
+    sparse_lookahead_delta: int | None = None
+    sparse_init_blocks: int | None = None
+    sparse_local_blocks: int | None = None
+    sparse_block_size: int | None = None
+
+    # Module 3: Hybrid Confluence Routing
+    sparse_min_total_tokens: int = 0
+    sparse_min_hit_ratio: float = 0.0
+    sparse_route_rules: tuple[RouteThresholdRule, ...] = ()
 
     def __post_init__(self) -> None:
         self._validate_base_invariants()
@@ -62,6 +79,22 @@ class PrefillOffloadConfig(BasePrefillOffloadConfig):
                     "so DDR offload blocks are never dropped while HBM rooms are "
                     "reused."
                 )
+        if not (0.0 <= self.sparse_min_hit_ratio <= 1.0):
+            raise ValueError(
+                "sparse_min_hit_ratio must be in [0.0, 1.0], got "
+                f"{self.sparse_min_hit_ratio!r}"
+            )
+        for name, min_val in (
+            ("sparse_min_history_tokens", 0),
+            ("sparse_min_total_tokens", 0),
+            ("sparse_lookahead_delta", 0),
+            ("sparse_init_blocks", 0),
+            ("sparse_local_blocks", 0),
+            ("sparse_block_size", 1),
+        ):
+            val = getattr(self, name)
+            if val is not None and val < min_val:
+                raise ValueError(f"{name} must be >= {min_val}, got {val!r}")
 
     @property
     def any_layerwise_reuse(self) -> bool:
@@ -126,12 +159,38 @@ class PrefillOffloadConfig(BasePrefillOffloadConfig):
                 f"(num_speculative_tokens={num_spec_toks} > 1)."
             )
 
-        base_kwargs, _ = parse_base_config_kwargs(
+        base_kwargs, extra = parse_base_config_kwargs(
             vllm_config,
             force_reload_chunk_history=any_layerwise_reuse,
             force_strict_backpressure=any_layerwise_reuse,
             mode_label="Layerwise room reuse",
         )
+
+        enable_sparse_load = bool(extra.get("enable_sparse_load", False))
+        default_min_hist = _infer_default_sparse_min_history_tokens(vllm_config)
+        sparse_min_history_tokens = _parse_min_int(
+            extra, "sparse_min_history_tokens", default_min_hist, min_val=0
+        )
+        sparse_min_total_tokens = _parse_min_int(
+            extra, "sparse_min_total_tokens", 0, min_val=0
+        )
+        sparse_min_hit_ratio = _parse_unit_float(extra, "sparse_min_hit_ratio", 0.0)
+        sparse_route_rules = parse_route_threshold_rules(
+            extra.get("sparse_route_rules")
+        )
+        sparse_lookahead_delta = _parse_optional_min_int(
+            extra, "sparse_lookahead_delta", min_val=0
+        )
+        sparse_init_blocks = _parse_optional_min_int(
+            extra, "sparse_init_blocks", min_val=0
+        )
+        sparse_local_blocks = _parse_optional_min_int(
+            extra, "sparse_local_blocks", min_val=0
+        )
+        sparse_block_size = _parse_optional_min_int(
+            extra, "sparse_block_size", min_val=1
+        )
+
         return cls(
             **base_kwargs,
             enable_layerwise_reuse=enable_layerwise_reuse,
@@ -140,6 +199,15 @@ class PrefillOffloadConfig(BasePrefillOffloadConfig):
             num_indexer_rooms=num_indexer_rooms,
             enable_swa_layerwise_reuse=enable_swa_layerwise_reuse,
             num_swa_rooms=num_swa_rooms,
+            enable_sparse_load=enable_sparse_load,
+            sparse_min_history_tokens=sparse_min_history_tokens,
+            sparse_lookahead_delta=sparse_lookahead_delta,
+            sparse_init_blocks=sparse_init_blocks,
+            sparse_local_blocks=sparse_local_blocks,
+            sparse_block_size=sparse_block_size,
+            sparse_min_total_tokens=sparse_min_total_tokens,
+            sparse_min_hit_ratio=sparse_min_hit_ratio,
+            sparse_route_rules=sparse_route_rules,
         )
 
 

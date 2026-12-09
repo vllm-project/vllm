@@ -12,6 +12,7 @@ import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
     maybe_wait_kv_layer_load,
 )
 from vllm.platforms import current_platform
@@ -534,8 +535,9 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
                 if kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
                 else (None, None)
             )
-        maybe_wait_kv_layer_load(layer.layer_name)
         groups = kv_cache.shape[1]
+        if is_decode or prims_ts or groups > 1:
+            maybe_wait_kv_layer_load(layer.layer_name)
         if not is_decode and attn_metadata.step5_runtime is None:
             # Fallback when the builder could not plan ahead: one host sync.
             count = attn_metadata.num_actual_reqs
@@ -650,6 +652,7 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
             dsa_proxy_weights[:n],
             dsa_proxy_z[:n],
             kv_scales=kv_scales,
+            layer_name=(None if prims_ts else layer.layer_name),
         )
 
     def plan_prefill_step(self, attn_metadata, n, lengths, layout, positions=None):
@@ -777,6 +780,7 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
         *,
         summary_updated=False,
         kv_scales=(None, None),
+        layer_name: str | None = None,
     ):
         assert self.summary_cache is not None and self.adapter is not None
         n = query.shape[0]
@@ -796,6 +800,8 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
         ) = attn_metadata.step5_runtime
         attn_cache, attn_table = kv_cache, table
         if staged is not None:
+            if layer_name is not None:
+                maybe_wait_kv_layer_load(layer_name)
             attn_cache = stage_prefill_pages(kv_cache, staged, query.dtype, *kv_scales)
             attn_table = staged.table
         if not summary_updated:
@@ -812,6 +818,7 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
                 self.summary_cache.mean, table, num_regions
             )
         # Bound logits and gathered KV scratch independently of prefill length.
+        chunk_selections: list[tuple[int, int, torch.Tensor]] = []
         start = 0
         for chunk, indexer_meta in enumerate(indexer):
             end = start + indexer_meta.current.numel()
@@ -853,6 +860,24 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
                     else None,
                     history_only=self.use_prims_ts,
                 )
+            chunk_selections.append((start, end, selected))
+            start = end
+
+        if staged is None and layer_name is not None:
+            if chunk_selections:
+                all_selected = (
+                    chunk_selections[0][2]
+                    if len(chunk_selections) == 1
+                    else torch.cat([sel for _, _, sel in chunk_selections], dim=0)
+                )
+                maybe_notify_indexer_topk_ready(
+                    f"{layer_name}.sparse_summary_cache",
+                    all_selected,
+                    head_major=False,
+                )
+            maybe_wait_kv_layer_load(layer_name)
+
+        for start, end, selected in chunk_selections:
             if paged_plan is not None:
                 if paged_plan.query_buffer is not None and not self.use_prims_ts:
                     paged_plan.prepare_chunk(
@@ -863,7 +888,6 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
                         attn_table,
                         owners[start:end],
                     )
-                start = end
                 continue
             self.adapter.run_attention(
                 query[start:end],
@@ -878,7 +902,6 @@ class Step5DSAAttentionImpl(Step5SplitKVFlashAttentionImpl):
                 k_scale=kv_scales[0],
                 v_scale=kv_scales[1],
             )
-            start = end
         if paged_plan is not None:
             paged_plan.finish(query[:n], attn_cache, output[:n])
         return output

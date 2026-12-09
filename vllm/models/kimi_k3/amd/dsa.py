@@ -23,6 +23,7 @@ from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
     maybe_save_kv_layer,
     maybe_wait_kv_layer_load,
 )
@@ -210,6 +211,7 @@ def _indexer(
     )
     out[rows : q.shape[0]].fill_(-1)
     maybe_save_kv_layer(prefix, cache)
+    maybe_notify_indexer_topk_ready(prefix, out[:rows])
 
 
 def _fake(
@@ -360,6 +362,7 @@ def _fp4_indexer(
                     logits, selected, out.shape[1], dcp_rank, dcp_world_size, interleave
                 )
     maybe_save_kv_layer(prefix, cache)
+    maybe_notify_indexer_topk_ready(prefix, out[: q.shape[0]])
 
 
 def _fp4_indexer_fake(

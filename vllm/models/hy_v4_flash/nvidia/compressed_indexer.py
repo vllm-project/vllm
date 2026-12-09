@@ -10,6 +10,7 @@ from vllm import envs
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
     maybe_save_kv_layer,
     maybe_wait_kv_layer_load,
 )
@@ -215,4 +216,5 @@ class FlashCompressedIndexer(nn.Module):
             )
         maybe_save_kv_layer(self.k_cache.prefix, cache)
         maybe_save_kv_layer(self.tail_cache.prefix, tail)
+        maybe_notify_indexer_topk_ready(self.k_cache.prefix, output[:tokens])
         return output

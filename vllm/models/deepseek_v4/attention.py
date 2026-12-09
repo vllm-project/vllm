@@ -44,6 +44,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
     maybe_save_kv_layer,
     maybe_save_kv_layer_write,
     maybe_wait_kv_layer_load,
@@ -769,6 +770,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 None,
                 index_weights,
             )
+        elif self.indexer is not None:
+            num_toks = (
+                hidden_states.orig_shape[0]
+                if isinstance(hidden_states, QuantizedActivation)
+                else hidden_states.shape[0]
+            )
+            topk_buf = getattr(self.indexer, "topk_indices_buffer", None)
+            topk_k = getattr(self.indexer, "topk_tokens", None)
+            if isinstance(topk_buf, torch.Tensor) and isinstance(topk_k, int):
+                maybe_notify_indexer_topk_ready(
+                    self.indexer.k_cache.prefix,
+                    topk_buf[:num_toks, :topk_k],
+                )
 
         if self.compressor is not None:
             maybe_wait_kv_layer_load_after_write(self.prefix)

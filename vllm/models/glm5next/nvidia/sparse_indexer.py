@@ -328,8 +328,8 @@ def sparse_attn_indexer_kpool(
     )
     if not defer_topk:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
+    prefill_metadata = attn_metadata_narrowed.prefill
     if has_prefill:
-        prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
 
         # Short sequences select every pool, so skip sparse scoring and fill
@@ -651,7 +651,15 @@ def sparse_attn_indexer_kpool(
             topk_tokens,
         ):
             _finish_kpool_kv_transfer(
-                k_cache_prefix, raw_kv_cache, tail_prefix, tail_kv_cache
+                k_cache_prefix,
+                raw_kv_cache,
+                tail_prefix,
+                tail_kv_cache,
+                topk_indices_buffer=topk_indices_buffer,
+                prefill_metadata=prefill_metadata,
+                default_num_rows=hidden_states.shape[0],
+                topk_tokens=topk_tokens,
+                index_kpool=index_kpool,
             )
             return topk_indices_buffer
         decode_lens = decode_metadata.decode_lens
@@ -781,7 +789,15 @@ def sparse_attn_indexer_kpool(
                     out=topk_indices_buffer[:n],
                 )
                 _finish_kpool_kv_transfer(
-                    k_cache_prefix, raw_kv_cache, tail_prefix, tail_kv_cache
+                    k_cache_prefix,
+                    raw_kv_cache,
+                    tail_prefix,
+                    tail_kv_cache,
+                    topk_indices_buffer=topk_indices_buffer,
+                    prefill_metadata=prefill_metadata,
+                    default_num_rows=hidden_states.shape[0],
+                    topk_tokens=topk_tokens,
+                    index_kpool=index_kpool,
                 )
                 return topk_indices_buffer
             pool_ids = pool_topk
@@ -812,7 +828,17 @@ def sparse_attn_indexer_kpool(
             )
         topk_indices_buffer[: out.shape[0], : out.shape[-1]] = out
 
-    _finish_kpool_kv_transfer(k_cache_prefix, raw_kv_cache, tail_prefix, tail_kv_cache)
+    _finish_kpool_kv_transfer(
+        k_cache_prefix,
+        raw_kv_cache,
+        tail_prefix,
+        tail_kv_cache,
+        topk_indices_buffer=topk_indices_buffer,
+        prefill_metadata=prefill_metadata,
+        default_num_rows=hidden_states.shape[0],
+        topk_tokens=topk_tokens,
+        index_kpool=index_kpool,
+    )
     return topk_indices_buffer
 
 

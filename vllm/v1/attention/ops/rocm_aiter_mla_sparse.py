@@ -1490,6 +1490,7 @@ def rocm_aiter_sparse_attn_indexer(
     assert topk_indices_buffer is not None
     assert scale_fmt is not None
     from vllm.model_executor.layers.attention.kv_transfer_utils import (
+        maybe_notify_indexer_topk_ready,
         maybe_save_kv_layer,
         maybe_wait_kv_layer_load,
     )
@@ -1793,6 +1794,10 @@ def rocm_aiter_sparse_attn_indexer(
             )
 
     maybe_save_kv_layer(k_cache_prefix, raw_kv_cache)
+    maybe_notify_indexer_topk_ready(
+        k_cache_prefix,
+        topk_indices_buffer[: hidden_states.shape[0], :topk_tokens],
+    )
     return topk_indices_buffer
 
 

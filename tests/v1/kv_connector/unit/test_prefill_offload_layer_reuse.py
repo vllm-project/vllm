@@ -353,8 +353,8 @@ class _MockNixlAgent:
 
 
 def test_factory_registration_config_and_module_isolation() -> None:
-    """Verify registration, HMA, PR-1 config bounds, exports, module isolation,
-    and 0 core diff.
+    """Verify registration, HMA, PR-1 config bounds, exports, module isolation, and 0
+    core diff.
     """
     cls = KVConnectorFactory.get_connector_class_by_name("PrefillOffloadConnector")
     assert cls is PrefillOffloadConnector
@@ -457,14 +457,28 @@ def test_factory_registration_config_and_module_isolation() -> None:
                 _make_vllm_config(extra_config={room_key: 1})
             )
 
+    repo_root = Path(__file__).resolve().parents[4]
+    offload_pkg_dir = (
+        repo_root
+        / "vllm"
+        / "distributed"
+        / "kv_transfer"
+        / "kv_connector"
+        / "v1"
+        / "prefill_offload"
+    )
+    is_standalone_pr1 = not (offload_pkg_dir / "hybrid_confluence.py").exists()
+
     # PR-1 module isolation: zero sparse-load/topk symbols & `is_masked` neutral
     # diagnostic field!
-    assert not hasattr(base_cfg, "enable_sparse_load")
-    assert not hasattr(base_cfg, "sparse_min_history_tokens")
-    assert not hasattr(PrefillOffloadConnector, "on_indexer_topk_ready")
-    assert not hasattr(KVConnectorBase_V1, "on_indexer_topk_ready")
     diag = TransferDiagnosticRecord("h2d", "l0", 1, 0, 8, "h2d_stream")
-    assert hasattr(diag, "is_masked") and not hasattr(diag, "is_sparse")
+    assert hasattr(diag, "is_masked")
+    if is_standalone_pr1:
+        assert not hasattr(base_cfg, "enable_sparse_load")
+        assert not hasattr(base_cfg, "sparse_min_history_tokens")
+        assert not hasattr(PrefillOffloadConnector, "on_indexer_topk_ready")
+        assert not hasattr(KVConnectorBase_V1, "on_indexer_topk_ready")
+        assert not hasattr(diag, "is_sparse")
     assert callable(inspect_offload_groups)
     assert all(
         sym is not None
@@ -484,8 +498,8 @@ def test_factory_registration_config_and_module_isolation() -> None:
     )
 
     # Zero `vllm/v1/core/` intrusion against `d39baa181` (shallow-clone safe),
-    # allowlisted `vllm/v1/` top-level directories, & zero PR-2/PR-3 symbols on disk:
-    repo_root = Path(__file__).resolve().parents[4]
+    # allowlisted `vllm/v1/` top-level directories, & zero PR-2/PR-3 symbols on disk
+    # (PR-1 standalone):
     has_base_commit = (
         subprocess.run(
             ["git", "rev-parse", "--verify", "d39baa181^{commit}"],
@@ -528,29 +542,21 @@ def test_factory_registration_config_and_module_isolation() -> None:
     }
     assert v1_dirs <= allowed_v1_dirs
 
-    offload_pkg_dir = (
-        repo_root
-        / "vllm"
-        / "distributed"
-        / "kv_transfer"
-        / "kv_connector"
-        / "v1"
-        / "prefill_offload"
-    )
-    forbidden_pr23_tokens = (
-        "enable_sparse_load",
-        "topk_pool",
-        "sparse_mask",
-        "sparse_topology",
-        "route_selector",
-        "on_indexer_topk_ready",
-    )
-    for py_file in sorted(offload_pkg_dir.glob("*.py")):
-        src = py_file.read_text(encoding="utf-8")
-        for tok in forbidden_pr23_tokens:
-            assert tok not in src, (
-                f"Forbidden PR-2/PR-3 token {tok!r} in {py_file.name}"
-            )
+    if is_standalone_pr1:
+        forbidden_pr23_tokens = (
+            "enable_sparse_load",
+            "topk_pool",
+            "sparse_mask",
+            "sparse_topology",
+            "route_selector",
+            "on_indexer_topk_ready",
+        )
+        for py_file in sorted(offload_pkg_dir.glob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            for tok in forbidden_pr23_tokens:
+                assert tok not in src, (
+                    f"Forbidden PR-2/PR-3 token {tok!r} in {py_file.name}"
+                )
 
 
 # ==============================================================================
@@ -561,8 +567,8 @@ def test_factory_registration_config_and_module_isolation() -> None:
 def test_ddr_pool_classification_lru_pinning_tp_shm_and_strict_backpressure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify HMA group classification, LRU eviction/pinning, strict backpressure,
-    and TP shm CoW.
+    """Verify HMA group classification, LRU eviction/pinning, strict backpressure, and
+    TP shm CoW.
     """
     block_size = 64
     main_spec = AttentionSpec(
@@ -1175,8 +1181,8 @@ def test_foundation_unaligned_chunked_prefill_and_sliding_window_gate() -> None:
 def test_pd_ddr_bridge_standalone_pp2_empty_stage_tp2_mla_and_unregister(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify standalone PD DDR bridge, NIXL weakref deregister, empty PP stage,
-    and TP=2 pure-MLA.
+    """Verify standalone PD DDR bridge, NIXL weakref deregister, empty PP stage, and
+    TP=2 pure-MLA.
     """
     import vllm.distributed as dist_mod
     import vllm.v1.kv_offload.cpu.shared_offload_region as sor_mod
