@@ -9,8 +9,7 @@ use tonic_health::server::HealthReporter;
 use tracing::{debug, info, warn};
 use vllm_llm::Llm;
 
-use super::{ControlGrpcService, InferenceGrpcService, KvEventsGrpcService, RenderGrpcService};
-use crate::state::AppState;
+use super::{ControlGrpcService, InferenceGrpcService, KvEventsGrpcService};
 
 /// Health service for liveness probes. It reports `NOT_SERVING` only after an
 /// engine failure: pause, sleep, weight updates, and orderly shutdown leave it
@@ -64,7 +63,6 @@ impl HealthMonitor {
             reporter.set_serving::<ControlGrpcService>().await;
             reporter.set_serving::<KvEventsGrpcService>().await;
         }
-        reporter.set_serving::<RenderGrpcService<AppState>>().await;
         reporter.set_service_status(LIVENESS_SERVICE, ServingStatus::Serving).await;
         set_readiness(&reporter, ready).await;
         Self {
@@ -115,7 +113,6 @@ impl HealthMonitor {
         let inference_service = InferenceGrpcService::NAME;
         let control_service = ControlGrpcService::NAME;
         let kv_events_service = KvEventsGrpcService::NAME;
-        let render_service = RenderGrpcService::<AppState>::NAME;
         let status = ServingStatus::NotServing;
         let mut readiness_open = true;
         let engine_failed = loop {
@@ -167,7 +164,6 @@ impl HealthMonitor {
             reporter.set_not_serving::<ControlGrpcService>().await;
             reporter.set_not_serving::<KvEventsGrpcService>().await;
         }
-        reporter.set_not_serving::<RenderGrpcService<AppState>>().await;
         // The gRPC services are served alongside the same engine client, so overall
         // server health mirrors its engine health.
         reporter.set_service_status("", status).await;
@@ -186,7 +182,6 @@ impl HealthMonitor {
         reporter.clear_service_status(inference_service).await;
         reporter.clear_service_status(control_service).await;
         reporter.clear_service_status(kv_events_service).await;
-        reporter.clear_service_status(render_service).await;
         reporter.clear_service_status("").await;
         reporter.clear_service_status(LIVENESS_SERVICE).await;
         reporter.clear_service_status(READINESS_SERVICE).await;
