@@ -251,12 +251,14 @@ class Base(
         ):
             self.model: PreTrainedModel = self._create_model()
 
+        # Before the pipeline parallel split, which may remove their parent modules
+        self._input_embeddings = set(self.model.get_input_embeddings().modules())
         # LoRA matches embeddings by the last part of their name, which varies by model
-        input_embeddings = set(self.model.get_input_embeddings().modules())
+        vocab_embeddings = self._vocab_embeddings()
         embedding_modules = {
             name.rpartition(".")[2]: "input_embeddings"
             for name, module in self.model.named_modules()
-            if module in input_embeddings and isinstance(module, nn.Embedding)
+            if module in vocab_embeddings
         }
         self.embedding_modules = self.embedding_modules | embedding_modules
 
@@ -531,7 +533,6 @@ class Base(
         )
 
         # Layers before module list
-        input_embeddings = set(self.model.get_input_embeddings().modules())
         keep_input_embeddings = (
             self._get_tie_word_embeddings() and self.pp_group.is_last_rank
         ) or spec_decode_needs_target_embed(self.vllm_config)
@@ -539,7 +540,7 @@ class Base(
             if self.pp_group.is_first_rank:
                 break
             child = attrgetter(name)(module)
-            is_input_embedding = not input_embeddings.isdisjoint(child.modules())
+            is_input_embedding = not self._input_embeddings.isdisjoint(child.modules())
             if is_input_embedding and keep_input_embeddings:
                 continue
             missing = (
@@ -624,13 +625,8 @@ class Base(
                     yield value
 
         sizes = set(vocab_sizes(self.config))
-        # `get_input_embeddings` may return a module which composes the `nn.Embedding`,
-        # or a `PPMissingLayer` if the embeddings are not on this pipeline stage
-        embeddings = {
-            module
-            for module in self.model.get_input_embeddings().modules()
-            if isinstance(module, nn.Embedding)
-        }
+        # `get_input_embeddings` may return a module which composes the `nn.Embedding`
+        embeddings = {m for m in self._input_embeddings if isinstance(m, nn.Embedding)}
         embeddings.update(
             module
             for module in self.model.modules()

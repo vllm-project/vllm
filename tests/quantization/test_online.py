@@ -40,6 +40,9 @@ from vllm.config.vllm import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels import linear as linear_kernels
 from vllm.model_executor.kernels.linear import LinearKernelOracle
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp8.emulation import (
     EmulationMxfp8LinearKernel,
 )
@@ -50,9 +53,6 @@ from vllm.model_executor.kernels.linear.mxfp8.marlin import (
 from vllm.model_executor.kernels.linear.requantization_source import (
     FakeFp8LinearKernel,
     FakeMxFp8LinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
@@ -592,6 +592,49 @@ def test_online_activation_only_spec_raises(tmp_path, quantization_config) -> No
         config = weight_utils.get_quant_config(model_config, LoadConfig())
         assert isinstance(config, OnlineQuantizationConfig)
         config.resolve_quant_method_cls(RoutedExperts, "model.layers.0.mlp.experts")
+
+
+@pytest.mark.parametrize(
+    "quantization_config",
+    [
+        {"linear": "fp8_per_tensor"},
+        {"targets": {"*o_proj": "fp8_per_tensor"}},
+        {"targets": {"*experts*": {"weight": "mxfp4", "activation": "mxfp8"}}},
+    ],
+    ids=["linear", "targets_shorthand", "targets_spec"],
+)
+def test_unquantized_checkpoint_weight_config_selects_online(
+    tmp_path, quantization_config
+) -> None:
+    """Weight specs on an unquantized checkpoint need no `--quantization online`."""
+    _write_minimal_llama_config(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path), quantization_config=quantization_config
+    )
+
+    assert model_config.quantization == "online"
+    config = weight_utils.get_quant_config(model_config, LoadConfig())
+    assert isinstance(config, OnlineQuantizationConfig)
+    assert config.args == resolve_quantization_config("online", quantization_config)
+
+
+@pytest.mark.parametrize(
+    "quantization_config",
+    [
+        {"moe": {"activation": "mxfp8"}},
+        {"targets": {"*experts*": {"activation": "mxfp8"}}},
+        {"ignore": ["lm_head"]},
+    ],
+    ids=["moe_activation", "targets_activation", "ignore_only"],
+)
+def test_unquantized_checkpoint_config_without_weights_raises(
+    tmp_path, quantization_config
+) -> None:
+    """A config that quantizes no weights of an unquantized checkpoint is rejected
+    instead of being dropped."""
+    _write_minimal_llama_config(tmp_path)
+    with pytest.raises(ValueError, match="quantizes no weights"):
+        ModelConfig(model=str(tmp_path), quantization_config=quantization_config)
 
 
 @pytest.mark.parametrize(
@@ -1475,6 +1518,7 @@ def test_online_requantized_moe_reload(
         w13_num_shards=2,
         has_bias=False,
         is_act_and_mul=True,
+        activation=MoEActivation.SILU,
         tp_size=1,
         use_mxfp4_w4a4_dsv4=False,
     )
@@ -2291,7 +2335,13 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             {"moe": {"weight": "mxfp4", "activation": None}},
             Mxfp4OnlineLinearMethod,
             Mxfp4OnlineMoEMethod,
-            {},
+            # AITER_MXFP4_BF16 experts compute with MXFP8 activations and reject
+            # a BF16 request; the Triton W4A16 kernel computes in BF16.
+            (
+                {"moe_backend": "aiter_triton_mxfp4_bf16"}
+                if current_platform.is_rocm()
+                else {}
+            ),
             id="mxfp4_null_activation_override",
         ),
         pytest.param(
@@ -2592,14 +2642,10 @@ def test_online_quantization(
     elif current_platform.is_cuda() or current_platform.is_xpu():
         if current_platform.supports_fp8() and not force_marlin:
             assert o_proj.weight.dtype == torch.float8_e4m3fn
-            assert not isinstance(
-                o_proj.quant_method.fp8_linear, MarlinFP8ScaledMMLinearKernel
-            )
+            assert not isinstance(o_proj.quant_method.fp8_linear, MarlinFp8LinearKernel)
         else:
             assert o_proj.weight.dtype == torch.int32
-            assert isinstance(
-                o_proj.quant_method.fp8_linear, MarlinFP8ScaledMMLinearKernel
-            )
+            assert isinstance(o_proj.quant_method.fp8_linear, MarlinFp8LinearKernel)
     elif current_platform.is_rocm():
         assert o_proj.weight.dtype == current_platform.fp8_dtype()
     else:
@@ -3007,36 +3053,62 @@ def test_log_online_quantization(
     ]
 
 
-@pytest.mark.skipif(
-    not (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability_family(100)
-        and has_flashinfer_trtllm_fused_moe()
-    ),
-    reason="nvfp4_per_token needs a Blackwell (SM100) GPU + FlashInfer TRTLLM MoE.",
+@pytest.mark.parametrize(
+    ("moe_backend", "expected_backend"),
+    [
+        pytest.param(
+            "flashinfer_trtllm",
+            "flashinfer_trtllm",
+            id="flashinfer_trtllm",
+            marks=pytest.mark.skipif(
+                not (
+                    current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(100)
+                    and has_flashinfer_trtllm_fused_moe()
+                ),
+                reason="Requires Blackwell (SM100) and FlashInfer TRTLLM MoE.",
+            ),
+        ),
+        pytest.param(
+            "auto",
+            "emulation",
+            id="emulation",
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm emulation test."
+            ),
+        ),
+    ],
 )
-def test_online_nvfp4_per_token_moe(vllm_runner, monkeypatch) -> None:
+def test_online_nvfp4_per_token_moe(
+    vllm_runner, monkeypatch, moe_backend: str, expected_backend: str
+) -> None:
     """Online NVFP4 quantizes the MoE and leaves dense layers unquantized."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     with vllm_runner(
         "ibm-granite/granite-3.0-1b-a400m-base",
         quantization="nvfp4_per_token",
+        kernel_config=KernelConfig(moe_backend=moe_backend),
         enforce_eager=True,
     ) as llm:
 
         def check_model(model):
             layer = model.model.layers[0]
-            assert isinstance(
-                layer.block_sparse_moe.experts._quant_method, Nvfp4OnlineMoEMethod
-            )
+            experts = layer.block_sparse_moe.experts.routed_experts
+            method = experts.quant_method
+            assert isinstance(method, Nvfp4OnlineMoEMethod)
+            assert method.nvfp4_backend.value.lower() == expected_backend
+            assert method.per_token_activation
+            if expected_backend == "emulation":
+                assert experts.w13_weight.dtype == torch.uint8
+                assert experts.w2_weight.dtype == torch.uint8
             assert isinstance(
                 layer.self_attn.o_proj.quant_method, UnquantizedLinearMethod
             )
 
         llm.apply_model(check_model)
         outputs = llm.generate_greedy(["Hello my name is"], max_tokens=4)
-        print(outputs[0][1])
+        assert outputs[0][0]
 
 
 def _check_loaded_ep_experts(model: torch.nn.Module) -> None:
