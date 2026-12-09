@@ -3,6 +3,7 @@
 
 mod convert;
 mod features;
+mod logprobs_arrays;
 mod types;
 mod validate;
 
@@ -30,13 +31,16 @@ use vllm_text::{
 
 use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
+use self::logprobs_arrays::{
+    LogprobsArraysAccumulator, chunk_logprobs_arrays, logprobs_arrays_response,
+};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
     GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
     GenerateResponseStreamChoice, GenerateStreamResponse, MmResponseInfo, PerRequestMetrics,
     PlaceholderRangeInfo,
 };
-pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
+pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams, LogprobsFormat};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, engine_error, server_error, text_request_error};
@@ -96,7 +100,13 @@ pub async fn generate(
         .then(|| extract_mm_response_info(mm_features.as_deref()))
         .flatten();
 
-    let prepared = prepare_generate_request(body, &lora_resolution, request_context, mm_features)?;
+    let prepared = prepare_generate_request(
+        body,
+        &lora_resolution,
+        request_context,
+        mm_features,
+        state.chat.text().model_vocab_size(),
+    )?;
     let request_span = tracing::info_span!(
         "generate",
         request_id = %prepared.request_id,
@@ -162,31 +172,90 @@ pub async fn generate(
         ));
     }
 
-    let collected = future::try_join_all(
-        text_streams.into_iter().map(|text_stream| text_stream.collect_output()),
+    collect_response(
+        text_streams,
+        prepared.request_id,
+        prepared.response_model,
+        created,
+        api_server_options,
+        prepared.options,
+        mm_info,
     )
-    .instrument(request_span.clone())
+    .instrument(request_span)
+    .await
+}
+
+/// Collect the choices of a non-streaming raw generate request into its HTTP
+/// response.
+async fn collect_response(
+    text_streams: Vec<impl TextOutputStream>,
+    request_id: String,
+    response_model: String,
+    created: u64,
+    api_server_options: ApiServerOptions,
+    options: ResponseOptions,
+    mm_info: Option<MmResponseInfo>,
+) -> Result<Response, ApiError> {
+    let collected = future::try_join_all(
+        text_streams.into_iter().map(|text_stream| collect_choice(text_stream, options)),
+    )
     .await
     .map_err(|error| text_request_error("failed to collect raw generate response", error))?;
+    let (collected, arrays): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
+    let arrays = arrays
+        .into_iter()
+        .flatten()
+        .map(LogprobsArraysAccumulator::finish)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::server_error)?;
 
-    // Inside the request span, so the logs it emits carry the request ID.
-    let responses = request_span.in_scope(|| {
-        collected
-            .into_iter()
-            .map(|collected| {
-                collect_generate(
-                    collected,
-                    prepared.request_id.clone(),
-                    prepared.response_model.clone(),
-                    created,
-                    api_server_options,
-                    prepared.options,
-                    mm_info.clone(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()
-    })?;
-    Ok(Json(merge_choice_responses(responses)).into_response())
+    let responses = collected
+        .into_iter()
+        .map(|collected| {
+            collect_generate(
+                collected,
+                request_id.clone(),
+                response_model.clone(),
+                created,
+                api_server_options,
+                options,
+                mm_info.clone(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let response = merge_choice_responses(responses);
+    Ok(match options.arrays_logprobs {
+        None => Json(response).into_response(),
+        Some(_) => logprobs_arrays_response(response, arrays),
+    })
+}
+
+/// Collect one choice, encoding its `arrays` logprobs as they arrive when
+/// requested.
+async fn collect_choice(
+    text_stream: impl TextOutputStream,
+    options: ResponseOptions,
+) -> vllm_text::Result<(CollectedTextOutput, Option<LogprobsArraysAccumulator>)> {
+    // Shared because `collect_output` takes a `'static` stream.
+    let arrays = (options.arrays_logprobs)
+        .map(|k| Arc::new(std::sync::Mutex::new(LogprobsArraysAccumulator::new(k))));
+    let sink = arrays.clone();
+    let collected = text_stream
+        .map_ok(move |mut event| {
+            if let (Some(sink), DecodedTextEvent::TextDelta { sampled, .. }) = (&sink, &mut event) {
+                (sink.lock().expect("arrays accumulator lock"))
+                    .push(sampled.token_ids.len(), sampled.logprobs.take());
+            }
+            event
+        })
+        .collect_output()
+        .await?;
+    let arrays = arrays.map(|arrays| {
+        (Arc::into_inner(arrays).expect("the collected stream is dropped"))
+            .into_inner()
+            .expect("arrays accumulator lock")
+    });
+    Ok((collected, arrays))
 }
 
 impl ChoiceResponse for GenerateResponse {
@@ -245,6 +314,7 @@ async fn generate_chunk_stream(
         prompt_logprob_start: _,
         return_token_ids,
         output_mode,
+        arrays_logprobs,
     }: ResponseOptions,
     mut mm_info: Option<MmResponseInfo>,
     mut y: TryYielder<GenerateStreamResponse, ApiError>,
@@ -319,14 +389,18 @@ async fn generate_chunk_stream(
             continue;
         }
 
-        let logprobs = if include_logprobs && !token_ids.is_empty() {
-            Some(choice_logprobs(
+        let logprobs = match arrays_logprobs {
+            // Every chunk carries arrays, empty ones included.
+            Some(k) => Some(
+                chunk_logprobs_arrays(k, token_ids.len(), logprobs)
+                    .map_err(ApiError::server_error)?,
+            ),
+            None if include_logprobs && !token_ids.is_empty() => Some(choice_logprobs(
                 logprobs.as_ref(),
                 output_mode,
                 default_return_tokens_as_token_ids,
-            )?)
-        } else {
-            None
+            )?),
+            None => None,
         };
 
         // Like Python, the spans and the routed-expert rows cover the whole
@@ -423,6 +497,7 @@ fn collect_generate(
         prompt_logprob_start,
         return_token_ids,
         output_mode,
+        arrays_logprobs,
     }: ResponseOptions,
     mm_info: Option<MmResponseInfo>,
 ) -> Result<GenerateResponse, ApiError> {
@@ -436,7 +511,8 @@ fn collect_generate(
     if let FinishReason::Error(error) = &collected.finish_reason {
         return Err(engine_error(error.as_deref()));
     }
-    let logprobs = if include_logprobs {
+    // The caller renders `arrays` logprobs in place of `content`.
+    let logprobs = if include_logprobs && arrays_logprobs.is_none() {
         // A request that generated nothing, such as one aborted during
         // prefill, has no positions to report.
         let no_positions = DecodedLogprobs {
@@ -599,6 +675,7 @@ fn raw_logprobs_to_generate(logprobs: &DecodedLogprobs) -> Result<GenerateLogPro
 
     Ok(GenerateLogProbs {
         content: Some(content),
+        ..Default::default()
     })
 }
 
@@ -696,9 +773,10 @@ mod tests {
     use vllm_text::tokenizer::UnavailableTokenizer;
     use vllm_text::{DecodedTokenLogprob, TextDecodeOptions};
 
+    use super::logprobs_arrays::tests::{decode_arrays, engine_rows};
     use super::*;
 
-    fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
+    pub(super) fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
         DecodedPositionLogprobs {
             entries: entries
                 .iter()
@@ -1534,5 +1612,298 @@ mod tests {
         assert_eq!(usage["completion_tokens"], 1);
         assert_eq!(usage["total_tokens"], 5);
         assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3);
+    }
+
+    /// One engine step carrying `rows` as raw engine logprobs.
+    fn step(
+        prompt_token_ids: Option<&[u32]>,
+        token_ids: Vec<u32>,
+        rows: Option<&[DecodedPositionLogprobs]>,
+        finish_reason: Option<FinishReason>,
+    ) -> GenerateOutput {
+        let mut output = stream_output(prompt_token_ids, token_ids, finish_reason);
+        output.logprobs = rows.map(|rows| vllm_llm::Logprobs {
+            positions: rows
+                .iter()
+                .map(|row| vllm_llm::PositionLogprobs {
+                    entries: row
+                        .entries
+                        .iter()
+                        .map(|entry| vllm_llm::TokenLogprob {
+                            token_id: entry.token_id,
+                            logprob: entry.logprob,
+                            rank: entry.rank,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        });
+        output
+    }
+
+    /// The body of a non-streaming response with one choice per step list, or
+    /// its status if it is an error.
+    async fn response_body(
+        choices: Vec<Vec<GenerateOutput>>,
+        options: ResponseOptions,
+    ) -> Result<String, axum::http::StatusCode> {
+        let response = collect_response(
+            choices.into_iter().map(text_events).collect(),
+            "arrays-1".to_string(),
+            "model".to_string(),
+            0,
+            ApiServerOptions::default(),
+            options,
+            None,
+        )
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+        if response.status() != axum::http::StatusCode::OK {
+            return Err(response.status());
+        }
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        // Every response carries a Content-Length: set explicitly for the
+        // streamed `arrays` body, from the exact size of a buffered one.
+        let length = (response.headers().get("content-length"))
+            .map(|length| length.to_str().unwrap().parse().unwrap())
+            .or(http_body::Body::size_hint(response.body()).exact());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        assert_eq!(length, Some(body.len() as u64));
+        Ok(String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn arrays_options(k: usize) -> ResponseOptions {
+        ResponseOptions {
+            include_logprobs: true,
+            arrays_logprobs: Some(k),
+            ..Default::default()
+        }
+    }
+
+    /// The JSON of `choices[0].logprobs` built from `arrays` of base64 `.npy`
+    /// strings, the goldens being `np.save` output of the noted arrays.
+    fn arrays_json(sampled: &str, token_ids: &str, logprobs: &str) -> String {
+        format!(
+            r#"{{"content":null,"arrays":{{"sampled":"{sampled}","token_ids":"{token_ids}","logprobs":"{logprobs}"}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn arrays_body_is_exact() {
+        let choices = vec![vec![step(
+            Some(&[11]),
+            vec![7],
+            Some(&[position(&[(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)])]),
+            Some(FinishReason::Length),
+        )]];
+        let body = response_body(choices, arrays_options(2)).await.expect("arrays response");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // [-0.5] <f4, [[3, 9]] <i4, [[-1.0, -2.0]] <f4
+        assert_eq!(
+            json["choices"][0]["logprobs"].to_string(),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAACQAAAA==",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/AAAAwA==",
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn arrays_with_k_zero_and_no_tokens_keep_their_shapes() {
+        // n = 2: one token, and a choice aborted before its first token.
+        let choices = vec![
+            vec![step(
+                Some(&[11]),
+                vec![7],
+                Some(&[position(&[(7, -0.5, 1), (8, -0.9, 2)])]),
+                Some(FinishReason::Length),
+            )],
+            vec![step(Some(&[11]), vec![], None, Some(FinishReason::Abort))],
+        ];
+        let body = response_body(choices, arrays_options(0)).await.expect("arrays response");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let logprobs = |index: usize| json["choices"][index]["logprobs"].to_string();
+        // [-0.5] <f4, zeros((1, 0)) <i4, zeros((1, 0)) <f4
+        assert_eq!(
+            logprobs(0),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+            )
+        );
+        // zeros((0,)) <f4, zeros((0, 0)) <i4, zeros((0, 0)) <f4
+        assert_eq!(
+            logprobs(1),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDApLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn arrays_match_default_render_and_streamed_chunks() {
+        // Greedy rows (sampled token = top-1), so the default `top_logprobs`
+        // and the engine columns 1..=k name the same candidates.
+        let rows: Vec<DecodedPositionLogprobs> = (0..300_u32)
+            .map(|i| {
+                let mut entries = vec![(i, -0.1 - i as f32 * 1e-3, 1)];
+                entries.extend((0..3).map(|j| (i + j * 1000, -0.1 - (i + j) as f32 * 1e-3, j + 1)));
+                position(&entries)
+            })
+            .collect();
+        let steps = || {
+            vec![
+                step(Some(&[11]), (0..100).collect(), Some(&rows[..100]), None),
+                step(None, (100..300).collect(), Some(&rows[100..]), None),
+                // Abort: terminal output with no new tokens or logprobs.
+                step(None, vec![], None, Some(FinishReason::Abort)),
+            ]
+        };
+        let parse = |body: String| serde_json::from_str::<serde_json::Value>(&body).unwrap();
+        let default = parse(
+            response_body(
+                vec![steps()],
+                ResponseOptions {
+                    include_logprobs: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        // Two choices (n = 2), each with its own block.
+        let arrays = parse(response_body(vec![steps(), steps()], arrays_options(3)).await.unwrap());
+
+        let content = default["choices"][0]["logprobs"]["content"].as_array().unwrap();
+        let default_top: Vec<(i32, f32)> = content
+            .iter()
+            .flat_map(|c| c["top_logprobs"].as_array().unwrap())
+            .map(|entry| {
+                (
+                    entry["token_id"].as_i64().unwrap() as i32,
+                    entry["logprob"].as_f64().unwrap() as f32,
+                )
+            })
+            .collect();
+        let choices = arrays["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        let expected = engine_rows(&rows, 3);
+        for choice in choices {
+            let logprobs = &choice["logprobs"];
+            assert!(logprobs["content"].is_null());
+            assert_eq!(choice["token_ids"], default["choices"][0]["token_ids"]);
+            assert_eq!(choice["finish_reason"], "abort");
+            let decoded = decode_arrays(&logprobs["arrays"], 300, 3);
+            assert_eq!(decoded, expected);
+            let arrays_top: Vec<(i32, f32)> =
+                decoded.1.into_iter().zip(decoded.2.into_iter().map(f32::from_bits)).collect();
+            assert_eq!(arrays_top, default_top);
+        }
+
+        // Streamed chunks concatenate to the same arrays.
+        let chunks: Vec<GenerateStreamResponse> = generate_chunk_stream(
+            text_events(steps()),
+            "raw-stream".to_string(),
+            ApiServerOptions::default(),
+            arrays_options(3),
+            None,
+        )
+        .try_collect()
+        .await
+        .expect("collect chunks");
+        let mut streamed = (Vec::new(), Vec::new(), Vec::new());
+        for chunk in &chunks {
+            let choice = serde_json::to_value(&chunk.choices[0]).unwrap();
+            let decoded = decode_arrays(
+                &choice["logprobs"]["arrays"],
+                chunk.choices[0].token_ids.len(),
+                3,
+            );
+            streamed.0.extend(decoded.0);
+            streamed.1.extend(decoded.1);
+            streamed.2.extend(decoded.2);
+        }
+        assert_eq!(streamed, expected);
+        // The abort chunk: zeros((0,)) <f4, zeros((0, 3)) <i4, zeros((0, 3)) <f4
+        let last = serde_json::to_value(&chunks.last().unwrap().choices[0]).unwrap();
+        assert_eq!(last["token_ids"], serde_json::json!([]));
+        assert_eq!(
+            last["logprobs"].to_string(),
+            arrays_json(
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDMpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDMpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
+            )
+        );
+    }
+
+    /// Outputs the layout cannot represent fail the request with a 500.
+    #[tokio::test]
+    async fn arrays_malformed_outputs_fail_the_request() {
+        let row = |id: u32, width: u32| {
+            position(
+                &(0..width)
+                    .map(|slot| (id + slot, -0.25 * slot as f32, slot.max(1)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let last = |token: u32, rows: &[DecodedPositionLogprobs]| {
+            vec![step(
+                Some(&[11]),
+                vec![token],
+                Some(rows),
+                Some(FinishReason::Length),
+            )]
+        };
+        let cases = [
+            (
+                "token id beyond int32",
+                last(
+                    1,
+                    &[position(&[(1, -0.1, 1), (1 << 31, -0.2, 1), (2, -0.3, 2)])],
+                ),
+            ),
+            (
+                "token without payload",
+                vec![
+                    step(Some(&[11]), vec![1], None, None),
+                    step(
+                        None,
+                        vec![2],
+                        Some(&[row(2, 3)]),
+                        Some(FinishReason::Length),
+                    ),
+                ],
+            ),
+            ("row narrower than k + 1", last(1, &[row(1, 2)])),
+            (
+                "empty row",
+                last(1, &[DecodedPositionLogprobs { entries: vec![] }]),
+            ),
+        ];
+        // Only emitted (slots `1..=k`) ids must fit int32; the sampled slot and the
+        // padding are not checked.
+        let wide = position(&[
+            (u32::MAX, -0.1, 1),
+            (1, -0.2, 1),
+            (2, -0.3, 2),
+            (u32::MAX, -1.0, 3),
+        ]);
+        assert!(response_body(vec![last(1, &[wide])], arrays_options(2)).await.is_ok());
+        for (name, steps) in cases {
+            let status = response_body(vec![steps], arrays_options(2)).await.expect_err(name);
+            assert_eq!(
+                status,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "{name}"
+            );
+        }
     }
 }

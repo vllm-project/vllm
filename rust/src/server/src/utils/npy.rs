@@ -18,14 +18,21 @@ pub(crate) fn npy_base64(array: &WireNdArray) -> Result<String, ApiError> {
         Endianness::Big => '>',
         Endianness::Little | Endianness::Native => '<',
     };
-    let code = array.dtype.code();
-    let dims: Vec<_> = array.shape.iter().map(ToString::to_string).collect();
+    let descr = format!("{byte_order}{}", array.dtype.code());
+    let mut npy = npy_header(&descr, &array.shape);
+    npy.extend_from_slice(data);
+    Ok(base64::engine::general_purpose::STANDARD.encode(npy))
+}
+
+/// The `.npy` (format 1.0) bytes that `np.save` writes before the data of a
+/// C-order array. Its length does not depend on the first dimension.
+pub(crate) fn npy_header(descr: &str, shape: &[usize]) -> Vec<u8> {
+    let dims: Vec<_> = shape.iter().map(ToString::to_string).collect();
     let shape = match dims.as_slice() {
         [dim] => format!("({dim},)"),
         dims => format!("({})", dims.join(", ")),
     };
-    let mut header =
-        format!("{{'descr': '{byte_order}{code}', 'fortran_order': False, 'shape': {shape}, }}");
+    let mut header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}");
     // NumPy reserves room to grow the first axis in place.
     if let Some(first) = dims.first() {
         header.push_str(&" ".repeat(21 - first.len()));
@@ -33,12 +40,11 @@ pub(crate) fn npy_base64(array: &WireNdArray) -> Result<String, ApiError> {
     header.push_str(&" ".repeat(64 - (11 + header.len()) % 64));
     header.push('\n');
 
-    let mut npy = Vec::with_capacity(10 + header.len() + data.len());
+    let mut npy = Vec::with_capacity(10 + header.len());
     npy.extend_from_slice(b"\x93NUMPY\x01\x00");
     npy.extend_from_slice(&(header.len() as u16).to_le_bytes());
     npy.extend_from_slice(header.as_bytes());
-    npy.extend_from_slice(data);
-    Ok(base64::engine::general_purpose::STANDARD.encode(npy))
+    npy
 }
 
 #[cfg(test)]

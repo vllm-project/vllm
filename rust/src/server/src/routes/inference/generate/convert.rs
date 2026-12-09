@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_text::{Prompt, TextDecodeOptions, TextRequest};
 
-use super::types::{GenerateOutputMode, GenerateRequest};
+use super::types::{GenerateOutputMode, GenerateRequest, LogprobsFormat};
 use super::validate;
 use crate::error::ApiError;
 use crate::lora::LoraModelResolution;
@@ -44,15 +44,19 @@ pub(super) struct ResponseOptions {
     pub return_token_ids: bool,
     /// The response level.
     pub output_mode: GenerateOutputMode,
+    /// The alternatives per output token `k` when output logprobs are
+    /// `arrays`.
+    pub arrays_logprobs: Option<usize>,
 }
 
 /// Validate and lower one raw generate request into the internal
-/// text-generation format.
+/// text-generation format. `vocab_size` is `k` for `logprobs=-1` arrays.
 pub(super) fn prepare_generate_request(
     request: GenerateRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
     mm_features: Option<MmFeatures>,
+    vocab_size: usize,
 ) -> Result<PreparedRequest, ApiError> {
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request)?;
@@ -74,6 +78,10 @@ pub(super) fn prepare_generate_request(
     let include_prompt_logprobs = request.sampling_params.inner.prompt_logprobs.is_some();
     let prompt_logprob_start = request.sampling_params.inner.prompt_logprob_start.unwrap_or(0);
     let return_token_ids = request.return_token_ids.unwrap_or(false);
+    // `logprobs=-1` scores the whole vocabulary, as the engine sampler does.
+    let arrays_logprobs = (request.sampling_params.num_logprobs())
+        .filter(|_| request.sampling_params.logprobs_format == LogprobsFormat::Arrays)
+        .map(|k| usize::try_from(k).unwrap_or(vocab_size));
     let output_mode = request.output_mode.unwrap_or_default();
     let stop_strings = request.sampling_params.stop.map(StringOrArray::into_vec);
     // The `tokens` level returns no text, so its output is decoded just to
@@ -107,7 +115,8 @@ pub(super) fn prepare_generate_request(
         mm_features,
         sampling_params,
         decode_options,
-        intermediate: stream,
+        // `arrays` encodes each step's logprobs as it arrives.
+        intermediate: stream || arrays_logprobs.is_some(),
         prompt_truncation: None,
         priority: ctx.priority.unwrap_or(request.priority),
         cache_salt: request.cache_salt,
@@ -135,6 +144,7 @@ pub(super) fn prepare_generate_request(
             prompt_logprob_start,
             return_token_ids,
             output_mode,
+            arrays_logprobs,
         },
     })
 }
@@ -183,6 +193,7 @@ mod tests {
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
             None,
+            0,
         )
         .expect("prepare");
 
@@ -228,6 +239,7 @@ mod tests {
                 &served(&["test-model"]),
                 ResolvedRequestContext::default(),
                 None,
+                0,
             )
             .expect("prepare request")
             .text_request
@@ -292,6 +304,7 @@ mod tests {
             &served(&["test-model"]),
             resolve_request_context(&headers, "", None).expect("valid headers"),
             None,
+            0,
         )
         .expect("prepare");
         assert_eq!(prepared.text_request.priority, -5);
@@ -311,6 +324,7 @@ mod tests {
             &served(&["test-model"]),
             ResolvedRequestContext::default(),
             None,
+            0,
         )
         .expect("prepare request");
 
@@ -344,6 +358,7 @@ mod tests {
                 &served(&["test-model"]),
                 ResolvedRequestContext::default(),
                 None,
+                0,
             )
             .expect("prepare request");
             assert_eq!(
@@ -369,6 +384,7 @@ mod tests {
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
             None,
+            0,
         )
         .expect("prepare");
 
@@ -415,6 +431,7 @@ mod tests {
                 &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
                 ResolvedRequestContext::default(),
                 None,
+                0,
             )
             .expect("prepare");
 
@@ -447,6 +464,7 @@ mod tests {
             &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
             ResolvedRequestContext::default(),
             None,
+            0,
         )
         .expect("prepare");
 

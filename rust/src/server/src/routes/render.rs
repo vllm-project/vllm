@@ -25,7 +25,7 @@ use crate::render::{RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
 use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
-    GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
+    GenerateRequest, GenerateSamplingParams, LogprobsFormat, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
 };
 use crate::routes::openai::responses::prepare_responses_request;
@@ -148,6 +148,7 @@ fn lower_render_request(
             detokenize: None,
             skip_special_tokens: text_request.decode_options.skip_special_tokens,
             trace_decode_token_ids: None,
+            logprobs_format: LogprobsFormat::Objects,
             inner: text_request.sampling_params,
         },
         stream,

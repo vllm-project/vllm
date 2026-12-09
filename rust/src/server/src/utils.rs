@@ -25,7 +25,7 @@ use vllm_chat::{ChatContent, ChatContentPart};
 use crate::error::{ApiError, bail_invalid_request};
 
 mod npy;
-pub(crate) use npy::npy_base64;
+pub(crate) use npy::{npy_base64, npy_header};
 
 /// The header line Claude Code puts at the start of system text.
 const BILLING_HEADER: &str = "x-anthropic-billing-header:";

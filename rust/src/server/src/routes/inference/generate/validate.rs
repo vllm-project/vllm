@@ -3,7 +3,7 @@
 
 use vllm_llm::LlmInfo;
 
-use super::types::{GenerateOutputMode, GenerateRequest};
+use super::types::{GenerateOutputMode, GenerateRequest, LogprobsFormat};
 use crate::error::{ApiError, bail_invalid_request};
 
 /// Validate raw token-generate protocol invariants and reject unimplemented
@@ -20,6 +20,28 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
             param = "output_mode",
             "output_mode='text' requires sampling_params.detokenize to be true"
         );
+    }
+
+    let params = &request.sampling_params;
+    if params.logprobs_format == LogprobsFormat::Arrays {
+        if request.output_mode.unwrap_or_default() != GenerateOutputMode::Tokens {
+            bail_invalid_request!(
+                param = "logprobs_format",
+                "logprobs_format='arrays' requires output_mode='tokens'"
+            );
+        }
+        if params.num_logprobs().is_none() {
+            bail_invalid_request!(
+                param = "logprobs_format",
+                "logprobs_format='arrays' requires sampling_params.logprobs or logprob_token_ids"
+            );
+        }
+        if params.inner.prompt_logprobs.is_some() {
+            bail_invalid_request!(
+                param = "logprobs_format",
+                "logprobs_format='arrays' is not supported with sampling_params.prompt_logprobs"
+            );
+        }
     }
 
     if request.token_ids.is_empty() {
@@ -170,6 +192,56 @@ mod tests {
                 validate_request(&request).is_ok(),
                 accepted,
                 "{trace_decode_token_ids}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_request_arrays_logprobs_format() {
+        const NO_LOGPROBS: &str =
+            "logprobs_format='arrays' requires sampling_params.logprobs or logprob_token_ids";
+        const PROMPT: &str =
+            "logprobs_format='arrays' is not supported with sampling_params.prompt_logprobs";
+        for (output_mode, sampling_params, expected) in [
+            ("tokens", json!({"logprobs": 0}), None),
+            ("tokens", json!({"logprobs": -1}), None),
+            ("tokens", json!({"logprob_token_ids": [7, 8]}), None),
+            (
+                "text",
+                json!({"prompt_logprobs": 1}),
+                Some("logprobs_format='arrays' requires output_mode='tokens'"),
+            ),
+            ("tokens", json!({"prompt_logprobs": 1}), Some(NO_LOGPROBS)),
+            (
+                "tokens",
+                json!({"logprob_token_ids": []}),
+                Some(NO_LOGPROBS),
+            ),
+            (
+                "tokens",
+                json!({"logprobs": 5, "prompt_logprobs": 1}),
+                Some(PROMPT),
+            ),
+        ] {
+            let mut sampling_params = sampling_params;
+            sampling_params["logprobs_format"] = json!("arrays");
+            let request: GenerateRequest = serde_json::from_value(json!({
+                "token_ids": [11, 22],
+                "stream": true,
+                "output_mode": output_mode,
+                "sampling_params": sampling_params
+            }))
+            .expect("parse request");
+            let result = validate_request(&request).map_err(|error| {
+                assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
+                let error = error.to_error_response().error;
+                assert_eq!(error.param.as_deref(), Some("logprobs_format"));
+                error.message
+            });
+            assert_eq!(
+                result.err().as_deref(),
+                expected,
+                "{output_mode} {sampling_params}"
             );
         }
     }

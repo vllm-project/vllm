@@ -48,9 +48,41 @@ pub struct GenerateSamplingParams {
     /// Decode token IDs to replay instead of sampling, gated by
     /// `--enable-trace-replay` in Python. Not supported.
     pub trace_decode_token_ids: Option<Vec<u32>>,
+    /// How output logprobs are returned; frontend-only.
+    #[serde(default, skip_serializing_if = "LogprobsFormat::is_objects")]
+    pub logprobs_format: LogprobsFormat,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,
+}
+
+impl GenerateSamplingParams {
+    /// Sample logprobs per output token, as Python's `num_logprobs`:
+    /// `logprobs`, else the length of a non-empty `logprob_token_ids`.
+    pub(super) fn num_logprobs(&self) -> Option<i32> {
+        self.inner.logprobs.or_else(|| {
+            (self.inner.logprob_token_ids.as_ref())
+                .filter(|ids| !ids.is_empty())
+                .map(|ids| ids.len() as i32)
+        })
+    }
+}
+
+/// Response encoding of output (sample) logprobs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogprobsFormat {
+    /// Per-token logprob objects.
+    #[default]
+    Objects,
+    /// Base64 `.npy` arrays: `sampled`, then `token_ids` and `logprobs`.
+    Arrays,
+}
+
+impl LogprobsFormat {
+    fn is_objects(&self) -> bool {
+        *self == Self::Objects
+    }
 }
 
 /// vLLM-compatible request type for the token-in/token-out generate API.
@@ -224,9 +256,25 @@ pub struct PlaceholderRangeInfo {
 
 /// Mirrors the Python vLLM `GenerateLogProbs` class: output logprobs for one
 /// choice, carrying integer token ids rather than the OpenAI string token.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub(super) struct GenerateLogProbs {
     pub content: Option<Vec<GenerateLogProbsContent>>,
+    /// Set instead of `content` for `logprobs_format='arrays'`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrays: Option<LogprobsArrays>,
+}
+
+/// Mirrors Python's `logprobs.arrays` block: each value is a base64 `.npy`
+/// array, as `np.save` writes it. In a non-streaming response they hold
+/// placeholders that `logprobs_arrays_response` replaces with the encoded arrays.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct LogprobsArrays {
+    /// `<f4 [N]`: the sampled token's logprob (engine column 0).
+    pub sampled: String,
+    /// `<i4 [N, k]`: the alternatives (engine columns `1..=k`).
+    pub token_ids: String,
+    /// `<f4 [N, k]`: their raw engine logprobs.
+    pub logprobs: String,
 }
 
 /// Mirrors the Python vLLM `GenerateLogProbsContent` class: the sampled token
