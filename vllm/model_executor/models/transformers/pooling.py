@@ -22,11 +22,9 @@ import torch
 import torch.nn as nn
 from transformers import AutoModelForSequenceClassification
 
-from vllm.config.utils import getattr_iter
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.models.interfaces import SupportsCrossEncoding
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
-from vllm.model_executor.models.utils import WeightsMapper
 
 from .base import Base
 
@@ -93,29 +91,28 @@ class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Ba
                 break
 
         # Unlike `lm_head`, `classifier` is not always `nn.Linear`.
-        self.classifier = getattr_iter(seq_cls_model, ["classifier", "score"], None)
-        if self.classifier is None:
+        for name in ("classifier", "score"):
+            if (classifier := getattr(seq_cls_model, name, None)) is not None:
+                break
+        else:
             raise ValueError(
                 "Could not find `classifier` or `score` layer in the "
                 "`AutoModelForSequenceClassification` instance."
             )
-        self.init_parameters(self.classifier, dtype=self.model_config.head_dtype)
-        # Load a head that Transformers calls `score` into `classifier`
-        if getattr(seq_cls_model, "classifier", None) is None:
-            score_mapper = WeightsMapper(orig_to_new_prefix={"score.": "classifier."})
-            self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | score_mapper
+        setattr(self, name, classifier)
+        self.init_parameters(classifier, dtype=self.model_config.head_dtype)
 
         # `nn.Linear` heads need no reshape. For other heads, order
         # `ClassifierWithReshape` ahead of the classifier's own class so that
         # its `super().forward(...)` reaches the original implementation.
-        if not isinstance(self.classifier, nn.Linear):
-            self.classifier.__class__ = type(
+        if not isinstance(classifier, nn.Linear):
+            classifier.__class__ = type(
                 "ClassifierWithReshape",
-                (ClassifierWithReshape, type(self.classifier)),
+                (ClassifierWithReshape, type(classifier)),
                 {},
             )
 
         self.pooler = DispatchPooler.for_seq_cls(
             pooler_config,
-            classifier=self.classifier,
+            classifier=classifier,
         )
