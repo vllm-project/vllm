@@ -971,6 +971,11 @@ class AsyncLLM(EngineClient):
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
+            except asyncio.CancelledError:
+                # Shutdown can cancel this task before it reads the client's
+                # EngineDeadError; fail in-flight requests so they don't hang.
+                output_processor.propagate_error(EngineDeadError())
+                raise
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
                     logger.exception("AsyncLLM output_handler failed.")
@@ -1353,8 +1358,10 @@ class AsyncLLM(EngineClient):
 
         return fully_awake
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        refusal = await self.engine_core.checkpoint_prepare_async(mode)
+    async def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.
             await self.renderer.clear_mm_cache_async()

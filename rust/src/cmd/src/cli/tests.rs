@@ -415,6 +415,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        video_pruning_rate: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
@@ -3674,6 +3675,34 @@ fn media_settings_fail_startup_unless_rust_matches_them() {
     }
 }
 
+/// With a positive video pruning rate the engine prunes video tokens that the
+/// Rust frontend's multimodal processors still expand, so it fails startup on
+/// both paths. A rate of 0 is Python's "off", which is what the Rust frontend
+/// does.
+#[test]
+fn video_pruning_rate_fails_startup_unless_off() {
+    let serve = |flags: &[&str]| {
+        Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(flags))
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    for rate in ["0", "0.0"] {
+        serve(&["--video-pruning-rate", rate]).unwrap_or_else(|error| panic!("{rate}: {error}"));
+    }
+    let error = serve(&["--video-pruning-rate", "0.5"]).unwrap_err();
+    assert!(error.contains("--video-pruning-rate"), "{error}");
+
+    let json = |rate: f64| {
+        read_args_json(&format!(
+            r#"{{"model_tag":"Qwen/Qwen3-0.6B","video_pruning_rate":{rate:?}}}"#
+        ))
+        .map(drop)
+    };
+    json(0.0).unwrap();
+    expect!["--video-pruning-rate: only values up to 0 are implemented in Rust frontend, not 0.5"]
+        .assert_eq(&json(0.5).unwrap_err());
+}
+
 #[test]
 fn frontend_args_json_rejects_malformed_json() {
     let error = Cli::try_parse_from([
@@ -4320,6 +4349,7 @@ fn serve_args_accept_handshake_aliases() {
                         mm_processor_cache_gb: 4.0,
                         mm_shm_cache_max_object_size_mb: 128,
                         mm_processor_kwargs: {},
+                        video_pruning_rate: None,
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
