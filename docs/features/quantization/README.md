@@ -54,6 +54,10 @@ Explicit activation overrides and backend choices take precedence. For example,
 emulation, and `--quantization-config '{"linear":{"activation":"mxfp4"}}'`
 requests MXFP4 activations. The kernel class is `Rdna4Mxfp4LinearKernel`.
 
+## Input-Weighted MoE Models
+
+Marlin supports non-LoRA input-weighted top-1 routing, such as Llama 4, with AWQ and NVFP4 MoE checkpoints. Select it with `--moe-backend marlin`; NVFP4 uses the weight-only [activation fallback](#activation-quantization-fallbacks).
+
 ## Hadamard Input Transforms (QuIP)
 
 Compressed-tensors NVFP4 checkpoints with a QuIP-style Hadamard input transform (`transform_config` with `type: hadamard` and `head_dim` of 16, 32, 64, or 128) run on the Humming backend by default on compute capability 10.0 and newer. The Hadamard is fused with input quantization, and the activation dtype declared by the checkpoint is used, with no fallback to 16-bit activations.
