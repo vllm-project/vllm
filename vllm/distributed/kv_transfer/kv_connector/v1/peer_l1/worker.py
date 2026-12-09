@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.simple_kv_offload.cuda_mem_ops import _resolve_max_batch_descriptors
 
 from .async_load import AsyncReceives
+from .config import PeerL1Config
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
 from .native import CREDENTIAL_BYTES, CleanupQueue
 from .ranges import (
@@ -36,7 +37,6 @@ from .ranges import (
     cache_geometry,
     expand_geometry,
 )
-from .registry import PeerL1Config
 from .session import Grant, release_grant
 from .stats import PeerL1Stats
 

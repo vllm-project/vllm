@@ -14,10 +14,10 @@ import torch
 from vllm.logger import init_logger
 
 from .async_load import AsyncRead
+from .config import PeerL1Config
 from .data import PeerMemory
 from .native import fetch_descriptor
 from .ranges import ByteRanges, RangePlan
-from .registry import PeerL1Config
 from .stats import ReadFailure
 from .transport import (
     PeerReadTransport,

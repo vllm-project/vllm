@@ -46,6 +46,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
+from .config import MIN_GAIN_BLOCKS, PeerL1Config
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
 from .decode import DecodeCacheOrder
 from .lookup import ExternalKVCacheLookup
@@ -61,10 +62,8 @@ from .native import (
 )
 from .registry import (
     MANIFEST_VERSION,
-    MIN_GAIN_BLOCKS,
     CandidateReplicas,
     Manifest,
-    PeerL1Config,
     Resolver,
 )
 from .session import (

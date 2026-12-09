@@ -36,8 +36,8 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from .config import PeerL1Config, rebuild_sliding_window_enabled
 from .data import PeerHandshake, PeerMetadata
-from .registry import PeerL1Config, rebuild_sliding_window_enabled
 from .scheduler import PeerScheduler
 from .stats import PeerL1PromMetrics, PeerL1Stats
 from .worker import PeerWorker

@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import (
     rdma,
     transport,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
     CopyJob,
     PeerMemory,
@@ -34,7 +35,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import NativeOw
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
     ByteRanges,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
     make_peer_key,

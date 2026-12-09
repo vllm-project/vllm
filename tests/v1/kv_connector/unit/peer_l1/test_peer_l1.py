@@ -71,6 +71,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import scheduler as po
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.async_load import (
     AsyncReceives,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
     PeerL1Connector,
     supported_groups,
@@ -104,7 +105,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
     Manifest,
-    PeerL1Config,
     Resolver,
     compatible,
 )
@@ -1631,9 +1631,7 @@ def test_resolver_replaces_epoch_without_releasing_the_new_owner_grant(
     now = [0.0]
     monkeypatch.setattr(registry, "monotonic", lambda: now[0])
     resolver = registry.Resolver(
-        registry.PeerL1Config(
-            instance_id="reader", seeds=(member.endpoint,), credential=auth
-        ),
+        PeerL1Config(instance_id="reader", seeds=(member.endpoint,), credential=auth),
         replace(member, instance_id="reader"),
     )
     try:

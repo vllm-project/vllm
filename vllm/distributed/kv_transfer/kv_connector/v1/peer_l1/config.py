@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Configure peer sharing."""
+
+import hashlib
+import ipaddress
+import math
+import os
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+from .data import PeerRole
+from .native import IPC_LEASE_MS
+from .transport import transport_loader
+
+# Bound inactivity after the first RDMA post.
+_DEFAULT_READ_TIMEOUT_S = 1.0
+RDMA_LEASE_MS = 30000
+MIN_GAIN_BLOCKS = 4
+
+# Leave room above the configured base for per-rank port pairs.
+_MAX_BASE_PORT = 65000
+# Reserve the next TCP port for subscriptions.
+_MAX_CONTROL_PORT = 65535
+_MAX_SEEDS = 128
+
+
+def rebuild_sliding_window_enabled(options: dict[str, Any]) -> bool:
+    enabled = options.get("rebuild_sliding_window", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("rebuild_sliding_window must be a JSON boolean.")
+    return enabled
+
+
+@dataclass(frozen=True)
+class PeerL1Config:
+    """An empty instance ID selects IPC within the local DP group."""
+
+    instance_id: str = ""
+    kv_compatibility_id: str = ""
+    host: str = ""
+    port: int = 0
+    seeds: tuple[str, ...] = ()
+    credential: bytes = field(default=b"", repr=False)
+    role: PeerRole = "full"
+    rdma_transport: str | None = None
+    protected_cap_blocks: int | None = None
+    timeout_s: float = _DEFAULT_READ_TIMEOUT_S
+
+    @property
+    def lease_ms(self) -> int:
+        return RDMA_LEASE_MS if self.instance_id else IPC_LEASE_MS
+
+    @classmethod
+    def from_options(cls, options: dict[str, Any]) -> "PeerL1Config":
+        allowed = {
+            "role",
+            "instance_id",
+            "kv_compatibility_id",
+            "control_host",
+            "control_port",
+            "peer_seeds",
+            "shared_secret_env",
+            "rdma_transport",
+            "protected_cap_blocks",
+            "read_timeout_s",
+            "rebuild_sliding_window",
+        }
+        unknown = options.keys() - allowed
+        if unknown:
+            raise ValueError(
+                "PeerL1Connector does not support the following options: "
+                f"{', '.join(sorted(unknown))}."
+            )
+        rebuild_sliding_window_enabled(options)
+        secret = ""
+        secret_env = str(options.get("shared_secret_env", ""))
+        if secret_env:
+            secret = os.environ.get(secret_env, "")
+            if not secret:
+                raise ValueError(
+                    "shared_secret_env must name an environment variable with a "
+                    "nonempty value."
+                )
+        if options.get("control_host") and not secret_env:
+            raise ValueError("control_host requires shared_secret_env.")
+        result = cls(
+            instance_id=str(options.get("instance_id", "")),
+            kv_compatibility_id=str(options.get("kv_compatibility_id", "")),
+            host=str(options.get("control_host", "")),
+            port=int(options.get("control_port", 0)),
+            seeds=tuple(options.get("peer_seeds", ())),
+            credential=hashlib.sha256(secret.encode()).digest() if secret else b"",
+            role=cast(PeerRole, str(options.get("role", "full"))),
+            rdma_transport=options.get("rdma_transport"),
+            protected_cap_blocks=(
+                int(options["protected_cap_blocks"])
+                if "protected_cap_blocks" in options
+                else None
+            ),
+            timeout_s=float(options.get("read_timeout_s", _DEFAULT_READ_TIMEOUT_S)),
+        )
+        if result.role not in ("full", "decode"):
+            raise ValueError("role must be full or decode.")
+        if result.protected_cap_blocks is not None and result.protected_cap_blocks < 0:
+            raise ValueError("protected_cap_blocks must be nonnegative.")
+        if not math.isfinite(result.timeout_s) or result.timeout_s <= 0:
+            raise ValueError("read_timeout_s must be finite and positive.")
+        if result.rdma_transport is not None:
+            transport_loader(result.rdma_transport)
+        configured = (
+            result.instance_id
+            or result.kv_compatibility_id
+            or result.host
+            or result.port
+            or result.seeds
+        )
+        if configured:
+            if not (
+                result.instance_id
+                and result.kv_compatibility_id
+                and result.host
+                and 0 < result.port < _MAX_BASE_PORT
+            ):
+                raise ValueError(
+                    "PeerL1Connector requires instance_id, kv_compatibility_id, "
+                    f"control_host and a control_port from 1 to {_MAX_BASE_PORT - 1} "
+                    "for cross-instance sharing."
+                )
+            if ipaddress.ip_address(result.host).is_unspecified:
+                raise ValueError(
+                    "control_host must be a numeric IP address reachable by peers."
+                )
+            if len(result.seeds) > _MAX_SEEDS or not all(
+                isinstance(seed, str) and seed.startswith("tcp://")
+                for seed in result.seeds
+            ):
+                raise ValueError("peer_seeds must contain at most 128 TCP endpoints.")
+        return result
+
+    def endpoint(self, rank: int) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        port = self.port + 2 * rank
+        if not 0 < port < _MAX_CONTROL_PORT:
+            raise ValueError(
+                "control_port must leave room for each rank's control and "
+                "subscription ports."
+            )
+        return f"tcp://{host}:{port}"
