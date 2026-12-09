@@ -55,6 +55,7 @@ from vllm.models.muse_spark.amd.mono.decoder import (
     kv_cache_refusal,
     layer_refusals,
     mono_rows,
+    ring1_shared,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.muse_spark import MuseSparkTextConfig
@@ -320,12 +321,93 @@ def test_requests_option_selects_the_steps_and_builds(
     assert built_buckets(rows) == buckets
 
 
+def _ring1_config(extra, placement="hot"):
+    replicas = SimpleNamespace(placement=placement)
+    return SimpleNamespace(
+        additional_config=extra,
+        parallel_config=SimpleNamespace(expert_replica_config=replicas),
+    )
+
+
 @pytest.mark.parametrize("value", [1, "true", None])
 def test_ring1_option_takes_a_bool(value) -> None:
-    config = SimpleNamespace(additional_config={"monokernel_ep_ring1": value})
     with pytest.raises(ValueError, match="monokernel_ep_ring1"):
-        ring1_option(config)
-    assert ring1_option(SimpleNamespace(additional_config={})) is False
+        ring1_option(_ring1_config({"monokernel_ep_ring1": value}))
+
+
+@pytest.mark.parametrize(
+    ("extra", "placement", "want"),
+    [
+        ({}, "hot", False),
+        ({}, "ring1", True),
+        ({"monokernel_ep_ring1": True}, "hot", True),
+        ({"monokernel_ep_ring1": True}, "ring1", True),
+        ({"monokernel_ep_ring1": False}, "hot", False),
+        ({"monokernel_ep_ring1": False}, "ring1", False),
+    ],
+)
+def test_ring1_option_follows_the_ring1_placement_unless_set(
+    extra, placement, want
+) -> None:
+    assert ring1_option(_ring1_config(extra, placement)) is want
+
+
+@dataclasses.dataclass
+class _ExpertWeights:
+    w13: torch.Tensor
+    w2: torch.Tensor
+    w13s: torch.Tensor
+    w2s: torch.Tensor
+    ring1: tuple[torch.Tensor, ...] | None = None
+
+
+def _ring1_layers(shapes, ring1=True, own_first=True):
+    """Fake kernel layers whose expert tensors are the first (or, own_first
+    False, second) halves of `[local + local]` storages holding a known copy."""
+    weights, layers, copies = {}, {}, {}
+    for i in (FIRST_LAYER, LAST_LAYER):
+        storages, own, copy = [], [], []
+        for n, shape in enumerate(shapes):
+            st = torch.arange(2 * shape[0] * shape[1], dtype=torch.uint8).view(
+                2 * shape[0], shape[1]
+            ) + (i + n)
+            half = st[: shape[0]] if own_first else st[shape[0] :]
+            storages.append(st)
+            own.append(half)
+            copy.append(st[shape[0] :].clone())
+        w13, w2, w13s, w2s = own
+        weights[i] = _ExpertWeights(w13, w2, w13s, w2s)
+        rep = SimpleNamespace(ring1=ring1, storages=tuple(storages))
+        layers[i] = SimpleNamespace(feed_forward=SimpleNamespace(expert_replicas=rep))
+        copies[i] = copy
+    return layers, weights, copies
+
+
+def test_ring1_shared_views_the_ring1_placement_copies() -> None:
+    """The kernels' ring1 copies are the second halves of the placement's
+    storages, viewed (no copy) in the own tensors' shapes and order."""
+    shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]  # w13, w2, w13 scales, w2 scales
+    layers, weights, copies = _ring1_layers(shapes)
+    out = ring1_shared(layers, weights)
+    assert out is not None and out.keys() == weights.keys()
+    for i, lw in out.items():
+        assert lw.ring1 is not None
+        w13, w13s, w2, w2s = lw.ring1
+        st = layers[i].feed_forward.expert_replicas.storages
+        for got, want, storage in zip((w13, w2, w13s, w2s), copies[i], st, strict=True):
+            assert torch.equal(got, want)
+            assert got.untyped_storage().data_ptr() == storage.data_ptr()
+
+
+@pytest.mark.parametrize("case", ["hot", "not_first_half"])
+def test_ring1_shared_refuses_other_storages(case) -> None:
+    """Without the ring1 placement, or where the kernels' tensors are not the
+    storages' first halves, the kernels receive their own copies."""
+    shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]
+    layers, weights, _ = _ring1_layers(
+        shapes, ring1=case != "hot", own_first=case != "not_first_half"
+    )
+    assert ring1_shared(layers, weights) is None
 
 
 @pytest.mark.parametrize(
@@ -948,6 +1030,7 @@ def _run_mono(
     mode=CUDAGraphMode.NONE,
     ring1_group=None,
     inspect_mono=None,
+    ring1_exchange=True,
 ):
     """The step with the monokernel attached, on the stock launches;
     `inspect_mono(mono, launches)` runs before it is detached."""
@@ -966,6 +1049,7 @@ def _run_mono(
             tiny.layers, 4096, _AttnFrag.VLLM_MAX_KEYS
         ),
         ring1_group=ring1_group,
+        ring1_exchange=ring1_exchange,
     )
     try:
         out = step.run(tiny, mode)
@@ -1222,6 +1306,37 @@ def test_register_top8_matches_the_reference_top8(case) -> None:
     want_weights = picked / (picked.sum(dim=1, keepdim=True) + k3.ROUTE_EPS)
     assert torch.equal(ids, want_ids.to(torch.int32))
     torch.testing.assert_close(weights, want_weights)
+
+
+def test_ep_ring1_off_where_the_placement_copies_cannot_be_viewed(
+    tiny_model,
+) -> None:
+    """Ring1 turned on by the ring1 expert placement alone: where the regular
+    path's copies cannot be viewed (here it has none), the kernels run without
+    ring1 rather than receive a second set of experts."""
+    from vllm.distributed import get_tp_group
+
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST], seed=11)
+    stock = step.run(tiny_model)
+
+    def check(mono, launches) -> None:
+        assert mono.ring1_group is None
+        assert all(lw.ring1 is None for lw in mono.weights.values())
+        # No K3 build places experts on copies it does not have.
+        k3 = [b for b in mono.buckets.values() if hasattr(b, "ring1")]
+        assert k3 and not any(b.ring1 for b in k3)
+
+    _, mono = _run_mono(
+        tiny_model,
+        step,
+        0,
+        mono_rows(2, None),
+        ring1_group=get_tp_group(),
+        ring1_exchange=False,
+        inspect_mono=check,
+    )
+    _assert_same_step(stock, mono)
 
 
 def test_ep_ring1_k3_reads_the_received_expert_copies(tiny_model) -> None:

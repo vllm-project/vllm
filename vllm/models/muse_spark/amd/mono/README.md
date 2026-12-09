@@ -29,7 +29,10 @@ cover run vLLM's stock path.
   about 48 GiB a rank, so the KV cache shrinks by as much). Each K3 launch then
   computes one placement from the step's routing, identical on every rank:
   rank r runs the highest-indexed used experts of rank r + 1 that minimize the
-  largest per-rank expert count. A weight refresh re-sends the copies.
+  largest per-rank expert count. A weight refresh re-sends the copies. With
+  `--expert-replica-config '{"placement": "ring1"}'` the regular path already
+  holds those copies: the kernels view them (no extra memory) and the option
+  defaults to on.
 
 ## Launches (layer i, 1 <= i <= 60)
 
