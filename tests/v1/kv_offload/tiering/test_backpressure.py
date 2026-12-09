@@ -297,7 +297,9 @@ class TestBackpressure:
         )
 
     def _simulate_on_schedule_end(self):
-        ctx = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+        ctx = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
         self.manager.on_schedule_end(ctx)
 
     def _backdate_held_jobs(self, age_s: float):

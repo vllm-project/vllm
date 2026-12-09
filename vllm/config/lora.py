@@ -15,12 +15,17 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, ParallelConfig
     from vllm.config.cache import CacheConfig
+    from vllm.config.compilation import CompilationConfig
+    from vllm.config.scheduler import SchedulerConfig
+    from vllm.config.speculative import SpeculativeConfig
     from vllm.sampling_params import SamplingParams
 else:
     ModelConfig = Any
+    ParallelConfig = Any
     CacheConfig = Any
+    CompilationConfig = Any
 
 logger = init_logger(__name__)
 
@@ -178,6 +183,27 @@ class LoRAConfig:
             )
         return self
 
+    def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
+        if parallel_config.enable_eplb:
+            raise ValueError(
+                "EPLB is not supported with LoRA: redundant experts are not "
+                "supported, and LoRA weights are not moved during expert "
+                "rebalancing. Disable --enable-eplb or --enable-lora."
+            )
+
+        if not parallel_config.enable_batch_sharded_sampling:
+            return
+        lm_head_enabled = (
+            any("lm_head" in name for name in self.target_modules)
+            if self.target_modules is not None
+            else self.enable_embedding_modules
+        )
+        if lm_head_enabled:
+            raise ValueError(
+                "`--enable-batch-sharded-sampling` is incompatible with lm_head LoRA "
+                "because it skips the TP logits gather required by the LoRA delta."
+            )
+
     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
         """Reject MegaMoE backends, which do not support LoRA."""
         moe_backend = kernel_config.moe_backend
@@ -185,6 +211,35 @@ class LoRAConfig:
             raise ValueError(
                 f"LoRA is not supported with moe_backend={moe_backend!r}. "
                 "Disable LoRA or select a MoE backend that supports LoRA."
+            )
+
+    def verify_with_compilation_config(
+        self, compilation_config: CompilationConfig
+    ) -> None:
+        if self.enable_tower_connector_lora and compilation_config.cudagraph_mm_encoder:
+            raise ValueError(
+                "`enable_tower_connector_lora` is incompatible with "
+                "`cudagraph_mm_encoder=True`. Please disable one of them."
+            )
+
+    def verify_with_speculative_config(
+        self,
+        speculative_config: "SpeculativeConfig",
+        scheduler_config: "SchedulerConfig",
+    ) -> None:
+        if scheduler_config.max_num_batched_tokens < (
+            scheduler_config.max_num_seqs
+            * (speculative_config.num_speculative_tokens + 1)
+        ):
+            raise ValueError(
+                "Consider increasing max_num_batched_tokens or "
+                "decreasing num_speculative_tokens"
+            )
+        if speculative_config.enable_adaptive_verification:
+            # The per-token LoRA mapping is built from CPU placeholder boundaries,
+            # while the trimmed batch's true boundaries are decided on the GPU.
+            raise ValueError(
+                "Adaptive verification is not currently compatible with LoRA"
             )
 
     def verify_with_model_config(self, model_config: ModelConfig):
