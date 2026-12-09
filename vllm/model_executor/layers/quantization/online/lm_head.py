@@ -307,15 +307,15 @@ def _quantize_copy(
                 quant_method=_LM_HEAD_METHODS[quantization](),
             )
     except ValueError as err:
-        if _has_per_quant_overrides():
-            # A matching linear_backend_per_quant entry takes precedence over
-            # the drafter's backend, so naming speculative_config alone would
-            # point at an option that cannot fix it.
+        if (entry := _per_quant_override(quantization)) is not None:
+            # The entry takes precedence over the drafter's backend, so naming
+            # speculative_config would point at an option that cannot fix it.
+            key, backend = entry
             raise ValueError(
-                f"no linear kernel can run the {quantization} draft lm_head "
-                f"copy: {err}\nA matching kernel_config.linear_backend_per_quant "
-                "entry takes precedence over speculative_config.linear_backend "
-                "for this copy. Remove it or set speculative_config.linear_backend."
+                f"linear backend {backend!r} from linear_backend_per_quant"
+                f"[{key!r}] cannot build the {quantization} draft lm_head copy: "
+                f"{err}\nThat entry takes precedence over "
+                "speculative_config.linear_backend. Change or remove it."
             ) from err
         backend = linear_backend or _global_linear_backend()
         if backend == "auto":
@@ -346,11 +346,20 @@ def _global_linear_backend() -> str:
     return "auto" if config is None else config.kernel_config.linear_backend
 
 
-def _has_per_quant_overrides() -> bool:
+# The linear_backend_per_quant key each copy's kernel selection reads.
+_PER_QUANT_KEYS = {"fp8": "fp8_w8a8", "nvfp4": "nvfp4_w4a16"}
+
+
+def _per_quant_override(quantization: str) -> tuple[str, str] | None:
     from vllm.config import get_current_vllm_config_or_none
 
-    config = get_current_vllm_config_or_none()
-    return bool(config is not None and config.kernel_config.linear_backend_per_quant)
+    if (config := get_current_vllm_config_or_none()) is None:
+        return None
+    overrides = config.kernel_config.linear_backend_per_quant
+    key = _PER_QUANT_KEYS[quantization]
+    if overrides and (backend := overrides.get(key)):
+        return key, backend
+    return None
 
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no

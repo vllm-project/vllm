@@ -493,7 +493,10 @@ def test_mtp_draft_lm_head_quantization(
 
 
 @single_gpu_only
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="b12x is CUDA-only")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.supports_fp8()),
+    reason="b12x is CUDA-only and the baseline needs per-token FP8",
+)
 def test_mtp_fp8_draft_lm_head_with_forced_linear_backend(
     sampling_config: SamplingParams,
     vllm_runner,

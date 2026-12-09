@@ -143,9 +143,9 @@ def test_draft_attn_builders_get_overrides_and_keep_resolved_cache_state():
     assert cfg.cache_config.cache_dtype == "nvfp4"
 
 
-def test_kernel_overrides_leave_attention_and_kv_cache_to_the_drafter():
+def test_kernel_overrides_leave_attention_kv_cache_and_moe_to_the_drafter():
     """DFlash and Gemma4 pick their own attention backend and KV cache dtype,
-    so they take only the kernel_config overrides."""
+    and are dense, so they take only the linear_backend override."""
     cfg = _VllmConfig(
         attention_config=_AttentionConfig(backend="FLASHINFER"),
         kernel_config=_KernelConfig(),
@@ -159,7 +159,7 @@ def test_kernel_overrides_leave_attention_and_kv_cache_to_the_drafter():
     )
     used = cfg.speculative_config.apply_draft_kernel_overrides(cfg)
 
-    assert used.kernel_config.moe_backend == "triton"
+    assert used.kernel_config.moe_backend is None
     assert used.kernel_config.linear_backend == "cutlass"
     assert used.attention_config.backend == "FLASHINFER"
     assert used.cache_config.cache_dtype == "auto"

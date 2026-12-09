@@ -277,8 +277,25 @@ def test_per_quant_override_applies_to_copy(
     )
     with (
         set_current_vllm_config(config),
-        pytest.raises(
-            ValueError, match="linear_backend_per_quant entry takes precedence"
-        ),
+        pytest.raises(ValueError, match=r"linear_backend_per_quant\['fp8_w8a8'\]"),
     ):
         quantized_lm_head_copy(head, "fp8", linear_backend="auto")
+
+
+@requires_b12x_platform
+def test_unrelated_per_quant_override_keeps_drafter_hint(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """An entry for another quantization key is not blamed for the fp8 copy."""
+    head = _target_head(monkeypatch)
+    config = VllmConfig(
+        kernel_config=KernelConfig(
+            linear_backend="b12x",
+            linear_backend_per_quant={"nvfp4_w4a16": "marlin"},
+        )
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match="Set speculative_config.linear_backend"),
+    ):
+        quantized_lm_head_copy(head, "fp8")

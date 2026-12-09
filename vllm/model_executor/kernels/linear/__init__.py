@@ -308,6 +308,9 @@ def override_linear_backend(backend: str | None) -> Iterator[None]:
     follows `speculative_config.linear_backend`. Per-quantization overrides in
     `linear_backend_per_quant` still apply.
     """
+    if backend is None:
+        yield
+        return
     token = _LINEAR_BACKEND_OVERRIDE.set(backend)
     try:
         yield
