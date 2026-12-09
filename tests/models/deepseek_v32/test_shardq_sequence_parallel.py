@@ -15,6 +15,7 @@ from transformers import AutoModelForCausalLM, DeepseekV32Config
 from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
+from vllm.platforms import current_platform
 
 
 @pytest.fixture(scope="module")
@@ -341,4 +342,143 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         outputs_1_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[1]],
         name_0="Below SP threshold",
         name_1="Above SP threshold",
+    )
+
+
+@pytest.fixture(scope="module")
+def shared_indexer_checkpoint(shardq_mtp_checkpoint, tmp_path_factory):
+    """Layer 1 reuses layer 0's top-k, as IndexShare checkpoints do."""
+    path = tmp_path_factory.mktemp("deepseek_v32_shared_indexer")
+    config = DeepseekV32Config.from_pretrained(shardq_mtp_checkpoint)
+    config.indexer_types = ["full", "shared"]
+    weights = load_file(Path(shardq_mtp_checkpoint) / "model.safetensors")
+    config.save_pretrained(path)
+    save_file(
+        {
+            name: tensor
+            for name, tensor in weights.items()
+            if not name.startswith("model.layers.1.self_attn.indexer.")
+        },
+        path / "model.safetensors",
+        metadata={"format": "pt"},
+    )
+    return str(path)
+
+
+def _count_gathered_context_steps(worker):
+    """Count each layer's forwards over a DCP ShardQ gathered context, and
+    return whether each layer has an indexer and uses ShardQ."""
+    layers = worker.model_runner.model.model.layers
+    worker.gathered_context_steps = [[0] for _ in layers]
+    for layer, steps in zip(layers, worker.gathered_context_steps):
+        attn = layer.self_attn
+
+        def counted(*args, complete=attn._complete_gathered_context, steps=steps):
+            steps[0] += 1
+            complete(*args)
+
+        attn._complete_gathered_context = counted
+    return [
+        (layer.self_attn.indexer is not None, layer.self_attn.use_shardq)
+        for layer in layers
+    ]
+
+
+def _gathered_context_steps(worker):
+    return [steps[0] for steps in worker.gathered_context_steps]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100)
+    or torch.accelerator.device_count() < 2,
+    reason="DCP ShardQ needs 2 SM100 GPUs",
+)
+@pytest.mark.parametrize(
+    ("spec_method", "enforce_eager"),
+    [(None, True), ("mtp", False)],
+    ids=["eager", "mtp-cudagraph"],
+)
+def test_dcp_shardq_layer_reusing_top_k_attends_its_own_kv(
+    vllm_runner,
+    shared_indexer_checkpoint,
+    monkeypatch,
+    spec_method,
+    enforce_eager,
+):
+    """Under DCP, a ShardQ layer reusing another layer's top-k (IndexShare)
+    attends its own KV: generation matches the DCP path through chunked and
+    mixed decode/prefill steps, prefix hits, and steps whose requests exceed
+    the gathered-context workspace and so keep the DCP path."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    def tokens(n, seed):
+        return [2 + (seed + 7 * i) % 997 for i in range(n)]
+
+    long = tokens(3000, 0)
+    # (prompts, whether their prefill steps attend a gathered context)
+    batches = [
+        # The short requests decode while the long one's chunks prefill.
+        ([tokens(3, 1), tokens(17, 2), tokens(1537, 3)], True),
+        ([long], True),
+        # Prefix hits that together exceed the workspace's 68 pages.
+        ([long[:2944] + tokens(56, seed) for seed in (4, 5)], False),
+        ([long[:1024] + tokens(600, 6)], True),
+    ]
+    sampling = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=16)
+    outputs: list[list[CompletionOutput]] = []
+    for use_shardq in (False, True):
+        runs: list[CompletionOutput] = []
+        with vllm_runner(
+            shared_indexer_checkpoint,
+            skip_tokenizer_init=True,
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            dtype="bfloat16",
+            enforce_eager=enforce_eager,
+            speculative_config={"method": spec_method, "num_speculative_tokens": 3}
+            if spec_method
+            else None,
+            disable_log_stats=False,
+            max_model_len=4096,
+            max_num_batched_tokens=1024,
+            max_num_seqs=4,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            block_size=64,
+            kv_cache_dtype="fp8_e4m3",
+            attention_config={
+                "backend": "FLASHINFER_MLA_SPARSE",
+                "sparse_mla_shard_q": use_shardq,
+                "sparse_mla_shard_q_min_tokens": 64,
+            },
+            gpu_memory_utilization=0.1,
+        ) as runner:
+            layers = runner.llm.collective_rpc(_count_gathered_context_steps)
+            assert layers == [[(True, use_shardq), (False, use_shardq)]] * 2
+            before = [0, 0]
+            for prompts, attends_gathered_context in batches:
+                result = runner.llm.generate(
+                    [{"prompt_token_ids": prompt} for prompt in prompts],
+                    sampling,
+                    use_tqdm=False,
+                )
+                runs.extend(r.outputs[0] for r in result)
+                steps, *other_ranks = runner.llm.collective_rpc(_gathered_context_steps)
+                assert all(rank == steps for rank in other_ranks)
+                new = [after - prev for after, prev in zip(steps, before)]
+                before = steps
+                # The layer without an indexer attends every gathered context.
+                assert new[0] == new[1]
+                assert (new[0] > 0) == (use_shardq and attends_gathered_context)
+            if spec_method:
+                metrics = {m.name: m for m in runner.llm.get_metrics()}
+                assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
+        outputs.append(runs)
+    check_logprobs_close(
+        outputs_0_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[0]],
+        outputs_1_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[1]],
+        name_0="DCP",
+        name_1="DCP ShardQ",
     )

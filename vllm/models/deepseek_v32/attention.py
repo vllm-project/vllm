@@ -172,8 +172,7 @@ class DeepseekV32Attention(MLAAttention):
             scaling = scaling * mscale * mscale
 
         layer_id = extract_layer_index(prefix)
-        skip_topk_layers = compute_skip_topk_layers(config)
-        skip_topk = layer_id in skip_topk_layers
+        skip_topk = layer_id in compute_skip_topk_layers(config)
 
         num_hidden_layers = getattr(config, "num_hidden_layers", None)
         is_mtp_layer = num_hidden_layers is not None and layer_id >= num_hidden_layers
@@ -216,13 +215,8 @@ class DeepseekV32Attention(MLAAttention):
             index_group_builder=index_group_builder,
             attn_backend=attn_backend,
             # MTP draft steps reuse each token slot's top-k, which ShardQ's
-            # compact per-rank layout would break. Under DCP only indexer layers
-            # gather their MLA context, so shared-top-k models keep the DCP path.
-            shardq_eligible=not is_mtp_layer
-            and (
-                vllm_config.parallel_config.decode_context_parallel_size == 1
-                or not skip_topk_layers
-            ),
+            # compact per-rank layout would break.
+            shardq_eligible=not is_mtp_layer,
         )
 
         parallel_config = vllm_config.parallel_config
@@ -610,6 +604,12 @@ class DeepseekV32Attention(MLAAttention):
             layer_name
         )
         if attn_metadata is None:
+            if self.use_shardq and self.impl.dcp_world_size > 1:
+                from vllm.v1.attention.ops.dcp_shardq.context import (
+                    reserve_dcp_shardq,
+                )
+
+                reserve_dcp_shardq(self, output.device)
             output.zero_()
             return
         attn_metadata = cast("MLACommonMetadata", attn_metadata)
@@ -675,20 +675,14 @@ class DeepseekV32Attention(MLAAttention):
             ]
         else:
             mqa_q_arg = (ql_nope[:num_query_tokens], mqa_q[:num_query_tokens])
-        gathered_context = None if shardq is None else shardq.gathered_context
-        if gathered_context is not None:
-            # A DCP ShardQ step's prefill tokens attend a gathered copy of
-            # their context, which still lacks the step's new tokens; every
-            # rank writes all of them.
+        if shardq is not None and shardq.gathered_context is not None:
             assert kv_c is not None and k_pe is not None
-            num_dcp_decode_tokens = gathered_context.num_decode_tokens
-            self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-                kv_c[num_dcp_decode_tokens:],
-                k_pe[num_dcp_decode_tokens:],
-                gathered_context.mla_view(kv_cache),
-                gathered_context.slot_mapping,
-                self.kv_cache_dtype,
-                self._k_scale,
+            self._complete_gathered_context(
+                shardq.gathered_context,
+                kv_c,
+                k_pe.unsqueeze(1),
+                kv_cache,
+                attn_metadata,
             )
 
         attn_out = self._forward_sparse_mqa(mqa_q_arg, kv_cache, attn_metadata)
