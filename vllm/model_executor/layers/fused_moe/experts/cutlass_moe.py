@@ -6,7 +6,6 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -51,8 +50,6 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
-
-logger = init_logger(__name__)
 
 
 def run_cutlass_moe_fp8(
@@ -1050,6 +1047,20 @@ def swizzle_mxfp4_scales(
 
 class CutlassExpertsMxfp4(mk.FusedMoEExpertsModular):
     """CUTLASS MXFP4 x MXFP4 fused MoE expert implementation."""
+
+    @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if moe_config.has_bias:
+            return False, "kernel does not support expert bias"
+        return mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     @property
     def expects_unquantized_inputs(self) -> bool:
