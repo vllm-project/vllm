@@ -445,12 +445,11 @@ def test_store_preserves_extra_keys_after_request_freed(
         prompt_embeds=embeddings if source == "embeddings" else None,
     )
     group = _group_config(block_size=4, blocks_per_chunk=2)
-    context = ReqContext(req_id=request.request_id)
     tracker = _tracker()
-    tracker.on_new_request(context, request, (group,))
+    tracker.on_new_request(request, (group,))
     keys = [make_offload_key(block_hashes[i], 0) for i in (1, 3)]
+    positions = [(chunk_idx + 1) * 8 for chunk_idx in range(len(keys))]
     for chunk_idx, key in enumerate(keys):
-        context.set_offload_key_position(key, (chunk_idx + 1) * 8)
         if record_snapshot:
             tracker.record_store(request, group, chunk_idx, key)
     request_ref = weakref.ref(request)
@@ -465,7 +464,8 @@ def test_store_preserves_extra_keys_after_request_freed(
                     keys=keys,
                     medium=Medium.CPU,
                     removed=False,
-                    req_context=context,
+                    req_id="extra-keys",
+                    positions=positions,
                     removal_expected=True,
                 )
             ]
@@ -1872,11 +1872,13 @@ def test_lookahead_events_match_gpu(partial, mamba, source):
         raw_event = _stored_event([key])
     else:
         pool.cache_full_blocks(req, blocks, 0, len(blocks), block_size, 0)
-        context = ReqContext(req_id=req.request_id)
-        tracker.on_new_request(context, req, (group,))
-        context.set_offload_key_position(key, end)
+        tracker.on_new_request(req, (group,))
         raw_event = OffloadingEvent(
-            keys=[key], medium=Medium.CPU, removed=False, req_context=context
+            keys=[key],
+            medium=Medium.CPU,
+            removed=False,
+            req_id=req.request_id,
+            positions=[end],
         )
     del req
     [cpu_event] = tracker.take_events([raw_event])
