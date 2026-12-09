@@ -753,7 +753,7 @@ class XPUPlatformBase(Platform):
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
-    
+
     @classmethod
     def get_accelerator_view_from_cpu_tensor(
         cls, cpu_tensor: torch.Tensor
@@ -779,6 +779,7 @@ class XPUPlatformBase(Platform):
             cpu_tensor = pinned
 
         return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
+
 
 # Level Zero Sysman (pyzes) backed XPU platform.
 # Sysman queries device properties, memory, and topology without

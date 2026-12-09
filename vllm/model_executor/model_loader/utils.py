@@ -32,6 +32,7 @@ from vllm.model_executor.utils import (
     is_weights_pre_processed,
     weights_already_processed,
 )
+from vllm.platforms import current_platform
 from vllm.preload.protocol import check_ipc_quant_support
 from vllm.preload.utils import is_draft_model_cacheable
 from vllm.tracing import instrument
@@ -40,7 +41,6 @@ from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
     set_default_torch_dtype,
 )
-from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 

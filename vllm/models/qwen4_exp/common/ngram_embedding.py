@@ -315,7 +315,9 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
                 raise ValueError(
                     "A cached host PLE table must be pinned for UVA lookup."
                 )
-            layer._uva_weight = get_accelerator_view_from_cpu_tensor(layer.weight)
+            layer._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                layer.weight
+            )
         if isinstance(layer, Qwen4ExpPLEEmbedding):
             layer.bind_file_shards()
 
@@ -504,8 +506,10 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
                 raise ValueError(
                     "A cached host PLE weight scale must be pinned for UVA lookup."
                 )
-            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(
-                layer.weight_scale
+            self._uva_weight_scale = (
+                current_platform.get_accelerator_view_from_cpu_tensor(
+                    layer.weight_scale
+                )
             )
         super().process_weights_after_loading(layer)
 
@@ -730,7 +734,9 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             reduce_results=reduce_results,
         )
         if not self.weight.is_meta:
-            self._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(self.weight)
+            self._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
+                self.weight
+            )
         self._prefetch_stream: torch.cuda.Stream | None = None
         self._prefetch_buffer: torch.Tensor | None = None
         self._prefetch_alloc_lock = threading.Lock()
