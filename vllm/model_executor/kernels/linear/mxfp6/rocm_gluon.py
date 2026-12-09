@@ -57,28 +57,9 @@ def _cvt_bf16(w0, w1, w2, scale, FMT: gl.constexpr):
 
 
 @gluon.jit
-def _bits(d, R: gl.constexpr):
-    """Bits R..R+31 of a block given as six uint32 (zeros below bit 0)."""
-    i: gl.constexpr = max(R, 0) // 32
-    sh: gl.constexpr = max(R, 0) % 32
-    if R < 0:
-        r = d[0] << -R
-    elif sh == 0:
-        r = d[i]
-    elif i == 5:
-        r = d[5] >> sh
-    else:
-        r = (d[i] >> sh) | (d[min(i + 1, 5)] << (32 - sh))
-    return r
-
-
-@gluon.jit
 def _cvt_bf16_cdna3(w0, w1, w2, scale, FMT: gl.constexpr):
-    """`_cvt_bf16` without the gfx950 pk32 conversion. With the two codes of
-    pair t at bits 10..15 of each half, an arithmetic shift and mask give an
-    fp16 pair (FP6 subnormals become fp16 subnormals), the fp16 multiply
-    rebiases it and v_fma_mix applies the fp32 scale into slot p (the -0.0
-    addend keeps -0). Truncating to bf16 is exact: at most 4 significant bits.
+    """`_cvt_bf16` without the gfx950 pk32 conversion, two codes at a time
+    (`_pair_cdna3`). Truncating to bf16 is exact: at most 4 significant bits.
     """
     d = (
         w0.to(gl.uint32), (w0 >> 32).to(gl.uint32),
@@ -90,6 +71,33 @@ def _cvt_bf16_cdna3(w0, w1, w2, scale, FMT: gl.constexpr):
     sb = scale.to(gl.uint32, bitcast=True)
     sb = gl.where(sb == 0, 0x400000, gl.where(sb == 0x7F800000, 0x7FC00000, sb))
     sc = sb.to(gl.float32, bitcast=True)
+    out = ()
+    for h in gl.static_range(2):
+        # Codes 2, 5, 10 and 13 of each 16 straddle a 16-bit half; two
+        # shifted windows hold them whole.
+        d0, d1, d2 = d[3 * h], d[3 * h + 1], d[3 * h + 2]
+        c0, c3 = _pair_cdna3(d0, 10, 8, sc, FMT)
+        c1, c4 = _pair_cdna3(d0, 4, 2, sc, FMT)
+        c6, c8 = _pair_cdna3(d1, 6, 10, sc, FMT)
+        c7, c9 = _pair_cdna3(d1, 0, 4, sc, FMT)
+        c11, c14 = _pair_cdna3(d2, 8, 6, sc, FMT)
+        c12, c15 = _pair_cdna3(d2, 2, 0, sc, FMT)
+        c2, c5 = _pair_cdna3((d0 >> 8) | (d1 << 24), 6, 4, sc, FMT)
+        c10, c13 = _pair_cdna3((d1 >> 24) | (d2 << 8), 6, 4, sc, FMT)
+        c = (c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15)
+        for t in gl.static_range(8):
+            v = gl.join(c[2 * t], c[2 * t + 1]).to(gl.uint32, bitcast=True)
+            out += (((v >> 16).to(gl.uint16)).to(gl.bfloat16, bitcast=True),)
+    return out
+
+
+@gluon.jit
+def _pair_cdna3(y, LO: gl.constexpr, HI: gl.constexpr, sc, FMT: gl.constexpr):
+    """fp32 values of the codes in the low and high 16-bit halves of y. Each
+    half is shifted left by LO / HI to put its code at bits 10..15; an
+    arithmetic shift and mask then give an fp16 (FP6 subnormals become fp16
+    subnormals), the fp16 multiply rebiases it and v_fma_mix applies the fp32
+    scale (the -0.0 addend keeps -0)."""
     if FMT == "e2m3":
         sh: gl.constexpr = "3"
         mask: gl.constexpr = "0x8f808f80"
@@ -98,27 +106,23 @@ def _cvt_bf16_cdna3(w0, w1, w2, scale, FMT: gl.constexpr):
         sh: gl.constexpr = "2"
         mask: gl.constexpr = "0x9f009f00"
         bias: gl.constexpr = 0x6C006C00  # fp16 2^12 pair
-    layout: gl.constexpr = w0.type.layout
-    consts = [
-        gl.full(w0.shape, 0x80000000, gl.uint32, layout=layout),  # -0.0
-        gl.full(w0.shape, bias, gl.uint32, layout=layout),
-    ]
     asm: gl.constexpr = (
-        "v_pk_ashrrev_i16 $1, " + sh + ", $2 op_sel_hi:[0,1]\n"
+        "v_pk_lshlrev_b16 $1, $10, $2\n"
+        "v_pk_ashrrev_i16 $1, " + sh + ", $1 op_sel_hi:[0,1]\n"
         "v_and_b32 $1, " + mask + ", $1\nv_pk_mul_f16 $1, $1, $8\n"
         "v_fma_mix_f32 $0, $1, $4, $6 op_sel_hi:[1,0,0]\n"
         "v_fma_mix_f32 $1, $1, $4, $6 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
     )  # fmt: skip
-    out = ()
-    for t in gl.static_range(16):
-        # Code 2t at bits 10..15, code 2t + 1 at bits 26..31.
-        y = (_bits(d, 12 * t - 10) & 0xFFFF) | (_bits(d, 12 * t - 20) & 0xFFFF0000)
-        v = gl.inline_asm_elementwise(
-            asm, "=&v,=&v" + ",v" * 8, [y, sc] + consts, gl.float32, True, 2
-        )
-        v = (v.to(gl.uint32, bitcast=True) >> 16).to(gl.uint16)
-        out += (v.to(gl.bfloat16, bitcast=True),)
-    return out
+    L: gl.constexpr = y.type.layout
+    consts = [
+        gl.full(y.shape, 0x80000000, gl.uint32, layout=L),  # -0.0
+        gl.full(y.shape, bias, gl.uint32, layout=L),
+        gl.full(y.shape, LO | HI << 16, gl.uint32, layout=L),
+    ]
+    v = gl.inline_asm_elementwise(
+        asm, "=&v,=&v,v,v,v,v" + ",s" * 6, [y, sc] + consts, gl.float32, True, 2
+    )
+    return gl.split(v)
 
 
 @gluon.jit
@@ -188,6 +192,7 @@ def _mxfp6_mfma_kernel(
     KW: gl.constexpr,
     WN: gl.constexpr,
     EVEN_M: gl.constexpr,
+    DIRECT_A: gl.constexpr,
 ):
     """KW x WN warps: KW split K (one 256-k step each, batched MFMA over KW,
     reduced at the end), WN split the BN columns and share the A tile."""
@@ -243,6 +248,22 @@ def _mxfp6_mfma_kernel(
         + at[None, None, None, None, :]
     )
     a_off = gl.max_contiguous(gl.multiple_of(a_off, [1, 1, 1, 1, 8]), [1, 1, 1, 1, 8])
+
+    if DIRECT_A:
+        # Straight into the operand layout instead (logical k 64r + 16q + e
+        # is k 64q + 16r + e): no LDS round trip and barriers.
+        L_k: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, LA))
+        kk = gl.arange(0, 256, layout=L_k)
+        kk = (kk // 16 % 4) * 64 + kk // 64 * 16 + kk % 16
+        ab = gl.arange(0, KW, layout=gl.SliceLayout(1, gl.SliceLayout(2, LA)))
+        am = gl.arange(0, BM, layout=gl.SliceLayout(0, gl.SliceLayout(2, LA)))
+        rows = m0 + am if EVEN_M else gl.minimum(m0 + am, M - 1)
+        a_off = (
+            ab[:, None, None] * 256
+            + rows[None, :, None] * stride_xm
+            + kk[None, None, :]
+        )
+        a_off = gl.max_contiguous(gl.multiple_of(a_off, [1, 1, 16]), [1, 1, 16])
 
     acc = gl.zeros([KW, BM, BN], gl.float32, layout=MF)
     w0, w1, w2, ws, a = _load_mfma(w_ptr, s_ptr, x_ptr, w_off, s_off, a_off)

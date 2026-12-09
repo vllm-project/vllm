@@ -53,8 +53,10 @@ _N_ALIGN = 256  # >= every BN, which divides it
 _K_ALIGN = 256
 _MFMA_MAX_M = 256
 # gfx942 (swept on MI300X): M bucket -> config for N <= 4096, <= 12288, larger.
-# Larger M is faster through the dequantized weight.
+# The smallest bucket loads A straight into the MFMA operand (DIRECT_A); larger
+# M is faster through the dequantized weight.
 _MFMA_CFG_GFX942 = {
+    4: ((16, 16, 8, 1), (16, 16, 4, 1), (16, 32, 2, 2)),
     16: ((16, 16, 8, 1), (16, 64, 2, 2), (16, 32, 2, 2)),
     32: ((32, 16, 4, 1), (32, 64, 1, 4), (32, 128, 1, 8)),
     64: ((32, 32, 4, 2), (64, 64, 2, 4), (64, 128, 1, 8)),
@@ -160,6 +162,7 @@ def _rocm_mxfp6_w6a16_linear_impl(
     fmt: str,
 ) -> torch.Tensor:
     M, K = x.shape
+    gfx942 = not current_platform.supports_mx()
     if _mfma_max_m() < M:
         return torch.nn.functional.linear(x, _dequant(w, w_scale, n, K, fmt))
     k_pad = w.shape[1] * 32 // 3
@@ -179,6 +182,7 @@ def _rocm_mxfp6_w6a16_linear_impl(
         KW=kw,
         WN=wn,
         EVEN_M=M % bm == 0,
+        DIRECT_A=gfx942 and min(_MFMA_CFG_GFX942) >= M,
         num_warps=kw * wn,
     )
     return out
