@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 from vllm.v1.worker.gpu.spec_decode.litetree.head import TreeHead
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
+from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import TreeVerifyMixin
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
@@ -172,13 +173,12 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
             target_attn_groups,
             kernel_block_sizes,
         )
-        tree_verify = getattr(model_state, "tree_verify", None)
-        if tree_verify is None:
+        if not isinstance(model_state, TreeVerifyMixin):
             raise ValueError(
                 "LiteTree requires a target model whose model state verifies "
-                f"draft trees ({type(model_state).__name__} has no tree_verify)"
+                f"draft trees ({type(model_state).__name__} is no TreeVerifyMixin)"
             )
-        self.tree = tree = tree_verify.tree
+        self.tree = tree = model_state.tree
         self._parent = tree.parent[0]
         tree.on_accept = self.on_accept
 
