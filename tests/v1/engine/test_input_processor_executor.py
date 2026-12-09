@@ -14,6 +14,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from vllm.config.lora import LoRAConfig
+from vllm.exceptions import VLLMValidationError
+from vllm.lora.request import LoRARequest
 from vllm.utils.async_utils import make_async
 from vllm.v1.engine.input_processor import InputProcessor, _has_multimodal_data
 
@@ -74,3 +77,14 @@ def test_process_inputs_async_routes_by_modality():
 
     assert text_thread.startswith("text")
     assert mm_thread.startswith("mm")
+
+
+def test_validate_lora_rejects_draft_adapter_without_draft_lora():
+    """A request's draft adapter is never silently dropped: without
+    enable_draft_lora the request is rejected."""
+    processor = object.__new__(InputProcessor)
+    processor.lora_config = LoRAConfig()
+    lora_request = LoRARequest("a", 1, "/target", draft_lora_path="/draft")
+
+    with pytest.raises(VLLMValidationError, match="enable-draft-lora"):
+        processor._validate_lora(lora_request)

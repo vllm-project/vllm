@@ -37,6 +37,8 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
     slots) via a Triton kernel; steps 1..k-1 are single-token decode steps.
     """
 
+    lora_adapter_modules = "all"
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
@@ -67,6 +69,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.vllm_config.uniform_decode_query_len + 1
             ),
+            lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.enable_adaptive_verification,
         )
         super().init_cudagraph_manager(cudagraph_mode)
@@ -323,6 +326,15 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_speculative_steps
         skip_attn = dummy_run and skip_attn_for_dummy_run
+        num_active_loras = 0
+        if self.lora is not None:
+            # The expanded prefill adds a correction token to each request.
+            num_active_loras = self.lora.set_active_loras(
+                input_batch,
+                num_reqs,
+                input_batch.num_scheduled_tokens + (0 if skip_attn else 1),
+                dummy_run,
+            )
         num_tokens_across_dp = (
             dp_sync_state.num_tokens_across_dp if dp_sync_state is not None else None
         )
@@ -383,6 +395,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 dp_size=self.dp_size,
                 dp_rank=self.dp_rank,
                 need_eager=is_profile,
+                num_active_loras=num_active_loras,
             )
             num_tokens_across_dp = (
                 prefill_batch_sync.num_tokens_across_dp
@@ -446,6 +459,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             draft_seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            dummy_run,
         )
 
         return self.draft_tokens[:num_reqs]

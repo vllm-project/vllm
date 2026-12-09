@@ -47,6 +47,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.vllm_config.uniform_decode_query_len
             ),
+            lora_capture_cases=self.lora_capture_cases,
             # Draft prefill shares the target's padded attention metadata.
             varlen_decode=self.enable_adaptive_verification,
         )
@@ -145,6 +146,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         # request's query length to include any rejected positions. By doing so,
         # we can also reuse the attention metadata (e.g., query_start_loc,
         # seq_lens) of the target model.
+        num_active_loras = 0
+        if self.lora is not None:
+            # The draft prefill runs on the target's batch layout.
+            num_active_loras = self.lora.set_active_loras(
+                input_batch, num_reqs, input_batch.num_scheduled_tokens, dummy_run
+            )
         if aux_hidden_states:
             assert self.method == "eagle3"
             hidden_states = self.model.combine_hidden_states(
@@ -204,6 +211,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 int(max_query_len) if input_batch.decode_graph_eligible else None
             ),
             need_eager=is_profile,
+            num_active_loras=num_active_loras,
             dp_sync_state=dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
         )
@@ -265,6 +273,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             input_batch.seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            dummy_run,
         )
 
         return self.draft_tokens[:num_reqs]

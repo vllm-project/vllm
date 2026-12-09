@@ -93,6 +93,7 @@ def _run_prepare(
 
     draft = SimpleNamespace(
         vllm_config=VllmConfig(),
+        lora=None,
         input_buffers=input_buffers,
         context_positions=context_positions,
         _context_slot_mappings=context_slot_mapping.unsqueeze(0),

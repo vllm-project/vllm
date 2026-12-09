@@ -86,6 +86,13 @@ class LoRAConfig:
     of multimodal models will be enabled. This is an experimental feature and 
     currently only supports some MM models such as the Qwen VL series. The default 
     is False."""
+    enable_draft_lora: bool = False
+    """If `True`, the speculative decoding draft model can run LoRA adapters.
+    An adapter's `draft_lora_path` is applied to the drafts of the requests
+    that use it; the other requests draft with the base draft model. An
+    adapter can have a draft adapter, a target adapter or both. Enables LoRA
+    like `--enable-lora`. Only supported by some draft models, such as
+    DFlash."""
     specialize_active_lora: bool = False
     """Whether to construct lora kernel grid by the number of active LoRA adapters.
     When set to True, separate cuda graphs will be captured for different counts
@@ -243,13 +250,13 @@ class LoRAConfig:
             )
 
     def verify_with_model_config(self, model_config: ModelConfig):
-        # Speculative decoding drafters don't run LoRA adapters.
+        # Draft models declare LoRA support through their speculator.
         if model_config.runner_type != "draft" and not model_config.is_lora_supported:
             raise ValueError(
                 f"LoRA is not supported for {model_config.architecture} "
                 f"({model_config.model}). Supported models implement the "
                 "`SupportsLoRA` interface. Run this model without "
-                "`enable_lora`."
+                "`enable_lora` and `enable_draft_lora`."
             )
 
         if self.lora_dtype in (None, "auto"):

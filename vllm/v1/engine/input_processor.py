@@ -302,6 +302,12 @@ class InputProcessor:
                 f"Got lora_request {lora_request} but LoRA is not enabled!"
             )
 
+        if lora_request.draft_lora_path and not self.lora_config.enable_draft_lora:
+            raise VLLMValidationError(
+                f"LoRA adapter '{lora_request.lora_name}' has a draft adapter. "
+                "Use --enable-draft-lora to enable draft LoRA adapters."
+            )
+
         if self.tokenizer is not None:
             logger.warning_once(
                 "vLLM has deprecated support for supporting different "

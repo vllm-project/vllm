@@ -38,6 +38,9 @@ logger = init_logger(__name__)
 
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
+    # k_proj/v_proj and fc also project the context rows, which follow the
+    # target's batch layout instead of the draft queries'.
+    lora_adapter_modules = ("q_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         parallel_config = vllm_config.parallel_config
@@ -189,6 +192,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.device,
             cudagraph_mode,
             decode_query_lens={self.num_query_per_req: self.max_num_reqs},
+            lora_capture_cases=self.lora_capture_cases,
         )
 
     def capture(self) -> None:
@@ -200,17 +204,21 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Capture must not write context K/V.
         self._context_slot_mappings.fill_(PAD_SLOT_ID)
         assert self.query_cudagraph_manager is not None
-        self.query_cudagraph_manager.capture(
-            self._generate_draft,
-            self.input_buffers,
-            self.block_tables,
-            self.attn_groups,
-            self.kv_cache_config,
-            self.max_model_len,
-            causal=self._group_causal,
-            prepare_forward=self._prepare_graph_forward,
-            progress_bar_desc=f"Capturing {self._speculator_name.lower()} CUDA graphs",
-        )
+        with self.lora_capture() as lora_capture_hook:
+            self.query_cudagraph_manager.capture(
+                self._generate_draft,
+                self.input_buffers,
+                self.block_tables,
+                self.attn_groups,
+                self.kv_cache_config,
+                self.max_model_len,
+                causal=self._group_causal,
+                prepare_forward=self._prepare_graph_forward,
+                progress_bar_desc=(
+                    f"Capturing {self._speculator_name.lower()} CUDA graphs"
+                ),
+                lora_capture_hook=lora_capture_hook,
+            )
 
     def _prepare_graph_forward(
         self, num_reqs: int, attn_metadata: dict[str, Any] | None
@@ -287,6 +295,18 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._speculator_name,
             freed_bytes / (1 << 30),
         )
+
+    def load_lora(self) -> None:
+        if self.context_kv_only:
+            raise ValueError(
+                "enable_draft_lora has no effect with prefill_context_kv_only: "
+                "the draft model does not run its query pass."
+            )
+        if self._replicated_pcp_draft:
+            raise ValueError(
+                "enable_draft_lora is not supported with prefill context parallelism."
+            )
+        super().load_lora()
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
@@ -525,6 +545,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs = min(num_reqs, dp_sync_state.num_reqs)
         num_target_tokens = input_batch.num_tokens
         num_query_tokens = num_reqs * self.num_query_per_req
+        num_active_loras = 0
+        if self.lora is not None and num_speculative_tokens != 0:
+            num_active_loras = self.lora.set_active_loras(
+                input_batch, num_reqs, self.num_query_per_req, dummy_run
+            )
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
         self.draft_max_seq_len = min(
             max_seq_len + self.num_query_per_req, self.max_model_len
@@ -642,6 +667,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             dp_size=self.dp_size,
             dp_rank=self.dp_rank,
             need_eager=is_profile,
+            num_active_loras=num_active_loras,
             dp_sync_state=batch_sync,
             parallel_config=self.vllm_config.parallel_config,
         )

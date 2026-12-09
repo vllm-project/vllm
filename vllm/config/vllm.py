@@ -1804,6 +1804,11 @@ class VllmConfig:
                 self.lora_config.verify_with_speculative_config(
                     self.speculative_config, self.scheduler_config
                 )
+            elif self.lora_config.enable_draft_lora:
+                raise ValueError(
+                    "enable_draft_lora requires speculative decoding with a "
+                    "draft model."
+                )
 
         if (
             self.mamba_config.enable_stochastic_rounding

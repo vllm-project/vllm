@@ -195,6 +195,7 @@ class CandidateSampler:
 
 class DFlash2Speculator(DFlashSpeculator):
     _speculator_name = "DFlash2"
+    lora_adapter_modules = None
     _candidate_top_k_key = "selector_top_k"
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):

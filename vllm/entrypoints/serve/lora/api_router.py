@@ -58,6 +58,7 @@ def _attach_router(app: FastAPI):
             "lora_path": "body.src",
             "load_inplace": "body.load_inplace || `false`",
             "is_3d_lora_weight": "body.is_3d_lora_weight || `false`",
+            "draft_lora_path": 'body.draft_lora_path || `""`',
         },
     )
     @router.post("/v1/load_lora_adapter", dependencies=[Depends(validate_json_request)])
