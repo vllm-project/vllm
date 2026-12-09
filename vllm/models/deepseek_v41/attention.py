@@ -388,6 +388,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
+        replicate_heads: bool = False,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -468,7 +469,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
-        self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
+        sink_heads = (
+            self.get_padded_num_q_heads(self.n_heads)
+            if replicate_heads
+            else self.padded_heads
+        )
+        self.attn_sink = make_attention_sink(sink_heads, torch.float32)
 
         self.fused_wqa_wkv = MergedColumnParallelLinear(
             self.hidden_size,
@@ -486,6 +492,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wq_b",
+            disable_tp=replicate_heads,
         )
 
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
@@ -497,9 +504,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=self._wo_a_quant_config(quant_config),
             return_bias=False,
             prefix=f"{prefix}.wo_a",
+            disable_tp=replicate_heads,
         )
         self.wo_a.is_bmm = True
-        self.wo_a.bmm_batch_size = self.n_local_groups
+        self.wo_a.bmm_batch_size = (
+            self.n_groups if replicate_heads else self.n_local_groups
+        )
         self._o_proj_block_size = (
             32 if getattr(self.wo_a, "weight_block_size", None) == [1, 32] else 128
         )
@@ -510,6 +520,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
+            disable_tp=replicate_heads,
         )
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
