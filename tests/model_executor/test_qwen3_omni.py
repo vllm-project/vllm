@@ -366,6 +366,7 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         draft_model_config=draft_model_config,
         draft_parallel_config=SimpleNamespace(tensor_parallel_size=1),
         moe_backend=None,
+        linear_backend=None,
         attention_backend=None,
         kv_cache_dtype=None,
         draft_load_config=None,

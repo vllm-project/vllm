@@ -695,6 +695,7 @@ def test_standalone_draft_kv_dtype_override(
     spec = SimpleNamespace(
         kv_cache_dtype=draft_dtype,
         moe_backend=draft_moe,
+        linear_backend=None,
         attention_backend=draft_attn,
         draft_enable_eplb=True,
         resolved_draft_num_redundant_experts=None,

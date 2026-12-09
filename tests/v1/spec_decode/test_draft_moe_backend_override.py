@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 @dataclass(slots=True)
 class _KernelConfig:
     moe_backend: str | None = None
+    linear_backend: str = "auto"
 
 
 @dataclass(slots=True)
@@ -31,6 +32,7 @@ class _CacheConfig:
 class _SpeculativeConfig:
     attention_backend: str | None = None
     moe_backend: str | None = None
+    linear_backend: str | None = None
     kv_cache_dtype: str | None = None
     draft_enable_eplb: bool = True
     resolved_draft_num_redundant_experts: int | None = None

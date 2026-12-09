@@ -441,6 +441,22 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 )
 
 
+def _overlay_draft_overrides(
+    speculative_config: "SpeculativeConfig",
+    vllm_config: "VllmConfig",
+    config_names: tuple[str, ...] | None,
+) -> "VllmConfig":
+    """Replace each sub-config whose draft override is set. With config_names,
+    only entries targeting those sub-configs."""
+    for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
+        if config_names is not None and config_name not in config_names:
+            continue
+        if (value := getattr(speculative_config, src)) is not None:
+            sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
+            vllm_config = replace(vllm_config, **{config_name: sub_config})
+    return vllm_config
+
+
 @config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
@@ -1970,10 +1986,17 @@ class SpeculativeConfig:
         applied separately, including the draft-specific redundant-expert count
         from eplb_config.
         """
-        for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
-            if (value := getattr(self, src)) is not None:
-                sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
-                vllm_config = replace(vllm_config, **{config_name: sub_config})
+        vllm_config = _overlay_draft_overrides(self, vllm_config, None)
+        return self.apply_draft_eplb_overrides(vllm_config)
+
+    def apply_draft_kernel_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
+        """Like apply_draft_overrides, but only the kernel_config entries
+        (moe_backend, linear_backend) plus draft EPLB settings.
+
+        For drafters that choose their own attention backend and KV cache
+        dtype, such as DFlash and Gemma4.
+        """
+        vllm_config = _overlay_draft_overrides(self, vllm_config, ("kernel_config",))
         return self.apply_draft_eplb_overrides(vllm_config)
 
     @field_validator("moe_backend")

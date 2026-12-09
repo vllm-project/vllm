@@ -307,6 +307,16 @@ def _quantize_copy(
                 quant_method=_LM_HEAD_METHODS[quantization](),
             )
     except ValueError as err:
+        if _has_per_quant_overrides():
+            # A matching linear_backend_per_quant entry takes precedence over
+            # the drafter's backend, so naming speculative_config alone would
+            # point at an option that cannot fix it.
+            raise ValueError(
+                f"no linear kernel can run the {quantization} draft lm_head "
+                f"copy: {err}\nA matching kernel_config.linear_backend_per_quant "
+                "entry takes precedence over speculative_config.linear_backend "
+                "for this copy. Remove it or set speculative_config.linear_backend."
+            ) from err
         backend = linear_backend or _global_linear_backend()
         if backend == "auto":
             raise
@@ -334,6 +344,13 @@ def _global_linear_backend() -> str:
 
     config = get_current_vllm_config_or_none()
     return "auto" if config is None else config.kernel_config.linear_backend
+
+
+def _has_per_quant_overrides() -> bool:
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    return bool(config is not None and config.kernel_config.linear_backend_per_quant)
 
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no

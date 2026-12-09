@@ -33,6 +33,11 @@ requires_nvfp4 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )
 NVFP4 = pytest.param("nvfp4", marks=requires_nvfp4)
+# Forcing b12x only fails where b12x is a registered candidate. On ROCm,
+# torch.cuda.is_available() is also True but the registry has no b12x entry.
+requires_b12x_platform = pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="b12x is CUDA-only"
+)
 
 
 def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
@@ -225,7 +230,7 @@ def test_layerwise_reload_of_drafter_keeps_copy(
 _FORCED_B12X = KernelConfig(linear_backend="b12x")
 
 
-@requires_cuda
+@requires_b12x_platform
 def test_forced_linear_backend_error_names_drafter_option(
     default_vllm_config, dist_init, monkeypatch
 ):
@@ -260,7 +265,7 @@ def test_drafter_linear_backend_selects_copy_kernel(
         assert torch.equal(tensor, expected[name]), name
 
 
-@requires_cuda
+@requires_b12x_platform
 def test_per_quant_override_applies_to_copy(
     default_vllm_config, dist_init, monkeypatch
 ):
@@ -272,6 +277,8 @@ def test_per_quant_override_applies_to_copy(
     )
     with (
         set_current_vllm_config(config),
-        pytest.raises(ValueError, match="Failed to find a kernel"),
+        pytest.raises(
+            ValueError, match="linear_backend_per_quant entry takes precedence"
+        ),
     ):
         quantized_lm_head_copy(head, "fp8", linear_backend="auto")
