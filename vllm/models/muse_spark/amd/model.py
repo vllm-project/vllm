@@ -554,6 +554,7 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
         replicas = self._split_replicas(shard)
         if replicas is not None:
             logger.info_once("Muse Spark MoE: prefill routes split over replicas.")
+            assert replicas.split is not None
             ids = split_routes(replicas.split, ids)
         self.moe_router.set_precomputed_routes(
             packed[:, :k].contiguous().view(torch.float32), ids

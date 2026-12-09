@@ -28,7 +28,7 @@ copied to its owner's lower ring neighbour) `_ring1_assignment` decides instead.
 """
 
 import functools
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 
@@ -418,14 +418,11 @@ def _replica_assignment(
     return on_copy
 
 
-_LDS_I32 = tl.constexpr(tl.pointer_type(tl.int32, 3))
-
-
 @triton.jit
 def _lds_at(i):
     """An int32 LDS pointer at word `i` (int or int tensor), outside Triton's
     allocator: use only between barriers, within the kernel's shared size."""
-    return (tl.zeros([], tl.int64) + i * 4).to(_LDS_I32)
+    return (tl.zeros([], tl.int64) + i * 4).to(tl.pointer_type(tl.int32, 3))
 
 
 @triton.jit
@@ -520,8 +517,8 @@ def _ring1_assignment(
     `E + 2P + i` rank 0's suffix cost at cut i (`i = LE`: 0); `E + 2P + LE + 1
     + j` the winner's hand-offs (two ranks a word). No barrier interval may
     hold both these raw accesses and Triton's own LDS use, and the kernel's
-    shared size must cover these words (checked on the compiled kernel by the
-    tests)."""
+    shared size must cover these words (`_check_ring1_lds`, once per compiled
+    kernel)."""
     CN: tl.constexpr = MC * LE
     NU: tl.constexpr = E
     NL: tl.constexpr = E + P
@@ -855,6 +852,68 @@ def _expert_kernel(
             )
 
 
+def ring1_supports(num_experts: int, ranks: int) -> bool:
+    """Whether `_ring1_assignment` takes this layout: one candidate a lane for
+    `RING1_CANDIDATES` x the experts per rank, in 1 to 16 warps."""
+    local = num_experts // ranks
+    return local * ranks == num_experts and local in (8, 16, 32, 64, 128)
+
+
+def lds_window_kinds(llir: str) -> list[set[str]]:
+    """Per barrier interval of a compiled kernel's LLVM IR, the kinds of its
+    LDS accesses: "raw" (an integer cast to an LDS pointer) or "triton" (based
+    on Triton's own `@global_smem`)."""
+    import regex as re
+
+    body = llir[llir.index("define ") :]
+    origin: dict[str, str] = {}
+    for m in re.finditer(
+        r"(%[\w.]+) = (?:getelementptr[^\n]*?ptr addrspace\(3\) (@global_smem|%[\w.]+)"
+        r"|inttoptr [^\n]*to ptr addrspace\(3\))",
+        body,
+    ):
+        v, base = m.group(1), m.group(2)
+        if base is None:
+            origin[v] = "raw"
+        else:
+            origin[v] = "triton" if base == "@global_smem" else origin.get(base, "?")
+    kinds = []
+    for seg in re.split(r"call void @llvm\.amdgcn\.s\.barrier\(\)", body):
+        found = set()
+        for m in re.finditer(
+            r"(?:load [^\n]*?|store [^\n]*?|atomicrmw \w+ |cmpxchg )"
+            r"ptr addrspace\(3\) (inttoptr \(|%[\w.]+|@global_smem)",
+            seg,
+        ):
+            o = m.group(1)
+            if o.startswith("inttoptr"):
+                found.add("raw")
+            else:
+                found.add("triton" if o == "@global_smem" else origin.get(o, "?"))
+        kinds.append(found)
+    return kinds
+
+
+def _check_ring1_lds(kernel: Any, words: int) -> None:
+    """Once per compiled routing kernel with `_ring1_assignment`: its shared
+    size covers the assignment's raw LDS words, and no barrier interval mixes
+    them with Triton's own LDS accesses (all warps share an interval, so a mix
+    could alias the rows)."""
+    if kernel is None or getattr(kernel, "ring1_lds_checked", False):
+        return
+    if kernel.metadata.shared < 4 * words:
+        raise RuntimeError(
+            f"ring1 routing kernel: shared size {kernel.metadata.shared} B is "
+            f"below the assignment's {4 * words} B"
+        )
+    if any("raw" in k and k != {"raw"} for k in lds_window_kinds(kernel.asm["llir"])):
+        raise RuntimeError(
+            "ring1 routing kernel: a barrier interval mixes the assignment's LDS "
+            "words with Triton's own LDS accesses"
+        )
+    kernel.ring1_lds_checked = True
+
+
 def compact_moe_experts(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -947,11 +1006,10 @@ def compact_moe_experts(
     else:
         num_experts = local_index.numel()
         if replicas.ring1:
-            # One "ring1" candidate a lane.
-            cands = RING1_CANDIDATES * num_experts // replicas.ranks
-            assert cands % 64 == 0, f"ring1 needs a multiple of 64 candidates: {cands}"
-            common["num_warps"] = cands // 64
-        _route_quant_replica_kernel[(num_local + T * (H // dc),)](
+            assert own is not None
+            # One "ring1" candidate a lane (`ring1_supports`).
+            common["num_warps"] = RING1_CANDIDATES * own // 64
+        kernel = _route_quant_replica_kernel[(num_local + T * (H // dc),)](
             topk_ids,
             replicas.table,
             local_index,
@@ -978,6 +1036,8 @@ def compact_moe_experts(
             HAS_PAD=padding is not None,
             **common,
         )
+        if replicas.ring1:
+            _check_ring1_lds(kernel, num_experts + 2 * replicas.ranks + own + 5)
     w13_u8, w2_u8 = w13.view(torch.uint8), w2.view(torch.uint8)
     s13_u8, s2_u8 = w13_scale.view(torch.uint8), w2_scale.view(torch.uint8)
     _expert_kernel[(inter // cfg.bn1, num_blocks)](
