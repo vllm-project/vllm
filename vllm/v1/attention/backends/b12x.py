@@ -4,9 +4,8 @@
 
 from __future__ import annotations
 
-import copy
 import math
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
 from typing import Any, ClassVar
 
@@ -32,8 +31,6 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
@@ -41,7 +38,6 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
-    KVCacheSpec,
     is_quantized_kv_cache,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -183,10 +179,6 @@ class B12xPagedAttentionBackend(AttentionBackend):
         return B12xPagedAttentionImpl
 
     @staticmethod
-    def get_builder_cls() -> type[B12xPagedMetadataBuilder]:
-        return B12xPagedMetadataBuilder
-
-    @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return list(_B12X_SUPPORTED_PAGE_SIZES)
 
@@ -253,80 +245,126 @@ class B12xPagedAttentionBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
 
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # Decode and uniform speculative-verifier batches use preplanned graph
+        # buckets. Extend/prefill remains eager and does not affect uniform
+        # decode graph eligibility.
+        return AttentionCGSupport.UNIFORM_BATCH
 
-@dataclass
-class B12xPagedMetadata(AttentionMetadata):
-    num_actual_tokens: int
-    max_query_len: int
-    query_start_loc: torch.Tensor
-    max_seq_len: int
-    seq_lens: torch.Tensor
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-    causal: bool = True
-
-
-class B12xPagedMetadataBuilder(AttentionMetadataBuilder[B12xPagedMetadata]):
-    """Metadata builder for b12x.
-
-    Decode and uniform speculative-verifier batches use preplanned graph
-    buckets. Extend/prefill remains eager and does not affect uniform decode
-    graph eligibility.
-    """
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    supports_update_block_table: bool = True
-
-    @classmethod
-    def get_cudagraph_support(
-        cls,
-        vllm_config: VllmConfig,
-        kv_cache_spec: KVCacheSpec,
-    ) -> AttentionCGSupport:
-        del vllm_config, kv_cache_spec
-        return cls._cudagraph_support
-
-    def __init__(
+    def prepare(
         self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
-    def build(
-        self,
-        common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> B12xPagedMetadata:
-        del common_prefix_len, fast_build
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
         cm = common_attn_metadata
-        return B12xPagedMetadata(
-            num_actual_tokens=cm.num_actual_tokens,
-            max_query_len=cm.max_query_len,
-            query_start_loc=cm.query_start_loc,
-            max_seq_len=cm.max_seq_len,
-            seq_lens=cm.seq_lens,
-            block_table=cm.block_table_tensor,
-            slot_mapping=cm.slot_mapping,
-            causal=cm.causal,
-        )
+        self.num_actual_tokens = cm.num_actual_tokens
+        self.max_query_len = cm.max_query_len
+        self.query_start_loc = cm.query_start_loc
+        self.max_seq_len = cm.max_seq_len
+        self.seq_lens = cm.seq_lens
+        self.block_table = cm.block_table_tensor
+        self.slot_mapping = cm.slot_mapping
+        self.causal = cm.causal
 
-    def update_block_table(
+    def forward(
         self,
-        metadata: B12xPagedMetadata,
-        blk_table: torch.Tensor,
-        slot_mapping: torch.Tensor,
-    ) -> B12xPagedMetadata:
-        new_metadata = copy.copy(metadata)
-        new_metadata.block_table = blk_table
-        new_metadata.slot_mapping = slot_mapping
-        return new_metadata
+        layer: AttentionLayer,
+        impl: B12xPagedAttentionImpl,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        if output_scale is not None or output_block_scale is not None:
+            raise NotImplementedError(
+                "b12x does not support fused output quantization."
+            )
+        if output.shape[-1] != impl.output_head_size:
+            raise ValueError(
+                f"b12x expected output head dim {impl.output_head_size}, got "
+                f"{output.shape[-1]}."
+            )
+        kv_cache = layer.kv_cache
+        if kv_cache.numel() == 0:
+            output.fill_(0)
+            return
+
+        # In FULL cudagraph mode vLLM may pad attention metadata to the graph
+        # bucket while still passing per-layer Q/output tensors with only the
+        # real rows. Use tensor capacity as the launch contract and avoid
+        # selecting decode graph replay for padded virtual requests.
+        q_capacity = min(
+            int(query.shape[0]),
+            int(output.shape[0]),
+        )
+        num_actual_tokens = min(
+            int(self.num_actual_tokens),
+            q_capacity,
+        )
+        if num_actual_tokens <= 0:
+            return
+        q = query[:num_actual_tokens]
+        out = output[:num_actual_tokens]
+        if q.dtype != impl.dtype or out.dtype != impl.dtype:
+            raise TypeError(
+                f"b12x plan expects dtype {impl.dtype}, got "
+                f"q={q.dtype}, output={out.dtype}."
+            )
+
+        key_cache, value_cache = impl._kv_cache_views(kv_cache)
+        page_size = _kv_page_size(key_cache, value_cache)
+        if not self.causal:
+            raise NotImplementedError("b12x supports causal attention only.")
+
+        page_table = _ensure_i32_contiguous(self.block_table, "block_table")
+        cache_seqlens = _ensure_i32_contiguous(self.seq_lens, "seq_lens")
+        cu_seqlens_q = _ensure_i32_contiguous(
+            self.query_start_loc,
+            "query_start_loc",
+        )
+        num_reqs = int(cache_seqlens.shape[0])
+        if self.max_query_len <= 1 and num_actual_tokens < num_reqs:
+            num_reqs = num_actual_tokens
+            page_table = page_table[:num_reqs]
+            cache_seqlens = cache_seqlens[:num_reqs]
+            cu_seqlens_q = cu_seqlens_q[: num_reqs + 1]
+        k_descale, v_descale = impl._prepare_fp8_descales(
+            layer,
+            num_reqs,
+            q.device,
+        )
+        plan = impl._select_plan(
+            self.max_query_len,
+            num_actual_tokens,
+            q_capacity,
+            num_reqs,
+            page_size,
+        )
+        (scratch_storage,) = current_workspace_manager().get_simultaneous(
+            ((impl._scratch_nbytes,), torch.uint8),
+        )
+        binding = plan.bind(
+            scratch=scratch_storage,
+            q=q,
+            k_cache=key_cache,
+            v_cache=value_cache,
+            output=out,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            window_left=impl.window_left,
+            active_total_q=(None if plan.caps.mode == "extend" else num_actual_tokens),
+            attention_sink_bias=impl.sinks,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+        impl._paged_attention.run(binding=binding)
 
 
-class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
+class B12xPagedAttentionImpl(AttentionImpl):
     """b12x paged GQA attention implementation."""
 
     can_return_lse_for_decode: bool = False
@@ -907,13 +945,13 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
 
     def _select_plan(
         self,
-        attn_metadata: B12xPagedMetadata,
+        max_query_len: int,
         total_q: int,
         q_capacity: int,
         num_reqs: int,
         page_size: int,
     ) -> Any:
-        if attn_metadata.max_query_len <= 1 and int(total_q) == int(num_reqs):
+        if max_query_len <= 1 and int(total_q) == int(num_reqs):
             batch_size = int(total_q)
             plan_key = (page_size, batch_size)
             plan = self._decode_plans.get(plan_key)
@@ -935,7 +973,7 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
             return plan
         elif (
             self._verify_q_per_req > 1
-            and attn_metadata.max_query_len == self._verify_q_per_req
+            and max_query_len == self._verify_q_per_req
             and int(total_q) == int(num_reqs) * self._verify_q_per_req
         ):
             plan_key = (page_size, int(num_reqs))
@@ -974,105 +1012,6 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
             int(num_reqs),
             extend_q_capacity,
         ]
-
-    def forward(
-        self,
-        layer: AttentionLayer,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: B12xPagedMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        del key, value
-        if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError(
-                "b12x does not support fused output quantization."
-            )
-        if attn_metadata is None:
-            return output.fill_(0)
-        if output.shape[-1] != self.output_head_size:
-            raise ValueError(
-                f"b12x expected output head dim {self.output_head_size}, got "
-                f"{output.shape[-1]}."
-            )
-        if kv_cache.numel() == 0:
-            return output.fill_(0)
-
-        # In FULL cudagraph mode vLLM may pad attention metadata to the graph
-        # bucket while still passing per-layer Q/output tensors with only the
-        # real rows. Use tensor capacity as the launch contract and avoid
-        # selecting decode graph replay for padded virtual requests.
-        q_capacity = min(
-            int(query.shape[0]),
-            int(output.shape[0]),
-        )
-        num_actual_tokens = min(
-            int(attn_metadata.num_actual_tokens),
-            q_capacity,
-        )
-        if num_actual_tokens <= 0:
-            return output
-        q = query[:num_actual_tokens]
-        out = output[:num_actual_tokens]
-        if q.dtype != self.dtype or out.dtype != self.dtype:
-            raise TypeError(
-                f"b12x plan expects dtype {self.dtype}, got "
-                f"q={q.dtype}, output={out.dtype}."
-            )
-
-        key_cache, value_cache = self._kv_cache_views(kv_cache)
-        page_size = _kv_page_size(key_cache, value_cache)
-        if not attn_metadata.causal:
-            raise NotImplementedError("b12x supports causal attention only.")
-
-        page_table = _ensure_i32_contiguous(attn_metadata.block_table, "block_table")
-        cache_seqlens = _ensure_i32_contiguous(attn_metadata.seq_lens, "seq_lens")
-        cu_seqlens_q = _ensure_i32_contiguous(
-            attn_metadata.query_start_loc,
-            "query_start_loc",
-        )
-        num_reqs = int(cache_seqlens.shape[0])
-        if attn_metadata.max_query_len <= 1 and num_actual_tokens < num_reqs:
-            num_reqs = num_actual_tokens
-            page_table = page_table[:num_reqs]
-            cache_seqlens = cache_seqlens[:num_reqs]
-            cu_seqlens_q = cu_seqlens_q[: num_reqs + 1]
-        k_descale, v_descale = self._prepare_fp8_descales(
-            layer,
-            num_reqs,
-            q.device,
-        )
-        plan = self._select_plan(
-            attn_metadata,
-            num_actual_tokens,
-            q_capacity,
-            num_reqs,
-            page_size,
-        )
-        (scratch_storage,) = current_workspace_manager().get_simultaneous(
-            ((self._scratch_nbytes,), torch.uint8),
-        )
-        binding = plan.bind(
-            scratch=scratch_storage,
-            q=q,
-            k_cache=key_cache,
-            v_cache=value_cache,
-            output=out,
-            page_table=page_table,
-            cache_seqlens=cache_seqlens,
-            cu_seqlens_q=cu_seqlens_q,
-            window_left=self.window_left,
-            active_total_q=(None if plan.caps.mode == "extend" else num_actual_tokens),
-            attention_sink_bias=self.sinks,
-            k_descale=k_descale,
-            v_descale=v_descale,
-        )
-        self._paged_attention.run(binding=binding)
-        return output
 
     def do_kv_cache_update(
         self,

@@ -4,7 +4,6 @@
 import pytest
 import torch
 
-from tests.v1.attention.utils import legacy_attn_backends
 from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.dash_attention import (
     dash_attention,
@@ -740,13 +739,13 @@ def test_dash_mixed_forward_does_not_read_cuda_metadata(dist_init):
                 2 * layer.head_dim,
                 dtype=torch.bfloat16,
             ).permute(0, 2, 1, 3)
-        builder = layer.attn.get_attn_backend().get_builder_cls()(
+        backend = layer.attn.get_attn_backend()(
             create_standard_kv_cache_spec(config),
             [layer.attn.layer_name],
             config,
             device,
         )
-        metadata = builder.build(0, common)
+        backend.prepare(common)
         sp = text.sparse_attention_config
         positions = torch.cat(
             [
@@ -762,7 +761,7 @@ def test_dash_mixed_forward_does_not_read_cuda_metadata(dist_init):
         hidden = torch.randn(6, text.hidden_size, dtype=torch.bfloat16, device=device)
         with (
             set_forward_context(
-                legacy_attn_backends({layer.attn.layer_name: metadata}),
+                {layer.attn.layer_name: backend},
                 config,
                 slot_mapping={layer.attn.layer_name: slots},
             ),
@@ -779,8 +778,9 @@ def test_dash_mixed_forward_does_not_read_cuda_metadata(dist_init):
             finally:
                 torch.cuda.set_sync_debug_mode(previous)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        assert metadata.requests == ((0, 0, 1, 3), (1, 1, 6, 5))
-        assert builder.build_for_cudagraph_capture(common).requests == ()
+        assert backend.requests == ((0, 0, 1, 3), (1, 1, 6, 5))
+        backend.prepare(common, for_cudagraph_capture=True)
+        assert backend.requests == ()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm AITER CK")

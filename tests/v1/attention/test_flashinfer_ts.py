@@ -8,14 +8,14 @@ restriction that stands in for a window the kernel cannot take with a dense
 mask.
 """
 
+from typing import Any
+
 import pytest
 import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.attention.backends.flashinfer_ts import (
-    FlashInferTSMetadataBuilder,
-)
+from vllm.v1.attention.backends.flashinfer_ts import FlashInferTSBackend
 
 HEAD_DIM = 128
 PAGE = 128
@@ -54,16 +54,16 @@ def test_window_restriction_is_a_superset_of_the_true_window(query_len):
     """The restricted page table must never drop a token the symmetric window
     can reach, and must overshoot by less than one page.
     """
-    builder = FlashInferTSMetadataBuilder.__new__(FlashInferTSMetadataBuilder)
-    builder.sliding_window = WINDOW
-    builder.page_size = PAGE
-    builder.query_len = query_len
-    # The builder writes metadata into persistent buffers so a replayed CUDA
+    backend: Any = FlashInferTSBackend.__new__(FlashInferTSBackend)
+    backend.sliding_window = WINDOW
+    backend.page_size = PAGE
+    backend.max_draft_query_len = query_len
+    # The backend writes its state into persistent buffers so a replayed CUDA
     # graph keeps reading the same addresses; the window math is exercised
     # through them, not around them.
-    pages = builder._window_pages(query_len)
-    builder._buf_seq_lens = torch.zeros(6, dtype=torch.int32)
-    builder._buf_block_table = torch.zeros((6, pages), dtype=torch.int32)
+    pages = backend._window_pages(query_len)
+    backend._buf_seq_lens = torch.zeros(6, dtype=torch.int32)
+    backend._buf_block_table = torch.zeros((6, pages), dtype=torch.int32)
 
     seq_lens = torch.tensor(
         [1, PAGE, WINDOW - 1, WINDOW + query_len, 8192, 120_000], dtype=torch.int32
@@ -72,8 +72,8 @@ def test_window_restriction_is_a_superset_of_the_true_window(query_len):
         seq_lens.numel() * (int(seq_lens.max()) // PAGE + 1), dtype=torch.int32
     ).view(seq_lens.numel(), -1)
 
-    new_lens, new_bt = FlashInferTSMetadataBuilder._restrict_to_window(
-        builder, seq_lens, block_table, query_len
+    new_lens, new_bt = FlashInferTSBackend._restrict_to_window(
+        backend, seq_lens, block_table, query_len
     )
 
     span = WINDOW + query_len - 1
@@ -202,28 +202,28 @@ def test_dense_plan_matches_flash_attention_non_causal():
     )
 
 
-def test_metadata_tensors_keep_their_addresses_across_builds():
+def test_metadata_tensors_keep_their_addresses_across_steps():
     """A captured CUDA graph replays the ADDRESS of seq_lens and the page table.
 
     Returning freshly allocated tensors per step leaves a replayed graph reading
     memory the allocator has since handed to someone else, which shows up as an
     engine that pins every GPU and never retires a step.
     """
-    builder = FlashInferTSMetadataBuilder.__new__(FlashInferTSMetadataBuilder)
-    builder.sliding_window = WINDOW
-    builder.page_size = PAGE
-    builder.query_len = 4
-    pages = builder._window_pages(4)
-    builder._buf_seq_lens = torch.zeros(4, dtype=torch.int32)
-    builder._buf_block_table = torch.zeros((4, pages), dtype=torch.int32)
+    backend: Any = FlashInferTSBackend.__new__(FlashInferTSBackend)
+    backend.sliding_window = WINDOW
+    backend.page_size = PAGE
+    backend.max_draft_query_len = 4
+    pages = backend._window_pages(4)
+    backend._buf_seq_lens = torch.zeros(4, dtype=torch.int32)
+    backend._buf_block_table = torch.zeros((4, pages), dtype=torch.int32)
 
     block_table = torch.arange(4 * 1024, dtype=torch.int32).view(4, -1)
     ptrs = set()
     for step in range(3):
         seq_lens = torch.tensor([512, 8192, 40_000 + step, 120_000], dtype=torch.int32)
-        lens, table = FlashInferTSMetadataBuilder._restrict_to_window(
-            builder, seq_lens, block_table, 4
+        lens, table = FlashInferTSBackend._restrict_to_window(
+            backend, seq_lens, block_table, 4
         )
         ptrs.add((lens.data_ptr(), table.data_ptr(), tuple(table.shape)))
 
-    assert len(ptrs) == 1, f"metadata moved between builds: {ptrs}"
+    assert len(ptrs) == 1, f"metadata moved between steps: {ptrs}"

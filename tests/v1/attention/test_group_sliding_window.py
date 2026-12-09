@@ -14,8 +14,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from vllm.v1.attention.backends.cpu_attn import (
+    CPUAttentionBackend,
     CPUAttentionBackendImpl,
-    CPUAttentionMetadataBuilder,
 )
 
 
@@ -39,10 +39,10 @@ def _layers(layer_windows: list[int]):
 )
 def test_cpu_group_sliding_window(layer_windows, expected):
     layers = _layers(layer_windows)
-    builder = SimpleNamespace(vllm_config=None, layer_names=list(layers))
+    backend = SimpleNamespace(vllm_config=None, layer_names=list(layers))
     with patch(
         "vllm.v1.attention.backends.cpu_attn.get_layers_from_vllm_config",
         return_value=layers,
     ):
-        window = CPUAttentionMetadataBuilder._group_sliding_window(builder)
+        window = CPUAttentionBackend._group_sliding_window(backend)
     assert window == expected

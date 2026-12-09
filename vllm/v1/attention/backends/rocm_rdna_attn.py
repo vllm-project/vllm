@@ -9,13 +9,12 @@ the kernels do not support runs TRITON_ATTN.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import numpy as np
 import torch
 
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -23,12 +22,11 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionType,
     CommonAttentionMetadata,
+    decode_threshold,
 )
 from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionBackend,
     TritonAttentionImpl,
-    TritonAttentionMetadata,
-    TritonAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.rocm_rdna_hip import (
@@ -49,7 +47,7 @@ from vllm.v1.attention.ops.rocm_rdna_hip import (
     scratch_bytes,
     variant_for,
 )
-from vllm.v1.kv_cache_interface import KVCacheLayout, KVQuantMode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, KVQuantMode
 
 if TYPE_CHECKING:
     from vllm.platforms.interface import DeviceCapability
@@ -74,7 +72,7 @@ _SCRATCH: dict[tuple[KernelVariant, torch.device], tuple[int, Any]] = {}
 _SCRATCH_BUDGET = 64 * 1024**2
 _PREFILL_SCRATCH: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 # The decode kernel's multimodal ranges, a row [count, start0, end0, ...] per
-# request, per device. The metadata builder rewrites them every step, so CUDA
+# request, per device. The backend rewrites them every step, so CUDA
 # graphs replay the current ones.
 MM_RANGES_CAPACITY = 32
 _MM_RANGES: dict[tuple[torch.device, int], torch.Tensor] = {}
@@ -159,88 +157,6 @@ def mm_decode_ranges(
     return per_request
 
 
-@dataclass
-class RocmRdnaMetadata(TritonAttentionMetadata):
-    """Triton's metadata plus the host's copy of the batch for the prefill
-    plan."""
-
-    query_start_loc_cpu: torch.Tensor | None = None
-    # Upper bounds; they only balance the plan.
-    seq_lens_cpu: torch.Tensor | None = None
-    # Leading decodes of one query length.
-    num_decodes: int = 0
-    num_decode_tokens: int = 0
-    # (window, first sequence) -> (build, host plan, device plan, head group,
-    # query starts); the host plan outlives its non-blocking upload.
-    plans: dict = field(default_factory=dict)
-    # mm_query_overlap of the step.
-    mm_future_keys: bool = False
-    mm_reach: int = -1
-    # The step's ranges for the decode kernel (mm_ranges_buffer); None if the
-    # model has none or they do not fit.
-    mm_ranges_decode: torch.Tensor | None = None
-
-
-class RocmRdnaMetadataBuilder(TritonAttentionMetadataBuilder):
-    """Triton's builder, decodes first and counted. CUDA graphs only for
-    uniform decode batches: a prefill plan follows the host."""
-
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-        if self.reorder_batch_threshold is not None:
-            self.reorder_batch_threshold = min(self.reorder_batch_threshold, MAX_M)
-        self._mm_rows = self.vllm_config.scheduler_config.max_num_seqs
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> RocmRdnaMetadata:
-        md = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        num_decodes = num_decode_tokens = 0
-        if self.reorder_batch_threshold is not None:
-            num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
-                require_uniform=True,
-            )
-        future_keys, reach = mm_query_overlap(common_attn_metadata)
-        return RocmRdnaMetadata(
-            **{f.name: getattr(md, f.name) for f in fields(TritonAttentionMetadata)},
-            query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu,
-            seq_lens_cpu=common_attn_metadata.seq_lens_cpu_upper_bound,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            mm_future_keys=future_keys,
-            mm_reach=reach,
-            mm_ranges_decode=self._mm_ranges_decode(common_attn_metadata),
-        )
-
-    def _mm_ranges_decode(self, md: CommonAttentionMetadata) -> torch.Tensor | None:
-        """Write mm_decode_ranges to mm_ranges_buffer, a row per request."""
-        per_request = mm_decode_ranges(md)
-        if per_request is None:
-            return None
-        buf = mm_ranges_buffer(self.device, self._mm_rows)
-        if len(per_request) > buf.shape[0] or any(
-            len(spans) > MM_RANGES_CAPACITY for spans in per_request
-        ):
-            # A replayed CUDA graph must not read an earlier step's ranges.
-            buf[:, 0].fill_(0)
-            return None
-        rows = torch.zeros(len(per_request), buf.shape[1], dtype=torch.int32)
-        for i, spans in enumerate(per_request):
-            if spans:
-                rows[i, 0] = len(spans)
-                rows[i, 1 : 1 + 2 * len(spans)] = torch.tensor(spans).flatten()
-        buf[: len(per_request)].copy_(rows, non_blocking=True)
-        return buf
-
-
 class RocmRdnaAttentionBackend(TritonAttentionBackend):
     """TRITON_ATTN with the RDNA3.5 kernels."""
 
@@ -258,10 +174,6 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["RocmRdnaAttentionImpl"]:
         return RocmRdnaAttentionImpl
-
-    @staticmethod
-    def get_builder_cls() -> type[RocmRdnaMetadataBuilder]:
-        return RocmRdnaMetadataBuilder
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
@@ -319,6 +231,141 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # The kernels address a page as [H, N, K|V].
         return (KVCacheLayout.LBHNC,)
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        threshold = decode_threshold(
+            vllm_config, kv_cache_spec, 1, supports_spec_as_decode=True
+        )
+        self.decode_threshold: Final = (
+            min(threshold, MAX_M) if threshold is not None else None
+        )
+        self._mm_rows: Final = vllm_config.scheduler_config.max_num_seqs
+
+    def get_cudagraph_support(self) -> AttentionCGSupport:
+        # A prefill plan follows the host, so only uniform decode batches.
+        return AttentionCGSupport.UNIFORM_BATCH
+
+    def prepare(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Triton's state, decodes first and counted, plus the host's copy of
+        the batch for the prefill plan."""
+        super().prepare(common_attn_metadata, for_cudagraph_capture, **kwargs)
+        cm = common_attn_metadata
+        self.query_start_loc_cpu = cm.query_start_loc_cpu
+        # Upper bounds; they only balance the plan.
+        self.seq_lens_cpu = cm.seq_lens_cpu_upper_bound
+        # Leading decodes of one query length.
+        self.num_decodes = self.num_decode_tokens = 0
+        if self.decode_threshold is not None:
+            self.num_decodes, _, self.num_decode_tokens, _ = split_decodes_and_prefills(
+                cm, decode_threshold=self.decode_threshold, require_uniform=True
+            )
+        # (window, first sequence) -> (build, host plan, device plan, head
+        # group, query starts); the host plan outlives its non-blocking upload.
+        self.plans: dict = {}
+        self.mm_future_keys, self.mm_reach = mm_query_overlap(cm)
+        # The step's ranges for the decode kernel (mm_ranges_buffer); None if
+        # the model has none or they do not fit.
+        self.mm_ranges_decode = self._mm_ranges_decode(cm)
+
+    def _mm_ranges_decode(self, md: CommonAttentionMetadata) -> torch.Tensor | None:
+        """Write mm_decode_ranges to mm_ranges_buffer, a row per request."""
+        per_request = mm_decode_ranges(md)
+        if per_request is None:
+            return None
+        buf = mm_ranges_buffer(self.device, self._mm_rows)
+        if len(per_request) > buf.shape[0] or any(
+            len(spans) > MM_RANGES_CAPACITY for spans in per_request
+        ):
+            # A replayed CUDA graph must not read an earlier step's ranges.
+            buf[:, 0].fill_(0)
+            return None
+        rows = torch.zeros(len(per_request), buf.shape[1], dtype=torch.int32)
+        for i, spans in enumerate(per_request):
+            if spans:
+                rows[i, 0] = len(spans)
+                rows[i, 1 : 1 + 2 * len(spans)] = torch.tensor(spans).flatten()
+        buf[: len(per_request)].copy_(rows, non_blocking=True)
+        return buf
+
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        impl: TritonAttentionImpl,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        """The kernels when they can serve the call, else Triton's forward."""
+        assert isinstance(impl, RocmRdnaAttentionImpl)
+        if output_scale is not None or output_block_scale is not None:
+            # Quantized output: Triton's.
+            super().forward(
+                layer,
+                impl,
+                query,
+                key,
+                value,
+                output,
+                output_scale,
+                output_block_scale,
+            )
+            return
+        kv_cache = layer.kv_cache
+        n = self.num_actual_tokens
+        args = {
+            "q": query[:n],
+            "out": output[:n],
+            "seqused_k": self.seq_lens,
+            "block_table": self.block_table,
+            "max_seqlen_q": self.max_query_len,
+            "softmax_scale": impl.scale,
+            "causal": self.causal,
+            "window_size": impl.sliding_window,
+            "alibi_slopes": impl.alibi_slopes,
+            "sinks": impl.sinks,
+            "softcap": impl.logits_soft_cap,
+            "mm_prefix_range": self.mm_prefix_range_tensor,
+            "mm_future_keys": self.mm_future_keys,
+            "mm_reach": self.mm_reach,
+            "mm_ranges_decode": self.mm_ranges_decode,
+            "mm_prefix_clamp": getattr(layer, "mm_prefix_clamp_sliding_window", False),
+            "rswa_prefix_lens": self.rswa_prefix_lens,
+            "chunk_lookback": impl.chunk_lookback,
+            "kv_quant_mode": impl._kv_quant_mode,
+        }
+        nseq = self.seq_lens.shape[0]
+        max_query_len = self.max_query_len
+        if max_query_len <= MAX_M and n == nseq * max_query_len:
+            # Decode: every sequence the same M.
+            built = impl._prepare(kv_cache, **args)
+            if built is not None:
+                impl.kernel_calls += 1
+                impl._launch(built, kv_cache, args)
+                return
+        elif impl._serve_mixed(kv_cache, self, args) or impl._serve_prefill(
+            kv_cache, self, args
+        ):
+            impl.kernel_calls += 1
+            impl.prefill_calls += 1
+            return
+        impl.fallback_calls += 1
+        super().forward(layer, impl, query, key, value, output)
 
 
 class RocmRdnaAttentionImpl(TritonAttentionImpl):
@@ -481,86 +528,12 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             return None
         return self._built
 
-    def forward(
-        self,
-        layer: torch.nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: TritonAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """The kernels when they can serve the call, else Triton's forward."""
-        if (
-            attn_metadata is None
-            or output_scale is not None
-            or output_block_scale is not None
-        ):
-            # Profiling and quantized output: Triton's.
-            return super().forward(
-                layer,
-                query,
-                key,
-                value,
-                kv_cache,
-                attn_metadata,
-                output,
-                output_scale,
-                output_block_scale,
-            )
-        assert isinstance(attn_metadata, RocmRdnaMetadata)
-        n = attn_metadata.num_actual_tokens
-        args = {
-            "q": query[:n],
-            "out": output[:n],
-            "seqused_k": attn_metadata.seq_lens,
-            "block_table": attn_metadata.block_table,
-            "max_seqlen_q": attn_metadata.max_query_len,
-            "softmax_scale": self.scale,
-            "causal": attn_metadata.causal,
-            "window_size": self.sliding_window,
-            "alibi_slopes": self.alibi_slopes,
-            "sinks": self.sinks,
-            "softcap": self.logits_soft_cap,
-            "mm_prefix_range": attn_metadata.mm_prefix_range_tensor,
-            "mm_future_keys": attn_metadata.mm_future_keys,
-            "mm_reach": attn_metadata.mm_reach,
-            "mm_ranges_decode": attn_metadata.mm_ranges_decode,
-            "mm_prefix_clamp": getattr(layer, "mm_prefix_clamp_sliding_window", False),
-            "rswa_prefix_lens": attn_metadata.rswa_prefix_lens,
-            "chunk_lookback": self.chunk_lookback,
-            "kv_quant_mode": self._kv_quant_mode,
-        }
-        nseq = attn_metadata.seq_lens.shape[0]
-        max_query_len = attn_metadata.max_query_len
-        if max_query_len <= MAX_M and n == nseq * max_query_len:
-            # Decode: every sequence the same M.
-            built = self._prepare(kv_cache, **args)
-            if built is not None:
-                self.kernel_calls += 1
-                self._launch(built, kv_cache, args)
-                return output
-        elif self._serve_mixed(kv_cache, attn_metadata, args) or self._serve_prefill(
-            kv_cache, attn_metadata, args
-        ):
-            self.kernel_calls += 1
-            self.prefill_calls += 1
-            return output
-        self.fallback_calls += 1
-        return super().forward(
-            layer, query, key, value, kv_cache, attn_metadata, output
-        )
-
     def _serve_mixed(
-        self, kv_cache: torch.Tensor, md: TritonAttentionMetadata, kwargs: dict
+        self, kv_cache: torch.Tensor, md: RocmRdnaAttentionBackend, kwargs: dict
     ) -> bool:
         """Leading decodes on the decode kernel, the rest on the prefill
         kernel; False if a kernel cannot take its part."""
-        nd = getattr(md, "num_decodes", 0)
-        ndt = getattr(md, "num_decode_tokens", 0)
+        nd, ndt = md.num_decodes, md.num_decode_tokens
         nseq = kwargs["seqused_k"].shape[0]
         if not 0 < nd < nseq or torch.cuda.is_current_stream_capturing():
             return False
@@ -587,7 +560,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         return True
 
     def _serve_prefill(
-        self, kv_cache: torch.Tensor, md: RocmRdnaMetadata, kwargs: dict
+        self, kv_cache: torch.Tensor, md: RocmRdnaAttentionBackend, kwargs: dict
     ) -> bool:
         """Run the prefill kernel; False if it cannot serve the call."""
         launch = self._prepare_prefill(kv_cache, md, kwargs)
@@ -599,7 +572,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
     def _prepare_prefill(
         self,
         kv_cache: torch.Tensor,
-        md: TritonAttentionMetadata,
+        md: RocmRdnaAttentionBackend,
         kwargs: dict,
         first: int = 0,
     ) -> Callable[[], None] | None:
@@ -629,10 +602,9 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             mm_ranges = mm_ranges[first : first + nseq] if planned else mm_ranges[first]
         if planned:
             # The host's copy must be this step's.
-            starts = getattr(md, "query_start_loc_cpu", None)
+            starts = md.query_start_loc_cpu
             if (
-                starts is None
-                or starts.shape[0] != first + nseq + 1
+                starts.shape[0] != first + nseq + 1
                 or int(starts[-1]) - int(starts[first]) != m
             ):
                 self._reject("prefill batch without the host's query starts")
@@ -640,7 +612,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         hq, hkv, d = self.num_heads, self.num_kv_heads, self.head_size
         if planned:
             variant, plan, head_group, starts = self._plan(
-                cast(RocmRdnaMetadata, md), block_size, win, first, q
+                md, block_size, win, first, q
             )
         else:
             variant = prefill_variant_for(hq, hkv, d, block_size, 1, win, q.dtype, m)
@@ -687,7 +659,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
 
     def _plan(
         self,
-        md: RocmRdnaMetadata,
+        md: RocmRdnaAttentionBackend,
         block_size: int,
         win: int,
         first: int,

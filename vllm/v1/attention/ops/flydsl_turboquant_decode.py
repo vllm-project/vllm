@@ -552,8 +552,8 @@ def flydsl_turboquant_decode_attention(
 
     # ---- Partition count (FA2 split-KV) ----------------------------------
     #
-    # FlyDSL runs INSIDE FULL cudagraph (TurboQuantMetadataBuilder._cudagraph_
-    # support = UNIFORM_BATCH). That means the gridDim baked at capture
+    # FlyDSL runs INSIDE FULL cudagraph (TurboQuantAttentionBackend's
+    # cudagraph support is UNIFORM_BATCH). That means the gridDim baked at capture
     # time MUST equal the gridDim at replay — the kernel launch parameters
     # are recorded into the captured graph. So `num_partitions` (which
     # becomes gridDim.z) MUST be derived from a stable source that produces

@@ -220,11 +220,10 @@ def test_b12x_attention_lazily_prepares_decode_bucket(monkeypatch) -> None:
     impl._scratch_nbytes = 128
     impl._extend_plans = {}
     impl._verify_q_per_req = 0
-    metadata = SimpleNamespace(max_query_len=1)
     monkeypatch.setattr(b12x, "_capture_alloc_forbidden", lambda: False)
 
-    assert impl._select_plan(metadata, 7, 7, 7, 64) is plan
-    assert impl._select_plan(metadata, 7, 7, 7, 64) is plan
+    assert impl._select_plan(1, 7, 7, 7, 64) is plan
+    assert impl._select_plan(1, 7, 7, 7, 64) is plan
     assert created == [(64, 7)]
 
 

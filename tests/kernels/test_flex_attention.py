@@ -18,7 +18,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.flex_attention import (
     BlockSparsityHint,
-    FlexAttentionMetadataBuilder,
+    FlexAttentionBackend,
     create_block_mask_compiled,
     physical_to_logical_mapping,
 )
@@ -37,7 +37,7 @@ def test_flex_attention_default_block_sizes(
     uses_paged_kv: bool,
     expected: tuple[int, int],
 ):
-    block_sizes = FlexAttentionMetadataBuilder._get_block_sizes(
+    block_sizes = FlexAttentionBackend._get_block_sizes(
         AttentionConfig(),
         cache_block_size=16,
         uses_paged_kv=uses_paged_kv,
@@ -46,7 +46,7 @@ def test_flex_attention_default_block_sizes(
 
 
 def test_flex_attention_explicit_block_sizes_override_encoder_defaults():
-    block_sizes = FlexAttentionMetadataBuilder._get_block_sizes(
+    block_sizes = FlexAttentionBackend._get_block_sizes(
         AttentionConfig(
             flex_attn_q_block_size=64,
             flex_attn_kv_block_size=32,
@@ -65,7 +65,7 @@ def test_flex_attention_hybrid_block_size_gets_bounded_kernel_tile(
     kernel must cover with a bounded power-of-2 tile to fit in shared memory."""
     from vllm.v1.attention.backends.flex_attention import get_kernel_options
 
-    q_block_size, kv_block_size = FlexAttentionMetadataBuilder._get_block_sizes(
+    q_block_size, kv_block_size = FlexAttentionBackend._get_block_sizes(
         AttentionConfig(),
         cache_block_size=cache_block_size,
         uses_paged_kv=True,
@@ -86,7 +86,7 @@ def test_encoder_masks_reused_within_batch():
         registered_attention_layers(config, ["full"], encoder),
         registered_attention_layers(config, ["local"], encoder, sliding_window=8),
     ):
-        builder = FlexAttentionMetadataBuilder(
+        backend = FlexAttentionBackend(
             create_standard_kv_cache_spec(config),
             ["full", "local"],
             config,
@@ -97,24 +97,24 @@ def test_encoder_masks_reused_within_batch():
         common = create_common_attn_metadata(
             BatchSpec(seq_lens=lengths, query_lens=lengths), 16, device
         )
-        return builder.build(0, common)
+        backend.prepare(common)
 
     # Same token count, different packed sequence boundaries.
     for lengths in ([240, 16], [16, 240]):
-        meta = build(lengths)
-        full = meta.block_mask
+        build(lengths)
+        full = backend.block_mask
         assert full is not None
-        meta.sliding_window = 8
-        local = meta.build_block_mask()
-        meta.sliding_window = None
-        assert meta.build_block_mask() is full
+        backend.sliding_window = 8
+        local = backend.build_block_mask()
+        backend.sliding_window = None
+        assert backend.build_block_mask() is full
         q = torch.tensor(0, device=device)
         kv = torch.tensor([7, 8, 16], device=device)
         assert local.mask_mod(q, q, q, kv).tolist() == [True, False, False]
         allowed = full.mask_mod(q, q, q, kv).tolist()
         assert allowed == [True, True, lengths[0] > 16]
-        meta.sliding_window = 8
-        assert meta.build_block_mask() is local
+        backend.sliding_window = 8
+        assert backend.build_block_mask() is local
 
 
 @pytest.mark.skipif(
@@ -431,7 +431,7 @@ def test_encoder_flex_attention_vs_default_backend(
     not torch.cuda.is_available(),
     reason="CUDA not available",
 )
-def test_block_mask_direct_vs_slow_path():
+def test_block_mask_direct_vs_slow_path(monkeypatch):
     """Test that direct path block mask is a superset of slow path.
 
     The direct path may include extra blocks for performance (over-estimation),
@@ -454,26 +454,19 @@ def test_block_mask_direct_vs_slow_path():
     )
 
     with registered_attention_layers(vllm_config, ["layer"]):
-        builder = FlexAttentionMetadataBuilder(
-            kv_cache_spec, ["layer"], vllm_config, device
-        )
+        backend = FlexAttentionBackend(kv_cache_spec, ["layer"], vllm_config, device)
 
-    metadata_direct = builder.build(
-        common_prefix_len=0, common_attn_metadata=common_attn_metadata
-    )
-    builder.direct_build = False
-    metadata_slow = builder.build(
-        common_prefix_len=0, common_attn_metadata=common_attn_metadata
-    )
-
-    assert metadata_direct.block_mask is not None
-    assert metadata_slow.block_mask is not None
+    backend.prepare(common_attn_metadata)
+    direct_mask = backend.block_mask
+    monkeypatch.setattr(backend, "direct_build", False)
+    backend.prepare(common_attn_metadata)
+    slow_mask = backend.block_mask
 
     # Extract block indices for comparison, B, H are the same
-    direct_indices = metadata_direct.block_mask.kv_indices[0, 0]
-    slow_indices = metadata_slow.block_mask.kv_indices[0, 0]
-    direct_num = metadata_direct.block_mask.kv_num_blocks[0, 0]
-    slow_num = metadata_slow.block_mask.kv_num_blocks[0, 0]
+    direct_indices = direct_mask.kv_indices[0, 0]
+    slow_indices = slow_mask.kv_indices[0, 0]
+    direct_num = direct_mask.kv_num_blocks[0, 0]
+    slow_num = slow_mask.kv_num_blocks[0, 0]
 
     # main test: every block needed by slow path must be in direct path
     num_groups = direct_num.shape[0]
@@ -503,7 +496,9 @@ def test_block_mask_direct_vs_slow_path():
 )
 @pytest.mark.parametrize("direct_build", [True, False])
 @torch.inference_mode()
-def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build):
+def test_flex_attention_request_count_changes_reuse_compiled_graph(
+    monkeypatch, direct_build
+):
     """Request-count changes preserve attention results and compiled graph reuse."""
     from torch._dynamo.testing import CompileCounterWithBackend
     from torch.nn.attention.flex_attention import flex_attention
@@ -520,10 +515,10 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
         max_num_batched_tokens=128,
     )
     with registered_attention_layers(config, ["layer"]):
-        builder = FlexAttentionMetadataBuilder(
+        backend = FlexAttentionBackend(
             create_standard_kv_cache_spec(config), ["layer"], config, device
         )
-    builder.direct_build = direct_build
+    monkeypatch.setattr(backend, "direct_build", direct_build)
     query = torch.randn(1, 2, 32, 64, device=device)
     key = torch.randn(1, 2, 640, 64, device=device)
     value = torch.randn_like(key)
@@ -531,7 +526,7 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
     counter = CompileCounterWithBackend("inductor")
     compiled_attention = torch.compile(flex_attention, backend=counter, fullgraph=True)
 
-    def build_metadata(num_reqs):
+    def prepare(num_reqs):
         # Keep Q/K tensor and block-mask sizes fixed to isolate request counts.
         common = create_common_attn_metadata(
             BatchSpec(seq_lens=[64] * num_reqs, query_lens=[32 // num_reqs] * num_reqs),
@@ -542,14 +537,14 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
         common.block_table_tensor.copy_(
             torch.arange(1, num_reqs * 4 + 1, device=device).view(num_reqs, 4)
         )
-        return builder.build(0, common)
+        backend.prepare(common)
 
-    def attend(metadata):
+    def attend():
         return compiled_attention(
             query,
             key,
             value,
-            block_mask=metadata.block_mask,
+            block_mask=backend.block_mask,
             kernel_options=kernel_options,
         )
 
@@ -566,19 +561,17 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
         )
 
     for num_reqs in (4, 2, 1, 8, 1):
-        metadata = build_metadata(num_reqs)
-        torch.testing.assert_close(
-            attend(metadata), reference(num_reqs), atol=1e-4, rtol=1e-4
-        )
+        prepare(num_reqs)
+        torch.testing.assert_close(attend(), reference(num_reqs), atol=1e-4, rtol=1e-4)
     assert counter.frame_count == 1
 
     if direct_build:
         torch.accelerator.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            output = attend(metadata)
+            output = attend()
         for num_reqs in (8, 2, 1):
-            metadata = build_metadata(num_reqs)
+            prepare(num_reqs)
             graph.replay()
             torch.testing.assert_close(
                 output, reference(num_reqs), atol=1e-4, rtol=1e-4
@@ -641,27 +634,16 @@ def test_block_sparsity_hint_prunes_blocks():
     )
 
     with registered_attention_layers(vllm_config, ["layer"]):
-        builder = FlexAttentionMetadataBuilder(
-            kv_cache_spec, ["layer"], vllm_config, device
-        )
+        backend = FlexAttentionBackend(kv_cache_spec, ["layer"], vllm_config, device)
 
-    metadata_no_hint = builder.build(
-        common_prefix_len=0, common_attn_metadata=common_attn_metadata
-    )
-    metadata_no_hint.block_mask = metadata_no_hint._build_block_mask_direct()
-    assert metadata_no_hint.block_mask.kv_num_blocks.max().item() > 1
+    backend.prepare(common_attn_metadata)
+    assert backend._build_block_mask_direct().kv_num_blocks.max().item() > 1
 
     def diagonal_hint(q_block_idx, kv_block_idx, block_size):
         return q_block_idx == kv_block_idx
 
-    metadata_with_hint = builder.build(
-        common_prefix_len=0, common_attn_metadata=common_attn_metadata
-    )
-    metadata_with_hint.block_sparsity_hint = BlockSparsityHint(
-        hint_fn=diagonal_hint,
-    )
-    metadata_with_hint.block_mask = metadata_with_hint._build_block_mask_direct()
-    assert metadata_with_hint.block_mask.kv_num_blocks.max().item() <= 1
+    backend.block_sparsity_hint = BlockSparsityHint(hint_fn=diagonal_hint)
+    assert backend._build_block_mask_direct().kv_num_blocks.max().item() <= 1
 
 
 if __name__ == "__main__":

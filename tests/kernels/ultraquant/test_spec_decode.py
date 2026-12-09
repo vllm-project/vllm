@@ -12,12 +12,12 @@ import torch
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.turboquant_attn import (
-    TurboQuantAttentionImpl,
-    TurboQuantMetadata,
+    TurboQuantAttentionBackend,
+    TurboQuantBatch,
 )
 from vllm.v1.attention.backends.ultraquant_attn import (
+    UltraQuantAttentionBackend,
     UltraQuantAttentionImpl,
-    UltraQuantMetadataBuilder,
     _split_multi_query_decode,
 )
 from vllm.v1.attention.ops.ultraquant.format import slot_size
@@ -69,11 +69,11 @@ def test_ragged_verify_batch_matches_causal_reference():
     )
     metadata = _split_multi_query_decode(
         num_rows,
-        TurboQuantMetadata(
+        TurboQuantBatch(
             seq_lens=torch.tensor([N] * B + [0], dtype=torch.int32, device=device),
-            slot_mapping=torch.empty(0, dtype=torch.int64, device=device),
             block_table=torch.cat([block_table, torch.zeros_like(block_table[:1])]),
             query_start_loc=query_start_loc,
+            max_query_len=max(query_lens),
             max_seq_len=N,
         ),
     )
@@ -109,14 +109,14 @@ def test_ragged_verify_batch_matches_causal_reference():
     assert torch.isfinite(actual[row:]).all()
 
 
-def _verify_builder(
+def _verify_backend(
     monkeypatch,
     *,
     head_size=256,
     num_heads=6,
     num_spec_tokens=5,
     flydsl=True,
-) -> UltraQuantMetadataBuilder:
+) -> UltraQuantAttentionBackend:
     from vllm.v1.attention.backends import turboquant_attn, ultraquant_attn
     from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -155,11 +155,8 @@ def _verify_builder(
         dtype=torch.uint8,
         state_content_bytes=272,
     )
-    return UltraQuantMetadataBuilder(
-        kv_cache_spec=spec,
-        layer_names=["layers.0.self_attn.attn"],
-        vllm_config=config,
-        device=torch.device("cpu"),
+    return UltraQuantAttentionBackend(
+        spec, ["layers.0.self_attn.attn"], config, torch.device("cpu")
     )
 
 
@@ -185,11 +182,11 @@ def _cam(query_lens, seq_lens):
 
 def test_spec_as_decode_follows_static_flydsl_eligibility(monkeypatch):
     # Eligible: head 256, group 6. The threshold is the verify width.
-    assert _verify_builder(monkeypatch).reorder_batch_threshold == 6
+    assert _verify_backend(monkeypatch).decode_threshold == 6
     # k=8 is width 9, wider than the kernel. The impl splits it per token, so
-    # the builder still opts in.
-    builder = _verify_builder(monkeypatch, num_spec_tokens=8)
-    assert builder.reorder_batch_threshold == 9
+    # the backend still opts in.
+    backend = _verify_backend(monkeypatch, num_spec_tokens=8)
+    assert backend.decode_threshold == 9
 
 
 @pytest.mark.parametrize(
@@ -201,23 +198,27 @@ def test_spec_as_decode_follows_static_flydsl_eligibility(monkeypatch):
     ],
 )
 def test_spec_as_decode_off_when_flydsl_cannot_serve(monkeypatch, kwargs):
-    builder = _verify_builder(monkeypatch, **kwargs)
-    assert builder.reorder_batch_threshold == 1
+    backend = _verify_backend(monkeypatch, **kwargs)
+    assert backend.decode_threshold == 1
     # A k-token verify is then a continuation, as it was before spec-as-decode.
-    meta = builder.build(0, _cam([6, 4], [128, 96]))
-    assert meta.num_decodes == 0
+    backend.prepare(_cam([6, 4], [128, 96]))
+    assert backend.decode is None
+    assert backend.prefill is not None
 
 
 def test_pure_verify_batch_routes_as_decode(monkeypatch):
-    builder = _verify_builder(monkeypatch)
-    # Two verify requests, no prefill. max_query_len > 1 must not set is_prefill.
-    meta = builder.build(0, _cam([6, 4], [128, 96]))
-    assert meta.num_decodes == 2
-    assert meta.is_prefill is False
+    backend = _verify_backend(monkeypatch)
+    # Two verify requests, no prefill. max_query_len > 1 must not make it a
+    # mixed batch.
+    backend.prepare(_cam([6, 4], [128, 96]))
+    assert backend.prefill is None
+    assert backend.decode is not None
+    assert backend.decode.seq_lens.shape[0] == 2
 
-    mixed = builder.build(0, _cam([6, 64], [128, 64]))
-    assert mixed.num_decodes == 1
-    assert mixed.is_prefill is True
+    backend.prepare(_cam([6, 64], [128, 64]))
+    assert backend.decode is not None
+    assert backend.decode.seq_lens.shape[0] == 1
+    assert backend.prefill is not None
 
 
 def test_mixed_verify_slice_keeps_real_width(monkeypatch):
@@ -227,11 +228,11 @@ def test_mixed_verify_slice_keeps_real_width(monkeypatch):
     The verify slice is ragged, and its longest request is 4, so the decode
     call carries max_query_len 4. TurboQuant's own helper stays at 1.
     """
-    builder = _verify_builder(monkeypatch)
-    meta = builder.build(0, _cam([2, 4, 64], [128, 96, 64]))
-    assert meta.num_decodes == 2
-    assert meta.num_decode_tokens == 6
-    assert meta.is_prefill is True
+    backend = _verify_backend(monkeypatch)
+    cam = _cam([2, 4, 64], [128, 96, 64])
+    backend.prepare(cam)
+    assert backend.num_decode_tokens == 6
+    assert backend.prefill is not None
 
     impl = UltraQuantAttentionImpl.__new__(UltraQuantAttentionImpl)
     impl.num_heads = 6
@@ -239,35 +240,37 @@ def test_mixed_verify_slice_keeps_real_width(monkeypatch):
     impl.num_kv_heads = 1
     seen: dict[str, object] = {}
 
-    def decode(query, kv_cache, attn_metadata, *args, **kwargs):
+    def decode(query, kv_cache, batch, *args, **kwargs):
         del kv_cache, args, kwargs
-        seen["decode_max_q"] = int(attn_metadata.max_query_len)
+        seen["decode_max_q"] = int(batch.max_query_len)
         seen["decode_rows"] = query.shape[0]
-        seen["decode_reqs"] = int(attn_metadata.seq_lens.shape[0])
-        seen["qsl"] = attn_metadata.query_start_loc.tolist()
+        seen["decode_reqs"] = int(batch.seq_lens.shape[0])
+        seen["qsl"] = batch.query_start_loc.tolist()
         return torch.zeros(query.shape[0], impl.num_heads, impl.head_size)
 
-    def prefill(query, key, value, kv_cache, attn_metadata, *args, **kwargs):
+    def prefill(query, key, value, kv_cache, batch, *args, **kwargs):
         del key, value, kv_cache, args, kwargs
         seen["prefill_rows"] = query.shape[0]
-        seen["prefill"] = bool(attn_metadata.is_prefill)
+        seen["prefill_max_q"] = int(batch.max_query_len)
         return torch.zeros(query.shape[0], impl.num_heads, impl.head_size)
 
     impl._ensure_on_device = lambda layer, device: None
     impl._decode_attention = decode
     impl._prefill_attention = prefill
 
-    n = meta.num_actual_tokens
+    n = cam.num_actual_tokens
     flat_q = impl.num_heads * impl.head_size
     flat_kv = impl.num_kv_heads * impl.head_size
-    layer = SimpleNamespace(_tq_Pi=None, _tq_PiT=None, _tq_centroids=None)
-    impl.forward(
+    layer = SimpleNamespace(
+        _tq_Pi=None, _tq_PiT=None, _tq_centroids=None, kv_cache=torch.zeros(2, 4, 8)
+    )
+    backend.forward(
         layer,
+        impl,
         torch.zeros(n, flat_q),
         torch.zeros(n, flat_kv),
         torch.zeros(n, flat_kv),
-        torch.zeros(2, 4, 8),
-        meta,
+        torch.zeros(n, flat_q),
     )
 
     assert seen == {
@@ -276,18 +279,17 @@ def test_mixed_verify_slice_keeps_real_width(monkeypatch):
         "decode_reqs": 2,
         "qsl": [0, 2, 6],
         "prefill_rows": 64,
-        "prefill": True,
+        "prefill_max_q": 64,
     }
 
-    one = builder.build(0, _cam([1, 64], [32, 64]))
-    assert impl._decode_slice_max_query_len(one, one.num_decodes) == 1
+    assert backend._decode_slice_max_query_len(_cam([1, 64], [32, 64]), 1) == 1
 
-    wide = builder.build(0, _cam([2, 4, 64], [128, 96, 64]))
+    wide = _cam([2, 4, 64], [128, 96, 64])
     wide.query_start_loc_cpu = torch.tensor([0, 9, 73], dtype=torch.int32)
-    assert impl._decode_slice_max_query_len(wide, 1) == 9
+    assert backend._decode_slice_max_query_len(wide, 1) == 9
 
-    base = TurboQuantAttentionImpl.__new__(TurboQuantAttentionImpl)
-    assert base._decode_slice_max_query_len(meta, meta.num_decodes) == 1
+    base = TurboQuantAttentionBackend.__new__(TurboQuantAttentionBackend)
+    assert base._decode_slice_max_query_len(cam, 2) == 1
 
 
 def _pool_cfg(max_seqs, max_tokens, capture, nspec):

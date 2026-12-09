@@ -378,9 +378,7 @@ def run_attention_backend(
         instance = backend_cls(kv_cache_spec, layer_names, vllm_config, device)
         if not use_direct_block_mask:
             stack.enter_context(
-                unittest.mock.patch.object(
-                    instance.metadata_builder, "direct_build", False
-                )
+                unittest.mock.patch.object(instance, "direct_build", False)
             )
         instance.prepare(common_attn_metadata)
 

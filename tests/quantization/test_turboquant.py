@@ -356,7 +356,7 @@ class TestTurboQuantWorkspaceReservation:
             state_content_bytes=102,
         )
 
-    def test_metadata_builder_reserves_decode_and_continuation_prefill_workspace(
+    def test_backend_reserves_decode_and_continuation_prefill_workspace(
         self, monkeypatch
     ):
         from vllm.v1.attention.backends import turboquant_attn
@@ -378,7 +378,7 @@ class TestTurboQuantWorkspaceReservation:
             lambda: True,
         )
 
-        turboquant_attn.TurboQuantMetadataBuilder(
+        turboquant_attn.TurboQuantAttentionBackend(
             kv_cache_spec=self._fake_kv_cache_spec(),
             layer_names=["layers.0.self_attn.attn"],
             vllm_config=self._fake_vllm_config(),
@@ -397,9 +397,7 @@ class TestTurboQuantWorkspaceReservation:
             ),
         ]
 
-    def test_metadata_builder_skips_continuation_prefill_when_disabled(
-        self, monkeypatch
-    ):
+    def test_backend_skips_continuation_prefill_when_disabled(self, monkeypatch):
         from vllm.v1.attention.backends import turboquant_attn
 
         calls = []
@@ -419,7 +417,7 @@ class TestTurboQuantWorkspaceReservation:
             lambda: True,
         )
 
-        turboquant_attn.TurboQuantMetadataBuilder(
+        turboquant_attn.TurboQuantAttentionBackend(
             kv_cache_spec=self._fake_kv_cache_spec(),
             layer_names=["layers.0.self_attn.attn"],
             vllm_config=self._fake_vllm_config(enable_chunked_prefill=False),

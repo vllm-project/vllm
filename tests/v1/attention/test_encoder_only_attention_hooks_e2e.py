@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end test of the encoder attention hooks through `LLM`: a BERT model
-registered in-process runs its own Flex backend and metadata (a causal mask
+registered in-process runs its own Flex backend (a causal mask
 within each request) on half of its layers and the selected backend on the
 rest. Its outputs must match a reference that applies the two masks per layer,
 and the stock model must be unchanged."""
@@ -44,22 +44,11 @@ def _causal_within_request(mask_mod):
     return mask
 
 
-class _CausalMetadata(flex_attention.FlexAttentionMetadata):
-    def get_mask_mod(self):
-        return _causal_within_request(super().get_mask_mod())
-
-
-class _CausalBuilder(flex_attention.FlexAttentionMetadataBuilder):
-    def _make_metadata(self, **kwargs):
-        return _CausalMetadata(**kwargs)
-
-
 # Same class name as the stock backend, as is natural in a plugin's module: the
 # model's layers must still get their own attention group.
 class FlexAttentionBackend(flex_attention.FlexAttentionBackend):
-    @staticmethod
-    def get_builder_cls():
-        return _CausalBuilder
+    def get_mask_mod(self):
+        return _causal_within_request(super().get_mask_mod())
 
 
 def _num_own_layers(num_hidden_layers: int) -> int:
