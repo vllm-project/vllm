@@ -30,8 +30,14 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.forward_context import get_forward_context, set_forward_context
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.aiter import (
+    AiterFp8BlockLinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8BlockLinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.triton import (
+    TritonFp8BlockLinearKernel,
 )
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import ColumnParallelLinear
@@ -286,6 +292,13 @@ class TestMLAAttentionFp8GroupQuantPatternModel(MLAAttentionQuantPatternModel):
     quant_config = Fp8Config(
         weight_block_size=[128, 128],
     )
+    # Use a kernel that quantizes through per_token_group_fp8_quant
+    # (not the deepgemm packed variant).
+    force_kernel: type = (
+        TritonFp8BlockLinearKernel
+        if current_platform.is_rocm()
+        else CutlassFp8BlockLinearKernel
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -301,15 +314,13 @@ class TestMLAAttentionFp8GroupQuantPatternModel(MLAAttentionQuantPatternModel):
                 self.weight_block_size = [128, 128]
                 super().__init__(*a, **kw)
 
-        # Force CutlassFp8BlockScaledMMKernel to ensure the graph uses
-        # per_token_group_fp8_quant (not the deepgemm packed variant).
         self.block_fp8_linear = _BlockFP8Layer(
             weight_shape=(self.output_dim, self.output_dim),
             activation_quant_key=self.quant_key,
             weight_quant_key=weight_quant_key,
             input_dtype=self.dtype,
             device=device,
-            force_kernel=CutlassFp8BlockScaledMMKernel,
+            force_kernel=self.force_kernel,
         )
 
         w = kwargs.get("w")
@@ -339,6 +350,13 @@ class TestMLAAttentionFp8GroupQuantPatternModel(MLAAttentionQuantPatternModel):
         return self.block_fp8_linear(attn_output)
 
 
+class TestMLAAttentionAiterFp8GroupQuantPatternModel(
+    TestMLAAttentionFp8GroupQuantPatternModel
+):
+    aiter_quant = True
+    force_kernel = AiterFp8BlockLinearKernel
+
+
 def is_nvfp4_supported():
     return current_platform.has_device_capability(100)
 
@@ -349,6 +367,7 @@ PATTERN_TEST_MODELS_MLA_FP8: list[tuple[str, type]] = []
 PATTERN_TEST_MODELS_MLA_GROUP_FP8: list[tuple[str, type]] = []
 PATTERN_TEST_MODELS_MLA_FP4: list[tuple[str, type]] = []
 BACKENDS_MLA_FP8: list[AttentionBackendEnum] = []
+BACKENDS_MLA_GROUP_FP8: list[AttentionBackendEnum] = []
 BACKENDS_MLA_FP4: list[AttentionBackendEnum] = []
 
 if current_platform.is_cuda():
@@ -373,11 +392,10 @@ if current_platform.is_cuda():
         )
     ]
     BACKENDS_MLA_FP8 = [AttentionBackendEnum.TRITON_MLA]
+    BACKENDS_MLA_GROUP_FP8 = BACKENDS_MLA_FP8
     BACKENDS_MLA_FP4 = [AttentionBackendEnum.TRITON_MLA]
 elif current_platform.is_rocm():
-    # ROCm supports the static-FP8 output-quant fusion through AITER MLA.
-    # Per-group FP8 still relies on the CUDA-only CUTLASS block-scaled
-    # kernel, and NVFP4 is NVIDIA-specific.
+    # NVFP4 is NVIDIA-specific.
     MLA_DIMS = [(16, 128, 64, 128, 512)]
     PATTERN_TEST_MODELS_MLA_FP8 = [
         (
@@ -385,7 +403,14 @@ elif current_platform.is_rocm():
             TestMLAAttentionFp8StaticQuantPatternModel,
         )
     ]
+    PATTERN_TEST_MODELS_MLA_GROUP_FP8 = [
+        (
+            "deepseek-ai/DeepSeek-V3",
+            TestMLAAttentionFp8GroupQuantPatternModel,
+        )
+    ]
     BACKENDS_MLA_FP8 = [AttentionBackendEnum.ROCM_AITER_MLA]
+    BACKENDS_MLA_GROUP_FP8 = [AttentionBackendEnum.TRITON_MLA]
 
 
 @pytest.mark.parametrize(
@@ -407,7 +432,7 @@ elif current_platform.is_rocm():
     )
     + list(
         flat_product(
-            BACKENDS_MLA_FP8,
+            BACKENDS_MLA_GROUP_FP8,
             PATTERN_TEST_MODELS_MLA_GROUP_FP8,
             ["+quant_fp8"],
         )
@@ -494,12 +519,10 @@ def test_mla_attention_quant_pattern(
             device=device,
             vllm_config=vllm_config_unfused,
         )
-        if (
-            model_class is TestMLAAttentionFp8GroupQuantPatternModel
-            and type(model_unfused.block_fp8_linear.kernel)
-            is not CutlassFp8BlockScaledMMKernel
+        if issubclass(model_class, TestMLAAttentionFp8GroupQuantPatternModel) and (
+            type(model_unfused.block_fp8_linear.kernel) is not model_class.force_kernel
         ):
-            pytest.skip("CUTLASS FP8 block kernel is not supported on this platform")
+            pytest.skip(f"{model_class.force_kernel.__name__} is not supported here")
         model_unfused = model_unfused.to(device)
         # HACK: See #131044
         result_unfused_0 = model_unfused(q, kv_c_normed, k_pe)  # noqa: F841
@@ -566,6 +589,8 @@ def test_mla_attention_quant_pattern(
     aiter_quant = getattr(model_class, "aiter_quant", False)
     if "-quant_fp8" in custom_ops_list:
         quant_op = torch.ops.aten.reciprocal
+    elif aiter_quant and is_per_group:
+        quant_op = rocm_aiter_ops.get_group_quant_op()
     elif aiter_quant or rocm_aiter_ops.is_linear_fp8_enabled():
         quant_op = torch.ops.vllm.rocm_aiter_per_tensor_quant.default
     else:
@@ -626,6 +651,34 @@ def test_rocm_aiter_static_quant_mla_attention(
                 custom_ops="+quant_fp8",
                 model_name="deepseek-ai/DeepSeek-V2-Lite",
                 model_class=TestMLAAttentionAiterFp8StaticQuantPatternModel,
+                backend=AttentionBackendEnum.ROCM_AITER_MLA,
+                dist_init=dist_init,
+                disable_vllm_compile_cache=disable_vllm_compile_cache,
+                workspace_init=workspace_init,
+            )
+    finally:
+        rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm() or not is_aiter_found_and_supported(),
+    reason="Requires ROCm AITER MLA attention and quantization",
+)
+def test_rocm_aiter_group_quant_mla_attention(
+    dist_init, disable_vllm_compile_cache, workspace_init, monkeypatch
+):
+    """Fuse AITER's per-group FP8 quant into the AITER MLA attention output."""
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("VLLM_ROCM_USE_AITER", "1")
+            rocm_aiter_ops.refresh_env_variables()
+            test_mla_attention_quant_pattern(
+                *MLA_DIMS[0],
+                batch_size=8,
+                dtype=torch.bfloat16,
+                custom_ops="+quant_fp8",
+                model_name="deepseek-ai/DeepSeek-V3",
+                model_class=TestMLAAttentionAiterFp8GroupQuantPatternModel,
                 backend=AttentionBackendEnum.ROCM_AITER_MLA,
                 dist_init=dist_init,
                 disable_vllm_compile_cache=disable_vllm_compile_cache,

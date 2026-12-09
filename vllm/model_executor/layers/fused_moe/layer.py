@@ -243,6 +243,11 @@ def FusedMoEFactory(
     vllm_config = get_current_vllm_config()
 
     layer_name = prefix
+    is_lora_enabled = False
+    if (lora_config := vllm_config.lora_config) is not None:
+        from vllm.lora.utils import is_in_target_modules
+
+        is_lora_enabled = is_in_target_modules(layer_name, lora_config.target_modules)
 
     moe_activation = MoEActivation.from_str(activation)
     is_act_and_mul = moe_activation.is_gated
@@ -395,7 +400,7 @@ def FusedMoEFactory(
         max_num_tokens=max_num_batched_tokens,
         elastic_ep_max_dp_size=vllm_config.parallel_config.elastic_ep_max_dp_size,
         has_bias=has_bias,
-        is_lora_enabled=vllm_config.lora_config is not None,
+        is_lora_enabled=is_lora_enabled,
         shared_expert_prefix=shared_expert_prefix,
         activation=moe_activation,
         device=vllm_config.device_config.device,

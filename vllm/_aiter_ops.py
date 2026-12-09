@@ -433,11 +433,7 @@ def _rocm_aiter_fused_moe_impl(
             shared_expert_id=shared_expert_id,
         )
     if q_dtype_a is not None:
-        # DeepSeek V4.1 a4w4 override (use_mxfp4_w4a4_dsv4 in
-        # rocm_aiter_moe.py) or an MXFP8 deferred_activation_key (oracle/mxfp4.py).
-        # rocm_aiter_ops.fused_moe_supports_quant_dtype_a() is checked at config
-        # time for both, so this is only reached on an AITER build new enough to
-        # accept it.
+        # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
     return fused_moe(
@@ -882,7 +878,7 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
                 qo_indptr.shape[0], dtype=torch.int32, device=q.device
             )
 
-    if q.dtype == FP8_DTYPE:
+    if q.dtype == FP8_DTYPE or q.shape[1] in (64, 128):
         assert kv_indices is not None
         num_kv_splits, num_kv_splits_indptr = get_meta_param(
             None,
@@ -893,9 +889,10 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
             q.dtype,
         )
         if num_kv_splits == 1:
-            # gfx942's one-split FP8 asm writes the final output directly but
-            # does not write either LSE buffer. Force the normal split reducer,
-            # which produces both the same output and an accurate natural LSE.
+            # gfx942's one-split FP8 asm and the BF16 64/128-head one
+            # (ROCm/aiter#6971) write the final output directly but not the
+            # LSE. Force the normal split reducer, which produces both the
+            # same output and an accurate natural LSE.
             num_kv_splits = 2
             num_kv_splits_indptr = torch.arange(
                 0,
@@ -953,7 +950,7 @@ def _rocm_aiter_w8a8_gemm_impl(
     # gemm_a8w8_CK(a, b, scale_a, scale_b, bias) expects
     # a to be [M, K]
     # b to be [N, K]
-    # CutlassInt8ScaledMMLinearKernel prepare weight `w_q` in [K, N] format
+    # prepare_int8_scaled_mm_weights leaves weight `w_q` in [K, N] format
     return gemm_a8w8_CK(A, B, As, Bs, bias, output_dtype)
 
 
@@ -1228,7 +1225,7 @@ def _rocm_aiter_triton_per_tensor_fp8_gemm_impl(
             A, B.t(), x_scale_vec, w_scale_vec, dtype=out_dtype, backend="triton"
         )
 
-    from vllm.model_executor.kernels.linear.scaled_mm.rocm import (
+    from vllm.model_executor.kernels.linear.fp8.rocm import (
         rocm_per_tensor_float_w8a8_scaled_mm_impl,
     )
 
@@ -2787,24 +2784,38 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     def is_flydsl_quick_reduce_available(cls) -> bool:
-        """Whether AITER's FlyDSL INT4 QuickReduce can run here.
-
-        It runs AITER kernels, so VLLM_ROCM_USE_AITER remains the one switch
-        that turns it off. AITER's QuickAllReduceInt4 supports gfx942 and
-        gfx950 only (CDNA 3 and 4); `> 2` would also admit gfx1250.
-        """
+        """Whether the pinned AITER FlyDSL QuickReduce supports this device."""
         from vllm.platforms.rocm import get_cdna_version
 
         return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
 
     @staticmethod
-    def create_flydsl_quick_all_reduce_int4(
-        *, group: Any, device: Any, rank: int, world_size: int
+    def create_flydsl_quick_all_reduce(
+        *,
+        group: Any,
+        device: Any,
+        rank: int,
+        world_size: int,
+        algorithm: str | None = None,
+        rs_codec: str | None = None,
+        ag_codec: str | None = None,
+        min_bytes: int | None = None,
     ) -> Any:
-        from aiter.ops.flydsl import QuickAllReduceInt4
+        """Create AITER's FlyDSL communicator, omitting unset options."""
+        from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
 
-        return QuickAllReduceInt4(
-            group=group, device=device, rank=rank, world_size=world_size
+        options = {
+            "algorithm": algorithm,
+            "rs_codec": rs_codec,
+            "ag_codec": ag_codec,
+            "min_bytes": min_bytes,
+        }
+        return FlyQuickAllReduce(
+            group=group,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            **{k: v for k, v in options.items() if v is not None},
         )
 
     @classmethod
@@ -3366,21 +3377,6 @@ class rocm_aiter_ops:
         from aiter.fused_moe import fused_moe
 
         return "gate_mode" in inspect.signature(fused_moe).parameters
-
-    @classmethod
-    @if_aiter_supported
-    @functools.cache
-    def fused_moe_supports_quant_dtype_a(cls) -> bool:
-        """Probe whether the installed aiter.fused_moe accepts `quant_dtype_a`.
-
-        Added in https://github.com/ROCm/aiter/pull/5439 (unreleased at
-        merge time). Older AITER can't override the activation quant dtype.
-        """
-        import inspect
-
-        from aiter.fused_moe import fused_moe
-
-        return "quant_dtype_a" in inspect.signature(fused_moe).parameters
 
     @classmethod
     @if_aiter_supported

@@ -3,6 +3,7 @@
 
 import dataclasses
 from collections.abc import Iterable
+from typing import cast
 
 import torch
 from torch import nn
@@ -26,8 +27,10 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     DCP_GATHER_PAGE_BYTES,
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
+    SdsaAttentionImpl,
     SdsaIndexerBackend,
     SdsaIndexerMetadata,
+    SdsaPagesMetadata,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     MAX_EXCHANGE_ROWS,
@@ -39,11 +42,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     select_dcp,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
-from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
-    SDSA_CORE_SUFFIX,
-    SDSA_INDEXER_CACHE_SUFFIX,
-    SDSA_INDEXER_SUFFIX,
-)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     INDEXER_FORMATS,
     PAGE,
@@ -59,7 +57,13 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     union_group,
     write_index_qk,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
+    SDSA_CORE_SUFFIX,
+    SDSA_INDEXER_CACHE_SUFFIX,
+    SDSA_INDEXER_SUFFIX,
+)
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -76,9 +80,41 @@ E4M3 = torch.float8_e4m3fn
 _DCP_TOP_K_COMPILED: set[tuple] = set()
 
 
+@triton.jit(do_not_specialize_on_alignment=["dense_lens", "fused_lens"])
+def _include_mtp_draft_token(
+    topk_indices,
+    dense_lens,
+    fused_lens,
+    ROW_STRIDE: tl.constexpr,
+    ROWS_PER_REQUEST: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    """Insert each row's causal input position into int32 `[rows, K]` logical keys.
+
+    Fill -1 slots first, otherwise replace the oldest selected logical position.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    request = row // ROWS_PER_REQUEST
+    length = tl.full((), 0, tl.int32)
+    if dense_lens is not None:
+        length += tl.load(dense_lens + request)
+    if fused_lens is not None:
+        length += tl.load(fused_lens + request)
+    position = length - ROWS_PER_REQUEST + row % ROWS_PER_REQUEST
+    if position >= 0:
+        indices = topk_indices + row * ROW_STRIDE
+        keys = tl.load(indices + tl.arange(0, TOP_K))
+        present = tl.sum((keys == position).to(tl.int32), 0) > 0
+        if not present:
+            # -1 slots precede every valid logical position in the reduction.
+            slot = tl.argmin(keys, 0, tie_break_left=True)
+            tl.store(indices + slot, position)
+
+
 class SdsaIndexerCache(DeepseekV32IndexerCache):
     """The indexer's key cache, a key's value and scale bytes per key. It shares the
-    core's KV cache group, so one block table and one slot mapping locate both.
+    core's KV cache group, but has its own pages in each block row, so its own
+    block table and slots (`SdsaPagesMetadata`).
     Each PAGE-key page holds its keys, then their scales (`indexer_pages`).
     This class is vLLM's indexer key cache (DeepseekV32IndexerCache). Thus vLLM
     sizes, allocates and binds it as it does there. It holds the layer's
@@ -107,22 +143,55 @@ _DECODE_SCORE_BYTES = 2 << 30
 
 @eager_break_during_capture
 def nemotron_shortcut_sdsa_indexer(
-    query: torch.Tensor,
-    key: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor | None,
     topk_indices: torch.Tensor,
     valid_counts: torch.Tensor,
+    prefill_topk: torch.Tensor | None,
     layer_name: LayerNameType,
+    hidden_states: torch.Tensor | None = None,
 ) -> None:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    if layer.skip_topk:
+        if layer.sdsa_config.mtp_include_draft_tokens:
+            attn_metadata = get_forward_context().attn_metadata
+            if attn_metadata is not None:
+                assert isinstance(attn_metadata, dict)
+                metadata = attn_metadata[layer.indexer_cache.prefix]
+                assert isinstance(metadata, SdsaIndexerMetadata)
+                rows = min(
+                    metadata.num_actual_tokens,
+                    metadata.num_decodes * metadata.decode_rows,
+                )
+                if rows:
+                    _include_mtp_draft_token[(rows,)](
+                        topk_indices,
+                        metadata.dense_lens,
+                        metadata.fused_lens,
+                        topk_indices.stride(0),
+                        metadata.decode_rows,
+                        topk_indices.shape[1],
+                    )
+        return
+    # TODO: Move indexer projections outside the custom op while preserving
+    # runtime skipping when compile guards are disabled.
+    if hidden_states is not None:
+        assert layer.indexer_projections is not None
+        q_proj, k_proj = layer.indexer_projections
+        query, _ = q_proj(hidden_states)
+        key, _ = k_proj(hidden_states)
+    assert query is not None and key is not None
     layer.select(query, key)
 
 
 def nemotron_shortcut_sdsa_indexer_fake(
-    query: torch.Tensor,
-    key: torch.Tensor,
+    query: torch.Tensor | None,
+    key: torch.Tensor | None,
     topk_indices: torch.Tensor,
     valid_counts: torch.Tensor,
+    prefill_topk: torch.Tensor | None,
     layer_name: LayerNameType,
+    hidden_states: torch.Tensor | None = None,
 ) -> None:
     return
 
@@ -130,7 +199,7 @@ def nemotron_shortcut_sdsa_indexer_fake(
 direct_register_custom_op(
     op_name="nemotron_shortcut_sdsa_indexer",
     op_func=nemotron_shortcut_sdsa_indexer,
-    mutates_args=["topk_indices", "valid_counts"],
+    mutates_args=["topk_indices", "valid_counts", "prefill_topk"],
     fake_impl=nemotron_shortcut_sdsa_indexer_fake,
 )
 
@@ -157,13 +226,12 @@ def _split_at_indexer(vllm_config) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class SdsaBuffers:
-    """The selection buffers that the SDSA layers of a model share: each query
-    row's Top-K slots (`topk_indices`) and the union core's mask rows (`mask`).
-    They are zeroed: trtllm-gen loads the slots past a prefill union's size in
-    its last key tile (masked), so they must never point outside the KV cache."""
+    """The selection buffer that the SDSA layers of a model share: each query
+    row's Top-K slots (`topk_indices`). They are zeroed: trtllm-gen loads the
+    slots past a prefill union's size in its last key tile (masked), so they
+    must never point outside the KV cache."""
 
     topk_indices: torch.Tensor
-    mask: torch.Tensor
 
 
 def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
@@ -176,7 +244,6 @@ def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
     group = union_group(
         model_config.get_num_attention_heads(vllm_config.parallel_config)
     )
-    columns = union_columns(group, top_k, model_config.max_model_len)
     max_tokens = scheduler.max_num_batched_tokens
     decode_rows = 1 + vllm_config.num_speculative_tokens
     spare = (get_tp_group().world_size - 1) * decode_rows
@@ -184,7 +251,6 @@ def allocate_sdsa_buffers(vllm_config: VllmConfig, top_k: int) -> SdsaBuffers:
     device = current_platform.device_type
     return SdsaBuffers(
         topk_indices=torch.zeros(rows, top_k, dtype=torch.int32, device=device),
-        mask=torch.zeros(max_tokens, columns // 32, dtype=torch.int32, device=device),
     )
 
 
@@ -193,6 +259,8 @@ class SdsaAttention(nn.Module):
     int32 buffer of `top_k`-slot rows shared by all SDSA layers: a decode token's
     as key positions, prefill tokens' as their groups' unions of core cache
     slots (SdsaPrefillPlan.run); the core attends to them."""
+
+    topk_indices: torch.Tensor
 
     def __init__(
         self,
@@ -224,12 +292,14 @@ class SdsaAttention(nn.Module):
         tp = get_tp_group().world_size
         self.decode_rows = 1 + vllm_config.num_speculative_tokens
         self.register_buffer("topk_indices", buffers.topk_indices, persistent=False)
+        self.register_buffer("prefill_topk_indices", None, persistent=False)
+        self.skip_topk = False
+        self.indexer_projections: tuple[nn.Module, nn.Module] | None = None
         self.register_buffer(
             "valid_counts",
             torch.empty(max_tokens, dtype=torch.int32),
             persistent=False,
         )
-        self.mask = buffers.mask
         # A chunk of a TP rank's decode score rows, each padded to a multiple of
         # 4 floats because gvr_2 loads them as float4: whole requests' rows, at
         # most _DECODE_SCORE_BYTES and at most the rank's rows of a step.
@@ -302,13 +372,27 @@ class SdsaAttention(nn.Module):
             sdsa_config, indexer_cache_name, cache_config
         )
 
+    def enable_mtp_index_sharing(self) -> None:
+        """Keep logical selections separate from the prefill core's unions."""
+        self.prefill_topk_indices = self.topk_indices
+        rows = (
+            len(self.valid_counts) + (get_tp_group().world_size - 1) * self.decode_rows
+        )
+        self.topk_indices = torch.zeros_like(self.topk_indices[:rows])
+        cast(SdsaAttentionImpl, self.core.impl).topk_indices_buffer = self.topk_indices
+
+    def compact_topk_indices(self, token_indices: torch.Tensor) -> None:
+        assert self.prefill_topk_indices is not None
+        self.topk_indices[: len(token_indices)] = self.topk_indices[token_indices]
+
     def forward(
         self,
-        indexer_query: torch.Tensor,
-        indexer_key: torch.Tensor,
+        indexer_query: torch.Tensor | None,
+        indexer_key: torch.Tensor | None,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        hidden_states: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if query.shape[0] == 0:
             return torch.empty_like(query)
@@ -317,7 +401,9 @@ class SdsaAttention(nn.Module):
             indexer_key,
             self.topk_indices,
             self.valid_counts,
+            self.prefill_topk_indices,
             _encode_layer_name(self.layer_name),
+            hidden_states,
         )
         input_shape = query.shape
         output = self.core(query.reshape(input_shape[0], -1), key, value)
@@ -411,7 +497,8 @@ class SdsaAttention(nn.Module):
         assert isinstance(attn_metadata, dict)
         metadata = attn_metadata[self.indexer_cache.prefix]
         assert isinstance(metadata, SdsaIndexerMetadata)
-        # The indexer cache and the core share one block table and slot mapping.
+        # The indexer cache and the core share one KV cache group, but each has
+        # its own pages, so its own block table and kernel-page slots.
         block_table = metadata.block_table
         num_decodes, rows_per_decode = metadata.num_decodes, metadata.decode_rows
         num_decode_rows, prefill = num_decodes * rows_per_decode, metadata.prefill
@@ -421,10 +508,8 @@ class SdsaAttention(nn.Module):
         key_cache, key_scales = indexer_pages(
             self.indexer_cache.kv_cache, self.sdsa_config.indexer_dtype
         )
-        slot_mapping = get_forward_context().slot_mapping
-        assert isinstance(slot_mapping, dict)
         num_keys = metadata.num_actual_tokens
-        slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
+        slots = metadata.slot_mapping[:num_keys]  # this cache's own
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows
@@ -532,15 +617,27 @@ class SdsaAttention(nn.Module):
                 gathered = sp_all_gather(own.view(torch.float32))[:num_decode_rows]
                 self.topk_indices[:num_decode_rows] = gathered.view(torch.int32)
         if prefill is not None:
+            # The core's own pages (block-outer: its kernel pages' ids).
+            core = attn_metadata[self.core.layer_name]
+            assert isinstance(core, SdsaPagesMetadata)
+            prefill_topk = self.prefill_topk_indices
             prefill.run(
                 packed_query[num_decode_rows:],
                 _rows(query_scales, slice(num_decode_rows, None)),
                 key_cache,
                 key_scales,
-                out=self.topk_indices[num_decode_rows:],
+                out=(prefill_topk if prefill_topk is not None else self.topk_indices)[
+                    num_decode_rows:
+                ],
                 valid_counts=self.valid_counts,
-                mask=self.mask,
                 topk_workspace=topk_workspace,
+                core_table=core.block_table,
+                keep_positions=self.core.kv_cache_dtype == "nvfp4",
+                logical_topk=(
+                    self.topk_indices[num_decode_rows:]
+                    if prefill_topk is not None
+                    else None
+                ),
             )
 
     def _select_dcp(
@@ -591,8 +688,9 @@ class SdsaAttention(nn.Module):
                     scales,
                     out=self.topk_indices[union_row:],
                     valid_counts=self.valid_counts[first:],
-                    mask=self.mask[round_.first_token :],
                     topk_workspace=topk_workspace,
+                    core_table=plan.block_table,  # both caches paged alike
+                    keep_positions=False,  # BF16 K/V under DCP
                 )
                 union_row += cdiv(plan.unions.numel(), self.sdsa_config.top_k)
         if num_decode_rows == 0:
