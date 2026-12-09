@@ -7,8 +7,6 @@ import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
-
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 
@@ -42,6 +40,7 @@ async def client(server):
         yield async_client
 
 
+@pytest.mark.skip_rust_frontend("does not return ORCA load-metrics headers")
 @pytest.mark.asyncio
 async def test_chat_completion_with_orca_header(server: RemoteOpenAIServer):
     messages = [
@@ -74,6 +73,7 @@ async def test_chat_completion_with_orca_header(server: RemoteOpenAIServer):
     assert "endpoint-load-metrics" in response_headers
 
 
+@pytest.mark.skip_rust_frontend("does not return ORCA load-metrics headers")
 @pytest.mark.asyncio
 async def test_completion_with_orca_header(client: openai.AsyncOpenAI):
     # 1. Use raw client to get response headers.

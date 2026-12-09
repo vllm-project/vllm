@@ -56,7 +56,7 @@ def server():
 _MESSAGE = {"role": "user", "content": "Hi"}
 
 
-@pytest.mark.skip_rust_frontend("not triaged yet")
+@pytest.mark.skip_rust_frontend("has no processor for SmolVLM (Idefics3)")
 @pytest.mark.parametrize(
     ("path", "body", "field"),
     [

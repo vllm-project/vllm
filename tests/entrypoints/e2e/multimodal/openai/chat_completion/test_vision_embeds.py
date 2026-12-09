@@ -19,6 +19,7 @@ from vllm.utils.serial_utils import tensor2base64
 _TERRATORCH_AVAILABLE = importlib.util.find_spec("terratorch") is not None
 
 
+@pytest.mark.skip_rust_frontend("serves no pooling routes")
 @pytest.mark.skipif(
     not _TERRATORCH_AVAILABLE,
     reason="terratorch unavailable while PyPI has `lightning` quarantined; see #41376",
@@ -76,6 +77,7 @@ def test_single_content(model_name: str):
         assert len(np_response) == 524288
 
 
+@pytest.mark.skip_rust_frontend("does not accept image_embeds content parts")
 @pytest.mark.parametrize("model_name", ["Qwen/Qwen3-VL-2B-Instruct"])
 def test_multi_content(model_name: str):
     args = [
