@@ -900,3 +900,10 @@ def test_compute_prefill_has_any_initial_state_cpu_upper_bound():
         seq_lens_cpu_upper_bound=None,
     )
     assert compute_prefill_has_any_initial_state(m_none, 0, None) is None
+
+    # 7. Upper bound shorter than query_lens falls back conservatively to None.
+    m_short = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 512, 1024], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([512], dtype=torch.int32),
+    )
+    assert compute_prefill_has_any_initial_state(m_short, 0, None) is None

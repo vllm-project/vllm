@@ -144,6 +144,8 @@ def compute_prefill_has_any_initial_state(
     if seq_lens_ub is None:
         return None
     query_lens_cpu = m.query_start_loc_cpu.diff()
+    if seq_lens_ub.shape[0] < query_lens_cpu.shape[0]:
+        return None
     prior_ub = seq_lens_ub[: query_lens_cpu.shape[0]] - query_lens_cpu
     if spec_sequence_masks_cpu is not None:
         mask = ~spec_sequence_masks_cpu
