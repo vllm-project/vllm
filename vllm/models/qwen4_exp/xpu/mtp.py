@@ -59,6 +59,7 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
+    update_hc_sp_state,
 )
 
 
@@ -368,6 +369,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
+        update_hc_sp_state(self.use_hc_sequence_parallel, full_num_tokens)
         if self.use_hc_sequence_parallel:
             if (
                 self.use_sequence_parallel

@@ -6196,6 +6196,7 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
             "vllm.config.model.current_platform.is_cuda_alike",
             return_value=cuda_alike,
         ),
+        patch("vllm.config.model.current_platform.is_xpu", return_value=False),
         patch.object(ModelRegistry, "is_hc_sp_supported_model", return_value=supported),
         patch.object(ModelRegistry, "is_pp_supported_model", return_value=True),
     ):

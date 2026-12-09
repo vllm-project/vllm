@@ -1680,8 +1680,8 @@ class ModelConfig:
         parallel_config: ParallelConfig,
     ) -> None:
         if parallel_config.enable_hc_sp and parallel_config.tensor_parallel_size > 1:
-            if not current_platform.is_cuda_alike():
-                raise ValueError("--enable-hc-sp currently requires CUDA or ROCm")
+            if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+                raise ValueError("--enable-hc-sp currently requires CUDA, ROCm or XPU")
             if not self.registry.is_hc_sp_supported_model(self.architectures, self):
                 raise ValueError("--enable-hc-sp is not supported for this model")
             if parallel_config.pipeline_parallel_size != 1:
