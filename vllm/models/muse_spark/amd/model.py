@@ -207,9 +207,10 @@ class TokenShard:
 class UlyssesShard(TokenShard):
     """A token-sharded step that runs Ulysses attention and gathers the MoE input as
     MXFP4 (`ulysses_sp`). `copy_engine`: the exchanges of a step that moves its
-    payloads on the copy engines (`ulysses_ce`)."""
+    payloads on the copy engines (`ulysses_ce`); `chain_next`: set by the model
+    while the next layer can take this layer's MoE reduce-scatter in flight."""
 
-    __slots__ = ("copy_engine",)
+    __slots__ = ("copy_engine", "chain_next")
 
     def __init__(
         self, num_tokens: int, copy_engine: "uce.CopyEngine | None" = None
@@ -217,6 +218,7 @@ class UlyssesShard(TokenShard):
         super().__init__(num_tokens)
         covered = copy_engine is not None and copy_engine.covers(num_tokens)
         self.copy_engine = copy_engine if covered else None
+        self.chain_next = False
 
 
 def norm_residual_then_norm(
@@ -692,9 +694,10 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         shard: UlyssesShard,
-    ) -> torch.Tensor:
+    ) -> "torch.Tensor | uce.PendingReduce":
         """The experts, whose finalize packs INT8 rows for the copy-engine token
-        reduce-scatter (`ulysses_ce`), then the unpooler on the shard's rows."""
+        reduce-scatter (`ulysses_ce`), then the unpooler on the shard's rows; a
+        `PendingReduce` for the next layer when the step chains them."""
         hidden = hidden_states.shape[1]
         send = uce.rs_send_buffer(shard, hidden)
         with packed_moe_output(send, uce.RS_GROUP):
@@ -705,6 +708,9 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
             raise RuntimeError("The MoE router did not take the gathered routes.")
         unpooler, dtype = self.unpooler, hidden_states.dtype
         quant = unpooler is not None and fp8_dense.is_fp8(unpooler)
+        if quant and uce.chains(shard):
+            assert unpooler is not None
+            return uce.start_chunked_reduce(send, shard, hidden, unpooler, dtype)
         reduced = uce.reduce_scatter(send, shard, hidden, dtype, quant)
         if quant:
             assert isinstance(reduced, tuple) and unpooler is not None
@@ -839,6 +845,7 @@ class MuseSparkAttention(nn.Module):
         self.defer_reduce = defer_reduce
         # Set after weight loading when Ulysses prefill is on.
         self.ulysses_weights: usp.UlyssesWeights | None = None
+        self.ulysses_copy_engine = False
         self.o_proj = RowParallelLinear(
             input_size=self.total_num_heads * self.head_dim,
             output_size=self.hidden_size,
@@ -1042,15 +1049,20 @@ class MuseSparkAttention(nn.Module):
             attn_output = self.attn(q, k, v)
         return self.back(attn_output, og, shard)
 
-    def build_ulysses_weights(self, output_only: bool = False) -> int:
-        """Build the full FP8 weights `forward_ulysses` uses; returns the bytes they
-        add (the aliased `qkv_proj` rows excluded). A weight reload refills the held
-        copies in place."""
+    def build_ulysses_weights(
+        self, output_only: bool = False, copy_engine: bool = False
+    ) -> int:
+        """Build the full FP8 weights `forward_ulysses` uses (in the `ulysses_ce`
+        layout with `copy_engine`); returns the bytes they add (the aliased
+        `qkv_proj` rows excluded). A weight reload refills the held copies in
+        place."""
         assert self.fuse_o_norm_gate, "Ulysses attention needs the fused O-norm gate"
         held = self.ulysses_weights
         first = held is None
         if held is not None:
             output_only = held.output_only
+            copy_engine = self.ulysses_copy_engine
+        self.ulysses_copy_engine = copy_engine
         # A reload refills the held copy, which the aliased weight already views.
         built = usp.build_weights(
             self.qkv_proj,
@@ -1059,6 +1071,7 @@ class MuseSparkAttention(nn.Module):
             self.kv_size,
             output_only,
             alias=first,
+            ring_order=copy_engine,
         )
         if self.ulysses_weights is None:
             self.ulysses_weights = built
@@ -1073,9 +1086,11 @@ class MuseSparkAttention(nn.Module):
         positions: torch.Tensor,
         x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         shard: UlyssesShard,
+        qkv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Ulysses attention (see `ulysses_sp`): token-sharded input and output. `x`:
-        the normed rows, or their per-token FP8 rows and scales (FP8 `qkv_proj`)."""
+        the normed rows, or their per-token FP8 rows and scales (FP8 `qkv_proj`).
+        `qkv`: the QKV exchange's result, already received (`ulysses_ce`)."""
         w = self.ulysses_weights
         assert w is not None
         logger.info_once(
@@ -1088,6 +1103,8 @@ class MuseSparkAttention(nn.Module):
         dtype = self.o_proj.weight.dtype
         if w.output_only:
             return self.forward_ulysses_output(positions, x, shard)
+        if self.ulysses_copy_engine:
+            return self._forward_ulysses_ce(positions, x, shard, qkv)
         xq = x if isinstance(x, tuple) else usp.quant_rows(x)
         n = self.q_size + 2 * self.kv_size
         og = None
@@ -1126,6 +1143,68 @@ class MuseSparkAttention(nn.Module):
         gated = rms_norm_gated(
             heads.view(-1, num_heads, self.head_dim),
             og.view(-1, num_heads, self.head_dim),
+            None,
+            None,
+            "sigmoid",
+            eps=self.rms_norm_eps,
+        )
+        return usp.gemm(usp.quant_rows(gated.reshape(heads.shape)), w.o, dtype)
+
+    def _forward_ulysses_ce(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        shard: UlyssesShard,
+        qkv: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """`forward_ulysses` on the copy-engine layout (`ulysses_ce`): the O-gate
+        GEMM runs while the QKV or the O exchange is in flight."""
+        w = self.ulysses_weights
+        assert w is not None and w.qkv is not None and w.gate is not None
+        dtype = self.o_proj.weight.dtype
+        xq = x if isinstance(x, tuple) else usp.quant_rows(x)
+        n = self.q_size + 2 * self.kv_size
+        gate_w = w.gate
+        og: list[torch.Tensor] = []
+        if qkv is None and uce.pipelined(shard):
+            qkv = uce.qkv_pipelined(xq, w.qkv, dtype, n, shard, self.head_dim)
+        elif qkv is None:
+            qkv = uce.tokens_to_heads(
+                usp.gemm(xq, w.qkv, dtype),
+                n,
+                shard,
+                self.head_dim,
+                beside=lambda: og.append(usp.gemm(xq, gate_w, dtype)),
+            )
+        q, k, v, _ = self._qk_norm_rope_kv_insert(qkv, positions)
+        if self.fused_qk_norm_rope_kv_insert:
+            attn_output = self.attn(q, None, None)
+        else:
+            attn_output = self.attn(q, k, v)
+        packed, wait = uce.heads_to_tokens_packed(
+            attn_output.reshape(-1, self.q_size), shard, self.head_dim
+        )
+        gate = og[0] if og else usp.gemm(xq, gate_w, dtype)
+        if fp8_a2a.supports_dequant_norm_gate_quant(
+            self.total_num_heads, self.head_dim
+        ):
+            oq = fp8_a2a.dequant_norm_gate_quant(
+                packed,
+                shard.rows,
+                self.q_size,
+                self.head_dim,
+                gate,
+                self.rms_norm_eps,
+                wait,
+            )
+            return usp.gemm(oq, w.o, dtype)
+        heads = fp8_a2a.dequant_unpack(
+            packed, shard.rows, self.q_size, self.head_dim, dtype, wait
+        )
+        num_heads = heads.shape[1] // self.head_dim
+        gated = rms_norm_gated(
+            heads.view(-1, num_heads, self.head_dim),
+            gate.view(-1, num_heads, self.head_dim),
             None,
             None,
             "sigmoid",
@@ -1354,6 +1433,12 @@ class MuseSparkDecoderLayer(nn.Module):
 
         With `shard`, the stream holds the current rank's tokens only.
         """
+        if isinstance(x, MuseSparkResidualStream) and isinstance(
+            x.branch, uce.PendingReduce
+        ):
+            out = self._chained_boundary(positions, x, shard)
+            if out is not None:
+                return out
         # The preceding norms quantize the inputs of an FP8 qkv_proj and pooler
         # whose kernels take per-token FP8 rows.
         if fp8_dense.takes_fp8_input(self.self_attn.qkv_proj):
@@ -1375,6 +1460,74 @@ class MuseSparkDecoderLayer(nn.Module):
             positions=positions, hidden_states=attn_input, shard=shard
         )
         return self.after_attention(stream, attn_out, shard)
+
+    def _chained_boundary(
+        self,
+        positions: torch.Tensor,
+        x: MuseSparkResidualStream,
+        shard: TokenShard | None,
+    ) -> MuseSparkResidualStream | None:
+        """The previous layer's MoE output is a `PendingReduce`: per row half, sum
+        and unpool its rows, run this layer's boundary norm with FP8 output and the
+        QKV projection, and push that half's QKV rows; then attention as usual.
+        Returns None, with the branch summed in place, where the fused boundary
+        does not apply."""
+        pending = x.branch
+        assert isinstance(pending, uce.PendingReduce)
+        attn = self.self_attn
+        post_norm, connection, stream = x.post_norm, x.connection, x.stream
+        norm = attn.pre_qkv_proj_norm
+        h = pending.half
+        b0 = pending.reduce(0)
+        if not (
+            fp8_dense.takes_fp8_input(attn.qkv_proj)
+            and isinstance(shard, UlyssesShard)
+            and attn.ulysses_copy_engine
+            and isinstance(connection, MuseSparkNormPreservingResidualConnection)
+            and getattr(connection, "_coefficients_ready", False)
+            and post_norm.supports_fused_kernel(b0)
+            and norm.supports_fused_kernel(stream)
+            and supports_norm_residual_norm(b0, stream[:h])
+            and stream.shape[0] == pending.rows
+        ):
+            x.branch = torch.cat([b0, pending.reduce(1)])
+            return None
+        logger.info_once(
+            "Muse Spark Ulysses MoE reduce-scatter chained into the next layer: "
+            "boundary norm and QKV projection per row half.",
+            scope="process",
+        )
+        w = attn.ulysses_weights
+        assert w is not None and w.qkv is not None
+        new_stream = torch.empty_like(stream)
+        xq = torch.empty(
+            stream.shape, dtype=current_platform.fp8_dtype(), device=stream.device
+        )
+        xs = torch.empty((stream.shape[0],), dtype=torch.float32, device=stream.device)
+        dtype = attn.o_proj.weight.dtype
+        chunked = uce.ChunkedQKV(shard, attn.q_size + 2 * attn.kv_size, attn.head_dim)
+        for c in range(2):
+            rows = slice(c * h, (c + 1) * h)
+            fused_norm_residual_norm_quant_fwd(
+                b0 if c == 0 else pending.reduce(1),
+                stream[rows],
+                post_norm.weight if post_norm.has_weight else None,
+                norm.weight,
+                post_norm.variance_epsilon,
+                norm.variance_epsilon,
+                alpha=connection.alpha,
+                beta=connection.beta,
+                post_gain_center=post_norm.fused_gain_center,
+                pre_gain_center=norm.fused_gain_center,
+                post_input_scale=post_norm.applies_weight_before_norm
+                and post_norm.has_weight,
+                pre_input_scale=norm.applies_weight_before_norm and norm.has_weight,
+                into=(new_stream[rows], xq[rows], xs[rows]),
+            )
+            chunked.add(c, h, usp.gemm((xq[rows], xs[rows]), w.qkv, dtype))
+        qkv = chunked.finish(h, dtype)
+        attn_out = attn.forward_ulysses(positions, (xq, xs), shard, qkv)
+        return self.after_attention(new_stream, attn_out, shard)
 
     def _pre_attention_fp8(
         self, x: MuseSparkResidualStream | torch.Tensor
@@ -1631,6 +1784,12 @@ class MuseSparkModel(LlamaModel):
             self.layers[self.start_layer : self.end_layer] if mono_out is None else [],
             start=self.start_layer,
         ):
+            if isinstance(shard, UlyssesShard):
+                shard.chain_next = (
+                    self.fuse_across_layers
+                    and idx + 1 < self.end_layer
+                    and idx + 1 not in self.aux_hidden_state_layers
+                )
             x = layer(positions, x, shard)
             if not self.fuse_across_layers and isinstance(x, MuseSparkResidualStream):
                 x = norm_then_gated_residual(x)
@@ -1890,8 +2049,25 @@ class MuseSparkForCausalLM(
             # cache sizing accounts for them whatever shape the profile run has.
             layers = self.model.layers[self.model.start_layer : self.model.end_layer]
             output_only = self.model.ulysses_output_only
+            if self.model.ulysses_copy_engine and self.model.copy_engine is None:
+                # Before the weights: they take the copy-engine layout only if the
+                # engines are usable.
+                attns = [layer.self_attn for layer in layers]
+                try:
+                    self.model.copy_engine = uce.CopyEngine(
+                        self.vllm_config.scheduler_config.max_num_batched_tokens,
+                        max(a.q_size + 2 * a.kv_size for a in attns),
+                        max(a.q_size for a in attns),
+                        attns[0].head_dim,
+                        self.model.config.moe_hidden_size,
+                    )
+                except CopyEngineUnavailable as e:
+                    logger.warning("Muse Spark Ulysses exchanges stay on RCCL: %s", e)
+                    self.model.ulysses_copy_engine = False
+            copy_engine = self.model.ulysses_copy_engine
             nbytes = sum(
-                layer.self_attn.build_ulysses_weights(output_only) for layer in layers
+                layer.self_attn.build_ulysses_weights(output_only, copy_engine)
+                for layer in layers
             )
             logger.info(
                 "Muse Spark Ulysses prefill: FP8 %s weights of %d layers built "
@@ -1900,15 +2076,6 @@ class MuseSparkForCausalLM(
                 len(layers),
                 nbytes / 2**30,
             )
-            if self.model.ulysses_copy_engine and self.model.copy_engine is None:
-                try:
-                    self.model.copy_engine = uce.CopyEngine(
-                        self.vllm_config.scheduler_config.max_num_batched_tokens,
-                        self.model.config.moe_hidden_size,
-                    )
-                except CopyEngineUnavailable as e:
-                    logger.warning("Muse Spark Ulysses exchanges stay on RCCL: %s", e)
-                    self.model.ulysses_copy_engine = False
 
 
 __all__ = [

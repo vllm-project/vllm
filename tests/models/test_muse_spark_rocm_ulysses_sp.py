@@ -8,7 +8,7 @@ import json
 import time
 import zlib
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -352,11 +352,12 @@ def _tiny_llm(
     additional_config: dict,
     max_num_batched_tokens: int = 4096,
     init=_random_weights,
+    num_layers: int = LAYERS,
     **kwargs,
 ) -> tuple["LLM", list[int]]:
-    """Return a two-layer Muse Spark at TEP2 with O(1) random weights (`init`, by
-    default `_random_weights`) and each rank's count of layers with Ulysses copies;
-    `kwargs` go to `LLM`. Skips unless gfx950."""
+    """Return a `num_layers`-layer Muse Spark at TEP2 with O(1) random weights
+    (`init`, by default `_random_weights`) and each rank's count of layers with
+    Ulysses copies; `kwargs` go to `LLM`. Skips unless gfx950."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     # `apply_model` and `collective_rpc` send functions to the TP workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -366,12 +367,14 @@ def _tiny_llm(
     if not on_gfx950():
         pytest.skip("Muse Spark on ROCm needs AITER's gfx950 kernels")
     text = TINY_TEXT | {
-        "num_hidden_layers": LAYERS,
+        "num_hidden_layers": num_layers,
         **{
-            key: TINY_TEXT[key][:LAYERS]
+            key: cast(list, TINY_TEXT[key])[:num_layers]
             for key in ("layer_types", "layer_rope_theta", "mlp_layer_types")
         },
     }
+    max_model_len = max(4096, max_num_batched_tokens)
+    text["max_position_embeddings"] = max_model_len
     (tmp_path / "config.json").write_text(json.dumps(_checkpoint_config(text)))
     llm = LLM(
         model=str(tmp_path),
@@ -379,7 +382,7 @@ def _tiny_llm(
         language_model_only=True,
         load_format="dummy",
         dtype="bfloat16",
-        max_model_len=4096,
+        max_model_len=max_model_len,
         max_num_batched_tokens=max_num_batched_tokens,
         tensor_parallel_size=2,
         enable_expert_parallel=True,
@@ -391,16 +394,16 @@ def _tiny_llm(
     return llm, llm.apply_model(init)
 
 
-def _prompt_logprobs(llm) -> torch.Tensor:
+def _prompt_logprobs(llm, prompt: list[int] = PROMPT) -> torch.Tensor:
     from vllm import SamplingParams
 
     out = llm.generate(
-        [{"prompt_token_ids": PROMPT}],
+        [{"prompt_token_ids": prompt}],
         SamplingParams(max_tokens=1, temperature=0, prompt_logprobs=0),
     )[0]
     values = [
         lp[tok].logprob
-        for tok, lp in zip(PROMPT[1:], out.prompt_logprobs[1:], strict=True)
+        for tok, lp in zip(prompt[1:], out.prompt_logprobs[1:], strict=True)
     ]
     return torch.tensor(values)
 
@@ -553,6 +556,7 @@ def _reload_attention(worker, exponent: int, output_only: bool) -> dict:
                 m.q_size,
                 m.kv_size,
                 output_only,
+                ring_order=m.ulysses_copy_engine,
             )
         )
         if held.keys() != fresh.keys():
@@ -605,6 +609,32 @@ def test_ulysses_prefill_follows_weight_reloads(tmp_path, monkeypatch) -> None:
     llm, built = _tiny_llm(tmp_path, monkeypatch, ON)
     assert built == [LAYERS] * 2
     _check_reloads(llm, ON)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton FP8 kernels")
+@pytest.mark.parametrize("world_size, num_tokens", WORLDS)
+@pytest.mark.parametrize("head_dim, heads_per_rank", HEAD_LAYOUTS)
+def test_quant_pack_shift_and_row_window_place_the_plain_rows(
+    world_size: int, num_tokens: int, head_dim: int, heads_per_rank: int
+) -> None:
+    """`quant_pack` into a buffer with a group shift, and in two row windows,
+    writes the same bytes as the plain pack, at the shifted groups."""
+    from vllm.models.muse_spark.amd.ops import fp8_a2a
+
+    cols = heads_per_rank * head_dim
+    rows = -(-num_tokens // world_size)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn((rows, world_size * cols), device="cuda", generator=gen)
+    x = x.to(torch.bfloat16)
+    plain = fp8_a2a.quant_pack(x, world_size, rows, head_dim)
+    for shift in range(world_size):
+        out = torch.full_like(plain, 0xAB)
+        h = rows // 2
+        for r0, n in ((0, h), (h, rows - h)):
+            fp8_a2a.quant_pack(
+                x[r0 : r0 + n], world_size, rows, head_dim, out, shift, r0, n
+            )
+        assert torch.equal(out.roll(-shift, 0), plain)
 
 
 def _route_inputs(num_tokens: int, top_k: int, hidden: int, num_experts: int):
@@ -669,8 +699,8 @@ def test_packed_finalize_and_sum_match_the_float_reference(weight_first) -> None
 
 
 def _ce_worker(rank: int, world_size: int, port: int, num_tokens: int) -> None:
-    """The copy-engine reduce-scatter against the sum of the all-gathered rows,
-    over enough exchanges to wrap the signal ring."""
+    """Every copy-engine exchange against its RCCL form, over enough exchanges to
+    wrap the signal rings; the chained reduce-scatter against its RCCL sum."""
     from vllm.config import set_current_vllm_config
     from vllm.distributed import init_distributed_environment
     from vllm.distributed.parallel_state import initialize_model_parallel
@@ -684,14 +714,46 @@ def _ce_worker(rank: int, world_size: int, port: int, num_tokens: int) -> None:
             world_size, rank, f"tcp://127.0.0.1:{port}", rank, backend="nccl"
         )
         initialize_model_parallel(tensor_model_parallel_size=world_size)
-    hidden = 512
-    ce = uce.CopyEngine(num_tokens, hidden)
+    head_dim, cols, hidden = 128, 3 * 128, 512
+    ce = uce.CopyEngine(num_tokens, cols, cols, head_dim, hidden)
+    gen = torch.Generator(device="cuda").manual_seed(rank)
 
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device="cuda", generator=gen).to(torch.bfloat16)
+
+    # An FP8 unpooler as the FP8 linear layers store it.
+    torch.manual_seed(0)
+    w, scale = usp._quant_weight(torch.randn(hidden, hidden, device="cuda") * 0.05)
+    unpooler = torch.nn.Module()
+    unpooler.weight = torch.nn.Parameter(w, requires_grad=False)
+    unpooler.weight_scale = torch.nn.Parameter(scale.view(-1), requires_grad=False)
+    chained, tp = 0, get_tp_group()
     for step in range(3 * 128 // 2 + 1):
         tokens = num_tokens - step % 3
-        on = UlyssesShard(tokens, ce)
-        assert on.copy_engine is ce and UlyssesShard(tokens).copy_engine is None
+        on, off = UlyssesShard(tokens, ce), UlyssesShard(tokens)
+        assert on.copy_engine is ce and off.copy_engine is None
         rows = on.rows
+        ys = rand(rows, world_size * cols)
+        assert torch.equal(
+            uce.tokens_to_heads(ys, cols, on, head_dim),
+            uce.tokens_to_heads(ys, cols, off, head_dim),
+        )
+        y = rand(tokens, cols)
+        (got, wait), (ref, _) = (
+            uce.heads_to_tokens_packed(y, s, head_dim) for s in (on, off)
+        )
+        assert torch.equal(
+            fp8_a2a.dequant_unpack(got, rows, cols, head_dim, y.dtype, wait),
+            fp8_a2a.dequant_unpack(ref, rows, cols, head_dim, y.dtype),
+        )
+        if rows % 2 == 0:
+            chunked = uce.ChunkedQKV(on, cols, head_dim)
+            for c in range(2):
+                chunked.add(c, rows // 2, ys[c * rows // 2 : (c + 1) * rows // 2])
+            assert torch.equal(
+                chunked.finish(rows // 2, ys.dtype),
+                uce.tokens_to_heads(ys, cols, off, head_dim),
+            )
         # The MoE rows: every rank packs all tokens; the sum lands on the shard.
         send = uce.rs_send_buffer(on, hidden)
         routed, weights, ids, expert_map = _route_inputs(tokens, 4, hidden, 16)
@@ -699,12 +761,39 @@ def _ce_worker(rank: int, world_size: int, port: int, num_tokens: int) -> None:
             routed, None, weights, 1e-5, 0.0, False, ids, expert_map, send, 64
         )
         sends = [torch.empty_like(send) for _ in range(world_size)]
-        dist.all_gather(sends, send.clone(), group=get_tp_group().device_group)
+        dist.all_gather(sends, send.clone(), group=tp.device_group)
         recv = torch.stack([s.view(world_size, rows, -1)[rank] for s in sends])
         own = send.view(world_size, rows, -1)
         ref = fp8_a2a.sum_groups(recv, own, rank, hidden, 64, torch.bfloat16, False)
         got = uce.reduce_scatter(send, on, hidden, torch.bfloat16, False)
         assert torch.equal(got, ref)
+        on.chain_next = True
+        if uce.chains(on):
+            # Two exchanges of one kind need a collective between them, as the
+            # layer's MoE all-gathers are in the model (`ulysses_ce`).
+            dist.all_reduce(torch.zeros(1, device="cuda"), group=tp.device_group)
+            # The two row halves of the chained reduce-scatter, each summed and
+            # unpooled once its own flags land.
+            pending = uce.start_chunked_reduce(
+                send, on, hidden, unpooler, torch.bfloat16
+            )
+            h = rows // 2
+            for c in range(2):
+                xq, xs = fp8_a2a.sum_groups(
+                    recv,
+                    own,
+                    rank,
+                    hidden,
+                    64,
+                    torch.bfloat16,
+                    True,
+                    None,
+                    (c * h, (c + 1) * h),
+                )
+                ref = uce.unpool_fp8(unpooler, xq, xs, torch.bfloat16)
+                assert torch.equal(pending.reduce(c), ref)
+            chained += 1
+    assert chained > 0
     torch.accelerator.synchronize()
     dist.barrier()
 
@@ -747,3 +836,76 @@ def test_copy_engine_exchanges_match_rccl(world_size: int) -> None:
             p.kill()
     assert all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs]
     assert not hung, f"copy-engine exchanges hung (pids {hung})"
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="Muse Spark Ulysses needs ROCm"
+)
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("prompt_len", [5000, 5001])
+def test_ulysses_copy_engine_matches_rccl(tmp_path, monkeypatch, prompt_len) -> None:
+    """With FP8 qkv/pooler/unpooler, prompt logprobs of a copy-engine Ulysses step
+    (QKV pipe, and on even shards the reduce-scatter chained into the next layer)
+    stay within the INT8 reduce-scatter's error of the RCCL Ulysses step."""
+    from .test_muse_spark_rocm_fp8_dense import FP8_DENSE, _random_weights_fp8
+
+    prompt = [t % 497 + 3 for t in range(prompt_len)]
+
+    def logprobs(on: bool) -> torch.Tensor:
+        # Without the copy engines the setup fails and every exchange takes RCCL.
+        if on:
+            monkeypatch.delenv("VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL", "1")
+        llm, _ = _tiny_llm(
+            tmp_path,
+            monkeypatch,
+            ON,
+            max_num_batched_tokens=8192,
+            init=_random_weights_fp8,
+            quantization_config=FP8_DENSE,
+            # Layer 0 has the checkpoint's own experts: layer 1 chains into 2.
+            num_layers=3,
+        )
+        llm.apply_model(_count_copy_engine_paths)
+        values = _prompt_logprobs(llm, prompt)
+        # Even shards chain the reduce-scatter into the next layer.
+        expected = (on, on, on and prompt_len % 4 == 0)
+        paths = llm.apply_model(_copy_engine_paths)
+        assert paths == [expected] * 2, paths
+        del llm
+        return values
+
+    reference = logprobs(False)
+    delta = (reference - logprobs(True)).abs()
+    print(f"copy engines vs RCCL: mean |delta logprob| {delta.mean():.4f}")
+    assert delta.mean() < 0.06, delta.mean()
+
+
+def _count_copy_engine_paths(model: torch.nn.Module) -> None:
+    """Count this worker's pipelined QKV projections and chained reduce-scatters
+    from here on."""
+    from vllm.models.muse_spark.amd import ulysses_ce as uce
+
+    model.ce_paths = {"pipelined": 0, "chained": 0}
+    for name, fn in (
+        ("pipelined", uce.qkv_pipelined),
+        ("chained", uce.start_chunked_reduce),
+    ):
+
+        def counted(*args, _name=name, _fn=fn, **kwargs):
+            model.ce_paths[_name] += 1
+            return _fn(*args, **kwargs)
+
+        setattr(uce, fn.__name__, counted)
+
+
+def _copy_engine_paths(model: torch.nn.Module) -> tuple[bool, bool, bool]:
+    """Whether the copy engines carried every exchange kind, and whether the QKV
+    projection was pipelined and the reduce-scatter chained."""
+    from vllm.models.muse_spark.amd.model import MuseSparkModel
+
+    inner = next(m for m in model.modules() if isinstance(m, MuseSparkModel))
+    ce = inner.copy_engine
+    ran = ce is not None and all(x.calls > 0 for x in (ce.qkv, ce.o, ce.moe))
+    return ran, model.ce_paths["pipelined"] > 0, model.ce_paths["chained"] > 0
