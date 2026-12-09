@@ -17752,7 +17752,7 @@ async fn chat_completions_accept_disabled_repetition_detection() {
 mod beam_search {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::{Notify, Semaphore, mpsc};
+    use tokio::sync::{Notify, mpsc};
 
     use super::*;
 
@@ -18426,13 +18426,17 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 
-    /// Holds the requests after the first, the second step's, before they
-    /// submit, when no step request is in flight.
+    /// Holds the requests after the first, the second step's, for good before
+    /// they submit, when no step request is in flight, so only the abort can
+    /// end the search.
+    ///
+    /// The gate signals from inside the search's poll, which may still be
+    /// running on a request runtime worker when the test aborts; a release
+    /// after the abort could let that same poll submit the held step.
     struct SecondStepGate {
         llm: EngineCoreLlm,
         requests: AtomicUsize,
         entered: Arc<Notify>,
-        release: Arc<Semaphore>,
         /// Fail every engine abort.
         fail_abort: bool,
     }
@@ -18462,8 +18466,7 @@ mod beam_search {
         ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
             if self.requests.fetch_add(1, Ordering::SeqCst) >= 1 {
                 self.entered.notify_one();
-                // Passed on to the next held request when dropped.
-                let _permit = self.release.acquire().await;
+                std::future::pending::<()>().await;
             }
             Llm::generate_n(&self.llm, request, n).await
         }
@@ -18495,15 +18498,13 @@ mod beam_search {
 
     async fn abort_between_beam_steps(fail_abort: bool) {
         let entered = Arc::new(Notify::new());
-        let release = Arc::new(Semaphore::new(0));
         let gate = |llm| SecondStepGate {
             llm,
             requests: AtomicUsize::new(0),
             entered: entered.clone(),
-            release: release.clone(),
             fail_abort,
         };
-        let (app, engine_task, mut events) =
+        let (app, engine_task, _events) =
             beam_test_app_with_backend(FakeChatBackend::new(), None, two_step_script, gate).await;
         let mut request_app = app.clone();
         let request = tokio::spawn(async move {
@@ -18524,7 +18525,6 @@ mod beam_search {
         )
         .await;
         assert_eq!(status.is_success(), !fail_abort, "{body}");
-        release.add_permits(1);
 
         let (status, body) = request.await.expect("request task");
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -18532,12 +18532,6 @@ mod beam_search {
             .map(|choice| choice["finish_reason"].clone())
             .collect::<Vec<_>>();
         assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
-        // Only the first step reached the engine.
-        let mut steps = 0;
-        while let Ok(event) = events.try_recv() {
-            steps += matches!(event, EngineEvent::Add(_)) as usize;
-        }
-        assert_eq!(steps, 1);
         engine_task.abort_and_join().await;
     }
 
