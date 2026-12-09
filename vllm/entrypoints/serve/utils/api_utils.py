@@ -8,9 +8,11 @@ from http import HTTPStatus
 from typing import Any
 
 import orjson
+import pydantic_core
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette.background import BackgroundTask, BackgroundTasks
 
@@ -45,6 +47,50 @@ def create_json_response(
     return Response(
         content=body, status_code=status_code, media_type="application/json"
     )
+
+
+class FastJsonRequest(Request):
+    """Request subclass that decodes JSON bodies with `pydantic_core.from_json`.
+
+    `pydantic_core.from_json` is 2-4x faster than stdlib `json.loads` on large
+    prompts and chat payloads while preserving arbitrary-precision Python `int`
+    values and `NaN`/`Infinity` parity. Malformed JSON or non-UTF-8 payloads
+    fall back to `super().json()` so FastAPI surfaces the exact stdlib
+    `json.JSONDecodeError` expected by validation error handlers.
+    """
+
+    async def json(self) -> Any:
+        if not hasattr(self, "_json"):
+            body = await self.body()
+            try:
+                self._json = pydantic_core.from_json(body)
+            except ValueError:
+                return await super().json()
+        return self._json
+
+
+class FastJsonAPIRoute(APIRoute):
+    """APIRoute that wraps incoming requests in `FastJsonRequest`."""
+
+    def get_route_handler(self):
+        original_route_handler = super().get_route_handler()
+
+        async def custom_route_handler(request: Request) -> Response:
+            if not isinstance(request, FastJsonRequest):
+                fast_request = FastJsonRequest(
+                    request.scope, request.receive, request._send
+                )
+                if hasattr(request, "_body"):
+                    fast_request._body = request._body
+                    fast_request._stream_consumed = getattr(
+                        request, "_stream_consumed", False
+                    )
+                if hasattr(request, "_json"):
+                    fast_request._json = request._json
+                request = fast_request
+            return await original_route_handler(request)
+
+        return custom_route_handler
 
 
 async def listen_for_disconnect(request: Request) -> None:

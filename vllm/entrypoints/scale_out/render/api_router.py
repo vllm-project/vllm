@@ -10,6 +10,7 @@ from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     create_json_response,
     validate_json_request,
 )
@@ -17,7 +18,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
 from ..token_in_token_out.protocol import GenerateRequest
 from .serving import ServingRender
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 
 def render(request: Request) -> ServingRender | None:

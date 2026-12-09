@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -265,3 +265,183 @@ class TestGetMaxTokens:
                 input_length=150,
                 default_sampling_params={"max_tokens": 2048},
             )
+
+
+async def _run_asgi_post(app: FastAPI, path: str, body: bytes) -> tuple[int, bytes]:
+    sent: list[dict[str, Any]] = []
+    body_sent = False
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 1234),
+        "server": ("test", 80),
+    }
+    await app(scope, receive, send)
+    status = sent[0]["status"]
+    resp_body = b"".join(m.get("body", b"") for m in sent[1:])
+    return status, resp_body
+
+
+@pytest.mark.asyncio
+async def test_fast_json_api_route_uses_pydantic_core_and_preserves_semantics(
+    monkeypatch,
+):
+    """FastJsonAPIRoute decodes JSON via pydantic_core.from_json across
+    included routers, preserving >64-bit ints, NaN, and malformed-JSON errors."""
+    app = FastAPI()
+    router = APIRouter(route_class=api_utils.FastJsonAPIRoute)
+
+    @router.post("/echo")
+    async def echo(payload: dict[str, Any], raw_request: Request):
+        assert isinstance(raw_request, api_utils.FastJsonRequest)
+        return {
+            "big_is_int": type(payload["big"]) is int,
+            "big_str": str(payload["big"]),
+            "len_prompt": len(payload["prompt"]),
+            "is_nan": payload["nan"] != payload["nan"],
+            "is_pos_inf": payload.get("pos_inf") == float("inf"),
+            "is_neg_inf": payload.get("neg_inf") == float("-inf"),
+            "surrogate_code": ord(payload["s"]) if "s" in payload else None,
+        }
+
+    app.include_router(router)
+
+    calls = 0
+    orig_from_json = api_utils.pydantic_core.from_json
+
+    def spy_from_json(raw):
+        nonlocal calls
+        calls += 1
+        return orig_from_json(raw)
+
+    monkeypatch.setattr(api_utils.pydantic_core, "from_json", spy_from_json)
+
+    # Large integer (2**80), large token list, NaN, and +/-Infinity parity.
+    raw = (
+        f'{{"big": {2**80}, "prompt": {list(range(256))}, '
+        '"nan": NaN, "pos_inf": Infinity, "neg_inf": -Infinity}'
+    ).encode()
+    status, resp_body = await _run_asgi_post(app, "/echo", raw)
+    assert status == 200
+    assert calls == 1
+    assert json.loads(resp_body) == {
+        "big_is_int": True,
+        "big_str": str(2**80),
+        "len_prompt": 256,
+        "is_nan": True,
+        "is_pos_inf": True,
+        "is_neg_inf": True,
+        "surrogate_code": None,
+    }
+
+    # Malformed JSON falls back to stdlib json.loads for exact FastAPI 422 error.
+    bad_status, bad_body = await _run_asgi_post(app, "/echo", b'{"broken":')
+    assert bad_status == 422
+    assert json.loads(bad_body)["detail"][0]["type"] == "json_invalid"
+
+    # UTF-8 BOM falls back cleanly to stdlib json.loads.
+    utf8_bom_body = (
+        b"\xef\xbb\xbf" + f'{{"big": {2**80}, "prompt": [1, 2], "nan": NaN}}'.encode()
+    )
+    utf8_status, utf8_resp = await _run_asgi_post(app, "/echo", utf8_bom_body)
+    assert utf8_status == 200
+    assert json.loads(utf8_resp)["big_is_int"] is True
+
+    # Non-UTF-8 UTF-16 BOM falls back to stdlib json.loads cleanly.
+    utf16_body = f'{{"big": {2**80}, "prompt": [1, 2], "nan": NaN}}'.encode("utf-16")
+    utf16_status, utf16_resp = await _run_asgi_post(app, "/echo", utf16_body)
+    assert utf16_status == 200
+    assert json.loads(utf16_resp)["big_is_int"] is True
+
+    # Lone surrogate (\ud800) falls back to stdlib json.loads without error.
+    surr_body = b'{"big": 1, "prompt": [1], "nan": NaN, "s": "\\ud800"}'
+    surr_status, surr_resp = await _run_asgi_post(app, "/echo", surr_body)
+    assert surr_status == 200
+    assert json.loads(surr_resp)["surrogate_code"] == 0xD800
+
+
+@pytest.mark.asyncio
+async def test_fast_json_api_route_preserves_middleware_cached_body():
+    """Middleware that pre-reads request.body() must not break FastJsonRequest."""
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def read_body_first(request: Request, call_next):
+        await request.body()
+        return await call_next(request)
+
+    router = APIRouter(route_class=api_utils.FastJsonAPIRoute)
+
+    @router.post("/mw")
+    async def mw_endpoint(payload: dict[str, Any]):
+        return {"ok": payload["x"]}
+
+    app.include_router(router)
+    status, resp_body = await _run_asgi_post(app, "/mw", b'{"x": 42}')
+    assert status == 200
+    assert json.loads(resp_body) == {"ok": 42}
+
+
+def test_high_payload_routers_use_fast_json_route():
+    from vllm.entrypoints.anthropic.api_router import router as anthropic_router
+    from vllm.entrypoints.openai.chat_completion.api_router import (
+        router as chat_router,
+    )
+    from vllm.entrypoints.openai.completion.api_router import (
+        router as completion_router,
+    )
+    from vllm.entrypoints.openai.responses.api_router import (
+        router as responses_router,
+    )
+    from vllm.entrypoints.pooling.classify.api_router import (
+        router as classify_router,
+    )
+    from vllm.entrypoints.pooling.embed.api_router import router as embed_router
+    from vllm.entrypoints.pooling.pooling.api_router import (
+        router as pooling_router,
+    )
+    from vllm.entrypoints.pooling.scoring.api_router import (
+        router as scoring_router,
+    )
+    from vllm.entrypoints.pooling.token_embed.api_router import (
+        router as token_embed_router,
+    )
+    from vllm.entrypoints.scale_out.render.api_router import (
+        router as render_router,
+    )
+    from vllm.entrypoints.serve.tokenize.api_router import (
+        router as tokenize_router,
+    )
+
+    for router in (
+        anthropic_router,
+        chat_router,
+        completion_router,
+        responses_router,
+        render_router,
+        tokenize_router,
+        embed_router,
+        pooling_router,
+        scoring_router,
+        classify_router,
+        token_embed_router,
+    ):
+        assert router.route_class is api_utils.FastJsonAPIRoute

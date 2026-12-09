@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     load_aware_call,
     validate_json_request,
     with_cancellation,
@@ -13,7 +14,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
 from .protocol import ClassificationRequest
 from .serving import ServingClassification
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 
 def classify(request: Request) -> ServingClassification:

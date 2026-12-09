@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request
 
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     load_aware_call,
     validate_json_request,
     with_cancellation,
@@ -14,7 +15,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
 from .protocol import PoolingRequest
 from .serving import ServingPooling
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 
 def pooling(request: Request) -> ServingPooling:
