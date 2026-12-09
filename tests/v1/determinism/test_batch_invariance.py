@@ -1156,3 +1156,29 @@ def LLM_with_max_seqs(
         # enable_expert_parallel=True,
         **extra_kwargs,
     )
+
+
+@skip_if_not_cuda_alike
+@pytest.mark.parametrize("executor", ["uni", "mp"])
+def test_triton_mla_prefix_caching_off_in_scheduler(executor: str):
+    """TRITON_MLA turns prefix caching off under batch invariance while the model
+    is built. With the "mp" executor the model is built in worker processes, as
+    with tensor_parallel_size > 1, and the scheduler must still see it off."""
+    llm = LLM(
+        model="deepseek-ai/DeepSeek-V2-Lite-Chat",
+        load_format="dummy",
+        hf_overrides={"num_hidden_layers": 1},
+        attention_config={"backend": "TRITON_MLA"},
+        enforce_eager=True,
+        max_model_len=2048,
+        gpu_memory_utilization=0.4,
+        distributed_executor_backend=executor,
+    )
+    prompt = TokensPrompt(prompt_token_ids=list(range(1000, 1512)))
+    sp = SamplingParams(temperature=0.0, max_tokens=4)
+    try:
+        outputs = [llm.generate([prompt], sp, use_tqdm=False)[0] for _ in range(2)]
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+    assert outputs[1].num_cached_tokens == 0
