@@ -211,6 +211,14 @@ AITER_FLYDSL_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4,
 )
 
+# `AiterMxfp4Experts` on the interleaved a16w4 layout; only the activation
+# dtype they run differs (`quant_dtype_a`).
+AITER_INTERLEAVED_MXFP4_BACKENDS = (
+    Mxfp4MoeBackend.AITER_MXFP4_BF16,
+    Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
+    Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+)
+
 # Both use the native separated W4A4 layout outside the SiTUv2 path.
 AITER_SEPARATED_MXFP4_BACKENDS = (
     Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
@@ -349,9 +357,7 @@ def backend_to_kernel_cls(
         return [BatchedMarlinExperts]
 
     elif backend in (
-        Mxfp4MoeBackend.AITER_MXFP4_BF16,
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+        *AITER_INTERLEAVED_MXFP4_BACKENDS,
         *AITER_SEPARATED_MXFP4_BACKENDS,
     ):
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
@@ -1018,6 +1024,11 @@ def select_deepseek_v4_mxfp4_moe_backend(
         )
 
     activation_format = config.activation_format
+    # An explicit --quantization-config.moe.activation (`null` included) wins
+    # over the checkpoint's QAT activation.
+    user_requested = _user_moe_activation_override_is_set()
+    requested_activation_key = _resolve_activation_key(config.qat_activation_key)
+    explicit_null = requested_activation_key is None and user_requested
 
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
@@ -1030,11 +1041,12 @@ def select_deepseek_v4_mxfp4_moe_backend(
             # the BF16 variant would drop SM100+ W4A8 variants on devices where
             # the BF16 variant is gated to SM90.
             requested_backends = map_mxfp4_backend(runner_backend)
-            if config.qat_activation_key is not None:
-                # Prefer the variants running the activations the experts
-                # were trained against.
+            if requested_activation_key is not None or explicit_null:
                 requested_backends = _filter_by_activation(
-                    requested_backends, config.qat_activation_key, config
+                    requested_backends,
+                    requested_activation_key,
+                    config,
+                    explicit_null,
                 )
         if activation_format.is_batched:
             requested_backends = [
@@ -1068,6 +1080,10 @@ def select_deepseek_v4_mxfp4_moe_backend(
         ]
     else:
         priority_backends = _get_priority_backends()
+    if user_requested:
+        priority_backends = _filter_by_activation(
+            priority_backends, requested_activation_key, config, explicit_null
+        )
 
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
@@ -1141,9 +1157,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         # rather than the generic ROCm 256 round-up, which would inflate
         # weights and OOM.
         aiter_uses_128 = backend in (
-            Mxfp4MoeBackend.AITER_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+            *AITER_INTERLEAVED_MXFP4_BACKENDS,
             *AITER_FLYDSL_MXFP4_BACKENDS,
         ) or (
             backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
@@ -1586,13 +1600,7 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
 
-    elif mxfp4_backend in (
-        Mxfp4MoeBackend.AITER_MXFP4_BF16,
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
-    ):
-        # All three build `AiterMxfp4Experts` on the same interleaved a16w4
-        # layout; only the activation dtype they run differs (`quant_dtype_a`).
+    elif mxfp4_backend in AITER_INTERLEAVED_MXFP4_BACKENDS:
         from vllm._aiter_ops import rocm_aiter_ops
 
         if w13_bias is not None:
@@ -2097,11 +2105,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
 
         return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
-    elif mxfp4_backend in (
-        Mxfp4MoeBackend.AITER_MXFP4_BF16,
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
-    ) or (
+    elif mxfp4_backend in AITER_INTERLEAVED_MXFP4_BACKENDS or (
         mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
         and (activation == MoEActivation.SITU or use_separated_a4w4)
     ):
@@ -2531,9 +2535,7 @@ def make_mxfp4_moe_quant_config(
             Mxfp4MoeBackend.TRITON_UNFUSED,
             Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
             Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_MXFP4_BF16,
-            Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
-            Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8,
+            *AITER_INTERLEAVED_MXFP4_BACKENDS,
             *AITER_FLYDSL_MXFP4_BACKENDS,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
             Mxfp4MoeBackend.CPU,

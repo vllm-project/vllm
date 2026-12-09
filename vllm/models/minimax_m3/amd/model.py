@@ -1869,21 +1869,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
     def _init_mono_decode(self, vllm_config: VllmConfig) -> str | None:
         """Set up the whole-layer mono decode if the deployment fits it, else the
         FFN-only specialized decode. Returns why neither fits, or None."""
-        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
-
-        for layer in self.layers:
-            if not getattr(layer, "is_moe_layer", False):
-                continue
-            runner = layer.block_sparse_moe.experts
-            experts = getattr(runner, "routed_experts", runner)
-            if (
-                getattr(experts.quant_method, "mxfp4_backend", None)
-                is Mxfp4MoeBackend.AITER_MXFP4_MXFP4
-            ):
-                return (
-                    "MiniMax-M3 decode monokernels cannot honor fixed MXFP4 activation"
-                )
-
         why: str | None
         try:
             from vllm.models.minimax_m3.amd.mono.dispatch import (

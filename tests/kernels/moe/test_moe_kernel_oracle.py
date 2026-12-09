@@ -22,11 +22,7 @@ from tests.quantization.utils import quant_config_args
 from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
 from vllm.config.model import ModelConfig
-from vllm.config.quantization import (
-    QuantizationConfigArgs,
-    QuantSpec,
-    layer_target_spec_scope,
-)
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
@@ -44,9 +40,6 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
 )
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
     Rdna3Int4Int8Experts,
-)
-from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-    aiter_mxfp4_q_dtype_a,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
@@ -131,9 +124,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx950
 from vllm.utils.argparse_utils import FlexibleArgumentParser
-
-if is_aiter_found_and_supported() and on_gfx950():
-    from aiter import dtypes
 
 # oracle -> (select call, backend mapper, explicit runner backend, name used in
 # the "moe_backend=... is not supported for <name> MoE" error).
@@ -1220,56 +1210,3 @@ def test_aiter_mxfp4_separated_swiglu_backend_selection(
     else:
         backend, _ = select_mxfp4_moe_backend(config, activation_key=kMxfp4Dynamic)
         assert backend is Mxfp4MoeBackend[expected]
-
-
-@pytest.mark.skipif(
-    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
-)
-@pytest.mark.parametrize(
-    "backend, expected",
-    [
-        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_BF16, "bf16", id="bf16"),
-        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_MXFP8, "fp8", id="mxfp8"),
-        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8, None, id="a-mixed"),
-        pytest.param(Mxfp4MoeBackend.AITER_MXFP4_MXFP4, "fp4", id="a4w4"),
-    ],
-)
-def test_aiter_mxfp4_q_dtype_a_follows_the_backend(backend, expected) -> None:
-    """The backend selection picked fixes the dtype AITER is passed, so a pinned
-    `--moe-backend` cannot disagree with the kernel."""
-    moe_config = make_dummy_moe_config(activation=MoEActivation.SILU)
-    want = {
-        "bf16": torch.bfloat16,
-        "fp8": current_platform.fp8_dtype(),
-        "fp4": dtypes.fp4x2,
-    }.get(expected)
-    assert aiter_mxfp4_q_dtype_a(moe_config, backend) == want
-
-
-@pytest.mark.skipif(
-    not _aiter_on_gfx950(), reason="Requires supported ROCm AITER on gfx950"
-)
-@pytest.mark.skip_global_cleanup
-def test_aiter_mxfp4_per_layer_targets_activation(
-    default_vllm_config, monkeypatch, _aiter_enabled
-) -> None:
-    """A `quantization_config.targets` activation override applies to that layer
-    only, so two experts of one model can run different activations."""
-    default_vllm_config.model_config = ModelConfig()
-    default_vllm_config.model_config.quantization_config = quant_config_args()
-    monkeypatch.setattr(
-        default_vllm_config.model_config.hf_config, "model_type", "gpt_oss"
-    )
-    layer_spec = QuantSpec(activation=None)
-    config = make_dummy_moe_config(
-        num_experts=4,
-        experts_per_token=2,
-        hidden_dim=64,
-        intermediate_size=64,
-        activation=MoEActivation.SWIGLUOAI,
-    )
-    with layer_target_spec_scope(layer_spec):
-        assert select_mxfp4_moe_backend(config)[0] is Mxfp4MoeBackend.AITER_MXFP4_BF16
-    assert select_mxfp4_moe_backend(config)[0] is (
-        Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8
-    )

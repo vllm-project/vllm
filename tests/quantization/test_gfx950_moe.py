@@ -189,6 +189,10 @@ def test_mxfp4_dispatches_to_aiter(
         method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=activation_key)
     assert method.mxfp4_backend == Mxfp4MoeBackend[expected_backend]
     assert method.experts_cls is not None
+    if case == "situv2":
+        # refresh_env_variables() writes AITER_SITUV2_* outside monkeypatch.
+        monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE_SITUV2")
+        rocm_aiter_ops.refresh_env_variables()
 
 
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")

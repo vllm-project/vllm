@@ -173,7 +173,9 @@ DSV41_FLASH_QUANT_CONFIG = {
 }
 
 
-def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=None):
+def _dsv41_flash_experts_quant_config(
+    monkeypatch, moe_spec, a4w4=False, moe=None, expected_backend=None
+):
     """The quant config DeepSeek-V4.1-Flash's routed experts build, with
     quantization_config.moe set to `moe_spec` (or unset), and with
     VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 in effect if `a4w4`. The experts are
@@ -199,7 +201,7 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
         "vllm.model_executor.layers.fused_moe.oracle.mxfp4.get_current_vllm_config_or_none",
         lambda: vllm_config,
     )
-    if not a4w4:
+    if not a4w4 and expected_backend is None:
         # Isolate the interleaved quant-config tests from backend capability.
         monkeypatch.setattr(
             "vllm.model_executor.layers.quantization.mxfp4."
@@ -214,9 +216,13 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     layer.moe_config.use_mxfp4_w4a4_dsv4 = a4w4
     method = quant_config.get_quant_method(layer, prefix="model.layers.3.ffn.experts")
     assert isinstance(method, Mxfp4MoEMethod)
-    assert method.mxfp4_backend is (
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP4 if a4w4 else Mxfp4MoeBackend.AITER_MXFP4_MXFP8
-    )
+    if expected_backend is None:
+        expected_backend = (
+            Mxfp4MoeBackend.AITER_MXFP4_MXFP4
+            if a4w4
+            else Mxfp4MoeBackend.AITER_MXFP4_MXFP8
+        )
+    assert method.mxfp4_backend is expected_backend
     return method.get_fused_moe_quant_config(
         SimpleNamespace(w13_weight_scale=None, w2_weight_scale=None)
     )
@@ -306,8 +312,7 @@ def test_dsv41_flash_a4w4_dispatch_stays_bf16(aiter_moe_env, monkeypatch, moe_sp
         pytest.param({"activation": "mxfp4"}, False, id="interleaved-mxfp4"),
         # The a4w4 opt-in computes with MXFP4, not MXFP8.
         pytest.param({"activation": "mxfp8"}, True, id="a4w4-mxfp8"),
-        # Neither computes with BF16, so an explicit null cannot be honored.
-        pytest.param({"activation": None}, False, id="interleaved-null"),
+        # The a4w4 opt-in does not compute with BF16.
         pytest.param({"activation": None}, True, id="a4w4-null"),
     ],
 )
@@ -319,6 +324,23 @@ def test_dsv41_flash_rejects_unrunnable_user_activation(
     backend = "AITER_MXFP4_MXFP4" if a4w4 else "AITER_MXFP4_MXFP8"
     with pytest.raises(ValueError, match=f"cannot run on {backend}"):
         _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=a4w4)
+
+
+@requires_aiter_on_gfx950
+@pytest.mark.parametrize("moe_backend", ["auto", "aiter"])
+def test_dsv41_flash_interleaved_honors_user_null(
+    aiter_moe_env, monkeypatch, moe_backend
+):
+    """An explicit `activation: null` selects the fixed BF16 backend."""
+    moe = _mori_moe()
+    moe.moe_backend = moe_backend
+    quant_config = _dsv41_flash_experts_quant_config(
+        monkeypatch,
+        {"activation": None},
+        moe=moe,
+        expected_backend=Mxfp4MoeBackend.AITER_MXFP4_BF16,
+    )
+    assert quant_config.deferred_activation_key is None
 
 
 @requires_aiter_on_gfx950

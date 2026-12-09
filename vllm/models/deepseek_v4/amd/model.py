@@ -574,9 +574,10 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
         quant_method = self.quant_method
         assert isinstance(quant_method, DeepseekV4HeterogeneousMxfp4MoEMethod)
         # These two calls reach AITER without an experts object, so pass the dtype
-        # the selected backend pins here.
+        # the selected backend pins here. AITER's FHMoE shared-expert dispatch
+        # rejects BF16, so BF16 takes the separate shared-expert path.
         q_dtype_a = aiter_mxfp4_q_dtype_a(self.moe_config, quant_method.mxfp4_backend)
-        if _use_heterogeneous_fhmoe(x.shape[0]):
+        if q_dtype_a != torch.bfloat16 and _use_heterogeneous_fhmoe(x.shape[0]):
             self._ensure_moe_quant_config_init()
             quant_config = quant_method.moe_quant_config
             if quant_config is None:
