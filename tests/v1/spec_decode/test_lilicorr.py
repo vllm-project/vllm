@@ -604,6 +604,9 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
         wrapper.model.lilicorr = LiLiCorrHead(
             model_hidden_size=16, block_size=4, rms_norm_eps=1e-6, config=_config()
         )
+    # Parameters are created uninitialized; NaN garbage breaks assert_close.
+    for param in wrapper.model.lilicorr.parameters():
+        nn.init.zeros_(param)
     layer = nn.Module()
     if convolution:
         layer.attention_conv = nn.Linear(2, 2, bias=False)
