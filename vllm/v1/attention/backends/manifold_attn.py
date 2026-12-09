@@ -20,6 +20,7 @@ Supported packed KV-cache dtypes (block_size >= 64 -> sub_blk = 64):
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -446,8 +447,9 @@ class ManifoldAttentionMetadataBuilder(TurboQuantMetadataBuilder):
 
         if self._use_bp_tail:
             bp_view = self._bp_tail_blk_table[:num_reqs]
-            if cam.manifold_tail_blk_table is not None and num_reqs > 0:
-                src = cam.manifold_tail_blk_table
+            src_tail = getattr(cam, "tail_block_table", None)
+            if src_tail is not None and num_reqs > 0:
+                src = src_tail
                 r_n = min(num_reqs, src.shape[0])
                 c_n = min(_MAX_BP_TAIL_BLOCKS, src.shape[1])
                 bp_view.zero_()
@@ -694,6 +696,13 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 layer._mkv_R_k = R
                 layer._mkv_R_q = R
                 layer._mkv_R_k_inv = R.T.contiguous()
+            layer._mkv_R_k_bf16 = layer._mkv_R_k.to(torch.bfloat16).contiguous()
+            layer._mkv_R_q_bf16 = layer._mkv_R_q.to(torch.bfloat16).contiguous()
+            layer._mkv_R_v_bf16 = R.to(torch.bfloat16).contiguous()
+            layer._mkv_R_vT_bf16 = R.T.to(torch.bfloat16).contiguous()
+            layer._mkv_R_vT_f32 = R.T.to(torch.float32).contiguous()
+            layer._mkv_prefill_rot = None
+            layer._mkv_blk_to_sink_map = {}
 
             # Exact BF16 sink cache (positions 0..3) when no learned sink logit is
             # present,
@@ -790,12 +799,31 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
     ) -> None:
         if self.sinks is not None or layer is None:
             return
+        if not hasattr(layer, "_mkv_blk_to_sink_map"):
+            layer._mkv_blk_to_sink_map = {}
         b2s = getattr(layer, "_mkv_blk_to_sink", None)
         if b2s is None or b2s.shape[0] < num_blocks:
             new_b2s = torch.full((num_blocks,), -1, device=device, dtype=torch.int32)
             if b2s is not None:
                 new_b2s[: b2s.shape[0]].copy_(b2s)
             layer._mkv_blk_to_sink = new_b2s
+
+    def _alloc_sink_slot(self, layer: Any, phys_blk0: int) -> int:
+        b2s = layer._mkv_blk_to_sink
+        sink_map: dict[int, int] = layer._mkv_blk_to_sink_map
+        s_slot = sink_map.get(phys_blk0, -1)
+        if s_slot < 0:
+            n_sink_slots = int(getattr(layer, "_mkv_sink_slots", _MAX_SINK_SLOTS))
+            s_slot = layer._mkv_sink_cursor
+            layer._mkv_sink_cursor = (s_slot + 1) % n_sink_slots
+            old_blk = layer._mkv_sink_owner[s_slot]
+            if old_blk >= 0 and old_blk < b2s.shape[0]:
+                b2s[old_blk] = -1
+                sink_map.pop(old_blk, None)
+            layer._mkv_sink_owner[s_slot] = phys_blk0
+            sink_map[phys_blk0] = s_slot
+            b2s[phys_blk0] = s_slot
+        return s_slot
 
     def _save_exact_sinks(
         self,
@@ -808,22 +836,42 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         if self.sinks is not None or layer is None or k_sinks.shape[0] == 0:
             return
         self._ensure_sink_map(layer, num_blocks, k_sinks.device)
-        b2s = layer._mkv_blk_to_sink
-        s_slot = int(b2s[phys_blk0].item())
-        if s_slot < 0:
-            n_sink_slots = int(getattr(layer, "_mkv_sink_slots", _MAX_SINK_SLOTS))
-            s_slot = layer._mkv_sink_cursor
-            layer._mkv_sink_cursor = (s_slot + 1) % n_sink_slots
-            old_blk = layer._mkv_sink_owner[s_slot]
-            if old_blk >= 0 and old_blk < b2s.shape[0]:
-                b2s[old_blk] = -1
-            layer._mkv_sink_owner[s_slot] = phys_blk0
-            b2s[phys_blk0] = s_slot
+        s_slot = self._alloc_sink_slot(layer, phys_blk0)
         ns = min(NUM_EXACT_SINKS, k_sinks.shape[0])
         k_rot = torch.matmul(k_sinks[:ns].float(), layer._mkv_R_k).to(torch.bfloat16)
         v_rot = torch.matmul(v_sinks[:ns].float(), layer._tq_PiT).to(torch.bfloat16)
         layer._mkv_sink_k[s_slot, :ns].copy_(k_rot)
         layer._mkv_sink_v[s_slot, :ns].copy_(v_rot)
+
+    def _save_exact_sinks_batch(
+        self,
+        layer: Any,
+        items: list[tuple[int, int, int]],  # (s, ns, blk0)
+        key: torch.Tensor,
+        value: torch.Tensor,
+        num_blocks: int,
+    ) -> None:
+        if not items or self.sinks is not None or layer is None:
+            return
+        if len(items) == 1:
+            s, ns, blk0 = items[0]
+            self._save_exact_sinks(
+                layer, blk0, key[s : s + ns], value[s : s + ns], num_blocks
+            )
+            return
+        self._ensure_sink_map(layer, num_blocks, key.device)
+        slots = [self._alloc_sink_slot(layer, blk0) for _, _, blk0 in items]
+        k_chunks = [key[s : s + ns] for s, ns, _ in items]
+        v_chunks = [value[s : s + ns] for s, ns, _ in items]
+        k_cat = torch.cat(k_chunks, dim=0)
+        v_cat = torch.cat(v_chunks, dim=0)
+        k_rot = torch.matmul(k_cat.float(), layer._mkv_R_k).to(torch.bfloat16)
+        v_rot = torch.matmul(v_cat.float(), layer._tq_PiT).to(torch.bfloat16)
+        off = 0
+        for s_slot, (_, ns, _) in zip(slots, items):
+            layer._mkv_sink_k[s_slot, :ns].copy_(k_rot[off : off + ns])
+            layer._mkv_sink_v[s_slot, :ns].copy_(v_rot[off : off + ns])
+            off += ns
 
     def do_kv_cache_update(
         self,
@@ -886,25 +934,64 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
 
         # kv_cache arrives as (num_blocks, Hk, block_size, ss) before transpose(1, 2)
         block_size = kv_cache.shape[2]
+        d = 0
         if meta is not None and block_size >= _TAIL_SUB_BLK:
             if not meta.is_prefill:
                 # Pure decode (including CUDA graph capture): handled by tail_append +
                 # flush
                 return
             d = int(meta.num_decode_tokens)
-            if d > 0:
-                if d >= N:
-                    return
-                k = key[d:N].view(N - d, self.num_kv_heads, self.head_size)
-                v = value[d:N].view(N - d, self.num_kv_heads, self.head_size)
-                kv_cache = kv_cache.transpose(1, 2)
-                self._store_kv(k, v, kv_cache, slot_mapping[d:N], layer)
+            if d > 0 and d >= N:
                 return
-
-        k = key[:N].view(N, self.num_kv_heads, self.head_size)
-        v = value[:N].view(N, self.num_kv_heads, self.head_size)
+        k = key[d:N].view(N - d, self.num_kv_heads, self.head_size)
+        v = value[d:N].view(N - d, self.num_kv_heads, self.head_size)
+        sm_slice = slot_mapping[d:N] if d > 0 else slot_mapping
         kv_cache = kv_cache.transpose(1, 2)
-        self._store_kv(k, v, kv_cache, slot_mapping, layer)
+
+        contig_hint: bool | None = None
+        if meta is not None and self.preset.use_dc_gate:
+            contig_hint = getattr(meta, "_mkv_contig_hint", None)
+            if contig_hint is None:
+                from vllm.v1.attention.ops.manifold.format import dc_subblock_size
+
+                sub_blk = dc_subblock_size(block_size)
+                n_eff = N - d
+                if sub_blk <= n_eff and (sub_blk & (sub_blk - 1)) == 0:
+                    m_fast = n_eff // sub_blk
+                    sm_p = sm_slice[: m_fast * sub_blk].view(m_fast, sub_blk)
+                    first = sm_p[:, 0]
+                    ar = torch.arange(sub_blk, device=device, dtype=sm_p.dtype)
+                    contig_hint = bool(
+                        (
+                            (first >= 0)
+                            & ((first % sub_blk) == 0)
+                            & ((sm_p - first.unsqueeze(1)) == ar.unsqueeze(0)).all(
+                                dim=1
+                            )
+                        ).all()
+                    )
+                else:
+                    contig_hint = False
+                meta._mkv_contig_hint = contig_hint  # type: ignore[attr-defined]
+
+        need_rot = (
+            meta is not None
+            and meta.is_prefill
+            and meta.max_query_len < meta.max_seq_len
+        )
+        rot_pair = self._store_kv(
+            k,
+            v,
+            kv_cache,
+            sm_slice,
+            layer,
+            contig_hint=contig_hint,
+            return_rotated=need_rot,
+        )
+        if need_rot and rot_pair is not None:
+            layer._mkv_prefill_rot = (rot_pair[0], rot_pair[1], key[d:N].data_ptr(), d)
+        else:
+            layer._mkv_prefill_rot = None
 
     def _store_kv(
         self,
@@ -913,9 +1000,11 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         kv_cache: torch.Tensor,  # (num_blocks, block_size, Hk, slot_size)
         slot_mapping: torch.Tensor,
         layer: Any,
-    ) -> None:
+        contig_hint: bool | None = None,
+        return_rotated: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         R_k = getattr(layer, "_mkv_R_k", layer._tq_PiT)
-        manifold_store(
+        return manifold_store(
             key=key,
             value=value,
             kv_cache=kv_cache,
@@ -923,6 +1012,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             R_mat=layer._tq_PiT,
             preset=self.preset,
             R_k_mat=R_k,
+            contig_hint=contig_hint,
+            return_rotated=return_rotated,
         )
 
     def _resolve_tail_slot(
@@ -963,11 +1054,25 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             return
         tail_blk_table = getattr(attn_metadata, "tail_blk_table", None)
         block_size = kv_cache.shape[1]
+        num_reqs = len(qsl) - 1
+        has_any_tail = False
+        for r in range(num_reqs):
+            q_len = qsl[r + 1] - qsl[r]
+            if q_len <= 0:
+                continue
+            kv_len = seq_lens_list[r]
+            cached_len = kv_len - q_len
+            if (cached_len > 0 and (cached_len & 63) != 0) or (
+                (kv_len & 63) != 0 and q_len >= (kv_len & 63)
+            ):
+                has_any_tail = True
+                break
+        if not has_any_tail:
+            return
         R_f32 = R.to(device=key.device, dtype=torch.float32)
         R_k_f32 = getattr(layer, "_mkv_R_k", R_f32).to(
             device=key.device, dtype=torch.float32
         )
-        num_reqs = len(qsl) - 1
 
         if tail_blk_table is not None:
             k_tail, toks_per_blk = compute_bp_tail_layout(
@@ -975,12 +1080,15 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
             if k_tail <= 0 or toks_per_blk <= 0:
                 return
+            t_blk0_list = getattr(attn_metadata, "_mkv_tail_blk0_list", None)
+            if t_blk0_list is None:
+                t_blk0_list = tail_blk_table[:, 0].tolist()
+                with contextlib.suppress(Exception):
+                    attn_metadata._mkv_tail_blk0_list = t_blk0_list  # type: ignore[attr-defined]
             for r in range(num_reqs):
-                if r >= tail_blk_table.shape[0]:
+                if r >= len(t_blk0_list) or t_blk0_list[r] <= 0:
                     continue
                 t_row = tail_blk_table[r]
-                if int(t_row[0].item()) <= 0:
-                    continue
                 s, e = qsl[r], qsl[r + 1]
                 q_len = e - s
                 if q_len <= 0:
@@ -1176,6 +1284,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         num_decode_tokens = attn_metadata.num_decode_tokens
 
         if not attn_metadata.is_prefill:
+            tq_layer._mkv_prefill_rot = None
             attn_out = self._decode_attention(
                 q,
                 kv_cache,
@@ -1547,7 +1656,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             ke = min(ks + kv_chunk_tokens, kv_len)
             kc = k_full[ks:ke].to(work_dtype)
             vc = v_full[ks:ke].to(work_dtype)
-            kc_t_f32 = kc.transpose(0, 1).float().transpose(1, 2).contiguous()
+            kc_t = kc.transpose(0, 1).transpose(1, 2).contiguous()
             vc_t = vc.transpose(0, 1).contiguous()
             k_pos = torch.arange(ks, ke, device=device)
 
@@ -1562,9 +1671,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 q_pos = q_pos_all[qs:qe]
 
                 logits = (
-                    torch.bmm(qc.float().reshape(Hk, G * qc_len, D), kc_t_f32).view(
-                        Hk, G, qc_len, ke - ks
-                    )
+                    torch.bmm(qc.reshape(Hk, G * qc_len, D), kc_t)
+                    .float()
+                    .view(Hk, G, qc_len, ke - ks)
                     * self.scale
                 )
                 if not (sw <= 0 and (ke - 1) <= (kv_len - q_len + qs)):
@@ -1658,19 +1767,40 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 head_dim=self.head_size,
             )
 
+        prefill_rot = (
+            getattr(layer, "_mkv_prefill_rot", None) if layer is not None else None
+        )
+        if layer is not None:
+            layer._mkv_prefill_rot = None
+        if prefill_rot is not None and (
+            prefill_rot[2] != key.data_ptr() or prefill_rot[0].shape[0] != N
+        ):
+            prefill_rot = None
+
+        blk0_list = getattr(attn_metadata, "_mkv_blk0_list", None)
+        if blk0_list is None and num_reqs > 0:
+            blk0_list = attn_metadata.block_table[:num_reqs, 0].tolist()
+            with contextlib.suppress(Exception):
+                attn_metadata._mkv_blk0_list = blk0_list  # type: ignore[attr-defined]
+
         # Save exact BF16 sinks (positions 0..3) for every first-chunk request
         if self.sinks is None and layer is not None:
             num_blocks = kv_cache.shape[0]
+            sink_items: list[tuple[int, int, int]] = []
             for r in range(num_reqs):
                 s, e = qsl[r], qsl[r + 1]
                 q_len = e - s
                 kv_len = seq_lens_list[r]
                 if q_len > 0 and q_len == kv_len:
                     ns = min(NUM_EXACT_SINKS, q_len)
-                    blk0 = int(attn_metadata.block_table[r, 0].item())
-                    self._save_exact_sinks(
-                        layer, blk0, key[s : s + ns], value[s : s + ns], num_blocks
+                    blk0 = (
+                        int(blk0_list[r])
+                        if blk0_list is not None
+                        else int(attn_metadata.block_table[r, 0].item())
                     )
+                    sink_items.append((s, ns, blk0))
+            if sink_items:
+                self._save_exact_sinks_batch(layer, sink_items, key, value, num_blocks)
 
         all_first_chunk = all(
             seq_lens_list[r] == (qsl[r + 1] - qsl[r]) for r in range(num_reqs)
@@ -1716,6 +1846,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         sink_v = getattr(layer, "_mkv_sink_v", None) if layer is not None else None
         blk_to_sink = (
             getattr(layer, "_mkv_blk_to_sink", None) if layer is not None else None
+        )
+        sink_map: dict[int, int] | None = (
+            getattr(layer, "_mkv_blk_to_sink_map", None) if layer is not None else None
         )
 
         for r in range(num_reqs):
@@ -1769,6 +1902,12 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 k_rot, v_rot = _get_scratch_kv(query.device, kv_len, Hk, D)
                 cached_len = kv_len - q_len
                 if cached_len > 0:
+                    r_sink_slot: int | None = None
+                    if sink_k is not None and sink_v is not None:
+                        if sink_map is not None and blk0_list is not None:
+                            r_sink_slot = sink_map.get(int(blk0_list[r]), -1)
+                        elif blk_to_sink is None:
+                            r_sink_slot = -1
                     manifold_unpack_paged_to_bf16(
                         kv_cache=kv_cache,
                         block_table_row=attn_metadata.block_table[r],
@@ -1780,17 +1919,27 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                         sink_k=sink_k,
                         sink_v=sink_v,
                         blk_to_sink=blk_to_sink,
+                        sink_slot=r_sink_slot,
                     )
                     # Overlay exact BF16 tail for partial trailing cached sub-block
                     t_bpt_pre = getattr(attn_metadata, "tail_blk_table", None)
+                    t_bpt_ok = False
                     if (
                         layer is not None
                         and kv_cache.shape[1] >= _TAIL_SUB_BLK
                         and (cached_len & 63) != 0
                         and t_bpt_pre is not None
                         and r < t_bpt_pre.shape[0]
-                        and int(t_bpt_pre[r, 0].item()) > 0
                     ):
+                        t_blk0_list = getattr(
+                            attn_metadata, "_mkv_tail_blk0_list", None
+                        )
+                        if t_blk0_list is None:
+                            t_blk0_list = t_bpt_pre[:, 0].tolist()
+                            with contextlib.suppress(Exception):
+                                attn_metadata._mkv_tail_blk0_list = t_blk0_list  # type: ignore[attr-defined]
+                        t_bpt_ok = int(t_blk0_list[r]) > 0
+                    if t_bpt_ok:
                         _, toks_per_blk = compute_bp_tail_layout(
                             kv_cache.shape[1], kv_cache.shape[3], D
                         )
@@ -1858,30 +2007,80 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                                     v_rot[t_start + c0 : cached_len].copy_(
                                         layer._mkv_tail_v[c_slot, c0:c_rem]
                                     )
-                cu_q = (
-                    attn_metadata.query_start_loc[r : r + 2]
-                    - attn_metadata.query_start_loc[r]
+                cu_q_pairs = getattr(attn_metadata, "_mkv_cu_q_pairs", None)
+                cu_k_pairs = getattr(attn_metadata, "_mkv_cu_k_pairs", None)
+                if cu_q_pairs is None or cu_k_pairs is None:
+                    zeros_r = torch.zeros(
+                        (num_reqs, 1), device=query.device, dtype=torch.int32
+                    )
+                    q_lens_t = (
+                        attn_metadata.query_start_loc[1 : num_reqs + 1]
+                        - attn_metadata.query_start_loc[:num_reqs]
+                    )
+                    cu_q_pairs = torch.cat(
+                        [zeros_r, q_lens_t.to(torch.int32).unsqueeze(1)], dim=1
+                    )
+                    cu_k_pairs = torch.cat(
+                        [
+                            zeros_r,
+                            attn_metadata.seq_lens[:num_reqs]
+                            .to(torch.int32)
+                            .unsqueeze(1),
+                        ],
+                        dim=1,
+                    )
+                    with contextlib.suppress(Exception):
+                        attn_metadata._mkv_cu_q_pairs = cu_q_pairs  # type: ignore[attr-defined]
+                        attn_metadata._mkv_cu_k_pairs = cu_k_pairs  # type: ignore[attr-defined]
+                cu_q = cu_q_pairs[r]
+                cu_k = cu_k_pairs[r]
+
+                if prefill_rot is not None:
+                    k_rot[cached_len:kv_len].copy_(
+                        prefill_rot[0][s:e].to(torch.bfloat16)
+                    )
+                    v_rot[cached_len:kv_len].copy_(
+                        prefill_rot[1][s:e].to(torch.bfloat16)
+                    )
+                else:
+                    R_v_bf16 = (
+                        getattr(layer, "_mkv_R_v_bf16", None)
+                        if layer is not None
+                        else None
+                    )
+                    R_k_bf16 = (
+                        getattr(layer, "_mkv_R_k_bf16", None)
+                        if layer is not None
+                        else None
+                    )
+                    if R_v_bf16 is None:
+                        R_v_bf16 = R.to(device=query.device, dtype=torch.bfloat16)
+                    if R_k_bf16 is None:
+                        R_k_bf16 = (
+                            getattr(layer, "_mkv_R_k", R) if layer is not None else R
+                        ).to(device=query.device, dtype=torch.bfloat16)
+                    k_rot[cached_len:kv_len].copy_(
+                        torch.matmul(key[s:e].to(torch.bfloat16), R_k_bf16)
+                    )
+                    v_rot[cached_len:kv_len].copy_(
+                        torch.matmul(value[s:e].to(torch.bfloat16), R_v_bf16)
+                    )
+
+                R_q_bf16 = (
+                    getattr(layer, "_mkv_R_q_bf16", None) if layer is not None else None
                 )
-                zero_1 = (
-                    layer._mkv_zero_i32
-                    if layer is not None and hasattr(layer, "_mkv_zero_i32")
-                    else torch.zeros(1, device=query.device, dtype=torch.int32)
+                R_vT_bf16 = (
+                    getattr(layer, "_mkv_R_vT_bf16", None)
+                    if layer is not None
+                    else None
                 )
-                cu_k = torch.cat([zero_1, attn_metadata.seq_lens[r : r + 1]])
-                R_f32 = R.to(device=query.device, dtype=torch.float32)
-                R_k_f32 = getattr(layer, "_mkv_R_k", R_f32).to(
-                    device=query.device, dtype=torch.float32
-                )
-                R_q_f32 = R_q.to(device=query.device, dtype=torch.float32)
-                # Keep current prefill chunk in exact BF16 (avoids self-chunk quant
-                # noise)
-                k_rot[cached_len:kv_len].copy_(
-                    torch.matmul(key[s:e].float(), R_k_f32).to(torch.bfloat16)
-                )
-                v_rot[cached_len:kv_len].copy_(
-                    torch.matmul(value[s:e].float(), R_f32).to(torch.bfloat16)
-                )
-                q_rot = torch.matmul(query[s:e].float(), R_q_f32).to(torch.bfloat16)
+                if R_q_bf16 is None:
+                    R_q_bf16 = R_q.to(device=query.device, dtype=torch.bfloat16)
+                if R_vT_bf16 is None:
+                    R_vT_bf16 = R.to(
+                        device=query.device, dtype=torch.bfloat16
+                    ).T.contiguous()
+                q_rot = torch.matmul(query[s:e].to(torch.bfloat16), R_q_bf16)
                 assert self.fa_version is not None
                 out_rot = flash_attn_varlen_func(
                     q_rot,
@@ -1895,9 +2094,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                     causal=True,
                     fa_version=self.fa_version,
                 )
-                out_r = torch.matmul(out_rot.float(), R_f32.T.contiguous()).to(
-                    query.dtype
-                )
+                out_r = torch.matmul(out_rot, R_vT_bf16)
+                if out_r.dtype != query.dtype:
+                    out_r = out_r.to(query.dtype)
             else:
                 out_r = self._streaming_tiled_attention(
                     qr=query[s:e].float(),
