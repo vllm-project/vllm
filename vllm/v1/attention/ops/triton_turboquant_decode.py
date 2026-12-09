@@ -94,9 +94,6 @@ def _tq_decode_stage1(
 
     # Sequence length for this batch
     seq_len = tl.load(Seq_lens_ptr + bid)
-    if USE_ALIBI:
-        alibi_slope = tl.load(Alibi_slopes_ptr + hid)
-        query_pos = seq_len - 1
 
     # KV split range
     split_len = tl.cdiv(seq_len, NUM_KV_SPLITS)
@@ -105,6 +102,10 @@ def _tq_decode_stage1(
 
     if split_start >= split_end:
         return
+
+    if USE_ALIBI:
+        alibi_slope = tl.load(Alibi_slopes_ptr + hid)
+        query_pos = seq_len - 1
 
     # Dimension offsets
     d_offs = tl.arange(0, BLOCK_D)

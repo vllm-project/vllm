@@ -47,7 +47,6 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.fa_utils import (
     get_flash_attn_version,
-    is_fa_version_supported,
     is_flash_attn_varlen_func_available,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -173,15 +172,6 @@ class TurboQuantAttentionBackend(AttentionBackend):
     @classmethod
     def supports_per_head_quant_scales(cls) -> bool:
         return False
-
-    @classmethod
-    def supports_alibi(cls, kv_cache_dtype: CacheDType | None = None) -> bool:
-        return (
-            current_platform.is_cuda()
-            and _HAS_FLASH_ATTN
-            and is_fa_version_supported(2)
-            and (kv_cache_dtype is None or cls.supports_kv_cache_dtype(kv_cache_dtype))
-        )
 
     @staticmethod
     def get_impl_cls() -> type["TurboQuantAttentionImpl"]:
@@ -342,6 +332,8 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         self.num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
         self.num_kv_groups = num_heads // self.num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self.sliding_window = sliding_window
+        self.sinks = kwargs.get("sinks")
 
         if logits_soft_cap not in (None, 0):
             raise NotImplementedError("TurboQuant does not support logits soft cap.")
@@ -362,41 +354,38 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         self._val_data_bytes = math.ceil(head_size * cfg.effective_value_quant_bits / 8)
 
         # Detect flash-attn version (FA2/3/4) for prefill paths.
-        self.fa_version = get_flash_attn_version(
+        fa_version = get_flash_attn_version(
             requires_alibi=alibi_slopes is not None, head_size=head_size
         )
         self.alibi_slopes = None
         if alibi_slopes is not None:
             if (
-                not TurboQuantAttentionBackend.supports_alibi()
-                or self.fa_version != 2
+                not current_platform.is_cuda()
+                or fa_version != 2
+                or attn_type != AttentionType.DECODER
+                or sliding_window
+                or self.sinks is not None
                 or not 0 < head_size <= 256
                 or head_size % 8
+                or (not cfg.key_fp8 and head_size != triton.next_power_of_2(head_size))
             ):
                 raise NotImplementedError(
-                    "TurboQuant ALiBi requires CUDA and FlashAttention 2 with a "
-                    "head size divisible by 8 and at most 256."
-                )
-            if not cfg.key_fp8 and head_size & (head_size - 1):
-                raise NotImplementedError(
-                    "TurboQuant ALiBi with rotated keys requires a power-of-two "
-                    "head size."
-                )
-            if (
-                attn_type != AttentionType.DECODER
-                or sliding_window
-                or kwargs.get("sinks") is not None
-                or kwargs.get("use_alibi_sqrt")
-            ):
-                raise NotImplementedError(
-                    "TurboQuant supports linear ALiBi for full causal decoder "
-                    "attention without sinks."
+                    "TurboQuant ALiBi requires CUDA with FlashAttention 2, full "
+                    "causal decoder attention without sinks, and a head size "
+                    "divisible by 8 and at most 256 (power of two for rotated keys)."
                 )
             if len(alibi_slopes) != num_heads:
                 raise ValueError("TurboQuant requires one ALiBi slope per query head.")
             self.alibi_slopes = torch.tensor(
                 alibi_slopes, dtype=torch.float32, device="cuda"
             )
+
+        self._flash_attn_kwargs: dict[str, Any] = {}
+        # ROCm's FlashAttention wrapper does not accept a version argument.
+        if fa_version is not None:
+            self._flash_attn_kwargs["fa_version"] = fa_version
+        if self.alibi_slopes is not None:
+            self._flash_attn_kwargs["alibi_slopes"] = self.alibi_slopes
 
         # Fixed NUM_KV_SPLITS (grid dims must be constant for cudagraph,
         # and benchmarks show no regression vs dynamic in eager mode).
@@ -405,9 +394,6 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph
         )
 
-        # FlyDSL decode state. Auto-enabled on gfx950 when FlyDSL is available.
-        self.sliding_window = sliding_window
-        self.sinks = kwargs.get("sinks")
         # Cache max_model_len now (config is available at __init__ but NOT
         # during CUDA-graph capture when _ensure_on_device is re-entered).
         self._max_model_len = vllm_config.model_config.max_model_len
@@ -426,13 +412,6 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
         max_seqlen_q: int,
         max_seqlen_k: int,
     ) -> torch.Tensor:
-        # fa_utils.get_flash_attn_version() returns None on backends that
-        # should not pass an explicit fa_version kwarg.
-        kwargs: dict[str, Any] = {}
-        if self.fa_version is not None:
-            kwargs["fa_version"] = self.fa_version
-        if self.alibi_slopes is not None:
-            kwargs["alibi_slopes"] = self.alibi_slopes
         return flash_attn_varlen_func(
             q=q,
             k=k,
@@ -443,7 +422,7 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
             max_seqlen_k=max_seqlen_k,
             softmax_scale=self.scale,
             causal=True,
-            **kwargs,
+            **self._flash_attn_kwargs,
         )
 
     def _ensure_on_device(self, layer, device):

@@ -764,7 +764,7 @@ class TestStoreDecodeRoundTrip:
             cfg.effective_value_quant_bits,
             key_fp8=cfg.key_fp8,
             norm_correction=cfg.norm_correction,
-            max_num_kv_splits=4,
+            max_num_kv_splits=16,  # Include splits beyond the last visible key.
             alibi_slopes=slopes,
         )
         torch.testing.assert_close(actual[0].float(), expected, atol=1e-3, rtol=2e-3)
