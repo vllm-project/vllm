@@ -5256,6 +5256,31 @@ async fn chat_completions_empty_allowed_token_ids_returns_openai_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn kimi_k31_chat_completions_reject_medium_reasoning_effort() {
+    let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
+        Arc::new(fake_chat_tokenizer()),
+        Default::default(),
+        vllm_chat::KimiK3Variant::K31,
+    ));
+    let (mut app, _engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_chat_renderer(renderer)),
+        default_stream_output_specs(),
+    )
+    .await;
+    for stream in [false, true] {
+        let body = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning_effort": "medium",
+            "stream": stream,
+        });
+        let (status, response) = post_json(&mut app, "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["param"], "reasoning_effort");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn non_stream_chat_returns_json_response() {
     let (app, engine_task) = test_app_with_engine_handle().await;
     let response = app
