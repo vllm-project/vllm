@@ -8,7 +8,7 @@ checked at attach, the batch shape and the attention metadata counts.
 """
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -991,18 +991,24 @@ class _K5Bucket(_Bucket):
         return self.sfull[:nrows], q_out[:nrows], g_out[:nrows]
 
 
-def built_buckets(max_num_seqs: int, fp8: bool = False) -> list[int]:
-    """The builds a server with `max_num_seqs` requests can use. With FP8 dense
-    weights, steps above the first HA + HB build run the stock FP8 layers."""
-    top = K5_ROWS[0] if fp8 else K5_ROWS[-1]
-    max_rows = min(max_num_seqs, top // ROWS_PER_REQUEST) * ROWS_PER_REQUEST
-    return sorted(
-        {
-            b
-            for rows in range(ROWS_PER_REQUEST, max_rows + 1, ROWS_PER_REQUEST)
-            if (b := bucket_of(rows)) is not None
-        }
-    )
+def mono_rows(
+    max_num_seqs: int, requests: Collection[int] | None, fp8: bool = False
+) -> list[int]:
+    """The verify steps (rows) that run the kernels: those of `requests`
+    requests (None: every count a build serves) up to `max_num_seqs`. With FP8
+    dense weights, steps above the first HA + HB build run the stock FP8
+    layers."""
+    top = min(max_num_seqs, (K5_ROWS[0] if fp8 else K5_ROWS[-1]) // ROWS_PER_REQUEST)
+    return [
+        n * ROWS_PER_REQUEST
+        for n in range(1, top + 1)
+        if requests is None or n in requests
+    ]
+
+
+def built_buckets(rows: Collection[int]) -> list[int]:
+    """The builds that serve `rows`."""
+    return sorted({b for r in rows if (b := bucket_of(r)) is not None})
 
 
 class MuseSparkMono:
@@ -1016,7 +1022,7 @@ class MuseSparkMono:
         group: Any,
         device: torch.device,
         dims: MonoDims,
-        buckets: Sequence[int],
+        rows: Collection[int],
         fused_attention: dict[int, str],
         kv_fp8: bool = False,
         ring1_group: Any = None,
@@ -1024,10 +1030,12 @@ class MuseSparkMono:
         self.rank = rank
         self.dims = dims
         self.fp8 = dense_fp8(model)
+        self.rows = frozenset(rows)
         self.kv_fp8 = kv_fp8
         # the TP GroupCoordinator when K3 runs EP ring1 (rank r + 1's experts)
         self.ring1_group = ring1_group
         self.refresh_weights(model)
+        buckets = built_buckets(rows)
         self.health = HealthWords(
             "Muse Spark monokernel",
             rank,
@@ -1123,7 +1131,7 @@ class MuseSparkMono:
         reason = batch_refusal(rows, get_forward_context(), names)
         if reason is not None:
             return reason
-        if bucket_of(rows) not in self.buckets:
+        if rows not in self.rows:
             return f"rows:{rows}"
         if positions.dtype != torch.int64 or positions.shape != (rows,):
             return "positions"

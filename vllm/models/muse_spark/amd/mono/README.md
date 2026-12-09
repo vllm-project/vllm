@@ -22,6 +22,8 @@ cover run vLLM's stock path.
   verify batches of 1-16 requests x 8 tokens, FULL CUDA graph or eager.
   8 / 16 rows run K3 (S = 8 / 16); 24-128 rows run HA + HM + HB with the rows
   padded up to S = 32 / 64 / 96 / 128 (`nrows` = the real rows).
+  `--additional-config '{"monokernel_requests": [1, 2]}'` limits the kernels
+  to steps of those request counts (and their builds); the others run stock.
   `--additional-config '{"monokernel_ep_ring1": true}'`: at load every rank
   receives a copy of rank r + 1's routed experts (w13, w2 and their scales,
   about 48 GiB a rank, so the KV cache shrinks by as much). Each K3 launch then

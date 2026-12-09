@@ -36,9 +36,11 @@ from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.models.muse_spark.amd import fp8_dense
 from vllm.models.muse_spark.amd.model import norm_residual_then_norm
-from vllm.models.muse_spark.amd.mono import ring1_option
+from vllm.models.muse_spark.amd.mono import requests_option, ring1_option
 from vllm.models.muse_spark.amd.mono.decoder import (
     FIRST_LAYER,
+    K3_ROWS,
+    K5_ROWS,
     LAST_LAYER,
     HealthWords,
     MonoDims,
@@ -52,6 +54,7 @@ from vllm.models.muse_spark.amd.mono.decoder import (
     fused_attention_layers,
     kv_cache_refusal,
     layer_refusals,
+    mono_rows,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.muse_spark import MuseSparkTextConfig
@@ -61,6 +64,9 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 NUM_LAYERS = 62
 ROWS_PER_REQUEST = 8
+# The request count the largest build serves, and every build size.
+MAX_MONO_REQUESTS = K5_ROWS[-1] // ROWS_PER_REQUEST
+ALL_BUILDS = sorted({*K3_ROWS, *K5_ROWS})
 
 # The text config of Muse-Spark-Open-816B-A42B (the shape the kernels build).
 CHECKPOINT_TEXT: dict[str, Any] = {
@@ -285,9 +291,33 @@ def test_buckets_pad_rows_up_to_the_next_build() -> None:
         8, 16, 32, 32, 64, 64, 96, 96, 128, 128,
     ]  # fmt: skip
     assert [bucket_of(r) for r in (0, 4, 12, 136)] == [None] * 4
-    assert built_buckets(1) == [8]
-    assert built_buckets(3) == [8, 16, 32]
-    assert built_buckets(16) == built_buckets(128) == [8, 16, 32, 64, 96, 128]
+    assert built_buckets(mono_rows(1, None)) == [8]
+    assert built_buckets(mono_rows(3, None)) == [8, 16, 32]
+    assert built_buckets(mono_rows(128, None)) == ALL_BUILDS
+    assert mono_rows(128, None) == mono_rows(MAX_MONO_REQUESTS, None)
+
+
+@pytest.mark.parametrize(
+    ("extra", "max_num_seqs", "rows", "buckets"),
+    [
+        (
+            {},
+            MAX_MONO_REQUESTS,
+            [ROWS_PER_REQUEST * n for n in range(1, MAX_MONO_REQUESTS + 1)],
+            ALL_BUILDS,
+        ),
+        ({"monokernel_requests": [1, 2]}, 16, [8, 16], [8, 16]),
+        ({"monokernel_requests": [3]}, 16, [24], [32]),
+        ({"monokernel_requests": [2, 5, 16]}, 4, [16], [16]),
+        ({"monokernel_requests": [4]}, 2, [], []),
+    ],
+)
+def test_requests_option_selects_the_steps_and_builds(
+    extra, max_num_seqs, rows, buckets
+) -> None:
+    config = SimpleNamespace(additional_config=extra)
+    assert mono_rows(max_num_seqs, requests_option(config)) == rows
+    assert built_buckets(rows) == buckets
 
 
 @pytest.mark.parametrize("value", [1, "true", None])
@@ -296,6 +326,15 @@ def test_ring1_option_takes_a_bool(value) -> None:
     with pytest.raises(ValueError, match="monokernel_ep_ring1"):
         ring1_option(config)
     assert ring1_option(SimpleNamespace(additional_config={})) is False
+
+
+@pytest.mark.parametrize(
+    "value", [[], [0], [MAX_MONO_REQUESTS + 1], [True], [1.0], "1,2", 2]
+)
+def test_requests_option_rejects_bad_values(value) -> None:
+    config = SimpleNamespace(additional_config={"monokernel_requests": value})
+    with pytest.raises(ValueError, match="monokernel_requests"):
+        requests_option(config)
 
 
 def test_kv_cache_guard_accepts_only_dense_lbhnc_of_the_configured_dtype() -> None:
@@ -905,7 +944,7 @@ def _run_mono(
     tiny: TinyModel,
     step: Step,
     bnd: int,
-    buckets: list[int],
+    rows: list[int],
     mode=CUDAGraphMode.NONE,
     ring1_group=None,
     inspect_mono=None,
@@ -922,7 +961,7 @@ def _run_mono(
         group=get_tp_group().cpu_group,
         device=torch.device("cuda", 0),
         dims=tiny.dims,
-        buckets=buckets,
+        rows=rows,
         fused_attention=fused_attention_layers(
             tiny.layers, 4096, _AttnFrag.VLLM_MAX_KEYS
         ),
@@ -973,7 +1012,7 @@ def test_mono_step_matches_the_stock_loop(
     tiny_model.lm.set_aux_hidden_state_layers(aux_layers)
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
-    launches, mono = _run_mono(tiny_model, step, bnd, [8, 16, 32, 64])
+    launches, mono = _run_mono(tiny_model, step, bnd, mono_rows(8, None))
 
     kernels = {name for name, _ in launches.calls}
     assert kernels == ({"k3"} if num_reqs <= 2 else {"ha", "hm", "hb"})
@@ -992,8 +1031,8 @@ def test_fp8_dense_mono_step_matches_the_stock_loop(tiny_model, num_reqs) -> Non
     tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
     step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
     stock = step.run(tiny_model)
-    buckets = built_buckets(16, fp8=True)
-    launches, mono = _run_mono(tiny_model, step, 3, buckets)
+    rows = mono_rows(16, None, fp8=True)
+    launches, mono = _run_mono(tiny_model, step, 3, rows)
 
     kernels = {name for name, _ in launches.calls}
     assert kernels == (
@@ -1018,8 +1057,22 @@ def test_other_steps_run_stock(tiny_model, query_lens, mode) -> None:
     tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
     step = Step(tiny_model, query_lens, seed=len(query_lens))
     stock = step.run(tiny_model, mode)
-    launches, mono = _run_mono(tiny_model, step, 0, [8, 16, 32, 64, 96, 128], mode)
+    launches, mono = _run_mono(tiny_model, step, 0, mono_rows(16, None), mode)
     assert launches.calls == []
+    _assert_same_step(stock, mono)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("requests", [[1, 2], [1, 4]])
+@pytest.mark.parametrize("num_reqs", [1, 2, 3, 4])
+def test_monokernel_requests_pick_the_steps(tiny_model, requests, num_reqs) -> None:
+    """Steps of the listed request counts run the launches, the others stock
+    (3 requests under [1, 4]: stock, though the 32-row build serves 4)."""
+    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
+    step = Step(tiny_model, [ROWS_PER_REQUEST] * num_reqs, seed=num_reqs)
+    stock = step.run(tiny_model)
+    launches, mono = _run_mono(tiny_model, step, 0, mono_rows(16, requests))
+    assert bool(launches.calls) == (num_reqs in requests)
     _assert_same_step(stock, mono)
 
 
@@ -1196,7 +1249,7 @@ def test_ep_ring1_k3_reads_the_received_expert_copies(tiny_model) -> None:
         tiny_model,
         step,
         0,
-        [8, 16],
+        mono_rows(2, None),
         ring1_group=get_tp_group(),
         inspect_mono=check,
     )
