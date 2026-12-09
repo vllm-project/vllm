@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! Unified KV cache engine: owns the physical `BlockPool`, `PrefixIndex`, and
-//! per-request sparse block tables across all standard vLLM KV cache managers
+//! per-request block tables across all standard vLLM KV cache managers
 //! (FullAttention, SinkFullAttention, R-SWA, SlidingWindow, DFlashSlidingWindow,
 //! ChunkedLocalAttention, CircularBuffer, CrossAttention, and Mamba).
 
@@ -15,8 +15,8 @@ use rustc_hash::FxHashMap;
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::mamba::{MambaRequestState, MambaTipMap};
 use crate::prefix_index::{
-    GroupConfig, GroupPolicy, NativeBlockView, PrefixIndex, SparseBlockTable, extract_hash_boxed,
-    pack_sparse_groups_to_pybytes,
+    BlockTable, GroupConfig, GroupPolicy, NativeBlockView, PrefixIndex, extract_hash_boxed,
+    pack_block_tables_to_pybytes,
 };
 
 type BatchAllocResult<'py> = (usize, Vec<usize>, Bound<'py, PyBytes>, Vec<usize>);
@@ -25,7 +25,7 @@ type PendingCheckpoints = Vec<(usize, Vec<(String, usize, u32)>)>;
 
 #[derive(Default)]
 pub(crate) struct GroupRequestState {
-    pub(crate) table: SparseBlockTable,
+    pub(crate) table: BlockTable,
     pub(crate) cached_blocks: usize,
     /// Mirrors `req_id in single_type_manager.num_cached_block`.
     pub(crate) has_cached_entry: bool,
@@ -35,8 +35,8 @@ pub(crate) struct GroupRequestState {
     pub(crate) partial_hit: Option<(usize, u32)>,
 }
 
-impl AsRef<SparseBlockTable> for GroupRequestState {
-    fn as_ref(&self) -> &SparseBlockTable {
+impl AsRef<BlockTable> for GroupRequestState {
+    fn as_ref(&self) -> &BlockTable {
         &self.table
     }
 }
@@ -70,12 +70,12 @@ impl RequestState {
 }
 
 enum ComputedGroups<'a> {
-    Borrowed(&'a [SparseBlockTable]),
-    Owned(Vec<SparseBlockTable>),
+    Borrowed(&'a [BlockTable]),
+    Owned(Vec<BlockTable>),
 }
 
 impl ComputedGroups<'_> {
-    fn as_slice(&self) -> &[SparseBlockTable] {
+    fn as_slice(&self) -> &[BlockTable] {
         match self {
             Self::Borrowed(slice) => slice,
             Self::Owned(vec) => vec,
@@ -89,7 +89,7 @@ impl ComputedGroups<'_> {
 pub(crate) struct AllocOptions {
     pub(crate) num_external_computed_tokens: usize,
     pub(crate) num_encoder_tokens: usize,
-    pub(crate) computed_groups: Option<Vec<SparseBlockTable>>,
+    pub(crate) computed_groups: Option<Vec<BlockTable>>,
     pub(crate) delay_cache_blocks: bool,
     pub(crate) num_prompt_tokens: Option<usize>,
     pub(crate) prefill_end: usize,
@@ -141,7 +141,7 @@ impl AllocOptions {
             num_external_computed_tokens,
             num_encoder_tokens,
             computed_groups: computed_lists
-                .map(|lists| lists.into_iter().map(SparseBlockTable::from_dense).collect()),
+                .map(|lists| lists.into_iter().map(BlockTable::from_dense).collect()),
             delay_cache_blocks,
             num_prompt_tokens,
             prefill_end,
@@ -163,7 +163,7 @@ struct AllocCheckParams<'a> {
     num_encoder_tokens: usize,
     total_computed_tokens: usize,
     num_local_computed_tokens: usize,
-    computed_groups: &'a [SparseBlockTable],
+    computed_groups: &'a [BlockTable],
     prefill_end: usize,
     num_prompt_tokens: Option<usize>,
     apply_admission_cap: bool,
@@ -240,7 +240,7 @@ impl KVCacheEngine {
     fn resolve_computed_groups<'a>(
         &self,
         computed_view: Option<&'a NativeBlockView>,
-        computed_slice: Option<&'a [SparseBlockTable]>,
+        computed_slice: Option<&'a [BlockTable]>,
         computed_lists: Option<Vec<Vec<u32>>>,
     ) -> ComputedGroups<'a> {
         if let Some(view) = computed_view {
@@ -248,7 +248,7 @@ impl KVCacheEngine {
         } else if let Some(slice) = computed_slice {
             ComputedGroups::Borrowed(slice)
         } else if let Some(lists) = computed_lists {
-            ComputedGroups::Owned(lists.into_iter().map(SparseBlockTable::from_dense).collect())
+            ComputedGroups::Owned(lists.into_iter().map(BlockTable::from_dense).collect())
         } else {
             ComputedGroups::Owned(self.prefix_index.empty_groups())
         }
@@ -309,7 +309,7 @@ impl KVCacheEngine {
     pub(crate) fn apply_consumer_cow(
         pool: &mut BlockPool,
         pending_cow_copies: &mut Vec<(u32, u32)>,
-        table: &mut SparseBlockTable,
+        table: &mut BlockTable,
         block_idx: usize,
         source_block_id: u32,
         cow_bid: u32,
@@ -596,7 +596,7 @@ impl KVCacheEngine {
     fn allocate_new_computed_blocks(
         &mut self,
         request_id: &str,
-        computed_groups: &[SparseBlockTable],
+        computed_groups: &[BlockTable],
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
         num_tokens_main_model: usize,
@@ -650,8 +650,8 @@ impl KVCacheEngine {
                 table.skip_prefix(num_skipped_blocks);
             }
             if self.prefix_index.enable_caching {
-                self.pool.touch(&table.blocks)?;
-            } else if table.blocks.iter().any(|&bid| bid != 0) {
+                self.pool.touch(table.live_slice())?;
+            } else if table.live_slice().iter().any(|&bid| bid != 0) {
                 return Err(PyAssertionError::new_err(
                     "Computed blocks should be empty when prefix caching is disabled",
                 ));
@@ -738,7 +738,7 @@ impl KVCacheEngine {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<Option<SparseBlockTable>> {
+    ) -> PyResult<Option<BlockTable>> {
         let block_size = self.prefix_index.group_block_sizes[group_id];
         let eff_tokens = match policy {
             GroupPolicy::CrossAttention => num_encoder_tokens,
@@ -782,7 +782,7 @@ impl KVCacheEngine {
             grp.table.extend_from_slice(new_ids);
         }
         Ok((num_nulls > 0 || !allocated.is_empty())
-            .then(|| SparseBlockTable::from_tail(num_nulls, allocated)))
+            .then(|| BlockTable::from_tail(num_nulls, allocated)))
     }
 
     fn allocate_request_blocks(
@@ -791,7 +791,7 @@ impl KVCacheEngine {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<(Vec<SparseBlockTable>, bool)> {
+    ) -> PyResult<(Vec<BlockTable>, bool)> {
         self.ensure_request(request_id);
         let num_groups = self.num_groups();
         let mut new_groups = self.prefix_index.empty_groups();
@@ -808,7 +808,7 @@ impl KVCacheEngine {
                     if table.is_empty() {
                         let block_id = self.pool.allocate()?;
                         table.push(block_id);
-                        Some(SparseBlockTable::from_tail(0, vec![block_id]))
+                        Some(BlockTable::from_tail(0, vec![block_id]))
                     } else {
                         None
                     }
@@ -926,7 +926,7 @@ impl KVCacheEngine {
                 }
                 let before = grp.cached_blocks;
                 if before < num_full_blocks {
-                    let range_start = before.max(grp.table.leading_nulls);
+                    let range_start = before.max(grp.table.first_live);
                     for index in range_start..num_full_blocks {
                         let block_id = grp.table.get(index).unwrap_or(0);
                         if block_id == 0
@@ -1388,7 +1388,7 @@ impl KVCacheEngine {
 
         let mut allocated_count = 0usize;
         let mut non_empty_indices: Vec<usize> = Vec::new();
-        let mut non_empty_groups: Vec<SparseBlockTable> = Vec::new();
+        let mut non_empty_groups: Vec<BlockTable> = Vec::new();
 
         for i in 0..batch_len {
             let req = requests.get_item(i)?;
@@ -1475,7 +1475,7 @@ impl KVCacheEngine {
         let (raw, flat_lens) = if non_empty_groups.is_empty() {
             (PyBytes::new(py, &[]), Vec::new())
         } else {
-            pack_sparse_groups_to_pybytes(py, &non_empty_groups)?
+            pack_block_tables_to_pybytes(py, &non_empty_groups)?
         };
         Ok((allocated_count, non_empty_indices, raw, flat_lens))
     }
@@ -1546,7 +1546,7 @@ impl KVCacheEngine {
             return Ok(());
         };
         for grp in state.groups {
-            self.pool.release(grp.table.blocks.into_iter().rev())?;
+            self.pool.release(grp.table.live_slice().iter().copied().rev())?;
         }
         Ok(())
     }
@@ -1579,10 +1579,10 @@ impl KVCacheEngine {
         else {
             return Ok(Vec::new());
         };
-        let total: usize = state.groups.iter().map(|g| g.table.blocks.len()).sum();
+        let total: usize = state.groups.iter().map(|g| g.table.live_slice().len()).sum();
         let mut popped = Vec::with_capacity(total);
         for grp in state.groups {
-            popped.extend_from_slice(&grp.table.blocks);
+            popped.extend_from_slice(grp.table.live_slice());
         }
         Ok(popped)
     }
@@ -1623,21 +1623,21 @@ impl KVCacheEngine {
         let Some(state) = self.requests.get(request_id) else {
             return Ok((PyBytes::new(py, &[]), vec![0; self.num_groups()]));
         };
-        pack_sparse_groups_to_pybytes(py, &state.groups)
+        pack_block_tables_to_pybytes(py, &state.groups)
     }
 
     fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
         let Some(state) = self.requests.get(request_id) else {
             return (0..self.num_groups()).map(|_| Vec::new()).collect();
         };
-        state.groups.iter().map(|g| g.table.to_dense_vec()).collect()
+        state.groups.iter().map(|g| g.table.blocks.clone()).collect()
     }
 
     fn get_group_block_ids(&self, request_id: &str, group_id: usize) -> Option<Vec<u32>> {
         self.requests
             .get(request_id)
             .and_then(|s| s.groups.get(group_id))
-            .map(|g| g.table.to_dense_vec())
+            .map(|g| g.table.blocks.clone())
     }
 
     fn has_request(&self, request_id: &str) -> bool {

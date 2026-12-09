@@ -11,7 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::allocator::{CacheContext, FreeContext, KVCacheEngine, reusable_prefix_length};
 use crate::block_pool::CacheKey;
-use crate::prefix_index::{GroupPolicy, SparseBlockTable, extract_hash_boxed};
+use crate::prefix_index::{BlockTable, GroupPolicy, extract_hash_boxed};
 
 pub(crate) type MambaTipMap = FxHashMap<Box<[u8]>, Option<Box<[u8]>>>;
 
@@ -232,7 +232,6 @@ impl KVCacheEngine {
             if block_idx < table.total_len() {
                 let bid = table.set_zero(block_idx);
                 if bid != 0 {
-                    table.compact_leading_nulls();
                     self.pool.release_one(bid)?;
                 }
             }
@@ -246,7 +245,7 @@ impl KVCacheEngine {
         group_id: usize,
         num_tokens_main_model: usize,
         num_speculative_blocks: usize,
-    ) -> PyResult<Option<SparseBlockTable>> {
+    ) -> PyResult<Option<BlockTable>> {
         let block_size = self.prefix_index.group_block_sizes[group_id];
         let num_required_blocks =
             num_tokens_main_model.div_ceil(block_size) + num_speculative_blocks;

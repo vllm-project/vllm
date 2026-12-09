@@ -293,95 +293,74 @@ impl GroupPolicy {
     }
 }
 
-/// Compact per-group block table that stores leading skipped null blocks as a
-/// count instead of materializing thousands of zero entries.
+/// Flat per-group block table with a `first_live` cursor tracking the prefix
+/// of skipped null blocks (`blocks[..first_live]` are all 0).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SparseBlockTable {
-    pub(crate) leading_nulls: usize,
+pub(crate) struct BlockTable {
     pub(crate) blocks: Vec<u32>,
+    pub(crate) first_live: usize,
 }
 
-impl SparseBlockTable {
-    pub(crate) fn from_dense(mut dense: Vec<u32>) -> Self {
-        let leading_nulls = dense.iter().take_while(|&&id| id == 0).count();
-        if leading_nulls == dense.len() {
-            Self {
-                leading_nulls,
-                blocks: Vec::new(),
-            }
-        } else {
-            if leading_nulls > 0 {
-                dense.drain(..leading_nulls);
-            }
-            Self {
-                leading_nulls,
-                blocks: dense,
-            }
-        }
+impl BlockTable {
+    pub(crate) fn from_dense(blocks: Vec<u32>) -> Self {
+        let first_live = blocks.iter().take_while(|&&id| id == 0).count();
+        Self { blocks, first_live }
     }
 
-    pub(crate) fn from_tail(leading_nulls: usize, blocks: Vec<u32>) -> Self {
-        let mut table = Self {
-            leading_nulls,
-            blocks,
-        };
-        table.compact_leading_nulls();
-        table
+    pub(crate) fn from_tail(leading_nulls: usize, tail: Vec<u32>) -> Self {
+        if leading_nulls == 0 {
+            return Self::from_dense(tail);
+        }
+        let mut blocks = Vec::with_capacity(leading_nulls + tail.len());
+        blocks.resize(leading_nulls, 0);
+        blocks.extend_from_slice(&tail);
+        let first_live = leading_nulls + tail.iter().take_while(|&&id| id == 0).count();
+        Self { blocks, first_live }
     }
 
     pub(crate) fn total_len(&self) -> usize {
-        self.leading_nulls + self.blocks.len()
+        self.blocks.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.leading_nulls == 0 && self.blocks.is_empty()
+        self.blocks.is_empty()
     }
 
-    pub(crate) fn get(&self, logical_idx: usize) -> Option<u32> {
-        if logical_idx < self.leading_nulls {
-            Some(0)
-        } else {
-            self.blocks.get(logical_idx - self.leading_nulls).copied()
+    pub(crate) fn get(&self, idx: usize) -> Option<u32> {
+        self.blocks.get(idx).copied()
+    }
+
+    pub(crate) fn advance_first_live(&mut self) {
+        while self.first_live < self.blocks.len() && self.blocks[self.first_live] == 0 {
+            self.first_live += 1;
         }
     }
 
-    pub(crate) fn set(&mut self, logical_idx: usize, block_id: u32) -> PyResult<u32> {
-        let total = self.total_len();
-        if logical_idx >= total {
+    pub(crate) fn set(&mut self, idx: usize, block_id: u32) -> PyResult<u32> {
+        let total = self.blocks.len();
+        let Some(slot) = self.blocks.get_mut(idx) else {
             return Err(PyAssertionError::new_err(format!(
-                "block index {logical_idx} out of bounds for table length {total}"
+                "block index {idx} out of bounds for table length {total}"
             )));
-        }
-        if logical_idx < self.leading_nulls {
-            if block_id == 0 {
-                return Ok(0);
-            }
-            let expand = self.leading_nulls - logical_idx;
-            let mut new_blocks = vec![0u32; expand + self.blocks.len()];
-            new_blocks[0] = block_id;
-            new_blocks[expand..].copy_from_slice(&self.blocks);
-            self.leading_nulls = logical_idx;
-            self.blocks = new_blocks;
-            return Ok(0);
-        }
-        let rel = logical_idx - self.leading_nulls;
-        let prev = std::mem::replace(&mut self.blocks[rel], block_id);
-        if block_id == 0 && rel == 0 {
-            self.compact_leading_nulls();
+        };
+        let prev = std::mem::replace(slot, block_id);
+        if block_id != 0 && idx < self.first_live {
+            self.first_live = idx;
+        } else if block_id == 0 && idx == self.first_live {
+            self.advance_first_live();
         }
         Ok(prev)
     }
 
-    pub(crate) fn set_zero(&mut self, logical_idx: usize) -> u32 {
-        if logical_idx < self.leading_nulls {
+    pub(crate) fn set_zero(&mut self, idx: usize) -> u32 {
+        if idx < self.first_live {
             return 0;
         }
-        let rel = logical_idx - self.leading_nulls;
-        if let Some(slot) = self.blocks.get_mut(rel) {
-            std::mem::replace(slot, 0)
-        } else {
-            0
+        let prev = self.blocks.get_mut(idx).map_or(0, |slot| std::mem::replace(slot, 0));
+        if prev != 0 && idx == self.first_live {
+            self.advance_first_live();
         }
+        prev
     }
 
     /// Zero non-null slots in `[start..end)` in reverse order, appending freed
@@ -395,16 +374,16 @@ impl SparseBlockTable {
         skip_idx: Option<usize>,
         released: &mut Vec<u32>,
     ) {
-        let end = end.min(self.total_len());
-        let live_start = start.max(self.leading_nulls);
+        let end = end.min(self.blocks.len());
+        let live_start = start.max(self.first_live);
         if live_start >= end {
             return;
         }
-        for logical_idx in (live_start..end).rev() {
-            if skip_idx == Some(logical_idx) {
+        for idx in (live_start..end).rev() {
+            if skip_idx == Some(idx) {
                 continue;
             }
-            let bid = self.set_zero(logical_idx);
+            let bid = std::mem::replace(&mut self.blocks[idx], 0);
             if bid == 0 {
                 if stop_on_null {
                     break;
@@ -413,136 +392,93 @@ impl SparseBlockTable {
             }
             released.push(bid);
         }
-        self.compact_leading_nulls();
-    }
-
-    pub(crate) fn compact_leading_nulls(&mut self) {
-        let nulls = self.blocks.iter().take_while(|&&id| id == 0).count();
-        if nulls > 0 {
-            self.leading_nulls += nulls;
-            if nulls == self.blocks.len() {
-                self.blocks.clear();
-            } else {
-                self.blocks.drain(..nulls);
-            }
-        }
+        self.advance_first_live();
     }
 
     pub(crate) fn extend_from_slice(&mut self, slice: &[u32]) {
-        if self.blocks.is_empty() {
-            let nulls = slice.iter().take_while(|&&id| id == 0).count();
-            self.leading_nulls += nulls;
-            self.blocks.extend_from_slice(&slice[nulls..]);
-        } else {
-            self.blocks.extend_from_slice(slice);
+        if self.first_live == self.blocks.len() {
+            self.first_live += slice.iter().take_while(|&&id| id == 0).count();
         }
+        self.blocks.extend_from_slice(slice);
     }
 
     pub(crate) fn push(&mut self, block_id: u32) {
-        if self.blocks.is_empty() && block_id == 0 {
-            self.leading_nulls += 1;
-        } else {
-            self.blocks.push(block_id);
+        if block_id == 0 && self.first_live == self.blocks.len() {
+            self.first_live += 1;
         }
+        self.blocks.push(block_id);
     }
 
     pub(crate) fn prepend(&mut self, block_id: u32) {
+        self.blocks.insert(0, block_id);
         if block_id == 0 {
-            self.leading_nulls += 1;
+            self.first_live += 1;
         } else {
-            let mut new_blocks = Vec::with_capacity(1 + self.leading_nulls + self.blocks.len());
-            new_blocks.push(block_id);
-            new_blocks.resize(1 + self.leading_nulls, 0);
-            new_blocks.extend_from_slice(&self.blocks);
-            self.leading_nulls = 0;
-            self.blocks = new_blocks;
+            self.first_live = 0;
         }
     }
 
-    pub(crate) fn slice_from(&self, logical_start: usize) -> Self {
-        if logical_start >= self.total_len() {
-            return Self::default();
-        }
-        if logical_start < self.leading_nulls {
-            Self {
-                leading_nulls: self.leading_nulls - logical_start,
-                blocks: self.blocks.clone(),
-            }
-        } else {
-            Self::from_dense(self.live_from(logical_start).to_vec())
-        }
+    pub(crate) fn slice_from(&self, start: usize) -> Self {
+        Self::from_dense(self.blocks[start.min(self.blocks.len())..].to_vec())
     }
 
     pub(crate) fn push_nulls(&mut self, count: usize) {
         if count == 0 {
             return;
         }
-        if self.blocks.is_empty() {
-            self.leading_nulls += count;
-        } else {
-            self.blocks.resize(self.blocks.len() + count, 0);
+        if self.first_live == self.blocks.len() {
+            self.first_live += count;
         }
+        self.blocks.resize(self.blocks.len() + count, 0);
     }
 
     pub(crate) fn truncate(&mut self, new_len: usize) {
-        if new_len <= self.leading_nulls {
-            self.leading_nulls = new_len;
-            self.blocks.clear();
-        } else {
-            self.blocks.truncate(new_len - self.leading_nulls);
-        }
+        self.blocks.truncate(new_len);
+        self.first_live = self.first_live.min(new_len);
     }
 
-    /// Replace `[0..skip)` with null blocks (dropping any entries below `skip`).
+    /// Replace `[0..skip)` with null blocks (padding if `skip > len`).
     pub(crate) fn skip_prefix(&mut self, skip: usize) {
-        if skip <= self.leading_nulls {
+        if skip <= self.first_live {
             return;
         }
-        let drop_count = (skip - self.leading_nulls).min(self.blocks.len());
-        if drop_count == self.blocks.len() {
-            self.blocks.clear();
-        } else if drop_count > 0 {
-            self.blocks.drain(..drop_count);
+        let end = skip.min(self.blocks.len());
+        self.blocks[self.first_live..end].fill(0);
+        if skip > self.blocks.len() {
+            self.blocks.resize(skip, 0);
         }
-        self.leading_nulls = skip;
-        self.compact_leading_nulls();
+        self.first_live = skip;
+        self.advance_first_live();
     }
 
-    /// Live slice covering logical indices `>= logical_start`.
-    pub(crate) fn live_from(&self, logical_start: usize) -> &[u32] {
-        let rel = logical_start.saturating_sub(self.leading_nulls);
-        &self.blocks[rel.min(self.blocks.len())..]
+    pub(crate) fn live_slice(&self) -> &[u32] {
+        &self.blocks[self.first_live..]
     }
 
-    pub(crate) fn count_nonzero_from(&self, logical_start: usize) -> usize {
-        self.live_from(logical_start).iter().filter(|&&id| id != 0).count()
+    /// Live slice covering indices `>= start`.
+    pub(crate) fn live_from(&self, start: usize) -> &[u32] {
+        let idx = start.max(self.first_live).min(self.blocks.len());
+        &self.blocks[idx..]
+    }
+
+    pub(crate) fn count_nonzero_from(&self, start: usize) -> usize {
+        self.live_from(start).iter().filter(|&&id| id != 0).count()
     }
 
     pub(crate) fn write_i32_bytes(&self, out: &mut [u8]) {
-        let leading_bytes = self.leading_nulls * std::mem::size_of::<u32>();
-        out[..leading_bytes].fill(0);
-        let mut cursor = leading_bytes;
-        for &block_id in &self.blocks {
-            out[cursor..cursor + 4].copy_from_slice(&block_id.to_ne_bytes());
-            cursor += 4;
+        for (dst, &block_id) in out.chunks_exact_mut(4).zip(&self.blocks) {
+            dst.copy_from_slice(&block_id.to_ne_bytes());
         }
-    }
-
-    pub(crate) fn to_dense_vec(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(self.total_len());
-        out.resize(self.leading_nulls, 0);
-        out.extend_from_slice(&self.blocks);
-        out
     }
 }
 
-impl AsRef<SparseBlockTable> for SparseBlockTable {
-    fn as_ref(&self) -> &SparseBlockTable {
+impl AsRef<BlockTable> for BlockTable {
+    fn as_ref(&self) -> &BlockTable {
         self
     }
 }
 
-pub(crate) fn pack_sparse_groups_to_pybytes<'py, T: AsRef<SparseBlockTable>>(
+pub(crate) fn pack_block_tables_to_pybytes<'py, T: AsRef<BlockTable>>(
     py: Python<'py>,
     groups: &[T],
 ) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
@@ -562,15 +498,15 @@ pub(crate) fn pack_sparse_groups_to_pybytes<'py, T: AsRef<SparseBlockTable>>(
     Ok((raw, lens))
 }
 
-/// Immutable native handle carrying per-group sparse block IDs across the
+/// Immutable native handle carrying per-group block IDs across the
 /// Python boundary without eagerly materializing `list[int]` or `PyInt`s.
 #[pyclass(module = "vllm._rust_kv_cache", frozen)]
 pub(crate) struct NativeBlockView {
-    pub(crate) groups: Vec<SparseBlockTable>,
+    pub(crate) groups: Vec<BlockTable>,
 }
 
 impl NativeBlockView {
-    pub(crate) fn new(groups: Vec<SparseBlockTable>) -> Self {
+    pub(crate) fn new(groups: Vec<BlockTable>) -> Self {
         Self { groups }
     }
 }
@@ -578,7 +514,7 @@ impl NativeBlockView {
 #[pymethods]
 impl NativeBlockView {
     fn is_empty(&self) -> bool {
-        self.groups.iter().all(SparseBlockTable::is_empty)
+        self.groups.iter().all(BlockTable::is_empty)
     }
 
     fn num_groups(&self) -> usize {
@@ -586,11 +522,11 @@ impl NativeBlockView {
     }
 
     fn to_packed_bytes<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
-        pack_sparse_groups_to_pybytes(py, &self.groups)
+        pack_block_tables_to_pybytes(py, &self.groups)
     }
 
     fn to_lists(&self) -> Vec<Vec<u32>> {
-        self.groups.iter().map(SparseBlockTable::to_dense_vec).collect()
+        self.groups.iter().map(|g| g.blocks.clone()).collect()
     }
 }
 
@@ -725,8 +661,8 @@ impl PrefixIndex {
         }
     }
 
-    pub(crate) fn empty_groups(&self) -> Vec<SparseBlockTable> {
-        (0..self.group_policies.len()).map(|_| SparseBlockTable::default()).collect()
+    pub(crate) fn empty_groups(&self) -> Vec<BlockTable> {
+        (0..self.group_policies.len()).map(|_| BlockTable::default()).collect()
     }
 
     pub(crate) fn group_hash_index(&self, group_id: usize, block_index: usize) -> usize {
@@ -769,7 +705,7 @@ impl PrefixIndex {
                         "non-cacheable group must have no computed blocks",
                     ));
                 }
-                truncated.push(SparseBlockTable::default());
+                truncated.push(BlockTable::default());
                 continue;
             }
             if !num_computed_tokens.is_multiple_of(block_size) {
@@ -893,8 +829,8 @@ impl PrefixIndex {
         })
     }
 
-    fn empty_class_tables(class: &LookupClass) -> Vec<SparseBlockTable> {
-        (0..class.group_ids.len()).map(|_| SparseBlockTable::default()).collect()
+    fn empty_class_tables(class: &LookupClass) -> Vec<BlockTable> {
+        (0..class.group_ids.len()).map(|_| BlockTable::default()).collect()
     }
 
     fn find_full_attention_class_hits(
@@ -904,7 +840,7 @@ impl PrefixIndex {
         class: &LookupClass,
         max_length: usize,
         num_hashes: usize,
-    ) -> PyResult<(Vec<SparseBlockTable>, usize)> {
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
         let block_size = class.block_size;
         let alignment_tokens = self.cache_hit_alignment_tokens;
         let fine_grained =
@@ -951,9 +887,9 @@ impl PrefixIndex {
         }
         let tables = matched
             .into_iter()
-            .map(|blocks| SparseBlockTable {
-                leading_nulls: 0,
+            .map(|blocks| BlockTable {
                 blocks,
+                first_live: 0,
             })
             .collect();
         Ok((tables, hit_length))
@@ -995,7 +931,7 @@ impl PrefixIndex {
         class: &LookupClass,
         max_length: usize,
         num_hashes: usize,
-    ) -> PyResult<(Vec<SparseBlockTable>, usize)> {
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
         let GroupPolicy::SlidingWindow { window_size, .. } = class.policy else {
             return Err(PyAssertionError::new_err(
                 "sliding-window lookup requires a sliding-window class",
@@ -1064,7 +1000,7 @@ impl PrefixIndex {
         let hit_tokens = (leading_nulls + matched[0].len()) * block_size;
         let tables = matched
             .into_iter()
-            .map(|blocks| SparseBlockTable::from_tail(leading_nulls, blocks))
+            .map(|blocks| BlockTable::from_tail(leading_nulls, blocks))
             .collect();
         Ok((tables, hit_tokens))
     }
@@ -1077,7 +1013,7 @@ impl PrefixIndex {
         max_length: usize,
         num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<SparseBlockTable>, usize)> {
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
         let GroupPolicy::DFlashSlidingWindow {
             window_size,
             extra_retained_tokens,
@@ -1104,7 +1040,7 @@ impl PrefixIndex {
         let tables = matched
             .into_iter()
             .map(|tail| {
-                let mut tbl = SparseBlockTable::from_tail(start, tail);
+                let mut tbl = BlockTable::from_tail(start, tail);
                 tbl.truncate(aligned_blocks);
                 tbl
             })
@@ -1119,7 +1055,7 @@ impl PrefixIndex {
         class: &LookupClass,
         max_length: usize,
         num_hashes: usize,
-    ) -> PyResult<(Vec<SparseBlockTable>, usize)> {
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
         let GroupPolicy::ChunkedLocal { chunk_size } = class.policy else {
             return Err(PyAssertionError::new_err(
                 "chunked-local lookup requires a ChunkedLocal class",
@@ -1136,7 +1072,7 @@ impl PrefixIndex {
         let hit_tokens = (local_start_block + matched[0].len()) * block_size;
         let tables = matched
             .into_iter()
-            .map(|tail| SparseBlockTable::from_tail(local_start_block, tail))
+            .map(|tail| BlockTable::from_tail(local_start_block, tail))
             .collect();
         Ok((tables, hit_tokens))
     }
@@ -1148,7 +1084,7 @@ impl PrefixIndex {
         class: &LookupClass,
         max_length: usize,
         num_hashes: usize,
-    ) -> PyResult<(Vec<SparseBlockTable>, usize)> {
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
         let block_size = class.block_size;
         let alignment_tokens = self.cache_hit_alignment_tokens;
         let fine_grained =
@@ -1173,10 +1109,8 @@ impl PrefixIndex {
             let hash_idx = tokens / self.hash_block_size - 1;
             if Self::lookup_class_at(pool, block_hashes, hash_idx, &class.group_ids, &mut cached)? {
                 let block_idx = (tokens - 1) / block_size;
-                let tables = cached
-                    .iter()
-                    .map(|&bid| SparseBlockTable::from_tail(block_idx, vec![bid]))
-                    .collect();
+                let tables =
+                    cached.iter().map(|&bid| BlockTable::from_tail(block_idx, vec![bid])).collect();
                 return Ok((tables, tokens));
             }
         }
@@ -1191,7 +1125,7 @@ impl PrefixIndex {
         max_length: usize,
         num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<SparseBlockTable>, usize)> {
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
         match class.policy {
             GroupPolicy::FullAttention | GroupPolicy::Rswa { .. } => self
                 .find_full_attention_class_hits(pool, block_hashes, class, max_length, num_hashes),
@@ -1267,7 +1201,7 @@ impl PrefixIndex {
 
         let mut hit_length = max_cache_hit_length;
         let mut longest_hit_length = 0usize;
-        let mut hit_blocks_by_group: Vec<Option<SparseBlockTable>> = vec![None; num_groups];
+        let mut hit_blocks_by_group: Vec<Option<BlockTable>> = vec![None; num_groups];
         let is_simple_hybrid = self.lookup_classes.len() == 2
             && self.lookup_classes[0].policy.is_full_attention_family();
 
