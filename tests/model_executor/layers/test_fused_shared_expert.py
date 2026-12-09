@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import csv
 import importlib
 import inspect
 import sys
@@ -17,6 +18,7 @@ from transformers import MiniMaxM3VLTextConfig, Qwen3_5MoeTextConfig
 
 import vllm.config as vllm_config_module
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import _print_warning_once
@@ -1840,6 +1842,25 @@ def test_fused_moe_shape_is_tuned_reads_aiter_config(
         AITER_CONFIG_FMOE_FILE=str(tmp_path / "missing.csv")
     )
     assert not _fused_moe_shape_is_tuned(4096, 512, 289, 9)
+
+
+@pytest.mark.skipif(not is_aiter_found_and_supported(), reason="needs AITER")
+def test_fused_moe_shape_is_tuned_reads_installed_aiter_config() -> None:
+    """The installed AITER's fused-MoE CSV still has the columns the gate reads."""
+    from aiter.jit.core import AITER_CONFIGS
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+
+    from vllm._aiter_ops import _fused_moe_shape_is_tuned
+
+    shape_cols = ("model_dim", "inter_dim", "expert", "topk")
+    with open(AITER_CONFIGS.AITER_CONFIG_FMOE_FILE, newline="") as f:
+        reader = csv.DictReader(f)
+        assert {"gfx", "cu_num", *shape_cols} <= set(reader.fieldnames or ())
+        gpu = (get_gfx_runtime(), str(get_cu_num()))
+        rows = [r for r in reader if (r["gfx"], r["cu_num"]) == gpu]
+    if not rows:
+        pytest.skip(f"AITER has no tuned fused-MoE rows for {gpu}")
+    assert _fused_moe_shape_is_tuned(*(int(rows[0][col]) for col in shape_cols))
 
 
 @pytest.mark.parametrize(
