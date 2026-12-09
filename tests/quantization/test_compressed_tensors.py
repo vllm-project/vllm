@@ -23,11 +23,11 @@ from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
-    Fp8BlockScaledMMLinearKernel,
-    TorchW8A16FP8LinearKernel,
+    Fp8BlockLinearKernel,
+    TorchW8A16Fp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
@@ -362,7 +362,7 @@ def test_compressed_tensors_fp8(monkeypatch, dist_init, workspace_init):
 
 @pytest.mark.skipif(
     not current_platform.is_rocm(),
-    reason="TorchW8A16FP8LinearKernel serves FP8 weight-only on ROCm",
+    reason="TorchW8A16Fp8LinearKernel serves FP8 weight-only on ROCm",
 )
 @pytest.mark.parametrize("strategy", ["channel", "tensor"])
 @pytest.mark.parametrize(
@@ -407,7 +407,7 @@ def test_compressed_tensors_w8a16_fp8_torch_kernel(
             channel_scale = shard_scales.repeat_interleave(torch.tensor(widths))
         layer.weight.copy_(torch.randn(n, k).to(torch.float8_e4m3fn))
         x = torch.randn(16, k, dtype=torch.bfloat16)
-    assert isinstance(scheme.linear_kernel, TorchW8A16FP8LinearKernel)
+    assert isinstance(scheme.linear_kernel, TorchW8A16Fp8LinearKernel)
     ref_weight = layer.weight.float() * channel_scale[:, None]
 
     scheme.process_weights_after_loading(layer)
@@ -654,11 +654,11 @@ def test_compressed_tensors_fp8_block_enabled(
     assert isinstance(qkv_proj.quant_method, CompressedTensorsLinearMethod)
     assert isinstance(qkv_proj.scheme, CompressedTensorsW8A8Fp8)
     if linear_backend == "marlin":
-        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFp8LinearKernel)
         assert qkv_proj.weight.dtype is torch.int32
         assert qkv_proj.weight_scale.dtype is qkv_proj.orig_dtype
     else:
-        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockLinearKernel)
         assert qkv_proj.weight.dtype is fp8_dtype
         assert qkv_proj.weight_scale.dtype is torch.float32
     assert len(qkv_proj.weight.shape) == 2
