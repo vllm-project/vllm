@@ -1302,7 +1302,7 @@ class TestTieringOffloadingManager:
             if successful_indices is None
             else {chunks[i] for i in successful_indices}
         )
-        assert set(self.manager._req_state[_CTX.req_id].promoted_sources) == (
+        assert set(self.manager._req_state[_CTX.req_id].promotion_sources) == (
             expected_source_keys
         )
         assert self.manager._req_state[_CTX.req_id].plan_sources == {}
@@ -2862,7 +2862,7 @@ class TestTieringOffloadingManager:
         assert self.manager._pending_load_submissions == {}
         assert not any(state.plan_sources for state in self.manager._req_state.values())
         assert not any(
-            state.promoted_sources for state in self.manager._req_state.values()
+            state.promotion_sources for state in self.manager._req_state.values()
         )
         assert set(self.manager._req_state) == {
             _CTX.req_id,
