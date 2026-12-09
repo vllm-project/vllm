@@ -8,6 +8,10 @@ import pytest
 from tests.utils import RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "unsets a null chat_template_kwargs value on every route"
+)
+
 
 @pytest.mark.asyncio
 async def test_null_enable_thinking_with_custom_template(tmp_path):

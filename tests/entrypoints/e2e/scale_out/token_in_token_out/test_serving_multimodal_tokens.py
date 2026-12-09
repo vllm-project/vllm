@@ -338,7 +338,18 @@ async def test_content_parts_generates_tokens(client, test_image):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize(
+    "cached",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skip_rust_frontend(
+                "has no multimodal processor cache, so it rejects cache-only features"
+            ),
+        ),
+    ],
+)
 async def test_features_with_content_parts(client, test_image, cached):
     """Earlier items as features plus a new raw item must match /render.
 
@@ -491,6 +502,9 @@ def _upload_processed_image(
     }
 
 
+@pytest.mark.skip_rust_frontend(
+    "does not implement --mm-tensor-refs-config (S3 kwargs_refs)"
+)
 @pytest.mark.asyncio
 async def test_kwargs_refs_generate_like_inline_kwargs_data(
     client, s3_store, test_image
@@ -533,6 +547,9 @@ async def test_kwargs_refs_generate_like_inline_kwargs_data(
     assert outputs[1] == outputs[0]
 
 
+@pytest.mark.skip_rust_frontend(
+    "does not implement --mm-tensor-refs-config (S3 kwargs_refs)"
+)
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("change", "status", "error"),
@@ -615,6 +632,9 @@ async def test_invalid_kwargs_refs_are_rejected(
     assert (await client.get("/health")).status_code == 200
 
 
+@pytest.mark.skip_rust_frontend(
+    "does not implement --mm-tensor-refs-config (S3 kwargs_refs)"
+)
 @pytest.mark.asyncio
 async def test_kwargs_refs_are_read_concurrently(client, s3_store, test_image):
     """Two requests must be able to read their references at the same time.
@@ -645,6 +665,9 @@ async def test_kwargs_refs_are_read_concurrently(client, s3_store, test_image):
         gen_resp.raise_for_status()
 
 
+@pytest.mark.skip_rust_frontend(
+    "does not implement --mm-tensor-refs-config (S3 kwargs_refs)"
+)
 @pytest.mark.asyncio
 async def test_kwargs_refs_release_their_memory(client, s3_store, test_image):
     """Each request returns its reservation, streamed or not.
@@ -676,6 +699,9 @@ async def test_kwargs_refs_release_their_memory(client, s3_store, test_image):
             assert "token_ids" in text
 
 
+@pytest.mark.skip_rust_frontend(
+    "does not implement --mm-tensor-refs-config (S3 kwargs_refs)"
+)
 @pytest.mark.asyncio
 async def test_bad_reference_is_rejected_before_any_download(
     client, s3_store, test_image

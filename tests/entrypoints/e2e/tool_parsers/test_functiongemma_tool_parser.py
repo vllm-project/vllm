@@ -7,6 +7,8 @@ import regex as re
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+
 MODEL = "unsloth/functiongemma-270m-it"
 START = "<start_function_call>"
 END = "<end_function_call>"

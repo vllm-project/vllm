@@ -41,3 +41,9 @@ def server(request, server_config: ServerConfig):
 async def client(server: RemoteOpenAIServer):
     async with server.get_async_client() as async_client:
         yield async_client
+
+
+def pytest_itemcollected(item):
+    item.add_marker(
+        pytest.mark.skip_rust_frontend("has no `mistral` tokenizer mode or renderer")
+    )

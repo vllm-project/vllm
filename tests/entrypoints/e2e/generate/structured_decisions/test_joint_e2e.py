@@ -14,7 +14,10 @@ from tests.utils import RemoteOpenAIServer, large_gpu_mark
 MODEL_NAME = "google/diffusiongemma-26B-A4B-it"
 CANVAS = 64
 
-pytestmark = large_gpu_mark(min_gb=80)
+pytestmark = [
+    large_gpu_mark(min_gb=80),
+    pytest.mark.skip_rust_frontend("not triaged yet"),
+]
 
 
 @pytest.fixture(scope="module")

@@ -5,10 +5,15 @@ process in front of it, not just the one that received /pause."""
 
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 import requests
 
 from tests.entrypoints.e2e.rl.conftest import pause, resume, server
 from vllm.utils.network_utils import get_open_port
+
+pytestmark = pytest.mark.skip_rust_frontend(
+    "runs one API server whatever --api-server-count says"
+)
 
 # Fresh connections, so the kernel spreads them across both API servers.
 NUM_REQUESTS = 32

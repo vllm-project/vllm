@@ -19,6 +19,10 @@ from tests.utils import RemoteOpenAIServer
 from vllm.assets.image import ImageAsset
 from vllm.multimodal.utils import encode_image_url
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "rejects extra keys on message content parts"
+)
+
 MODEL_NAME = "google/translategemma-4b-it"
 
 

@@ -18,6 +18,10 @@ from .conftest import (
     retry_for_tool_call,
 )
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "does not support --tool-server or gpt-oss Harmony"
+)
+
 logger = logging.getLogger(__name__)
 
 MODEL_NAME = "Qwen/Qwen3-8B"

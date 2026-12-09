@@ -252,6 +252,7 @@ async def test_thinking_token_budget_responses_api(client: openai.AsyncOpenAI):
     assert reasoning == chat.choices[0].message.reasoning
 
 
+@pytest.mark.skip_rust_frontend("the Qwen3.5-35B FP8 MTP case needs two GPUs")
 @pytest.mark.asyncio
 @multi_gpu_only(num_gpus=2)
 @requires_fp8

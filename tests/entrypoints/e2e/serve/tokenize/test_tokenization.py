@@ -256,6 +256,7 @@ async def test_detokenize(
     assert response.json() == {"prompt": prompt}
 
 
+@pytest.mark.skip_rust_frontend("does not implement /tokenizer_info")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name,tokenizer_name",
@@ -276,6 +277,7 @@ async def test_tokenizer_info_basic(
     assert result["tokenizer_class"]
 
 
+@pytest.mark.skip_rust_frontend("does not implement /tokenizer_info")
 @pytest.mark.asyncio
 async def test_tokenizer_info_schema(server: RemoteOpenAIServer):
     """Test that the response matches expected schema types."""
@@ -304,6 +306,7 @@ async def test_tokenizer_info_schema(server: RemoteOpenAIServer):
             )
 
 
+@pytest.mark.skip_rust_frontend("does not implement /tokenizer_info")
 @pytest.mark.asyncio
 async def test_tokenizer_info_consistency_with_tokenize(
     server: RemoteOpenAIServer,
@@ -326,6 +329,7 @@ async def test_tokenizer_info_consistency_with_tokenize(
         )
 
 
+@pytest.mark.skip_rust_frontend("does not implement /tokenizer_info")
 @pytest.mark.asyncio
 async def test_tokenizer_info_chat_template(server: RemoteOpenAIServer):
     """Test chat template is properly included."""

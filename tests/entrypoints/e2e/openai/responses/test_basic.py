@@ -81,6 +81,7 @@ async def test_chat_with_input_type(client: openai.AsyncOpenAI):
     assert response.status == "completed"
 
 
+@pytest.mark.skip_rust_frontend("rejects output logprobs")
 @pytest.mark.asyncio
 async def test_logprobs(client: openai.AsyncOpenAI):
     response = await client.responses.create(

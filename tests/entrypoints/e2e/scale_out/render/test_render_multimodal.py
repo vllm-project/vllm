@@ -10,6 +10,8 @@ import pytest_asyncio
 from tests.utils import RemoteOpenAIServer
 from vllm.multimodal.utils import encode_image_url
 
+pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+
 VISION_MODEL_NAME = "Qwen/Qwen3-VL-2B-Instruct"
 
 

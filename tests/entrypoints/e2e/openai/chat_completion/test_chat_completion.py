@@ -175,6 +175,9 @@ TOKEN_IN_MESSAGES = [{"role": "user", "content": "Hello, how are you today?"}]
 DECODE_MESSAGES = [{"role": "user", "content": "unrelated decode-side text"}]
 
 
+@pytest.mark.skip_rust_frontend(
+    "re-renders messages instead of reusing the forwarded prompt_token_ids"
+)
 @pytest.mark.asyncio
 async def test_kv_transfer_prompt_token_ids_round_trip(client: openai.AsyncOpenAI):
     """Ids forwarded in kv_transfer_params are used verbatim, skipping tokenize.
@@ -211,6 +214,9 @@ async def test_kv_transfer_prompt_token_ids_round_trip(client: openai.AsyncOpenA
     assert decode.choices[0].message.content
 
 
+@pytest.mark.skip_rust_frontend(
+    "re-renders messages instead of reusing the forwarded prompt_token_ids"
+)
 @pytest.mark.asyncio
 async def test_kv_transfer_prompt_token_ids_streaming(client: openai.AsyncOpenAI):
     """Decode-side token reuse streams chat-formatted text-out."""

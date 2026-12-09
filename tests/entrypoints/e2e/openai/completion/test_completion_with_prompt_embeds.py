@@ -16,6 +16,8 @@ from transformers import AutoConfig
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("does not support --enable-prompt-embeds")
+
 # any model with a chat template should work here
 MODEL_NAME = "facebook/opt-125m"
 LORA_SERVING_MODEL_NAME = "opt125m-lora"

@@ -13,6 +13,10 @@ from transformers import LlamaConfig, TokenizersBackend
 from tests.utils import RemoteLaunchRenderServer
 from vllm.multimodal.utils import encode_video_url
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "`vllm launch render` does not start the Rust frontend yet"
+)
+
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 THINK_START_ID = 4
 THINK_END_ID = 5

@@ -56,6 +56,7 @@ def server():
 _MESSAGE = {"role": "user", "content": "Hi"}
 
 
+@pytest.mark.skip_rust_frontend("not triaged yet")
 @pytest.mark.parametrize(
     ("path", "body", "field"),
     [
@@ -118,6 +119,7 @@ def get_schema(server):
 schema = schemathesis.pytest.from_fixture("get_schema")
 
 
+@pytest.mark.skip_rust_frontend("serves no /openapi.json")
 def test_streamed_line_separator_stays_in_one_sse_event(get_schema):
     """JSON keeps U+2028 unescaped and SSE only breaks lines on CR and LF, so a
     chunk holding it must still validate as one event."""
@@ -172,6 +174,7 @@ def before_generate_case(context: schemathesis.HookContext, strategy):
     return strategy.filter(no_invalid_types)
 
 
+@pytest.mark.skip_rust_frontend("serves no /openapi.json")
 @schema.parametrize()
 @settings(
     deadline=LONG_TIMEOUT_SECONDS * 1000,

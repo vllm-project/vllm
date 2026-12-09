@@ -14,6 +14,10 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "refuses to fetch media from a loopback host"
+)
+
 MODEL_NAME = "Qwen/Qwen2.5-VL-3B-Instruct"
 
 

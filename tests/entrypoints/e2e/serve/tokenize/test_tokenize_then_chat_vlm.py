@@ -13,6 +13,10 @@ from PIL import Image
 from tests.utils import RemoteOpenAIServer
 from vllm.multimodal.utils import encode_image_base64
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "refuses to fetch media from a loopback host"
+)
+
 MODEL_NAME = "Qwen/Qwen2.5-VL-3B-Instruct"
 
 

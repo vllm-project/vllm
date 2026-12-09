@@ -22,7 +22,18 @@ MODELS = {
 PREV_MINOR_VERSION = version._prev_minor_version()
 
 
-@pytest.fixture(scope="module", params=list(MODELS.keys()))
+@pytest.fixture(
+    scope="module",
+    params=[
+        "text",
+        pytest.param(
+            "multimodal",
+            marks=pytest.mark.skip_rust_frontend(
+                "has no processor for SmolVLM (Idefics3)"
+            ),
+        ),
+    ],
+)
 def model_key(request):
     yield request.param
 

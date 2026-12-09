@@ -17,6 +17,10 @@ from tests.utils import RemoteLaunchRenderServer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "`vllm launch render` does not start the Rust frontend yet"
+)
+
 
 @pytest.fixture(scope="module")
 def server(request):

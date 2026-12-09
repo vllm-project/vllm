@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from pathlib import Path
+
 import pytest
 import pytest_asyncio
 
@@ -66,3 +68,15 @@ def server(request, server_config: ServerConfig):
 async def client(server: RemoteOpenAIServer):
     async with server.get_async_client() as async_client:
         yield async_client
+
+
+def pytest_itemcollected(item):
+    # The mistral package has its own server configs.
+    if item.path.parent != Path(__file__).parent:
+        return
+    config = CONFIGS[item.callspec.params["server_config"]]
+    tests = config.get("rust_frontend_tests", ())
+    if tests != "all" and item.originalname not in tests:
+        item.add_marker(
+            pytest.mark.skip_rust_frontend("not triaged yet with this model")
+        )

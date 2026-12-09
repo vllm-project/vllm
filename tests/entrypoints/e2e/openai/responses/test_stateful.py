@@ -5,6 +5,8 @@ import asyncio
 import openai
 import pytest
 
+pytestmark = pytest.mark.skip_rust_frontend("serves the stateless Responses API only")
+
 
 @pytest.mark.asyncio
 async def test_store(client: openai.AsyncOpenAI):

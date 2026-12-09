@@ -32,6 +32,10 @@ from tests.entrypoints.scale_out.derender.utils import stream_chat_derender
 from tests.utils import RemoteLaunchRenderServer
 from vllm.tokenizers import get_tokenizer
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "`vllm launch render` does not start the Rust frontend yet"
+)
+
 # ---------------------------------------------------------------------------
 # Unit tests — no running server
 # ---------------------------------------------------------------------------
