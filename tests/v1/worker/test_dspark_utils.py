@@ -34,6 +34,7 @@ class _FakeModelConfig:
 @dataclass(slots=True)
 class _FakeEPLBConfig:
     num_redundant_experts: int = 0
+    initial_placement: str | None = None
 
 
 @dataclass(slots=True)
@@ -88,7 +89,9 @@ def test_dspark_parallel_config_preserves_eplb_for_dsv4_and_dsv41(
 
 
 def test_dspark_parallel_config_can_disable_draft_eplb():
-    target_config = _FakeParallelConfig()
+    target_config = _FakeParallelConfig(
+        eplb_config=_FakeEPLBConfig(num_redundant_experts=32, initial_placement="p.npz")
+    )
     draft_model_config = _FakeModelConfig(
         hf_config=_FakeHFConfig(model_type="deepseek_v41")
     )
@@ -102,8 +105,34 @@ def test_dspark_parallel_config_can_disable_draft_eplb():
 
     assert not draft_config.enable_eplb
     assert draft_config.eplb_config.num_redundant_experts == 0
+    # the target's placement plan does not apply to a draft without EPLB
+    assert draft_config.eplb_config.initial_placement is None
     assert target_config.enable_eplb
     assert target_config.eplb_config.num_redundant_experts == 32
+    assert target_config.eplb_config.initial_placement == "p.npz"
+
+
+def test_dspark_parallel_config_drops_initial_placement_with_draft_eplb(monkeypatch):
+    """A DSpark draft that registers with EPLB keeps the target's EPLB
+    settings but never loads the target's placement plan."""
+    import vllm.v1.worker.gpu.spec_decode.dspark.utils as dspark_utils
+
+    monkeypatch.setattr(dspark_utils, "dspark_draft_supports_eplb", lambda _: True)
+    target_config = _FakeParallelConfig(
+        eplb_config=_FakeEPLBConfig(num_redundant_experts=32, initial_placement="p.npz")
+    )
+    draft_config = _get_dspark_parallel_config(
+        target_config,
+        tensor_parallel_size=4,
+        draft_model_config=_FakeModelConfig(
+            hf_config=_FakeHFConfig(model_type="deepseek_v41")
+        ),
+    )
+
+    assert draft_config.enable_eplb
+    assert draft_config.eplb_config.num_redundant_experts == 32
+    assert draft_config.eplb_config.initial_placement is None
+    assert target_config.eplb_config.initial_placement == "p.npz"
 
 
 @pytest.mark.parametrize("pcp_size", [1, 4])
