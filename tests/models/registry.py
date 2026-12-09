@@ -644,6 +644,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewModel"]},
     ),
+    "JinaEmbeddingsV3Model": _HfExamplesInfo("jinaai/jina-embeddings-v3-hf"),
     "Lfm2BidirectionalModel": _HfExamplesInfo(
         "LiquidAI/LFM2.5-Embedding-350M",
     ),
@@ -944,9 +945,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         is_available_online=False,
     ),
     "GraniteDoclingForConditionalGeneration": _HfExamplesInfo(
-        "ibm-granite/granite-for-docling-2b",
+        "ibm-granite/granite-docling-v2-500m",
+        extras={"2b": "ibm-granite/granite-docling-v2-2b"},
         min_transformers_version="5.23.0",
-        is_available_online=False,
     ),
     "GraniteVision": _HfExamplesInfo("ibm-granite/granite-vision-3.3-2b"),
     "GraniteSpeechForConditionalGeneration": _HfExamplesInfo(

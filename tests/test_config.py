@@ -2362,6 +2362,14 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
     assert config.parallel_config.all2all_backend == "passthrough"
 
 
+def test_all2all_timeout_rejected_by_unsupported_backend():
+    """A backend without a configurable GPU timeout must reject the flag."""
+    with pytest.raises(
+        ValueError, match=r"--all2all-timeout-seconds.*'allgather_reducescatter'"
+    ):
+        VllmConfig(parallel_config=ParallelConfig(all2all_timeout_seconds=5))
+
+
 def test_dp_group_uses_configured_timeout_without_current_config(monkeypatch):
     monkeypatch.setattr(vllm_config_module, "_current_vllm_config", None)
     config = ParallelConfig(cpu_distributed_timeout_seconds=30)
@@ -3078,6 +3086,16 @@ def test_draft_inherits_ep_only_for_moe(
     assert target_parallel_config.tensor_parallel_size == tp_size
 
 
+def _write_plan(path: Path, num_logical: int, ep_size: int, redundant: int) -> str:
+    """An EPLB initial placement plan file: one MoE layer (0) whose extra
+    slots hold the first experts again."""
+    import numpy as np
+
+    phys2log = np.arange(num_logical + redundant)[None] % num_logical
+    np.savez(path, phys2log=phys2log, layer_ids=np.array([0]), world_size=ep_size)
+    return str(path)
+
+
 def _write_deepseek_v2_config(path: Path, num_experts: int) -> ModelConfig:
     from transformers import DeepseekV2Config
 
@@ -3148,6 +3166,99 @@ def test_ngram_eplb_with_automatic_target_redundant_count(
     )
 
     assert vllm_config.parallel_config.eplb_config.num_redundant_experts == 2
+
+
+@pytest.mark.skip_global_cleanup
+def test_draft_without_draft_eplb_count_drops_initial_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """With draft EPLB left on but no draft-specific count, the draft config
+    is still derived so that it does not load the target's placement plan."""
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
+    plan = _write_plan(tmp_path / "plan.npz", 6, 4, 2)
+    target_parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(initial_placement=plan),
+        distributed_executor_backend="mp",
+    )
+    speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+    )
+    assert speculative_config.draft_enable_eplb
+    assert speculative_config.resolved_draft_num_redundant_experts is None
+    vllm_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=target_parallel_config,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=speculative_config,
+    )
+
+    draft_vllm_config = speculative_config.apply_draft_eplb_overrides(vllm_config)
+
+    draft_eplb_config = draft_vllm_config.parallel_config.eplb_config
+    assert draft_eplb_config.initial_placement is None
+    # the target's count came from the plan's slots
+    assert draft_eplb_config.num_redundant_experts == 2
+    assert target_parallel_config.eplb_config.initial_placement == plan
+
+
+def test_initial_placement_rejects_other_placement_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    with pytest.raises(ValueError, match="expert_placement_strategy"):
+        ParallelConfig(
+            tensor_parallel_size=4,
+            enable_expert_parallel=True,
+            enable_eplb=True,
+            expert_placement_strategy="round_robin",
+            eplb_config=EPLBConfig(initial_placement="p.npz"),
+            distributed_executor_backend="mp",
+        )
+
+
+@pytest.mark.parametrize(
+    ("plan_ep", "num_redundant", "error"),
+    [
+        (4, None, None),
+        (4, 2, None),
+        (4, 0, "needs num_redundant_experts=2"),
+        (8, None, "made for EP size 8"),
+    ],
+)
+def test_initial_placement_sets_num_redundant_experts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan_ep, num_redundant, error
+):
+    """The plan is checked before the workers start: its slot count sets
+    num_redundant_experts, and an explicit count or an EP size it was not
+    made for fails here."""
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            initial_placement=_write_plan(tmp_path / "plan.npz", 6, plan_ep, 2),
+            **(
+                {}
+                if num_redundant is None
+                else {"num_redundant_experts": num_redundant}
+            ),
+        ),
+        distributed_executor_backend="mp",
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            parallel_config.compute_eplb_num_redundant_experts(6)
+        return
+    parallel_config.compute_eplb_num_redundant_experts(6)
+    assert parallel_config.eplb_config.num_redundant_experts == 2
 
 
 @pytest.mark.skip_global_cleanup
@@ -3306,6 +3417,7 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
+    plan = _write_plan(tmp_path / "plan.npz", 384, 4, 4)
     target_parallel_config = ParallelConfig(
         tensor_parallel_size=4,
         enable_expert_parallel=True,
@@ -3313,6 +3425,7 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
         eplb_config=EPLBConfig(
             num_redundant_experts=4,
             draft_num_redundant_experts=draft_redundant,
+            initial_placement=plan,
         ),
         distributed_executor_backend="mp",
     )
@@ -3337,7 +3450,10 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
         draft_vllm_config.parallel_config.eplb_config.num_redundant_experts
         == expected_draft_redundant
     )
+    # the draft takes the target's EPLB settings but not its placement plan
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
+    assert target_parallel_config.eplb_config.initial_placement == plan
 
 
 @pytest.mark.skip_global_cleanup
@@ -3383,11 +3499,12 @@ def test_dspark_draft_eplb_can_be_disabled(
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
+    plan = _write_plan(tmp_path / "plan.npz", 384, 4, 4)
     target_parallel_config = ParallelConfig(
         tensor_parallel_size=4,
         enable_expert_parallel=True,
         enable_eplb=True,
-        eplb_config=EPLBConfig(num_redundant_experts=4),
+        eplb_config=EPLBConfig(num_redundant_experts=4, initial_placement=plan),
         distributed_executor_backend="mp",
     )
 
@@ -3434,8 +3551,11 @@ def test_dspark_draft_eplb_can_be_disabled(
 
     assert not draft_vllm_config.parallel_config.enable_eplb
     assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
+    # the target's placement plan does not apply to a draft without EPLB
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
     assert target_parallel_config.enable_eplb
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
+    assert target_parallel_config.eplb_config.initial_placement == plan
 
 
 @pytest.mark.skip_global_cleanup
