@@ -18,6 +18,7 @@ import json
 import os
 from collections.abc import Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
 
 from typing_extensions import override
@@ -57,6 +58,31 @@ logger = init_logger(__name__)
 
 # How long a load worker waits on the manager lock between drain checks.
 _MANAGER_LOCK_POLL_S: float = 0.5
+
+
+@dataclass
+class _JobRecord:
+    """_JobRecord is constructed by FileSystemTierManager's
+    submit_load/submit_store functions. They populate necessary information
+    regarding the job so FileSystemTierManager::get_finished_jobs can consume
+    the information.
+    """
+
+    job: TransferJob
+    # Block count actually transferred. Used to report transfer_bytes.
+    # Loads / Store count the number of blocks read/written.
+    transferred_blocks: int | None = None
+    # Track if the job keys materialized successfully.
+    is_materialized: bool | None = None
+
+    def __post_init__(self):
+        if not self.job.is_promotion:
+            # Cascade jobs are materialized at construction
+            self.is_materialized = True
+
+    @property
+    def job_id(self):
+        return self.job.job_id
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -135,24 +161,10 @@ class FileSystemTierManager(SecondaryTierManager):
                     "emit events.",
                     tier_type,
                 )
-        # Track in-flight store jobs for lookup invalidation and KV events.
-        self._store_jobs: dict[JobId, TransferJob] = {}
-        # Keys of in-flight load (promotion) jobs, so a failed load can mark
-        # its own cached lookup verdicts False (see get_finished_jobs).
-        self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
+        # Record job execution information.
+        self._job_records: dict[JobId, _JobRecord] = {}
         # Fatal errors recorded by FS worker threads.
         self._job_errors: dict[JobId, Exception] = {}
-        # Per load job: how many blocks loaded before a failure (partial keep).
-        # Written by the pool worker inside the load task before it raises (so
-        # before task_done publishes the job); read on the scheduler thread in
-        # get_finished_jobs only for job ids the finished queue returned. Under
-        # the GIL that read cannot observe the finished job without the prior
-        # write, so no extra lock is needed (get_finished is itself lock-free).
-        self._load_progress: dict[JobId, int] = {}
-        # Block count per in-flight job, used to report transfer_bytes. Loads
-        # count their keys; stores count the blocks actually written (set by
-        # the pool worker, same ordering as _load_progress).
-        self._job_block_counts: dict[JobId, int] = {}
 
         self._block_size: int = self.block_size_bytes
 
@@ -209,15 +221,16 @@ class FileSystemTierManager(SecondaryTierManager):
         return LookupResult.HIT if result else LookupResult.MISS
 
     @override
-    def submit_store(self, job_metadata: TransferJob) -> None:
-        job_id = job_metadata.job_id
-        keys = list(job_metadata.keys)
-        self._store_jobs[job_id] = job_metadata
+    def submit_store(self, transfer_job: TransferJob) -> None:
+        job_id = transfer_job.job_id
+        record = self._job_records[job_id] = _JobRecord(transfer_job)
+
+        keys = list(transfer_job.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        offsets = [int(cid) * self._block_size for cid in transfer_job.chunk_ids]
 
         def store_task() -> None:
-            self._job_block_counts[job_id] = batch_store_block(
+            record.transferred_blocks = batch_store_block(
                 paths,
                 self._primary_kv_view,
                 offsets,
@@ -228,31 +241,28 @@ class FileSystemTierManager(SecondaryTierManager):
         self._pool.enqueue_store(job_id, 1, [store_task])
 
     @override
-    def submit_load(self, job_metadata: TransferJob) -> None:
-        job_id = job_metadata.job_id
+    def submit_load(self, transfer_job: TransferJob) -> None:
+        job_id = transfer_job.job_id
+        record = self._job_records[job_id] = _JobRecord(transfer_job)
 
         def load_task() -> None:
+            record.transferred_blocks = 0
+
             try:
-                materialized = self._materialize_under_lock(job_metadata)
+                record.is_materialized = self._materialize_under_lock(transfer_job)
             except Exception as exc:
                 # Allocation raised an error that must be propagated
                 # to the scheduler thread.
                 self._job_errors[job_id] = exc
                 raise
-            if not materialized:
-                # Job materialization failed / could not acquire lock;
-                # Setup state for safe job reaping.
-                self._job_block_counts[job_id] = 0
-                self._load_job_keys[job_id] = []
+            if not record.is_materialized:
                 return
 
-            keys = list(job_metadata.keys)
-            self._job_block_counts[job_id] = len(keys)
-            self._load_job_keys[job_id] = list(keys)
+            keys = list(transfer_job.keys)
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
             paths = [self.file_mapper.get_file_name(k) for k in keys]
-            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+            offsets = [int(cid) * self._block_size for cid in transfer_job.chunk_ids]
             assert len(paths) == len(offsets)
 
             try:
@@ -263,20 +273,20 @@ class FileSystemTierManager(SecondaryTierManager):
                     self._block_size,
                     self._use_o_direct,
                 )
+                record.transferred_blocks = len(paths)
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
                 # before the failure so get_finished_jobs can keep them; this
                 # write precedes task_done, so the scheduler reads it safely
                 # under the GIL once the finished queue hands back this job.
-                num_succeeded = getattr(exc, "num_succeeded", 0)
-                self._load_progress[job_id] = num_succeeded
+                record.transferred_blocks = getattr(exc, "num_succeeded", 0)
                 # Surfaces errno (e.g. EMFILE "Too many open files") for both
                 # the C and Python load paths.
                 logger.debug(
                     "Load of %d blocks for job %s failed at block %d: %s",
                     len(paths),
                     job_id,
-                    num_succeeded,
+                    record.transferred_blocks,
                     exc,
                 )
                 raise
@@ -292,38 +302,48 @@ class FileSystemTierManager(SecondaryTierManager):
             raise next(iter(self._job_errors.values()))
         results = []
         for finished in self._pool.get_finished():
-            block_count = self._job_block_counts.pop(finished.job_id, None)
+            assert finished.job_id in self._job_records, (
+                f"Job record for {job_id} is unavailable"
+            )
+            record = self._job_records.pop(job_id)
+
+            block_count = record.transferred_blocks
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
             )
-            job = self._store_jobs.pop(finished.job_id, None)
-            if job is not None and finished.success:
+
+            if (not record.job.is_promotion) and success:
                 # Successful store makes previously absent keys known-present.
-                self._lookup_manager.mark_present(job.keys)
-                if self.events is not None and job.keys:
-                    keys = list(job.keys)
+                store_keys = record.job.keys
+                self._lookup_manager.mark_present(store_keys)
+                if self.events is not None and store_keys:
+                    req_ctx = record.job.req_context
                     self.events.append(
                         OffloadingEvent(
-                            keys=keys,
+                            keys=list(store_keys),
                             medium=self.medium,
                             removed=False,
                             locality=self.locality,
-                            req_id=job.req_context.req_id,
+                            req_id=req_ctx.req_id,
                             positions=[
-                                job.req_context.get_offload_key_position(k)
-                                for k in keys
+                                req_ctx.get_offload_key_position(k) for k in store_keys
                             ],
                         )
                     )
-            load_keys = self._load_job_keys.pop(finished.job_id, None)
-            num_succeeded = self._load_progress.pop(finished.job_id, 0)
-            if load_keys is not None and not finished.success:
+
+            if record.job.is_promotion and record.is_materialized and not success:
+                # A materialized load job that is unsuccessful.
+                assert block_count is not None
+
                 # A batched load stops at the first bad block and reports how
                 # many loaded before it. Those earlier blocks are kept in the
                 # primary tier (reported via successful_keys); only this block
                 # and the ones after it are marked a miss and recomputed.
-                successful = load_keys[:num_succeeded]
-                failed = load_keys[num_succeeded:]
+                load_keys = list(record.job.keys)
+                assert block_count <= len(load_keys)
+                successful = load_keys[:block_count]
+                failed = load_keys[block_count:]
+
                 self._lookup_manager.mark_miss(failed)
                 results.append(
                     JobResult(
@@ -336,6 +356,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     )
                 )
                 continue
+
             results.append(
                 JobResult(
                     job_id=finished.job_id,

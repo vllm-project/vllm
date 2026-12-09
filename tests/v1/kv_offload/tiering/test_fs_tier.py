@@ -700,7 +700,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     assert len(results) == 1
     assert results[0].success
     assert results[0].transfer_bytes == 0
-    assert tier._job_block_counts == {}
+    assert tier._job_records == {}
 
 
 def test_tmp_suffix_ignores_global_seed():
@@ -1267,7 +1267,7 @@ def test_partially_failed_store_emits_no_event(fs_tier_with_events, monkeypatch)
     assert len(results) == 1
     assert not results[0].success
     assert list(tier.take_events()) == []
-    assert tier._store_jobs == {}
+    assert tier._job_records == {}
 
 
 def test_events_disabled_by_default(fs_tier):
@@ -1277,7 +1277,7 @@ def test_events_disabled_by_default(fs_tier):
     assert len(results) == 1
     assert results[0].success
     assert tier.events is None
-    assert tier._store_jobs == {}
+    assert tier._job_records == {}
     assert list(tier.take_events()) == []
 
 
@@ -1298,7 +1298,7 @@ def test_events_require_global_kv_events_flag(tmp_path):
         assert len(results) == 1
         assert results[0].success
         assert list(tier.take_events()) == []
-        assert tier._store_jobs == {}
+        assert tier._job_records == {}
     finally:
         tier.shutdown()
 
@@ -1500,6 +1500,52 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     finally:
         for tier in tiers:
             tier.shutdown()
+
+
+def test_fs_finished_job_results(fs_tier):
+    tier, _ = fs_tier
+    stored_keys = [key(1), key(2)]
+    block_size = tier._block_size
+
+    for job_id, expected_bytes in ((1, 2 * block_size), (2, 0)):
+        tier.submit_store(make_job(job_id, stored_keys))
+        (result,) = drain(tier)
+        assert result.job_id == job_id
+        assert result.success is True
+        assert result.successful_keys is None
+        assert result.transfer_bytes == expected_bytes
+
+    # Each row specifies the keys materialization makes available and the
+    # expected result. Only the first two keys have files on disk.
+    missing_key = key(3)
+    load_cases = [
+        (stored_keys, True, None, 2 * block_size),
+        ([], True, None, 0),
+        (None, True, None, 0),
+        ([missing_key], False, None, 0),
+        ([*stored_keys, missing_key], False, tuple(stored_keys), 2 * block_size),
+    ]
+    for job_id, (keys, success, successful_keys, expected_bytes) in enumerate(
+        load_cases, start=3
+    ):
+        allocation = (
+            None if keys is None else (keys, np.arange(len(keys), dtype=np.int32))
+        )
+        job = TieringTransferJob(
+            job_id=job_id,
+            req_context=_CTX,
+            is_promotion=True,
+            keys=[*stored_keys, missing_key],
+            alloc_fn=lambda _, __, allocation=allocation: allocation,
+        )
+        tier.submit_load(job)
+        (result,) = drain(tier)
+        assert result.job_id == job_id
+        assert result.success is success
+        assert result.successful_keys == successful_keys
+        assert result.transfer_bytes == expected_bytes
+
+    assert list(tier.get_finished_jobs()) == []
 
 
 class TestFSPromotion:
