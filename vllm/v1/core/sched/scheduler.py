@@ -413,12 +413,6 @@ class Scheduler(SchedulerInterface):
                 ),
             ),
         )
-        self._has_batch_running_alloc = getattr(
-            self.kv_cache_manager, "supports_batch_running_alloc", False
-        )
-        self._has_batch_probe = hasattr(
-            self.kv_cache_manager, "get_num_cached_tokens_batch"
-        )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
@@ -833,12 +827,7 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        if (
-            self._has_batch_running_alloc
-            and len(self.running) > 1
-            and token_budget > 0
-            and "allocate_slots" not in self.kv_cache_manager.__dict__
-        ):
+        if len(self.running) > 1 and token_budget > 0:
             (
                 req_index,
                 token_budget,
@@ -2174,7 +2163,7 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens: dict[str, int],
         scheduled_spec_decode_tokens: dict[str, list[int]],
     ) -> tuple[int, int, int, bool, bool]:
-        """Speculatively allocate running requests in one native batch call.
+        """Speculatively allocate running requests in one batch call.
 
         Stops collecting at encoder inputs or budget exhaustion, and stops
         committing at the first OOM request so the main loop's preemption
@@ -2217,17 +2206,17 @@ class Scheduler(SchedulerInterface):
         if not batch_reqs:
             return i, token_budget, input_budget, prefill_scheduled, drafts_needed
 
-        allocated_count, non_empty = cast(
-            Any, self.kv_cache_manager
-        ).allocate_running_batch(batch_reqs, batch_num_new, self.num_lookahead_tokens)
-        empty_blocks = self.kv_cache_manager.empty_kv_cache_blocks
-        for idx in range(allocated_count):
-            request = batch_reqs[idx]
-            num_new_tokens = batch_num_new[idx]
+        with record_function_or_nullcontext("schedule: allocate_slots"):
+            allocated_blocks = self.kv_cache_manager.allocate_running_batch(
+                batch_reqs, batch_num_new, self.num_lookahead_tokens
+            )
+        for request, num_new_tokens, new_blocks in zip(
+            batch_reqs, batch_num_new, allocated_blocks
+        ):
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
-            req_to_new_blocks[request_id] = non_empty.get(idx, empty_blocks)
+            req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
@@ -2238,6 +2227,7 @@ class Scheduler(SchedulerInterface):
                 request, num_new_tokens, scheduled_spec_decode_tokens
             )
 
+        allocated_count = len(allocated_blocks)
         next_index = (
             i if allocated_count == len(batch_reqs) else batch_indices[allocated_count]
         )
@@ -3258,18 +3248,14 @@ class Scheduler(SchedulerInterface):
             return
 
         # Deepest cached prefix first, arrival order breaking ties.
-        if self._has_batch_probe:
-            cached = dict(
-                zip(
-                    slots,
-                    cast(Any, self.kv_cache_manager).get_num_cached_tokens_batch(
-                        [head[i] for i in slots]
-                    ),
-                )
+        cached = dict(
+            zip(
+                slots,
+                self.kv_cache_manager.get_num_cached_tokens_batch(
+                    [head[i] for i in slots]
+                ),
             )
-        else:
-            get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-            cached = {i: get_num_cached(head[i]) for i in slots}
+        )
         order = sorted(slots, key=lambda i: (-cached[i], i))
         if order == slots:
             return

@@ -893,10 +893,6 @@ class RustKVCacheManager:
             kv_cache_config.prefix_cache_retention_interval,
         )
 
-    @property
-    def supports_batch_running_alloc(self) -> bool:
-        return self._can_batch_running_alloc and self.reclaim_blocks is None
-
     @staticmethod
     def _build_group_configs(
         *,
@@ -1111,10 +1107,15 @@ class RustKVCacheManager:
         max_len = max(0, request.num_tokens - 1)
         return self._core.probe_prefix(request.block_hashes, max_len) if max_len else 0
 
-    def get_num_cached_tokens_batch(self, requests: list[Request]) -> list[int]:
-        if not self.enable_caching or not requests:
+    def get_num_cached_tokens_batch(self, requests: Sequence[Request]) -> list[int]:
+        if not requests:
+            return []
+        if "get_num_cached_tokens" in self.__dict__:
+            return [self.get_num_cached_tokens(request) for request in requests]
+        if not self.enable_caching:
             return [0] * len(requests)
-        return self._core.probe_prefix_batch(requests)
+        req_list = requests if isinstance(requests, list) else list(requests)
+        return self._core.probe_prefix_batch(req_list)
 
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
         if not self.enable_caching or request.prefix_cache_hit_limit == 0:
@@ -1286,24 +1287,47 @@ class RustKVCacheManager:
 
     def allocate_running_batch(
         self,
-        requests: list[Request],
-        num_new_tokens_list: list[int],
-        num_lookahead_tokens: int,
-    ) -> tuple[int, dict[int, KVCacheBlocks]]:
+        requests: Sequence[Request],
+        num_new_tokens_list: Sequence[int],
+        num_lookahead_tokens: int = 0,
+    ) -> list[KVCacheBlocks]:
         """Allocate slots for a batch of already-running requests in one FFI call."""
+        if (
+            not self._can_batch_running_alloc
+            or self.reclaim_blocks is not None
+            or "allocate_slots" in self.__dict__
+        ):
+            allocated: list[KVCacheBlocks] = []
+            for request, num_new_tokens in zip(
+                requests, num_new_tokens_list, strict=True
+            ):
+                new_blocks = self.allocate_slots(
+                    request,
+                    num_new_tokens,
+                    num_lookahead_tokens=num_lookahead_tokens,
+                )
+                if new_blocks is None:
+                    break
+                allocated.append(new_blocks)
+            return allocated
+
+        req_list = requests if isinstance(requests, list) else list(requests)
+        tok_list = (
+            num_new_tokens_list
+            if isinstance(num_new_tokens_list, list)
+            else list(num_new_tokens_list)
+        )
         allocated_count, non_empty_indices, raw, flat_lens = (
-            self._core.allocate_running_batch(
-                requests, num_new_tokens_list, num_lookahead_tokens
-            )
+            self._core.allocate_running_batch(req_list, tok_list, num_lookahead_tokens)
         )
         if self._has_post_hooks:
             self._flush_post_hooks()
+        results: list[KVCacheBlocks] = [self.empty_kv_cache_blocks] * allocated_count
         if not non_empty_indices:
-            return allocated_count, {}
+            return results
         buf = np.frombuffer(raw, dtype=np.int32)
         num_groups = self._num_groups
         block_lookup = self.block_pool.blocks
-        non_empty: dict[int, KVCacheBlocks] = {}
         offset = 0
         len_pos = 0
         for req_idx in non_empty_indices:
@@ -1318,8 +1342,8 @@ class RustKVCacheManager:
             inst._list_block_ids = None
             inst._blocks_view = None
             inst._block_lookup = block_lookup
-            non_empty[req_idx] = inst
-        return allocated_count, non_empty
+            results[req_idx] = inst
+        return results
 
     def free(self, request: Request) -> None:
         self._core.free(*self._free_args(request))

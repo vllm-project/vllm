@@ -312,6 +312,10 @@ class KVCacheManager:
         )
         return num_computed_tokens
 
+    def get_num_cached_tokens_batch(self, requests: Sequence[Request]) -> list[int]:
+        """Batch version of `get_num_cached_tokens`."""
+        return [self.get_num_cached_tokens(request) for request in requests]
+
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
         """Extends `num_tokens`, a cached prefix length of the request, by the
         full-attention blocks cached after it (if any such groups)."""
@@ -731,6 +735,29 @@ class KVCacheManager:
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
+
+    def allocate_running_batch(
+        self,
+        requests: Sequence[Request],
+        num_new_tokens_list: Sequence[int],
+        num_lookahead_tokens: int = 0,
+    ) -> list[KVCacheBlocks]:
+        """Allocate slots for a batch of already-running requests.
+
+        Stops before the first request that cannot fit so the caller can resume
+        its preemption loop at that index.
+        """
+        allocated: list[KVCacheBlocks] = []
+        for request, num_new_tokens in zip(requests, num_new_tokens_list, strict=True):
+            new_blocks = self.allocate_slots(
+                request,
+                num_new_tokens,
+                num_lookahead_tokens=num_lookahead_tokens,
+            )
+            if new_blocks is None:
+                break
+            allocated.append(new_blocks)
+        return allocated
 
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
