@@ -109,3 +109,18 @@ For per-request counts, start the server with `--enable-prompt-tokens-details` t
 ## Limits
 
 APC in general does not reduce the performance of vLLM. With that being said, APC only reduces the time of processing the queries (the prefilling phase) and does not reduce the time of generating new tokens (the decoding phase). So APC does not bring performance gain when vLLM spends most of the time generating answers to the queries (e.g. when the length of the answer is long), or new queries do not share the same prefix with any of existing queries (so that the computation cannot be reused).
+
+## Benchmark edited histories
+
+To measure returning requests that revise the end of cached histories, use a
+fixed input length and supply the number of trailing tokens to replace.
+The benchmark runs an initial prefill wave followed by a separate returning
+wave and reports the cached token count and elapsed time of each wave.
+
+```bash
+python benchmarks/benchmark_prefix_caching.py \
+    --model Qwen/Qwen3.8-27B \
+    --enable-prefix-caching --max-model-len 16384 \
+    --num-prompts 8 --input-length-range 8192:8192 \
+    --edit-tail-tokens 96 --output-len 128
+```
