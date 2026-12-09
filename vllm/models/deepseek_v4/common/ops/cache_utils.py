@@ -561,6 +561,7 @@ def compute_global_topk_indices_and_lens(
     2. Valid-entry counting (topk_lens per token)
     3. Padding tokens: no slots and length 0, without reading their top-k rows
     """
+    assert is_valid_token.dtype == torch.bool, is_valid_token.dtype
     num_tokens = topk_indices.shape[0]
     global_topk_indices = torch.empty_like(topk_indices)
     topk_lens = torch.empty(num_tokens, dtype=torch.int32, device=topk_indices.device)
@@ -1387,7 +1388,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
                     other=-1,
                 )
                 if DECODE_COMPRESSED_INDICES_ARE_LOCAL:
-                    token_valid = tl.load(decode_is_valid_token_ptr + token_idx)
+                    token_valid = tl.load(decode_is_valid_token_ptr + token_idx) != 0
                     # As in ComputeGlobalTopkIndicesAndLensKernel: a padding
                     # token's row is not mapped through the block table.
                     is_valid = (values >= 0) & token_valid
