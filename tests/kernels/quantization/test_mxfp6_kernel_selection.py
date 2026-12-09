@@ -24,6 +24,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp6E2M3Static,
     kMxfp6E3M2Dynamic,
     kMxfp6E3M2Static,
+    kMxfp8Dynamic,
 )
 from vllm.platforms import PlatformEnum
 
@@ -51,7 +52,7 @@ def test_emulation_kernel_rejects_non_mxfp6_weights():
 @pytest.mark.parametrize("weight_quant_key", _WEIGHT_QUANT_KEYS)
 @pytest.mark.parametrize(
     "activation_quant_key",
-    [None, kMxfp4Dynamic, kMxfp6E3M2Dynamic, kMxfp6E2M3Dynamic],
+    [None, kMxfp4Dynamic, kMxfp6E3M2Dynamic, kMxfp6E2M3Dynamic, kMxfp8Dynamic],
 )
 def test_emulation_kernel_accepts_any_supported_config(
     weight_quant_key, activation_quant_key
@@ -73,6 +74,26 @@ def test_emulation_kernel_rejects_non_mxfp4_or_mxfp6_activation(weight_quant_key
     can_implement, reason = EmulationMxfp6LinearKernel.can_implement(config)
     assert not can_implement
     assert reason
+
+
+def test_emulation_mxfp8_activation_quant_dequant_traces_under_compile():
+    """The MXFP8 activation quant-dequant must trace under torch.compile
+    with fullgraph=True (as vLLM compiles models) and match the reference."""
+    from vllm.model_executor.kernels.linear.mxfp6.emulation import (
+        _ACTIVATION_QUANT_DEQUANT_FUNCS,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        _mxfp8_e4m3_quantize_torch,
+        dequant_mxfp8_to_bf16,
+    )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.randn(8, 256, dtype=torch.bfloat16, device=device) * 4
+    ref = dequant_mxfp8_to_bf16(*_mxfp8_e4m3_quantize_torch(x))
+    fn = _ACTIVATION_QUANT_DEQUANT_FUNCS[kMxfp8Dynamic]
+    torch._dynamo.reset()
+    out = torch.compile(fn, backend="eager", fullgraph=True)(x)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 class OOTMxFp6LinearKernel(MxFp6LinearKernel):

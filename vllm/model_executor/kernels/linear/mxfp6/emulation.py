@@ -14,6 +14,10 @@ from vllm.model_executor.layers.quantization.utils.mxfp6_utils import (
     dequant_mxfp6,
     quant_dequant_mxfp6,
 )
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    dequant_mxfp8_to_bf16,
+    mxfp8_e4m3_quantize,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Dynamic,
@@ -21,6 +25,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp6E2M3Static,
     kMxfp6E3M2Dynamic,
     kMxfp6E3M2Static,
+    kMxfp8Dynamic,
 )
 
 from .base import MxFp6LinearKernel, MxFp6LinearLayerConfig
@@ -30,12 +35,22 @@ _WEIGHT_DEQUANT_FUNCS: dict[QuantKey, Callable[..., torch.Tensor]] = {
     kMxfp6E2M3Static: partial(dequant_mxfp6, quant_dtype="fp6_e2m3"),
 }
 
+
+def _quant_dequant_mxfp8(x: torch.Tensor) -> torch.Tensor:
+    # mxfp8_e4m3_quantize is a custom op under torch.compile, so this is safe
+    # to trace (mxfp8_e4m3_quant_dequant builds a Triton kernel lazily, which
+    # Dynamo cannot trace). MXFP8 values are exact in bf16.
+    x_q, x_scale = mxfp8_e4m3_quantize(x)
+    return dequant_mxfp8_to_bf16(x_q, x_scale).to(x.dtype)
+
+
 _ACTIVATION_QUANT_DEQUANT_FUNCS: dict[
     QuantKey, Callable[[torch.Tensor], torch.Tensor]
 ] = {
     kMxfp4Dynamic: quant_dequant_mxfp4,
     kMxfp6E3M2Dynamic: partial(quant_dequant_mxfp6, quant_dtype="fp6_e3m2"),
     kMxfp6E2M3Dynamic: partial(quant_dequant_mxfp6, quant_dtype="fp6_e2m3"),
+    kMxfp8Dynamic: _quant_dequant_mxfp8,
 }
 
 
@@ -72,8 +87,9 @@ class EmulationMxfp6LinearKernel(MxFp6LinearKernel):
             kMxfp4Dynamic,
             kMxfp6E3M2Dynamic,
             kMxfp6E2M3Dynamic,
+            kMxfp8Dynamic,
         ):
-            return False, "only supports MXFP4 or MXFP6 or unquantized activations"
+            return False, "only supports MXFP4, MXFP6, MXFP8 or unquantized activations"
 
         return True, None
 
