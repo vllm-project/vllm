@@ -656,6 +656,17 @@ class ColumnParallelLinear(LinearBase):
             vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None:
             self._agmm_kernel = AGMMFactory.create(self, vllm_config)
+        if (
+            self._agmm_kernel is not None
+            and type(self).forward is not ColumnParallelLinear.forward
+        ):
+            logger.warning_once(
+                "%s opted into fused_gemm_comms but overrides forward; make "
+                "sure it calls super().forward() or try_fused_gemm_comm, "
+                "otherwise the fused kernel never runs and the "
+                "sequence-parallel gather in prepare_input is skipped too.",
+                type(self).__name__,
+            )
 
     def _maybe_allow_fp8_block_shape_mismatch(self) -> None:
         quant_config = getattr(self, "quant_config", None)
@@ -2032,6 +2043,16 @@ class RowParallelLinear(LinearBase):
             vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None:
             self._mmrs_kernel = MMRSFactory.create(self, vllm_config)
+        if (
+            self._mmrs_kernel is not None
+            and type(self).forward is not RowParallelLinear.forward
+        ):
+            logger.warning_once(
+                "%s opted into fused_gemm_comms but overrides forward; make "
+                "sure it calls super().forward() or try_fused_gemm_comm, "
+                "otherwise the fused kernel never runs.",
+                type(self).__name__,
+            )
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         input_dim = getattr(param, "input_dim", None)
