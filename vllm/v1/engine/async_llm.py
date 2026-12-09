@@ -971,6 +971,11 @@ class AsyncLLM(EngineClient):
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
+            except asyncio.CancelledError:
+                # Shutdown can cancel this task before it reads the client's
+                # EngineDeadError; fail in-flight requests so they don't hang.
+                output_processor.propagate_error(EngineDeadError())
+                raise
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
                     logger.exception("AsyncLLM output_handler failed.")
