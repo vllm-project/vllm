@@ -31,6 +31,8 @@ steps:
     - .buildkite/image_build/image_build.sh
     - .buildkite/image_build/arm64.hcl
     - tests/tools/test_image_build.py
+    - tools/generate_versions_json.py
+    - tests/tools/test_generate_versions_json.py
     - tools/kv_connector_lock.py
     - tests/tools/test_kv_connector_lock.py
   working_dir: "/vllm-workspace/"
@@ -38,6 +40,8 @@ steps:
     - pytest -v -s tests/tools/test_docker_build_metadata_args.py tests/tools/test_rocm_build.py tests/tools/test_amd_ci_fast_exit.py
     - pytest -v -s tests/tools/test_kernel_symbol_map.py
     - pytest -v -s tests/tools/test_image_build.py
+    - uv pip install dockerfile-parse
+    - python -m pytest -v -s tests/tools/test_generate_versions_json.py
     - pytest -v -s tests/tools/test_kv_connector_lock.py
   mirror:
     amd:
