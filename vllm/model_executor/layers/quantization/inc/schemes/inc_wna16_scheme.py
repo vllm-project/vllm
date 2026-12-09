@@ -72,7 +72,10 @@ class INCWna16Scheme(INCScheme):
             if (
                 layer_config.bits in XPU_WNA16_SUPPORTED_BITS
                 and layer_config.sym
-                and (layer_config.bits != 8 or layer_config.is_gptq)
+                and (
+                    layer_config.bits != 8
+                    or (layer_config.is_gptq and not layer_config.is_awq)
+                )
             ):
                 from .inc_ark_ops import get_ark_state
                 from .inc_w4a8_linear import INCXPUW4A8LinearMethod
