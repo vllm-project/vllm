@@ -22,6 +22,7 @@ from transformers import BatchFeature, PreTrainedConfig
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import (
+    MultiModalConfig,
     MultiModalDummyOptions,
     VideoDummyOptions,
 )
@@ -970,6 +971,26 @@ def _build_vision_projector(
     )
 
 
+def _vision_quant_config(
+    quant_config: QuantizationConfig | None, multimodal_config: MultiModalConfig
+) -> QuantizationConfig | None:
+    """The quantization config of the vision tower and projector: only a
+    per-layer recipe that names their layers. Other configs describe the
+    language model, and a text-only run loads no vision weights."""
+    if not isinstance(quant_config, ModelOptMixedPrecisionConfig) or not any(
+        multimodal_config.get_limit_per_prompt(modality) > 0
+        for modality in ("image", "video", "audio")
+    ):
+        return None
+    # Layer names after `hf_to_vllm_mapper`.
+    vision_layer_prefixes = (".encoder.layer.", "mlp1.")
+    if not any(
+        name.startswith(vision_layer_prefixes) for name in quant_config.quantized_layers
+    ):
+        return None
+    return quant_config
+
+
 def _has_vision_final_layernorm(config: PreTrainedConfig) -> bool:
     """Whether the vision projector starts with a LayerNorm, as in the HF model:
     the config enables it, and checkpoints trained with MTP always have it."""
@@ -1001,10 +1022,10 @@ class NemotronH_Nano_VL_V2(
     embedding_modules = NemotronHForCausalLM.embedding_modules
     lora_skip_prefixes = NemotronHForCausalLM.lora_skip_prefixes
 
-    # Names in the quantization config only; `load_weights` maps the weights.
-    # The RADIO tower is built without a prefix, which keeps its attention
-    # layer names (the keys of FP8 attention scale files) unchanged, so the
-    # names of its layers start with a dot.
+    # The regexes produce layer prefixes for the quantization config, not module
+    # paths; `load_weights` maps the weights. The RADIO tower is built without a
+    # prefix, which keeps its attention layer names (the keys of FP8 attention
+    # scale files) unchanged, so these prefixes start with a dot.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
             re.compile(r"^vision_model\.radio_model\.model\.blocks\.(\d+)\.attn\."): (
@@ -1071,50 +1092,10 @@ class NemotronH_Nano_VL_V2(
                 if multimodal_config.mm_device_do_normalize
                 else None
             )
-            # Only a per-layer recipe can name vision layers; a model-wide
-            # algorithm describes the language model. A text-only run loads no
-            # vision weights, so it selects no kernels for them.
-            quant_config = vllm_config.quant_config
-            vision_quant_config = (
-                quant_config
-                if isinstance(quant_config, ModelOptMixedPrecisionConfig)
-                and any(
-                    multimodal_config.get_limit_per_prompt(modality) > 0
-                    for modality in ("image", "video", "audio")
-                )
-                else None
+            self._init_vision_modules(
+                config, vllm_config.quant_config, multimodal_config, prefix
             )
-            # Built in the model dtype: a cast of the whole module afterwards
-            # would also cast quantized weights and their scales.
-            with set_default_torch_dtype(llm_dtype):
-                self.vision_model = self.get_vit_model_from_radio_config(
-                    config, vision_quant_config
-                )
-
-            # Construct the vision projection.
-            vit_hidden_size = getattr(config, "vision_hidden_size", None)
-            if vit_hidden_size is None:
-                vit_hidden_size = config.vit_hidden_size
-            vision_projection_hidden_size = config.projector_hidden_size
             llm_hidden_size = config.text_config.hidden_size
-
-            self.vision_final_layernorm = (
-                nn.LayerNorm(
-                    vit_hidden_size,
-                    eps=getattr(vision_config, "layer_norm_eps", 1e-6),
-                ).to(llm_dtype)
-                if _has_vision_final_layernorm(config)
-                else None
-            )
-
-            with set_default_torch_dtype(llm_dtype):
-                self.mlp1 = _build_vision_projector(
-                    vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2,
-                    vision_projection_hidden_size,
-                    llm_hidden_size,
-                    quant_config=vision_quant_config,
-                    prefix=maybe_prefix(prefix, "mlp1"),
-                )
             self.sound_encoder: ProjectedParakeet | None = None
             if getattr(config, "sound_config", None) is not None:
                 logger.info_once(
@@ -1841,6 +1822,40 @@ class NemotronH_Nano_VL_V2(
             self.vision_model.load_weights(vision_weights)
             if self.sound_encoder is not None and len(sound_weights) > 0:
                 self.sound_encoder.load_weights(sound_weights)
+
+    def _init_vision_modules(
+        self,
+        config: PreTrainedConfig,
+        quant_config: QuantizationConfig | None,
+        multimodal_config: MultiModalConfig,
+        prefix: str,
+    ) -> None:
+        """Build the RADIO tower and the vision projector in the model dtype.
+        A cast of the whole module afterwards would also cast quantized weights
+        and their scales."""
+        vision_quant_config = _vision_quant_config(quant_config, multimodal_config)
+        vit_hidden_size = getattr(config, "vision_hidden_size", None)
+        if vit_hidden_size is None:
+            vit_hidden_size = config.vit_hidden_size
+        vision_config = getattr(config, "vision_config", config)
+        with set_default_torch_dtype(self.llm_dtype):
+            self.vision_model = self.get_vit_model_from_radio_config(
+                config, vision_quant_config
+            )
+            self.vision_final_layernorm = (
+                nn.LayerNorm(
+                    vit_hidden_size, eps=getattr(vision_config, "layer_norm_eps", 1e-6)
+                )
+                if _has_vision_final_layernorm(config)
+                else None
+            )
+            self.mlp1 = _build_vision_projector(
+                vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2,
+                config.projector_hidden_size,
+                config.text_config.hidden_size,
+                quant_config=vision_quant_config,
+                prefix=maybe_prefix(prefix, "mlp1"),
+            )
 
     def get_vit_model_from_radio_config(
         self, hf_config, quant_config: QuantizationConfig | None
