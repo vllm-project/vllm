@@ -12,13 +12,14 @@ import torch
 from PIL import Image
 from transformers import AutoConfig, AutoProcessor
 
-from vllm.config import ModelConfig, SchedulerConfig
+from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import batched_tensors_equal
 from vllm.multimodal.processing.context import InputProcessingContext
 from vllm.platforms import current_platform
@@ -1033,6 +1034,78 @@ def test_frame_hint_keeps_video_budget(
     assert budgets[1] == budgets[0]
     assert _count_video_tokens(dummy) <= budgets[1]
     assert _count_video_tokens(video) <= budgets[1]
+
+
+@pytest.mark.parametrize(
+    (
+        "model_id",
+        "max_model_len",
+        "mm_processor_kwargs",
+        "limit_mm_per_prompt",
+        "profiled_tokens",
+    ),
+    [
+        (
+            "Qwen/Qwen2-VL-2B-Instruct",
+            1023,
+            {
+                "images_kwargs": {"max_pixels": 900 * 28 * 28},
+                "videos_kwargs": {"max_pixels": 256 * 28 * 28},
+            },
+            {"image": 1, "video": {"count": 1, "num_frames": 4}},
+            {"image": 900, "video": 512},
+        ),
+        (
+            "Qwen/Qwen2-VL-2B-Instruct",
+            1023,
+            None,
+            {"image": {"count": 1, "width": 448, "height": 448}, "video": 1},
+            {"image": 256, "video": 1023},
+        ),
+        (
+            "Qwen/Qwen3-VL-4B-Instruct",
+            4096,
+            None,
+            {"image": {"count": 1, "width": 448, "height": 448}, "video": 1},
+            {"image": 196},
+        ),
+    ],
+)
+def test_size_hints_profile_every_modality_within_context(
+    model_id: str,
+    max_model_len: int,
+    mm_processor_kwargs: dict[str, object] | None,
+    limit_mm_per_prompt: dict[str, object],
+    profiled_tokens: dict[str, int],
+) -> None:
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs=mm_processor_kwargs,
+        model_config_kwargs={"max_model_len": max_model_len},
+        limit_mm_per_prompt=limit_mm_per_prompt,
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=max_model_len,
+        max_num_batched_tokens=max_model_len,
+        max_num_seqs=1,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    dummy_inputs = budget.get_dummy_encoder_profile_inputs()
+    profiled: dict[str, int] = {}
+    for inputs in (
+        dummy_inputs,
+        *budget.get_dummy_encoder_profile_modality_inputs(dummy_inputs),
+    ):
+        for modality, item in inputs:
+            tokens = int(item.get_data()[f"{modality}_grid_thw"].prod()) // 4
+            profiled[modality] = max(profiled.get(modality, 0), tokens)
+
+    assert profiled == profiled_tokens
 
 
 def test_dummy_video_frames_follow_larger_video_processor_limit(

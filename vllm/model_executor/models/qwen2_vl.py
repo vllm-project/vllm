@@ -26,7 +26,7 @@
 """Inference-only Qwen2-VL model compatible with HuggingFace weights."""
 
 import math
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -983,6 +983,26 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         max_image_tokens = self.get_max_image_tokens()
         max_video_tokens = self.get_max_video_tokens(seq_len, mm_counts)
         return {"image": max_image_tokens, "video": max_video_tokens}
+
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        mm_options = self.ctx.get_mm_config().limit_per_prompt
+        if not any(
+            getattr(mm_options.get(modality), name, None)
+            for modality in modalities
+            for name in ("num_frames", "width", "height", "length")
+        ):
+            return ()
+        seq_len = self.ctx.model_config.max_model_len
+        max_tokens = self.get_mm_max_tokens_per_item(
+            seq_len, dict.fromkeys(modalities, 1)
+        )
+        return [
+            modality
+            for modality in modalities
+            if max_tokens.get(modality, 0) <= seq_len
+        ]
 
     def _get_vision_info(
         self,
