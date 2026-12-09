@@ -37,10 +37,10 @@ MAX_FRACTION = 0.25
 """The share of the free queue one reservation may take, by default."""
 
 
-def make_runner(request_runner):
+def make_runner(request_runner, num_blocks=NUM_BLOCKS):
     """A runner whose pool may reserve blocks ahead of their request."""
     runner = request_runner(
-        block_size=BLOCK_SIZE, num_gpu_blocks=NUM_BLOCKS, async_scheduling=False
+        block_size=BLOCK_SIZE, num_gpu_blocks=num_blocks, async_scheduling=False
     )
     runner.scheduler.kv_cache_manager.block_pool.enable_kv_cache_events = False
     # Every finished request offers its blocks to the tier, and the harness
@@ -183,12 +183,12 @@ def watch_prefetch(runner):
 
 
 def watch_publish(pool):
-    """Record (group_id, num_hashes) of every publication into the cache."""
+    """Record (group_id, hashes) of every publication into the cache."""
     published = []
     original = pool.publish_pinned_hashes
 
     def publish(pinned):
-        published.append((pinned.kv_cache_group_id, len(pinned.block_hashes)))
+        published.append((pinned.kv_cache_group_id, tuple(pinned.block_hashes)))
         return original(pinned)
 
     pool.publish_pinned_hashes = publish
@@ -360,5 +360,88 @@ def test_a_discarded_prefetch_leaves_the_pool_resettable(request_runner):
 
     side._discard_prefetch_job(job_id)
     assert pool.get_num_free_blocks() == free_before
+    assert pool.reset_prefix_cache() is True
+    assert all(pool.get_cached_block(h, [0]) is None for h in hinted)
+
+
+def test_a_hint_overlapping_an_in_flight_plan_loads_nothing_twice(request_runner):
+    """A hint that overlaps a plan in flight is cut where the overlap starts.
+
+    The first hint names a later segment, so the second hint's own first chunk
+    is not in flight: the chunks the two hints share used to be reserved,
+    loaded and published twice.
+    """
+    runner = make_runner(request_runner, num_blocks=48)
+    pool = runner.scheduler.kv_cache_manager.block_pool
+    seen = watch_prefetch(runner)
+    published = watch_publish(pool)
+
+    hashes = hint_hashes(0x60, 6)
+    in_flight = hashes[2:6]
+    overlapping = hashes[0:4]
+    tier_with(runner, hashes)
+
+    add_carrier(runner, "segment", in_flight, [9] * BLOCK_SIZE)
+    add_carrier(runner, "prefix", overlapping, [11] * BLOCK_SIZE)
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    assert len(seen) == 2, "the second hint still reserves what is new"
+    keys = [key for entry in seen for key in entry["keys"]]
+    assert len(keys) == len(set(keys)), "no chunk may be loaded twice"
+    first = [get_offload_block_hash(key) for key in seen[0]["keys"]]
+    second = [get_offload_block_hash(key) for key in seen[1]["keys"]]
+    assert first == list(in_flight)
+    assert second == list(hashes[0:2]), (
+        "the plan is cut where the overlap starts, not declined whole"
+    )
+
+    assert len(published) == 2, "one publication per reserved plan"
+    published_hashes = [h for _, group in published for h in group]
+    assert len(published_hashes) == len(set(published_hashes)), (
+        "no hash may be published twice"
+    )
+    assert all(pool.get_cached_block(h, [0]) is not None for h in hashes)
+
+
+def test_reset_cache_leaves_an_in_flight_prefetch_to_settle_safely(request_runner):
+    """A reset makes an in-flight job stale: discarded, never published.
+
+    `reset_cache()` drops the pending hints and flushes the jobs in flight, but
+    the prefetch job stays in `_prefetch_jobs` with its blocks reserved until
+    the worker reports it. That report is what settles it, and it settles it as
+    stale: the blocks go back to the pool unpublished.
+    """
+    runner = make_runner(request_runner)
+    pool = runner.scheduler.kv_cache_manager.block_pool
+    side = runner.connector_scheduler
+    record_loads(runner)
+    watch_prefetch(runner)
+    published = watch_publish(pool)
+
+    hinted = hint_hashes(0x70, 2)
+    tier_with(runner, hinted)
+    free_before = pool.get_num_free_blocks()
+
+    add_carrier(runner, "carrier", hinted, [9] * BLOCK_SIZE)
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=False)
+    assert side._prefetch_jobs, "the hint's job is still in flight"
+    held = pool.get_num_free_blocks()
+    assert held < free_before, "the reservation takes blocks out of the free queue"
+
+    side.reset_cache()
+    assert published == [], "a reset publishes nothing of a job in flight"
+    assert pool.get_num_free_blocks() == held, (
+        "the blocks stay reserved until the worker reports the job"
+    )
+
+    # The flush reaches the worker with the next step's metadata.
+    runner.scheduler.add_request(build_request(runner, [13] * BLOCK_SIZE, "after"))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    assert published == [], "a stale job is discarded, never published"
+    assert side._prefetch_jobs == {}
+    assert pool.get_num_free_blocks() == free_before, (
+        "every reserved block is back in the free queue"
+    )
     assert pool.reset_prefix_cache() is True
     assert all(pool.get_cached_block(h, [0]) is None for h in hinted)
