@@ -145,6 +145,8 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        # Tests turn this off to compare with unprotected eviction.
+        enable_mamba_resume_state_protection: bool = True,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -185,6 +187,16 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
+        managers = self.coordinator.single_type_managers
+        if (
+            enable_mamba_resume_state_protection
+            and self.enable_caching
+            and any(isinstance(m, MambaManager) for m in managers)
+        ):
+            # Every group of a hybrid model: a hit inside a block copies the
+            # attention block as well as the Mamba state.
+            for manager in managers:
+                manager.protect_resume_state = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
