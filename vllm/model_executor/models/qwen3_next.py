@@ -4,6 +4,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import Any
 
 import torch
 from torch import nn
@@ -260,12 +261,18 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             shared_expert_gate=self.shared_expert_gate
             if self.shared_expert is None
             else None,
+            **self._fused_moe_overrides(vllm_config),
         )
 
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
         """Subclasses return True to run the shared expert next to, not inside,
         the fused MoE (as for a replicated shared expert)."""
         return False
+
+    def _fused_moe_overrides(self, vllm_config: VllmConfig) -> dict[str, Any]:
+        """Subclasses return extra `FusedMoEFactory` class arguments
+        (`moe_config_cls`, `routed_experts_cls`, `runner_cls`)."""
+        return {}
 
     def forward(
         self,
