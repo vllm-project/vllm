@@ -513,6 +513,18 @@ class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return False
 
 
+class Lfm3VlModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        if getattr(hf_config, "architectures", None) == ["D1Model"]:
+            hf_config.architectures = ["Lfm3VlForD1Decision"]
+        super().__init__(hf_config, hf_text_config, revision)
+
+
 class MambaModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_head_size(self) -> int:
         return 0
@@ -891,6 +903,7 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "mamba": MambaModelArchConfigConvertor,
     "mimo_mtp": MimoMTPModelArchConfigConvertor,
     "mimo_v2": MimoV2ModelArchConfigConvertor,
+    "lfm3_vl": Lfm3VlModelArchConfigConvertor,
     "mimo_v2_flash": MimoV2ModelArchConfigConvertor,
     "mimo_v2_mtp": MimoV2MTPModelArchConfigConvertor,
     "mimo_v2_omni_mtp": MimoV2MTPModelArchConfigConvertor,

@@ -28,6 +28,7 @@ used for classification and routing.
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
 | `Gemma4UnifiedForConditionalGeneration` | T + I<sup>+</sup> + V + A             | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-12B-it`, etc.            |
 | `Lfm2VlForConditionalGeneration`        | T + I<sup>+</sup>                     | `LiquidStrategy`               | `generate`       | N/A               | `LiquidAI/d1-3B`                         |
+| `Lfm3VlForD1Decision`                   | T + I<sup>+</sup>                     | `LiquidD1Strategy`             | `generate`       | N/A               | `LiquidAI/d1-2B`                         |
 | `Qwen3_5ForConditionalGeneration`       | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-0.8B`, etc.                |
 | `Qwen3_5MoeForConditionalGeneration`    | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-35B-A3B`, etc.             |
 | `DiffusionGemmaForBlockDiffusion`       | T + I<sup>+</sup> + V<sup>+</sup>     | `DiffusionGemmaCanvasStrategy` | `generate`       | N/A               | `google/diffusiongemma-26B-A4B-it`, etc. |
@@ -401,6 +402,37 @@ vllm serve LiquidAI/d1-3B
   letters.
 - When each request carries one question over a state that changes from
   request to request, `--disable-prefix-caching` lowers latency.
+
+[`LiquidAI/d1-2B`](https://huggingface.co/LiquidAI/d1-2B) is LFM3-VL-2B
+post-trained to read its prompt both ways on its full-attention layers
+(`d1_attention` in its config). vLLM serves it, and checkpoints fine-tuned from
+it, as `Lfm3VlForD1Decision`.
+
+```bash
+vllm serve LiquidAI/d1-2B --logprobs-mode raw_logprobs
+```
+
+- A request's questions are read in packs of `d1_set_size` (16 for d1-2B),
+  one forward pass a pack, as the checkpoint's own `pack_set` lays them out:
+  the state reads every question both ways and each question reads the state
+  and itself. Answers match `model.system_one()` at its default `set_size`.
+  A checkpoint with `d1_attention: prompt` reads each question in its own
+  pass.
+- Label scores are divided by the temperature in the checkpoint's
+  `calibration.json`; without the file they are used as they are.
+- `noul`, `choice` and `score` are served. Multi-select choices and the
+  reference's text, number, date, estimate and box questions are not.
+- `score` is the expected level, as for every model on this page; the
+  reference defaults to the median level. The per-level probabilities are
+  returned, so either can be computed.
+- `images` are shrunk to at most `d1_vision_max_pixels` (1,638,400 for
+  d1-2B; 1024 x 1024 when the config has none). Each prompt is prefilled in
+  one step on the Triton attention backend, with prefix caching and chunked
+  prefill off; speculative decoding and KV transfer are not supported.
+- `--max-logprobs` is raised to at least 52, so a pack can score a 26-option
+  choice at its question's last token.
+- A checkpoint whose `d1_attention` is anything but `prompt` or `set` fails to
+  load, since reading it causally would give wrong answers.
 
 ### Mammoth-1 and Elephant-1
 
