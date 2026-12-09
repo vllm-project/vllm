@@ -39,18 +39,20 @@ use vllm_engine_core_client::mock_engine::{
 };
 use vllm_engine_core_client::protocol::decode_value;
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
-use vllm_engine_core_client::protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig};
+use vllm_engine_core_client::protocol::handshake::{
+    EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
+};
 use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
 };
 use vllm_engine_core_client::protocol::multimodal::{
-    MmBatchedField, MmField, MmFieldElem, MmKwargValue,
+    MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue,
 };
 use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
     UtilityCallOutput,
 };
-use vllm_engine_core_client::protocol::request::EngineCoreRequest;
+use vllm_engine_core_client::protocol::request::{BlockHash, EngineCoreRequest};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
@@ -60,6 +62,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
 use vllm_llm::EngineCoreLlm;
 use vllm_metrics::METRICS;
+use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, SamplingHints, TextBackend};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
@@ -67,7 +70,6 @@ use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
 use super::control::kv_event_sources;
-use super::convert::json_to_proto_struct;
 use super::health::{EngineHealth, HealthMonitor};
 use super::pb::control_client::ControlClient;
 use super::pb::inference_client::InferenceClient;
@@ -170,29 +172,6 @@ fn default_stream_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason
     ]
 }
 
-fn ec_proto_struct(mm_hashes: &[&str]) -> prost_types::Struct {
-    let ec_items: Vec<_> = mm_hashes
-        .iter()
-        .map(|mm_hash| {
-            serde_json::json!({
-                "image_grid_thw": [[1, 16, 16]],
-                "mm_hash": mm_hash,
-            })
-        })
-        .collect();
-    json_to_proto_struct(&serde_json::json!({ "ec_items": ec_items }))
-        .expect("valid EC proto struct")
-}
-
-fn decode_kv_proto_struct() -> prost_types::Struct {
-    json_to_proto_struct(&serde_json::json!({
-        "do_remote_prefill": true,
-        "pp_size": 1,
-        "remote_block_ids": [[7]],
-    }))
-    .expect("valid KV proto struct")
-}
-
 async fn send_outputs(push: &mut PushSocket, outputs: EngineCoreOutputs) {
     push.send(ZmqMessage::from(
         rmp_serde::to_vec_named(&outputs).expect("encode outputs"),
@@ -207,6 +186,17 @@ async fn reply_utility_bool(
     expected_method: &str,
     result: bool,
 ) {
+    reply_utility(dealer, push, expected_method, Value::Boolean(result)).await;
+}
+
+/// Answer the next utility call, which must be `expected_method`, and return
+/// its arguments.
+async fn reply_utility(
+    dealer: &mut DealerSocket,
+    push: &mut PushSocket,
+    expected_method: &str,
+    result: Value,
+) -> Value {
     let frames = recv_engine_message(dealer).await;
     assert_eq!(frames[0].as_ref(), &[0x03]);
     let payload = decode_value(&frames[1]).expect("decode utility payload");
@@ -219,15 +209,14 @@ async fn reply_utility_bool(
             output: UtilityOutput {
                 call_id: call_id.into(),
                 failure_message: None,
-                result: Some(UtilityResultEnvelope::without_type_info(Value::Boolean(
-                    result,
-                ))),
+                result: Some(UtilityResultEnvelope::without_type_info(result)),
             },
             ..Default::default()
         }
         .into(),
     )
     .await;
+    fields[3].clone()
 }
 
 async fn recv_engine_message(dealer: &mut DealerSocket) -> Vec<bytes::Bytes> {
@@ -285,6 +274,7 @@ impl ChatBackend for FakeTextBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -337,6 +327,7 @@ impl ChatBackend for FakeMultimodalBackend {
             self.tokenizer(),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )?;
         Ok(Box::new(DefaultChatOutputProcessor::new(
             request,
@@ -383,6 +374,8 @@ fn qwen_multimodal_model_info(
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &Default::default(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -424,24 +417,43 @@ async fn setup_grpc_service_with_backend<F>(
 where
     F: FnOnce(&EngineCoreRequest) + Send + 'static,
 {
-    setup_grpc_service_with_engine_script(
+    setup_grpc_service_with_ready(
         engine_id,
         default_ready_response(),
+        output_specs,
         backend,
-        None,
-        move |dealer, push| {
-            boxed_test_future(async move {
-                let add = recv_engine_message(dealer).await;
-                let request = decode_add_request(&add);
-                check_request(&request);
-                send_outputs(
-                    push,
-                    engine_outputs_for_request(&request.request_id, output_specs),
-                )
-                .await;
-            })
-        },
+        check_request,
     )
+    .await
+}
+
+async fn setup_grpc_service_with_ready<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    output_specs: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+    backend: Arc<dyn ChatTextBackend>,
+    check_request: F,
+) -> (
+    InferenceServer<InferenceServiceImpl>,
+    ControlServer<ControlServiceImpl>,
+    EngineHealth,
+    MockEngineTask,
+)
+where
+    F: FnOnce(&EngineCoreRequest) + Send + 'static,
+{
+    setup_grpc_service_with_engine_script(engine_id, ready, backend, None, move |dealer, push| {
+        boxed_test_future(async move {
+            let add = recv_engine_message(dealer).await;
+            let request = decode_add_request(&add);
+            check_request(&request);
+            send_outputs(
+                push,
+                engine_outputs_for_request(&request.request_id, output_specs),
+            )
+            .await;
+        })
+    })
     .await
 }
 
@@ -460,8 +472,44 @@ async fn setup_grpc_service_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (state, engine_health, engine_task) =
-        setup_app_state_with_engine_script(engine_id, ready, backend, script).await;
+    setup_grpc_service_with_state(
+        engine_id,
+        ready,
+        backend,
+        engine_shutdown,
+        |state| state,
+        script,
+    )
+    .await
+}
+
+/// Like [`setup_grpc_service_with_engine_script`], with `configure_state`
+/// applied to the server state.
+async fn setup_grpc_service_with_state<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<dyn ChatTextBackend>,
+    engine_shutdown: Option<tokio_util::sync::CancellationToken>,
+    configure_state: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (
+    InferenceServer<InferenceServiceImpl>,
+    ControlServer<ControlServiceImpl>,
+    EngineHealth,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let (state, engine_health, engine_task) = setup_app_state_with_chat(
+        engine_id,
+        ready,
+        backend,
+        |chat| chat,
+        configure_state,
+        script,
+    )
+    .await;
     (
         InferenceServer::new(InferenceServiceImpl::new(state.clone()))
             .max_decoding_message_size(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES),
@@ -477,6 +525,30 @@ async fn setup_app_state_with_engine_script<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
     backend: Arc<dyn ChatTextBackend>,
+    script: F,
+) -> (Arc<AppState>, EngineHealth, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    setup_app_state_with_chat(
+        engine_id,
+        ready,
+        backend,
+        |chat| chat,
+        |state| state,
+        script,
+    )
+    .await
+}
+
+/// Like [`setup_app_state_with_engine_script`], with `customize` applied to
+/// the chat LLM and `configure_state` to the state.
+async fn setup_app_state_with_chat<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<dyn ChatTextBackend>,
+    customize: impl FnOnce(ChatLlm) -> ChatLlm,
+    configure_state: impl FnOnce(AppState) -> AppState,
     script: F,
 ) -> (Arc<AppState>, EngineHealth, MockEngineTask)
 where
@@ -507,7 +579,10 @@ where
     let engine_health = EngineHealth::subscribe(&llm);
 
     let chat = ChatLlm::from_shared_backend(llm, backend).with_served_model_name("test-model");
-    let state = Arc::new(AppState::new(vec!["test-model".to_string()], chat));
+    let state = Arc::new(configure_state(AppState::new(
+        vec!["test-model".to_string()],
+        customize(chat),
+    )));
     (state, engine_health, engine_task)
 }
 
@@ -1101,77 +1176,57 @@ async fn generate_without_output_text_skips_detokenization() {
     }
 }
 
+/// Generate with unary or streaming RPC, returning the first frame's prompt
+/// info.
+async fn generate_prompt_info(
+    client: &mut InferenceClient<Channel>,
+    request: pb::GenerateRequest,
+    stream: bool,
+) -> Result<pb::PromptInfo, tonic::Status> {
+    let prompt_info = if stream {
+        let mut responses = client.generate_stream(request).await?.into_inner();
+        let first = responses.message().await?.expect("first stream frame");
+        while responses.message().await?.is_some() {}
+        first.prompt_info
+    } else {
+        client.generate(request).await?.into_inner().prompt_info
+    };
+    Ok(prompt_info.expect("prompt info in the first frame"))
+}
+
+/// An encoder instance returns the media features it submitted with only
+/// their CPU kwargs; sent back with the expanded prompt, they reach an EC or
+/// KV consumer engine as the same features without the encoder inputs, while
+/// transfer params pass through untouched. A language-model-only consumer,
+/// which has no multimodal processor, takes them too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn unary_generate_prepares_multimodal_input_for_engine_core() {
-    let (inference_service, control_service, engine_health, engine_task) =
-        setup_grpc_service_with_backend(
-            b"engine-grpc-multimodal",
-            default_stream_output_specs(),
-            multimodal_backend(),
-            |request| {
-                let token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
-                let features = request.mm_features.as_ref().expect("multimodal features");
-                assert_eq!(features.len(), 2);
-
-                for (feature, identifier) in features.iter().zip(["uuid:image-1", "uuid:image-2"]) {
-                    assert_eq!(feature.modality.as_str(), "image");
-                    assert_eq!(feature.identifier, identifier);
-                    assert!(feature.mm_position.length > 1);
-                    assert_eq!(
-                        feature
-                            .data
-                            .as_ref()
-                            .expect("multimodal feature data")
-                            .keys()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>(),
-                        vec!["image_grid_thw"]
-                    );
-                }
-                assert_eq!(features[0].mm_position.offset, 1);
-                let xargs = request
-                    .sampling_params
-                    .as_ref()
-                    .and_then(|params| params.extra_args.as_ref())
-                    .expect("KV transfer args");
-                let kv_transfer_params =
-                    xargs.get("kv_transfer_params").expect("KV transfer params");
-                assert_eq!(kv_transfer_params["pp_size"].as_i64(), Some(1));
-                assert_eq!(
-                    kv_transfer_params["remote_block_ids"][0][0].as_i64(),
-                    Some(7)
-                );
-                assert!(!xargs.contains_key("ec_transfer_params"));
-                assert_eq!(
-                    token_ids.len(),
-                    features.iter().map(|feature| feature.mm_position.length).sum::<usize>() + 3
-                );
-                assert_eq!(token_ids[0], 11);
-                assert_eq!(token_ids.last(), Some(&13));
-                for feature in features {
-                    assert!(
-                        token_ids[feature.mm_position.offset
-                            ..feature.mm_position.offset + feature.mm_position.length]
-                            .iter()
-                            .all(|token_id| *token_id == QWEN_IMAGE_TOKEN_ID)
-                    );
-                }
-            },
+async fn prompt_media_round_trips_to_an_ec_or_kv_consumer() {
+    for stream in [false, true] {
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_backend(
+                b"engine-grpc-epd-encoder",
+                default_stream_output_specs(),
+                multimodal_backend(),
+                move |request| {
+                    let token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
+                    let features = request.mm_features.clone().expect("multimodal features");
+                    submitted_tx.send((token_ids, features)).unwrap();
+                },
+            )
+            .await;
+        let (channel, encoder_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
         )
         .await;
-    let (channel, server_task) = start_grpc_test_server(
-        inference_service,
-        control_service,
-        engine_health,
-        tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    let mut client = InferenceClient::new(channel);
+        let mut encoder = InferenceClient::new(channel);
 
-    client
-        .generate(pb::GenerateRequest {
-            request_id: "test-multimodal".to_string(),
+        let raw_request = pb::GenerateRequest {
+            request_id: "test-epd-encode".to_string(),
             model: "test-model".to_string(),
             prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
                 ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12, QWEN_IMAGE_TOKEN_ID, 13],
@@ -1187,15 +1242,85 @@ async fn unary_generate_prepares_multimodal_input_for_engine_core() {
                     uuid: uuid.to_string(),
                 })
                 .collect(),
+            response: Some(pb::ResponseOptions {
+                prompt_token_ids: true,
+                prompt_media: true,
+                ..Default::default()
+            }),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prompt_info = generate_prompt_info(&mut encoder, raw_request, stream)
+            .await
+            .expect("encoder generate");
+        let (token_ids, features) = submitted_rx.await.expect("encoder engine request");
+        engine_task.await.expect("mock engine task");
+
+        assert_eq!(prompt_info.token_ids, token_ids);
+        let returned: Vec<_> = prompt_info
+            .media
+            .iter()
+            .map(|item| {
+                let Some(pb::media_item::Source::Features(feature)) = &item.source else {
+                    panic!("prompt media must be preprocessed features");
+                };
+                let kwargs = crate::mm_wire::decode_kwargs(feature.kwargs.as_deref().unwrap())
+                    .expect("msgpack kwargs");
+                assert_eq!(kwargs.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+                assert_eq!(item.modality(), pb::Modality::Image);
+                (
+                    feature.identifier.clone(),
+                    feature.mm_hash.clone(),
+                    feature.offset as usize,
+                    feature.length as usize,
+                    kwargs,
+                )
+            })
+            .collect();
+        let submitted: Vec<_> = features
+            .iter()
+            .map(|feature| {
+                (
+                    feature.identifier.clone(),
+                    feature.mm_hash.clone(),
+                    feature.mm_position.offset,
+                    feature.mm_position.length,
+                    feature.cpu_subset().data.unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(returned, submitted);
+        assert_eq!(
+            features.iter().map(|feature| feature.identifier.as_str()).collect::<Vec<_>>(),
+            ["uuid:image-1", "uuid:image-2"]
+        );
+
+        let kv_transfer_params = serde_json::json!({
+            "do_remote_prefill": true,
+            "remote_block_ids": [[7]],
+        });
+        let ec_transfer_params = serde_json::json!({
+            "ec_items": [{"mm_hash": "uuid:image-1", "image_grid_thw": [[1, 2, 2]]}],
+        });
+        let consumer_request = pb::GenerateRequest {
+            request_id: "test-epd-consume".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: prompt_info.token_ids,
+            })),
+            media: prompt_info.media,
             kv: Some(pb::KvCacheParameters {
                 kv_transfer_params_encoding: Some(
-                    pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
-                        decode_kv_proto_struct(),
+                    pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(
+                        kv_transfer_params.to_string(),
                     ),
                 ),
                 ec_transfer_params_encoding: Some(
-                    pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(
-                        ec_proto_struct(&["uuid:image-2", "uuid:image-1"]),
+                    pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(
+                        ec_transfer_params.to_string(),
                     ),
                 ),
                 ..Default::default()
@@ -1205,10 +1330,177 @@ async fn unary_generate_prepares_multimodal_input_for_engine_core() {
                 ..Default::default()
             }),
             ..Default::default()
-        })
-        .await
-        .expect("multimodal generate");
+        };
 
+        // The encoder's engine is no EC or KV consumer.
+        let status = generate_prompt_info(&mut encoder, consumer_request.clone(), stream)
+            .await
+            .expect_err("pixel-less features need an EC or KV consumer");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        encoder_task.abort();
+
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = true;
+        let expected_features: Vec<_> = features.iter().map(MmFeatureSpec::cpu_subset).collect();
+        let lm_only = (
+            consumer_request.clone(),
+            token_ids.clone(),
+            expected_features.clone(),
+        );
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-epd-consumer",
+                ready,
+                default_stream_output_specs(),
+                multimodal_backend(),
+                move |request| {
+                    assert_eq!(decode_prompt_token_ids(request), Some(token_ids));
+                    assert_eq!(request.mm_features, Some(expected_features));
+                    let xargs = request
+                        .sampling_params
+                        .as_ref()
+                        .and_then(|params| params.extra_args.as_ref())
+                        .expect("transfer params");
+                    assert_eq!(xargs["kv_transfer_params"], kv_transfer_params);
+                    assert_eq!(xargs["ec_transfer_params"], ec_transfer_params);
+                },
+            )
+            .await;
+        let (channel, consumer_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut consumer = InferenceClient::new(channel);
+        generate_prompt_info(&mut consumer, consumer_request, stream)
+            .await
+            .expect("consumer generate");
+        engine_task.await.expect("mock engine task");
+        consumer_task.abort();
+
+        let (lm_only_request, token_ids, expected_features) = lm_only;
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = true;
+        ready.is_kv_consumer = true;
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-epd-lm-only-consumer",
+                ready,
+                default_stream_output_specs(),
+                Arc::new(FakeTextBackend::default()),
+                move |request| {
+                    assert_eq!(decode_prompt_token_ids(request), Some(token_ids));
+                    assert_eq!(request.mm_features, Some(expected_features));
+                },
+            )
+            .await;
+        let (channel, lm_only_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        generate_prompt_info(&mut InferenceClient::new(channel), lm_only_request, stream)
+            .await
+            .expect("language-model-only consumer generate");
+        engine_task.await.expect("mock engine task");
+        lm_only_task.abort();
+    }
+}
+
+/// With the SHM processor cache, the engine receives a cache address for each
+/// prepared item, on the put and on later hits, and `prompt_media` still
+/// returns the item's CPU kwargs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            // Room for the image's `pixel_values`.
+            data_buffer_size: 1 << 24,
+            max_object_size: 1 << 23,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let state_cache = Arc::clone(&cache);
+    let (state, engine_health, engine_task) = setup_app_state_with_chat(
+        b"engine-grpc-prompt-media-shm",
+        default_ready_response(),
+        multimodal_backend(),
+        |chat| chat.with_mm_processor_cache(Some(state_cache)),
+        |state| state,
+        |dealer, push| {
+            boxed_test_future(async move {
+                for _ in 0..2 {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    let features = request.mm_features.as_ref().expect("multimodal features");
+                    let data = features[0].data.as_ref().expect("feature data");
+                    assert_eq!(
+                        data.keys().collect::<Vec<_>>(),
+                        ["address", "image_grid_thw", "monotonic_id", "signature"]
+                    );
+                    send_outputs(
+                        push,
+                        engine_outputs_for_request(
+                            &request.request_id,
+                            default_stream_output_specs(),
+                        ),
+                    )
+                    .await;
+                }
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) = start_grpc_test_server(
+        InferenceServer::new(InferenceServiceImpl::new(state.clone())),
+        ControlServer::new(ControlServiceImpl::new(state)),
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    for request_id in ["test-prompt-media-shm-put", "test-prompt-media-shm-hit"] {
+        let request = pb::GenerateRequest {
+            request_id: request_id.to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::DataUri(
+                    TINY_PNG_DATA_URI.to_string(),
+                )),
+                mime_type: String::new(),
+                uuid: "image-1".to_string(),
+            }],
+            response: Some(pb::ResponseOptions {
+                prompt_media: true,
+                ..Default::default()
+            }),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prompt_info =
+            generate_prompt_info(&mut client, request, false).await.expect("generate");
+        let Some(pb::media_item::Source::Features(feature)) = &prompt_info.media[0].source else {
+            panic!("prompt media must be preprocessed features");
+        };
+        let kwargs = crate::mm_wire::decode_kwargs(feature.kwargs.as_deref().unwrap())
+            .expect("msgpack kwargs");
+        assert_eq!(kwargs.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
+        assert!(cache.is_cached(&feature.identifier));
+    }
     engine_task.await.expect("mock engine task");
     server_task.abort();
 }
@@ -1352,6 +1644,144 @@ fn preprocessed_grpc_request(media: Vec<pb::MediaItem>) -> pb::GenerateRequest {
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+/// A feature without the model's encoder input (`pixel_values` here) needs an
+/// engine that takes the encoder output from an EC or KV transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_features_without_encoder_input_only_on_ec_or_kv_consumers() {
+    let kwargs = BTreeMap::from([(
+        "image_grid_thw".to_string(),
+        MmFieldElem {
+            data: Some(MmKwargValue::Tensor(
+                WireTensor::from_u32(vec![3], vec![1, 2, 2]).unwrap(),
+            )),
+            field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+        },
+    )]);
+    let mut request = preprocessed_grpc_request(vec![preprocessed_grpc_media(
+        pb::Modality::Image,
+        "image-a",
+        1,
+        2,
+    )]);
+    let Some(pb::media_item::Source::Features(feature)) = &mut request.media[0].source else {
+        unreachable!("preprocessed media");
+    };
+    feature.kwargs = Some(rmp_serde::to_vec_named(&kwargs).expect("encode kwargs"));
+
+    for allow_missing_mm_embeddings in [false, true] {
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = allow_missing_mm_embeddings;
+        let expected_kwargs = kwargs.clone();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-missing-encoder-input",
+                ready,
+                default_stream_output_specs(),
+                multimodal_backend(),
+                move |request| {
+                    let features = request.mm_features.as_ref().expect("multimodal features");
+                    assert_eq!(features[0].data.as_ref(), Some(&expected_kwargs));
+                },
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+
+        if allow_missing_mm_embeddings {
+            client.generate(request.clone()).await.expect("EC or KV consumer generate");
+            engine_task.await.expect("mock engine task");
+        } else {
+            let unary = client.generate(request.clone()).await.expect_err("unary");
+            let stream = client.generate_stream(request.clone()).await.expect_err("stream");
+            for status in [unary, stream] {
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert_eq!(
+                    status.message(),
+                    "`image` features without encoder inputs require an engine that consumes \
+                     encoder outputs from an EC or KV transfer"
+                );
+            }
+        }
+        server_task.abort();
+    }
+}
+
+/// Precomputed embeddings, such as Qwen-VL's `image_embeds` with the grid and
+/// no `pixel_values`, are an encoder input: any engine accepts them, and they
+/// are not metadata-only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_features_with_precomputed_embeddings_on_any_engine() {
+    let kwargs = BTreeMap::from([
+        (
+            "image_embeds".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Tensor(
+                    WireTensor::from_f32(vec![1, 4], vec![0.0; 4]).unwrap(),
+                )),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+            },
+        ),
+        (
+            "image_grid_thw".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Tensor(
+                    WireTensor::from_u32(vec![3], vec![1, 2, 2]).unwrap(),
+                )),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+            },
+        ),
+    ]);
+    let mut request = preprocessed_grpc_request(vec![preprocessed_grpc_media(
+        pb::Modality::Image,
+        "image-a",
+        1,
+        2,
+    )]);
+    let Some(pb::media_item::Source::Features(feature)) = &mut request.media[0].source else {
+        unreachable!("preprocessed media");
+    };
+    feature.kwargs = Some(rmp_serde::to_vec_named(&kwargs).expect("encode kwargs"));
+
+    for allow_missing_mm_embeddings in [false, true] {
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = allow_missing_mm_embeddings;
+        let expected_kwargs = kwargs.clone();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_ready(
+                b"engine-grpc-precomputed-embeddings",
+                ready,
+                default_stream_output_specs(),
+                multimodal_backend(),
+                move |request| {
+                    let features = request.mm_features.as_ref().expect("multimodal features");
+                    assert_eq!(features[0].data.as_ref(), Some(&expected_kwargs));
+                    assert!(!features[0].is_metadata_only);
+                },
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+
+        client.generate(request.clone()).await.expect("generate");
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
     }
 }
 
@@ -2525,6 +2955,12 @@ async fn control_abort_resolves_external_id_and_empty_is_noop() {
 async fn control_reports_server_and_model_info() {
     let mut ready = default_ready_response();
     ready.effective_attention_block_size = Some(64);
+    ready.prefix_hash_config = Some(PrefixHashConfig {
+        hash_algo: "sha256".to_string(),
+        hash_block_size: DEFAULT_MOCK_BLOCK_SIZE,
+        none_hash: BlockHash(vec![0; 32]),
+        num_lookahead_tokens: 1,
+    });
     let (generate_service, control_service, engine_health, _engine_task) =
         setup_grpc_service_with_engine_script(
             b"engine-grpc-info".to_vec(),
@@ -2550,6 +2986,7 @@ async fn control_reports_server_and_model_info() {
         .into_inner();
     assert_eq!(server.engine_version, "test-vllm-version");
     assert_eq!(server.effective_attention_block_size, Some(64));
+    assert_eq!(server.num_hash_lookahead_tokens, Some(1));
     assert_eq!(server.api_version, "vllm");
     assert_eq!(server.proto_version, pb::VERSION);
     assert_eq!(server.instance_id, "test-instance");
@@ -2851,6 +3288,203 @@ async fn control_forwards_weight_update_without_pause_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_resets_prefix_cache() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-cache-reset".to_vec(),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |dealer, push| {
+                boxed_test_future(async move {
+                    // The engine declines while requests hold KV blocks.
+                    let args =
+                        reply_utility(dealer, push, "reset_prefix_cache", Value::Boolean(false))
+                            .await;
+                    assert_eq!(
+                        args,
+                        Value::Array(vec![Value::Boolean(false), Value::Boolean(true)])
+                    );
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+
+    let response = client
+        .reset_prefix_cache(pb::ResetPrefixCacheRequest {
+            reset_running_requests: false,
+            reset_external: true,
+        })
+        .await
+        .expect("reset prefix cache")
+        .into_inner();
+    assert!(!response.success, "the engine's refusal reaches the caller");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_profile_requires_profiler() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-no-profiler".to_vec(),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |_, _| boxed_test_future(async move {}),
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+
+    let start = client
+        .start_profile(pb::StartProfileRequest::default())
+        .await
+        .expect_err("start needs a profiler");
+    let stop = client
+        .stop_profile(pb::StopProfileRequest {})
+        .await
+        .expect_err("stop needs a profiler");
+    for status in [start, stop] {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "the profiler is not configured; start vLLM with --profiler-config"
+        );
+    }
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_profile_session_forwards_options() {
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_state(
+            b"engine-grpc-profile".to_vec(),
+            default_ready_response(),
+            Arc::new(FakeTextBackend::default()),
+            None,
+            |state| state.with_profiler(Some("torch".to_string())),
+            |dealer, push| {
+                boxed_test_future(async move {
+                    let start = reply_utility(dealer, push, "profile", Value::Nil).await;
+                    let stop = reply_utility(dealer, push, "profile", Value::Nil).await;
+                    expect_test::expect![[r#"
+                        (
+                            Array(
+                                [
+                                    Boolean(
+                                        true,
+                                    ),
+                                    String(
+                                        Utf8String {
+                                            s: Ok(
+                                                "bench.1",
+                                            ),
+                                        },
+                                    ),
+                                    Integer(
+                                        PosInt(
+                                            2,
+                                        ),
+                                    ),
+                                    Integer(
+                                        PosInt(
+                                            8,
+                                        ),
+                                    ),
+                                    Map(
+                                        [
+                                            (
+                                                String(
+                                                    Utf8String {
+                                                        s: Ok(
+                                                            "with_stack",
+                                                        ),
+                                                    },
+                                                ),
+                                                Boolean(
+                                                    true,
+                                                ),
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            Array(
+                                [
+                                    Boolean(
+                                        false,
+                                    ),
+                                    Nil,
+                                ],
+                            ),
+                        )
+                    "#]]
+                    .assert_debug_eq(&(start, stop));
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = ControlClient::new(channel);
+    let request = pb::StartProfileRequest {
+        profile_prefix: Some("bench.1".to_string()),
+        delay_iterations: Some(2),
+        max_iterations: Some(8),
+        profiler_kwargs_json: br#"{"with_stack":true}"#.to_vec(),
+    };
+
+    // Invalid requests are rejected before reaching the engine.
+    for invalid in [
+        pb::StartProfileRequest {
+            profile_prefix: Some("../trace".to_string()),
+            ..request.clone()
+        },
+        pb::StartProfileRequest {
+            profiler_kwargs_json: b"[]".to_vec(),
+            ..request.clone()
+        },
+    ] {
+        let status = client.start_profile(invalid).await.expect_err("invalid start request");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    client.start_profile(request.clone()).await.expect("start profile");
+    let status = client.start_profile(request).await.expect_err("one session at a time");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    client.stop_profile(pb::StopProfileRequest {}).await.expect("stop profile");
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_aggregates_multi_engine_capacity() {
     // Local capacity and ownership must not expand to the deployment-wide DP size.
     for (start_rank, global_size) in [(0, 2), (0, 8), (4, 8)] {
@@ -2870,6 +3504,12 @@ async fn control_aggregates_multi_engine_capacity() {
         ready_0.enable_sleep_mode = true;
         ready_0.supports_draft_weight_updates = true;
         ready_0.effective_attention_block_size = Some(64);
+        ready_0.prefix_hash_config = Some(PrefixHashConfig {
+            hash_algo: "sha256".to_string(),
+            hash_block_size: DEFAULT_MOCK_BLOCK_SIZE,
+            none_hash: BlockHash(vec![0; 32]),
+            num_lookahead_tokens: 1,
+        });
 
         let mut ready_1 = default_ready_response();
         ready_1.max_model_len = 4_096;
@@ -2879,6 +3519,11 @@ async fn control_aggregates_multi_engine_capacity() {
         ready_1.pipeline_parallel_size = 3;
         ready_1.world_size = 12;
         ready_1.data_parallel_rank = start_rank + 1;
+        // Both engines hash blocks, but with different lookaheads.
+        ready_1.prefix_hash_config = Some(PrefixHashConfig {
+            num_lookahead_tokens: 2,
+            ..ready_0.prefix_hash_config.clone().expect("prefix hash config")
+        });
 
         let listener_fd = |address: &str| {
             let path = address.strip_prefix("ipc://").expect("IPC test endpoint");
@@ -2937,6 +3582,7 @@ async fn control_aggregates_multi_engine_capacity() {
         assert_eq!(server.max_model_len, 4_096);
         assert_eq!(server.total_kv_blocks, 30);
         assert!(server.effective_attention_block_size.is_none());
+        assert!(server.num_hash_lookahead_tokens.is_none());
         let rl = server.rl_capabilities.expect("RL capabilities");
         assert!(!rl.weight_transfer_enabled);
         assert!(rl.weight_transfer_backend.is_empty());
