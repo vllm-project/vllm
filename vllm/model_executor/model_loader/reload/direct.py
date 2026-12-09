@@ -11,8 +11,8 @@ no rollback, the next full update repairs it.
 
 Delivery contract: an update loads every parameter cold start loaded (as
 `model.load_weights` reports it; after a dummy start, the first update sets
-the record and is not checked itself), except those level 2 sleep preserves
-(`--sleep-preserve-parameter-names`: the update does not rewrite them).
+the record and is not checked itself), except tensors owned by another model
+and those preserved by level 2 sleep (`--sleep-preserve-parameter-names`).
 `finish` checks it before rerunning PWAL, which would otherwise reprocess the
 kept runtime bytes of a parameter the update left out.
 A parameter flagged `fill_on_reload` must also be delivered whole: `begin`
@@ -22,6 +22,7 @@ a tensor shared with another model (draft and target) is zeroed only by its
 owner's `begin`.
 """
 
+import weakref
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
@@ -88,10 +89,6 @@ def direct_reload_refusal(config: VllmConfig) -> str | None:
         # after `begin` the draft's quantized lm_head is a view of the target
         # lm_head's storage: post-load processing would write it there
         return "draft_lm_head_quantization"
-    transfer = config.weight_transfer_config
-    if transfer is not None and transfer.backend == "sharded_rdt":
-        # its replay plan is baked by a layerwise (meta) dry run
-        return "the sharded_rdt weight-transfer backend"
     return None
 
 
@@ -101,7 +98,7 @@ def direct_reload_enabled() -> bool:
         return False
     if envs.VLLM_RELOAD_MODE == "auto":
         config = get_current_vllm_config_or_none()
-        if config is None or config.weight_transfer_config is None:
+        if config is None:
             return False
         reason: str | None
         if config.lora_config is not None:
@@ -187,7 +184,7 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
 
 def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
     """Raise unless the update loaded every parameter cold start loaded, except
-    those level 2 sleep preserves because the update does not rewrite them.
+    tensors owned by another model and those level 2 sleep preserves.
     `load_weights` reports parameter names, whatever checkpoint names fed
     them (fused or per-expert); a tied parameter counts under either name."""
     loaded = model.__dict__.pop("_loaded_params", None)
@@ -199,11 +196,19 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
         return
     preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
     params = dict(model.named_parameters(remove_duplicate=False))
-    delivered = {params.get(n, n) for n in loaded}
+    covered = {params.get(n, n) for n in loaded}
+    # A drafter can adopt the target's embeddings and head after cold start.
+    # Only a checkpoint tensor with a known, different owner is exempt.
+    covered.update(
+        p
+        for p in params.values()
+        if (ckpt := getattr(p, "_ckpt", None)) is not None
+        and ckpt[0] is not model._ckpt_owner
+    )
     missing = sorted(
         n
         for n in required
-        if params.get(n, n) not in delivered
+        if params.get(n, n) not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
     if missing:
@@ -278,8 +283,9 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
         for name, p in model.named_parameters(remove_duplicate=False)
         if hasattr(p, "_ckpt")
     )
-    # reruns skip modules added after cold start (LoRA wrappers)
-    model._ckpt_modules = list(model.named_modules())
+    # reruns skip modules added after cold start (LoRA wrappers); weak, so
+    # those dropped since (a drafter's own embed_tokens) are freed
+    model._ckpt_modules = weakref.WeakValueDictionary(model.named_modules())
 
 
 def _check_params_kept(model: torch.nn.Module) -> None:

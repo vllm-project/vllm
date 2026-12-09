@@ -10,7 +10,7 @@ use futures::future::join_all;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, trace};
 
@@ -18,6 +18,7 @@ use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
+use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
 use crate::metrics::EngineSleepState;
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
@@ -196,6 +197,10 @@ pub struct EngineCoreClientConfig {
     /// `SchedulerStats` nor request lifecycle events, so frontend metrics
     /// derived from them are not exported.
     pub engine_stats_enabled: bool,
+    /// Whether to assign each engine a private KV event address during the
+    /// handshake under [`TransportMode::HandshakeOwner`], so it publishes KV
+    /// events to this frontend.
+    pub assign_kv_event_addresses: bool,
 }
 
 impl EngineCoreClientConfig {
@@ -217,6 +222,7 @@ impl EngineCoreClientConfig {
             model_name: String::new(),
             client_index: 0,
             engine_stats_enabled: true,
+            assign_kv_event_addresses: false,
         }
     }
 
@@ -337,6 +343,9 @@ pub struct EngineCoreClient {
     readiness_task: AbortOnDropHandle<()>,
     coordinator_output_task: Option<AbortOnDropHandle<()>>,
     coordinator_task: Option<AbortOnDropHandle<()>>,
+    /// KV event relays, each started on the ZMQ runtime by its rank's first
+    /// subscriber.
+    kv_event_relays: KvEventRelays,
 }
 
 impl EngineCoreClient {
@@ -387,6 +396,7 @@ impl EngineCoreClient {
                     local_input_address.as_deref(),
                     local_output_address.as_deref(),
                     enable_inproc_coordinator,
+                    config.assign_kv_event_addresses,
                     *ready_timeout,
                 )
                 .await?
@@ -427,6 +437,7 @@ impl EngineCoreClient {
     ) -> Result<Self> {
         validate_lora_capabilities(&connected.engines)?;
         let prompt_block_hasher = prompt_block_hasher(&connected.engines);
+        let kv_event_relays = KvEventRelays::new(&connected.engines);
         let (output_tx, output_rx) = mpsc::channel(64);
         let (abort_tx, abort_rx) = mpsc::unbounded_channel();
         let engines = connected.engines;
@@ -522,6 +533,7 @@ impl EngineCoreClient {
             readiness_task,
             coordinator_output_task,
             coordinator_task,
+            kv_event_relays,
         })
     }
 
@@ -577,6 +589,18 @@ impl EngineCoreClient {
     /// socket.
     pub fn ready_responses(&self) -> Vec<&EngineCoreReadyResponse> {
         self.engines.iter().map(|engine| &engine.ready_response).collect()
+    }
+
+    /// Subscribe to the KV event batches that the engine of a data-parallel
+    /// rank publishes from now on. A subscriber that falls more than 1024
+    /// batches behind skips ahead, leaving a gap in the sequence numbers.
+    pub async fn subscribe_kv_events(
+        &self,
+        data_parallel_rank: u32,
+    ) -> Result<broadcast::Receiver<Arc<SequencedKvEventBatch>>> {
+        (self.kv_event_relays)
+            .subscribe(data_parallel_rank, self.runtime.handle())
+            .await
     }
 
     /// Return the first engine's ready response.
@@ -639,6 +663,18 @@ impl EngineCoreClient {
             .iter()
             .all(|engine| engine.ready_response.effective_attention_block_size == Some(size))
             .then_some(size)
+    }
+
+    /// Return the tokens after each block that its prefix hash also covers, if
+    /// every engine hashes blocks and all report the same value.
+    pub fn num_hash_lookahead_tokens(&self) -> Option<u32> {
+        let tokens = (self.engines.iter())
+            .map(|engine| {
+                Some(engine.ready_response.prefix_hash_config.as_ref()?.num_lookahead_tokens)
+            })
+            .all_equal_value()
+            .ok()??;
+        u32::try_from(tokens).ok()
     }
 
     /// Return the minimum engine-reported `max_model_len` across all engines.
@@ -1195,6 +1231,11 @@ impl EngineCoreClient {
     }
 
     /// Start profiling the engine.
+    ///
+    /// Fails with [`Error::ProfileAlreadyActive`] until [`Self::stop_profile`]
+    /// ends the current session, even after the engine stopped collecting at
+    /// `max_iterations`, and with [`Error::InvalidProfilePrefix`] for a prefix
+    /// that is not a safe file name part.
     pub async fn start_profile(
         &self,
         profile_prefix: Option<&str>,
@@ -1205,6 +1246,9 @@ impl EngineCoreClient {
         let mut active = self.profile_active.lock().await;
         if *active {
             return Err(Error::ProfileAlreadyActive);
+        }
+        if profile_prefix.is_some_and(|prefix| !valid_profile_prefix(prefix)) {
+            return Err(Error::InvalidProfilePrefix);
         }
 
         // A cancelled start may still reach the engine, so only a reported
@@ -1250,6 +1294,7 @@ impl EngineCoreClient {
             readiness_task,
             coordinator_output_task,
             coordinator_task,
+            kv_event_relays,
             ..
         } = self;
 
@@ -1268,6 +1313,7 @@ impl EngineCoreClient {
         ];
         tasks.extend(coordinator_task);
         tasks.extend(coordinator_output_task);
+        tasks.extend(kv_event_relays.into_tasks());
 
         tasks.iter().for_each(|t| t.abort());
         join_all(tasks).await;
@@ -1277,4 +1323,15 @@ impl EngineCoreClient {
         info!("engine-core client shut down");
         Ok(())
     }
+}
+
+/// Whether `prefix` is a safe trace file name prefix, as Python's
+/// `validate_profile_prefix` decides.
+pub(crate) fn valid_profile_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
