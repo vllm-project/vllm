@@ -378,11 +378,8 @@ class MiniCPM5XMLToolParser(ToolParser):
                 ToolCall(id=make_tool_call_id(), type="function", function=call)
                 for call in calls
             ],
-            # Keep the text around the tool calls. The streaming path emits
-            # it and cannot retract it once sent, and `_scan` also puts
-            # rejected tool blocks back here, so dropping it here would
-            # silently lose the model's prose and any block that failed
-            # validation.
+            # Keep the text around the calls: the streaming path emits it,
+            # and `_scan` puts rejected blocks back here.
             content=(stripped or None) if calls else stripped,
         )
 

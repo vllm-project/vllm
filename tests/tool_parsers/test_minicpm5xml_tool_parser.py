@@ -173,9 +173,6 @@ def test_single_call_with_surrounding_text(parser: ToolParser) -> None:
             )
         ],
     )
-    # The text around the tool call is part of the response: the streaming
-    # path emits it and cannot retract it, so the non-streaming path keeps
-    # it as well.
     assert out.content == "Intro before.\n\nOutro after."
 
 
@@ -466,12 +463,8 @@ def test_multiple_calls_interleaved_text(parser: ToolParser) -> None:
 
 
 def test_surrounding_text_matches_streaming(parser: ToolParser) -> None:
-    """Both paths must report the same text for the same model output.
-
-    Streaming sends the text around a tool call to the client as it
-    arrives and cannot retract it, so the non-streaming path has to keep
-    it as well.
-    """
+    """Streaming cannot retract the text around a tool call, so both paths
+    must report it."""
     request = make_request(make_tools_weather())
     text = (
         "Intro before.\n"
@@ -489,11 +482,7 @@ def test_surrounding_text_matches_streaming(parser: ToolParser) -> None:
 
 
 def test_rejected_block_survives_a_valid_call(parser: ToolParser) -> None:
-    """A block that fails validation must stay visible as content.
-
-    The scan puts rejected blocks back into the content, so a valid call
-    next to them must not drop that text.
-    """
+    """A block that fails validation stays visible next to an accepted call."""
     request = make_request(make_tools_weather())
     text = (
         '<function name="get_weather">'
