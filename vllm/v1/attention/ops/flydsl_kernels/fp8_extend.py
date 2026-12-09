@@ -480,17 +480,24 @@ def _launcher(
         # Row sums on one 16x16x128 MFMA per 64 keys: lane l's 32 P bytes are read as
         # column l % 16, k-group l // 16, so the group parity is the column half; A row
         # i keeps (ones) only the groups of parity (i // 4) % 2, which puts column
-        # l % 32's sum in the rows lane l receives.
-        sel_ok = ((lane // 16) % 2) == (((lane % 16) // 4) % 2)
+        # l % 32's sum in the rows lane l receives. The ones are FP4 (e2m1 1.0 = 0x2),
+        # 4 registers instead of 8: an FP8 operand holds lane l's k-group g = l // 16
+        # as k 16 g .. + 15 and 64 + 16 g .. + 15, an FP4 one holds k 32 g .. + 31, so
+        # FP4 registers 0-1 meet even groups and registers 2-3 odd ones.
+        even = (((lane % 16) // 4) % 2) == 0
+        one4 = fx.Int32(0x22222222)
         ones_sel = _to_raw(
             fx.Vector.from_elements(
-                [sel_ok.select(fx.Int32(0x38383838), fx.Int32(0))] * 8, fx.Int32
+                [even.select(one4, fx.Int32(0))] * 2
+                + [even.select(fx.Int32(0), one4)] * 2,
+                fx.Int32,
             )
         )
 
         def mfma16(a, b, acc):
+            # A: FP4 e2m1 (cbsz 4), B: FP8 e4m3
             return fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
-                T.vec(4, T.f32), [a, b, acc, 0, 0, 0, s127, 0, s127]
+                T.vec(4, T.f32), [a, b, acc, 4, 0, 0, s127, 0, s127]
             )
 
         def mfma(a, b, acc, sb=s127):
