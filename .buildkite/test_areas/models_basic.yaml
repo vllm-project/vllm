@@ -527,9 +527,23 @@ steps:
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - tests/models/glm5next/
   - vllm/model_executor/layers/mamba/checkpoint.py
+  - vllm/config/parallel.py
+  - vllm/distributed/parallel_state.py
+  - vllm/engine/arg_utils.py
+  - vllm/model_executor/layers/linear.py
+  - vllm/model_executor/model_loader/weight_utils.py
+  - vllm/model_executor/models/config.py
+  - vllm/v1/attention/ops/pcp.py
+  - vllm/v1/worker/gpu/pcp_manager.py
+  - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+  - vllm/v1/attention/backends/gdn_attn.py
+  - vllm/v1/attention/backends/mla/indexer.py
+  - tests/v1/worker/test_gpu_pcp_manager.py
+  - vllm/v1/worker/utils.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/glm5next
+    - pytest -v -s tests/v1/worker/test_gpu_pcp_manager.py -k mamba_pcp
   mirror:
     amd:
       automatic_shard: true

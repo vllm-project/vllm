@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 from pydantic import Field
 
 from vllm import envs
+from vllm.config import ParallelGroup
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.logger import init_logger
@@ -1350,6 +1351,30 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         """
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
+        parallel_config = vllm_config.parallel_config
+
+        if parallel_config.prefill_context_parallel_size > 1:
+            mamba_tp_size = (
+                parallel_config.tensor_parallel_size
+                * parallel_config.prefill_context_parallel_size
+            )
+            parallel_config.tensor_parallel_group_sizes.setdefault(
+                ParallelGroup.MAMBA, mamba_tp_size
+            )
+            parallel_config.prefill_context_parallel_group_sizes.setdefault(
+                ParallelGroup.MAMBA, 1
+            )
+            mamba_config = parallel_config.for_group(ParallelGroup.MAMBA)
+            if (
+                mamba_config.tensor_parallel_size != mamba_tp_size
+                or mamba_config.prefill_context_parallel_size != 1
+            ):
+                raise ValueError(
+                    f"Mamba parallelism group requires tp.mamba={mamba_tp_size} "
+                    f"and pcp.mamba=1, got "
+                    f"tp.mamba={mamba_config.tensor_parallel_size}, "
+                    f"pcp.mamba={mamba_config.prefill_context_parallel_size}."
+                )
 
         if cache_config.prefix_cache_retention_interval not in (0, None):
             raise ValueError(

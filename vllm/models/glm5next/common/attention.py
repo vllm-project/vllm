@@ -613,6 +613,7 @@ class Glm5NextMLAAttention(nn.Module):
             fuse_qkv_rmsnorm=True,
             shardq_eligible=shardq_eligible,
         )
+        self.mla_attn.mla_attn.supports_sparse_pcp_cudagraph = self.is_v32
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
