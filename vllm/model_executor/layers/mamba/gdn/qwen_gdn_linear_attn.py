@@ -613,6 +613,9 @@ class ChunkGatedDeltaRule(CustomOp):
         vllm_config = get_current_vllm_config()
         backend, active_backend = _resolve_gdn_prefill_backend(vllm_config)
         self.gdn_prefill_backend = active_backend
+        # Whether the prefill kernel writes straight into a passed
+        # core_attn_out rather than copying its own output into it.
+        self.writes_output_in_place = active_backend in ("triton", "aiter_flydsl")
 
         if backend in ("flashinfer", "cutedsl") and active_backend != backend:
             logger.warning_once(
@@ -2684,16 +2687,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 initial_state = gather_initial_states(
                     ssm_state, prefill_state_indices, prefill_has_initial_state
                 )
-                # AITER writes the prefill rows straight into core_attn_out;
-                # they follow the peeled decodes when there are no spec decodes.
+                # Without spec decode the prefill tokens are a contiguous range
+                # of core_attn_out, so the prefill kernel can write them in place.
                 prefill_out = None
                 if (
-                    self.gdn_prefill_backend == "aiter_flydsl"
-                    and spec_sequence_masks is None
+                    spec_sequence_masks is None
+                    and self.chunk_gated_delta_rule.writes_output_in_place
                 ):
-                    prefill_out = core_attn_out[
-                        num_decode_tokens:num_actual_tokens
-                    ].unsqueeze(0)
+                    prefill_out = core_attn_out[num_decode_tokens:num_actual_tokens]
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
