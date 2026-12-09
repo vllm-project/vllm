@@ -408,8 +408,11 @@ class Scheduler(SchedulerInterface):
             if self.num_spec_tokens
             else 0
         )
-        self._spec_decode_step_blocks = sum(
-            cdiv(self._spec_decode_step_tokens, manager.block_size)
+        self._spec_decode_step_slabs = sum(
+            cdiv(
+                cdiv(self._spec_decode_step_tokens, manager.block_size),
+                manager.block_pool.blocks_per_slab,
+            )
             for manager in self.kv_cache_manager.coordinator.single_type_managers
             if not isinstance(manager, MambaManager)
         )
@@ -523,12 +526,12 @@ class Scheduler(SchedulerInterface):
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
-        # Remaining-block reservations of in-flight prefills gate async loads.
+        # Remaining-slab reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
         # they are scheduled; prefill chunks are few and summed on demand.
         self._inflight_prefills: set[Request] = set()
         self._parked_reservations: dict[Request, int] = {}
-        self._parked_reserved_blocks = 0
+        self._parked_reserved_slabs = 0
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -1545,16 +1548,16 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
-                reserved_blocks = 0
+                reserved_slabs = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
-                    # plus its own spec decode step blocks, to avoid deadlock and
+                    # plus its own spec decode step slabs, to avoid deadlock and
                     # predictable preemptions.
-                    reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
-                        + self._spec_decode_step_blocks
+                    reserved_slabs = (
+                        self._inflight_prefill_reserved_slabs()
+                        + self._spec_decode_step_slabs
                     )
 
                 # Replayed tokens are already counted in the adopted hit; a
@@ -1575,7 +1578,7 @@ class Scheduler(SchedulerInterface):
                     ),
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
+                    reserved_slabs=reserved_slabs,
                     has_scheduled_reqs=bool(self.running),
                 )
 
@@ -3926,9 +3929,9 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
-        """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
+    def _inflight_prefill_reserved_slabs(self) -> int:
+        """Num slabs in-flight prefills still need to finish (their reservation)."""
+        return self._parked_reserved_slabs + sum(
             self._remaining_prefill_slabs(req) for req in self._inflight_prefills
         )
 
@@ -3939,13 +3942,13 @@ class Scheduler(SchedulerInterface):
             # HiSparse's depends on free host blocks, so it is summed on demand.
             self._inflight_prefills.add(request)
             return
-        blocks = self._remaining_prefill_slabs(request)
+        slabs = self._remaining_prefill_slabs(request)
         cached = self._parked_reservations.get(request, 0)
-        self._parked_reserved_blocks += blocks - cached
-        self._parked_reservations[request] = blocks
+        self._parked_reserved_slabs += slabs - cached
+        self._parked_reservations[request] = slabs
 
     def _unreserve_parked(self, request: Request) -> None:
-        self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
+        self._parked_reserved_slabs -= self._parked_reservations.pop(request, 0)
 
     def _load_restores_replay_window(self, request: Request) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41

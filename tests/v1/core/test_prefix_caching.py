@@ -1041,7 +1041,7 @@ def test_hisparse_hot_transition_reclaims_pages_before_next_prefill_chunk(
     # Leave headroom in the packed case so admission must credit preallocated Hot.
     reserved = 3 if packed_indexer else 0
     blocks = manager.allocate_slots(
-        request, 2 * HISPARSE_BLOCK_SIZE, reserved_blocks=reserved
+        request, 2 * HISPARSE_BLOCK_SIZE, reserved_slabs=reserved
     )
 
     assert blocks is not None
@@ -1370,7 +1370,7 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     assert second.status == RequestStatus.WAITING
     assert scheduler._remaining_prefill_slabs(first) == 14
     assert manager.block_pool.get_num_free_blocks() == 13
-    assert manager.allocate_slots(first, 2 * block, reserved_blocks=8) is None
+    assert manager.allocate_slots(first, 2 * block, reserved_slabs=8) is None
     assert manager.block_pool.get_num_free_blocks() == 13
     assert manager.allocate_slots(first, 2 * block) is not None
 
@@ -6121,9 +6121,9 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
+@pytest.mark.parametrize(("reserved_slabs", "fits"), [(4, True), (10, False)])
 def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
-    reserved_blocks, fits
+    reserved_slabs, fits
 ):
     """Reservations constrain the current allocation, not the entire prompt."""
     block_size = 16
@@ -6151,7 +6151,7 @@ def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
         request,
         block_size,
         full_sequence_must_fit=True,
-        reserved_blocks=reserved_blocks,
+        reserved_slabs=reserved_slabs,
     )
 
     assert (blocks is not None) is fits

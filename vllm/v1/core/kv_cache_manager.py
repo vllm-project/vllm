@@ -220,10 +220,10 @@ class KVCacheManager:
             None,
         )
 
-        # Watermark: minimum number of KV cache blocks to keep free when
+        # Watermark: minimum number of KV cache slabs to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
-        self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        self.watermark_slabs = int(watermark * kv_cache_config.num_blocks)
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(group.manager_config, group.distinct_specs).value,
@@ -447,7 +447,7 @@ class KVCacheManager:
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_blocks: int = 0,
+        reserved_slabs: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
@@ -475,11 +475,11 @@ class KVCacheManager:
                 free blocks to hold the full sequence, accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
                 requests when chunked prefill would otherwise only check the first chunk
-            reserved_blocks: Number of free blocks that must be left available for
+            reserved_slabs: Number of free slabs that must be left available for
                 other in-flight sequences to complete. The actual allocation is only
-                made if it fits within (free blocks - reserved_blocks). Used to gate
+                made if it fits within (free slabs - reserved_slabs). Used to gate
                 async KV-connector loads so their initial allocation cannot consume
-                blocks an already in-flight (prefilling) sequence is relying on.
+                slabs an already in-flight (prefilling) sequence is relying on.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
@@ -574,14 +574,14 @@ class KVCacheManager:
             self.max_model_len,
         )
 
-        watermark_blocks = 0
+        watermark_slabs = 0
         # The watermark is applied to waiting/preempted requests only, and only
         # when there's at least one request already scheduled.
         if has_scheduled_reqs and request.status in (
             RequestStatus.WAITING,
             RequestStatus.PREEMPTED,
         ):
-            watermark_blocks = self.watermark_blocks
+            watermark_slabs = self.watermark_slabs
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
@@ -617,14 +617,14 @@ class KVCacheManager:
                 num_encoder_tokens=num_encoder_tokens,
                 delay_cache_blocks=delay_cache_blocks,
             )
-            if required_slabs + watermark_blocks > self.slab_pool.get_num_free_slabs():
+            if required_slabs + watermark_slabs > self.slab_pool.get_num_free_slabs():
                 return None
 
         selections = self.coordinator.select_blocks(
             request,
             new_computed_block_list,
-            watermark_blocks,
-            reserved_blocks,
+            watermark_slabs,
+            reserved_slabs,
             total_computed_tokens=num_local_computed_tokens
             + num_external_computed_tokens,
             num_local_computed_tokens=num_local_computed_tokens,
