@@ -2,14 +2,16 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry};
 
 use super::MmModality;
+use super::providers::{MultimodalProviderFactory, ProviderSelection};
 
 /// Model-specific multimodal facts: processor specs consulted before the
-/// `llm-multimodal` registry, model type aliases, and default item limits.
+/// `llm-multimodal` registry, model type aliases, default item limits, and
+/// the processor providers `--mm-processor-provider` selects from.
 #[derive(Clone, Default)]
 pub struct MultimodalRegistry {
     /// Consulted before the `llm-multimodal` registry, first match in
@@ -20,6 +22,8 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Processor providers other than the built-in SMG one, by name.
+    providers: HashMap<String, Arc<dyn MultimodalProviderFactory>>,
 }
 
 impl MultimodalRegistry {
@@ -53,6 +57,36 @@ impl MultimodalRegistry {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
         self
+    }
+
+    /// Make the processor provider `factory` selectable as `name`. A later
+    /// registration under the same name replaces it.
+    pub fn register_provider(
+        &mut self,
+        name: &str,
+        factory: Arc<dyn MultimodalProviderFactory>,
+    ) -> &mut Self {
+        assert_ne!(
+            name,
+            ProviderSelection::SMG,
+            "`smg` is the built-in provider"
+        );
+        self.providers.insert(name.to_string(), factory);
+        self
+    }
+
+    /// The factory registered as `name`.
+    pub(crate) fn provider(&self, name: &str) -> Option<&Arc<dyn MultimodalProviderFactory>> {
+        self.providers.get(name)
+    }
+
+    /// Every selectable provider name, sorted, the built-in one included.
+    pub(crate) fn provider_names(&self) -> Vec<&str> {
+        let mut names: Vec<_> = (self.providers.keys().map(String::as_str))
+            .chain([ProviderSelection::SMG])
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// Resolve the model processor spec for one loaded model: a registered
