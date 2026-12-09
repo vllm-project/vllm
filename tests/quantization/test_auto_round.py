@@ -14,7 +14,20 @@ from typing import Any, cast
 import pytest
 import torch
 
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
+    MoEActivation,
+)
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+    ExpertMapManager,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -26,6 +39,7 @@ from vllm.model_executor.layers.quantization.inc.schemes import (
     INCMxfp4Scheme,
     INCMxfp8Scheme,
     INCWna16Scheme,
+    inc_w4a8_moe,
     inc_wna16_moe,
     resolve_scheme,
 )
@@ -47,6 +61,7 @@ from vllm.model_executor.layers.quantization.inc.schemes.inc_wna16_linear import
     INCXPULinearMethod,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 
@@ -202,6 +217,232 @@ def make_layer_config(**overrides) -> INCLayerConfig:
     }
     kwargs.update(overrides)
     return INCLayerConfig(**kwargs)
+
+
+def make_xpu_wna16_moe_layer(
+    intermediate_size: int = 768, *, hidden_size: int = 2048
+) -> torch.nn.Module:
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+
+    parallel = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=1,
+        ep_size=1,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=False,
+        all2all_backend="naive",
+        enable_eplb=False,
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = FusedMoEConfig(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=4,
+        num_logical_experts=4,
+        activation=MoEActivation.SILU,
+        device=torch.device("xpu:0"),
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=parallel,
+        in_dtype=torch.bfloat16,
+    )
+    return layer
+
+
+@pytest.fixture
+def ark_moe_backend(monkeypatch):
+    ark = SimpleNamespace(
+        MoeSymmetricGemm=object,
+        moe_w4a8_prepack=object(),
+        moe_gemm_w4a8=object(),
+        moe_gemm_decode=object(),
+    )
+    ark.xpu_lib = ark
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(_ARK_STATE, lambda: (True, None, ark, object()))
+    return ark
+
+
+@pytest.fixture
+def require_ark_moe():
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_ark_ops import (
+        get_ark_state,
+    )
+
+    if not current_platform.is_xpu():
+        pytest.skip("ARK W4A8 MoE requires XPU")
+    available, error, ark, _ = get_ark_state()
+    if not inc_w4a8_moe.has_ark_w4a8_moe_kernel(available, ark):
+        pytest.skip(f"ARK W4A8 MoE kernels are unavailable: {error}")
+
+
+def make_real_ark_moe_layer(
+    *, config_clamp_limit: float | None = None, **layer_kwargs
+) -> RoutedExperts:
+    parallel = FusedMoEParallelConfig.make_no_parallel()
+    moe = FusedMoEConfig(
+        num_experts=8,
+        experts_per_token=8,
+        hidden_dim=128,
+        intermediate_size=128,
+        num_local_experts=8,
+        num_logical_experts=8,
+        activation=MoEActivation.SILU,
+        device=torch.device("xpu:0"),
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=parallel,
+        in_dtype=torch.bfloat16,
+        swiglu_alpha=1.5,
+        swiglu_beta=0.5,
+        swiglu_limit=config_clamp_limit,
+        activation_situ_beta=1.702,
+        activation_situ_linear_beta=1.0,
+    )
+    expert_map = ExpertMapManager(
+        max_num_batched_tokens=128,
+        top_k=8,
+        global_num_experts=8,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=parallel,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    with set_current_vllm_config(VllmConfig()), torch.device("xpu:0"):
+        return RoutedExperts(
+            "model.layers.0.mlp.experts",
+            torch.bfloat16,
+            moe,
+            make_config(group_size=32),
+            expert_map,
+            **layer_kwargs,
+        )
+
+
+def load_ark_moe_test_weights(layer: RoutedExperts, value: int) -> None:
+    for name in ("w13_qweight", "w2_qweight", "w13_scales", "w2_scales"):
+        layer.get_parameter(name).fill_(0.03125 if name.endswith("scales") else value)
+
+
+def make_ark_triton_metadata(num_rows):
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+
+    return TritonAttentionMetadata(
+        num_actual_tokens=num_rows,
+        max_query_len=1,
+        query_start_loc=torch.arange(num_rows + 1, dtype=torch.int32),
+        max_seq_len=1,
+        seq_lens=torch.ones(num_rows, dtype=torch.int32),
+        block_table=torch.empty(0),
+        slot_mapping=torch.empty(0),
+        seq_threshold_3D=0,
+        num_par_softmax_segments=1,
+        softmax_segm_output=torch.empty(0),
+        softmax_segm_max=torch.empty(0),
+        softmax_segm_expsum=torch.empty(0),
+        causal=True,
+    )
+
+
+@pytest.mark.parametrize("num_rows, use_w4a8", [(16, False), (17, True)])
+def test_ark_moe_triton_workload_fallback(num_rows, use_w4a8):
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={"attn": make_ark_triton_metadata(num_rows)},
+        slot_mapping={},
+    )
+    with override_forward_context(context):
+        assert inc_w4a8_moe._moe_phase_rows(num_rows, 8) == ((0, num_rows, use_w4a8),)
+
+
+def apply_ark_moe_batch(layer: RoutedExperts, rows) -> torch.Tensor:
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={"attn": make_ark_triton_metadata(rows.shape[0])},
+        slot_mapping={},
+    )
+    ids = torch.arange(8, device=rows.device, dtype=torch.int32).repeat(
+        rows.shape[0], 1
+    )
+    weights = torch.full((rows.shape[0], 8), 0.125, device=rows.device)
+    with override_forward_context(context):
+        return layer.quant_method.apply(layer, rows, weights, ids, None, None)
+
+
+@pytest.mark.usefixtures("require_ark_moe")
+@torch.no_grad()
+def test_ark_moe_real_triton_dispatch(monkeypatch) -> None:
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+    layer = make_real_ark_moe_layer()
+    method = layer.quant_method
+    assert isinstance(method, inc_w4a8_moe.INCARKW4A8MoEMethod)
+    load_ark_moe_test_weights(layer, 0x99)
+    method.process_weights_after_loading(layer)
+    finalize_model_weights(layer)
+    assert method.w13_moe_w4a8_prepacked is not None
+    assert method.w2_moe_w4a8_prepacked is not None
+    rows = torch.full((17, 128), 0.0625, device="xpu", dtype=torch.bfloat16)
+    decode = apply_ark_moe_batch(layer, rows[:16])
+    prefill = apply_ark_moe_batch(layer, rows)
+    torch.testing.assert_close(prefill[:16].cpu(), decode.cpu(), rtol=0.05, atol=1e-4)
+
+
+@pytest.mark.usefixtures("require_ark_moe")
+@pytest.mark.parametrize("checkpoint", [True, False], ids=["checkpoint", "kernel"])
+@torch.no_grad()
+def test_ark_moe_real_pack_reload_before_graph_replay(monkeypatch, checkpoint) -> None:
+    if not current_platform.support_static_graph_mode():
+        pytest.skip("XPU graph support is unavailable")
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+    layer = make_real_ark_moe_layer()
+    method = layer.quant_method
+    assert isinstance(method, inc_w4a8_moe.INCARKW4A8MoEMethod)
+    load_ark_moe_test_weights(layer, 0x99)
+    method.process_weights_after_loading(layer)
+    finalize_model_weights(layer)
+    packs = (method.w13_moe_w4a8_prepacked, method.w2_moe_w4a8_prepacked)
+    assert all(pack is not None for pack in packs)
+    pointers = tuple(tensor.data_ptr() for pack in packs if pack for tensor in pack[:2])
+    rows = torch.full((17, 128), 0.0625, device="xpu", dtype=torch.bfloat16)
+    ids = torch.arange(8, device="xpu", dtype=torch.int32).repeat(17, 1)
+    weights = torch.full((17, 8), 0.125, device="xpu")
+    before = method.apply(layer, rows, weights, ids, None, None).clone()
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        captured = method.apply(layer, rows, weights, ids, None, None)
+    graph.replay()
+    torch.testing.assert_close(captured, before)
+
+    load_ark_moe_test_weights(layer, 0xAA if checkpoint else 0x22)
+    if checkpoint:
+        method.process_weights_after_loading(layer)
+    finalize_model_weights(layer)
+    packs = (method.w13_moe_w4a8_prepacked, method.w2_moe_w4a8_prepacked)
+    refreshed_pointers = tuple(
+        tensor.data_ptr() for pack in packs if pack for tensor in pack[:2]
+    )
+    assert refreshed_pointers == pointers
+    graph.replay()
+    after = captured.clone()
+    assert torch.all(after > before)
+    eager = method.apply(layer, rows, weights, ids, None, None)
+    torch.testing.assert_close(after, eager)
 
 
 def make_block_fp8_raw_config(**overrides) -> dict[str, object]:
@@ -1360,6 +1601,73 @@ def test_wna16_xpu_moe_prefers_ark_when_moe_kernel_available(monkeypatch) -> Non
     assert captured["moe_config"] is layer.moe_config
 
 
+@pytest.mark.parametrize(
+    "backend, w4a8_available, intermediate_size, expected_method",
+    [
+        ("ark", True, 768, inc_w4a8_moe.INCARKW4A8MoEMethod),
+        ("ark", False, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
+        ("ark", True, 800, inc_wna16_moe.INCARKWNA16MoEMethod),
+        ("auto", True, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
+    ],
+    ids=[
+        "ark-mixed-w4a8",
+        "ark-missing-w4a8",
+        "ark-unsupported-shape",
+        "auto-wna16",
+    ],
+)
+def test_wna16_xpu_moe_ark_backend_selection(
+    monkeypatch,
+    ark_moe_backend,
+    backend,
+    w4a8_available,
+    intermediate_size,
+    expected_method,
+) -> None:
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExpertsWNA16
+
+    monkeypatch.setenv(_BACKEND_ENV, backend)
+    if not w4a8_available:
+        monkeypatch.delattr(ark_moe_backend, "moe_gemm_w4a8")
+    layer = make_xpu_wna16_moe_layer(intermediate_size)
+
+    method = INCWna16Scheme().get_moe_method(
+        make_config(),
+        layer,
+        "model.layers.0.mlp",
+        make_layer_config(group_size=32),
+    )
+
+    assert type(method) is expected_method
+    assert method.experts_cls is XPUExpertsWNA16
+    assert method.quant_config.weight_bits == 4
+    assert method.quant_config.group_size == 32
+    assert method.moe is layer.moe_config
+
+
+def test_wna16_xpu_moe_ark_backend_falls_back_with_cpu_offload(
+    monkeypatch, ark_moe_backend
+) -> None:
+    from vllm.model_executor.offloader.base import get_offloader, set_offloader
+    from vllm.model_executor.offloader.uva import UVAOffloader
+
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+    layer = make_xpu_wna16_moe_layer(768)
+    previous_offloader = get_offloader()
+    set_offloader(UVAOffloader(cpu_offload_max_bytes=1024**3))
+    try:
+        method = INCWna16Scheme().get_moe_method(
+            make_config(),
+            layer,
+            "model.layers.0.mlp",
+            make_layer_config(group_size=32),
+        )
+    finally:
+        set_offloader(previous_offloader)
+
+    assert type(method) is inc_wna16_moe.INCARKWNA16MoEMethod
+
+
 def test_wna16_xpu_moe_falls_back_when_ark_lacks_moe_kernel(monkeypatch) -> None:
     expected_method = object()
 
@@ -1422,30 +1730,21 @@ def test_wna16_xpu_moe_ark_backend_requested_but_unavailable_raises(
         )
 
 
-def test_wna16_xpu_moe_w4a16_backend_overrides_available_ark(monkeypatch) -> None:
-    expected_method = object()
+@pytest.mark.parametrize("backend", ["w4a16", "w4a8"])
+@pytest.mark.parametrize("intermediate_size", [768, 800])
+def test_wna16_xpu_moe_onednn_backends_skip_ark(
+    monkeypatch, backend, intermediate_size
+) -> None:
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExpertsWNA16
 
-    class DummyMoeConfig:
-        pass
-
-    class DummyMoEScheme:
-        def __init__(self, layer_config) -> None:
-            self.layer_config = layer_config
-
-        def get_method(self, layer):
-            return expected_method
-
-    monkeypatch.setenv(_BACKEND_ENV, "w4a16")
+    layer = make_xpu_wna16_moe_layer(intermediate_size)
+    monkeypatch.setenv(_BACKEND_ENV, backend)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
     monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     monkeypatch.setattr(
-        inc_wna16_moe,
-        "INCWNA16MoEScheme",
-        DummyMoEScheme,
+        _ARK_STATE,
+        lambda: pytest.fail(f"{backend} MoE backend override must not query ARK"),
     )
-
-    layer = object.__new__(RoutedExperts)
-    layer.moe_config = DummyMoeConfig()
 
     method = INCWna16Scheme().get_moe_method(
         make_config(),
@@ -1454,7 +1753,68 @@ def test_wna16_xpu_moe_w4a16_backend_overrides_available_ark(monkeypatch) -> Non
         make_layer_config(group_size=32),
     )
 
-    assert method is expected_method
+    assert method.experts_cls is XPUExpertsWNA16
+    assert method.quant_config.weight_bits == 4
+    assert method.quant_config.group_size == 32
+    assert method.moe is layer.moe_config
+    assert method.moe.intermediate_size_per_partition == intermediate_size
+
+
+@pytest.mark.parametrize(
+    "backend, method_cls",
+    [
+        ("auto", inc_wna16_moe.INCARKWNA16MoEMethod),
+        ("ark", inc_w4a8_moe.INCARKW4A8MoEMethod),
+    ],
+    ids=["wna16", "w4a8"],
+)
+@pytest.mark.parametrize("layer_overrides", [False, True])
+@pytest.mark.usefixtures("require_ark_moe")
+@torch.no_grad()
+def test_wna16_xpu_moe_weight_loading_preserves_activation_config(
+    monkeypatch, backend, method_cls, layer_overrides: bool
+) -> None:
+    monkeypatch.setenv(_BACKEND_ENV, backend)
+    overrides = (
+        {"swiglu_alpha": 2.0, "swiglu_beta": 1.0, "swiglu_limit": 3.0}
+        if layer_overrides
+        else {}
+    )
+    layer = make_real_ark_moe_layer(config_clamp_limit=7.0, **overrides)
+    method = layer.quant_method
+    assert isinstance(method, inc_wna16_moe.INCARKWNA16MoEMethod)
+    assert type(method) is method_cls
+    load_ark_moe_test_weights(layer, 0x99)
+    method.process_weights_after_loading(layer)
+    for qweight in (layer.w13_qweight, layer.w2_qweight):
+        assert torch.all(qweight.cpu() == 0x11)
+
+    assert method.activation_config == ApplyMoEActivationConfig(
+        alpha=2.0 if layer_overrides else 1.5,
+        beta=1.0 if layer_overrides else 0.5,
+        clamp_limit=3.0 if layer_overrides else 7.0,
+        activation_situ_beta=1.702,
+        activation_situ_linear_beta=1.0,
+    )
+
+
+def test_wna16_xpu_moe_ark_backend_requires_supported_kernel(
+    monkeypatch, ark_moe_backend
+) -> None:
+    monkeypatch.delattr(ark_moe_backend, "MoeSymmetricGemm")
+    ark_moe_backend.xpu_lib = SimpleNamespace(
+        moe_w4a8_prepack=ark_moe_backend.moe_w4a8_prepack
+    )
+    layer = make_xpu_wna16_moe_layer()
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+
+    with pytest.raises(NotImplementedError, match="ARK MoE kernels are unavailable"):
+        INCWna16Scheme().get_moe_method(
+            make_config(),
+            layer,
+            "model.layers.0.mlp",
+            make_layer_config(group_size=32),
+        )
 
 
 def test_inc_resolve_scheme_selects_mxfp8() -> None:
@@ -2855,3 +3215,46 @@ def test_e2e_selects_w4a8_for_every_linear(vllm_runner, monkeypatch) -> None:
             assert all(i % 8 == 0 and o % 8 == 0 for i, o in shapes), shapes
 
         vllm_model.apply_model(check_model)
+
+
+@pytest.mark.usefixtures("require_ark_moe")
+@pytest.mark.parametrize(
+    "sleep_mode, method_cls",
+    [
+        (False, inc_w4a8_moe.INCARKW4A8MoEMethod),
+        (True, inc_wna16_moe.INCARKWNA16MoEMethod),
+    ],
+    ids=["mixed", "sleep-mode-w4a16"],
+)
+def test_e2e_ark_moe_generation(
+    vllm_runner, monkeypatch, sleep_mode: bool, method_cls
+) -> None:
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    if sleep_mode:
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+    def check_model(model):
+        methods = [
+            module.quant_method
+            for module in model.modules()
+            if isinstance(module, RoutedExperts)
+        ]
+        assert methods
+        assert all(type(method) is method_cls for method in methods)
+
+    with vllm_runner(
+        "INCModel/Qwen3-30B-A3B-12L-W4A16-test",
+        dtype="bfloat16",
+        max_model_len=512,
+        enforce_eager=True,
+        attention_backend="TRITON_ATTN",
+        gpu_memory_utilization=0.6,
+        enable_sleep_mode=sleep_mode,
+    ) as vllm_model:
+        vllm_model.apply_model(check_model)
+        output = vllm_model.generate_greedy(["The capital of France is"], max_tokens=8)
+
+    token_ids, text = output[0]
+    assert len(token_ids) > 1
+    assert text.strip()
