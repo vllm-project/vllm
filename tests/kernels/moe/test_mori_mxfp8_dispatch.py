@@ -199,7 +199,7 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     monkeypatch.setattr(
         mxfp4_quant,
         "select_deepseek_v4_mxfp4_moe_backend",
-        lambda moe: (
+        lambda moe, activation_key: (
             (mxfp4_oracle.Mxfp4MoeBackend.AITER_MXFP4_BF16, AiterMxfp4Experts)
             if moe.use_mxfp4_w4a4_dsv4
             else (

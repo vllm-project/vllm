@@ -185,7 +185,9 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         backend_key = (
             kMxfp4Dynamic
             if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
-            else _backend_activation_key(self.mxfp4_backend)
+            else _backend_activation_key(
+                self.mxfp4_backend, self.experts_cls, self.activation_quant_key
+            )
         )
         if (
             self.activation_quant_key != kMxfp4Dynamic
@@ -211,7 +213,10 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             moe_parallel_config=moe_parallel_config,
         )
         return mxfp4_round_up_hidden_size_and_intermediate_size(
-            self.mxfp4_backend, hidden_size, intermediate_size_per_partition
+            self.mxfp4_backend,
+            hidden_size,
+            intermediate_size_per_partition,
+            experts_cls=self.experts_cls,
         )
 
     def create_weights(
@@ -331,6 +336,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
             layer=layer,
             moe_config=self.moe,
             activation_key=self.activation_quant_key,
+            experts_cls=self.experts_cls,
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
