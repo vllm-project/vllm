@@ -807,19 +807,19 @@ void hisparse_resolve_residency(
     torch::stable::Tensor& device_global_indices,
     torch::stable::Tensor& lru_slots,
     std::optional<torch::stable::Tensor> const& request_state_indices,
-    int64_t region_stride, int64_t max_union_rows,
+    int64_t hot_buffer_stride, int64_t max_union_rows,
     std::optional<torch::stable::Tensor> const& stats,
     std::optional<torch::stable::Tensor> const& attention_indices,
     int64_t attention_block_stride,
     std::optional<torch::stable::Tensor> const& request_ids,
-    std::optional<torch::stable::Tensor> const& source_block_table,
-    int64_t source_block_size,
+    std::optional<torch::stable::Tensor> const& host_block_table,
+    int64_t host_block_size,
     std::optional<torch::stable::Tensor> const& valid_counts,
     std::optional<torch::stable::Tensor> const& swap_host_physical_rows,
     std::optional<torch::stable::Tensor> const& swap_device_physical_rows,
     std::optional<torch::stable::Tensor> const& swap_counts,
-    std::optional<torch::stable::Tensor> const& resident_block_table,
-    int64_t resident_block_size,
+    std::optional<torch::stable::Tensor> const& device_block_table,
+    int64_t device_block_size,
     std::optional<torch::stable::Tensor> const& num_valid_rows);
 
 void hisparse_invalidate_written_slots(
@@ -827,7 +827,7 @@ void hisparse_invalidate_written_slots(
     torch::stable::Tensor const& request_state_indices,
     torch::stable::Tensor const& req_id_per_token,
     torch::stable::Tensor const& written_slots, int64_t num_state_rows,
-    int64_t region_stride);
+    int64_t hot_buffer_stride);
 
 void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
                           torch::stable::Tensor& hot_cache,

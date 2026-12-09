@@ -421,7 +421,8 @@ class OffloadingManager(ABC):
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
-        The caller commits only keys `lookup` reported HIT.
+        Keys may still be HIT_PENDING; the caller loads them only once all
+        are readable.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
