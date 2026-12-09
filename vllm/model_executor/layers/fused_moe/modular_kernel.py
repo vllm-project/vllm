@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, final
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -50,8 +49,6 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     pass
-
-logger = init_logger(__name__)
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -164,6 +161,8 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    expert_input_alignment: int | None = None
+    """Alignment of input rows already grouped by expert, including padding."""
 
     @staticmethod
     def make_from_list(

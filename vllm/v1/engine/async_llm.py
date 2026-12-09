@@ -59,6 +59,7 @@ from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
     EngineHealthState,
+    KVCacheGroupMetadata,
     PauseMode,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -425,6 +426,9 @@ class AsyncLLM(EngineClient):
             self._supported_tasks = await self.engine_core.get_supported_tasks_async()
 
         return self._supported_tasks
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self.engine_core.get_kv_cache_group_metadata()
 
     async def add_request(
         self,
@@ -939,6 +943,8 @@ class AsyncLLM(EngineClient):
                             outputs.timestamp,
                             iteration_stats,
                             weight_version=outputs.weight_version,
+                            packed_logprobs=outputs.packed_logprobs,
+                            first_output_idx=start,
                         )
                         # NOTE: RequestOutputs are pushed to their queues.
                         assert not processed_outputs.request_outputs

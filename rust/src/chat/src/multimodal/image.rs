@@ -6,12 +6,16 @@
 
 use std::sync::Arc;
 
-use llm_multimodal::{ImageFrame, Modality, PreprocessedEncoderInputs, VisionPreprocessingContext};
+use llm_multimodal::{
+    ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, Modality, PreprocessedEncoderInputs,
+    VisionPreprocessingContext,
+};
 
 use super::tensor::TensorEncoding;
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, VisionModalitySupport,
+    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, RawMediaInput,
+    VisionModalitySupport,
 };
 use crate::error::{Result, multimodal};
 
@@ -19,8 +23,8 @@ use crate::error::{Result, multimodal};
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
 
 impl MultimodalModelInfo {
-    /// Preprocess all fetched image frames as one batch and build per-item
-    /// features.
+    /// Decode and preprocess fetched image inputs as one batch, skipping
+    /// decode and preprocessing on SHM cache hits.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -29,8 +33,7 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_images(
         &self,
-        frames: Vec<Arc<ImageFrame>>,
-        uuids: Vec<Option<String>>,
+        sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
         encoding: TensorEncoding,
         preprocessing_context: VisionPreprocessingContext,
         mm_cache: Option<&MmProcessorCache>,
@@ -40,20 +43,47 @@ impl MultimodalModelInfo {
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
 
-        let sources = super::keyed_sources(frames, uuids, |media| &media.hash);
         self.prepare_media(
             Modality::Image,
             &support.placeholder,
             sources,
             mm_cache,
             async |misses| {
-                let (frames, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let frames = futures::future::try_join_all(
+                    inputs
+                        .into_iter()
+                        .zip(&hashes)
+                        .map(|(input, key)| self.decode_image_input(input, key)),
+                )
+                .await?;
                 let preprocessed =
                     self.preprocess_images(support, &frames, preprocessing_context).await?;
                 support.spec.build_batch(&self.context, preprocessed, hashes, encoding)
             },
         )
         .await
+    }
+
+    pub(super) async fn decode_image_input(
+        &self,
+        input: RawMediaInput<ImageSource, ImageFetchConfig>,
+        key: &str,
+    ) -> Result<Arc<ImageFrame>> {
+        let (raw, cfg) = input
+            .resolve_bytes(Modality::Image, |s| {
+                self.media_connector.fetch_image_bytes(s)
+            })
+            .await?;
+        let frame = MediaConnector::decode_image(
+            raw.bytes,
+            cfg.detail,
+            cfg.max_long_side_pixel,
+            cfg.transparency,
+            raw.source,
+        )?;
+        debug_assert!(key.strip_prefix("content:").is_none_or(|h| frame.hash == h));
+        Ok(frame)
     }
 
     /// Preprocess fetched image frames with the model's resolved vision
@@ -106,24 +136,39 @@ mod tests {
 
     #[tokio::test]
     async fn engine_capability_selects_raw_u8_or_float_images() {
+        let prepare_one = async |info: &MultimodalModelInfo, encoding: TensorEncoding| {
+            let support = info.image.as_ref().unwrap();
+            let preprocessed = info
+                .preprocess_images(
+                    support,
+                    &[solid_frame([255, 128, 7])],
+                    VisionPreprocessingContext::default(),
+                )
+                .await
+                .unwrap();
+            let (_, mut items) = support
+                .spec
+                .build_batch(
+                    &info.context,
+                    preprocessed,
+                    vec!["content:image".to_string()],
+                    encoding,
+                )
+                .unwrap();
+            items.pop().unwrap()
+        };
+
         let glm = glm53_flash_info(Default::default());
         glm.validate_mm_device_do_normalize().unwrap();
-        let prepared = glm
-            .prepare_images(
-                vec![solid_frame([255, 128, 7])],
-                vec![None],
-                TensorEncoding {
-                    float_dtype: ModelDtype::Float32,
-                    device_do_normalize: true,
-                },
-                VisionPreprocessingContext::default(),
-                None,
-            )
-            .await
-            .unwrap();
-        let Some(MmKwargValue::Tensor(primary)) =
-            prepared.items[0].data[IMAGE_PRIMARY_KEY].data.as_ref()
-        else {
+        let item = prepare_one(
+            &glm,
+            TensorEncoding {
+                float_dtype: ModelDtype::Float32,
+                device_do_normalize: true,
+            },
+        )
+        .await;
+        let Some(MmKwargValue::Tensor(primary)) = item.data[IMAGE_PRIMARY_KEY].data.as_ref() else {
             panic!("GLM image primary input should be a tensor");
         };
         assert_eq!(primary.dtype, TensorDtype::U8);
@@ -140,19 +185,8 @@ mod tests {
         );
 
         let qwen = qwen3_vl_info();
-        let prepared = qwen
-            .prepare_images(
-                vec![solid_frame([255, 128, 7])],
-                vec![None],
-                TensorEncoding::float(ModelDtype::Float32),
-                VisionPreprocessingContext::default(),
-                None,
-            )
-            .await
-            .unwrap();
-        let Some(MmKwargValue::Tensor(primary)) =
-            prepared.items[0].data[IMAGE_PRIMARY_KEY].data.as_ref()
-        else {
+        let item = prepare_one(&qwen, TensorEncoding::float(ModelDtype::Float32)).await;
+        let Some(MmKwargValue::Tensor(primary)) = item.data[IMAGE_PRIMARY_KEY].data.as_ref() else {
             panic!("Qwen image primary input should be a tensor");
         };
         assert_eq!(primary.dtype, TensorDtype::F32);
