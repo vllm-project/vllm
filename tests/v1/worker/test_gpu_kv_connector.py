@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
 )
+from vllm.utils import network_utils
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -168,6 +169,12 @@ class _WorkerMeta(KVConnectorWorkerMetadata):
 _ENGINE_ID = b"engine-core"
 
 
+def _backend(connector: ActiveKVConnector) -> Mock:
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    return backend
+
+
 def _worker_end(
     monkeypatch: pytest.MonkeyPatch,
     *results: KVConnectorTransferResults,
@@ -176,10 +183,10 @@ def _worker_end(
 ) -> tuple[ActiveKVConnector, str]:
     """A connector whose transfer checks return `results`, then nothing, with
     its end of the channel open."""
+    # A report that goes missing fails the test instead of stalling it.
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "10")
     connector = _make_connector(monkeypatch, [], polls, parallel_config)
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
-    backend.get_transfer_results.side_effect = [
+    _backend(connector).get_transfer_results.side_effect = [
         *results,
         *(KVConnectorTransferResults() for _ in range(8)),
     ]
@@ -209,15 +216,26 @@ def _empty_output():
     return output
 
 
+def _sync_load_step(connector: ActiveKVConnector, block_id: int) -> KVConnectorOutput:
+    """Run a step whose sync loads fail to load `block_id`."""
+    backend = _backend(connector)
+    connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
+    backend.get_block_ids_with_load_errors.return_value = {block_id}
+    kv_output = connector.post_forward(set())
+    backend.get_block_ids_with_load_errors.return_value = set()
+    assert kv_output is not None
+    return kv_output
+
+
 def test_polling_only_while_loads_pending(monkeypatch: pytest.MonkeyPatch):
-    connector, _ = _connector_with_channel(monkeypatch)
+    connector, _ = _worker_end(monkeypatch)
     assert connector.next_poll_time() is None
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.next_poll_time() is not None
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=False))
     assert connector.next_poll_time() is None
 
-    connector, _ = _connector_with_channel(monkeypatch, polls=False)
+    connector, _ = _worker_end(monkeypatch, polls=False)
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.next_poll_time() is None
 
@@ -271,16 +289,9 @@ def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
     stranger.connect(address)
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
 
-    sending = threading.Event()
     channels: list[KVConnectorChannelReceiver] = []
-
-    def connect_engine_core():
-        sending.wait()
-        channels.append(_engine_end(address))
-
-    thread = threading.Thread(target=connect_engine_core)
+    thread = threading.Thread(target=lambda: channels.append(_engine_end(address)))
     thread.start()
-    sending.set()
     connector.poll()
     thread.join()
 
@@ -293,10 +304,7 @@ def test_reports_reach_only_the_engine_core(monkeypatch: pytest.MonkeyPatch):
 def test_reports_reach_the_engine_core_over_ipv6(monkeypatch: pytest.MonkeyPatch):
     """Across nodes, workers bind their ends on VLLM_HOST_IP, which may be an
     IPv6 address."""
-    try:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
-            s.bind(("::1", 0))
-    except OSError:
+    if not network_utils.test_loopback_bind("::1", socket.AF_INET6):
         pytest.skip("IPv6 loopback is not available")
     monkeypatch.setenv("VLLM_HOST_IP", "::1")
     connector, address = _worker_end(
@@ -338,8 +346,7 @@ def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch
         KVConnectorTransferResults(),
         KVConnectorTransferResults(finished_recving={"a"}),
     )
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
+    backend = _backend(connector)
     backend.build_connector_worker_meta.side_effect = [
         _WorkerMeta("step"),
         _WorkerMeta("poll"),
@@ -362,8 +369,7 @@ def test_failures_stay_with_completions(monkeypatch: pytest.MonkeyPatch):
         monkeypatch,
         KVConnectorTransferResults(finished_recving={"a"}, failed_recving={"a"}),
     )
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
+    backend = _backend(connector)
     backend.get_block_ids_with_load_errors.return_value = {7}
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     connector.poll()
@@ -385,8 +391,7 @@ def test_step_output_names_the_report_it_goes_with(
     """The results of a step's sync loads, and all results of a connector that
     does not poll, are applied with that step's output."""
     connector, channel = _connector_with_channel(monkeypatch, polls=polls)
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
+    backend = _backend(connector)
     backend.get_block_ids_with_load_errors.return_value = {7}
     connector.pre_forward(
         _scheduler_output(has_sync_kv_loads, has_pending_kv_transfers=True)
@@ -415,17 +420,8 @@ def test_consecutive_sync_load_steps_name_their_own_reports(
     """With async scheduling, later steps report before an earlier step's output
     is processed; each step's output names the report of its own sync loads."""
     connector, channel = _connector_with_channel(monkeypatch)
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
-    fences = []
-    for block_id in (1, 2):
-        connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
-        backend.get_block_ids_with_load_errors.return_value = {block_id}
-        kv_output = connector.post_forward(set())
-        assert kv_output is not None
-        fences.append(kv_output.kv_report_fence)
-    backend.get_block_ids_with_load_errors.return_value = set()
-    backend.get_transfer_results.side_effect = [
+    fences = [_sync_load_step(connector, i).kv_report_fence for i in (1, 2)]
+    _backend(connector).get_transfer_results.side_effect = [
         KVConnectorTransferResults(finished_recving={"async"})
     ]
     connector.poll()
@@ -442,12 +438,7 @@ def test_next_output_names_a_lost_outputs_report(monkeypatch: pytest.MonkeyPatch
     still names that step's step-bound report, so the worker's stream does not
     stall."""
     connector, channel = _connector_with_channel(monkeypatch)
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
-    connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
-    backend.get_block_ids_with_load_errors.return_value = {7}
-    connector.post_forward(set())
-    backend.get_block_ids_with_load_errors.return_value = set()
+    _sync_load_step(connector, 7)
 
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     kv_output = connector.post_forward(set())
@@ -457,9 +448,8 @@ def test_next_output_names_a_lost_outputs_report(monkeypatch: pytest.MonkeyPatch
 
 
 def test_poll_error_fails_next_step(monkeypatch: pytest.MonkeyPatch):
-    connector, _ = _connector_with_channel(monkeypatch)
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
+    connector, _ = _worker_end(monkeypatch)
+    backend = _backend(connector)
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     backend.get_transfer_results.side_effect = RuntimeError("lost transfer")
     connector.poll()
@@ -514,22 +504,16 @@ def test_output_poll_waits_for_a_later_steps_report(monkeypatch: pytest.MonkeyPa
         KVConnectorTransferResults(),
         KVConnectorTransferResults(finished_recving={"a"}),
     )
-    backend = connector.kv_connector
-    assert isinstance(backend, Mock)
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     poll_for_output = connector.output_poller()
     assert poll_for_output is not None
     connector.post_forward(set())
-    connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
-    backend.get_block_ids_with_load_errors.return_value = {7}
-    next_kv_output = connector.post_forward(set())
-    backend.get_block_ids_with_load_errors.return_value = set()
+    next_kv_output = _sync_load_step(connector, 7)
 
     output = _empty_output()
     poll_for_output(output)
     assert output.kv_connector_output is not None
     assert output.kv_connector_output.kv_report_fence is None
-    assert next_kv_output is not None
     assert next_kv_output.kv_report_fence == {0: 1}
     reports = channel.take({0: 2})
     assert [r.invalid_block_ids for r in reports] == [{7}, set()]
@@ -544,13 +528,13 @@ def test_no_output_poller_when_disabled_or_not_polling(
     monkeypatch.setattr(
         kv_connector_module.kv_transfer_state, "_KV_CONNECTOR_AGENT", None
     )
-    connector, _ = _connector_with_channel(monkeypatch)
+    connector, _ = _worker_end(monkeypatch)
     connector.set_disabled(True)
     assert connector.output_poller() is None
     connector.set_disabled(False)
     assert connector.output_poller() is not None
 
-    connector, _ = _connector_with_channel(monkeypatch, polls=False)
+    connector, _ = _worker_end(monkeypatch, polls=False)
     assert connector.output_poller() is None
 
 
