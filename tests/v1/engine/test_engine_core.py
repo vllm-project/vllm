@@ -990,17 +990,20 @@ def _executor_calls(core: EngineCoreProc) -> list[str]:
     ]
 
 
-def _checkpoint_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
+def _checkpoint_engine_core_proc() -> tuple[EngineCoreProc, MagicMock, MagicMock]:
     core, scheduler = _pausable_engine_core_proc()
+    executor = MagicMock()
+    executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    executor.is_sleeping = False
+    executor.collective_rpc.return_value = [False]
+    core.model_executor = executor
     core.vllm_config = MagicMock(kv_transfer_config=None)
     core.vllm_config.model_config.enable_sleep_mode = True
     core.vllm_config.aux_output_config.enabled = False
-    core.model_executor.is_sleeping = False
-    core.model_executor.collective_rpc.return_value = [False]
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
     scheduler.get_kv_connector.return_value = None
-    return core, scheduler
+    return core, scheduler, executor
 
 
 def test_checkpoint_prepare_then_restore_run_in_order():
@@ -1098,21 +1101,17 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
     """Weight-releasing prepare resets caches and sleeps at level 2 before
     stopping communicators; restore reloads weights before waking KV cache and
     resuming scheduling, and a subsequent KV-only cycle switches back cleanly."""
-    core, scheduler = _checkpoint_engine_core_proc()
+    core, scheduler, executor = _checkpoint_engine_core_proc()
     events: list[object] = []
 
     def record_rpc(method, timeout=None, args=(), kwargs=None):
         events.append(("rpc", method, args) if args else ("rpc", method))
         return [False] if method == "has_incomplete_weight_update" else None
 
-    core.model_executor.collective_rpc.side_effect = record_rpc
-    core.model_executor.sleep.side_effect = lambda lvl: events.append(("sleep", lvl))
-    core.model_executor.discard.side_effect = lambda tags: events.append(
-        ("discard", tags)
-    )
-    core.model_executor.wake_up.side_effect = lambda tags: events.append(
-        ("wake_up", tags)
-    )
+    executor.collective_rpc.side_effect = record_rpc
+    executor.sleep.side_effect = lambda lvl: events.append(("sleep", lvl))
+    executor.discard.side_effect = lambda tags: events.append(("discard", tags))
+    executor.wake_up.side_effect = lambda tags: events.append(("wake_up", tags))
     core._reset_caches = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda **_: events.append("reset_caches")
     )
@@ -1169,16 +1168,16 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
 def test_checkpoint_prepare_release_weights_refusals_and_rollback():
     """Incomplete weight updates are refused before pausing, and an invalid
     mode rolls back `release_weights` to `RUNNING`."""
-    core, scheduler = _checkpoint_engine_core_proc()
-    core.model_executor.collective_rpc.return_value = [True]
+    core, scheduler, executor = _checkpoint_engine_core_proc()
+    executor.collective_rpc.return_value = [True]
 
     refusal = core.checkpoint_prepare("wait", release_weights=True)
     assert refusal is not None and "completed weight updates" in refusal
     assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
     scheduler.set_pause_state.assert_not_called()
-    core.model_executor.sleep.assert_not_called()
+    executor.sleep.assert_not_called()
 
-    core.model_executor.collective_rpc.return_value = [False]
+    executor.collective_rpc.return_value = [False]
     with pytest.raises(ValueError, match="Invalid pause mode"):
         core.checkpoint_prepare(
             "invalid",  # type: ignore[arg-type]
@@ -1188,8 +1187,8 @@ def test_checkpoint_prepare_release_weights_refusals_and_rollback():
 
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
-    core.model_executor.discard.assert_called_once_with(("kv_cache",))
-    core.model_executor.sleep.assert_not_called()
+    executor.discard.assert_called_once_with(("kv_cache",))
+    executor.sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("deferred", [False, True], ids=["prepared", "preparing"])
@@ -1203,7 +1202,7 @@ def test_checkpoint_prepare_refuses_mismatched_release_weights(
 ):
     """Repeating prepare with a different `release_weights` is refused without
     disturbing the active cycle."""
-    core, _ = _checkpoint_engine_core_proc()
+    core, _, _ = _checkpoint_engine_core_proc()
     core.engines_running = deferred
     expected = CheckpointState.PREPARING if deferred else CheckpointState.PREPARED
 
@@ -1238,7 +1237,7 @@ def test_checkpoint_prepare_refuses_mismatched_release_weights(
 def test_checkpoint_release_weights_failure_is_terminal(fail_step: str):
     """Any failure during weight-releasing prepare or restore leaves the engine
     in terminal `CheckpointState.FAILED` and blocks further lifecycle calls."""
-    core, scheduler = _checkpoint_engine_core_proc()
+    core, scheduler, executor = _checkpoint_engine_core_proc()
     error = RuntimeError(f"boom {fail_step}")
     sync_calls = 0
 
@@ -1262,12 +1261,12 @@ def test_checkpoint_release_weights_failure_is_terminal(fail_step: str):
         ):
             raise error
 
-    core.model_executor.collective_rpc.side_effect = handle_rpc
-    core.model_executor.wake_up.side_effect = handle_wake_up
+    executor.collective_rpc.side_effect = handle_rpc
+    executor.wake_up.side_effect = handle_wake_up
     if fail_step == "reset_caches":
         core._reset_caches = MagicMock(side_effect=error)  # type: ignore[method-assign]
     if fail_step == "sleep":
-        core.model_executor.sleep.side_effect = error
+        executor.sleep.side_effect = error
 
     assert core.checkpoint_prepare("wait", release_weights=True) is None
     if fail_step in {
