@@ -239,7 +239,7 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         spec["padding"] = None
         return tokenizers.Tokenizer.from_str(json.dumps(spec))
 
-    class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekV41Tokenizer(tokenizer.__class__):
         def apply_chat_template(
             self,
             messages: list[ChatCompletionMessageParam],
