@@ -83,6 +83,7 @@ from vllm.models.deepseek_v41.amd.mhc import (
     supports_mhc_overlap,
     supports_mhc_seam,
 )
+from vllm.models.deepseek_v41.amd.mono import glue
 from vllm.models.deepseek_v41.amd.mono_decode import (
     MonoDecodeLayer,
     link_layers,
@@ -936,6 +937,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self._mtp_hidden_buffer = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if glue.step_glue_on():
+            fused = glue.fused_embedding(self.embed_tokens, input_ids)
+            if fused is not None:
+                return fused
         return self.embed_tokens(input_ids)
 
     def _link_mono(self) -> None:
@@ -1012,19 +1017,29 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # Image-span tokens are dead: they break n-grams (hash op
                 # takes True=dead) and their gate is zeroed (Engram.forward
                 # takes True=keep).
-                image_mask = image_sentinel_mask(input_ids)
-                engram_mask = ~image_mask
                 if lookback_token_ids is None:
                     raise NotImplementedError(
                         "engram needs `lookback_token_ids` from the model runner"
                     )
+                if (
+                    glue.step_glue_on()
+                    and input_ids.ndim == 1
+                    and input_ids.is_contiguous()
+                ):
+                    image_mask, engram_mask, lookback_dead = glue.engram_masks(
+                        input_ids, lookback_token_ids, IMAGE_SENTINEL_BASE_ID
+                    )
+                else:
+                    image_mask = image_sentinel_mask(input_ids)
+                    engram_mask = ~image_mask
+                    lookback_dead = image_sentinel_mask(lookback_token_ids)
                 engram_hashes = self.engram_hash(
                     input_ids,
                     positions,
                     swa_metadata.query_start_loc,
                     image_mask,
                     lookback_token_ids,
-                    image_sentinel_mask(lookback_token_ids),
+                    lookback_dead,
                 )
             else:
                 # DP-sharded lookups are collective, so a replica skipping the
@@ -1067,6 +1082,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             assert intermediate_tensors is not None
             pre_mix = intermediate_tensors["pre_mix"]
         self._link_mono()
+        # The aux layers' hc means run as one launch after the layers.
+        defer_aux_mean = (
+            glue.step_glue_on()
+            and self.decoder_replay_layers is None
+            and not self.use_sequence_parallel
+        )
         (
             hidden_states,
             residual,
@@ -1088,7 +1109,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             engram_hashes,
             engram_mask,
             full_num_tokens,
+            defer_aux_mean=defer_aux_mean,
         )
+        if defer_aux_mean:
+            aux_hidden_states = glue.mean_hc(aux_hidden_states)
         # Replay collapses inside its own batch. The early loop still sets
         # ran_layers, so that flag alone must not post again on the full batch.
         collapsed = False
@@ -1173,6 +1197,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         engram_hashes: torch.Tensor | None,
         engram_mask: torch.Tensor | None,
         full_num_tokens: int,
+        defer_aux_mean: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -1244,7 +1269,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ):
                 mono_flush()
                 aux_recon = self.mhc_post(hidden_states, residual, post_mix, res_mix)
-                aux_hidden_state = aux_recon.mean(dim=1)
+                # Deferred: the caller means every aux stream in one launch.
+                aux_hidden_state = (
+                    aux_recon if defer_aux_mean else aux_recon.mean(dim=1)
+                )
                 if self.use_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                 aux_hidden_states.append(aux_hidden_state)
@@ -1277,12 +1305,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         """
         # Post of the layer before the cut. These rows are already trimmed,
         # and sequence parallel is unsupported while replay is on.
+        # The aux layers' hc means run as one launch (glue.mean_hc).
+        defer_aux_mean = glue.step_glue_on()
         cut_aux: list[torch.Tensor] = []
         if self.decoder_replay_start in self.aux_hidden_state_layers:
             mono_flush()
-            cut_aux.append(
-                self.mhc_post(hidden_states, residual, post_mix, res_mix).mean(dim=1)
-            )
+            cut_recon = self.mhc_post(hidden_states, residual, post_mix, res_mix)
+            cut_aux.append(cut_recon if defer_aux_mean else cut_recon.mean(dim=1))
         (
             hidden_states,
             residual,
@@ -1304,7 +1333,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             None,
             None,
             positions.shape[0],
+            defer_aux_mean=defer_aux_mean,
         )
+        if defer_aux_mean:
+            means = glue.mean_hc(cut_aux + aux)
+            cut_aux, aux = means[: len(cut_aux)], means[len(cut_aux) :]
         mono_flush()
         assert residual is not None and post_mix is not None
         assert res_mix is not None and pre_mix is not None
@@ -1762,9 +1795,9 @@ class DeepseekV41LLMForCausalLM(
 
     @staticmethod
     def get_model_state_cls():
-        from ..nvidia.model_state import DeepseekV41ModelState
+        from .model_state import DeepseekV41RocmModelState
 
-        return DeepseekV41ModelState
+        return DeepseekV41RocmModelState
 
     @property
     def token_lookback_depth(self) -> int:
