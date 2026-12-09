@@ -6502,3 +6502,51 @@ steps:
   - tests/evals/gpt_oss/
   commands:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (Strix Halo) Attention Kernels"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - csrc/rocm/
+  - vllm/v1/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/test_rocm_octave.py
+  - tests/kernels/attention/test_rocm_rdna_hip.py
+  - tests/kernels/attention/test_triton_unified_attention.py
+  - tests/kernels/ultraquant
+  - tests/quantization/test_per_token_kv_cache.py
+  - tests/v1/attention/utils.py
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_octave.py
+  - pytest -v -s tests/kernels/attention/test_rocm_rdna_hip.py
+  - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
+  - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
+
+- label: ":amd: (R9700) Attention Kernels"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - csrc/rocm/
+  - vllm/v1/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/test_rocm_octave.py
+  - tests/kernels/attention/test_triton_unified_attention.py
+  - tests/kernels/ultraquant
+  - tests/quantization/test_per_token_kv_cache.py
+  - tests/v1/attention/utils.py
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_octave.py
+  - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
+  - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
