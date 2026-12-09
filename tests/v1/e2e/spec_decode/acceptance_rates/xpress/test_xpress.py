@@ -18,7 +18,6 @@ QWEN3_XPRESS = ArgsTest(
     expected_acceptance_rate=0.387,
     expected_acceptance_len=6.71,
     expected_gsm8k_accuracy=0.80,
-    enforce_eager=False,
     max_model_len=4096,
     gpu_memory_utilization=None,
     method="dflash",

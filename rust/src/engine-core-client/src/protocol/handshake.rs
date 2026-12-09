@@ -163,6 +163,12 @@ pub struct EngineCoreReadyResponse {
     /// (`kv_role` is `kv_consumer` or `kv_both`).
     #[serde(default)]
     pub is_kv_consumer: bool,
+    /// Whether the engine writes each request's auxiliary outputs to an object
+    /// store and lists them in [`EngineCoreOutput::aux_objects`].
+    ///
+    /// [`EngineCoreOutput::aux_objects`]: crate::protocol::output::EngineCoreOutput::aux_objects
+    #[serde(default)]
+    pub writes_aux_objects: bool,
     /// Encoder cache tokens a request's distinct multimodal items may need in
     /// total. Set without chunked prefill, when they are all encoded in one
     /// step, so a request needing more could never be scheduled.
@@ -172,6 +178,14 @@ pub struct EngineCoreReadyResponse {
     /// `None` from engines that predate the field.
     #[serde(default)]
     pub device_type: Option<String>,
+    /// The configured KV connectors (`KVTransferConfig.connector_names()`), a
+    /// `MultiConnector`'s children in its place.
+    #[serde(default)]
+    pub kv_connectors: Vec<String>,
+    /// Whether `--kv-cache-metrics` enables the sampled KV-cache residency
+    /// metrics.
+    #[serde(default)]
+    pub kv_cache_metrics: bool,
 }
 
 impl EngineCoreReadyResponse {
