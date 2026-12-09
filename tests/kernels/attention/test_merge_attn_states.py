@@ -111,6 +111,123 @@ def test_merge_attn_states_both_empty(merge_fn, output_dtype) -> None:
     assert not output.isnan().any()
 
 
+@pytest.mark.parametrize(
+    "merge_fn", [merge_attn_states_native, merge_attn_states_triton]
+)
+@pytest.mark.parametrize(
+    "layout", ["head_slice", "token_slice", "transposed", "diff_suffix_head_stride"]
+)
+@pytest.mark.parametrize("output_dtype", [torch.float32, torch.half, torch.bfloat16])
+def test_merge_attn_states_strided_views(merge_fn, layout, output_dtype) -> None:
+    """Verify non-contiguous 3D views (stride(0) != num_heads * stride(1) or
+    differing prefix/suffix strides) produce exact results and do not corrupt
+    adjacent slices."""
+    torch.manual_seed(42)
+    num_tokens, num_heads, head_size = 8, 4, 64
+    prefix_lse = torch.randn(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+    suffix_lse = torch.randn(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+    sibling_guard = None
+
+    if layout == "head_slice":
+        big_p = torch.randn(
+            num_tokens, num_heads + 4, head_size, device=DEVICE, dtype=output_dtype
+        )
+        big_s = torch.randn(
+            num_tokens, num_heads + 4, head_size, device=DEVICE, dtype=output_dtype
+        )
+        big_o = torch.full(
+            (num_tokens, num_heads + 4, head_size),
+            7.0,
+            device=DEVICE,
+            dtype=output_dtype,
+        )
+        prefix_output = big_p[:, :num_heads, :]
+        suffix_output = big_s[:, :num_heads, :]
+        output = big_o[:, :num_heads, :]
+        sibling_guard = big_o[:, num_heads:, :]
+    elif layout == "token_slice":
+        big_p = torch.randn(
+            num_tokens * 2, num_heads, head_size, device=DEVICE, dtype=output_dtype
+        )
+        big_s = torch.randn(
+            num_tokens * 2, num_heads, head_size, device=DEVICE, dtype=output_dtype
+        )
+        big_o = torch.full(
+            (num_tokens * 2, num_heads, head_size),
+            7.0,
+            device=DEVICE,
+            dtype=output_dtype,
+        )
+        prefix_output = big_p[::2]
+        suffix_output = big_s[::2]
+        output = big_o[::2]
+        sibling_guard = big_o[1::2]
+    elif layout == "transposed":
+        prefix_output = torch.randn(
+            num_heads, num_tokens, head_size, device=DEVICE, dtype=output_dtype
+        ).transpose(0, 1)
+        suffix_output = torch.randn(
+            num_heads, num_tokens, head_size, device=DEVICE, dtype=output_dtype
+        ).transpose(0, 1)
+        output = torch.empty(
+            num_heads, num_tokens, head_size, device=DEVICE, dtype=output_dtype
+        ).transpose(0, 1)
+    else:
+        prefix_output = torch.randn(
+            num_tokens, num_heads, head_size * 2, device=DEVICE, dtype=output_dtype
+        )[:, :, :head_size]
+        suffix_output = torch.randn(
+            num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+        )
+        output = torch.empty(
+            num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+        )
+
+    ref_output = torch.empty(
+        num_tokens, num_heads, head_size, device=DEVICE, dtype=output_dtype
+    )
+    ref_output, ref_lse = merge_attn_states_torch(
+        ref_output,
+        prefix_output.contiguous(),
+        prefix_lse,
+        suffix_output.contiguous(),
+        suffix_lse,
+    )
+
+    output_lse = torch.empty(num_heads, num_tokens, device=DEVICE, dtype=torch.float32)
+    merge_fn(
+        output,
+        prefix_output,
+        prefix_lse,
+        suffix_output,
+        suffix_lse,
+        output_lse,
+        prefill_tokens_with_context=num_tokens // 2,
+    )
+
+    # For tokens >= prefill_tokens_with_context, output must equal suffix_output;
+    # for tokens < prefill_tokens_with_context, output must match merged reference.
+    prefill = num_tokens // 2
+    atol = 1e-2 if output_dtype == torch.bfloat16 else 1e-3
+    rtol = 1e-2 if output_dtype == torch.bfloat16 else 1e-3
+    torch.testing.assert_close(
+        output[:prefill], ref_output[:prefill], atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        output[prefill:], suffix_output[prefill:], atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        output_lse[:, :prefill], ref_lse[:, :prefill], atol=1e-3, rtol=1e-3
+    )
+    torch.testing.assert_close(
+        output_lse[:, prefill:], suffix_lse[:, prefill:], atol=0, rtol=0
+    )
+    if sibling_guard is not None:
+        assert torch.all(sibling_guard == 7.0), (
+            "merge_attn_states corrupted adjacent elements outside the target view"
+        )
+
+
 def generate_markdown_table():
     global all_case_info
     table_header = (
