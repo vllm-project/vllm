@@ -357,7 +357,7 @@ def _predict_kernel(
     weight = tl.load(slope_ptr)
     bias = tl.load(intercepts_ptr + step)
     prob = tl.sigmoid(weight * feature + bias)
-    # Zero confidence makes adaptive verification trim invalid drafts.
+    # Zero confidence ranks invalid drafts last.
     prob = tl.where(valid, prob, 0.0)
     tl.store(pred_ptr + req_state_idx * pred_stride + step, prob)
     tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
