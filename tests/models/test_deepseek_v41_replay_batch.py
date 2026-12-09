@@ -505,6 +505,37 @@ def test_replay_lora_uses_kept_rows_and_peer_adapter_presence(dp_state):
             assert vision.token_mapping_meta is vision.full_token_mapping_meta
 
 
+def test_base_only_lora_metadata_after_mixed_batch():
+    punica = PunicaWrapperGPU(8, 4, DEVICE, lora_config=LoRAConfig(max_loras=2))
+    token_meta = punica.token_mapping_meta
+    token_ptr = token_meta.token_lora_mapping.data_ptr()
+    for token_ids, prompt_ids, tokens, logits in (
+        ((1, 0, 2, 1), (0,), [0, -1, 1, 0], [-1]),
+        ((0,), (0,), [-1], [-1]),
+        ((0,) * 5, (0,) * 3, [-1] * 5, [-1] * 3),
+        ((0, 2), (2, 0), [-1, 1], [1, -1]),
+    ):
+        punica.update_metadata(
+            LoRAMapping(token_ids, prompt_ids), [1, 2], max_loras=3, vocab_size=64
+        )
+        assert punica.token_lora_indices.tolist() == tokens
+        assert punica.sampler_indices.tolist() == logits
+        assert token_meta.token_lora_mapping[: len(tokens)].tolist() == tokens
+        assert (
+            punica.prompt_mapping_meta.token_lora_mapping[: len(logits)].tolist()
+            == logits
+        )
+        assert punica.has_active_lora() == any(slot >= 0 for slot in tokens)
+        assert punica.prompt_mapping_meta.no_lora_flag_cpu.item() == all(
+            slot == -1 for slot in logits
+        )
+        assert punica.sampler_indices_padded.tolist() == [
+            index + (2 if slot == -1 else slot) * len(logits)
+            for index, slot in enumerate(logits)
+        ]
+        assert token_meta.token_lora_mapping.data_ptr() == token_ptr
+
+
 def test_idle_dp_rank_dummy_trims_with_its_peers(dp_state):
     """An idle rank's dummy keeps one row, so peers do not wait on its replay."""
     dummy = _input_batch([256, 256], [256, 256], [False, False])

@@ -134,19 +134,27 @@ class LoRAKernelMeta:
         self.no_lora_flag_cpu.fill_(False)
         self.num_active_loras_cpu.fill_(0)
 
-    def prepare_tensors(self, token_lora_mapping: torch.Tensor) -> None:
+    def prepare_no_lora(self) -> None:
+        self._reset()
+        self.token_lora_mapping.fill_(-1)
+        self.no_lora_flag_cpu.fill_(True)
+
+    def prepare_tensors(
+        self, token_lora_mapping: torch.Tensor, *, no_lora: bool | None = None
+    ) -> None:
         """Prepare kernel metadata tensors for the current forward pass.
 
         Args:
             token_lora_mapping (torch.Tensor): Tensor containing lora indices
                 for each input token.
+            no_lora: Whether all rows use the base model, if known on the host.
 
         """
         self._reset()
 
-        # Check and record no-lora case.
-        no_lora = torch.all(token_lora_mapping == -1)
-        self.no_lora_flag_cpu[0] = no_lora
+        if no_lora is None:
+            no_lora = bool(torch.all(token_lora_mapping == -1))
+        self.no_lora_flag_cpu.fill_(no_lora)
 
         num_tokens = token_lora_mapping.size(0)
 
