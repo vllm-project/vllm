@@ -267,11 +267,24 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
+class _ErgoWeightsMapper(WeightsMapper):
+    def map_name(self, key: str) -> str | None:
+        if ".mlp.experts." in key and key.endswith(
+            (".lora_A.weight", ".lora_B.weight")
+        ):
+            raise ValueError(
+                "HF-format routed-expert LoRA adapters are not supported for Ergo. "
+                "Target attention, dense or shared-expert modules, or merge the "
+                "adapter into the base model before serving."
+            )
+        return super().map_name(key)
+
+
 class ErgoForCausalLM(nn.Module, SupportsEagle3, SupportsLoRA, MixtureOfExperts):
     is_non_gated_moe = True
     packed_modules_mapping = {"wqkv": ["wqkv"]}
 
-    hf_to_vllm_mapper = WeightsMapper(
+    hf_to_vllm_mapper = _ErgoWeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
             "layers.": "model.layers.",

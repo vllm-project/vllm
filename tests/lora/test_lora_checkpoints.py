@@ -331,6 +331,79 @@ def test_ergo_public_peft_adapter_loading(ergo_peft_checkpoint):
             )
 
 
+@pytest.fixture
+def ergo_routed_peft_checkpoint(ergo_peft_checkpoint, tmp_path, request):
+    base_path, _, _ = ergo_peft_checkpoint
+    model = AutoModelForCausalLM.from_pretrained(base_path, dtype=torch.bfloat16)
+    projections = getattr(request, "param", ["up_proj", "down_proj"])
+    model = get_peft_model(
+        model,
+        LoraConfig(
+            r=8,
+            target_modules=[],
+            target_parameters=[f"mlp.experts.{name}" for name in projections],
+        ),
+    )
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if parameter.requires_grad:
+                parameter.normal_(std=0.08)
+    path = tmp_path / "routed-adapter"
+    model.save_pretrained(path)
+    return base_path, path
+
+
+@pytest.mark.parametrize(
+    "ergo_routed_peft_checkpoint",
+    [["up_proj"], ["down_proj"], ["up_proj", "down_proj"]],
+    indirect=True,
+)
+def test_ergo_routed_peft_adapter_rejected(ergo_routed_peft_checkpoint):
+    _, path = ergo_routed_peft_checkpoint
+    with pytest.raises(ValueError, match="HF-format routed-expert LoRA"):
+        LoRAModel.from_local_checkpoint(
+            str(path),
+            {"experts"},
+            peft_helper=PEFTHelper.from_local_dir(str(path), 128),
+            lora_model_id=1,
+            device="cpu",
+            weights_mapper=ErgoForCausalLM.hf_to_vllm_mapper.get_rename_mapper(),
+        )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Exercises the native NVIDIA Ergo model."
+)
+def test_ergo_routed_peft_engine_rejected(ergo_routed_peft_checkpoint, vllm_runner):
+    """Unsupported adapters fail to load instead of silently serving base output."""
+    base_path, adapter_path = ergo_routed_peft_checkpoint
+    with vllm_runner(
+        str(base_path),
+        skip_tokenizer_init=True,
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=2,
+        kv_cache_memory_bytes=64 * 1024 * 1024,
+        dtype="bfloat16",
+        enable_lora=True,
+        max_lora_rank=8,
+        enable_prefix_caching=False,
+        kernel_config={"moe_backend": "triton"},
+        attention_config={"backend": "TRITON_ATTN"},
+    ) as runner:
+        prompts = [{"prompt_token_ids": [3, 11, 17, 23]}]
+        sampling = SamplingParams(temperature=0, max_tokens=1, detokenize=False)
+        expected = runner.llm.generate(prompts, sampling)[0].outputs[0].token_ids
+        # The engine utility RPC wraps worker exceptions in Exception.
+        with pytest.raises(Exception, match="HF-format routed-expert LoRA"):
+            runner.llm.llm_engine.add_lora(
+                LoRARequest("unsupported-routed-peft", 1, str(adapter_path))
+            )
+        actual = runner.llm.generate(prompts, sampling)[0].outputs[0].token_ids
+        assert actual == expected
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Exercises the native NVIDIA Ergo model."
 )

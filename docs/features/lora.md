@@ -379,7 +379,8 @@ adapter keys do not need renaming.
 
 PEFT `target_parameters` adapters for the stacked routed experts are not
 supported. Those adapters use two-dimensional factors that encode all experts
-together, which this integration does not convert.
+together, which this integration does not convert. Loading them raises an error;
+merge them into the base model before serving, or use the supported targets above.
 
 With LoRA enabled, native Ergo requires Triton or Marlin experts. Backend
 selection must also match the base checkpoint's quantization format; DeepGEMM
