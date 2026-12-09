@@ -790,3 +790,124 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+@pytest.mark.parametrize("num_spec_tokens", [0, 2])
+def test_sample_tokens_skips_av_confidence_recording_when_zero_drafts(
+    monkeypatch, num_spec_tokens
+):
+    """Zero-draft steps still run the drafter for context KV maintenance, but
+    must not publish unrefreshed confidence rows into adaptive verification."""
+    num_spec_steps = 2
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.is_last_pp_rank = True
+    runner.pcp_manager = runner.pp_handler = runner.aux_output_connector = None
+    runner.main_stream = runner.output_copy_stream = None
+    runner.check_ep_fault = False
+    runner.num_speculative_steps = num_spec_steps
+    runner.model = SimpleNamespace(compute_logits=None)
+    runner.model_state = SimpleNamespace(supports_mm_inputs=False)
+    runner.eplb = SimpleNamespace(step=Mock())
+    runner.draft_context = contextlib.nullcontext
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        compute_prompt_logprobs=lambda *a, **kw: None,
+        compute_prompt_token_id_logprobs=lambda *a, **kw: None,
+    )
+    runner.kv_connector = SimpleNamespace(
+        post_forward=lambda *a, **kw: None,
+        transfer_results_taker=lambda: None,
+        finalize_step=lambda: None,
+        requires_step_completion=False,
+    )
+    none_gpu = SimpleNamespace(gpu=None)
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(draft_temperature=none_gpu, seeds=none_gpu)
+    )
+    runner.req_states = SimpleNamespace(
+        all_token_ids=none_gpu,
+        num_computed_tokens=none_gpu,
+        prompt_len=SimpleNamespace(np=None),
+        last_sampled_tokens=None,
+        next_prefill_tokens=None,
+        draft_tokens=torch.full((4, num_spec_steps), -1, dtype=torch.int32),
+    )
+
+    monkeypatch.setattr(
+        runner,
+        "sample",
+        lambda *a: (
+            SimpleNamespace(sampled_token_ids=torch.tensor([[7]])),
+            torch.tensor([1], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        runner, "_get_num_drafted_and_verified", lambda *a: (None, None)
+    )
+    monkeypatch.setattr(runner, "postprocess_sampled", lambda *a: None)
+    monkeypatch.setattr(
+        model_runner_module, "AsyncOutput", lambda **kw: SimpleNamespace(**kw)
+    )
+
+    stale_scratch = torch.tensor([[0.15, 0.25], [0.35, 0.45]], dtype=torch.float32)
+    fresh_conf = torch.tensor([[0.90, 0.80]], dtype=torch.float32)
+    propose_calls: list[int] = []
+
+    def _propose(*args, num_speculative_tokens: int, **kwargs) -> torch.Tensor:
+        propose_calls.append(num_speculative_tokens)
+        if num_speculative_tokens == 0:
+            # Context-KV-only pass leaves confidence probs untouched.
+            return torch.full((1, num_spec_steps), 99, dtype=torch.int32)
+        runner.speculator.draft_token_confidence_probs[:1] = fresh_conf
+        return torch.tensor([[11, 12]], dtype=torch.int32)
+
+    runner.speculator = SimpleNamespace(
+        supports_mm_inputs=False,
+        draft_token_confidence_probs=stale_scratch.clone(),
+        propose=_propose,
+    )
+    published_conf = torch.ones((4, num_spec_steps), dtype=torch.float32)
+    record_calls = 0
+
+    def _record_confidences(probs: torch.Tensor, batch) -> None:
+        nonlocal record_calls
+        record_calls += 1
+        published_conf[batch.idx_mapping] = probs[: batch.num_reqs]
+
+    runner.adaptive_verification = SimpleNamespace(
+        record_confidences=_record_confidences
+    )
+    set_draft_widths: list[int] = []
+    runner.draft_tokens_handler = SimpleNamespace(
+        set_draft_tokens=lambda _b, t: set_draft_widths.append(t.shape[1])
+    )
+    runner.execute_model_state = ExecuteModelState(
+        input_batch=SimpleNamespace(
+            req_ids=["r_new"],
+            num_reqs=1,
+            idx_mapping=torch.tensor([2], dtype=torch.int64),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        ),
+        attn_metadata=None,
+        slot_mappings_by_layer=None,
+        hidden_states=torch.zeros((1, 4)),
+        aux_hidden_states=None,
+        dp_sync_state=None,
+        finished_req_ids=set(),
+        ec_connector_output=None,
+        cudagraph_stats=None,
+        num_spec_tokens_to_schedule=num_spec_tokens,
+    )
+
+    runner.sample_tokens(None)
+
+    assert propose_calls == [num_spec_tokens]
+    assert set_draft_widths == [num_spec_tokens]
+    if num_spec_tokens == 0:
+        torch.testing.assert_close(published_conf[2], torch.ones(num_spec_steps))
+        assert record_calls == 0
+        assert runner.req_states.draft_tokens[2].tolist() == [-1, -1]
+    else:
+        torch.testing.assert_close(published_conf[2], fresh_conf[0])
+        assert record_calls == 1
+        assert runner.req_states.draft_tokens[2].tolist() == [11, 12]
