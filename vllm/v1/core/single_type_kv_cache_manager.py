@@ -867,10 +867,8 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
-        hash_block_size = self.block_pool.hash_block_size
-        if self.block_size == hash_block_size:
-            return
-        self._cache_partial_tail_block(request, num_tokens)
+        if self.cache_hit_alignment_tokens < self.block_size:
+            self._cache_partial_tail_block(request, num_tokens)
 
     def _cache_partial_tail_block(
         self,
