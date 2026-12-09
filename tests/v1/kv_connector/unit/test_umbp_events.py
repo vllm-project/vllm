@@ -469,25 +469,35 @@ def test_published_objects_survive_an_unanswered_recheck():
 @pytest.mark.parametrize("enable_events", [False, True])
 def test_worker_emits_block_removed_for_runtime_eviction(enable_events):
     class _EvictingWorkerHandle(_WorkerHandle):
-        evicted_keys = ["umbp:vllm:v1:test:tp0:pcp0:dcp0:pp0:g2:65766963746564"]
+        evicted_keys = [
+            "umbp:vllm:v1:test:tp0:pcp0:dcp0:pp0:g2:65766963746564",
+            "umbp:vllm:v1:test:tp*:pcp0:dcp0:pp0:g5:65766963746564",
+        ]
 
         def take_evicted_keys(self):
             keys, self.evicted_keys = self.evicted_keys, []
             return keys
 
     handle = _EvictingWorkerHandle()
-    worker = UMBPStoreConnectorWorker(handle, enable_kv_cache_events=enable_events)
+    codec = BlockIdentityCodec(
+        UMBPNamespace("test"),
+        replicated_groups=frozenset({5}),
+        replicated_parts=((2, 5),),
+    )
+    worker = UMBPStoreConnectorWorker(
+        handle, codec=codec, enable_kv_cache_events=enable_events
+    )
 
     events = worker.get_kv_events()
     assert handle.evicted_keys == []
     if not enable_events:
         assert events == []
         return
-    [event] = events
 
-    assert event.block_hashes == [maybe_convert_block_hash(b"evicted")]
-    assert event.group_idx == 2
-    assert event.medium == "CPU"
+    for event in events:
+        assert event.block_hashes == [maybe_convert_block_hash(b"evicted")]
+        assert event.medium == "CPU"
+    assert [event.group_idx for event in events] == [2, 2]
 
 
 def test_umbp_stats_aggregate_and_reduce():

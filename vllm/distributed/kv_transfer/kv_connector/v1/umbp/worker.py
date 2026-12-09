@@ -421,6 +421,8 @@ class UMBPStoreConnectorWorker:
                 if parsed is None:
                     continue
                 group_id, block_hash = parsed
+                if self.codec is not None:
+                    group_id = self.codec.owner_group(group_id)
                 self._kv_events.append(
                     BlockRemoved(
                         block_hashes=[
