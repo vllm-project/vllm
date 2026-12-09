@@ -185,7 +185,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
 | `offload_prompt_only` | no | `true` | both | If `true`, only prompt (prefill) blocks are offloaded; decode blocks are skipped. |
 | `access_mode` | no | `readwrite` | all | Direction(s) in which this connector's managers may transfer data: `read` serves loads but never accepts stores, `write` accepts stores but never serves loads, `readwrite` does both. Applies to every built-in spec, including `FSOffloadingSpec`. Secondary tiers take their own `access_mode` field. |
-| `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. |
+| `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. Treated as `0` for models with Mamba layers (e.g. Qwen3.5). |
 | `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. Sliding-window and chunked-local attention chunks keep the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
 | `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
@@ -267,14 +267,14 @@ A manager adds a label with `config_info_keys()` of its spec and `config_info()`
 
 ## CPU chunk eviction metrics
 
-A chunk residency runs from the completion of a store or promotion to the capacity eviction of the chunk. Storing the key again starts a new residency.
+A chunk residency runs from the completion of a store or promotion to the capacity eviction or invalidation of the chunk. Storing the key again starts a new residency.
 
 A demand is a consumer asking for the chunk: a scheduled CPU-to-GPU load, a peer fetch, or a KVCR pin request. It counts when it is requested, whether or not the transfer later completes. Offering a chunk that is already cached, a cascade, a promotion, and a peer lookup with no fetch are not demands.
 
 | Prometheus metric | Observed | What it measures |
 | --- | --- | --- |
 | `vllm:kv_offload_cpu_chunk_evictions_total` | Capacity eviction | Evicted chunks, split by `ever_used`: whether the residency was demanded at least once. |
-| `vllm:kv_offload_cpu_chunk_lifetime_seconds` | Capacity eviction | Seconds the residency lasted. |
+| `vllm:kv_offload_cpu_chunk_lifetime_seconds` | Capacity eviction or invalidation | Seconds the residency lasted, split by `reason`: `eviction` or `invalidation`. |
 | `vllm:kv_offload_cpu_chunk_idle_before_evict_seconds` | Capacity eviction of a used chunk | Seconds since the last demand. For an unused chunk this equals the lifetime, so it is not observed. |
 | `vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds` | First demand of a residency | Seconds from readiness to the first demand. |
 
@@ -345,7 +345,7 @@ Most tiers only ever see the scheduler thread, which holds the lock for the leng
 Two consequences worth knowing:
 
 - Any tier can be reached from that thread indirectly, because serving a peer looks keys up through the tiering manager, which fans out to the other tiers. Tier state must therefore not assume a particular thread, only that the manager lock is held.
-- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Because only an engine step submits that promotion and collects its completion, a multi-tier setup that includes an opted-in tier (for example `p2p` alongside `fs`) keeps the engine stepping even when idle, so pause and graceful shutdown wait there too. A setup whose only secondary tier is the opted-in one still goes idle, since a peer's lookup cannot promote out of it. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
+- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Because only an engine step submits that promotion and collects its completion, a multi-tier setup that includes an opted-in tier (for example `p2p` alongside `fs`) keeps the engine stepping even when idle, so pause and graceful shutdown wait there too. A setup whose only secondary tier is the opted-in one still goes idle, since a peer's lookup cannot promote out of it. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. A promotion in flight still counts, since it emits KV events when it lands. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
 
 Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then get serviced once per engine step, as they were before it existed. With the thread disabled the engine keeps stepping for such a tier's lifetime, so an idle engine does not report itself idle and pause and graceful shutdown do not complete on their own. A round that keeps failing does not stop the thread: after 30 s of consecutive failures it backs off to a slower interval — the larger of 1 s and `tier_poll_interval_s` — and keeps retrying, so peers are still served while the engine is idle. Failing rounds log at most one message every 30 s: a full traceback for the first failure of a run, a one-line summary for the rest.
 
@@ -393,21 +393,26 @@ The exception is the non-cryptographic `xxhash` and `xxhash_cbor` values of `--p
 PYTHONHASHSEED=<shared-value> vllm serve ...
 ```
 
-### Object Store (OBJ)
+### Object Store
 
-The object-store tier (`type: "obj"`) offloads blocks to an S3-compatible object store through the NIXL OBJ backend.
+Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage or `nixl-azure-blob` for Azure Blob Storage.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `obj`. |
+| `client` | no | `"nixl-obj"` | Storage client: `nixl-obj` for S3-compatible storage or `nixl-azure-blob` for Azure Blob Storage. |
 | `store_config` | yes | — | Object store connection parameters (see below). |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
-| `io_threads` | no | `4` | Number of NIXL OBJ backend I/O threads. |
+| `io_threads` | no | `4` | Number of storage backend I/O threads. |
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
 
-`store_config` fields:
+Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
+
+#### S3-Compatible Storage
+
+`store_config` fields for the default `nixl-obj` client (NIXL `OBJ` backend):
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
@@ -431,7 +436,32 @@ For example, to enable the accelerated (S3-over-RDMA) object-store engine of a s
 
 `type` selects the vendor-specific accelerated engine registered in the NIXL OBJ plugin; which values are available depends on the installed NIXL release (`dell` is the engine shipped in NIXL 1.5.2). `accelerated` without a `type` initializes an accelerated client that still transfers over plain S3 on that release.
 
-Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
+#### Azure Blob Storage
+
+Set `client: "nixl-azure-blob"`. The NIXL installation must include the
+`AZURE_BLOB` plugin. Its `store_config` fields are:
+
+| Key | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `container_name` | yes | — | Existing Azure Storage container. |
+| `account_url` | conditional | `""` | Account URL, e.g. `https://<account>.blob.core.windows.net`. Required unless `connection_string` is supplied. |
+| `connection_string` | conditional | `""` | Alternative connection configuration, primarily for local Azurite testing. Takes precedence over `account_url`. Treat this value as a secret. |
+| `ca_bundle` | no | `""` | Path to a custom TLS CA bundle. |
+
+For example, add this entry to `secondary_tiers`:
+
+```json
+{
+  "type": "obj",
+  "client": "nixl-azure-blob",
+  "store_config": {
+    "account_url": "https://<account>.blob.core.windows.net",
+    "container_name": "kv-cache"
+  }
+}
+```
+
+For more details, see the [NIXL Azure Blob documentation](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/azure_blob/README.md).
 
 ### P2P (Including P/D)
 
@@ -662,6 +692,18 @@ requested count exceeds a worker's capacity. For the `disk` backend the count
 selects disk slots and is checked against `disk_capacity_bytes`. Omitting
 `num_cpu_blocks` preserves automatic per-worker sizing. This option applies
 to `SimpleCPUOffloadConnector`, separately from `OffloadingConnector` above.
+
+## Canonical KV with `SimpleCPUOffloadConnector`
+
+Set `"canonical_kv": true` in `kv_connector_extra_config` to declare that
+`SimpleCPUOffloadConnector` only restores canonical KV blocks
+(`only_restores_canonical_kv`). Attention backends may then keep fast paths
+that assume no foreign bytes reach the KV cache. The CPU pool is a per-process
+mirror of the engine's own KV cache, and blocks are copied whole in both
+directions. The claim covers only the default `cpu` backend; with
+`kv_offload_backend="disk"` the key has no effect. Inside a `MultiConnector`,
+every child must make the claim for the engine to qualify. The default is
+`false`.
 
 ## Chunked-local attention with `SimpleCPUOffloadConnector`
 
