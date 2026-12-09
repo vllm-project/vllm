@@ -71,10 +71,10 @@ class HiSparseSdsaFixture(SdsaFixture):
         dtype = runtime.kv_dtype
         pages = self.kv_cache.shape[0]
         self.host = torch.zeros(pages, PAGE, ROW_WIDTH, dtype=dtype).pin_memory()
-        runtime.bind_source_cache(self.host)
+        runtime.bind_host_cache(self.host)
         # One backing for both device caches; block 0 is the null block.
-        max_pages = self.table.shape[1]
-        hot_blocks = cdiv(runtime.region_stride, PAGE)
+        max_pages = self.core_table.shape[1]
+        hot_blocks = cdiv(runtime.hot_buffer_stride, PAGE)
         # Every page of every request can be resident, for a step with prefill.
         self.resident_blocks = 1 + NUM_REQUESTS * (self.length // PAGE + 1)
         hot_first = self.resident_blocks
@@ -101,7 +101,7 @@ class HiSparseSdsaFixture(SdsaFixture):
             slot_mapping=self.resident_slots,
         )
         handle.residency = self.residency
-        runtime.resident_source_index = 0
+        runtime.device_group_index = 0
         hot_table = hot_first + torch.arange(
             NUM_REQUESTS * hot_blocks, dtype=torch.int32, device="cuda"
         ).view(NUM_REQUESTS, hot_blocks)
@@ -116,7 +116,7 @@ class HiSparseSdsaFixture(SdsaFixture):
         runtime.request_state_indices = torch.arange(
             NUM_REQUESTS, dtype=torch.int32, device="cuda"
         )
-        handle.host_block_table = self.table
+        handle.host_block_table = self.core_table
         handle.all_context_pages_on_device = False
 
     def step(self, spec: BatchSpec) -> list[torch.Tensor]:
@@ -141,7 +141,7 @@ class HiSparseSdsaFixture(SdsaFixture):
         self.handle.all_context_pages_on_device = all_resident
         resident = self.backing.view(self.host.dtype).view(-1, PAGE, ROW_WIDTH)
         self.residency.zero_()
-        self.position_of_slot = torch.zeros(
+        self.core_position_of_slot = torch.zeros(
             resident.shape[0] * PAGE, dtype=torch.long, device="cuda"
         )
         slots, next_block = [], 1
@@ -153,10 +153,14 @@ class HiSparseSdsaFixture(SdsaFixture):
             for page in range(first // PAGE, cdiv(seq_len, PAGE)):
                 blocks[page] = next_block
                 next_block += 1
-                resident[blocks[page]] = self.host[self.table[request, page].item()]
+                resident[blocks[page]] = self.host[
+                    self.core_table[request, page].item()
+                ]
                 self.residency[0, request, page] = blocks[page]
                 rows = torch.arange(PAGE, device="cuda")
-                self.position_of_slot[blocks[page] * PAGE + rows] = page * PAGE + rows
+                self.core_position_of_slot[blocks[page] * PAGE + rows] = (
+                    page * PAGE + rows
+                )
             slots += [
                 blocks[position // PAGE] * PAGE + position % PAGE
                 for position in range(seq_len - query_len, seq_len)
@@ -167,7 +171,7 @@ class HiSparseSdsaFixture(SdsaFixture):
         if not all_resident and plan is not None:
             # Prefill reads the staged cache: its pages are the plan's blocks.
             assert plan.block_size == PAGE
-            self.position_of_slot = torch.zeros(
+            self.core_position_of_slot = torch.zeros(
                 (int(plan.block_table.max()) + 1) * PAGE,
                 dtype=torch.long,
                 device="cuda",
@@ -175,7 +179,7 @@ class HiSparseSdsaFixture(SdsaFixture):
             for row, seq_len in enumerate(spec.seq_lens[-plan.block_table.shape[0] :]):
                 for page in range(cdiv(seq_len, PAGE)):
                     start = int(plan.block_table[row, page]) * PAGE
-                    self.position_of_slot[start : start + PAGE] = (
+                    self.core_position_of_slot[start : start + PAGE] = (
                         page * PAGE + torch.arange(PAGE, device="cuda")
                     )
 
