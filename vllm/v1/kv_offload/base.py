@@ -112,15 +112,12 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
-    # End-token position for each key in this request. The scheduler records
-    # these positions so managers can recover prefix order even when store
-    # calls arrive out of order (for example, SWA backfills).
+    # End-token position for each key in this request, so managers can recover
+    # prefix order even when store calls arrive out of order (for example, SWA
+    # backfills). The vLLM connector's subclass reads them from its key index.
     _offload_key_positions: dict[OffloadKey, int] = field(
         default_factory=dict, repr=False, compare=False, kw_only=True
     )
-
-    def set_offload_key_position(self, key: OffloadKey, end_token: int) -> None:
-        self._offload_key_positions[key] = end_token
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)

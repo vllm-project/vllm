@@ -101,6 +101,8 @@ class PendingPromotion:
 
 @dataclass(slots=True)
 class RequestState:
+    # Context from the request's latest manager call, forwarded on the calls
+    # the manager makes for it later (cascades, plan pins, finalization).
     req_context: ReqContext
     pending_primary_stores: int = 0
     is_finished: bool = False
@@ -933,6 +935,7 @@ class TieringOffloadingManager(OffloadingManager):
         # so chunks freed by cascade or promotion completions are evictable
         # in time for a promotion this lookup may initiate.
         self._maybe_process_finished_jobs()
+        state = self._find_req_state(req_context)
 
         start_time = time.monotonic()
         primary_hit = self.primary_tier.lookup(key, req_context)
@@ -946,7 +949,8 @@ class TieringOffloadingManager(OffloadingManager):
         )
         if primary_hit is LookupResult.HIT:
             if self.primary_tier.is_evictable(key):
-                self._req_state[req_context.req_id].on_evictable_primary_hit(key)
+                assert state is not None
+                state.on_evictable_primary_hit(key)
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
             return LookupResult.HIT_PENDING
@@ -1018,7 +1022,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         keys = list(dict.fromkeys(keys))
         req_id = req_context.req_id
-        state = self._req_state[req_id]
+        state = self._get_req_state(req_context)
 
         wanted = set(keys)
         for key in [k for k in state.plan_sources if k not in wanted]:
@@ -1080,6 +1084,19 @@ class TieringOffloadingManager(OffloadingManager):
         state.commit_pins.difference_update(to_release)
         # Drops the one reference `_pin_readable`'s prepare_read took per key.
         self.primary_tier.complete_load(to_release, state.req_context)
+
+    def _get_req_state(self, req_context: ReqContext) -> RequestState:
+        """Return the request's state, storing this call's context on it."""
+        state = self._req_state[req_context.req_id]
+        state.req_context = req_context
+        return state
+
+    def _find_req_state(self, req_context: ReqContext) -> RequestState | None:
+        """Like `_get_req_state`, for calls that may name an unknown request."""
+        state = self._req_state.get(req_context.req_id)
+        if state is not None:
+            state.req_context = req_context
+        return state
 
     def _release_plan(self, req_id: str) -> None:
         """Drop a request's committed plan, releasing everything it took."""
@@ -1291,7 +1308,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         spec = self.primary_tier.prepare_load(keys, req_context)
-        state = self._req_state.get(req_context.req_id)
+        state = self._find_req_state(req_context)
         if state is not None:
             # The load now pins its own chunks; the plan's pins can go.
             self._unpin(state, list(state.commit_pins))
@@ -1310,6 +1327,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         self.primary_tier.complete_load(keys, req_context)
+        self._find_req_state(req_context)
 
     @override
     def prepare_store(
@@ -1354,6 +1372,7 @@ class TieringOffloadingManager(OffloadingManager):
         # this step's first lookup() and skip the poll.
         self._processed_jobs_this_step = True
         self._process_finished_jobs()
+        state = self._get_req_state(req_context)
 
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers
@@ -1367,11 +1386,10 @@ class TieringOffloadingManager(OffloadingManager):
             return None
 
         if primary_result.keys_to_store:
-            state = self._req_state[req_context.req_id]
             state.pending_primary_stores += 1
 
         # Step 3: For request-level tiers, cascade chunks already in primary
-        request_level_tiers = self._req_state[req_context.req_id].request_level_tiers
+        request_level_tiers = state.request_level_tiers
         if request_level_tiers:
             # Keys to store cascade once stored, and keys to retry when offered
             # again.
@@ -1479,7 +1497,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._pin_for_plans(keys)
 
         req_id = req_context.req_id
-        state = self._req_state[req_id]
+        state = self._get_req_state(req_context)
         if success and dropped_keys:
             # Invalidated keys were dropped instead of stored.
             dropped = set(dropped_keys)
@@ -1603,8 +1621,7 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
-        state = self._req_state[req_context.req_id]
-        state.req_context = req_context
+        state = self._get_req_state(req_context)
         state.is_finished = True
         # A plan that never reached prepare_load gives its pins back now.
         self._release_plan(req_context.req_id)

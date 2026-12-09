@@ -362,7 +362,7 @@ class _RequestKeyIndex:
                 return (idx + 1) * self.config.tokens_per_hash
         return None
 
-    def enumerate_prefix(self, end_token: int | None) -> None:
+    def get_prefix_keys(self, end_token: int | None) -> list[OffloadKey]:
         # KVCR needs earlier resident keys even when only the tail transferred.
         self._update_hash_index()
         start = self.enumerated_hash_count
@@ -378,6 +378,13 @@ class _RequestKeyIndex:
                     key = make_offload_key(self.hashes[i], group.group_idx)
                     self.positions[key] = (i + 1) * config.tokens_per_hash
             self.enumerated_hash_count = stop
+        positions = self.positions
+        keys = (
+            key
+            for key, position in positions.items()
+            if end_token is None or position <= end_token
+        )
+        return sorted(keys, key=positions.__getitem__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,8 +395,7 @@ class _VllmReqContext(ReqContext):
         return self._key_index.get_position(key)
 
     def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
-        self._key_index.enumerate_prefix(end_token)
-        return ReqContext.get_prefix_keys(self, end_token)
+        return self._key_index.get_prefix_keys(end_token)
 
 
 @dataclass(slots=True)
@@ -518,7 +524,6 @@ class RequestOffloadState:
             num_in_flight_tokens=tokens.num_in_flight_tokens,
             num_prompt_tokens=tokens.num_prompt_tokens,
             num_tokens=tokens.num_tokens,
-            _offload_key_positions=self.key_index.positions,
             _key_index=self.key_index,
         )
 

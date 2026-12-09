@@ -829,9 +829,9 @@ class TestObjTierKVEvents:
     def test_successful_store_emits_stored_event(self):
         """A completed store transfer emits one stored event with the job's keys."""
         keys = [key(1), key(2)]
-        ctx = ReqContext(req_id="obj-writer")
-        ctx.set_offload_key_position(keys[0], 16)
-        ctx.set_offload_key_position(keys[1], 32)
+        ctx = ReqContext(
+            req_id="obj-writer", _offload_key_positions={keys[0]: 16, keys[1]: 32}
+        )
         self.tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
         assert all(r.success for r in drain(self.tier))
 

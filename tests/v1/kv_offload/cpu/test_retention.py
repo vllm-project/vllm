@@ -125,12 +125,11 @@ def _env(actions: list[KvHintAction], protocol_version: str = "0.1") -> KvHintsE
 
 
 def _ctx(*actions: KvHintAction, keys: Sequence[OffloadKey] = ()) -> ReqContext:
-    ctx = ReqContext(
-        f"r{next(_IDS)}", kv_hints=_env(list(actions)) if actions else None
+    return ReqContext(
+        f"r{next(_IDS)}",
+        kv_hints=_env(list(actions)) if actions else None,
+        _offload_key_positions={key: 16 * (i + 1) for i, key in enumerate(keys)},
     )
-    for i, key in enumerate(keys):
-        ctx.set_offload_key_position(key, 16 * (i + 1))
-    return ctx
 
 
 def _store(
@@ -147,10 +146,7 @@ def _store(
         actions = (
             [] if retain is None else [_act("cpu.retain", lease_id=retain, ttl_s=ttl_s)]
         )
-        ctx = _ctx(*actions)
-    for i, key in enumerate(keys):
-        if ctx.get_offload_key_position(key) is None:
-            ctx.set_offload_key_position(key, 16 * (i + 1))
+        ctx = _ctx(*actions, keys=keys)
     mgr.on_new_request(ctx)
     out = mgr.prepare_store(keys, ctx, trigger=_TRIGGER)
     assert out is not None
@@ -294,7 +290,9 @@ def test_release_applies_in_on_new_request(clock: _FakeClock, policy: str) -> No
     _store(mgr, [k2])
 
     # The release lands before this request's own prepare_store evicts.
-    assert _store(mgr, [k3], ctx=_ctx(_act("cpu.release", lease_id="L1"))) == [k1]
+    assert _store(
+        mgr, [k3], ctx=_ctx(_act("cpu.release", lease_id="L1"), keys=[k3])
+    ) == [k1]
 
 
 def test_release_cancels_retain_of_active_request(clock: _FakeClock) -> None:
@@ -372,7 +370,7 @@ def test_policy_hook_fires_on_edges_and_external_policy_still_evicts(
 
     # A failed store's lease that expired is swept before the key is re-inserted.
     mgr.reset_cache()
-    rf = _ctx(_act("cpu.retain", lease_id="L4", ttl_s=10.0))
+    rf = _ctx(_act("cpu.retain", lease_id="L4", ttl_s=10.0), keys=[k1])
     _store(mgr, [k1], ctx=rf, complete=False)
     mgr.complete_store([k1], rf, trigger=_TRIGGER, success=False)
     clock.advance(10.0)
@@ -467,11 +465,13 @@ def test_shared_envelope_children_each_retain_their_keys(clock: _FakeClock) -> N
             _act("cpu.retain", "a1", lease_id="S"),
         ]
     )
-    children = [ReqContext(f"{i}_parent", kv_hints=envelope) for i in range(2)]
+    children = [
+        ReqContext(f"{i}_parent", kv_hints=envelope, _offload_key_positions={key: 16})
+        for i, key in enumerate((k2, k3))
+    ]
     for child in children:
         mgr.on_new_request(child)
     for child, key in zip(children, (k2, k3)):
-        child.set_offload_key_position(key, 16)
         out = mgr.prepare_store([key], child, trigger=_TRIGGER)
         assert out is not None
         mgr.complete_store(out.keys_to_store, child, trigger=_TRIGGER)
@@ -488,7 +488,7 @@ def test_write_pending_in_flight_load_and_failed_store(
     k1, k2, k3 = _key(1), _key(2), _key(3)
 
     # Finishing while the write is pending still retains the chunk.
-    r1 = _ctx(_act("cpu.retain", lease_id="L1", ttl_s=30.0))
+    r1 = _ctx(_act("cpu.retain", lease_id="L1", ttl_s=30.0), keys=[k1])
     _store(mgr, [k1], ctx=r1, complete=False)
     mgr.complete_store([k1], r1, trigger=_TRIGGER, success=True)
     _store(mgr, [k2])

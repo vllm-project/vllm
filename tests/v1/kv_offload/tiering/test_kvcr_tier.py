@@ -444,16 +444,15 @@ def test_kvcr_tier_refreshes_processed_prefix(
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
 
+    keys = [make_offload_key(bytes([index]), 0) for index in range(5)]
     ctx = ReqContext(
         req_id="req",
         num_computed_tokens=computed,
         num_in_flight_tokens=in_flight,
         num_prompt_tokens=64 if computed is not None else None,
         num_tokens=total_tokens if computed is not None else None,
+        _offload_key_positions={key: (i + 1) * 16 for i, key in enumerate(keys)},
     )
-    keys = [make_offload_key(bytes([index]), 0) for index in range(5)]
-    for position, key in enumerate(keys):
-        ctx.set_offload_key_position(key, (position + 1) * 16)
     tier.on_new_request(ctx)
     tier.on_request_finished(ctx)
 
@@ -469,15 +468,12 @@ def test_kvcr_tier_batches_consecutive_completions(monkeypatch):
     context, without reordering requests that share keys."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
-    ctx = ReqContext(req_id="req")
-    ctx_next = ReqContext(req_id="req")
     head, middle, tail, future = map(OffloadKey, (b"h", b"m", b"t", b"f"))
-    for key, end_token in ((tail, 48), (head, 16), (future, 64)):
-        ctx.set_offload_key_position(key, end_token)
-    for key, end_token in ((head, 16), (middle, 32)):
-        ctx_next.set_offload_key_position(key, end_token)
-    other = ReqContext(req_id="other")
-    other.set_offload_key_position(head, 16)
+    ctx = ReqContext(
+        req_id="req", _offload_key_positions={tail: 48, head: 16, future: 64}
+    )
+    ctx_next = ReqContext(req_id="req", _offload_key_positions={head: 16, middle: 32})
+    other = ReqContext(req_id="other", _offload_key_positions={head: 16})
     tier.submit_store(_store_job(7, ctx, key=tail))
     tier.submit_load(_job(8, ctx_next, key=middle))
     tier.submit_store(_store_job(9, other, key=head))

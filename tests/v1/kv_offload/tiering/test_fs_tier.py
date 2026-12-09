@@ -1108,9 +1108,9 @@ def test_successful_store_emits_stored_event(fs_tier_with_events):
     """A completed store job emits one stored event with the job's keys."""
     tier = fs_tier_with_events
     keys = [key(1), key(2)]
-    ctx = ReqContext(req_id="fs-writer")
-    ctx.set_offload_key_position(keys[0], 16)
-    ctx.set_offload_key_position(keys[1], 32)
+    ctx = ReqContext(
+        req_id="fs-writer", _offload_key_positions={keys[0]: 16, keys[1]: 32}
+    )
     tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
     assert all(r.success for r in drain(tier))
 
@@ -1285,9 +1285,10 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
     )
     try:
         keys = [key(1), key(2)]
-        req_ctx = ReqContext(req_id="cascade")
-        for i, k in enumerate(keys):
-            req_ctx.set_offload_key_position(k, (i + 1) * 16)
+        req_ctx = ReqContext(
+            req_id="cascade",
+            _offload_key_positions={k: (i + 1) * 16 for i, k in enumerate(keys)},
+        )
         manager.on_new_request(req_ctx)
         assert (
             manager.prepare_store(keys, req_ctx, trigger=StoreTrigger.ON_COMPUTE)
