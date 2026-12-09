@@ -266,7 +266,7 @@ class UMBPStoreConnectorScheduler:
                 isinstance(spec, MambaSpec)
                 or getattr(spec, "cache_role", None) == SparseCacheRole.INDEXER
                 for group in kv_cache_config.kv_cache_groups
-                for spec in group.kv_cache_specs.values()
+                for spec in group.distinct_specs
             )
         ):
             # Core accepts only request-level load failures for several cache
