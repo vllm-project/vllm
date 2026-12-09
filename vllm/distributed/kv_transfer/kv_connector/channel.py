@@ -50,39 +50,30 @@ class KVReportStreams:
     """The workers' report streams and the order in which reports apply."""
 
     def __init__(self) -> None:
-        # Per worker rank: reports received and not yet taken, and the
-        # sequence number of the last one taken.
+        # Per worker rank: reports added and not yet taken, and the sequence
+        # number of the last one added.
         self._pending: defaultdict[int, deque[KVReport]] = defaultdict(deque)
-        self._taken: defaultdict[int, int] = defaultdict(int)
+        self._added: defaultdict[int, int] = defaultdict(int)
 
     def add(self, report: KVReport) -> None:
         self._pending[report.rank].append(report)
+        self._added[report.rank] = report.seq
 
     def missing(self, fence: dict[int, int]) -> bool:
         """Whether a report that `fence` names has not been added yet."""
-        return any(
-            self._taken[rank] + len(self._pending[rank]) < seq
-            for rank, seq in fence.items()
-        )
+        return any(self._added[rank] < seq for rank, seq in fence.items())
 
     def take(self, fence: dict[int, int] | None = None) -> list[KVConnectorOutput]:
         """Reports to apply with a step output whose fence (worker rank ->
         sequence number) is `fence`: every report up to the one it names,
         then each worker's reports up to its next step-bound one."""
+        fence = fence or {}
         reports: list[KVConnectorOutput] = []
-        for rank, seq in (fence or {}).items():
-            pending = self._pending[rank]
-            while self._taken[rank] < seq:
-                reports.append(self._pop(rank, pending))
         for rank, pending in self._pending.items():
-            while pending and not pending[0].step_bound:
-                reports.append(self._pop(rank, pending))
+            last = fence.get(rank, 0)
+            while pending and (pending[0].seq <= last or not pending[0].step_bound):
+                reports.append(pending.popleft().report)
         return reports
-
-    def _pop(self, rank: int, pending: deque[KVReport]) -> KVConnectorOutput:
-        report = pending.popleft()
-        self._taken[rank] = report.seq
-        return report.report
 
 
 class KVConnectorChannelSender:
