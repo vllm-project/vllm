@@ -437,9 +437,10 @@ def test_consecutive_sync_load_steps_name_their_own_reports(
 
 
 def test_next_output_names_a_lost_outputs_report(monkeypatch: pytest.MonkeyPatch):
-    """A step output may never reach the scheduler (dropped by fault recovery,
-    or a deferred step that is never sampled). The next output still names
-    that step's step-bound report, so the worker's stream does not stall."""
+    """A step output may never reach the scheduler (fault tolerance recovery
+    drops a deferred step when it drains the batch queue). The next output
+    still names that step's step-bound report, so the worker's stream does not
+    stall."""
     connector, channel = _connector_with_channel(monkeypatch)
     backend = connector.kv_connector
     assert isinstance(backend, Mock)
