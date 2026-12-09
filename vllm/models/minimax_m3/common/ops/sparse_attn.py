@@ -19,6 +19,11 @@ leaves the prefill kernels (which parallelize over the query dim) idle.
 
 import torch
 
+from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+    NVFP4_TILE_UNIT,
+    nvfp4_k_tile,
+    nvfp4_v_tile,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -93,6 +98,7 @@ def _gqa_sparse_fwd_kernel(
     BLOCK_SIZE_QH: tl.constexpr,
     USE_FP8: tl.constexpr,  # fp8 KV cache: dequantize K/V to q.dtype on load
     KV_SCALE_MODE: tl.constexpr,  # 0: none, 1: scalar, 2: [kv_head, token]
+    NVFP4_KV_HEADS: tl.constexpr = 0,  # > 0: NVFP4 pages (amd/ops/nvfp4_triton)
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
     pid_q = tl.program_id(0)
@@ -158,7 +164,7 @@ def _gqa_sparse_fwd_kernel(
                 + pid_kh * stride_kv_h
                 + off_n[None, :] * stride_kv_pos
                 + off_d[:, None] * stride_kv_d,
-                mask=d_mask[:, None] & pos_mask[None, :],
+                mask=d_mask[:, None] & pos_mask[None, :] & (NVFP4_KV_HEADS == 0),
                 other=0.0,
             )
             if USE_FP8:
@@ -174,6 +180,19 @@ def _gqa_sparse_fwd_kernel(
                         other=1.0,
                     )
                     k = (k * k_scale[None, :]).to(q.dtype)
+            if NVFP4_KV_HEADS > 0:
+                k = (
+                    nvfp4_k_tile(
+                        kv_cache_ptr + page * stride_kv_blk,
+                        pid_kh,
+                        NVFP4_KV_HEADS,
+                        pos_mask,
+                    ).to(tl.float32)
+                    * NVFP4_TILE_UNIT
+                )
+                if KV_SCALE_MODE == 1:
+                    k = k * tl.load(k_scale_ptr)
+                k = k.to(q.dtype)
             qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
             # causal: q_abs_pos - k_off >= block_start (c)
             qk += tl.where(off_q[:, None, :] >= c, 0, float("-inf"))
@@ -190,7 +209,7 @@ def _gqa_sparse_fwd_kernel(
                 + pid_kh * stride_kv_h
                 + off_n[:, None] * stride_kv_pos
                 + (head_dim + off_d[None, :]) * stride_kv_d,
-                mask=pos_mask[:, None] & d_mask[None, :],
+                mask=pos_mask[:, None] & d_mask[None, :] & (NVFP4_KV_HEADS == 0),
                 other=0.0,
             )
             if USE_FP8:
@@ -206,6 +225,19 @@ def _gqa_sparse_fwd_kernel(
                         other=1.0,
                     )
                     v = (v * v_scale[:, None]).to(q.dtype)
+            if NVFP4_KV_HEADS > 0:
+                v = (
+                    nvfp4_v_tile(
+                        kv_cache_ptr + page * stride_kv_blk,
+                        pid_kh,
+                        NVFP4_KV_HEADS,
+                        pos_mask,
+                    ).to(tl.float32)
+                    * NVFP4_TILE_UNIT
+                )
+                if KV_SCALE_MODE == 1:
+                    v = v * tl.load(v_scale_ptr)
+                v = v.to(q.dtype)
             acc_o += tl.dot(p.to(v.dtype), v)
             m_i = m_ij
             lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
@@ -287,8 +319,15 @@ def _gqa_sparse_decode_kernel(
     KV_SCALE_MODE: tl.constexpr,  # 0: none, 1: scalar, 2: [kv_head, token]
     USE_PDL: tl.constexpr,
     VARLEN: tl.constexpr,
+    NVFP4_KV_HEADS: tl.constexpr = 0,  # > 0: NVFP4 pages (amd/ops/nvfp4_triton)
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
+    if NVFP4_KV_HEADS > 0:
+        # NVFP4 tiles are fp16 in NVFP4_TILE_UNIT units without the global
+        # scale: fold both into the logit scale (and the output scale below).
+        sm_scale_log2e = sm_scale_log2e * NVFP4_TILE_UNIT
+        if KV_SCALE_MODE == 1:
+            sm_scale_log2e = sm_scale_log2e * tl.load(k_scale_ptr)
     # split-K over the topk dimension: pid(0) folds (query-token, chunk).
     pid_bc, pid_kh = tl.program_id(0), tl.program_id(1)
     pid_b = pid_bc % total_q
@@ -343,6 +382,8 @@ def _gqa_sparse_decode_kernel(
         mask=hd_mask,
         other=0.0,
     )
+    if NVFP4_KV_HEADS > 0:
+        q = q.to(tl.float16)  # fp16 dots against the fp16 NVFP4 tiles
 
     cur_idx_ptr = idx_base + chunk_start_topk * stride_tk
     for _ in tl.range(chunk_start_topk, chunk_end_topk):
@@ -363,7 +404,7 @@ def _gqa_sparse_decode_kernel(
             + pid_kh * stride_kv_h
             + off_n[None, :] * stride_kv_pos
             + off_d[:, None] * stride_kv_d,
-            mask=d_mask[:, None] & pos_mask[None, :],
+            mask=d_mask[:, None] & pos_mask[None, :] & (NVFP4_KV_HEADS == 0),
             other=0.0,
         )
         if USE_FP8:
@@ -379,6 +420,10 @@ def _gqa_sparse_decode_kernel(
                     other=1.0,
                 )
                 k = (k * k_scale[None, :]).to(q.dtype)
+        if NVFP4_KV_HEADS > 0:
+            k = nvfp4_k_tile(
+                kv_cache_ptr + page * stride_kv_blk, pid_kh, NVFP4_KV_HEADS, pos_mask
+            )
         qk = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
         qk += tl.where(pos_mask[None, :], 0, float("-inf"))
         qk += tl.dot(q, k) * sm_scale_log2e
@@ -394,7 +439,7 @@ def _gqa_sparse_decode_kernel(
             + pid_kh * stride_kv_h
             + off_n[:, None] * stride_kv_pos
             + (head_dim + off_d[None, :]) * stride_kv_d,
-            mask=pos_mask[:, None] & d_mask[None, :],
+            mask=pos_mask[:, None] & d_mask[None, :] & (NVFP4_KV_HEADS == 0),
             other=0.0,
         )
         if USE_FP8:
@@ -410,6 +455,10 @@ def _gqa_sparse_decode_kernel(
                     other=1.0,
                 )
                 v = (v * v_scale[:, None]).to(q.dtype)
+        if NVFP4_KV_HEADS > 0:
+            v = nvfp4_v_tile(
+                kv_cache_ptr + page * stride_kv_blk, pid_kh, NVFP4_KV_HEADS, pos_mask
+            )
         acc_o += tl.dot(p.to(v.dtype), v)
         lse_ij = m_safe + tl.log2(tl.exp2(lse_i - m_safe) + l_ij)
         m_i = tl.where(valid_blk, m_safe, m_i)
@@ -421,6 +470,10 @@ def _gqa_sparse_decode_kernel(
     # Empty chunks for active rows must store zero output; otherwise the merge
     # can hit 0 * NaN. All-empty padded rows may still produce NaNs in merge.
     scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), tl.zeros_like(lse_i))
+    if NVFP4_KV_HEADS > 0:
+        scale = scale * NVFP4_TILE_UNIT
+        if KV_SCALE_MODE == 1:
+            scale = scale * tl.load(v_scale_ptr)
     acc_o = acc_o * scale[:, None]
     tl.store(
         o_ptr
@@ -561,6 +614,8 @@ def minimax_m3_sparse_attn(
     topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
     use_fp8 = kv_cache.dtype in _FP8_DTYPES
+    # uint8 pages: NVFP4 K/V (2 slots per KV head, global scalar scales).
+    nvfp4_kv_heads = kv_cache.shape[1] // 2 if kv_cache.dtype == torch.uint8 else 0
     (
         k_scale_arg,
         v_scale_arg,
@@ -571,7 +626,7 @@ def minimax_m3_sparse_attn(
         kv_scale_mode,
     ) = (
         _kv_scale_args(output, num_kv_heads, k_scale, v_scale)
-        if use_fp8
+        if use_fp8 or nvfp4_kv_heads
         else (
             output,
             output,
@@ -623,6 +678,7 @@ def minimax_m3_sparse_attn(
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
         USE_FP8=use_fp8,
         KV_SCALE_MODE=kv_scale_mode,
+        NVFP4_KV_HEADS=nvfp4_kv_heads,
     )
 
 
@@ -658,6 +714,8 @@ def minimax_m3_sparse_attn_decode(
     max_topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
     use_fp8 = kv_cache.dtype in _FP8_DTYPES
+    # uint8 pages: NVFP4 K/V (2 slots per KV head, global scalar scales).
+    nvfp4_kv_heads = kv_cache.shape[1] // 2 if kv_cache.dtype == torch.uint8 else 0
     (
         k_scale_arg,
         v_scale_arg,
@@ -668,7 +726,7 @@ def minimax_m3_sparse_attn_decode(
         kv_scale_mode,
     ) = (
         _kv_scale_args(output, num_kv_heads, k_scale, v_scale)
-        if use_fp8
+        if use_fp8 or nvfp4_kv_heads
         else (
             output,
             output,
@@ -743,7 +801,10 @@ def minimax_m3_sparse_attn_decode(
         KV_SCALE_MODE=kv_scale_mode,
         USE_PDL=use_pdl,
         VARLEN=varlen,
+        NVFP4_KV_HEADS=nvfp4_kv_heads,
         **pdl_launch,
+        # NVFP4 tile decode spills at the default 4 warps (2x slower at 64 reqs).
+        **({"num_warps": 8} if nvfp4_kv_heads else {}),
     )
     merge_grid = (total_q, num_heads)
     _merge_topk_attn_out_kernel[merge_grid](

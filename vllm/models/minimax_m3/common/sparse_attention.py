@@ -233,6 +233,12 @@ class MiniMaxM3SparsePrefillMetadata:
     query_req_id: torch.Tensor | None = None
     query_abs_pos: torch.Tensor | None = None
 
+    # Triton NVFP4 prefill: the compact dequantized cache's page starts and
+    # block table (``minimax_m3_nvfp4_kv_dequant_layout``); None decodes the
+    # NVFP4 pages in the attend kernel instead.
+    dequant_page_start: torch.Tensor | None = None
+    dequant_block_table: torch.Tensor | None = None
+
 
 @dataclass
 class MiniMaxM3SparseDecodeMetadata:
@@ -493,6 +499,9 @@ class MiniMaxM3SparseImpl(AttentionImplBase[MiniMaxM3SparseMetadata]):
 class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
     """Triton block-sparse attend (`minimax_m3_sparse_attn`) + Triton decode."""
 
+    # uint8 NVFP4 pages (ROCm byte layout), decoded in the kernels.
+    use_nvfp4_kv: bool = False
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -521,17 +530,30 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         hd = self.head_size
         q = query[:num_tokens].view(-1, self.num_heads, hd)
         out = output[:num_tokens].view(-1, self.num_heads, hd)
-        kv_cache = (
-            kv_cache.view(self.kv_cache_fp8_dtype) if self.use_fp8_kv else kv_cache
+        scaled = self.use_fp8_kv or self.use_nvfp4_kv
+        attn_prefill, attn_decode = (
+            minimax_m3_sparse_attn,
+            minimax_m3_sparse_attn_decode,
         )
-        k_scale = getattr(layer, "_k_scale", None) if self.use_fp8_kv else None
-        v_scale = getattr(layer, "_v_scale", None) if self.use_fp8_kv else None
+        if self.use_nvfp4_kv:
+            # Only the common kernels decode NVFP4 pages (not the ROCm fork).
+            from vllm.models.minimax_m3.common.ops import sparse_attn as _common
+
+            attn_prefill = _common.minimax_m3_sparse_attn
+            attn_decode = _common.minimax_m3_sparse_attn_decode
+        kv_cache = (
+            kv_cache.view(self.kv_cache_fp8_dtype)
+            if self.use_fp8_kv and not self.use_nvfp4_kv
+            else kv_cache
+        )
+        k_scale = getattr(layer, "_k_scale", None) if scaled else None
+        v_scale = getattr(layer, "_v_scale", None) if scaled else None
 
         # Decode [:nd]: split-K over the selected blocks (request-major chunks).
         if main_md.num_decodes > 0:
             d = main_md.decode
             assert d is not None
-            minimax_m3_sparse_attn_decode(
+            attn_decode(
                 q[:nd],
                 kv_cache,
                 topk[:, :nd, :],
@@ -551,11 +573,36 @@ class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
         if main_md.num_prefills > 0:
             p = main_md.prefill
             assert p is not None
-            minimax_m3_sparse_attn(
+            prefill_cache, prefill_block_table = kv_cache, p.block_table
+            if (
+                p.dequant_block_table is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # Decode each attended NVFP4 page once instead of once per query
+                # token, then run the bf16 attend over the compact copy.
+                from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+                    minimax_m3_nvfp4_kv_dequant_pages,
+                )
+
+                assert p.dequant_page_start is not None
+                prefill_cache = minimax_m3_nvfp4_kv_dequant_pages(
+                    kv_cache,
+                    p.block_table,
+                    p.seq_lens,
+                    p.dequant_page_start,
+                    p.dequant_block_table.shape[1],
+                    p.total_kv_blocks,
+                    k_scale,
+                    v_scale,
+                    q.dtype,
+                )
+                prefill_block_table = p.dequant_block_table
+                attn_prefill, k_scale, v_scale = minimax_m3_sparse_attn, None, None
+            attn_prefill(
                 q[nd:],
-                kv_cache,
+                prefill_cache,
                 topk[:, nd:num_tokens, :],
-                p.block_table,
+                prefill_block_table,
                 p.cu_seqlens_q,
                 p.seq_lens,
                 p.context_lens,
@@ -647,6 +694,25 @@ def select_main_backend_and_impl_cls(
             f"cache dtype, got {kv_cache_dtype}"
         )
     if use_nvfp4 and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            # No FlyDSL NVFP4 kernels for gfx1250: the Triton attend decodes
+            # the same pages.
+            from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
+                MiniMaxM3SparseRocmNvfp4TritonBackend,
+                MiniMaxM3SparseRocmNvfp4TritonImpl,
+            )
+
+            logger.info_once(
+                "MiniMax M3 sparse attention selected Triton NVFP4 "
+                "(gfx1250, topk_blocks=%s)",
+                topk_blocks,
+            )
+            return (
+                MiniMaxM3SparseRocmNvfp4TritonBackend,
+                MiniMaxM3SparseRocmNvfp4TritonImpl,
+            )
         from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
             MiniMaxM3SparseRocmNvfp4Backend,
             MiniMaxM3SparseRocmNvfp4Impl,

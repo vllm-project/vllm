@@ -194,6 +194,12 @@ class MiniMaxM3IndexerPrefillMetadata:
     block_table: torch.Tensor
     max_query_len: int
     max_seq_len: int
+    # ROCm NVFP4 index pages: the compact dequantized cache's page count, page
+    # starts and block table (``minimax_m3_nvfp4_kv_dequant_layout``); None
+    # scores the NVFP4 pages in the kernel instead.
+    dequant_total_pages: int = 0
+    dequant_page_start: torch.Tensor | None = None
+    dequant_block_table: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -519,10 +525,33 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         if index_md.num_prefills > 0:
             p = index_md.prefill
             assert p is not None
+            prefill_q, prefill_kv, prefill_block_table = iq[nd:], kv, p.block_table
+            if (
+                p.dequant_block_table is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                # Decode each NVFP4 index page once into compact FP8 pages
+                # (`e4m3_rn_satfinite(e2m1 * scale)`, as the NVIDIA Q8KV8
+                # prefill gathers them) and score those with the e4m3 Q.
+                from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+                    minimax_m3_nvfp4_index_dequant_pages,
+                )
+
+                assert p.dequant_page_start is not None
+                prefill_kv = minimax_m3_nvfp4_index_dequant_pages(
+                    kv,
+                    p.block_table,
+                    p.seq_lens,
+                    p.dequant_page_start,
+                    p.dequant_block_table.shape[1],
+                    p.dequant_total_pages,
+                    torch.float8_e4m3fn,
+                )
+                prefill_block_table = p.dequant_block_table
             score = minimax_m3_index_score(
-                iq[nd:],
-                kv,
-                p.block_table,
+                prefill_q,
+                prefill_kv,
+                prefill_block_table,
                 p.cu_seqlens_q,
                 p.seq_lens,
                 p.context_lens,
@@ -604,9 +633,10 @@ def select_indexer_impl_cls(
     is_fp8 = indexer_kv_dtype in ("fp8", "fp8_e4m3")
     if is_fp8:
         if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx942
+            from vllm.platforms.rocm import on_gfx942, on_gfx1250
 
-            fp8_ok = on_gfx942()
+            # gfx1250 (WMMA) has OCP e4m3 dots like gfx942's fnuz ones.
+            fp8_ok = on_gfx942() or on_gfx1250()
         else:
             fp8_ok = is_cuda and current_platform.supports_fp8()
         if not fp8_ok:
@@ -616,7 +646,14 @@ def select_indexer_impl_cls(
                 "supports fp8 through the AITER MSA indexer."
             )
     is_sm100 = is_cuda and current_platform.is_device_capability_family(100)
-    if indexer_kv_dtype == "nvfp4":
+    # gfx1250 has no NVFP4 indexer kernels; the Triton scorers decode the ROCm
+    # index pages (amd/ops/nvfp4_triton.py) in-kernel instead.
+    rocm_nvfp4_triton = False
+    if indexer_kv_dtype == "nvfp4" and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        rocm_nvfp4_triton = on_gfx1250()
+    if indexer_kv_dtype == "nvfp4" and not rocm_nvfp4_triton:
         if not (
             is_cuda
             and (
@@ -669,7 +706,7 @@ def select_indexer_impl_cls(
             indexer_kv_dtype,
         )
         return MiniMaxM3IndexerFlashInferImpl
-    if indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3"):
+    if indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3") and not rocm_nvfp4_triton:
         raise NotImplementedError(
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the "
             "Triton indexer impl."
@@ -681,6 +718,12 @@ def select_indexer_impl_cls(
         indexer_kv_dtype,
         is_sm100,
     )
+    if rocm_nvfp4_triton:
+        from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
+            MiniMaxM3IndexerRocmNvfp4TritonImpl,
+        )
+
+        return MiniMaxM3IndexerRocmNvfp4TritonImpl
     return MiniMaxM3IndexerTritonImpl
 
 

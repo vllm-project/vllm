@@ -11,7 +11,7 @@ context-parallel (`ops/index_cp`).
 
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd.indexer_msa import (
@@ -23,11 +23,20 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     MiniMaxM3IndexerMSAMetadata,
     _score_width,
 )
+from vllm.models.minimax_m3.amd.sparse_attention_nvfp4 import (
+    nvfp4_dequant_page_budget,
+)
 from vllm.models.minimax_m3.common.indexer import (
+    MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerDecodeMetadata,
     MiniMaxM3IndexerImpl,
+    MiniMaxM3IndexerMetadata,
+    MiniMaxM3IndexerTritonImpl,
+    MiniMaxM3IndexerTritonMetadataBuilder,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
@@ -261,3 +270,59 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 num_valid_pages=md.prefill_num_valid_pages,
             )
         return decode_topk, prefill_topk
+
+
+class MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder(
+    MiniMaxM3IndexerTritonMetadataBuilder
+):
+    """Adds the compact layout prefill dequantizes its NVFP4 index pages into."""
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+    ) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.max_dequant_pages = nvfp4_dequant_page_budget(
+            vllm_config, kv_cache_spec.block_size
+        )
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> MiniMaxM3IndexerMetadata:
+        from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
+            minimax_m3_nvfp4_kv_dequant_layout,
+        )
+
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        p = metadata.prefill
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        if p is None or seq_lens_cpu is None:
+            return metadata
+        block = self.kv_cache_spec.block_size
+        total = int(((seq_lens_cpu[metadata.num_decodes :] + block - 1) // block).sum())
+        if total <= self.max_dequant_pages:
+            p.dequant_total_pages = total
+            p.dequant_page_start, p.dequant_block_table = (
+                minimax_m3_nvfp4_kv_dequant_layout(p.seq_lens, p.max_seq_len)
+            )
+        return metadata
+
+
+class MiniMaxM3IndexerRocmNvfp4TritonBackend(MiniMaxM3IndexerBackend):
+    """NVFP4 index pages scored by the Triton indexer (gfx1250)."""
+
+    @staticmethod
+    def get_builder_cls() -> type[MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder]:
+        return MiniMaxM3IndexerRocmNvfp4TritonMetadataBuilder
+
+
+class MiniMaxM3IndexerRocmNvfp4TritonImpl(MiniMaxM3IndexerTritonImpl):
+    """Triton indexer over NVFP4 index pages; prefill scores an FP8 copy."""
+
+    indexer_backend_cls = MiniMaxM3IndexerRocmNvfp4TritonBackend
