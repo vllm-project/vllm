@@ -300,6 +300,20 @@ pub struct BenchServeArgs {
     #[arg(long, default_value = "{(256,256,1): 0.5, (720,1280,1): 0.5}")]
     pub random_mm_bucket_config: String,
 
+    /// Reuse one deterministic image per bucket across requests (cache-hit workload).
+    #[arg(long, default_value_t = false)]
+    pub random_mm_share_image: bool,
+
+    /// Attach a stable per-bucket `uuid` to each shared image part
+    /// (requires `--random-mm-share-image`).
+    #[arg(long, default_value_t = false)]
+    pub random_mm_share_image_uuid: bool,
+
+    /// Fraction of requests in `[0.0, 1.0]` that reuse the per-bucket shared
+    /// image (default `1.0`; requires `--random-mm-share-image`).
+    #[arg(long, allow_negative_numbers = true)]
+    pub random_mm_hit_rate: Option<f64>,
+
     /// Enable multimodal chat transformation for datasets that support it.
     /// The dataset pre-builds the OpenAI chat `messages` array (text part +
     /// multimodal items) at generation time, and the request sends it verbatim.

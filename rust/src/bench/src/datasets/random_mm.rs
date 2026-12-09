@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 
@@ -14,11 +16,69 @@ use crate::error::{BenchError, Result};
 use crate::tokenizer::TokenizerKind;
 
 /// A bucket key: (height, width, num_frames). num_frames=1 means image, >1 means video.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MmBucketKey {
     pub height: u32,
     pub width: u32,
     pub num_frames: u32,
+}
+
+/// How synthetic images are reused across requests in a `random-mm` dataset.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum RandomMmImageShare {
+    /// Generate a distinct random image per item (cache-miss workload).
+    #[default]
+    Unique,
+    /// Reuse one deterministic image per bucket for `hit_rate` of requests (content-hash cache hits).
+    SharedImage { hit_rate: f64 },
+    /// Reuse one deterministic image + stable `uuid` per bucket for `hit_rate` of requests (UUID cache hits).
+    SharedImageWithUuid { hit_rate: f64 },
+}
+
+impl RandomMmImageShare {
+    pub fn from_flags(share_image: bool, share_uuid: bool, hit_rate: Option<f64>) -> Result<Self> {
+        if share_uuid && !share_image {
+            return Err(BenchError::Config(
+                "--random-mm-share-image-uuid requires --random-mm-share-image".into(),
+            ));
+        }
+        if hit_rate.is_some() && !share_image {
+            return Err(BenchError::Config(
+                "--random-mm-hit-rate requires --random-mm-share-image".into(),
+            ));
+        }
+        if !share_image {
+            return Ok(Self::Unique);
+        }
+        let hit_rate = hit_rate.unwrap_or(1.0);
+        if !hit_rate.is_finite() || !(0.0..=1.0).contains(&hit_rate) {
+            return Err(BenchError::Config(format!(
+                "--random-mm-hit-rate must be finite and in [0.0, 1.0], got {hit_rate}"
+            )));
+        }
+        Ok(if share_uuid {
+            Self::SharedImageWithUuid { hit_rate }
+        } else {
+            Self::SharedImage { hit_rate }
+        })
+    }
+
+    pub fn hit_rate(self) -> Option<f64> {
+        match self {
+            Self::Unique => None,
+            Self::SharedImage { hit_rate } | Self::SharedImageWithUuid { hit_rate } => {
+                Some(hit_rate)
+            }
+        }
+    }
+
+    pub fn with_hit_rate(self, hit_rate: f64) -> Self {
+        match self {
+            Self::Unique => Self::Unique,
+            Self::SharedImage { .. } => Self::SharedImage { hit_rate },
+            Self::SharedImageWithUuid { .. } => Self::SharedImageWithUuid { hit_rate },
+        }
+    }
 }
 
 /// Per-modality hard caps.
@@ -177,15 +237,22 @@ pub fn parse_bucket_config(s: &str) -> Result<Vec<(MmBucketKey, f64)>> {
 /// JSON fragment prefix/suffix for image content blocks.
 const IMG_JSON_PREFIX: &str = r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"#;
 const IMG_JSON_SUFFIX: &str = r#""}}"#;
+const IMG_JSON_UUID_MID: &str = r#""},"uuid":"#;
 
 /// Generate a synthetic random JPEG image and return it as a pre-serialized JSON fragment.
 ///
 /// Builds the complete JSON string in a single allocation:
 /// `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,<b64>"}}`
+/// (with `,"uuid":"<uuid>"` before the closing brace when `uuid` is `Some`).
 ///
 /// The base64 data is written directly into the final string — no intermediate
 /// String or format!() copy.
-fn generate_random_image(width: u32, height: u32, rng: &mut StdRng) -> Result<Arc<str>> {
+fn generate_random_image(
+    width: u32,
+    height: u32,
+    rng: &mut StdRng,
+    uuid: Option<&str>,
+) -> Result<Arc<str>> {
     let pixel_count = (width as usize) * (height as usize) * 3;
     let mut pixels = vec![0u8; pixel_count];
     rng.fill(pixels.as_mut_slice());
@@ -201,15 +268,27 @@ fn generate_random_image(width: u32, height: u32, rng: &mut StdRng) -> Result<Ar
 
     let jpeg_bytes = buf.into_inner();
 
-    // Pre-compute exact output size: prefix + base64_len + suffix
+    // Pre-compute exact output size: prefix + base64_len + suffix (or uuid field)
     let b64_len = jpeg_bytes.len().div_ceil(3) * 4;
-    let total_len = IMG_JSON_PREFIX.len() + b64_len + IMG_JSON_SUFFIX.len();
+    let quoted_uuid = uuid.map(|id| serde_json::to_string(id).expect("string serialization"));
+    let tail_len = match &quoted_uuid {
+        Some(q) => IMG_JSON_UUID_MID.len() + q.len() + 1,
+        None => IMG_JSON_SUFFIX.len(),
+    };
+    let total_len = IMG_JSON_PREFIX.len() + b64_len + tail_len;
 
     // Single allocation: write base64 directly into the JSON fragment string
     let mut json_fragment = String::with_capacity(total_len);
     json_fragment.push_str(IMG_JSON_PREFIX);
     base64::engine::general_purpose::STANDARD.encode_string(&jpeg_bytes, &mut json_fragment);
-    json_fragment.push_str(IMG_JSON_SUFFIX);
+    match &quoted_uuid {
+        Some(q) => {
+            json_fragment.push_str(IMG_JSON_UUID_MID);
+            json_fragment.push_str(q);
+            json_fragment.push('}');
+        }
+        None => json_fragment.push_str(IMG_JSON_SUFFIX),
+    }
 
     Ok(Arc::from(json_fragment))
 }
@@ -283,7 +362,7 @@ fn sample_mm_items(
         } else {
             image_count += 1;
         }
-        result.push(key.clone());
+        result.push(*key);
     }
 
     result
@@ -293,6 +372,7 @@ fn sample_mm_items(
 ///
 /// Mirrors Python's RandomMultiModalDataset.sample() from datasets.py.
 /// Generates text prompts with exact token lengths and random images/videos.
+#[allow(clippy::too_many_arguments)]
 pub fn generate_random_mm_dataset(
     tokenizer: &TokenizerKind,
     num_requests: usize,
@@ -307,6 +387,7 @@ pub fn generate_random_mm_dataset(
     limit: &MmLimitPerPrompt,
     buckets: &[(MmBucketKey, f64)],
     enable_multimodal_chat: bool,
+    image_share: RandomMmImageShare,
 ) -> Result<Vec<SampleRequest>> {
     if !(0.0..=1.0).contains(&num_mm_items_range_ratio) {
         return Err(BenchError::Config(
@@ -427,22 +508,72 @@ pub fn generate_random_mm_dataset(
         .collect();
     let prompts = prompts?;
 
+    // When sharing images across requests, deterministically select exact
+    // `round(num_requests * hit_rate)` hit requests and pre-generate one
+    // deterministic image per active bucket (independent of request `seed` so
+    // warmup primes the cache for the measured batch).
+    let (is_hit, shared_images): (Vec<bool>, Option<HashMap<MmBucketKey, Arc<str>>>) =
+        match image_share.hit_rate() {
+            None => (Vec::new(), None),
+            Some(hit_rate) => {
+                let hit_count = ((num_requests as f64) * hit_rate)
+                    .round()
+                    .clamp(0.0, num_requests as f64) as usize;
+                let mut flags = vec![false; num_requests];
+                flags[..hit_count].fill(true);
+                flags.shuffle(&mut rng);
+                let shared = if hit_count == 0 {
+                    None
+                } else {
+                    let with_uuid =
+                        matches!(image_share, RandomMmImageShare::SharedImageWithUuid { .. });
+                    let mut map = HashMap::with_capacity(buckets.len());
+                    for (i, (key, prob)) in buckets.iter().enumerate() {
+                        if *prob <= 0.0 || map.contains_key(key) {
+                            continue;
+                        }
+                        let mut img_rng =
+                            StdRng::seed_from_u64(0xC0FFEE_u64.wrapping_add(i as u64));
+                        let uuid = with_uuid.then(|| format!("mm-bench-bucket{i}"));
+                        let fragment = generate_random_image(
+                            key.width,
+                            key.height,
+                            &mut img_rng,
+                            uuid.as_deref(),
+                        )?;
+                        map.insert(*key, fragment);
+                    }
+                    Some(map)
+                };
+                (flags, shared)
+            }
+        };
+
     // Generate images for each request (parallel per request)
     // Each request gets its own RNG seeded deterministically.
     let rid_prefix = request_id_prefix.to_string();
+    let shared_ref = shared_images.as_ref();
+    let with_miss_uuid = matches!(image_share, RandomMmImageShare::SharedImageWithUuid { .. });
     let result: Vec<SampleRequest> = prompts
         .into_par_iter()
         .enumerate()
         .map(|(i, prompt)| {
-            let mut item_rng =
-                StdRng::seed_from_u64(seed.wrapping_add(i as u64).wrapping_add(0xBEEF));
-            let mm_items: Vec<Arc<str>> = mm_configs[i]
-                .iter()
-                .map(|key| {
-                    generate_random_image(key.width, key.height, &mut item_rng)
-                        .expect("Image generation should not fail")
-                })
-                .collect();
+            let mm_items: Vec<Arc<str>> = if is_hit.get(i).copied().unwrap_or(false) {
+                let shared = shared_ref.expect("shared images exist when hit_count > 0");
+                mm_configs[i].iter().map(|key| shared[key].clone()).collect()
+            } else {
+                let mut item_rng =
+                    StdRng::seed_from_u64(seed.wrapping_add(i as u64).wrapping_add(0xBEEF));
+                mm_configs[i]
+                    .iter()
+                    .enumerate()
+                    .map(|(item_idx, key)| {
+                        let uuid = with_miss_uuid.then(|| format!("mm-bench-miss-{i}-{item_idx}"));
+                        generate_random_image(key.width, key.height, &mut item_rng, uuid.as_deref())
+                            .expect("Image generation should not fail")
+                    })
+                    .collect()
+            };
 
             let mm_content: Option<Arc<[Arc<str>]>> = if mm_items.is_empty() {
                 None
@@ -643,15 +774,172 @@ mod tests {
     #[test]
     fn test_generate_random_image() {
         let mut rng = StdRng::seed_from_u64(42);
-        let result = generate_random_image(64, 64, &mut rng).unwrap();
+        let result = generate_random_image(64, 64, &mut rng, None).unwrap();
         // Result is a pre-serialized JSON fragment
         assert!(
             result
                 .starts_with(r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"#)
         );
         assert!(result.ends_with(r#""}}"#));
-        // Verify it's valid JSON
+        // Verify it's valid JSON without uuid
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(parsed["type"], "image_url");
+        assert!(parsed.get("uuid").is_none());
+
+        let mut rng_uuid = StdRng::seed_from_u64(42);
+        let with_uuid =
+            generate_random_image(64, 64, &mut rng_uuid, Some("mm-bench-bucket0")).unwrap();
+        let parsed_uuid: serde_json::Value = serde_json::from_str(&with_uuid).unwrap();
+        assert_eq!(parsed_uuid["type"], "image_url");
+        assert_eq!(parsed_uuid["image_url"]["url"], parsed["image_url"]["url"]);
+        assert_eq!(parsed_uuid["uuid"], "mm-bench-bucket0");
+    }
+
+    #[test]
+    fn test_random_mm_image_share_from_flags() {
+        assert_eq!(
+            RandomMmImageShare::from_flags(false, false, None).unwrap(),
+            RandomMmImageShare::Unique
+        );
+        assert_eq!(
+            RandomMmImageShare::from_flags(true, false, None).unwrap(),
+            RandomMmImageShare::SharedImage { hit_rate: 1.0 }
+        );
+        assert_eq!(
+            RandomMmImageShare::from_flags(true, true, None).unwrap(),
+            RandomMmImageShare::SharedImageWithUuid { hit_rate: 1.0 }
+        );
+        assert_eq!(
+            RandomMmImageShare::from_flags(true, false, Some(0.5)).unwrap(),
+            RandomMmImageShare::SharedImage { hit_rate: 0.5 }
+        );
+        assert_eq!(
+            RandomMmImageShare::from_flags(true, true, Some(0.0)).unwrap(),
+            RandomMmImageShare::SharedImageWithUuid { hit_rate: 0.0 }
+        );
+
+        let err = RandomMmImageShare::from_flags(false, true, None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--random-mm-share-image-uuid requires --random-mm-share-image"),
+            "{err}"
+        );
+        let err = RandomMmImageShare::from_flags(false, false, Some(0.5)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--random-mm-hit-rate requires --random-mm-share-image"),
+            "{err}"
+        );
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            assert!(
+                RandomMmImageShare::from_flags(true, false, Some(bad)).is_err(),
+                "expected error for hit_rate={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shared_images_are_identical_across_requests_and_seeds() {
+        let tok = super::super::test_support::test_tokenizer();
+        let buckets = vec![(
+            MmBucketKey {
+                height: 32,
+                width: 32,
+                num_frames: 1,
+            },
+            1.0,
+        )];
+        let limit = MmLimitPerPrompt { image: 1, video: 0 };
+        let generate = |num_requests, seed, share| {
+            generate_random_mm_dataset(
+                &tok,
+                num_requests,
+                8,
+                4,
+                0,
+                crate::config::RangeRatio {
+                    input: 0.0,
+                    output: 0.0,
+                },
+                seed,
+                "req-",
+                1,
+                0.0,
+                &limit,
+                &buckets,
+                false,
+                share,
+            )
+            .unwrap()
+        };
+
+        fn img(reqs: &[SampleRequest], i: usize) -> &str {
+            reqs[i].multi_modal_content.as_ref().unwrap()[0].as_ref()
+        }
+
+        // SharedImage @ 1.0: warmup (seed + 1) and measured (seed) emit the exact same fragment.
+        let warmup = generate(2, 1, RandomMmImageShare::SharedImage { hit_rate: 1.0 });
+        let measured = generate(2, 0, RandomMmImageShare::SharedImage { hit_rate: 1.0 });
+        assert_eq!(img(&measured, 0), img(&measured, 1));
+        assert_eq!(img(&warmup, 0), img(&measured, 0));
+        let shared_hash_frag = img(&measured, 0).to_string();
+        let parsed: serde_json::Value = serde_json::from_str(&shared_hash_frag).unwrap();
+        assert!(parsed.get("uuid").is_none());
+
+        // SharedImageWithUuid @ 1.0: identical fragment + stable bucket uuid across seeds.
+        let warmup_uuid = generate(
+            2,
+            1,
+            RandomMmImageShare::SharedImageWithUuid { hit_rate: 1.0 },
+        );
+        let measured_uuid = generate(
+            2,
+            0,
+            RandomMmImageShare::SharedImageWithUuid { hit_rate: 1.0 },
+        );
+        assert_eq!(img(&warmup_uuid, 0), img(&measured_uuid, 0));
+        assert_eq!(img(&measured_uuid, 0), img(&measured_uuid, 1));
+        let shared_uuid_frag = img(&measured_uuid, 0).to_string();
+        let parsed_uuid: serde_json::Value = serde_json::from_str(&shared_uuid_frag).unwrap();
+        assert_eq!(parsed_uuid["uuid"], "mm-bench-bucket0");
+        assert_eq!(parsed_uuid["image_url"]["url"], parsed["image_url"]["url"]);
+
+        // Exact hit/miss counts at 0.0, 0.5, 1.0 for both SharedImage and SharedImageWithUuid.
+        for (rate, expected_hits) in [(0.0, 0usize), (0.5, 5), (1.0, 10)] {
+            let hash_reqs = generate(10, 42, RandomMmImageShare::SharedImage { hit_rate: rate });
+            let hash_hits = (0..10).filter(|&i| img(&hash_reqs, i) == shared_hash_frag).count();
+            assert_eq!(hash_hits, expected_hits, "SharedImage hit_rate={rate}");
+            let hash_misses: std::collections::HashSet<&str> = (0..10)
+                .map(|i| img(&hash_reqs, i))
+                .filter(|&frag| frag != shared_hash_frag)
+                .collect();
+            assert_eq!(hash_misses.len(), 10 - expected_hits);
+
+            let uuid_reqs = generate(
+                10,
+                42,
+                RandomMmImageShare::SharedImageWithUuid { hit_rate: rate },
+            );
+            let uuid_hits = (0..10).filter(|&i| img(&uuid_reqs, i) == shared_uuid_frag).count();
+            assert_eq!(
+                uuid_hits, expected_hits,
+                "SharedImageWithUuid hit_rate={rate}"
+            );
+            let mut miss_uuids = std::collections::HashSet::new();
+            for i in 0..10 {
+                let frag = img(&uuid_reqs, i);
+                if frag != shared_uuid_frag {
+                    let v: serde_json::Value = serde_json::from_str(frag).unwrap();
+                    let u = v["uuid"].as_str().expect("miss request carries unique uuid");
+                    assert_eq!(u, format!("mm-bench-miss-{i}-0"));
+                    assert!(miss_uuids.insert(u.to_string()));
+                }
+            }
+            assert_eq!(miss_uuids.len(), 10 - expected_hits);
+        }
+
+        // Unique: requests get distinct images.
+        let unique = generate(2, 0, RandomMmImageShare::Unique);
+        assert_ne!(img(&unique, 0), img(&unique, 1));
     }
 }
