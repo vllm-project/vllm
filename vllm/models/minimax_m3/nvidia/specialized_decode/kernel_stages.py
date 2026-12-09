@@ -657,7 +657,18 @@ class KernelContext:
     def _build_front(self) -> None:
         from .kernels.front import QkvFrontStage
 
-        for lk in self.layers.values():
+        # The fused front writes unit-scale KV. Agree per layer because changing
+        # fronts also changes the preceding MoE's cross-rank push.
+        layers = list(self.layers.values())
+        use_fused = torch.tensor(
+            [lk.attn._k_scale_float == lk.attn._v_scale_float == 1.0 for lk in layers],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        dist.all_reduce(use_fused, op=dist.ReduceOp.MIN, group=self.cpu_group)
+        for lk, fused in zip(layers, use_fused.tolist()):
+            if not fused:
+                continue
             layer, attn = lk.layer, lk.attn
             heads = attn.num_heads + 2 * attn.num_kv_heads + attn.num_idx_heads + 1
             # The stock MXFP8 linear may keep a [K, N] view (CuTe-DSL); the kernel reads
