@@ -5386,12 +5386,12 @@ steps:
 
 #-------------------------------------------------------  mi355 · quantization  --------------------------------------------------------#
 
-- label: ":amd: (MI355) Quantization Shard %N"
+- label: ":amd: (MI355 DPX) Quantization Shard %N"
   timeout_in_minutes: 115
   parallelism: 4
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
-  agent_pool: mi355_1
+  agent_pool: mi355_dpx
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - csrc/
@@ -6476,7 +6476,7 @@ steps:
   - vllm/platforms/rocm.py
   - tests/evals/gpt_oss/
   commands:
-  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
 
 - label: ":amd: (R9700) GPQA Eval (GPT-OSS) (AITER)"
   timeout_in_minutes: 90
@@ -6497,4 +6497,4 @@ steps:
   - vllm/platforms/rocm.py
   - tests/evals/gpt_oss/
   commands:
-  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
