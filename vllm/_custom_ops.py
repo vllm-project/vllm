@@ -1874,6 +1874,21 @@ def silu_and_mul_mxfp4_experts_quant(
 
 
 # fp8
+def fp8_skinny_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """`(a @ b.T) * a_scale * b_scale + bias` in BF16 for 1 to 32 rows of FP8
+    E4M3 `a`, an FP8 E4M3 `b` of shape [N, K] and per-tensor FP32 scales.
+    SM12x only."""
+    out = torch.empty(a.shape[0], b.shape[0], dtype=torch.bfloat16, device=a.device)
+    torch.ops._C.fp8_skinny_mm(out, a, b, a_scale, b_scale, bias)
+    return out
+
+
 def scaled_fp8_quant(
     input: torch.Tensor,
     scale: torch.Tensor | None = None,

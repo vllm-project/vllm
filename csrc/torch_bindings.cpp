@@ -570,6 +570,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor cache_offsets, Tensor k_scale, Tensor scale_offsets, "
       "int rotary_dim, float eps, str kv_cache_dtype) -> ()");
 
+#ifdef VLLM_ENABLE_FP8_SKINNY_MM
+  ops.def(
+      "fp8_skinny_mm(Tensor! out, Tensor a, Tensor b, Tensor a_scale, "
+      "Tensor b_scale, Tensor? bias) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_FUSED_KDA_DECODE
   ops.def(
       "fused_kda_decode("
@@ -957,6 +963,9 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&fused_minimax_m3_qknorm_rope_kv_insert));
   ops.impl("fused_minimax_m3_dspark_context_kv",
            TORCH_BOX(&fused_minimax_m3_dspark_context_kv));
+#ifdef VLLM_ENABLE_FP8_SKINNY_MM
+  ops.impl("fp8_skinny_mm", TORCH_BOX(&fp8_skinny_mm));
+#endif
 #ifdef VLLM_ENABLE_FUSED_KDA_DECODE
   ops.impl("fused_kda_decode", TORCH_BOX(&fused_kda_decode));
 #endif

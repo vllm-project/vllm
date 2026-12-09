@@ -846,6 +846,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "${CUTLASS_DIR}/examples/common"
   )
 
+  # FP8 GEMM for up to 32 tokens (vllm/model_executor/kernels/linear/fp8/skinny.py).
+  optional_cuda_sources(fp8_skinny_mm
+    ARCHS 12.8: 12.0af 12.1af
+    SRCS "csrc/quantization/w8a8/fp8_skinny/fp8_skinny_mm.cu"
+    DEFINES VLLM_ENABLE_FP8_SKINNY_MM=1
+  )
+
   optional_cuda_sources(fused_kda_decode
     ARCHS 13.0: 9.0a 10.0f 12.0f
     SRCS "csrc/kimi_k3/fused_kda_decode_kernel.cu"

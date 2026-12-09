@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import torch
+
+import vllm._custom_ops as ops
+import vllm.envs as envs
+from vllm.platforms import current_platform
+from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
+from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
+
+from .base import Fp8LinearLayerConfig
+from .flashinfer import FlashInferFp8LinearKernel
+
+# Largest token count run on the skinny kernel. Up to 32 tokens it is still
+# faster alone when K <= 2048, but serving with 17 to 32 tokens per step was
+# slower end to end than with FlashInfer.
+MAX_SKINNY_TOKENS = 16
+
+
+class SkinnyFp8LinearKernel(FlashInferFp8LinearKernel):
+    """Per-tensor FP8 linear for SM12x: small batches run on a skinny
+    tensor-core GEMM, larger ones on FlashInfer's FP8 GEMM. Both take the same
+    FP8 activation and weight."""
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not current_platform.is_device_capability_family(120):
+            return False, "requires an SM12x device."
+        if not hasattr(torch.ops._C, "fp8_skinny_mm"):
+            return False, "fp8_skinny_mm is not built."
+        if envs.VLLM_BATCH_INVARIANT:
+            return False, "not batch invariant."
+        return super().is_supported(compute_capability)
+
+    @classmethod
+    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if (c.out_dtype or c.input_dtype) != torch.bfloat16:
+            return False, "requires bfloat16 output."
+        n, k = c.weight_shape
+        if n % 8 or k % 64:
+            return False, "requires N % 8 == 0 and K % 64 == 0."
+        return super().can_implement(c)
+
+    def apply_scaled_mm(
+        self,
+        *,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+        output_shape: list,
+    ) -> torch.Tensor:
+        return _skinny_fp8_mm_op(A, B, As, Bs, bias)
+
+
+def _skinny_fp8_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    # b is the [K, N] view of the [N, K] checkpoint weight.
+    if a.shape[0] <= MAX_SKINNY_TOKENS:
+        return ops.fp8_skinny_mm(a, b.t(), a_scale, b_scale, bias)
+    return flashinfer_scaled_fp8_mm(
+        a, b, out_dtype=torch.bfloat16, scale_a=a_scale, scale_b=b_scale, bias=bias
+    )
+
+
+def _skinny_fp8_mm_fake(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    return a.new_empty(a.shape[0], b.shape[1], dtype=torch.bfloat16)
+
+
+direct_register_custom_op(
+    "skinny_fp8_mm", _skinny_fp8_mm, fake_impl=_skinny_fp8_mm_fake
+)
+_skinny_fp8_mm_op = eager_bypass_custom_op("skinny_fp8_mm", _skinny_fp8_mm)
