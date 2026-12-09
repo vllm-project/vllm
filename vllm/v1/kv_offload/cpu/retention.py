@@ -82,7 +82,7 @@ class RetentionLeases:
                 assert chunk.lease_cnt >= 0
                 if chunk.lease_cnt == 0:
                     self._retained_resident.discard(key)
-                    self._policy.on_retention_changed(key, False)
+                    self._policy.on_retention_changed(key, chunk.retained)
         return keys
 
     def _release(self, lease_id: str, message_id: str) -> set[OffloadKey]:

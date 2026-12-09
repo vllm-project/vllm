@@ -37,6 +37,7 @@ from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
+    Medium,
     OffloadingEvent,
     OffloadingManager,
     OffloadKey,
@@ -51,7 +52,9 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.tiering import pacing
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -107,6 +110,7 @@ class RequestState:
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
+    queued_cascades: int = 0
     # Provenance of secondary-tier promotions not yet adopted by commit_hits().
     promotion_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Committed plan's key -> source map, populated only by commit_hits().
@@ -277,6 +281,28 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
 
+    def hold_for_store(self, key: OffloadKey) -> ChunkStatus | None:
+        """Prefer evicting other chunks over `key` until its queued store is
+        sent, and return the held chunk if `key` is readable."""
+        chunk = self._policy.get(key)
+        if chunk is None or not chunk.is_ready or chunk.invalidated:
+            return None
+        was_retained = chunk.retained
+        chunk.queued_store_cnt += 1
+        if not was_retained:
+            self._policy.on_retention_changed(key, True)
+        return chunk
+
+    def release_store_hold(self, key: OffloadKey, chunk: ChunkStatus | None) -> bool:
+        """Drop a hold_for_store() hold, and return whether `chunk` is still
+        the resident readable chunk of `key`."""
+        if chunk is None or self._policy.get(key) is not chunk:
+            return False
+        chunk.queued_store_cnt -= 1
+        if not chunk.retained:
+            self._policy.on_retention_changed(key, False)
+        return not chunk.invalidated
+
     def prepare_write(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
@@ -429,6 +455,7 @@ class TieringOffloadingManager(OffloadingManager):
         primary_tier: CPUPrimaryTierOffloadingManager,
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
+        store_pacing: bool = False,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -442,6 +469,8 @@ class TieringOffloadingManager(OffloadingManager):
                 tiers that set tolerates_off_thread_polling. Zero or negative
                 disables the thread, leaving those tiers serviced once per
                 engine step as before.
+            store_pacing: Queue cascades to storage tiers and release them
+                under the policy in tiering/pacing.py.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -503,6 +532,33 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_poll_interval_s = tier_poll_interval_s
         self._tier_poll_stop = threading.Event()
         self._tier_poll_thread: threading.Thread | None = None
+        # Store pacing state; set before the poll thread starts, since its
+        # rounds reach _process_finished_jobs().
+        self._pace: dict[int, pacing.TierPace] = {
+            i: pacing.TierPace()
+            for i, tier in enumerate(self.secondary_tiers)
+            if store_pacing and tier.medium is Medium.STORAGE
+        }
+        self._yield_max = max(
+            pacing.STORE_YIELD_MIN_QUEUED_KEYS,
+            int(pacing.STORE_YIELD_MAX_QUEUED_FRAC * self.primary_tier._num_chunks),
+        )
+        # Past the yield limit, each this many more queued keys allow one more
+        # store in flight, until stores in flight pin twice the limit.
+        self._catch_up_step = max(1, self._yield_max // 4)
+        self._catch_up_max = max(
+            1, 2 * self._yield_max // pacing.STORE_CATCH_UP_MAX_KEYS
+        )
+        # Promotion jobs in flight per secondary tier, so stores can yield
+        # to loads without scanning every job.
+        self._inflight_promotions: dict[int, int] = {}
+        # Paced tiers whose lookups returned RETRY in the last step, and those
+        # seen so far in this step. A read is waiting on either, so their
+        # stores yield as they do to loads. The last step's set is kept because
+        # a lookup retried at the end of a step is still unanswered during the
+        # next one.
+        self._retried_lookup_tiers: set[int] = set()
+        self._retrying_lookup_tiers: set[int] = set()
         self._start_tier_poll_thread()
 
         # set of keys being promoted
@@ -677,6 +733,9 @@ class TieringOffloadingManager(OffloadingManager):
         job_metadata = JobMetadata(transfer_job, tier_idx)
         self._jobs[transfer_job.job_id] = job_metadata
         if transfer_job.is_promotion:
+            self._inflight_promotions[tier_idx] = (
+                self._inflight_promotions.get(tier_idx, 0) + 1
+            )
             state = self._req_state[transfer_job.req_context.req_id]
             state.promotion_job_ids.add(transfer_job.job_id)
         self._metrics.on_job_registered(job_metadata)
@@ -684,6 +743,7 @@ class TieringOffloadingManager(OffloadingManager):
     def _pop_job(self, job_id: JobId) -> JobMetadata | None:
         job_metadata = self._jobs.pop(job_id, None)
         if job_metadata is not None and job_metadata.transfer_job.is_promotion:
+            self._inflight_promotions[job_metadata.tier_idx] -= 1
             state = self._req_state.get(job_metadata.transfer_job.req_context.req_id)
             if state is not None:
                 state.promotion_job_ids.discard(job_id)
@@ -820,6 +880,21 @@ class TieringOffloadingManager(OffloadingManager):
                 )
                 self._metrics.on_job_finished(job_metadata, completed_job)
 
+                pace = self._pace.get(i)
+                task = pace.inflight.pop(job_id, None) if pace else None
+                if pace is not None and task is not None:
+                    if completed_job.success and task.sent_in_flight is not None:
+                        num_bytes = (
+                            completed_job.transfer_bytes
+                            if completed_job.transfer_bytes is not None
+                            else task.num_keys * tier.block_size_bytes
+                        )
+                        pace.window.on_slice_done(
+                            time.monotonic() - task.submitted_at,
+                            num_bytes,
+                            task.sent_in_flight,
+                        )
+                    pace.window.on_store_done(len(pace.inflight))
                 if transfer_job.is_promotion:
                     # secondary→primary transfer (promotion) completed.
                     # Make chunks available in primary tier.
@@ -833,6 +908,8 @@ class TieringOffloadingManager(OffloadingManager):
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
+        if self._pace:
+            self._release_cascades(self._tier_index[t] for t in tiers)
 
     def _complete_deferred_releases(self, tier_idx: int) -> None:
         released = [
@@ -972,6 +1049,8 @@ class TieringOffloadingManager(OffloadingManager):
                 return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
             if result is LookupResult.RETRY:
                 any_retry = True
+                if i in self._pace:
+                    self._retrying_lookup_tiers.add(i)
             self._metrics.on_lookup(
                 req_context,
                 key,
@@ -1420,6 +1499,9 @@ class TieringOffloadingManager(OffloadingManager):
             tier = self.secondary_tiers[tier_idx]
             if not self._should_store_to_tier(tier, len(ready_keys)):
                 continue
+            if tier_idx in self._pace:
+                self._enqueue_cascade(tier_idx, list(ready_keys), req_context)
+                continue
             claim = self._claim(ready_keys, req_context, tier_idx, promote=False)
             assert not claim.pending_keys and not claim.missing_keys
             if claim.job is not None:
@@ -1488,6 +1570,9 @@ class TieringOffloadingManager(OffloadingManager):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
                 if not self._should_store_to_tier(tier, len(keys)):
+                    continue
+                if tier_idx in self._pace:
+                    self._enqueue_cascade(tier_idx, list(keys), req_context)
                     continue
                 claim = self._claim(keys, req_context, tier_idx, promote=False)
                 assert not claim.pending_keys and not claim.missing_keys
@@ -1640,6 +1725,111 @@ class TieringOffloadingManager(OffloadingManager):
         for job_id in state.promotion_job_ids:
             self._maybe_cancel_promotion(job_id)
 
+    def _enqueue_cascade(
+        self, tier_idx: int, keys: list[OffloadKey], req_context: ReqContext
+    ) -> None:
+        if not keys:
+            return
+        entries = [(key, self.primary_tier.hold_for_store(key)) for key in keys]
+        pace = self._pace[tier_idx]
+        if pace.queue and pace.queue[-1].req_context.req_id == req_context.req_id:
+            pace.queue[-1].entries.extend(entries)
+        else:
+            pace.queue.append(pacing.QueuedCascade(req_context, entries))
+            self._req_state[req_context.req_id].queued_cascades += 1
+        pace.queued_keys += len(entries)
+
+    def _tier_has_reads(self, tier_idx: int) -> bool:
+        if self._pending_load_submissions.get(tier_idx):
+            return True
+        if (
+            tier_idx in self._retried_lookup_tiers
+            or tier_idx in self._retrying_lookup_tiers
+        ):
+            return True
+        return self._inflight_promotions.get(tier_idx, 0) > 0
+
+    def _release_cascades(self, tier_idxs: Iterable[int] | None = None) -> None:
+        for tier_idx in self._pace if tier_idxs is None else tier_idxs:
+            pace = self._pace.get(tier_idx)
+            if pace is None:
+                continue
+            has_reads = self._tier_has_reads(tier_idx)
+            newly_tracked: list[pacing.InFlightCascade] = []
+            while pace.queue:
+                queued = pace.queued_keys
+                catching_up = queued > self._yield_max
+                n = len(pace.inflight)
+                allowed = pace.window.slices_allowed(n)
+                restarting = pace.window.restarting
+                if has_reads:
+                    # Reads go first; past the yield limit one store stays in
+                    # flight so the queue keeps draining.
+                    cap = 1 if catching_up else 0
+                else:
+                    excess = max(0, queued - self._yield_max)
+                    cap = max(1 + excess // self._catch_up_step, allowed)
+                    if catching_up:
+                        cap = min(cap, self._catch_up_max)
+                if n >= cap:
+                    break
+                task = self._submit_paced(tier_idx, pace, catching_up)
+                if (
+                    task is not None
+                    and not (task.catch_up or restarting)
+                    and task.num_keys == pacing.STORE_SLICE_MAX_KEYS
+                ):
+                    newly_tracked.append(task)
+            # Catch-up stores share the tier, so slices sent beside them say
+            # nothing about the window's own throughput.
+            if newly_tracked and not any(t.catch_up for t in pace.inflight.values()):
+                for task in newly_tracked:
+                    task.sent_in_flight = len(pace.inflight)
+            if not pace.inflight and not pace.queue:
+                pace.window.mark_idle()
+
+    def _submit_paced(
+        self, tier_idx: int, pace: pacing.TierPace, catch_up: bool
+    ) -> pacing.InFlightCascade | None:
+        limit = (
+            pacing.STORE_CATCH_UP_MAX_KEYS if catch_up else pacing.STORE_SLICE_MAX_KEYS
+        )
+        while pace.queue:
+            item = pace.queue[0]
+            req_ctx = item.req_context
+            req_id = req_ctx.req_id
+            live: list[OffloadKey] = []
+            consumed = 0
+            for key, chunk in item.entries:
+                consumed += 1
+                if self.primary_tier.release_store_hold(key, chunk):
+                    live.append(key)
+                    if len(live) == limit:
+                        break
+            del item.entries[:consumed]
+            pace.queued_keys -= consumed
+            finished_item = not item.entries
+            if finished_item:
+                pace.queue.popleft()
+                self._req_state[req_id].queued_cascades -= 1
+            if dead := consumed - len(live):
+                self._metrics.on_paced_blocks_evicted(tier_idx, dead)
+            if not live:
+                if finished_item:
+                    self._maybe_finalize_request(req_id)
+                continue
+            claim = self._claim(live, req_ctx, tier_idx, promote=False)
+            assert not claim.pending_keys and not claim.missing_keys
+            task: pacing.InFlightCascade | None = None
+            if (job := claim.job) is not None:
+                task = pacing.InFlightCascade(len(job.keys), time.monotonic(), catch_up)
+                pace.inflight[job.job_id] = task
+                self.secondary_tiers[tier_idx].submit_store(job)
+            if finished_item:
+                self._maybe_finalize_request(req_id)
+            return task
+        return None
+
     def _maybe_finalize_request(
         self,
         req_id: str,
@@ -1655,7 +1845,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
         if state.pending_primary_stores != 0:
             return
-        if state.pending_cascade_keys:
+        if state.pending_cascade_keys or state.queued_cascades:
             return
 
         for tier_idx, tier in enumerate(self.secondary_tiers):
@@ -1719,6 +1909,9 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             self._unpin(req_state, list(req_state.commit_pins))
         self._flush_pending_promotions()
+        self._retried_lookup_tiers = self._retrying_lookup_tiers
+        self._retrying_lookup_tiers = set()
+        self._release_cascades()
         self._promotion_failed_requests.difference_update(context.preempted_req_ids)
         # The demand budget is per step: a request's next lookup walk starts
         # from the primary tier's availability at that time.
@@ -1756,11 +1949,14 @@ class TieringOffloadingManager(OffloadingManager):
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
             # Promotions emit stored events; see StepResult.pending.
-            return any(
-                state.pending_cascade_keys for state in self._req_state.values()
-            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            return (
+                any(state.pending_cascade_keys for state in self._req_state.values())
+                or any(p.queue for p in self._pace.values())
+                or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            )
         return (
             bool(self._jobs)
+            or any(p.queue for p in self._pace.values())
             or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
@@ -1801,12 +1997,18 @@ class TieringOffloadingManager(OffloadingManager):
         and a peer is told it is absent; RETRY would instead stall both until
         the hold is released.
         """
+        for pace in self._pace.values():
+            pace.reset_queued()
         for tier in self.secondary_tiers:
             tier.drain_jobs()
         # All tier I/O has stopped; consume their completion notifications
         # so manager bookkeeping is consistent before the primary reset.
         self._process_finished_jobs()
         assert not self._jobs
+        assert all(not pace.inflight for pace in self._pace.values())
+        # After the drain, so its completions do not feed the new window.
+        for pace in self._pace.values():
+            pace.window = pacing.StoreWindow()
         assert not self._deferred_releases, (
             "drain_jobs() returned with deferred releases still pending"
         )
@@ -1824,6 +2026,8 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._retried_lookup_tiers.clear()
+        self._retrying_lookup_tiers.clear()
         for state in self._req_state.values():
             state.promotion_sources.clear()
             state.plan_sources.clear()
@@ -1835,6 +2039,7 @@ class TieringOffloadingManager(OffloadingManager):
         for req_id, state in self._req_state.items():
             state.pending_primary_stores = 0
             state.pending_cascade_keys.clear()
+            state.queued_cascades = 0
             if not state.is_finished:
                 continue
             for tier in self.secondary_tiers:
@@ -1940,6 +2145,9 @@ class TieringOffloadingManager(OffloadingManager):
         self._shutdown_tiers()
 
     def _shutdown_tiers(self) -> None:
+        queued = sum(pace.queued_keys for pace in self._pace.values())
+        if queued:
+            logger.info("Dropping %d paced KV offload stores at shutdown", queued)
         shutdown_error: Exception | None = None
         for tier_idx, tier in enumerate(self.secondary_tiers):
             try:

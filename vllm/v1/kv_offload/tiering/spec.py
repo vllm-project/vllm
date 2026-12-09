@@ -15,6 +15,8 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - store_pacing: (optional) Queue cascades to storage tiers and let them
+    yield to reads from the same tier (default: false)
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -355,6 +357,15 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 labelnames=(TIER_LABEL,),
             )
         )
+        metrics[TieringOffloadingMetrics.PACED_BLOCKS_EVICTED] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Number of blocks whose paced store to a secondary tier was "
+                    "dropped because the primary tier evicted them first."
+                ),
+                labelnames=(TIER_LABEL,),
+            )
+        )
 
         return metrics
 
@@ -385,6 +396,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self.tier_poll_interval_s = float(
             self.extra_config.get("tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S)
         )
+        self.store_pacing = bool(self.extra_config.get("store_pacing", False))
 
         # Backpressure config is merged field-by-field in priority order
         # (highest first):
@@ -492,6 +504,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    store_pacing=self.store_pacing,
                 )
                 self._manager = tiering_manager
             except Exception:

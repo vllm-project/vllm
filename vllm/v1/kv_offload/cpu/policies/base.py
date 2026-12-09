@@ -29,6 +29,8 @@ class ChunkStatus(ctypes.Structure):
     ref_cnt - the current number of transfers using this chunk as a source.
         A value of -1 indicates the chunk is not yet ready to be read.
     lease_cnt - the number of leases preferring to keep the chunk resident.
+    queued_store_cnt - the number of queued stores to a slower tier that have
+        not read the chunk yet, which also prefer to keep it resident.
     chunk_id - index of the physical CPU buffer slot.
     ready_time - monotonic time at which the chunk became readable.
     last_demand_time - monotonic time of the last demand, or ready_time
@@ -41,6 +43,7 @@ class ChunkStatus(ctypes.Structure):
     _fields_ = [
         ("ref_cnt", ctypes.c_int32),
         ("lease_cnt", ctypes.c_int32),
+        ("queued_store_cnt", ctypes.c_int32),
         ("chunk_id", ctypes.c_int64),
         ("ready_time", ctypes.c_double),
         ("last_demand_time", ctypes.c_double),
@@ -56,8 +59,8 @@ class ChunkStatus(ctypes.Structure):
 
     @property
     def retained(self) -> bool:
-        """Return whether this chunk has an active retention lease."""
-        return self.lease_cnt > 0
+        """Return whether a lease or a queued store prefers keeping the chunk."""
+        return self.lease_cnt > 0 or self.queued_store_cnt > 0
 
     @property
     def is_ready(self) -> bool:
@@ -158,7 +161,7 @@ class CachePolicy(ABC):
         """
 
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
-        """Called whenever a resident chunk gains its first lease or loses its last."""
+        """Called when a resident chunk's `retained` may have changed."""
         return
 
     def mark_evictable(self, key: OffloadKey) -> None:

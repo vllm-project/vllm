@@ -194,6 +194,13 @@ class TieringMetricsTracker:
         """Record primary chunks allocated for a promotion's deferred write."""
         self._tier_states[tier_idx].primary_write_chunk_count += chunk_count
 
+    def on_paced_blocks_evicted(self, tier_idx: int, block_count: int) -> None:
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.PACED_BLOCKS_EVICTED,
+            block_count,
+            labelvalues=self.tier_label(tier_idx),
+        )
+
     def record_backpressure(
         self,
         tiers: list[SecondaryTierManager],

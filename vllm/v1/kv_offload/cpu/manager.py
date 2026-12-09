@@ -166,7 +166,7 @@ class CPUOffloadingManager(OffloadingManager):
         removed_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
-            if chunk is None or chunk.invalidated or chunk.retained:
+            if chunk is None or chunk.invalidated or chunk.lease_cnt > 0:
                 continue
             if chunk.ref_cnt == 0:
                 self._num_evictable_cache_chunks -= 1
