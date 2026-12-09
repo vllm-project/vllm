@@ -994,6 +994,7 @@ class Platform:
         """
         from math import lcm
 
+        from vllm.config.speculative import SpeculativeConfig
         from vllm.config.vllm import set_current_vllm_config
         from vllm.model_executor.layers.mamba.abstract import (
             get_mamba_prefill_checkpoint_alignment,
@@ -1117,28 +1118,20 @@ class Platform:
                     draft_parallel_config = (
                         spec_config.draft_parallel_config or parallel_config
                     )
-                    draft_cache_dtype_str = getattr(spec_config, "kv_cache_dtype", None)
-                    if draft_cache_dtype_str is None:
-                        spec_cfg = getattr(spec_config, "speculator_config", None)
-                        if (
-                            getattr(spec_config, "method", None) == "dflash"
-                            or getattr(spec_cfg, "base_method", None) == "dflash"
-                        ):
-                            from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
-                                resolve_dflash_kv_cache_dtype,
-                            )
-
-                            draft_cache_dtype_str = resolve_dflash_kv_cache_dtype(
-                                vllm_config
-                            )
-                        draft_cache_dtype_str = (
-                            draft_cache_dtype_str or cache_config.cache_dtype
+                    draft_cache_dtype_str = (
+                        SpeculativeConfig.resolve_kv_cache_dtype(
+                            spec_config, cache_config.cache_dtype
                         )
-                    draft_kv_cache_dtype = (
-                        getattr(draft_config, "dtype", None) or model_config.dtype
-                        if draft_cache_dtype_str == "auto"
-                        else STR_DTYPE_TO_TORCH_DTYPE[draft_cache_dtype_str]
+                        or cache_config.cache_dtype
                     )
+                    if draft_cache_dtype_str == "auto":
+                        draft_kv_cache_dtype = (
+                            getattr(draft_config, "dtype", None) or model_config.dtype
+                        )
+                    else:
+                        draft_kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[
+                            draft_cache_dtype_str
+                        ]
                     draft_spec = AttentionSpec(
                         block_size=1,
                         num_kv_heads=draft_config.get_num_kv_heads(
@@ -1148,6 +1141,10 @@ class Platform:
                         dtype=draft_kv_cache_dtype,
                         kv_quant_mode=get_kv_quant_mode(draft_cache_dtype_str),
                     )
+                    # When attention_backend is unset we price with the target's
+                    # backend_cls; a non-causal drafter (e.g. DFlash) may later
+                    # auto-select a different backend, which is safe as long as
+                    # its customize_spec produces the same per-token page size.
                     draft_backend = getattr(spec_config, "attention_backend", None)
                     draft_backend_cls = (
                         draft_backend.get_class()

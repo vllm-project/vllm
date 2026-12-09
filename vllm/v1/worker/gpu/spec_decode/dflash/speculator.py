@@ -26,8 +26,8 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    _draft_cache_config,
     load_dflash_model,
-    resolve_dflash_kv_cache_dtype,
     with_draft_dtype,
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -173,12 +173,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             config.attention_config,
             use_non_causal=self.requires_non_causal,
         )
-        draft_cache_dtype = resolve_dflash_kv_cache_dtype(self.vllm_config)
-        if draft_cache_dtype is not None and draft_cache_dtype != getattr(
-            config.cache_config, "cache_dtype", None
-        ):
-            config.cache_config = copy.copy(config.cache_config)
-            config.cache_config.cache_dtype = draft_cache_dtype
+        config.cache_config = _draft_cache_config(self.vllm_config)
         # Its KV cache is in the draft's dtype, as in load_dflash_model.
         return with_draft_dtype(config, self.dtype)
 

@@ -399,10 +399,11 @@ def test_hybrid_block_size_honors_draft_kv_cache_dtype(
     cache dtype (speculative_config.kv_cache_dtype or DFlash's NVFP4 fallback)
     and unify cleanly with max rather than exploding via lcm(576, 1024)=9216."""
     import math
+    from dataclasses import replace
 
     from vllm.config import CacheConfig, CompilationConfig, ParallelConfig
     from vllm.model_executor.models import ModelRegistry
-    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.utils.torch_utils import get_dtype_size, nvfp4_kv_cache_full_dim
     from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.kv_cache_interface import KVQuantMode, MambaSpec
@@ -418,7 +419,17 @@ def test_hybrid_block_size_honors_draft_kv_cache_dtype(
             return (torch.bfloat16, torch.float32)
 
     class _MockNVFP4Backend:
-        customize_spec = classmethod(FlashInferBackend.customize_spec.__func__)
+        @classmethod
+        def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+            if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
+                return spec
+            return replace(
+                spec,
+                num_head_slots=2 * spec.num_kv_heads,
+                state_content_bytes=(
+                    nvfp4_kv_cache_full_dim(spec.head_size) * get_dtype_size(spec.dtype)
+                ),
+            )
 
         @staticmethod
         def get_supported_kernel_block_sizes(kv_cache_spec=None):

@@ -27,6 +27,7 @@ from vllm.transformers_utils.config import get_hf_text_config, iter_rope_paramet
 from vllm.transformers_utils.repo_utils import get_subfolder_path
 from vllm.utils.import_utils import LazyLoader
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.kv_cache_interface import get_kv_quant_mode
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
     SpeculatorConfig,
@@ -1950,6 +1951,27 @@ class SpeculativeConfig:
             vllm_config.parallel_config
         )
         return draft_vllm_config
+
+    def resolve_kv_cache_dtype(self, target_cache_dtype: str | None) -> str | None:
+        """Resolve the effective KV cache dtype for the drafter.
+
+        Explicit ``self.kv_cache_dtype`` always wins. Otherwise DFlash/DFlash2
+        drafters fall back from target NVFP4 formats (``nvfp4``,
+        ``nvfp4_4over6``) to ``"auto"`` (draft model dtype) because
+        FlashAttention/TritonAttention reject NVFP4 and FlashInfer rejects
+        non-causal NVFP4 attention. Other methods inherit
+        ``target_cache_dtype``.
+        """
+        kv_cache_dtype = getattr(self, "kv_cache_dtype", None)
+        if kv_cache_dtype is not None:
+            return kv_cache_dtype
+        if (
+            getattr(self, "method", None) == "dflash"
+            and target_cache_dtype is not None
+            and get_kv_quant_mode(target_cache_dtype).is_nvfp4
+        ):
+            return "auto"
+        return target_cache_dtype
 
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
         """Overlay this config's draft overrides onto a target VllmConfig.

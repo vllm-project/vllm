@@ -61,6 +61,7 @@ class _SpeculativeConfig:
 
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
     apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
+    resolve_kv_cache_dtype = SpeculativeConfig.resolve_kv_cache_dtype
 
 
 @dataclass(slots=True)
@@ -203,6 +204,7 @@ def test_dflash_inherits_compatible_target_kv_cache_dtype(target_dtype):
 
 def test_non_dflash_speculator_unaffected_by_nvfp4_guard():
     cfg = _make_config("nvfp4", draft_dtype=None, method="eagle3")
+    assert cfg.speculative_config.resolve_kv_cache_dtype("nvfp4") == "nvfp4"
 
     def _fake_get_model(*, vllm_config, model_config):
         raise _Captured(vllm_config)
@@ -214,6 +216,14 @@ def test_non_dflash_speculator_unaffected_by_nvfp4_guard():
         load_eagle_model(object(), cfg)
 
     assert exc.value.vllm_config.cache_config.cache_dtype == "nvfp4"
+
+    # Subclasses like DSparkSpeculator inherit DFlashSpeculator.attn_vllm_config
+    # with a non-"dflash" method and must keep inheriting target NVFP4.
+    dspark_cfg = _make_config("nvfp4", draft_dtype=None, method="dspark")
+    assert dspark_cfg.speculative_config.resolve_kv_cache_dtype("nvfp4") == "nvfp4"
+    attn_cfg = _make_dflash_speculator(dspark_cfg).attn_vllm_config
+    assert attn_cfg.cache_config is dspark_cfg.cache_config
+    assert attn_cfg.cache_config.cache_dtype == "nvfp4"
 
 
 def test_dflash_resolved_dtype_accepted_by_non_nvfp4_backends():
@@ -227,10 +237,6 @@ def test_dflash_resolved_dtype_accepted_by_non_nvfp4_backends():
 
 
 def test_dflash_minimal_cache_config_without_cache_dtype():
-    from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
-        resolve_dflash_kv_cache_dtype,
-    )
-
     cfg = _VllmConfig(
         attention_config=_AttentionConfig(),
         kernel_config=_KernelConfig(),
@@ -238,6 +244,6 @@ def test_dflash_minimal_cache_config_without_cache_dtype():
         speculative_config=_SpeculativeConfig(kv_cache_dtype=None),
     )
 
-    assert resolve_dflash_kv_cache_dtype(cfg) is None
+    assert cfg.speculative_config.resolve_kv_cache_dtype(None) is None
     loaded = _capture_dflash_load_config(cfg)
     assert loaded.cache_config is cfg.cache_config
