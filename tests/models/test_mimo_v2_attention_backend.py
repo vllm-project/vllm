@@ -10,8 +10,9 @@ the shape.
 import pytest
 import torch
 
-from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
-from vllm.platforms import current_platform
+from tests.v1.attention.utils import create_vllm_config
+from vllm.config import AttentionConfig, set_current_vllm_config
+from vllm.platforms import CpuArchEnum, current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 HEAD_DIM = 192
@@ -20,6 +21,10 @@ V_HEAD_DIM = 128
 DIFFKV_BACKENDS = (
     AttentionBackendEnum.FLASH_ATTN_DIFFKV,
     AttentionBackendEnum.TRITON_ATTN_DIFFKV,
+)
+# CPU_ATTN serves the geometry natively, so it is the CPU auto-pick.
+AUTO_PICK_BACKENDS = (
+    (AttentionBackendEnum.CPU_ATTN,) if current_platform.is_cpu() else DIFFKV_BACKENDS
 )
 
 
@@ -58,7 +63,9 @@ def _build_attention(
 ):
     from vllm.model_executor.models.mimo_v2 import MiMoV2Attention
 
-    config = VllmConfig(attention_config=AttentionConfig(backend=backend))
+    # A real model config: impls read the model dtype at construction.
+    config = create_vllm_config()
+    config.attention_config = AttentionConfig(backend=backend)
     with set_current_vllm_config(config):
         layer = MiMoV2Attention(
             hidden_size=512,
@@ -71,10 +78,10 @@ def _build_attention(
     return layer
 
 
-def test_default_backend_is_diffkv(dist_init) -> None:
-    """No explicit backend: the DiffKV auto-pick is unchanged."""
+def test_default_backend_is_auto_pick(dist_init) -> None:
+    """No explicit backend: the platform's auto-pick serves the layer."""
     layer = _build_attention(None)
-    assert layer.attn.backend in DIFFKV_BACKENDS
+    assert layer.attn.backend in AUTO_PICK_BACKENDS
     # V's width has to reach the layer: Attention defaults head_size_v to
     # head_size (192), which would corrupt the output reshape and KV spec.
     assert layer.attn.head_size_v == V_HEAD_DIM
@@ -103,10 +110,10 @@ def test_explicit_diffkv_backend_is_honored(dist_init) -> None:
     assert layer.attn.head_size_v == V_HEAD_DIM
 
 
-def test_explicit_symmetric_backend_falls_back_to_diffkv(dist_init) -> None:
+def test_explicit_symmetric_backend_falls_back_to_auto_pick(dist_init) -> None:
     """A backend that cannot take head_size_v != head_size must not be mounted."""
     layer = _build_attention(AttentionBackendEnum.TRITON_ATTN)
-    assert layer.attn.backend in DIFFKV_BACKENDS
+    assert layer.attn.backend in AUTO_PICK_BACKENDS
 
 
 def test_layer_v_head_dim_reaches_the_backend(dist_init) -> None:
@@ -125,6 +132,9 @@ def test_layer_v_head_dim_reaches_the_backend(dist_init) -> None:
     assert TritonAttentionDiffKVBackend.head_size_v == 64
 
 
+@pytest.mark.skipif(
+    current_platform.is_cpu(), reason="importing the ROCm platform needs a GPU"
+)
 def test_only_backends_that_can_serve_v_head_size_are_admitted() -> None:
     """`supports_head_size_v` is what the model's gate consults."""
     from vllm.v1.attention.backends.flash_attn_diffkv import (
@@ -144,6 +154,20 @@ def test_only_backends_that_can_serve_v_head_size_are_admitted() -> None:
     assert not RocmAiterUnifiedAttentionBackend.supports_head_size_v(
         V_HEAD_DIM, HEAD_DIM
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cpu()
+    or current_platform.get_cpu_architecture() != CpuArchEnum.X86,
+    reason="CPU_ATTN compiles head_size != head_size_v only for x86",
+)
+def test_cpu_attn_serves_only_compiled_v_head_sizes() -> None:
+    """CPU_ATTN admits exactly the (head_size, head_size_v) pairs it compiles."""
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+
+    assert CPUAttentionBackend.supports_head_size_v(HEAD_DIM, V_HEAD_DIM)
+    assert not CPUAttentionBackend.supports_head_size_v(V_HEAD_DIM, HEAD_DIM)
+    assert not CPUAttentionBackend.supports_head_size_v(HEAD_DIM, 64)
 
 
 def test_cache_write_matches_pytorch_reference(dist_init) -> None:

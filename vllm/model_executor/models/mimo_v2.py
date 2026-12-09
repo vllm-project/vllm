@@ -51,6 +51,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionType
@@ -345,6 +346,13 @@ class MiMoV2Attention(nn.Module):
                     backend_enum = AttentionBackendEnum.FLASH_ATTN_DIFFKV
                 else:
                     backend_enum = AttentionBackendEnum.TRITON_ATTN_DIFFKV
+                cpu_backend = AttentionBackendEnum.CPU_ATTN
+                if current_platform.is_cpu() and (
+                    cpu_backend.get_class().supports_head_size_v(
+                        self.head_dim, self.v_head_dim
+                    )
+                ):
+                    backend_enum = cpu_backend
             attn_backend = backend_enum.get_class()
             if backend_enum.name.endswith("_DIFFKV"):
                 # DiffKV takes V's head size as a backend class attribute;
