@@ -4402,7 +4402,11 @@ class TestFailedRequestIsolation:
         ctx_c = _req_context(params, req_id="req-C")
         mgr.on_new_request(ctx_c)
         assert mgr.lookup(key, ctx_c) is LookupResult.RETRY
-        mgr.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        mgr.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
         conn.enqueue(
             {
                 TYPE_KEY: LookupRespMsg.TYPE,
@@ -4533,7 +4537,11 @@ class TestFailedRequestIsolation:
         mgr.on_new_request(ctx_a)
         mgr.on_new_request(ctx_b)
         assert mgr.lookup(key, ctx_a) is LookupResult.RETRY
-        mgr.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        mgr.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
         conn.enqueue(
             {
                 TYPE_KEY: LookupRespMsg.TYPE,
@@ -4582,7 +4590,11 @@ class TestFailedRequestIsolation:
         mgr.on_new_request(ctx_a)
         mgr.on_new_request(ctx_b)
         assert mgr.lookup(key, ctx_a) is LookupResult.RETRY
-        mgr.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=[]))
+        mgr.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
         conn.enqueue(
             {
                 TYPE_KEY: LookupRespMsg.TYPE,

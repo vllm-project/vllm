@@ -297,31 +297,31 @@ class ClientRole:
             send_ready,
         )
         st = self._requests.get(kv_request_id)
-        if st is not None and st.probed and keys:
-            if not st.probes or not all(st.probes.get(key) is True for key in keys):
-                reason = (
-                    "no active probes"
-                    if not st.probes
-                    else "unconfirmed probe keys"
+        if (
+            st is not None
+            and st.probed
+            and keys
+            and (not st.probes or not all(st.probes.get(key) is True for key in keys))
+        ):
+            reason = "no active probes" if not st.probes else "unconfirmed probe keys"
+            logger.error(
+                "P2PSession %s: failing symmetric fetch job_id=%d for "
+                "kv_request_id=%s (%s; requested=%d, probes=%d)",
+                self._peer_id,
+                job_id,
+                kv_request_id,
+                reason,
+                len(keys),
+                len(st.probes),
+            )
+            self._completed_loads.append(
+                LoadResult(
+                    job_id=job_id,
+                    kv_request_id=kv_request_id,
+                    success=False,
                 )
-                logger.error(
-                    "P2PSession %s: failing symmetric fetch job_id=%d for "
-                    "kv_request_id=%s (%s; requested=%d, probes=%d)",
-                    self._peer_id,
-                    job_id,
-                    kv_request_id,
-                    reason,
-                    len(keys),
-                    len(st.probes),
-                )
-                self._completed_loads.append(
-                    LoadResult(
-                        job_id=job_id,
-                        kv_request_id=kv_request_id,
-                        success=False,
-                    )
-                )
-                return
+            )
+            return
         if st is None:
             st = self._get_or_create_request(kv_request_id)
         round_seq = st.round_seq
