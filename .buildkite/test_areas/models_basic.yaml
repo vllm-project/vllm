@@ -770,6 +770,7 @@ steps:
   - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
   - tests/models/deepseek_v41/test_quant_config.py
+  - tests/models/deepseek_v41/test_sm90_compact_kv_config.py
   device: cpu-small
   working_dir: "/vllm-workspace/"
   commands:
@@ -803,6 +804,7 @@ steps:
       tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
       tests/models/deepseek_v41/test_quant_config.py
+      tests/models/deepseek_v41/test_sm90_compact_kv_config.py
 
 - label: ":nvidia: (4xB200) DeepSeek-V4.1 NVIDIA Kernels"
   key: dsv41-nvidia-kernels-4xb200
