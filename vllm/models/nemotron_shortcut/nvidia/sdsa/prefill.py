@@ -164,11 +164,11 @@ def get_sdsa_config(
     if indexer_dtype == "auto" and kv_cache_dtype == "nvfp4":
         indexer_dtype, source = "nvfp4", "KV cache dtype"
     elif indexer_dtype == "auto":
-        if k_proj.params_dtype != torch.bfloat16:
-            raise ValueError(
-                f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
-            )
         indexer_dtype, source = "bf16", "model dtype"
+    if indexer_dtype == "bf16" and k_proj.params_dtype != torch.bfloat16:
+        raise ValueError(
+            f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
+        )
     sdsa_config = SdsaConfig(
         top_k=text_config.index_topk,
         indexer_dtype=indexer_dtype,

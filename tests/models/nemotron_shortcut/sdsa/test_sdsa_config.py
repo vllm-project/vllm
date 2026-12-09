@@ -53,7 +53,7 @@ def test_mtp_draft_token_inclusion_comes_from_text_config(include_drafts) -> Non
 
 def test_sdsa_config_refuses_what_sdsa_does_not_have() -> None:
     """A K other than 512 or 2048, a core that SDSA does not have, and a BF16 k
-    cache for a model that is not BF16."""
+    cache for a model that is not BF16, whether auto or set."""
     with pytest.raises(ValueError, match="index_topk"):
         get_sdsa_config(TextConfig(index_topk=1024), "auto", BF16_PROJ)
     config = TextConfig(index_topk=512, sdsa_prefill_core="fa5")
@@ -61,6 +61,9 @@ def test_sdsa_config_refuses_what_sdsa_does_not_have() -> None:
         get_sdsa_config(config, "auto", BF16_PROJ)
     with pytest.raises(ValueError, match="BF16 model"):
         get_sdsa_config(TextConfig(index_topk=512), "auto", FP16_PROJ)
+    config = TextConfig(index_topk=512, sdsa_indexer_dtype="bf16")
+    with pytest.raises(ValueError, match="BF16 model"):
+        get_sdsa_config(config, "nvfp4", FP16_PROJ)
 
 
 def compilation(mode, splitting_ops, use_inductor_graph_partition=False):
