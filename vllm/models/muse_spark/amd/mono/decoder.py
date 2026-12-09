@@ -8,6 +8,7 @@ checked at attach, the batch shape and the attention metadata counts.
 """
 
 import dataclasses
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from types import ModuleType
@@ -47,8 +48,17 @@ SLIDING_WINDOW = (2047, 0)
 _HEALTH_CHECKS: dict[int, Callable[[bool], None]] = {}
 
 
+# The decoders that run them.
+_POLLERS: "weakref.WeakSet[MuseSparkMono]" = weakref.WeakSet()
+
+
 def register_health_check(key: int, check: Callable[[bool], None]) -> None:
     _HEALTH_CHECKS[key] = check
+
+
+def health_checks_polled() -> bool:
+    """Whether a decoder runs the registered health checks every step."""
+    return bool(_POLLERS)
 
 
 class HealthWords:
@@ -893,6 +903,7 @@ class MuseSparkMono:
         self.rank = rank
         self.dims = dims
         self.refresh_weights(model)
+        _POLLERS.add(self)
         self.health = HealthWords(
             "Muse Spark monokernel",
             rank,
@@ -1074,5 +1085,6 @@ class MuseSparkMono:
         self.health.poll(wait)
 
     def close(self) -> None:
+        _POLLERS.discard(self)
         for buf in self.buckets.values():
             buf.peers.close()

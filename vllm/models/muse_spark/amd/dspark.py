@@ -61,6 +61,7 @@ from vllm.models.muse_spark.amd.model import (
 )
 from vllm.models.muse_spark.amd.mono.drafter import maybe_attach_drafter
 from vllm.models.muse_spark.amd.ops import fused_markov
+from vllm.models.muse_spark.amd.ops.fused_draft_head import MuseSparkFusedDraftHead
 from vllm.models.muse_spark.amd.ops.fused_markov_sampling import (
     MuseSparkFusedMarkov,
     use_fused_markov_sampling,
@@ -458,6 +459,11 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM, SupportsCombineOnTarget
                 self, fallback=getattr(self, "sample_sequential", None)
             )
             self.sample_sequential = fused.sample  # type: ignore[assignment]
+            if vllm_config.kernel_config.monokernel:
+                # Steps of 1-2 requests take the lm_head and the Markov steps
+                # as one launch.
+                self.fused_draft_head = MuseSparkFusedDraftHead(self, fused)
+                self.sample_sequential = self.fused_draft_head.sample  # type: ignore[assignment]
 
     def forward(  # type: ignore[override]
         self,
@@ -564,6 +570,8 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM, SupportsCombineOnTarget
         materialize_residual_path_constants(self.model)
         self._bind_fc_columns()
         maybe_attach_drafter(self)
+        if (head := getattr(self, "fused_draft_head", None)) is not None:
+            head.prepare()
         if hasattr(self, "sample_sequential"):
             # The fused rounds sample in draft ids, so they need d2t = 0.
             self.d2t_is_identity = not self.draft_id_to_target_id.any().item()
