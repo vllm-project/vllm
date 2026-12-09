@@ -710,6 +710,7 @@ _LATE_INTERACTION_EXAMPLE_MODELS = {
     "ColQwen3": _HfExamplesInfo("TomoroAI/tomoro-colqwen3-embed-4b"),
     "OpsColQwen3Model": _HfExamplesInfo("OpenSearch-AI/Ops-Colqwen3-4B"),
     "ColQwen3_5": _HfExamplesInfo("vllm/colqwen3.5-4.5B-v3", max_model_len=4096),
+    "OmniEVIEBackbone": _HfExamplesInfo("tencent/OmniEVIE-4B", max_model_len=4096),
     "Qwen3VLNemotronEmbedModel": _HfExamplesInfo(
         "nvidia/nemotron-colembed-vl-4b-v2",
     ),
