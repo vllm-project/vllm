@@ -559,6 +559,44 @@ def test_lora_allowed_for_drafter_without_lora_support():
     assert lora_config.lora_dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("enable_tower_connector_lora", [False, True])
+@pytest.mark.parametrize("cudagraph_mm_encoder", [False, True])
+def test_lora_tower_connector_incompatible_with_cudagraph_mm_encoder(
+    enable_tower_connector_lora: bool,
+    cudagraph_mm_encoder: bool,
+):
+    """Tower/connector LoRA is incompatible with encoder CUDA graphs and must
+    be rejected during config validation."""
+    lora_config = LoRAConfig(enable_tower_connector_lora=enable_tower_connector_lora)
+    compilation_config = CompilationConfig(cudagraph_mm_encoder=cudagraph_mm_encoder)
+    if enable_tower_connector_lora and cudagraph_mm_encoder:
+        match = (
+            "`enable_tower_connector_lora` is incompatible with "
+            "`cudagraph_mm_encoder=True`"
+        )
+        with pytest.raises(ValueError, match=match):
+            lora_config.verify_with_compilation_config(compilation_config)
+        with pytest.raises(ValueError, match=match):
+            VllmConfig(
+                lora_config=lora_config,
+                compilation_config=compilation_config,
+            )
+    else:
+        lora_config.verify_with_compilation_config(compilation_config)
+        vllm_config = VllmConfig(
+            lora_config=lora_config,
+            compilation_config=compilation_config,
+        )
+        assert vllm_config.lora_config is not None
+        assert (
+            vllm_config.lora_config.enable_tower_connector_lora
+            is enable_tower_connector_lora
+        )
+        assert (
+            vllm_config.compilation_config.cudagraph_mm_encoder is cudagraph_mm_encoder
+        )
+
+
 @pytest.mark.parametrize(
     ("cache_dtype", "model_dtype", "should_raise"),
     [
@@ -647,6 +685,27 @@ def test_nixl_connector_aliases(nixl_kv_transfer_config, connector_name):
     assert nixl_kv_transfer_config.has_connector(connector_name) == (
         connector_name != "NixlPushConnector"
     )
+
+
+def test_connector_names():
+    assert KVTransferConfig().connector_names() == []
+    assert KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    ).connector_names() == ["NixlConnector"]
+    multi_connector_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    assert multi_connector_config.connector_names() == [
+        "NixlConnector",
+        "OffloadingConnector",
+    ]
 
 
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])
@@ -1632,44 +1691,15 @@ def test_batch_sharded_sampling_rejects_return_sampling_mask():
         VllmConfig._validate_batch_sharded_sampling(config)
 
 
-@pytest.mark.parametrize(
-    "target_modules",
-    [None, ["lm_head"], ["language_model.lm_head"]],
-)
-def test_batch_sharded_sampling_rejects_lora(target_modules):
-    """compute_logits_local() skips the TP logits gather, which cannot apply
-    the lm_head LoRA delta; the combination must fail at startup instead of
-    raising NotImplementedError at the first sampling step."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
-    )
-
-    with pytest.raises(ValueError, match="LoRA"):
-        VllmConfig._validate_batch_sharded_sampling(config)
-
-
-@pytest.mark.parametrize("target_modules", [["o_proj"], ["language_model.o_proj"]])
+@pytest.mark.parametrize("target_modules", [None, ["o_proj"]])
 def test_batch_sharded_sampling_allows_lora_without_lm_head_target(target_modules):
-    """LoRA restricted to modules other than lm_head never wraps the logits
-    processor, so batch-sharded sampling still works and must not be
-    rejected."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
+    lora_config = LoRAConfig(
+        target_modules=target_modules,
+        enable_embedding_modules=target_modules is not None,
     )
-
-    VllmConfig._validate_batch_sharded_sampling(config)
+    lora_config.verify_with_parallel_config(
+        ParallelConfig(enable_batch_sharded_sampling=True)
+    )
 
 
 @pytest.mark.skip_global_cleanup
@@ -3048,6 +3078,16 @@ def test_draft_inherits_ep_only_for_moe(
     assert target_parallel_config.tensor_parallel_size == tp_size
 
 
+def _write_plan(path: Path, num_logical: int, ep_size: int, redundant: int) -> str:
+    """An EPLB initial placement plan file: one MoE layer (0) whose extra
+    slots hold the first experts again."""
+    import numpy as np
+
+    phys2log = np.arange(num_logical + redundant)[None] % num_logical
+    np.savez(path, phys2log=phys2log, layer_ids=np.array([0]), world_size=ep_size)
+    return str(path)
+
+
 def _write_deepseek_v2_config(path: Path, num_experts: int) -> ModelConfig:
     from transformers import DeepseekV2Config
 
@@ -3118,6 +3158,99 @@ def test_ngram_eplb_with_automatic_target_redundant_count(
     )
 
     assert vllm_config.parallel_config.eplb_config.num_redundant_experts == 2
+
+
+@pytest.mark.skip_global_cleanup
+def test_draft_without_draft_eplb_count_drops_initial_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """With draft EPLB left on but no draft-specific count, the draft config
+    is still derived so that it does not load the target's placement plan."""
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
+    plan = _write_plan(tmp_path / "plan.npz", 6, 4, 2)
+    target_parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(initial_placement=plan),
+        distributed_executor_backend="mp",
+    )
+    speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+    )
+    assert speculative_config.draft_enable_eplb
+    assert speculative_config.resolved_draft_num_redundant_experts is None
+    vllm_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=target_parallel_config,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=speculative_config,
+    )
+
+    draft_vllm_config = speculative_config.apply_draft_eplb_overrides(vllm_config)
+
+    draft_eplb_config = draft_vllm_config.parallel_config.eplb_config
+    assert draft_eplb_config.initial_placement is None
+    # the target's count came from the plan's slots
+    assert draft_eplb_config.num_redundant_experts == 2
+    assert target_parallel_config.eplb_config.initial_placement == plan
+
+
+def test_initial_placement_rejects_other_placement_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    with pytest.raises(ValueError, match="expert_placement_strategy"):
+        ParallelConfig(
+            tensor_parallel_size=4,
+            enable_expert_parallel=True,
+            enable_eplb=True,
+            expert_placement_strategy="round_robin",
+            eplb_config=EPLBConfig(initial_placement="p.npz"),
+            distributed_executor_backend="mp",
+        )
+
+
+@pytest.mark.parametrize(
+    ("plan_ep", "num_redundant", "error"),
+    [
+        (4, None, None),
+        (4, 2, None),
+        (4, 0, "needs num_redundant_experts=2"),
+        (8, None, "made for EP size 8"),
+    ],
+)
+def test_initial_placement_sets_num_redundant_experts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan_ep, num_redundant, error
+):
+    """The plan is checked before the workers start: its slot count sets
+    num_redundant_experts, and an explicit count or an EP size it was not
+    made for fails here."""
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            initial_placement=_write_plan(tmp_path / "plan.npz", 6, plan_ep, 2),
+            **(
+                {}
+                if num_redundant is None
+                else {"num_redundant_experts": num_redundant}
+            ),
+        ),
+        distributed_executor_backend="mp",
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            parallel_config.compute_eplb_num_redundant_experts(6)
+        return
+    parallel_config.compute_eplb_num_redundant_experts(6)
+    assert parallel_config.eplb_config.num_redundant_experts == 2
 
 
 @pytest.mark.skip_global_cleanup
@@ -3276,6 +3409,7 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
+    plan = _write_plan(tmp_path / "plan.npz", 384, 4, 4)
     target_parallel_config = ParallelConfig(
         tensor_parallel_size=4,
         enable_expert_parallel=True,
@@ -3283,6 +3417,7 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
         eplb_config=EPLBConfig(
             num_redundant_experts=4,
             draft_num_redundant_experts=draft_redundant,
+            initial_placement=plan,
         ),
         distributed_executor_backend="mp",
     )
@@ -3307,7 +3442,10 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
         draft_vllm_config.parallel_config.eplb_config.num_redundant_experts
         == expected_draft_redundant
     )
+    # the draft takes the target's EPLB settings but not its placement plan
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
+    assert target_parallel_config.eplb_config.initial_placement == plan
 
 
 @pytest.mark.skip_global_cleanup
@@ -3353,11 +3491,12 @@ def test_dspark_draft_eplb_can_be_disabled(
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
+    plan = _write_plan(tmp_path / "plan.npz", 384, 4, 4)
     target_parallel_config = ParallelConfig(
         tensor_parallel_size=4,
         enable_expert_parallel=True,
         enable_eplb=True,
-        eplb_config=EPLBConfig(num_redundant_experts=4),
+        eplb_config=EPLBConfig(num_redundant_experts=4, initial_placement=plan),
         distributed_executor_backend="mp",
     )
 
@@ -3404,8 +3543,11 @@ def test_dspark_draft_eplb_can_be_disabled(
 
     assert not draft_vllm_config.parallel_config.enable_eplb
     assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
+    # the target's placement plan does not apply to a draft without EPLB
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
     assert target_parallel_config.enable_eplb
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
+    assert target_parallel_config.eplb_config.initial_placement == plan
 
 
 @pytest.mark.skip_global_cleanup
@@ -5056,6 +5198,39 @@ def test_fusion_pass_op_priority():
     assert cfg4.compilation_config.pass_config.fuse_norm_quant
 
 
+@pytest.mark.parametrize(
+    "all2all_backend,enforce_eager,should_raise",
+    [
+        ("deepep_v2", False, True),
+        ("deepep_v2", True, False),
+        ("deepep_low_latency", False, False),
+    ],
+)
+def test_deepep_v2_cpu_sync_requires_eager(
+    monkeypatch, all2all_backend, enforce_eager, should_raise
+):
+    kernel_config = KernelConfig(deepep_v2_do_cpu_sync=True)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["Qwen3ForCausalLM"], enforce_eager=enforce_eager
+        ),
+        parallel_config=SimpleNamespace(
+            all2all_backend=all2all_backend, use_all2all=True
+        ),
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "get_default_ir_op_priority",
+        lambda _: IrOpPriorityConfig(),
+    )
+
+    if should_raise:
+        with pytest.raises(ValueError, match="Pass --enforce-eager"):
+            kernel_config.set_platform_defaults(vllm_config)
+    else:
+        kernel_config.set_platform_defaults(vllm_config)
+
+
 def test_scheduler_config_init():
     with pytest.raises(ValidationError):
         # Positional InitVars missing
@@ -6171,8 +6346,7 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
         (["linear_attention", "full_attention"], 1),
         # GLM-5.3-Flash and Qwen4-Exp use sparse attention, which still caches
         # every token and so must count as attention.
-        (["linear_attention", "deepseek_sparse_attention"], 1),
-        (["linear_attention", "qwen_sparse_attention"], 1),
+        (["linear_attention", "indexed_attention"], 1),
         (["linear_attention", "linear_attention"], 0),
     ],
 )

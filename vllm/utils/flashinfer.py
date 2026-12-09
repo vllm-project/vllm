@@ -1413,6 +1413,11 @@ def has_flashinfer_fp8_blockscale_gemm() -> bool:
     )
 
 
+flashinfer_gemm_fp8_nt_groupwise = _lazy_import_wrapper(
+    "flashinfer.gemm", "gemm_fp8_nt_groupwise"
+)
+
+
 @functools.cache
 def is_flashinfer_fp8_blockscale_gemm_supported() -> bool:
     """Return `True` if FlashInfer block-scale FP8 GEMM is supported."""
@@ -1549,6 +1554,7 @@ __all__ = [
     "flashinfer_scaled_fp8_mm",
     "flashinfer_quant_nvfp4_8x4_sf_layout",
     "flashinfer_fp8_blockscale_gemm",
+    "flashinfer_gemm_fp8_nt_groupwise",
     "should_use_flashinfer_for_blockscale_fp8_gemm",
     "is_flashinfer_fp8_blockscale_gemm_supported",
     "is_flashinfer_cudnn_fp8_prefill_attn_supported",
