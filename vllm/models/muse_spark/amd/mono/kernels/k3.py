@@ -104,7 +104,6 @@ from .dev import (
     traced,
     uniform,
     wave_incl_scan,
-    wave_sum,
 )
 
 HID = 8192
@@ -645,7 +644,8 @@ def build(key: Build):
         from . import attn_frag
 
         assert key.attn in ("swa", "full"), key
-        FA = attn_frag.make(S // 8, key.attn == "swa", kv_fp8=key.kv_fp8)
+        # no P_IF flags: the merged rows are read through their P_AO pairs only
+        FA = attn_frag.make(S // 8, key.attn == "swa", kv_fp8=key.kv_fp8, if_flag=False)
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
         _KEYSTR = _KEYSTR + FA.key
@@ -670,17 +670,11 @@ def build(key: Build):
 
     @traced
     def tok_sums(vals, tok, lane, wave):
-        """The wave sums of S per-lane token partials -> tok[wave][t] (bitwise). At 8 rows
-        one reduce-scatter; at 16 the 16 live values a lane cost more than the butterflies."""
-        if const_expr(S == 8):
-            rsv, rtok, rlow = reduce_scatter_all(vals, S, lane)
-            if rlow:
-                fx.ptr_store(rsv, tok + (wave * S + rtok))
-        else:
-            for t in range_constexpr(S):
-                v = wave_sum(vals[t])
-                if lane == 0:
-                    fx.ptr_store(v, tok + (wave * S + t))
+        """The wave sums of S per-lane token partials -> tok[wave][t], as one
+        reduce-scatter (bitwise)."""
+        rsv, rtok, rlow = reduce_scatter_all(vals, S, lane)
+        if rlow:
+            fx.ptr_store(rsv, tok + (wave * S + rtok))
 
     name = (
         f"muse_k3_s{S}_r{int(key.next_rope)}"
@@ -1851,8 +1845,52 @@ def build(key: Build):
             bo.buffer_store(xw, rsrc(xn_out), (tt * HID + c) // 2)
 
     # ------------------------------------------------------------ stage O: o-norm x gate, o_proj, push
+    # with the fused attention, the CTAs that take no part in its split issue their o_proj
+    # tiles at the merge's entry (FA.hooks), ahead of the attention output
+    FA_HOOKS = {} if FA is None else FA.hooks
+    SPLIT_CTAS = BLOCKS if FA is None else FA.split_ctas
+    O_EARLY = SPLIT_CTAS < BLOCKS
+
+    def o_loads_if(ok, w_o, bid, lane, wave):
+        """o_loads as predicated loads (bf_tile_load_mma addresses and policy; zeros and no
+        memory access when not ok)."""
+        ops = []
+        for i in range_constexpr(2):
+            for ci in range_constexpr(CO):
+                rowm = bid * 32 + 16 * i + lane % 16
+                kk = (wave + WAVES * ci) * KCH + 8 * (lane // 16)
+                ops.append(
+                    [
+                        ld_vec_if(
+                            ok,
+                            w_o,
+                            (rowm * OK_K + kk + 32 * qq) // 2,
+                            4,
+                            HID * OK_K * 2,
+                            CM_NT,
+                        )
+                        for qq in range(4)
+                    ]
+                )
+        return ops
+
     def o_loads(w_o, bid, lane, wave):
-        """o_proj rows 32b .. 32b+32 (2 tiles) x this wave's CO chunks of K = OK_K (2048 / 1024)."""
+        """o_proj rows 32b .. 32b+32 (2 tiles) x this wave's CO chunks of K = OK_K (2048 /
+        1024). O_EARLY: the non-split CTAs' tiles were issued at the merge, the split CTAs'
+        are issued here; each copy is zero on the other class."""
+        if O_EARLY:
+            early = FA_HOOKS.pop("early")
+            late = o_loads_if(bid < SPLIT_CTAS, w_o, bid, lane, wave)
+            return [
+                [
+                    fx.Vector.from_elements([e[k] + l_[k] for k in range(4)], fx.Int32)
+                    for e, l_ in zip(ev, lv)
+                ]
+                for ev, lv in zip(early, late)
+            ]
+        return o_loads_stock(w_o, bid, lane, wave)
+
+    def o_loads_stock(w_o, bid, lane, wave):
         ops = []
         for i in range_constexpr(2):
             for ci in range_constexpr(CO):
@@ -2547,6 +2585,15 @@ def build(key: Build):
             rt["emap"] = rl.emap.ptr
             rep13 = (w13r, w13sr)
             rep2 = (w2r, w2sr)
+        if const_expr(O_EARLY):  # non-split CTAs: o_proj tiles issued at the merge
+            FA_HOOKS["pre_merge"] = (
+                o_loads_if,
+                bid >= SPLIT_CTAS,
+                w_o,
+                bid,
+                lane,
+                wave,
+            )
         tok = rl.tok.ptr
         pl = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7]
         own_peer = sel_peer(pl, rank)
