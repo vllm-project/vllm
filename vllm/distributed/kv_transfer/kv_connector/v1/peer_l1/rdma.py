@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 from .async_load import AsyncRead
 from .data import PeerMemory
 from .native import fetch_descriptor
-from .ranges import RangePlan
+from .ranges import ByteRanges, RangePlan
 from .registry import PeerL1Config
 from .stats import ReadFailure
 from .transport import (
@@ -36,6 +36,33 @@ _MIN_POLL_S = 0.00005
 _MAX_POLL_S = 0.001
 _WORK_QUEUE_SIZE = 128
 _CLOSE_TIMEOUT_S = 0.1
+
+
+class _ReadProgress:
+    def __init__(self, transport: type[PeerReadTransport]):
+        self.transport = transport
+        self.max_bytes_per_post = min(
+            transport.max_bytes_per_post, transport.max_outstanding_bytes
+        )
+        self.outstanding: list[tuple[ReadBatch, int]] = []
+        self.next_range = 0
+        self.in_flight_bytes = 0
+        self.poll_delay = _MIN_POLL_S
+        self.post_status_unknown = False
+        self.reason = ReadFailure.EXCEPTION
+
+    def retire(self, read: AsyncRead, success: bool) -> None:
+        outstanding = self.outstanding
+
+        def batches_drained() -> bool:
+            try:
+                return all(batch.drained() for batch, _ in outstanding)
+            except Exception:
+                return False
+
+        query = None if self.post_status_unknown else batches_drained
+        drained = not read.submitted or (query is not None and query())
+        read.complete(success, drained=drained, drain_query=query, reason=self.reason)
 
 
 class RdmaReadSession:
@@ -58,99 +85,25 @@ class RdmaReadSession:
     def run(
         self, read: AsyncRead, ready: Callable[[], bool], stop: threading.Event
     ) -> None:
-        transport = self.transport
-        max_bytes_per_post = min(
-            transport.max_bytes_per_post, transport.max_outstanding_bytes
-        )
-        outstanding: list[tuple[ReadBatch, int]] = []
-        unknown = False
+        progress = _ReadProgress(self.transport)
         success = False
-        reason = ReadFailure.EXCEPTION
         try:
             if read.snapshot().terminal:
                 return
-            segments = self.plan.ranges(
-                read.job.blocks, min(transport.max_range_bytes, max_bytes_per_post)
-            )
-            if not segments.sizes.size:
-                raise ValueError("peer L1: RDMA receive has no byte regions")
-            # Queueing can span an owner restart. Revalidate its epoch before
-            # posting through a cached memory registration into our targets.
-            try:
-                hello = fetch_descriptor(
-                    self.remote.endpoint, self.remote.epoch, credential=self.credential
-                )
-            except ConnectionError:
-                reason = ReadFailure.OWNER_CHANGED
-                raise
-            if msgspec.json.decode(hello, type=PeerMemory) != self.remote:
-                reason = ReadFailure.OWNER_CHANGED
-                raise ValueError("peer L1: RDMA owner epoch or description changed")
-            while not ready():
-                if stop.is_set() or read.snapshot().terminal:
-                    reason = ReadFailure.CANCELLED
-                    return
-                stop.wait(_MAX_POLL_S)
-
-            # Prefix sums allow both provider caps to bound a batch without
-            # walking the ranges again when polling outstanding statuses.
+            segments = self._prepare_ranges(read, progress)
+            if not self._wait_for_step(read, ready, stop):
+                progress.reason = ReadFailure.CANCELLED
+                return
+            # Prefix sums bound each post by range count and byte size.
             ends = np.r_[0, segments.sizes.cumsum()]
-            start, in_flight = 0, 0
-            poll_delay = _MIN_POLL_S
-            while start < len(segments.sizes) or outstanding:
+            while progress.next_range < len(segments.sizes) or progress.outstanding:
                 if stop.is_set() or read.snapshot().terminal:
-                    reason = ReadFailure.CANCELLED
+                    progress.reason = ReadFailure.CANCELLED
                     return
-                while (
-                    start < len(segments.sizes)
-                    and len(outstanding) < transport.max_outstanding_posts
-                ):
-                    end = min(
-                        start + transport.max_ranges_per_post,
-                        int(
-                            ends.searchsorted(
-                                ends[start] + max_bytes_per_post, side="right"
-                            )
-                        )
-                        - 1,
-                    )
-                    size = int(ends[end] - ends[start])
-                    if in_flight + size > transport.max_outstanding_bytes:
-                        break
-                    batch = self.session.prepare(segments.slice(start, end))
-                    read.resources.append((self, batch))
-                    if stop.is_set():
-                        reason = ReadFailure.CANCELLED
-                        return
-                    if not read.begin(size):
-                        return
-                    outstanding.append((batch, size))
-                    # An exception can follow partial posting without a status.
-                    unknown = True
-                    self.session.post(batch)
-                    unknown = False
-                    in_flight += size
-                    start = end
-
-                pending = []
-                for batch, size in outstanding:
-                    state = batch.state()
-                    if state is ReadState.FAILED:
-                        reason = ReadFailure.STATUS_FAILED
-                        return
-                    if state is ReadState.SUCCEEDED:
-                        in_flight -= size
-                    else:
-                        pending.append((batch, size))
-                if len(pending) < len(outstanding):
-                    outstanding = pending
-                    read.resources[:] = [(self, batch) for batch, _ in pending]
-                    if not read.progress():
-                        return
-                    poll_delay = _MIN_POLL_S
-                else:
-                    stop.wait(poll_delay)
-                    poll_delay = min(_MAX_POLL_S, poll_delay * 2)
+                if not self._post_available(read, stop, segments, ends, progress):
+                    return
+                if not self._poll_completions(read, stop, progress):
+                    return
             success = True
         except Exception:
             logger.debug(
@@ -159,16 +112,98 @@ class RdmaReadSession:
                 exc_info=True,
             )
         finally:
+            progress.retire(read, success)
 
-            def batches_drained() -> bool:
-                try:
-                    return all(batch.drained() for batch, _ in outstanding)
-                except Exception:
-                    return False
+    def _prepare_ranges(self, read: AsyncRead, progress: _ReadProgress) -> ByteRanges:
+        segments = self.plan.ranges(
+            read.job.blocks,
+            min(progress.transport.max_range_bytes, progress.max_bytes_per_post),
+        )
+        if not segments.sizes.size:
+            raise ValueError("peer L1: RDMA receive has no byte regions")
+        # Queueing can span an owner restart. Revalidate its epoch before
+        # posting through a cached memory registration into our targets.
+        try:
+            hello = fetch_descriptor(
+                self.remote.endpoint, self.remote.epoch, credential=self.credential
+            )
+        except ConnectionError:
+            progress.reason = ReadFailure.OWNER_CHANGED
+            raise
+        if msgspec.json.decode(hello, type=PeerMemory) != self.remote:
+            progress.reason = ReadFailure.OWNER_CHANGED
+            raise ValueError("peer L1: RDMA owner epoch or description changed")
+        return segments
 
-            query = None if unknown else batches_drained
-            drained = not read.submitted or (query is not None and query())
-            read.complete(success, drained=drained, drain_query=query, reason=reason)
+    @staticmethod
+    def _wait_for_step(
+        read: AsyncRead, ready: Callable[[], bool], stop: threading.Event
+    ) -> bool:
+        while not ready():
+            if stop.is_set() or read.snapshot().terminal:
+                return False
+            stop.wait(_MAX_POLL_S)
+        return True
+
+    def _post_available(
+        self,
+        read: AsyncRead,
+        stop: threading.Event,
+        segments: ByteRanges,
+        ends: np.ndarray,
+        progress: _ReadProgress,
+    ) -> bool:
+        transport = progress.transport
+        while (
+            progress.next_range < len(segments.sizes)
+            and len(progress.outstanding) < transport.max_outstanding_posts
+        ):
+            start = progress.next_range
+            range_limit = start + transport.max_ranges_per_post
+            byte_limit = ends[start] + progress.max_bytes_per_post
+            end = min(range_limit, int(ends.searchsorted(byte_limit, side="right")) - 1)
+            size = int(ends[end] - ends[start])
+            if progress.in_flight_bytes + size > transport.max_outstanding_bytes:
+                break
+            batch = self.session.prepare(segments.slice(start, end))
+            read.resources.append((self, batch))
+            if stop.is_set():
+                progress.reason = ReadFailure.CANCELLED
+                return False
+            if not read.begin(size):
+                return False
+            progress.outstanding.append((batch, size))
+            # An exception can follow partial posting without a status.
+            progress.post_status_unknown = True
+            self.session.post(batch)
+            progress.post_status_unknown = False
+            progress.in_flight_bytes += size
+            progress.next_range = end
+        return True
+
+    def _poll_completions(
+        self, read: AsyncRead, stop: threading.Event, progress: _ReadProgress
+    ) -> bool:
+        pending = []
+        for batch, size in progress.outstanding:
+            state = batch.state()
+            if state is ReadState.FAILED:
+                progress.reason = ReadFailure.STATUS_FAILED
+                return False
+            if state is ReadState.SUCCEEDED:
+                progress.in_flight_bytes -= size
+            else:
+                pending.append((batch, size))
+        if len(pending) < len(progress.outstanding):
+            progress.outstanding = pending
+            read.resources[:] = [(self, batch) for batch, _ in pending]
+            if not read.progress():
+                return False
+            progress.poll_delay = _MIN_POLL_S
+        else:
+            stop.wait(progress.poll_delay)
+            progress.poll_delay = min(_MAX_POLL_S, progress.poll_delay * 2)
+        return True
 
 
 class RdmaReadMover:
