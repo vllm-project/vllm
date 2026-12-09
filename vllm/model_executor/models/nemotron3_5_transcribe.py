@@ -205,9 +205,7 @@ class Nemotron3_5TranscribeProcessingInfo(BaseProcessingInfo):
         return {"audio": None}
 
     def get_data_parser(self) -> MultiModalDataParser:
-        return MultiModalDataParser(
-            target_sr=self.get_sampling_rate(), target_channels=1
-        )
+        return MultiModalDataParser(target_sr=self.get_sampling_rate())
 
     def get_sampling_rate(self) -> int:
         return self.get_hf_config().audio_config["preprocessor"]["sample_rate"]

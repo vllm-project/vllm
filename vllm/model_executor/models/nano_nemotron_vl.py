@@ -260,15 +260,12 @@ class NanoNemotronVLProcessingInfo(BaseProcessingInfo):
 
     def get_data_parser(self):
         target_sr = None
-        target_channels = None
         if self.sound_config:
             target_sr = self.sound_config.sampling_rate
-            target_channels = 1
 
         return MultiModalDataParser(
             video_needs_metadata=True,
             target_sr=target_sr,
-            target_channels=target_channels,
             expected_hidden_size=self._get_expected_hidden_size(),
         )
 

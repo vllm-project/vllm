@@ -185,7 +185,7 @@ class MingASRProcessingInfo(BaseProcessingInfo):
         return audio_options
 
     def get_data_parser(self) -> MultiModalDataParser:
-        return MultiModalDataParser(target_sr=16000, target_channels=1)
+        return MultiModalDataParser(target_sr=16000)
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": 1}

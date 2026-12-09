@@ -205,7 +205,6 @@ class Lfm3AudioProcessingInfo(BaseProcessingInfo):
     def get_data_parser(self) -> MultiModalDataParser:
         return MultiModalDataParser(
             target_sr=self.get_feature_extractor().sampling_rate,
-            target_channels=1,
             expected_hidden_size=self._get_expected_hidden_size(),
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )

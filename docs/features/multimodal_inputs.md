@@ -450,9 +450,7 @@ The `split_audio` function:
 
 #### Automatic Audio Channel Normalization
 
-vLLM automatically normalizes audio channels for models that require specific audio formats. When loading audio with libraries like `torchaudio`, stereo files return shape `[channels, time]`, but many audio models (particularly Whisper-based models) expect mono audio with shape `[time]`.
-
-All audio models in vLLM take mono audio, so vLLM automatically:
+When loading audio with libraries like `torchaudio`, stereo files return shape `[channels, time]`, but every audio model in vLLM takes mono audio with shape `[time]`. vLLM automatically:
 
 1. Converts multi-channel audio to mono using channel averaging
 2. Handles both `(channels, time)` format (torchaudio) and `(time, channels)` format (soundfile)
@@ -469,7 +467,7 @@ from vllm import LLM
 audio, sr = torchaudio.load("stereo_audio.wav")
 print(f"Original shape: {audio.shape}")  # e.g., torch.Size([2, 16000])
 
-# vLLM automatically converts to mono for Whisper-based models
+# vLLM converts it to mono before the model sees it
 llm = LLM(model="openai/whisper-large-v3")
 
 outputs = llm.generate({
