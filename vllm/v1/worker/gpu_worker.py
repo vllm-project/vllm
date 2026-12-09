@@ -315,9 +315,9 @@ class Worker(WorkerBase):
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
-                "restores only the target. Unless the draft is updated "
-                "separately, set --sleep-preserve-parameter-names 'draft.*' "
-                "to keep them."
+                "restores only the target. Call reload_draft_weights (or "
+                "start_draft_weight_update) to restore the draft, or set "
+                "--sleep-preserve-parameter-names 'draft.*' to keep them."
             )
         return set(storage.values()) - preserved
 
@@ -697,10 +697,43 @@ class Worker(WorkerBase):
             if is_checkpoint_format
             else nullcontext()
         )
+        incomplete = self.__dict__.setdefault("_incomplete_weight_updates", set())
+        incomplete.add(False)
         with kv_cache_loan, set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+        incomplete.discard(False)
+
+    def reload_draft_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload speculative draft model weights in place."""
+        draft_model = self.get_draft_model()
+        if draft_model is None:
+            raise RuntimeError(
+                "Draft model weight reload requested, but no draft model is configured."
+            )
+        kv_cache_loan = (
+            kv_cache_lent_for_weight_update(
+                getattr(self.model_runner, "extensible_kv_cache", None),
+                draft_model,
+                reclaimable=self._kv_cache_reclaimable,
+                fail_if_short=True,
+            )
+            if is_checkpoint_format
+            else nullcontext()
+        )
+        incomplete = self.__dict__.setdefault("_incomplete_weight_updates", set())
+        incomplete.add(True)
+        with kv_cache_loan, set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_draft_weights(
+                weights_iterator, weights_path, is_checkpoint_format
+            )
+        incomplete.discard(True)
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update

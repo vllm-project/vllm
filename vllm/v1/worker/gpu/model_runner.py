@@ -41,6 +41,7 @@ from vllm.compilation.wrapper import (
     remove_bytecode_hooks,
 )
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import replace as replace_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
@@ -62,10 +63,15 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 )
 from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
+    restore_quantized_lm_heads,
+    share_source_lm_heads,
 )
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
-from vllm.model_executor.model_loader.utils import log_layer_backends
+from vllm.model_executor.model_loader.utils import (
+    get_draft_load_config,
+    log_layer_backends,
+)
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader import (
     create_offloader,
@@ -654,6 +660,66 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.on_target_weights_replaced()
         self.reset_encoder_cache()
         self.reset_mm_cache()
+
+    def reload_draft_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload speculative draft model weights in place."""
+        draft_model = self.get_draft_model()
+        if draft_model is None:
+            raise RuntimeError(
+                "Draft model weight reload requested, but no draft model is configured."
+            )
+        speculative_config = self.speculative_config
+        if speculative_config is None or speculative_config.draft_model_config is None:
+            raise RuntimeError(
+                "Draft model weight reload requested, but no draft model "
+                "config is configured."
+            )
+        if speculative_config.prefill_context_kv_only:
+            raise RuntimeError(
+                "Draft model weight reload is not supported with "
+                "prefill_context_kv_only, which frees draft weights."
+            )
+
+        speculator = getattr(self, "speculator", None)
+        draft_vllm_config = getattr(speculator, "_draft_vllm_config", None)
+        if draft_vllm_config is None:
+            apply_overrides = getattr(speculative_config, "apply_draft_overrides", None)
+            draft_vllm_config = (
+                apply_overrides(self.vllm_config)
+                if apply_overrides is not None
+                else self.vllm_config
+            )
+        if isinstance(draft_vllm_config, VllmConfig):
+            draft_load_config = get_draft_load_config(self.vllm_config)
+            if draft_load_config is not draft_vllm_config.load_config:
+                draft_vllm_config = replace_config(
+                    draft_vllm_config, load_config=draft_load_config
+                )
+
+        with self.draft_context(), set_current_vllm_config(draft_vllm_config):
+            share_source_lm_heads(draft_model)
+            refreshed = False
+            try:
+                reload_weights(
+                    draft_vllm_config,
+                    draft_model,
+                    weights_iterator,
+                    weights_path,
+                    is_checkpoint_format,
+                    model_config=speculative_config.draft_model_config,
+                )
+                refreshed = True
+            finally:
+                restore_quantized_lm_heads(draft_model, refresh=refreshed)
+                if refreshed:
+                    refresh = getattr(draft_model, "refresh_derived_weights", None)
+                    if refresh is not None:
+                        refresh()
 
     @functools.cached_property
     def main_stream(self) -> torch.cuda.Stream:

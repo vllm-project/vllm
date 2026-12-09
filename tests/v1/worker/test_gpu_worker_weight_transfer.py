@@ -68,6 +68,10 @@ class _RecordingModelRunner:
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
 
+    def reload_draft_weights(self, *args) -> None:
+        self.seen_config = get_current_vllm_config()
+        self.draft_reload_args = args
+
     def get_model(self) -> nn.Module:
         return nn.Module()
 
@@ -99,6 +103,192 @@ def test_reload_weights_sets_current_config():
     Worker.reload_weights(worker)
 
     assert model_runner.seen_config is worker.vllm_config
+
+
+def test_reload_draft_weights_delegates_and_guards():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    worker = _make_worker(None)
+    with pytest.raises(RuntimeError, match="no draft model is configured"):
+        Worker.reload_draft_weights(worker)
+
+    draft_model = nn.Module()
+    draft_model.refresh_derived_weights = Mock()  # type: ignore[attr-defined]
+    draft_cfg = SimpleNamespace(
+        model="org/old-draft",
+        model_weights="s3://old",
+        revision="rev1",
+        quantization=None,
+    )
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = worker.vllm_config
+    runner.speculative_config = SimpleNamespace(
+        draft_model_config=draft_cfg,
+        prefill_context_kv_only=False,
+    )
+    runner.get_draft_model = lambda: draft_model  # type: ignore[method-assign]
+    runner.draft_context = nullcontext  # type: ignore[method-assign]
+
+    seen: dict[str, object] = {}
+
+    def _fake_reload(
+        vllm_cfg,
+        model,
+        weights_iterator,
+        weights_path,
+        is_checkpoint_format,
+        model_config=None,
+    ):
+        seen["model"] = model
+        seen["weights_path"] = weights_path
+        seen["is_checkpoint_format"] = is_checkpoint_format
+        seen["model_config"] = model_config
+
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+
+    orig_reload = mr_mod.reload_weights
+    mr_mod.reload_weights = _fake_reload
+    try:
+        worker.model_runner = runner  # type: ignore[assignment]
+        Worker.reload_draft_weights(
+            worker, weights_path="org/new-draft", is_checkpoint_format=True
+        )
+    finally:
+        mr_mod.reload_weights = orig_reload
+
+    assert seen == {
+        "model": draft_model,
+        "weights_path": "org/new-draft",
+        "is_checkpoint_format": True,
+        "model_config": draft_cfg,
+    }
+    draft_model.refresh_derived_weights.assert_called_once()
+    assert not worker.has_incomplete_weight_update()
+
+    # A failed reload_draft_weights leaves draft marked incomplete until a
+    # subsequent full draft reload succeeds.
+    def _fail_reload(*args, **kwargs):
+        raise RuntimeError("disk IO error")
+
+    mr_mod.reload_weights = _fail_reload
+    try:
+        with pytest.raises(RuntimeError, match="disk IO error"):
+            Worker.reload_draft_weights(worker)
+        assert worker.has_incomplete_weight_update()
+        assert worker._incomplete_weight_updates == {True}
+
+        mr_mod.reload_weights = _fake_reload
+        Worker.reload_draft_weights(worker)
+        assert not worker.has_incomplete_weight_update()
+    finally:
+        mr_mod.reload_weights = orig_reload
+
+
+def test_reload_weights_tracks_and_clears_incomplete_state():
+    worker = _make_worker(None)
+
+    def _fail(*args, **kwargs):
+        raise RuntimeError("corrupted shard")
+
+    worker.model_runner.reload_weights = _fail  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="corrupted shard"):
+        Worker.reload_weights(worker)
+    assert worker.has_incomplete_weight_update()
+    assert worker._incomplete_weight_updates == {False}
+
+    worker.model_runner.reload_weights = lambda *a, **kw: None  # type: ignore[method-assign]
+    Worker.reload_weights(worker)
+    assert not worker.has_incomplete_weight_update()
+
+
+def test_reload_draft_weights_uses_draft_load_config_when_target_dummy(tmp_path):
+    """When target uses load_format='dummy' and draft uses draft_load_config
+    (e.g. load_format='auto'), reload_draft_weights must pass draft_load_config
+    so _get_reload_loader reuses the draft's DefaultModelLoader instead of
+    instantiating DummyModelLoader."""
+    import json
+    from contextlib import nullcontext
+
+    from vllm.config import (
+        LoadConfig,
+        ModelConfig,
+        ParallelConfig,
+        SpeculativeConfig,
+        VllmConfig,
+    )
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    hf_cfg = {
+        "architectures": ["Qwen2ForCausalLM"],
+        "model_type": "qwen2",
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "num_hidden_layers": 2,
+        "vocab_size": 256,
+        "max_position_embeddings": 256,
+    }
+    target_dir = tmp_path / "target"
+    draft_dir = tmp_path / "draft"
+    target_dir.mkdir()
+    draft_dir.mkdir()
+    (target_dir / "config.json").write_text(json.dumps(hf_cfg))
+    (draft_dir / "config.json").write_text(json.dumps(hf_cfg))
+
+    target_model_cfg = ModelConfig(model=str(target_dir), skip_tokenizer_init=True)
+    draft_model_cfg = ModelConfig(model=str(draft_dir), skip_tokenizer_init=True)
+    draft_load_cfg = LoadConfig(load_format="auto")
+    parallel_cfg = ParallelConfig()
+    spec_cfg = SpeculativeConfig(
+        model=str(draft_dir),
+        num_speculative_tokens=1,
+        draft_load_config=draft_load_cfg,
+        target_model_config=target_model_cfg,
+        target_parallel_config=parallel_cfg,
+    )
+    spec_cfg.draft_model_config = draft_model_cfg
+    target_vllm_cfg = VllmConfig(
+        model_config=target_model_cfg,
+        load_config=LoadConfig(load_format="dummy"),
+        parallel_config=parallel_cfg,
+        speculative_config=spec_cfg,
+    )
+
+    draft_model = nn.Module()
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = target_vllm_cfg
+    runner.speculative_config = spec_cfg
+    runner.get_draft_model = lambda: draft_model  # type: ignore[method-assign]
+    runner.draft_context = nullcontext  # type: ignore[method-assign]
+
+    captured_load_configs: list[LoadConfig] = []
+
+    def _capture_reload(
+        vllm_cfg,
+        model,
+        weights_iterator,
+        weights_path,
+        is_checkpoint_format,
+        model_config=None,
+    ):
+        captured_load_configs.append(vllm_cfg.load_config)
+
+    import vllm.v1.worker.gpu.model_runner as mr_mod
+
+    orig_reload = mr_mod.reload_weights
+    mr_mod.reload_weights = _capture_reload
+    try:
+        runner.reload_draft_weights()
+    finally:
+        mr_mod.reload_weights = orig_reload
+
+    assert captured_load_configs == [draft_load_cfg]
+    assert captured_load_configs[0].load_format == "auto"
 
 
 @pytest.mark.parametrize(
