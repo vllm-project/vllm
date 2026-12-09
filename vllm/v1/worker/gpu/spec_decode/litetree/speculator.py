@@ -17,7 +17,11 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
-from vllm.v1.worker.gpu.spec_decode.litetree.head import TreeHead
+from vllm.v1.worker.gpu.spec_decode.litetree.head import (
+    TreeHead,
+    build_tree,
+    correlator_tree_scores,
+)
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState
 from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import TreeVerifyMixin
 from vllm.v1.worker.utils import AttentionGroup
@@ -87,7 +91,8 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
     the draft tokens are the nodes from 1 on in node order, and the parents
     go to the `TreeState` of the target's model state. The head's Markov
     tables are rebuilt when a request finishes its prefill and updated after
-    every verified tree.
+    every verified tree. With `litetree_scorer: "correlator"` the drafter's
+    own correlator scores the tree in place of a tree head.
     """
 
     _speculator_name = "LiteTree"
@@ -100,9 +105,15 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         check_requirements(vllm_config)
         super().__init__(vllm_config, device)
         self.req_states = req_states
-        # LiLiCorr stages the rejected counts for its anchor; the tree head
-        # reads no anchor, so the per-step copy is dropped.
-        self._num_rejected = None
+        # "network": a trained tree head scores the candidates; "correlator":
+        # the LiLiCorr correlator's transition scores do, with no tree head.
+        dflash_config = self.draft_model_config.hf_config.dflash_config
+        self.scorer: str = dflash_config.get("litetree_scorer", "network")
+        self.head: TreeHead | None = None
+        if self.scorer == "network":
+            # LiLiCorr stages the rejected counts for its anchor; the tree
+            # head reads no anchor, so the per-step copy is dropped.
+            self._num_rejected = None
         self.tree: TreeState | None = None
         # The root and one node per draft token.
         num_nodes = self.num_speculative_steps + 1
@@ -116,14 +127,17 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
-        """Load the LiLiCorr drafter, then the tree head that its checkpoint ships."""
+        """Load the LiLiCorr drafter, then the tree head that its checkpoint
+        ships unless the correlator scores the tree."""
+        model = super().load_draft_model(target_model, target_attn_layer_names)
+        if self.scorer == "correlator":
+            return model
         # The head network belongs to the target's model folder.
         from vllm.models.nemotron_h.nvidia.tree_head import (
             TreeHeadConfig,
             TreeHeadNetwork,
         )
 
-        model = super().load_draft_model(target_model, target_attn_layer_names)
         embedding = self.target_embeddings
         if model.lm_head.num_embeddings != embedding.num_embeddings:
             raise ValueError(
@@ -199,6 +213,16 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
+        if self.head is None:
+            # The correlator's candidates and transition logits of one request.
+            ids, transitions = self._prepare_candidates(last_hidden_states, 1)
+            build_tree(
+                correlator_tree_scores(transitions[0]),
+                ids[0],
+                self._parent,
+                self.draft_tokens[0],
+            )
+            return
         # One request: its mask slots are the first sample rows.
         hidden_states = last_hidden_states[
             self.sample_indices[: self.num_speculative_steps]
@@ -225,10 +249,13 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         query_start_loc: torch.Tensor,
         num_rejected: torch.Tensor | None,
     ) -> None:
-        """Bring the hidden rows of the accepted path to the front; no anchor is set."""
+        """Bring the hidden rows of the accepted path to the front; the
+        correlator then takes the last of them as its anchor."""
         # A point inside the drafter's CUDA graph between the store of
         # the verify rows' hidden states and the write of their context K/V.
         self._gather_accepted_rows()
+        if self.scorer == "correlator":
+            super().prepare_context_anchor(num_reqs, query_start_loc, num_rejected)
 
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
@@ -257,14 +284,16 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         tree = self.tree
         assert tree is not None
         accepted_path = tree.accepted_path[0]
-        self.head.update(
-            logits, node_tokens, accepted_path, tree.num_accepted_drafts, sampled
-        )
+        if self.head is not None:
+            self.head.update(
+                logits, node_tokens, accepted_path, tree.num_accepted_drafts, sampled
+            )
         self._accepted_rows.copy_(accepted_path)
 
     def _start_request(self, input_batch: InputBatch) -> None:
         """Rebuild the head's Markov tables from the prompt and the first
         sampled token of the request."""
+        assert self.head is not None
         req_states = self.req_states
         req_idx = int(input_batch.idx_mapping_np[0])
         prefill_len = int(input_batch.prefill_len_np[0])
@@ -299,7 +328,8 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
         # A request starts decoding with the draft of its final prefill chunk:
         # its Markov tables are rebuilt right before that draft.
         if (
-            not dummy_run
+            self.head is not None
+            and not dummy_run
             and input_batch.is_prefilling_np[0]
             and input_batch.num_computed_prefill_tokens_np[0]
             + input_batch.num_scheduled_tokens[0]

@@ -577,6 +577,42 @@ def _markov_update_kernel(
     tl.store(bigram_last_seen_ptr + row, last_seen, mask=is_entry)
 
 
+def build_tree(
+    scores: torch.Tensor,  # fp64 [d, num_candidates + 1, num_candidates]
+    ids: torch.Tensor,  # int64 [d, num_candidates], the candidate tokens
+    parent: torch.Tensor,  # out, int32 [d + 1]: parent of each node, root -1
+    drafts: torch.Tensor,  # out, int64 [d]: tokens of the nodes 1..d
+) -> None:
+    """Build the tree of the root and `d` draft nodes from the log-probability
+    of each candidate of a drafter row under each parent slot (see
+    `_tree_builder_kernel`). Device work only, with no host sync."""
+    num_drafts, num_candidates = ids.shape
+    _tree_builder_kernel[(1,)](
+        scores,
+        ids,
+        parent,
+        drafts,
+        NUM_NODES=num_drafts + 1,
+        NUM_CANDIDATES=num_candidates,
+        NUM_PARENT_SLOTS=num_candidates + 1,
+        LOWEST_SCORE=_LOWEST_SCORE,
+        # Every node but the last offers its candidates.
+        BLOCK_OFFERS=triton.next_power_of_2(num_drafts * num_candidates),
+        num_warps=1,
+    )
+
+
+def correlator_tree_scores(transitions: torch.Tensor) -> torch.Tensor:
+    """Parent-slot scores of `build_tree` from the LiLiCorr correlator's
+    transition logits `transitions[s, i, j]`, fp32 [d, k, k]: candidate `i`
+    of slot `s - 1` (the anchor for `s = 0`, the same in every `i`) to
+    candidate `j` of slot `s`. A score is the log-probability of the
+    correlator's walk, a softmax over the `k` children; the root takes the
+    anchor's row. Returns fp64 [d, k + 1, k]."""
+    scores = torch.cat((transitions, transitions[:, :1]), dim=1)
+    return scores.to(torch.float64).log_softmax(dim=-1)
+
+
 class TreeHead:
     """Candidate table, sampler noise, tree builder and Markov tables of one
     request."""
@@ -714,19 +750,7 @@ class TreeHead:
             self.markov,
             self.scores,
         )
-        _tree_builder_kernel[(1,)](
-            self.scores,
-            self.ids,
-            parent,
-            drafts,
-            NUM_NODES=self.num_nodes,
-            NUM_CANDIDATES=num_candidates,
-            NUM_PARENT_SLOTS=self.num_parent_slots,
-            LOWEST_SCORE=_LOWEST_SCORE,
-            # Every node but the last offers its candidates.
-            BLOCK_OFFERS=triton.next_power_of_2(self.num_drafts * num_candidates),
-            num_warps=1,
-        )
+        build_tree(self.scores, self.ids, parent, drafts)
 
     def start_request(self, tokens: torch.Tensor) -> None:
         """Rebuild the Markov tables from `tokens`, int64 [L + 1]: the prompt,

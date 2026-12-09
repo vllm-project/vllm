@@ -70,6 +70,10 @@ class LiteTreeSpeculatorConfig(LiLiCorrSpeculatorConfig):
             "sample_from_anchor=False in the draft checkpoint": (
                 not cls(spec).sample_from_anchor
             ),
+            "'litetree_scorer' 'network' (default) or 'correlator'": (
+                dflash_config.get("litetree_scorer", "network")
+                in ("network", "correlator")
+            ),
         }
         if unmet := [name for name, met in requirements.items() if not met]:
             raise ValueError(

@@ -8,8 +8,10 @@ forward pass, and the deepest root path whose tokens are the ones the target
 itself sampled is accepted. Sibling nodes cover alternative continuations, so
 more tokens are accepted per step from the same number of target rows.
 
-LiteTree is used when the LiLiCorr drafter checkpoint ships a tree head; a
-drafter checkpoint without one serves the chain. It is implemented for one
+LiteTree is used when the LiLiCorr drafter checkpoint sets `litetree_enabled`:
+with a tree head, or with the drafter's own correlator as the scorer (see
+[Checkpoint requirements](#checkpoint-requirements)); a drafter checkpoint
+without it serves the chain. It is implemented for one
 model family and platform, Nemotron-H on NVIDIA GPUs with compute capability
 10.x: see [Requirements](#requirements) and [Limitations](#limitations).
 
@@ -61,7 +63,7 @@ A drafter checkpoint that declares a tree head always serves the tree: there
 is no switch on the server, and a server outside the
 [requirements](#requirements) stops at start-up with an error instead of
 serving the chain. To serve the LiLiCorr chain, use a drafter checkpoint
-without a tree head; neither the LiteTree modules nor the tree-verification
+without `litetree_enabled`; neither the LiteTree modules nor the tree-verification
 modules are then imported.
 
 ## How a step works
@@ -105,7 +107,7 @@ and the head network are model code and live in
 `vllm/models/nemotron_h/nvidia/`. `tree_utils/` verifies trees for a
 Mamba2-hybrid target whose paged key/value cache holds no positional encoding.
 The proposal side is specific to the LiLiCorr drafter, whose own correlator
-head is not used.
+head is used only with `"litetree_scorer": "correlator"`.
 
 ### Tree verification
 
@@ -258,6 +260,14 @@ otherwise unchanged:
     - `litetree_sampled_token_weight`: the weight, in a candidate's score, of
       the token the target's sampler picks with the step's noise (0.5).
 - `tree_head/model.safetensors`: the head's tensors by name.
+
+A LiLiCorr drafter without a tree head can serve trees too: set
+`litetree_enabled` (`true`), `litetree_num_drafts` and
+`"litetree_scorer": "correlator"`. The drafter's own correlator then scores
+the tree: its candidates are the correlator's top-k of each draft row, and a
+candidate's score under a parent is the log-probability that the correlator's
+walk gives it after the parent's candidate (after the anchor for the root's
+children). The other `litetree_*` entries and the weights file are not read.
 
 Start-up fails with an error that names the entry or the tensors in question
 unless every hyper-parameter is declared with a value the head's kernels can

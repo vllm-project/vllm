@@ -29,7 +29,11 @@ from tests.models.nemotron_h.utils import (
 )
 from vllm.models.nemotron_h.nvidia.tree_head import TreeHeadNetwork
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
-from vllm.v1.worker.gpu.spec_decode.litetree.head import TreeHead
+from vllm.v1.worker.gpu.spec_decode.litetree.head import (
+    TreeHead,
+    build_tree,
+    correlator_tree_scores,
+)
 
 pytestmark = requires_cuda
 
@@ -414,6 +418,47 @@ def test_builder_matches_reference(num_drafts, num_candidates):
     build(torch.full(shape, math.nan, dtype=torch.float64))
     assert request.parent.tolist() == [-1] + [0] * num_drafts
     assert request.drafts.tolist() == ids[0][:num_drafts]
+
+
+def test_correlator_tree_is_scored_by_its_walk():
+    """The correlator scorer: a node's children get the log-softmax of the
+    transition row of its candidate, the root's children that of the anchor
+    (row 0). With one sure transition per row the tree is the greedy walk."""
+    num_drafts, k = NUM_DRAFTS, 8
+    generator = torch.Generator().manual_seed(3)
+    ids = torch.randint(VOCAB, (num_drafts, k), generator=generator)
+    transitions = 4 * torch.randn(num_drafts, k, k, generator=generator)
+    # The correlator writes the anchor's scores under every parent of row 0.
+    transitions[0] = transitions[0, :1]
+    parent = torch.zeros(num_drafts + 1, dtype=torch.int32, device="cuda")
+    drafts = torch.zeros(num_drafts, dtype=torch.int64, device="cuda")
+
+    def build(transitions):
+        scores = correlator_tree_scores(transitions.cuda())
+        build_tree(scores, ids.cuda(), parent, drafts)
+        return parent.tolist(), drafts.tolist()
+
+    def log_softmax(row):
+        top = max(row)
+        log_partition = top + math.log(sum(math.exp(x - top) for x in row))
+        return [x - log_partition for x in row]
+
+    # Parent slot k is the root, which takes the anchor's row.
+    rows = transitions.double().tolist()
+    scores = [
+        [log_softmax(row[0 if slot == k else slot]) for slot in range(k + 1)]
+        for row in rows
+    ]
+    tokens, expected_parent = _reference_tree(ids.tolist(), scores)
+    assert build(transitions) == (expected_parent, tokens)
+
+    walk = torch.randint(k, (num_drafts,), generator=generator)
+    sure = transitions.clone()
+    sure[torch.arange(num_drafts), :, walk] += 100
+    assert build(sure) == (
+        list(range(-1, num_drafts)),
+        ids.gather(1, walk[:, None])[:, 0].tolist(),
+    )
 
 
 @pytest.mark.parametrize(("num_drafts", "num_candidates"), DRAFT_HEADS)
