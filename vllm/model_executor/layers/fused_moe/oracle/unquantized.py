@@ -39,6 +39,7 @@ class UnquantizedMoeBackend(Enum):
     FLASHINFER_TRTLLM = "FlashInfer TRTLLM"
     FLASHINFER_CUTLASS = "FlashInfer CUTLASS"
     FLASHINFER_CUTEDSL = "FlashInfer CuTeDSL"
+    FLASHINFER_BATCH_INVARIANT = "FlashInfer batch-invariant"
     AITER = "ROCm AITER"
     TRITON = "TRITON"
     BATCHED_TRITON = "BATCHED_TRITON"
@@ -145,6 +146,13 @@ def backend_to_kernel_cls(
 
         return [FlashInferCuteDSLSm90Experts]
 
+    elif backend == UnquantizedMoeBackend.FLASHINFER_BATCH_INVARIANT:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+            FlashInferBatchInvariantExperts,
+        )
+
+        return [FlashInferBatchInvariantExperts]
+
     elif backend == UnquantizedMoeBackend.AITER:
         from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
             AiterUnquantizedExperts,
@@ -206,6 +214,7 @@ def map_unquantized_backend(runner_backend: MoEBackend) -> UnquantizedMoeBackend
         "flashinfer_trtllm": UnquantizedMoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": UnquantizedMoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_cutedsl": UnquantizedMoeBackend.FLASHINFER_CUTEDSL,
+        "flashinfer_batch_invariant": UnquantizedMoeBackend.FLASHINFER_BATCH_INVARIANT,
         "aiter": UnquantizedMoeBackend.AITER,
     }
     if backend := mapping.get(runner_backend):
@@ -495,6 +504,17 @@ def convert_to_unquantized_kernel_format(
         if moe_config.is_act_and_mul:
             w13_weight = interleave_w13_up_gate_for_flashinfer_cutedsl_sm90(w13_weight)
         return w13_weight.contiguous(), w2_weight.contiguous()
+
+    elif unquantized_backend == UnquantizedMoeBackend.FLASHINFER_BATCH_INVARIANT:
+        _zero_intermediate_padding(moe_config, w13_weight, w2_weight)
+        if moe_config.is_act_and_mul:
+            from flashinfer.fused_moe import BatchInvariantBf16Config, SwiGLU
+
+            # `[w3; w1]`, then FlashInfer's gate/up interleave (it depends on
+            # the gating alone).
+            w13_weight = BatchInvariantBf16Config.prepare_weights(
+                swap_w13_to_w31(w13_weight), w2_weight, activation=SwiGLU()
+            )["w1i"]
 
     elif unquantized_backend == UnquantizedMoeBackend.FLASHINFER_TRTLLM:
         is_act_and_mul = moe_config.is_act_and_mul

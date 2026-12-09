@@ -821,6 +821,26 @@ def has_flashinfer_cutedsl_moe_bf16() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_moe_bf16() -> bool:
+    """Return `True` if FlashInfer's batch-invariant bf16 MoE backend of the
+    unified `MoELayer` (`BatchInvariantBf16Config`) is available."""
+    if not has_flashinfer_cutedsl():
+        return False
+    # The experts also use these internal symbols of the backend.
+    required = {
+        "flashinfer.fused_moe": ("BatchInvariantBf16Config", "MoELayer"),
+        "flashinfer.fused_moe.batch_invariant.api": ("MAX_E", "MoEWeights"),
+        "flashinfer.fused_moe.batch_invariant.runner": ("BatchInvariantMoeRunner",),
+        "flashinfer.fused_moe.batch_invariant.spec": ("MAX_TOP_K", "activation_of"),
+    }
+    for module_name, names in required.items():
+        mod = _get_submodule(module_name)
+        if mod is None or not all(hasattr(mod, name) for name in names):
+            return False
+    return True
+
+
+@functools.cache
 def has_flashinfer_b12x_gemm() -> bool:
     """Return True if FlashInfer b12x FP4 GEMM backend is available (SM120+)."""
     if not has_flashinfer_cutedsl():
@@ -1540,6 +1560,7 @@ __all__ = [
     "has_flashinfer_fused_kda_decode",
     "has_flashinfer_cutedsl_moe_nvfp4",
     "has_flashinfer_cutedsl_moe_bf16",
+    "has_flashinfer_batch_invariant_moe_bf16",
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
