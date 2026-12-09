@@ -92,11 +92,13 @@ NUM_WARPS = 4
 
 def use_fused_markov_sampling(vllm_config) -> bool:
     """Whether the draft takes this module's launches: on gfx950, except with
-    --monokernel (`ops.fused_markov`) or batch-sharded sampling (its own
-    sharded loop)."""
-    if (
+    batch-sharded sampling (its own sharded loop), or with --monokernel
+    (`ops.fused_markov`) unless verification runs on vocabulary shards, which
+    only these launches draft on."""
+    spec = vllm_config.speculative_config
+    if vllm_config.parallel_config.enable_batch_sharded_sampling or (
         vllm_config.kernel_config.monokernel
-        or vllm_config.parallel_config.enable_batch_sharded_sampling
+        and not (spec is not None and spec.vocab_sharded_verification)
     ):
         return False
     from vllm.platforms.rocm import on_gfx950
@@ -302,8 +304,11 @@ class MuseSparkFusedMarkov:
     """The Markov steps of `DSparkSpeculator._sample_sequential` as one launch
     each. Installed as the draft model's `sample_sequential` hook."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
+    def __init__(self, model: torch.nn.Module, fallback: Any = None) -> None:
         self.model = model
+        # The hook that drafts when these launches cannot draft on vocabulary
+        # shards (--monokernel: `ops.fused_markov`), else None.
+        self._fallback = fallback
         self._reason: str | None = None
         self._checked = False
         self._scratch: tuple[torch.Tensor, ...] | None = None
@@ -398,18 +403,30 @@ class MuseSparkFusedMarkov:
                     self.set_shard(start, end, width)
                     spec.draft_logits.vocab_shard_only = True
                     mode += f", vocabulary columns [{start}, {end}) on this rank"
+                elif self._fallback is not None:
+                    # With a fallback, these launches draft only on shards.
+                    self._reason = shard_reason
                 elif spec.draft_logits is not None:
                     mode += f", full vocabulary ({shard_reason})"
+                if self._reason is None:
+                    logger.info_once(
+                        "DSpark fused Markov sampling: %d steps, block %d, %s.",
+                        spec.num_speculative_steps,
+                        BLOCK,
+                        mode,
+                    )
+            if self._reason is not None:
                 logger.info_once(
-                    "DSpark fused Markov sampling: %d steps, block %d, %s.",
-                    spec.num_speculative_steps,
-                    BLOCK,
-                    mode,
+                    "DSpark fused Markov sampling off: %s%s.",
+                    self._reason,
+                    "; the monokernel's Markov hook drafts"
+                    if self._fallback is not None
+                    else "",
                 )
-            else:
-                logger.info_once("DSpark fused Markov sampling off: %s.", self._reason)
         if self._reason is not None:
-            return False
+            return self._fallback is not None and self._fallback(
+                spec, num_reqs, head_hidden
+            )
 
         model = self.model
         n_spec = spec.num_speculative_steps

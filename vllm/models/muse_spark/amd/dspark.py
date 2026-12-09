@@ -396,7 +396,11 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         ):
             self.sample_sequential = fused_markov.sample_sequential  # type: ignore[assignment]
         if use_fused_markov_sampling(vllm_config):
-            fused = MuseSparkFusedMarkov(self)
+            # With --monokernel, these launches draft only on vocabulary shards;
+            # otherwise the monokernel's Markov hook drafts.
+            fused = MuseSparkFusedMarkov(
+                self, fallback=getattr(self, "sample_sequential", None)
+            )
             self.sample_sequential = fused.sample  # type: ignore[assignment]
 
     def forward(  # type: ignore[override]
