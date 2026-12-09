@@ -83,11 +83,7 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
-    # Phase of the concept clock this graph was captured in, for a model whose
-    # layers do not all advance once per token. A step in the closing phase
-    # launches the concept tower and the others do not, so a graph is only
-    # replayable in the phase it was captured in. None for a model with one
-    # clock, which is every other model.
+    # Concept-clock phase for per-phase FULL decode CUDA graphs (None for 1-clock models).
     concept_phase: int | None = None
 
 
@@ -142,8 +138,6 @@ def _is_compatible(
         and desc.num_tokens >= num_tokens
         and desc.num_active_loras == num_active_loras
         and desc.num_ubatches == num_ubatches
-        # A graph captured in a phase runs only in that phase; one captured
-        # without a phase is a model with one clock and runs in any.
         and (desc.concept_phase is None or desc.concept_phase == concept_phase)
     )
 
@@ -237,13 +231,7 @@ class CudaGraphManager:
         return self._lora_dispatch_map.get(num_active_loras, self._max_lora_case)
 
     def _concept_phases(self, mode: CUDAGraphMode) -> list[int | None]:
-        """The phases a decode graph has to be captured for, or `[None]`.
-
-        A FULL graph holds the whole step, so it holds the decision the phase
-        makes and has to be captured once per phase. A PIECEWISE graph holds
-        the pieces between the attention calls, and the model's own code decides
-        between them on every step, so one set of pieces serves every phase.
-        """
+        """Return per-phase keys `[0 .. stride - 1]` for FULL graphs, else `[None]`."""
         stride = self.vllm_config.model_config.concept_stride
         if stride is None or mode != CUDAGraphMode.FULL:
             return [None]
@@ -252,33 +240,7 @@ class CudaGraphManager:
     def _capture_reqs(
         self, desc: BatchExecutionDescriptor, num_tokens: int
     ) -> int:
-        """How many requests a dummy capture batch spreads its tokens over.
-
-        The engine's answer is as many as the batch holds, which gives each
-        request a couple of positions at a narrow width. For a model whose
-        layers do not all advance once per token that is a batch no real step
-        looks like: a width of 64 spread over 32 requests gives each two
-        positions and closes no chunk at all, so the concept tower is not
-        captured at that width -- and the first real step of 64 positions that
-        closes a chunk, which is what a prefix hit leaves of a prompt, then
-        asks its wrapper for a graph nobody captured. That is a capture in the
-        middle of a step, which fails: "CUDA graphs must be captured on a
-        non-default stream".
-
-        Few enough requests that each one's share is a whole number of chunks,
-        and the dummy closes `num_tokens // stride` of them -- which is what a
-        real step closes too, because the scheduler ends a prefill piece on a
-        multiple of the stride.
-
-        And enough of them that no request's share is longer than the model's
-        context. A token budget may exceed `max_model_len`, so a wide width
-        over few requests gives each one a length no request can have -- 2048
-        positions against a context of 1368 -- and the block table is sized for
-        the context. The engine's own attention reads a zeroed entry there and
-        carries on; a cache whose rows are concepts indexes the table by the
-        context it attends to and walks off the end of it, which arrives as a
-        device-side "index out of bounds" during the first capture.
-        """
+        """Choose dummy request count for graph capture so chunks close within max_model_len."""
         if desc.num_reqs:
             return desc.num_reqs
         stride = self.vllm_config.model_config.concept_stride
@@ -393,9 +355,6 @@ class CudaGraphManager:
                     ):
                         continue
 
-                    # A model whose layers do not all advance once per token
-                    # needs a graph per phase of its slower clock: the phases
-                    # differ in which layers they launch, not in a shape.
                     for concept_phase in self._concept_phases(decode_mode):
                         desc = BatchExecutionDescriptor(
                             cg_mode=decode_mode,
@@ -825,17 +784,12 @@ class ModelCudaGraphManager(CudaGraphManager):
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
                 batch_descriptor = None
                 if cg_mode == CUDAGraphMode.PIECEWISE:
-                    # The key a piece is stored under, which is its shape. The
-                    # phase is not part of it: one set of pieces serves every
-                    # phase, and a phase here would be a key no step presents.
                     batch_descriptor = BatchDescriptor(
                         num_tokens=num_tokens,
                         has_lora=has_lora,
                         num_active_loras=desc.num_active_loras,
                     )
                 elif desc.concept_phase is not None:
-                    # A FULL graph holds the whole step, so it holds what the
-                    # phase decided and is captured once per phase.
                     batch_descriptor = BatchDescriptor(
                         num_tokens=num_tokens,
                         has_lora=has_lora,
@@ -851,8 +805,6 @@ class ModelCudaGraphManager(CudaGraphManager):
                     slot_mapping=slot_mappings,
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
-                    # Whatever the mode, the model reads the phase from the
-                    # context to know which of its layers run.
                     concept_phase=desc.concept_phase,
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:

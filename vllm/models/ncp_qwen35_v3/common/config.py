@@ -1,43 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The NCP Qwen3.5 v3 configuration, and what it refuses to guess.
+"""HuggingFace model configuration for NCP Qwen3.5 v3.
 
-Three towers share one hidden width and differ only in depth and in which clock
-they run on. Within a tower the layer pattern is positional: the last layer of
-every `mla_period` is an MLA layer and the rest are GDN layers.
+Purpose and Design
+------------------
+Defines ``NCPQwen35V3Config`` for the three-tower NCP architecture (encoder,
+predictor, decoder). ``shift_tokens`` is mandatory and determines
+``concept_stride = shift_tokens + 1``. MLA rotary parameters are constructed
+explicitly from ``rotary_base`` and ``mla_rotary_percent`` so MLA rotates its
+full positional sub-head while GDN layers retain their partial rotary factor.
 
-The concept stride must never be defaulted. It is how many text positions a
-concept covers, so it decides which positions share a concept, and a value that
-disagrees with the weights produces fluent, wrong output and no error. Nothing
-in a checkpoint's tensors encodes it, so it cannot be checked against them; the
-only protection is to require it. The checkpoint states it as `shift_tokens`,
-the distance between a chunk closing and the last position that reads it, which
-is one less than the stride. `concept_stride` is the derived name the engine's
-generic machinery looks for.
-
-The rope parameters are shared by both attentions except for one field: they
-state the GDN side's partial rotary factor, while MLA rotates its whole
-positional half, so `mla_rope_parameters` is the same dict with that one field
-replaced. Passing the shared copy to MLA would rotate a quarter of the width and
-produce output all the same.
-
-Two more widths are derived rather than stored. A head is `head_dim` wide in
-total and `qk_pos_emb_head_dim` of that is positional, so the content a key and
-query share is the difference. And a tower's bank width is its block ends plus
-its own input, which the checkpoint also states outright, so the two are
-checked against each other.
-
-Public classes
-
-`NCPQwen35V3Config` is the HF configuration. Interface: the usual
-`PretrainedConfig` keyword arguments plus the fields below; `shift_tokens` is
-required and everything else has the trained default. Principle: every shape a
-kernel depends on is explicit here, so no kernel infers a shape from a tensor it
-happens to receive.
+Public Classes
+--------------
+- ``NCPQwen35V3Config(PretrainedConfig)``:
+  Configuration carrying tower depths, GDN and absorbed MLA dimensions,
+  codebook parameters, MUDD block sizes, and derived ``concept_stride``,
+  ``qk_head_dim``, and ``mla_rope_parameters``.
 
 Usage
+-----
+::
 
-    config = NCPQwen35V3Config.from_pretrained(path)
+    config = NCPQwen35V3Config.from_pretrained(checkpoint_dir)
     stride = config.concept_stride
 """
 
@@ -89,20 +73,11 @@ class NCPQwen35V3Config(PretrainedConfig):
     ) -> None:
         if shift_tokens is None:
             raise ValueError(
-                "shift_tokens must come from the checkpoint: the stride it "
-                "implies decides which text positions share a concept, and a "
-                "wrong stride is silent"
+                "shift_tokens must be specified in the checkpoint configuration"
             )
         kwargs.setdefault("architectures", ["NCPQwen35V3ForCausalLM"])
         kwargs.setdefault("tie_word_embeddings", False)
-        # These two are set before the base init rather than with the rest
-        # below, because the base init standardizes the rope parameters during
-        # its own run: it reads both off self, and a config that assigns them
-        # afterwards fails inside transformers with an error about rope rather
-        # than about the field that was missing. The checkpoint states the same
-        # dictionary twice, as `rope_parameters` and as `rope_scaling`; the
-        # former is the name transformers standardizes, so the latter is
-        # dropped instead of being passed on as an unknown key.
+        # PretrainedConfig.__init__ standardizes rope_parameters using these attributes.
         self.max_position_embeddings = int(max_position_embeddings)
         self.rope_parameters = rope_parameters
         kwargs.pop("rope_scaling", None)
@@ -138,36 +113,8 @@ class NCPQwen35V3Config(PretrainedConfig):
         self.rotary_base = float(rotary_base)
         self.rotary_percent = float(rotary_percent)
         self.mla_rotary_percent = float(mla_rotary_percent)
-        # The checkpoint does not state this and the GDN layer this model
-        # inherits reads it, so it is stated here rather than defaulted
-        # silently somewhere downstream. Silu is what the weights were trained
-        # with: the MLP is a SwiGLU and the recurrence's gate is a SiLU.
         self.hidden_act = str(hidden_act)
         self.original_max_position_embeddings = original_max_position_embeddings
-        # The served context is a YaRN extension of the trained one, so the rope
-        # the weights were trained with is recovered only by applying the same
-        # scaling; ignoring it reads positions the model never saw.
-        #
-        # The shared parameters state the GDN side's partial factor. MLA rotates
-        # its whole positional half, so its copy says so: passing the shared
-        # factor would rotate a quarter of the width and still produce output.
-        #
-        # Built from `rotary_base` rather than passed through, because this
-        # checkpoint states its base in a field of its own and carries no
-        # `rope_parameters` dictionary at all. Passing that absence on meant
-        # `get_rope` reading `rope_parameters.get("rope_theta", 10000)` and
-        # rotating at ten thousand where the weights were trained at ten
-        # million -- a thousandfold error in every frequency.
-        #
-        # A wrong base here is hard to recognise from what it does. At
-        # position zero there is no rotation to get wrong, so the first token
-        # is exact; the angle error grows with the position, so a short prompt
-        # still answers correctly and only a long one collapses into one token
-        # repeated; and the error at a given position does not depend on the
-        # context length, so it resembles neither an accumulation nor a block
-        # boundary. Every layer and every head is affected equally, which is
-        # what rules out the layouts and the paging. Nothing but the
-        # frequencies produces that combination.
         self.mla_rope_parameters = dict(rope_parameters or {})
         self.mla_rope_parameters.setdefault("rope_theta", self.rotary_base)
         self.mla_rope_parameters["partial_rotary_factor"] = float(
@@ -180,12 +127,11 @@ class NCPQwen35V3Config(PretrainedConfig):
 
         if self.qk_head_dim <= 0:
             raise ValueError(
-                f"head_dim {self.head_dim} must exceed the positional "
+                f"head_dim {self.head_dim} must exceed qk_pos_emb_head_dim "
                 f"{self.qk_pos_emb_head_dim}"
             )
         if self.hidden_size % self.num_codebooks:
             raise ValueError(
-                f"hidden_size {self.hidden_size} must divide into "
-                f"{self.num_codebooks} codebooks: a concept is one slice per "
-                "codebook, concatenated back to the hidden width"
+                f"hidden_size {self.hidden_size} must be divisible by "
+                f"num_codebooks {self.num_codebooks}"
             )

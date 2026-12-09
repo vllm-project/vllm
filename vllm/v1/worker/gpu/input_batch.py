@@ -162,12 +162,7 @@ class InputBatch:
             num_scheduled_tokens[-num_extra:] += 1
         assert int(num_scheduled_tokens.sum()) == num_tokens
 
-        # seq_len equals to query_len, plus `context_phase` positions of
-        # context. A model whose layers do not all advance once per token has a
-        # graph per phase of its slower clock, and the phase is read off the
-        # context length: a dummy batch whose contexts are as long as its
-        # queries is always in phase zero, so a graph captured for another
-        # phase would be captured against a step that is not in it.
+        # Include context_phase so per-phase FULL decode captures run in the target phase.
         input_buffers.seq_lens[: num_reqs - num_extra] = base_tokens + context_phase
         input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = (
             base_tokens + 1 + context_phase
@@ -196,12 +191,7 @@ class InputBatch:
         logits_indices = query_start_loc[1:] - 1
         cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
         cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-        # The host's copy of the same lengths, so it carries the phase's
-        # context too: a model that reads the phase on the host would otherwise
-        # see every dummy batch in phase zero while the device saw the phase
-        # the capture asked for. Adding builds a new array, which is what
-        # set_dummy_context needs to add context in place later without
-        # touching num_scheduled_tokens.
+        # Include context_phase on host upper bounds so host-side phase checks match device seq_lens.
         seq_lens_cpu_upper_bound = torch.from_numpy(
             num_scheduled_tokens + np.int32(context_phase)
         )

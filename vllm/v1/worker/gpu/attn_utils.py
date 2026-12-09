@@ -492,9 +492,7 @@ def build_attn_metadata(
     if seq_lens_cpu_upper_bound is not None:
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
-    # A model whose layers do not all advance once per token describes a step
-    # once and hands that description to every group below; this is where it
-    # learns that the step it is being asked about is a new one.
+    # Advance the shared step counter so multi-clock models translate step metadata once.
     begin_step()
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None

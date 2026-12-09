@@ -339,11 +339,6 @@ class MambaHybridModelState(DefaultModelState):
             positions=input_batch.positions,
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
-            # Which request each row of the step belongs to, in the runner's
-            # own table. A model that keeps state of its own between steps
-            # needs it: the engine holds a request in one slot for its
-            # lifetime and a step carries the live requests, so the rows are a
-            # subset of the slots and not a prefix of them.
             req_idx=input_batch.idx_mapping_np[:num_reqs],
             rswa_prefix_lens=input_batch.prompt_lens,
         )

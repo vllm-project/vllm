@@ -1,34 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The packed concept prediction heads, whose output is a codebook mixture.
+"""Packed concept prediction heads with post-load codebook folding.
 
-A concept is `num_codebooks` slices concatenated back to the hidden width. Each
-slice is that codebook's entries weighted by one head's logits, and v3 uses the
-logits as they come where v2 took a softmax over each head's codes first. So
-these are mixture weights that need not sum to one, and no normalization,
-clipping, temperature or hard top-1 substitution belongs here.
+Purpose and Design
+------------------
+Each concept row is formed by concatenating ``num_codebooks`` slices of width
+``hidden_size // num_codebooks``. Each slice is a linear combination of that
+codebook's entries weighted directly by its prediction head's raw logits (with
+bias, without softmax or normalization). Because the head projection and the
+codebook contraction are two consecutive linear maps with no nonlinearity
+between them, ``fold_absorbed()`` contracts them once after checkpoint loading
+into a single ``[hidden_size, hidden_size]`` weight matrix and ``[hidden_size]``
+bias vector. Runtime concept generation is then one ``F.linear`` call.
 
-The heads are one packed projection and the codebooks one stacked tensor, so a
-step costs one GEMM and one contraction rather than one of each per codebook.
-The checkpoint stores them the other way, as `prediction_heads.<i>.weight` with
-a bias and `codebooks.<i>`, so the model concatenates them when loading: the
-packing is a performance decision, which makes it the loader's job rather than
-something a caller should have to arrange.
+Public Classes
+--------------
+- ``PackedConceptHeads(config)``:
+  - Interface:
+    - ``fold_absorbed() -> None``: Contracts ``projection`` and ``codebooks``
+      in float32 and stores the folded weight and bias in the model dtype.
+    - ``concept(hidden: torch.Tensor) -> torch.Tensor``: Maps ``[rows, hidden]``
+      predictor states to ``[rows, hidden]`` concept vectors.
+  - Principles:
+    - Checkpoint loading populates ``projection`` and ``codebooks`` directly;
+      folding runs once outside CUDA graph capture.
+    - Calling ``concept`` before ``fold_absorbed()`` raises ``RuntimeError``.
+  - Usage::
 
-Public classes
-
-`PackedConceptHeads` holds the projection and the codebooks. Interface:
-constructed with the config; `concept(hidden)` takes `[rows, hidden]` and
-returns `[rows, hidden]`. Principle: one launch for all heads with the codebook
-axis inside the packed weight, and the mixture contracted in one call; never a
-Python loop over codebooks.
-
-Usage
-
-    concept = heads.concept(concept_hidden)
+      heads = PackedConceptHeads(config)
+      # after loading weights:
+      heads.fold_absorbed()
+      concepts = heads.concept(concept_hidden)
 """
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -42,8 +48,6 @@ class PackedConceptHeads(nn.Module):
         self.num_codebooks = config.num_codebooks
         self.codebook_size = config.codebook_size
         self.entry_size = config.hidden_size // config.num_codebooks
-        # One projection standing for the checkpoint's per-codebook heads, which
-        # carry biases; `load_weights` concatenates them in order.
         self.projection = ReplicatedLinear(
             config.hidden_size,
             config.num_codebooks * config.codebook_size,
@@ -55,9 +59,35 @@ class PackedConceptHeads(nn.Module):
                 config.num_codebooks, config.codebook_size, self.entry_size
             )
         )
+        self._folded_weight: torch.Tensor | None = None
+        self._folded_bias: torch.Tensor | None = None
+
+    def fold_absorbed(self) -> None:
+        dtype = self.codebooks.dtype
+        weight = self.projection.weight.data.float().view(
+            self.num_codebooks, self.codebook_size, -1
+        )
+        bias = self.projection.bias.data.float().view(
+            self.num_codebooks, self.codebook_size
+        )
+        books = self.codebooks.data.float()
+        self._folded_weight = (
+            torch.einsum("ced,ceh->cdh", books, weight)
+            .reshape(-1, weight.shape[-1])
+            .to(dtype)
+            .contiguous()
+        )
+        self._folded_bias = (
+            torch.einsum("ced,ce->cd", books, bias)
+            .reshape(-1)
+            .to(dtype)
+            .contiguous()
+        )
 
     def concept(self, hidden: torch.Tensor) -> torch.Tensor:
-        logits = self.projection(hidden).unflatten(
-            -1, (self.num_codebooks, self.codebook_size)
-        )
-        return torch.einsum("rce,ced->rcd", logits, self.codebooks).flatten(-2)
+        if self._folded_weight is None or self._folded_bias is None:
+            raise RuntimeError(
+                "PackedConceptHeads weights have not been folded; "
+                "call fold_absorbed() after loading weights"
+            )
+        return F.linear(hidden, self._folded_weight, self._folded_bias)

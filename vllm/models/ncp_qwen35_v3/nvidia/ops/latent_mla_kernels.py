@@ -1,17 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The kernels that write and read a latent MLA page.
+"""Triton kernels for paged latent Multi-head Latent Attention (MLA).
 
-A page row holds what the architecture stores: the 512-wide latent, the
-64-wide positional key every head shares, and the 24 per-head RMS scales of
-the key's content, which is the one part of a key that the up-projection
-cannot absorb into a query. The decode kernel follows the shape of vLLM's own
-grouped MLA decode (``vllm/v1/attention/ops/triton_decode_attention.py``):
-the heads are the M of the score GEMM so a latent tile is loaded once for all
-of them, the context is split across programs, and an LSE pass combines the
-splits. The combine is also the output: it projects what it reduced with
-`W_UV` and stores it where the layer's output wants it, so a decode core
-costs three launches rather than six.
+Purpose and Design
+------------------
+Each MLA cache row stores one token's ``LATENT``-wide compressed KV vector, its
+``POS``-wide shared RoPE key, and ``HEADS`` float32 inverse-RMS content scales.
+Storing those per-head content scales alongside the latent allows decode steps
+to score absorbed queries directly in latent space without expanding cached keys,
+while prefill steps expand keys and apply the identical per-head RMS reduction
+before calling FlashAttention.
+
+Public Kernels
+--------------
+- ``store_rows``: Writes one scheduled step's ``latent``, ``key_pos``, and
+  float32 ``scales`` into paged KV cache slots (skipping negative padding slots).
+- ``gather_rows``: Gathers cached ``latent`` and ``key_pos`` rows out of paged
+  KV cache blocks into contiguous prefill group buffers.
+- ``content_scales``: Computes per-head float32 ``rsqrt(mean(k_c^2) + eps)``
+  from projected key content slices of stride ``STRIDE``.
+- ``kcontent_and_pos``: Normalizes projected key content with ``gamma`` and
+  writes both normalized content ``[..., :CONTENT]`` and shared RoPE key
+  ``[..., CONTENT:CONTENT + POS]`` into the FlashAttention key tensor in one
+  launch.
+- ``decode_stage1``: Split-K absorbed latent decode attention kernel accumulating
+  per-split values in latent space alongside log-sum-exp statistics.
+- ``decode_combine``: Reduces active splits per request using log-sum-exp,
+  projects out of latent space via ``v_absorb`` (``W_UV``), and writes the
+  attention output directly.
+
+Usage
+-----
+::
+
+    content_scales[grid](k_proj, scales, rows * heads, eps, STRIDE=content, ...)
+    store_rows[(rows,)](latent, key_pos, scales, page_rows, page_scales, slots, ...)
+    decode_stage1[(rows, splits)](absorbed_q, query_pos, page_rows, page_scales, ...)
+    decode_combine[(cdiv(rows, BLOCK_M), heads)](partials, v_absorb, seq_lens, ...)
 """
 
 from vllm.triton_utils import tl, triton
@@ -37,11 +62,6 @@ def store_rows(
     HEADS: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    """Write one step's rows into the pages their slots name.
-
-    A slot of -1 is a row no request owns; it is skipped rather than clamped,
-    so padding can never land in a page another request reads.
-    """
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots_ptr + row).to(tl.int64)
     if slot >= 0:
@@ -51,7 +71,9 @@ def store_rows(
         d = tl.arange(0, LATENT)
         tl.store(page_ptr + base + d, tl.load(latent_ptr + row * LATENT + d))
         p = tl.arange(0, POS)
-        tl.store(page_ptr + base + LATENT + p, tl.load(pos_ptr + row * POS + p))
+        tl.store(
+            page_ptr + base + LATENT + p, tl.load(pos_ptr + row * POS + p)
+        )
         h = tl.arange(0, BLOCK_H)
         mask = h < HEADS
         tl.store(
@@ -78,19 +100,6 @@ def gather_rows(
     LATENT: tl.constexpr,
     POS: tl.constexpr,
 ):
-    """Read a whole attention group's context back out of its pages.
-
-    The prefill path needs the latent of every position the group attends to,
-    in order, so that the up-projection and the norm it feeds run exactly as
-    they ran when the row was written.
-
-    Every destination row carries its own page and its own offset within that
-    page, so one launch covers the group however many requests it holds. The
-    alternative is a launch per request per layer, which at a batch of 128 is
-    a hundred and twenty-eight launches where one would do, and which leaves
-    the rows of a request that joins no group holding whatever the allocator
-    had.
-    """
     row = tl.program_id(0).to(tl.int64)
     if row < tokens:
         block = tl.load(block_of_row_ptr + row).to(tl.int64)
@@ -99,46 +108,106 @@ def gather_rows(
         d = tl.arange(0, LATENT)
         tl.store(latent_ptr + row * LATENT + d, tl.load(page_ptr + base + d))
         p = tl.arange(0, POS)
-        tl.store(pos_ptr + row * POS + p, tl.load(page_ptr + base + LATENT + p))
+        tl.store(
+            pos_ptr + row * POS + p, tl.load(page_ptr + base + LATENT + p)
+        )
 
 
 @triton.jit
 def content_scales(
-    in_ptr0,
-    out_ptr0,
+    in_ptr,
+    out_ptr,
     xnumel,
     eps,
+    CONTENT: tl.constexpr,
     STRIDE: tl.constexpr,
     XBLOCK: tl.constexpr,
     R0_BLOCK: tl.constexpr,
 ):
-    """The per-head RMS of a key's content, which the page stores beside it.
-
-    The reduction is `kcontent`'s own first pass over the same memory, so a
-    stored scale is the scale that kernel would have applied.
-    """
-    r0_numel = 192
     xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
     xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
     xmask = xindex < xnumel
     r0_base = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
-    x0 = xindex
-    _tmp4 = tl.full([XBLOCK, R0_BLOCK], 0, tl.float32)
-    for r0_offset in range(0, r0_numel, R0_BLOCK):
+    acc = tl.full([XBLOCK, R0_BLOCK], 0.0, tl.float32)
+    for r0_offset in range(0, CONTENT, R0_BLOCK):
         r0_index = r0_offset + r0_base
-        r0_mask = r0_index < r0_numel
-        tmp0 = tl.load(
-            in_ptr0 + (r0_index + STRIDE * x0),
+        r0_mask = r0_index < CONTENT
+        val = tl.load(
+            in_ptr + (r0_index + STRIDE * xindex),
             r0_mask & xmask,
             eviction_policy="evict_last",
             other=0.0,
         ).to(tl.float32)
-        tmp2 = tmp0 * tmp0
-        tmp3 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
-        _tmp4 = tl.where(r0_mask & xmask, _tmp4 + tmp3, _tmp4)
-    tmp4 = tl.sum(_tmp4, 1)[:, None]
-    tmp9 = tmp4 / 192.0
-    tl.store(out_ptr0 + x0, libdevice.rsqrt(tmp9 + eps), xmask)
+        acc = tl.where(r0_mask & xmask, acc + val * val, acc)
+    mean_sq = tl.sum(acc, 1)[:, None] / CONTENT
+    tl.store(out_ptr + xindex, libdevice.rsqrt(mean_sq + eps), xmask)
+
+
+@triton.jit
+def kcontent_and_pos(
+    in_ptr,
+    gamma_ptr,
+    pos_ptr,
+    out_ptr,
+    xnumel,
+    pos_row_stride,
+    eps,
+    HEADS: tl.constexpr,
+    CONTENT: tl.constexpr,
+    POS: tl.constexpr,
+    IN_STRIDE: tl.constexpr,
+    OUT_STRIDE: tl.constexpr,
+    XBLOCK: tl.constexpr,
+    R0_BLOCK: tl.constexpr,
+    POS_BLOCK: tl.constexpr,
+):
+    xoffset = tl.program_id(0).to(tl.int64) * XBLOCK
+    xindex = xoffset + tl.arange(0, XBLOCK)[:, None].to(tl.int64)
+    xmask = xindex < xnumel
+    r0_base = tl.arange(0, R0_BLOCK)[None, :].to(tl.int64)
+    acc = tl.full([XBLOCK, R0_BLOCK], 0.0, tl.float32)
+    for r0_offset in range(0, CONTENT, R0_BLOCK):
+        r0_index = r0_offset + r0_base
+        r0_mask = r0_index < CONTENT
+        val = tl.load(
+            in_ptr + (r0_index + IN_STRIDE * xindex),
+            r0_mask & xmask,
+            eviction_policy="evict_last",
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.where(r0_mask & xmask, acc + val * val, acc)
+    inv = libdevice.rsqrt(tl.sum(acc, 1)[:, None] / CONTENT + eps)
+    for r0_offset in range(0, CONTENT, R0_BLOCK):
+        r0_index = r0_offset + r0_base
+        r0_mask = r0_index < CONTENT
+        val = tl.load(
+            in_ptr + (r0_index + IN_STRIDE * xindex),
+            r0_mask & xmask,
+            eviction_policy="evict_first",
+            other=0.0,
+        ).to(tl.float32)
+        gamma = tl.load(
+            gamma_ptr + r0_index,
+            r0_mask,
+            eviction_policy="evict_last",
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(
+            out_ptr + (r0_index + OUT_STRIDE * xindex),
+            (val * inv * gamma).to(out_ptr.dtype.element_ty),
+            r0_mask & xmask,
+        )
+    token = xindex // HEADS
+    p_index = tl.arange(0, POS_BLOCK)[None, :].to(tl.int64)
+    p_mask = (p_index < POS) & xmask
+    pos_val = tl.load(
+        pos_ptr + token * pos_row_stride + p_index, mask=p_mask, other=0.0
+    )
+    tl.store(
+        out_ptr + CONTENT + p_index + OUT_STRIDE * xindex,
+        pos_val,
+        mask=p_mask,
+    )
 
 
 @triton.jit
@@ -175,17 +244,6 @@ def decode_stage1(
     MAX_SPLITS: tl.constexpr,
     IDENTITY: tl.constexpr,
 ):
-    """One decode row's attention over one split of its context, all heads.
-
-    The content score is the absorbed one - `qa . latent` - times the key's
-    own per-head scale, and the positional score is the 64-wide dot the page
-    stores once per token. The value accumulation is against the same latent
-    tile the score read, in the orientation the tile is already in: the tile
-    is the B of the score GEMM and the A of the value GEMM, so the only thing
-    transposed is the 32-wide block of weights, and the accumulator that comes
-    out is `[latent, heads]`. Reading the tile twice, or transposing it, both
-    cost about a fifth of the call (`opt_latent_shape.py`).
-    """
     index = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1).to(tl.int64)
     if IDENTITY:
@@ -195,16 +253,8 @@ def decode_stage1(
         row = tl.load(batch_rows_ptr + index).to(tl.int64)
         token = tl.load(token_rows_ptr + index).to(tl.int64)
     seq = tl.load(seq_ptr + row)
-    # This request's own cut, from its own length: see `NCPLatentWorkspace`.
     mine = tl.minimum(tl.cdiv(seq, MIN_SPLIT_TOKENS), MAX_SPLITS)
     if split >= mine:
-        # Past this row's own count. The grid is the maximum, because a grid is
-        # static and a captured graph would freeze anything else, so most
-        # programs of a short context land here. Returning rather than falling
-        # through to the store at the end saves writing a latent vector of
-        # nothing -- which at a batch of 128 and sixteen layers is a hundred
-        # megabytes a step -- and keeps the division by an empty split's weight
-        # out of the buffer the combine reads.
         return
     per_split = tl.cdiv(seq, mine)
     start = per_split * split
@@ -236,9 +286,6 @@ def decode_stage1(
         for first in tl.range(start, end, BLOCK_N):
             offs = first + lane
             live = offs < end
-            # A tile is no longer than a page (`decode` sizes it so), so it
-            # lies in one page or straddles two: one scalar division and a
-            # select, where dividing the whole tile cost a fifth of the call.
             page = first // page_rows
             within = offs - page * page_rows
             over = within >= page_rows
@@ -319,15 +366,6 @@ def decode_combine(
     MAX_SPLITS: tl.constexpr,
     IDENTITY: tl.constexpr,
 ):
-    """Combine a row's splits, project with `W_UV`, and write the output.
-
-    One program takes `BLOCK_M` rows of one head. It reduces their splits in
-    the latent basis, which is what the splits are partial sums of, and then
-    projects the result out of that basis a `BLOCK_V`-wide stripe at a time -
-    so the stripe of `W_UV` it reads fits beside the accumulator, and the
-    program stores where the layer's output wants it instead of handing a
-    second layout to a copy.
-    """
     head = tl.program_id(1).to(tl.int64)
     index = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     live = index < rows
@@ -338,28 +376,14 @@ def decode_combine(
         else tl.load(batch_rows_ptr + index, mask=live, other=0).to(tl.int64)
     )
     seq = tl.load(seq_ptr + row, mask=live, other=1)
-    # At least one, so that the division below is a division. A row the engine
-    # padded can carry a length of zero, and while nothing it computes is ever
-    # taken -- `split < mine` is false for every split -- the arithmetic still
-    # runs on every lane.
     mine = tl.maximum(tl.minimum(tl.cdiv(seq, MIN_SPLIT_TOKENS), MAX_SPLITS), 1)
     per_split = tl.cdiv(seq, mine)
     d = tl.arange(0, LATENT)
     e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
     e_sum = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, LATENT], dtype=tl.float32)
-    # As many splits as the longest row in this program needs, worked out from
-    # the lengths on the device. A host count cannot be used here: it reaches
-    # the kernel as an argument, and a captured graph freezes arguments, so the
-    # count a capture saw would be the count every replay used -- which is how
-    # this path came to read a quarter of a real context. Nor can it be the
-    # maximum, which costs fifteen iterations of this loop for every one a
-    # short context needs, and the loop body is a rescale over
-    # `[BLOCK_M, LATENT]` registers.
     for split in range(tl.max(mine)):
         start = per_split * split
-        # A split past a row's own count, and an empty one, contribute a zero
-        # weight and leave the accumulator and its scale exactly as they were.
         take = live & (split < mine) & (tl.minimum(start + per_split, seq) > start)
         base = (
             partial_ptr

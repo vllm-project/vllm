@@ -1,12 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NCP Qwen3.5 v3: a three-tower model whose middle tower runs on a slower clock.
+"""NCP Qwen3.5 v3 model package and attention backend registration.
 
-Importing this package registers the concept-clock attention backend by name, so
-the engine resolves it without an entry of its own in the backend enum. The
-recurrence's concept-clock backend needs no entry: the layer answers with the
-class itself, and nothing looks that one up by name. The model class is the
-package's only other export.
+Purpose and Design
+------------------
+Exports ``NCPQwen35V3ForCausalLM`` and registers the ``NCP_CONCEPT_MLA``
+attention backend with ``AttentionBackendEnum`` on package import so the engine
+can resolve concept-clock MLA layers without modifying core backend enums.
+
+Public Exports
+--------------
+- ``NCPQwen35V3ForCausalLM``: Causal language model combining an encoder tower
+  (text clock), predictor tower (concept clock), and decoder tower (text clock).
+
+Usage
+-----
+::
+
+    from vllm.models.ncp_qwen35_v3 import NCPQwen35V3ForCausalLM
 """
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum

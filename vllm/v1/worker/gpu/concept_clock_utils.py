@@ -1,52 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Concept-clock phase for CUDA graph capture and dispatch.
+"""Concept-clock phase helpers and per-step counter for CUDA graph dispatch.
 
-A model that implements `SupportsConceptClock` runs part of itself once per
-chunk of `concept_stride` text positions rather than once per token, so a decode
-step either has work for those layers or has none. Which it is depends on the
-phase the batch is in, and the two differ in the kernels they launch, so each
-phase needs a graph of its own and the phase has to be known before the step is
-launched. These helpers are to the phase what `lora_utils` is to the active
-adapter count: one function enumerating the values to capture, one computing the
-value this step is dispatched with.
+Purpose and Design
+------------------
+Models with ``ModelConfig.concept_stride`` run concept-clock layers only on
+decode steps that close a chunk, so FULL decode CUDA graphs are captured and
+dispatched per ``concept_phase``. The scheduler aligns decoding requests to a
+single phase per step; this module validates phase agreement, computes the
+dispatch phase, and provides a monotonic step counter so shared metadata
+builders compute each step's clock layout once across all KV cache groups.
 
-The scheduler keeps a batch in one phase by delaying a joining request, so this
-module may read the phase from any running request.
-
-Public functions
-
-Every helper takes the stride from `ModelConfig.concept_stride`, the same place
-the scheduler reads it, so the two sides cannot disagree about the cycle.
-
-`get_concept_phase_for_dispatch(stride, num_computed_tokens, dummy_run)` is the
-phase of this step. Interface: the stride or None, the computed-token count of
-any request in the batch, and whether this is a dummy run; returns the phase or
-None. Principle: one request is enough, because the scheduler's admission rule
-already guarantees the batch agrees, and a disagreement is the model's error to
-report rather than something to paper over here.
-
-`begin_step()` and `current_step()` count the steps described. Interface: the
-engine calls the first once, where it starts describing a step to the backends;
-a model reads the second to tell one step from the next. Principle: a model
-whose layers do not all advance once per token describes a step once and hands
-that description to every cache group, and what makes two descriptions the same
-step is a fact the engine has and the model would otherwise have to guess from
-the contents of the step's own tensors.
-
-`one_phase(counts, stride)` is the scheduler's guarantee, checked. Interface:
-the computed-token count of each decoding request in the step and the stride;
-returns their common phase, None when the step has none, and raises
-`ValueError` naming the phases found when they differ. Principle: what depends
-on the guarantee is the running sum each request keeps over its chunk, which
-the model clears and divides for the whole batch from one phase, so a request
-in another phase would lose its sum mid-chunk with nothing downstream looking
-wrong.
+Public Functions
+----------------
+- ``one_phase(counts, stride) -> int | None``:
+  Returns the shared ``count % stride`` across decoding requests, ``None`` if
+  there are no decoding requests, or raises ``ValueError`` on phase mismatch.
+- ``get_concept_phase_for_dispatch(stride, num_computed_tokens, dummy_run) -> int | None``:
+  Returns ``None`` when ``stride is None``, ``0`` for dummy runs or empty
+  counts, and ``num_computed_tokens % stride`` otherwise.
+- ``begin_step() -> int``:
+  Increments and returns the step counter at the start of ``build_attn_metadata``.
+- ``current_step() -> int``:
+  Returns the active step counter.
 
 Usage
+-----
+::
 
-    phase = one_phase(counts_of_the_decoding_requests, stride)
-    phase = get_concept_phase_for_dispatch(stride, num_computed_tokens, False)
+    phase = one_phase(decode_counts, stride)
     descriptor = BatchDescriptor(num_tokens=n, concept_phase=phase)
 """
 
@@ -54,19 +36,12 @@ from collections.abc import Iterable
 
 
 def one_phase(counts: Iterable[int], stride: int) -> int | None:
-    """The phase a step's decoding requests share, or a refusal.
-
-    The counts are each request's computed tokens, which the runner has on the
-    host before the step is launched, so the scheduler's guarantee is checked
-    where checking it is free and therefore always. None means the step has no
-    decoding request.
-    """
+    """Return the shared concept-clock phase across decoding requests."""
     phases = {count % stride for count in counts}
     if len(phases) > 1:
         raise ValueError(
-            "this model requires a step's decoding requests to stand in one "
-            "phase of its concept clock, which the scheduler arranges by "
-            f"delaying a joining request; got phases {sorted(phases)}"
+            "decoding requests in one step must share a single concept-clock "
+            f"phase; got phases {sorted(phases)}"
         )
     return phases.pop() if phases else None
 
@@ -87,12 +62,12 @@ _STEP = 0
 
 
 def begin_step() -> int:
-    """Count the step now being described, and return which it is."""
+    """Advance the metadata-building step counter and return the new ID."""
     global _STEP
     _STEP += 1
     return _STEP
 
 
 def current_step() -> int:
-    """Which step is being described."""
+    """Return the current metadata-building step ID."""
     return _STEP

@@ -413,38 +413,12 @@ def is_kv_cache_type_attention_free(kv_cache_spec: dict[str, KVCacheSpec]) -> bo
     return not kv_cache_spec
 
 
-# How much of a model's layer count may be padding, so that fewer groups can be
-# bought with a little wasted cache. A step costs host time per group -- the
-# scheduler walks every group of every request, and so does metadata building --
-# so a model whose buckets share a large divisor should use it even where one
-# small bucket has to be padded up to it.
+# Maximum fraction of total layers that may be padded to reduce KV cache group count.
 _PADDING_BUDGET = 0.1
 
 
 def _group_size_within_padding_budget(counts: Sequence[int]) -> int:
-    """How many layers a group holds: the fewest groups the budget allows.
-
-    Every bucket is cut into groups of this size and padded up to a multiple of
-    it, so a larger size means fewer groups and more padding. The size chosen
-    is the one giving the fewest groups whose padding stays within the budget,
-    and where two sizes give the same number of groups, the one that pads
-    least.
-
-    Three patterns, to show what the budget buys and what it refuses:
-
-    * 8 full and 24 mamba: 8 pads nothing, 12 would pad 4 and 24 would pad 16,
-      so 8 -- four groups, which is what taking the smallest bucket also gave.
-    * 12 sliding window and 13 full, a drafter added to one type: 13 pads one
-      layer of twenty-five, within budget, so two groups rather than three.
-    * 20 full and 30 sliding window: 10 pads nothing, so five groups where the
-      smallest bucket would have given fifty.
-
-    And the pattern this is for: buckets of 4, 4, 12, 12 and a single-layer
-    state. The smallest bucket is one, which cuts every other bucket into
-    one-layer groups -- thirty-three of them for a thirty-two layer model. Four
-    pads that state's bucket by three layers, nine percent of the model, and
-    leaves nine groups.
-    """
+    """Choose the layer group size yielding the fewest groups within `_PADDING_BUDGET`."""
     if not counts:
         raise ValueError("a model with no layer buckets has no group size")
     budget = max(sum(counts) * _PADDING_BUDGET, 0.0)
@@ -454,10 +428,6 @@ def _group_size_within_padding_budget(counts: Sequence[int]) -> int:
         if padding > budget:
             continue
         groups = sum(cdiv(count, size) for count in counts)
-        # Fewest groups is the point; among sizes that tie on that, the one
-        # that wastes least, since a larger size with the same group count is
-        # padding bought for nothing -- twenty and thirty layers group into
-        # five either way, and eleven pads five layers where ten pads none.
         rank = (groups, padding, -size)
         if best is None or rank < best[0]:
             best = (rank, size)
@@ -562,10 +532,6 @@ def _get_kv_cache_groups_uniform_page_size(
     # E.g., (full.0, full.1), (sw.0, sw.1, sw.2)
     # split to 3 groups with 2 layers each:
     # (full.0, full.1), (sw.0, sw.2), (sw.1, padding).
-    # The size is chosen for the whole model rather than taken from one
-    # bucket: an n:1 pattern such as Gemma3's 5:1 or LLaMA4's 3:1 has the "1"
-    # as its answer, while 20 full and 30 sliding window want 10, which is
-    # neither bucket's count. See `_group_size_within_padding_budget`.
     group_size = _group_size_within_padding_budget(
         [len(layers) for layers in layer_buckets]
     )

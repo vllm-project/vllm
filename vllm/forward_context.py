@@ -49,12 +49,9 @@ class BatchDescriptor:
     """
     concept_phase: int | None = None
     """
-    Phase of the concept clock this batch is in, for a model that implements
-    SupportsConceptClock. A chunk of concept_stride positions produces one
-    concept, so only the phase that closes a chunk runs the slow layers at all;
-    separate CUDA graphs are captured per phase because the phases differ in
-    which layers they launch, not merely in a grid size. None for a model with
-    one clock.
+    Concept-clock phase for models implementing SupportsConceptClock. FULL
+    decode CUDA graphs are captured per phase because only closing phases
+    execute concept-clock layers. None for single-clock models.
     """
     num_active_loras: int = 0
     """
@@ -168,13 +165,7 @@ class ForwardContext:
 
     ubatch_slices: UBatchSlices | None = None
 
-    # The phase of the concept clock this step runs in, for a model that
-    # implements SupportsConceptClock. It is here as well as on the descriptor
-    # because the two uses are different: the model reads this to know which of
-    # its layers run, while the descriptor is the key a graph is stored under.
-    # A piecewise graph is keyed by shape alone -- one set of pieces serves
-    # every phase -- so a phase on its key would be a key no step presents, and
-    # the wrapper would capture mid-step, where capturing fails.
+    # Active concept-clock phase for models implementing SupportsConceptClock.
     concept_phase: int | None = None
 
     # Boolean mask over the token axis: True for padding rows that are not real

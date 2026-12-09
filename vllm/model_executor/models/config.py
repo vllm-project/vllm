@@ -3,6 +3,7 @@
 import json
 from typing import TYPE_CHECKING
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
 
@@ -750,117 +751,61 @@ class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
 class NCPQwen35V3ModelConfig(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        """The settings a slower clock inside this model constrains.
-
-        Part of this model runs on a slower clock: a chunk of `concept_stride`
-        text positions produces one concept, computed by the step that closes
-        the chunk. Three things follow, and a user could otherwise pass any of
-        these settings with nothing to say it is wrong until the output is
-        quietly not the model's.
-
-        Prefix caching is required. This model keeps state of its own between
-        steps -- the last complete concept and its bank -- and keeps it in
-        pages the engine owns, so that a request resuming from a cached prefix
-        reads the concept that prefix left. The engine pages a recurrent state
-        only in its "align" mamba cache mode, and it chooses that mode exactly
-        when prefix caching is on. Off, it would take a second way of
-        addressing the same state, kept in step with the first by nothing.
-
-        Speculative decoding is refused, one clock further in: a request's
-        phase is its computed token count modulo the stride, so a step of
-        several draft positions sits in several phases at once, and which of
-        them survives is known only after the draft is checked. The concept a
-        step closes would have to be undone when a draft is rejected.
-
-        The token budget holds enough to saturate the card, which a step of
-        2048 text positions does. It does not have to hold the longest
-        context: a prompt is handed over in pieces that end where a chunk
-        does, so every chunk a step closes has all of its positions, and the
-        rows of a piece that fall before its first chunk read the concept the
-        previous piece left stored.
-        """
+        """Validate and configure dual-clock constraints for NCPQwen35V3ForCausalLM."""
         model_config = vllm_config.model_config
         if vllm_config.speculative_config is not None:
             raise ValueError(
                 f"{model_config.architecture} does not support speculative "
-                "decoding: a step of drafted positions spans several concept "
-                "phases, and a rejected draft would have to take back the "
-                "concept its step closed"
+                "decoding because drafted tokens span multiple concept phases"
             )
         cache_config = vllm_config.cache_config
         if not cache_config.enable_prefix_caching:
             raise ValueError(
-                f"{model_config.architecture} requires prefix caching: its "
-                "concept state is paged by the engine like a recurrent state, "
-                "which the engine does only in its \"align\" mamba cache "
-                "mode, and it selects that mode exactly when prefix caching "
-                "is on"
+                f"{model_config.architecture} requires enable_prefix_caching=True "
+                "so concept pages are managed in align Mamba cache mode"
             )
-        # Where a prefix-cache hit is allowed to end. Left alone, the engine
-        # takes the greatest common divisor of the prefix-cacheable groups'
-        # block sizes, and then `partial_hash_hits_enabled` asks for a
-        # recurrent group's block to be *strictly greater* than that divisor
-        # before it will serve a hit ending anywhere but a scheduler block
-        # boundary. For a model whose recurrent block is itself the divisor
-        # that test can never pass: the hit alignment becomes the least common
-        # multiple of every group's block instead, and with a concept clock
-        # that multiple is thousands of positions, so nothing shorter than it
-        # hits at all.
-        #
-        # Naming the unit instead decouples the two. 64 divides every block the
-        # engine can choose here, since its own alignment floor is 64, and it
-        # is a multiple of the concept stride, which the engine requires of a
-        # hit boundary because a concept covers `stride` positions. Finer would
-        # multiply the hashing a prompt costs for reuse nobody asks for; this
-        # already leaves at most 63 positions of a shared prefix to recompute.
-        #
-        # Matching granularity only. States are still kept at block
-        # boundaries, and a hit that ends inside a block replays from the last
-        # one.
         cache_config.prefix_match_unit = 64
         scheduler_config = vllm_config.scheduler_config
-        # A step of 2048 text positions is where this card stops getting
-        # cheaper per token: below that its matmuls give each SM a twentieth of
-        # a block and the launches cost more than the arithmetic. 4096 leaves
-        # room above that point, and the budget is a ceiling -- a step carries
-        # only the tokens the scheduler has to give it.
-        #
-        # Never past the longest context, though: the engine probes memory with
-        # a step of this many tokens, and a context of a few dozen positions
-        # has block tables for a few dozen, which such a step writes past.
         saturating_tokens = min(4096, model_config.max_model_len)
         if scheduler_config.max_num_batched_tokens < saturating_tokens:
             scheduler_config.max_num_batched_tokens = saturating_tokens
             logger.info(
-                "max_num_batched_tokens raised to %d for %s, where a step's "
-                "prefill stops getting cheaper per token",
+                "max_num_batched_tokens raised to %d for %s",
                 scheduler_config.max_num_batched_tokens,
                 model_config.architecture,
             )
 
         compilation_config = vllm_config.compilation_config
-        # The widths to capture: the decode ones densely, because a decode step
-        # is narrow and there are very many of them, and a prompt's coarsely,
-        # because a prompt step is wide and its launches are a smaller share of
-        # it.
-        if (
-            not model_config.enforce_eager
-            and compilation_config.cudagraph_capture_sizes is None
-        ):
-            decode_widths = [1, 2, 4] + list(
-                range(8, min(2 * scheduler_config.max_num_seqs, 512) + 1, 8)
-            )
-            prompt_widths = list(
-                range(512, scheduler_config.max_num_batched_tokens + 1, 128)
-            ) + [scheduler_config.max_num_batched_tokens]
-            widths = sorted(set(decode_widths + prompt_widths))
-            compilation_config.cudagraph_capture_sizes = widths
-            compilation_config.max_cudagraph_capture_size = widths[-1]
-            logger.info(
-                "cudagraph capture widths for %s end at %d",
-                model_config.architecture,
-                widths[-1],
-            )
+        if not model_config.enforce_eager:
+            mode = compilation_config.cudagraph_mode
+            if mode is None:
+                compilation_config.cudagraph_mode = (
+                    CUDAGraphMode.FULL_DECODE_ONLY
+                    if vllm_config.optimization_level >= 2
+                    else CUDAGraphMode.NONE
+                )
+            else:
+                compilation_config.cudagraph_mode = mode.without_piecewise()
+            if (
+                compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+                and compilation_config.cudagraph_capture_sizes is None
+            ):
+                limit = min(scheduler_config.max_num_seqs, 512)
+                widths = sorted(
+                    {
+                        w
+                        for w in [1, 2, 4] + list(range(8, limit + 1, 8))
+                        if w <= limit
+                    }
+                    | {max(1, limit)}
+                )
+                compilation_config.cudagraph_capture_sizes = widths
+                compilation_config.max_cudagraph_capture_size = widths[-1]
+                logger.info(
+                    "cudagraph capture widths for %s end at %d",
+                    model_config.architecture,
+                    widths[-1],
+                )
 
 
 class MambaModelConfig(VerifyAndUpdateConfig):

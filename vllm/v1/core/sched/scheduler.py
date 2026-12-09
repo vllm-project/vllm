@@ -99,10 +99,6 @@ class Scheduler(SchedulerInterface):
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
-        # None unless the model runs part of itself on a slower clock, in
-        # which case a decoding request runs on the steps whose counter stands
-        # in the same phase of that clock as the request does, and a prompt is
-        # split on a chunk boundary.
         self.concept_stride = vllm_config.model_config.concept_stride
         self.model_uses_mrope = vllm_config.model_config.uses_mrope
         self.kv_cache_config = kv_cache_config
@@ -549,37 +545,10 @@ class Scheduler(SchedulerInterface):
         return min_num_output_tokens >= request.max_tokens
 
     def _concept_aligned_split(self, request: Request, num_new_tokens: int) -> int:
-        """A piece of a prompt that ends where a concept chunk does.
-
-        A model with a concept clock pools `concept_stride` positions into one
-        concept, and the step that closes a chunk is the one that computes it.
-        A piece ending mid-chunk would leave the rest of that chunk to a later
-        step, which would have to close a chunk whose positions are not all
-        there; ending on a multiple of the stride leaves whole chunks behind
-        instead.
-
-        So every piece of a prompt is a whole number of chunks, and the
-        positions past the prompt's last whole chunk -- at most `stride - 1` of
-        them -- are given one at a time instead of riding along with the final
-        piece. That is what makes a step's rows a function of its width: a
-        piece of `L` positions beginning on a chunk boundary closes exactly
-        `L / stride` chunks, so a step of such pieces closes `width / stride`,
-        and `presented_rows` can report what the step really closes rather
-        than a count a graph was keyed by. A single trailing position closes
-        nothing -- the remainder is one, two or three positions, so such a
-        piece begins at phase zero, one or two and never at the last -- and
-        costs one step at the end of a prompt, against the thousands its
-        chunks took.
-
-        Returns `num_new_tokens` unchanged for a model with no such clock, and
-        for a piece whose alignment would leave it empty -- the budget then
-        decides nothing and a later step gets the request whole.
-        """
+        """Clip prefill chunks to multiples of `concept_stride`."""
         if self.concept_stride is None:
             return num_new_tokens
         computed = request.num_computed_tokens
-        # The prompt's last whole chunk ends here; the positions after it are
-        # its trailing partial one.
         whole = (
             request.num_prompt_tokens // self.concept_stride
         ) * self.concept_stride
@@ -588,38 +557,14 @@ class Scheduler(SchedulerInterface):
             and computed % self.concept_stride
             and computed < whole
         ):
-            # The one thing this model needs of where a prompt's piece
-            # *starts*, and the only place that can see it. A decoding
-            # position is exempt: its chunk is the running sum's, which the
-            # earlier steps filled. A piece beginning mid-chunk has to
-            # pool positions an earlier piece held, and a request resuming from
-            # a cached prefix has none of them -- its running sum would close a
-            # chunk out of a fraction of its positions and nothing downstream
-            # would look wrong. Every boundary the engine can resume from is a
-            # multiple of the block size, and the block size is a multiple of
-            # the stride (`NCPConceptStore.get_kv_cache_spec`), so this cannot
-            # happen without a cache setting that breaks that chain.
-            #
-            # A position of the prompt's trailing partial chunk is exempt for
-            # the same reason a decoding one is: that chunk closes during
-            # decoding, when the positions after the prompt reach it, and
-            # until then nothing pools it.
             raise ValueError(
                 f"request {request.request_id} has {computed} computed "
-                f"positions, which is not a multiple of the concept stride "
-                f"{self.concept_stride}: a chunk would be pooled from part of "
-                "itself"
+                f"positions, which is not a multiple of concept_stride "
+                f"{self.concept_stride}"
             )
         if computed >= whole:
-            # The prompt's trailing partial chunk, in one piece. It closes no
-            # chunk, so a step of it alone has no rows and a width under the
-            # stride, which agree; what it must not do is sit in the same step
-            # as another prompt's chunks, where the rows would be theirs and
-            # the width would hold these positions too.
             return num_new_tokens
         if computed + num_new_tokens >= request.num_tokens:
-            # The piece would finish the prompt. It stops at the last whole
-            # chunk and leaves the trailing positions to the branch above.
             return whole - computed
         aligned = (
             (computed + num_new_tokens) // self.concept_stride
@@ -898,37 +843,12 @@ class Scheduler(SchedulerInterface):
 
             if self.concept_stride is not None and (
                 request.num_computed_tokens >= request.num_prompt_tokens
-                # A prompt with one position left is given that position
-                # alone, and a step of one position per request is a decode
-                # whatever the position belongs to: the clock makes a row per
-                # request there, so this request stands in the step's phase
-                # for the same reason a decoding one does. The prompt's own
-                # phase is where it stands, since the positions before it are
-                # computed.
                 or request.num_prompt_tokens - request.num_computed_tokens == 1
             ):
-                # A concept model pools `concept_stride` positions into one
-                # concept, so how many concepts a step closes has to follow
-                # from what the step is, or the row count cannot be captured in
-                # a graph. A decoding request advances one position a step, and
-                # so does the step counter, so the phase a step stands in *is*
-                # the step counter's own: a decoding request belongs to the
-                # steps where the two agree, and waits for the next of them.
-                #
-                # Waiting does not move a request's own phase, only the step's,
-                # so the wait is shorter than the stride and happens once --
-                # after that the request advances in step with the counter
-                # forever. This is also why nothing has to be asked of a
-                # prompt: whenever one finishes, its request joins the decoding
-                # requests at the phase its length leaves it in and waits here
-                # for its turn.
+                # Delay single-token steps so all active requests share one phase.
                 own = request.num_computed_tokens % self.concept_stride
                 phase = self.current_step % self.concept_stride
                 if own != phase:
-                    # The later of the two waits, never the shorter: this field
-                    # is also how pipeline parallelism spaces a request's
-                    # decodes, and assigning over it would let a request run a
-                    # step earlier than that spacing allows.
                     request.next_decode_eligible_step = max(
                         request.next_decode_eligible_step,
                         self.current_step + (own - phase) % self.concept_stride,
