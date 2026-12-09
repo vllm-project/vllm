@@ -543,11 +543,12 @@ def test_block_is_taught_in_each_cache_spec_that_stated_it():
     assert counts(wire(snap.export())) == counts(e for b in history for e in b)
 
 
-def test_window_group_naming_a_block_does_not_conflict():
+@pytest.mark.parametrize("window_first", [False, True])
+def test_window_group_naming_a_block_does_not_conflict(window_first):
     """A sliding window group with smaller blocks can name a block's hash for
     a token span of its own that happens to be one of its blocks. Inputs
-    differ only across cache specs there, so the block keeps the inputs its
-    own spec stated and the window store adds residency."""
+    differ only across cache specs there, so the block keeps the widest span
+    stated, in either store order, and the window store adds residency."""
     full = stored([1, 2], group=0)
     full.kv_cache_spec_kind = "full_attention"
     window = BlockStored(
@@ -563,8 +564,8 @@ def test_window_group_naming_a_block_does_not_conflict():
         kv_cache_spec_sliding_window=4,
     )
     snap = KVCacheSnapshot()
-    snap.apply([full])
-    snap.apply([window])
+    for event in (window, full) if window_first else (full, window):
+        snap.apply([event])
     assert counts(wire(snap.export())) == counts([full, window])
     tail = [stored([3], parent=2, group=0)]
     reference = RouterModel(ignored_groups={1})

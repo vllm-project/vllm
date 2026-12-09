@@ -27,10 +27,10 @@ Snapshots are best effort. A block cannot be rebuilt when no store taught its
 tokens: a token-less offload store that lands after the block's record left, or
 a store that skips blocks (sliding window, Mamba) for a hash no other store
 taught. A hash restated with other inputs by groups of one cache spec, as by KV
-cache groups with different block sizes, cannot be rebuilt either. A group of
-another cache spec only adds residency to the inputs first stated. The export
+cache groups with different block sizes, cannot be rebuilt either. The export
 leaves such blocks and their descendants out, and routers learn them when they
-are stored again.
+are stored again. Across cache specs the widest span stated for a hash sets its
+inputs, and a group stating a narrower one only adds residency.
 
 Any recorder error, including a full input queue or an exceeded limit, stops
 the recorder: it logs, frees its state, and answers every request as
@@ -208,8 +208,9 @@ class KVCacheSnapshot:
         the same inputs fills in the optional ones and, for a group of another
         cache spec, adds that spec. A store of an already stated spec with other
         inputs marks the hash as conflicting; one of another spec names the
-        hash for a span of its own (a sliding window with smaller blocks) and
-        only adds residency.
+        hash for a span of its own (a sliding window with smaller blocks). The
+        widest span sets the inputs in either store order, and the narrower
+        store only adds residency.
         """
         parent = (
             None
@@ -241,6 +242,12 @@ class KVCacheSnapshot:
                     record.spec_groups += (event.group_idx,)
             elif self._spec_stated(record, event.group_idx):
                 record.conflict = True
+            elif event.block_size > record.block_size:
+                old, record.spec_groups = record.parent, ()
+                self._set_inputs(record, parent, tokens, event, extra_key, lookahead)
+                if old is not None:
+                    self._records[old].children -= 1
+                    self._drop(old, self._records[old])
             parent = h
 
     @staticmethod
