@@ -110,6 +110,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionMetadata,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
 # Optional ROCm AITER Triton kernels for the GDN decode path.
@@ -557,7 +558,13 @@ def fi_chunk_gated_delta_rule(
     use_cp: Literal["auto"] | bool = "auto",
     output: torch.Tensor | None = None,
     checkpoint_state_indices: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    output_state_indices: torch.Tensor | None = None,
 ):
+    """With `state_indices`, `initial_state` is the state pool: sequence `i`
+    reads row `state_indices[i]` and writes its final state in place, to row
+    `output_state_indices[i]` when given (then a read row of -1 is the zero
+    state)."""
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
     )
@@ -573,7 +580,10 @@ def fi_chunk_gated_delta_rule(
 
     g = g.squeeze(0).contiguous()
     beta = beta.squeeze(0).contiguous()
-    fi_state = initial_state.to(torch.float32)
+    if state_indices is None:
+        fi_state, output_state = initial_state.to(torch.float32), None
+    else:
+        fi_state = output_state = initial_state
     # Like FlashInfer's own API, g is the already-exponentiated gate;
     # fused_post_conv_prep emits it directly (output_g_exp=True).
     fi_g = g.to(torch.float32)
@@ -589,11 +599,14 @@ def fi_chunk_gated_delta_rule(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         output=output,
+        output_state=output_state,
         state_checkpoints=state_checkpoints,
         checkpoint_cu_starts=checkpoint_cu_starts,
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         use_cp=use_cp,
+        state_indices=state_indices,
         backend="flashinfer",
+        output_state_indices=output_state_indices,
         checkpoint_state_indices=checkpoint_state_indices,
     )
     # FlashInfer returns (output, state) when output_final_state=True,
@@ -1180,6 +1193,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         # Offsets on the grid emit at most one state per grid step of a batch.
         # Read lazily: the block size is final only after the model is built.
+        # FlashInfer stores them in the dtype of the cache it updates.
         return (
             (
                 cdiv(
@@ -1188,7 +1202,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ),
                 *state_shape,
             ),
-            torch.float32,
+            self.get_state_dtype()[1],
         )
 
     def _fused_gdn_decode_unsupported_reason(
@@ -1992,7 +2006,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         FlashInfer builds separate kernels for its context-parallel route (few
         sequences) and its regular route, each with and without checkpoint
         output. A single sequence under `use_cp="auto"` takes the CP route
-        wherever the heuristic can pick it; `use_cp=False` forces the other.
+        wherever the heuristic can pick it; `use_cp=False` forces the other,
+        which serving runs with and without separate write rows (see
+        _forward_flashinfer_prefill).
         """
         # g arrives in log space (from _warmup_prefill_kernels); FlashInfer
         # takes exp(g).
@@ -2008,9 +2024,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_configs += [(buffer, None), (buffer, slots)]
         cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int32)
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
-        for use_cp, (state_checkpoints, slots) in itertools.product(
-            ("auto", False), checkpoint_configs
+        # A one-slot pool, indexed like serving's int32 block-table slots.
+        state_indices = torch.zeros(1, device=q.device, dtype=torch.int32)
+        for use_cp, write_indices, (state_checkpoints, slots) in itertools.product(
+            ("auto", False), (None, state_indices), checkpoint_configs
         ):
+            # Write rows rule out CP, and checkpoint slots come with them.
+            if (use_cp and write_indices is not None) or (
+                write_indices is None and slots is not None
+            ):
+                continue
             has_checkpoint = state_checkpoints is not None
             fi_chunk_gated_delta_rule(
                 q=q,
@@ -2027,6 +2050,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_cu_starts=checkpoint_cu_starts if has_checkpoint else None,
                 checkpoint_every_n_tokens=q.shape[1] if has_checkpoint else 0,
                 checkpoint_state_indices=slots,
+                state_indices=state_indices,
+                output_state_indices=write_indices,
             )
 
     def _warm_flydsl_prefill(
@@ -2620,19 +2645,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 prefill_out = None
                 if spec_sequence_masks is None:
                     prefill_out = core_attn_out[num_decode_tokens:num_actual_tokens]
-                core_attn_out_non_spec, last_recurrent_state = (
-                    self._forward_flashinfer_prefill(
-                        query_non_spec,
-                        key_non_spec,
-                        value_non_spec,
-                        g_non_spec,
-                        beta_non_spec,
-                        attn_metadata,
-                        ssm_state=ssm_state,
-                        conv_state=conv_state,
-                        conv_input=conv_input_non_spec,
-                        output=prefill_out,
-                    )
+                core_attn_out_non_spec = self._forward_flashinfer_prefill(
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    attn_metadata,
+                    ssm_state=ssm_state,
+                    conv_state=conv_state,
+                    conv_input=conv_input_non_spec,
+                    output=prefill_out,
                 )
                 prefill_in_place = prefill_out is not None
             elif fused_prefill is not None and attn_metadata.checkpoint is not None:
@@ -2713,8 +2736,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
                 )
                 prefill_in_place = prefill_out is not None
-            # Init cache
-            scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
+            # Init cache (FlashInfer updates it in place)
+            if self.gdn_prefill_backend != "flashinfer":
+                scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
             if self.use_replayssm and self._plans_replayssm_decode:
                 # Cached decode appends to the ring that prefill leaves empty.
                 self._replayssm_ring_start.index_fill_(
@@ -2792,63 +2816,68 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_state: torch.Tensor,
         conv_input: torch.Tensor | None,
         output: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """FlashInfer chunked prefill of the batch's prefill rows.
+    ) -> torch.Tensor:
+        """FlashInfer chunked prefill of the batch's prefill rows, which reads
+        and writes their recurrent states in place in `ssm_state`.
 
         Writes the output into `output` when given and exports the
-        batch's internal prefill checkpoints. Returns the output and the
-        rows' final states.
+        batch's internal prefill checkpoints. Returns the output.
         """
         has_initial_state = attn_metadata.prefill_has_initial_state
-        state_indices = attn_metadata.prefill_state_indices
         assert has_initial_state is not None
-        assert state_indices is not None
-        initial_state = gather_initial_states(
-            ssm_state, state_indices, has_initial_state
-        )
-        # The total bounds every sequence's length, and it is known on the host.
-        use_cp: Literal["auto"] | bool = (
-            "auto"
-            if attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
-            else False
-        )
+        assert attn_metadata.prefill_state_indices is not None
+        # FlashInfer takes contiguous slots, not a block-table column.
+        state_indices = attn_metadata.prefill_state_indices.contiguous()
         plan = attn_metadata.flashinfer_checkpoint_plan
-        if plan is None:
-            return fi_chunk_gated_delta_rule(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                initial_state=initial_state,
-                output_final_state=True,
-                cu_seqlens=attn_metadata.prefill_query_start_loc,
-                use_qk_l2norm_in_kernel=False,
-                use_cp=use_cp,
-                output=output,
-            )
-
-        (state_checkpoints,) = current_workspace_manager().get_simultaneous(
-            self._checkpoint_buffer_spec
+        # The CP route takes no separate write rows, and it pays off only for
+        # a few long sequences: FlashInfer takes it with fewer (sequence, head)
+        # tiles than SMs on every GPU, and never with checkpoint slots.
+        use_cp = (
+            attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            and attn_metadata.num_prefills * v.shape[-2]
+            < current_platform.num_compute_units(v.device.index)
+            and (plan is None or plan.slots is None)
         )
-        state_checkpoints = state_checkpoints[: plan.num_checkpoints]
-        core_out, final_state = fi_chunk_gated_delta_rule(
+        if use_cp:
+            # A fresh sequence reads its own slot: zero it first (the others
+            # zero the unused null slot).
+            ssm_state.index_fill_(
+                0,
+                torch.where(has_initial_state, NULL_BLOCK_ID, state_indices).long(),
+                0,
+            )
+            read_indices, write_indices = state_indices, None
+        else:
+            # A fresh sequence reads row -1, the zero state.
+            read_indices = torch.where(has_initial_state, state_indices, -1)
+            write_indices = state_indices
+        state_checkpoints = None
+        if plan is not None:
+            (state_checkpoints,) = current_workspace_manager().get_simultaneous(
+                self._checkpoint_buffer_spec
+            )
+            state_checkpoints = state_checkpoints[: plan.num_checkpoints]
+        core_out, _ = fi_chunk_gated_delta_rule(
             q=q,
             k=k,
             v=v,
             g=g,
             beta=beta,
-            initial_state=initial_state,
+            initial_state=ssm_state,
             output_final_state=True,
             cu_seqlens=attn_metadata.prefill_query_start_loc,
             use_qk_l2norm_in_kernel=False,
-            use_cp=use_cp,
+            use_cp="auto" if use_cp else False,
             output=output,
             state_checkpoints=state_checkpoints,
-            checkpoint_cu_starts=plan.cu_starts,
-            checkpoint_every_n_tokens=plan.every_n_tokens,
-            checkpoint_state_indices=plan.slots,
+            checkpoint_cu_starts=None if plan is None else plan.cu_starts,
+            checkpoint_every_n_tokens=0 if plan is None else plan.every_n_tokens,
+            checkpoint_state_indices=None if plan is None else plan.slots,
+            state_indices=read_indices,
+            output_state_indices=write_indices,
         )
+        if plan is None:
+            return core_out
         assert attn_metadata.checkpoint is not None
         assert attn_metadata.non_spec_query_start_loc is not None
         assert conv_input is not None
@@ -2861,7 +2890,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
             recurrent_rows=plan.rows,
         )
-        return core_out, final_state
+        return core_out
 
     def _forward_fused_prefill_with_checkpoints(
         self,
