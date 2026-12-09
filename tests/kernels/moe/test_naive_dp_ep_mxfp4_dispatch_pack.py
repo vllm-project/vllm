@@ -65,6 +65,8 @@ def _fake_quant(x):
 
 def _gather(hidden, weights, ids, extra_tensors=None, **kwargs):
     out = tuple(torch.cat([t] * NUM_RANKS) for t in (hidden, weights, ids))
+    # The MXFP4 dispatch always sends its scales as an extra tensor.
+    assert extra_tensors is not None
     return (*out, [torch.cat([t] * NUM_RANKS) for t in extra_tensors])
 
 
