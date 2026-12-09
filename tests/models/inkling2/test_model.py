@@ -4,6 +4,7 @@
 
 import json
 import logging
+from importlib import import_module
 from typing import Any
 
 import numpy as np
@@ -31,6 +32,13 @@ requires_hopper_or_blackwell = pytest.mark.skipif(
     not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch())),
     reason="Inkling2 requires Hopper, Blackwell, gfx942 or gfx950",
 )
+_is_xpu = current_platform.is_xpu()
+requires_hopper_blackwell_or_xpu = pytest.mark.skipif(
+    not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch()) or _is_xpu),
+    reason="Inkling2 requires Hopper, Blackwell, gfx942, gfx950 or an Intel GPU",
+)
+# The model package the routing reference hooks: under `xpu/` on XPU.
+_PACKAGE = "vllm.models.inkling2." + ("xpu" if _is_xpu else "nvidia")
 
 NUM_LAYERS = 2
 TINY_CONFIG: dict[str, Any] = {
@@ -426,16 +434,17 @@ def _record_moe_routing(model: torch.nn.Module) -> None:
     loop message controllers (dummy ones leave every pass alike), then
     record, in call order, the torch reference routing of every MoE call's
     input (sorted expert ids per token)."""
-    from vllm.models.inkling2.nvidia.loop import Inkling2LoopDecoderLayer
-    from vllm.models.inkling2.nvidia.moe import Inkling2MoE
-    from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+
+    loop_layer = import_module(f"{_PACKAGE}.loop").Inkling2LoopDecoderLayer
+    moe_layer = import_module(f"{_PACKAGE}.moe").Inkling2MoE
+    linear_k_groups = import_module(f"{_PACKAGE}.ops.linear").linear_k_groups
 
     calls: list[torch.Tensor] = []
     model.routing_calls = calls
-    generator = torch.Generator(device="cuda").manual_seed(0)
+    generator = torch.Generator(device=current_platform.device_type).manual_seed(0)
 
-    def hook(moe: Inkling2MoE, args: tuple) -> None:
+    def hook(moe: torch.nn.Module, args: tuple) -> None:
         gate = moe.gate
         logits = linear_k_groups(args[0].contiguous(), gate.weight)
         ids = torch.topk(logits.sigmoid() + gate.bias, gate.topk).indices
@@ -444,12 +453,12 @@ def _record_moe_routing(model: torch.nn.Module) -> None:
             calls.append(ids.sort(-1).values.cpu())
 
     for module in model.modules():
-        if isinstance(module, Inkling2LoopDecoderLayer):
+        if isinstance(module, loop_layer):
             # Unit-scale gates: tanh(gain), tanh(forget) ~ O(1).
             down, gain_forget = module.controller_down, module.controller_gain_forget
             down.normal_(std=down.shape[-1] ** -0.5, generator=generator)
             gain_forget.normal_(std=gain_forget.shape[-1] ** -0.5, generator=generator)
-        if isinstance(module, Inkling2MoE):
+        if isinstance(module, moe_layer):
             module.gate.weight.normal_(generator=generator)
             module.gate.bias.zero_()
             module.register_forward_pre_hook(hook)
@@ -461,24 +470,35 @@ def _routing_calls(model: torch.nn.Module) -> list[torch.Tensor]:
 
 @pytest.mark.skipif(_is_rocm, reason="routed-experts capture is not supported on ROCm")
 @pytest.mark.parametrize("looped", [False, True])
-@requires_hopper_or_blackwell
+@requires_hopper_blackwell_or_xpu
 def test_tiny_model_routed_experts(tmp_path, enable_pickle, looped):
     """Routed-experts capture keeps a row per layer visit, in execution
     order (a loop core layer has one per pass), each the experts that visit's
     MoE call routed every prompt token to."""
     config = TINY_LOOP_CONFIG if looped else TINY_CONFIG
     (tmp_path / "config.json").write_text(json.dumps(config))
+    engine_kwargs: dict[str, Any] = {"gpu_memory_utilization": 0.035}
+    if _is_xpu:
+        # The XPU engines' bounds: at least 4 GiB (10% looped), warmup bounded
+        # by a 256-token budget; the aux-output capture needs prefix caching.
+        total_gib = current_platform.get_device_total_memory() / 2**30
+        engine_kwargs = {
+            "gpu_memory_utilization": max(0.10 if looped else 0.035, 4 / total_gib),
+            "max_num_batched_tokens": 256,
+            "enable_chunked_prefill": True,
+            "enable_prefix_caching": True,
+        }
     llm = LLM(
         model=str(tmp_path),
         load_format="dummy",
         skip_tokenizer_init=True,
         tokenizer_mode="hf",
-        gpu_memory_utilization=0.035,
         max_model_len=2048,
         max_num_seqs=4,
         enforce_eager=True,
         enable_return_routed_experts=True,
         limit_mm_per_prompt={"image": 0},
+        **engine_kwargs,
     )
     # Looped: the prelude, 3 passes of the 2 core layers, then the coda.
     num_visits = 8 if looped else 2

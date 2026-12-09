@@ -7,22 +7,18 @@ torch references of the same math, at Inkling 2 shapes (hidden 2304 / 4608,
 import pytest
 import torch
 
-from tests.models.inkling2.test_core_ops import LONG_STEPS
-from tests.models.inkling2.xpu.utils import (
-    DEVICE,
-    chunked_steps,
-    conv_cache_and_table,
-    pad_rows,
+from tests.models.inkling2.test_core_ops import (
+    LONG_STEPS,
+    _chunked_steps,
+    _conv_cache_and_table,
+    _prologue_qr,
 )
+from tests.models.inkling2.xpu.utils import DEVICE
 from vllm.models.inkling2.xpu import conv_state
 from vllm.models.inkling2.xpu.ops import linear as linear_ops
 from vllm.models.inkling2.xpu.ops import sconv as sconv_ops
 from vllm.models.inkling2.xpu.ops.platform import use_kernel_td
-from vllm.models.inkling2.xpu.ops.sconv import (
-    attention_prologue,
-    shift_rel_proj,
-    short_conv,
-)
+from vllm.models.inkling2.xpu.ops.sconv import short_conv
 from vllm.triton_utils import tensor_descriptor_compatible, triton
 from vllm.triton_utils.allocation import set_triton_allocator
 
@@ -113,73 +109,6 @@ def test_linear_k_groups_fp32(tokens, hidden):
     torch.testing.assert_close(out, x.double() @ w.double().T, check_dtype=False)
 
 
-def _prologue_qr(
-    q, r, q_scale, r_scale, tau, rel_proj, kv_heads, seqs=None, is_local=False
-):
-    """Run the attention prologue for q/r only: zero K/V, no KV-cache writes.
-
-    Returns the sheared relative logits of requests `seqs` (`(q_len,
-    kv_len)` each). By default the tokens form one request after 2048 cached
-    ones, so that every distance is present, and the logits come unsheared.
-    """
-    tokens, heads, dim = q.shape
-    extent = rel_proj.shape[1]
-    out_q = q.new_empty(tokens, heads, dim)
-    rel = q.new_empty(tokens + 128, heads, extent + 256)
-    past = 2048
-    q_lens = [tokens] if seqs is None else [q_len for q_len, _ in seqs]
-    kv_lens = [tokens + past] if seqs is None else [kv_len for _, kv_len in seqs]
-    cu_seqlens_q = torch.tensor(
-        [0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32, device=DEVICE
-    )
-    seq_idx = torch.repeat_interleave(
-        torch.arange(len(q_lens), device=DEVICE), torch.tensor(q_lens, device=DEVICE)
-    ).int()
-    kv = q.new_zeros(tokens, kv_heads * dim)
-    kv_cache = q.new_zeros(1, 16, kv_heads, 2 * dim)
-    cache, table = conv_cache_and_table(kv_heads, 4, 1024, tokens // 4 + 1)
-    idx = torch.arange(tokens, device=DEVICE)
-    no_slot = torch.full_like(idx, -1)
-    key_cache, value_cache = kv_cache.split(dim, dim=-1)
-    attention_prologue(
-        q,
-        r,
-        kv,
-        kv,
-        q_scale,
-        r_scale,
-        tau,
-        shift_rel_proj(rel_proj, is_local),
-        q.new_zeros(kv_heads * dim, 4),
-        q.new_zeros(kv_heads * dim, 4),
-        None,
-        None,
-        cache,
-        idx,
-        table[:1],
-        seq_idx,
-        no_slot,
-        torch.zeros_like(idx).int(),
-        key_cache,
-        value_cache,
-        no_slot,
-        out_q,
-        rel,
-        cu_seqlens_q,
-        torch.tensor(kv_lens, dtype=torch.int32, device=DEVICE),
-        clip_threshold=22.6,
-        rel_threshold=8.0,
-        norm_eps=1e-6,
-    )
-    if seqs is not None:
-        return out_q, rel
-    tile_end = ((idx // 128 + 1) * 128).clamp(max=tokens)
-    diag = past + idx - ((past + tile_end + 127) // 128 - 10) * 128
-    cols = diag[:, None] - torch.arange(extent, device=DEVICE)
-    rel = rel[:tokens].gather(2, cols[:, None].expand(-1, heads, -1))
-    return out_q, rel
-
-
 def test_attention_prologue_reuses_jit_across_prefill_lengths():
     """A prefill length off the %16 grid reuses the prologue and q/r kernels
     compiled for an aligned one (both long enough for the separate q/r
@@ -254,9 +183,9 @@ def _run_short_conv(steps, fused_residual, pad, seed=0, td_inputs=None):
     adds = [torch.randn(n, channels, device=DEVICE).bfloat16() for n in totals]
     ress = [torch.randn(n, channels, device=DEVICE).bfloat16() for n in totals]
     weight = torch.randn(channels, 4, device=DEVICE).bfloat16()
-    cache, block_table = conv_cache_and_table(heads, block, row, 64)
+    cache, block_table = _conv_cache_and_table(heads, block, row, 64)
     outs: list[list[torch.Tensor]] = [[] for _ in totals]
-    for reqs, rows, starts, meta in chunked_steps(steps, block_table, block):
+    for reqs, rows, starts, meta in _chunked_steps(steps, block_table, block, pad):
         x = torch.cat([xs[i][r] for i, r in zip(reqs, rows)])
         kwargs: dict[str, torch.Tensor] = {}
         if fused_residual:
@@ -264,11 +193,11 @@ def _run_short_conv(steps, fused_residual, pad, seed=0, td_inputs=None):
             add = torch.cat([adds[i][r] for i, r in zip(reqs, rows)])
             kwargs = dict(addend=add, residual=res, out=res)
         if pad:
+            x = torch.cat([x, x.new_zeros(pad, channels)])
             for name, t in kwargs.items():
                 kwargs[name] = torch.cat([t, t.new_zeros(pad, channels)])
             if fused_residual:
                 kwargs["out"] = kwargs["residual"]
-            x, meta = pad_rows(x, meta, pad)
         if td_inputs is not None:
             td_inputs.append(
                 tensor_descriptor_compatible(
