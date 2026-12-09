@@ -65,11 +65,11 @@ NIXL on a single node.
 
 ### Prerequisites
 
-- Install [LMCache](https://github.com/LMCache/LMCache). `LMCacheConnectorV1`
-  needs the lmcache version pinned in `requirements/kv_connectors.txt`
-  (`pip install "lmcache==0.5.7.post1"`); lmcache 0.5.8 removed the v1
-  adapter it depends on. To use a newer lmcache release, switch to
-  `LMCacheMPConnector` instead.
+- Install [LMCache](https://github.com/LMCache/LMCache). Note that
+  `LMCacheConnectorV1` depends on the lmcache v1 adapter, which moved in
+  lmcache 0.5.7.post1 and was removed in 0.5.8 (the version pinned in
+  `requirements/kv_connectors.txt`); pinning an older lmcache release does
+  not restore compatibility. Use `LMCacheMPConnector` instead.
 - Install [NIXL](https://github.com/ai-dynamo/nixl).
 - At least 2 GPUs
 - Valid Hugging Face token (HF_TOKEN) for Llama 3.1 8B Instruct.

@@ -914,18 +914,23 @@ class TestLMCacheConnectorV1ImportError:
         # shipping the module at all (None in sys.modules makes the
         # import raise ImportError).
         blocked = {"lmcache.integration.vllm.vllm_v1_adapter": None}
-        with patch.dict(sys.modules, blocked):
-            with pytest.raises(ImportError, match="LMCacheMPConnector") as exc_info:
-                LMCacheConnectorV1(
-                    vllm_config=lmcache_vllm_config,
-                    role=KVConnectorRole.WORKER,
-                    kv_cache_config=_make_kv_cache_config(),
-                )
+        with (
+            patch.dict(sys.modules, blocked),
+            pytest.raises(ImportError, match="LMCacheMPConnector") as exc_info,
+        ):
+            LMCacheConnectorV1(
+                vllm_config=lmcache_vllm_config,
+                role=KVConnectorRole.WORKER,
+                kv_cache_config=_make_kv_cache_config(),
+            )
 
         message = str(exc_info.value)
-        assert "lmcache==0.5.7.post1" in message
+        assert "LMCacheMPConnector" in message
         assert "0.5.8" in message
         assert "vllm_v1_adapter" in message
+        # Pinning an older lmcache release does not restore compatibility,
+        # so the error must not recommend a specific lmcache version.
+        assert "pip install" not in message
 
     def test_stubbed_adapter_constructs_connector(self, lmcache_vllm_config):
         impl = MagicMock()
