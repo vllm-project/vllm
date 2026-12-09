@@ -4876,3 +4876,16 @@ async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends
 
     client.shutdown().await.unwrap();
 }
+
+#[test]
+fn validates_profile_prefixes() {
+    use crate::client::valid_profile_prefix;
+
+    for prefix in ["benchmark", "sharegpt_run-1", "profile.2"] {
+        assert!(valid_profile_prefix(prefix), "{prefix}");
+    }
+    for prefix in ["", "../trace", "/tmp/trace", "trace name", "_trace"] {
+        assert!(!valid_profile_prefix(prefix), "{prefix}");
+    }
+    assert!(!valid_profile_prefix(&"a".repeat(129)));
+}

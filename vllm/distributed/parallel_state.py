@@ -28,7 +28,7 @@ import gc
 import pickle
 import weakref
 from collections import deque, namedtuple
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -1664,7 +1664,7 @@ def get_pp_group() -> GroupCoordinator:
 
 
 @contextmanager
-def single_pp_stage() -> Iterator[None]:
+def single_pp_stage() -> Generator[None]:
     """Run models on this rank as the only pipeline stage.
 
     Within the context, `get_pp_group()` returns a PP group that contains only
