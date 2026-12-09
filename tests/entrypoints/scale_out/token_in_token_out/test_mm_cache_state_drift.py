@@ -13,6 +13,7 @@ from tests.utils import RemoteOpenAIServer
 from vllm.multimodal.utils import encode_image_url
 
 MODEL_NAME = "Qwen/Qwen3-VL-2B-Instruct"
+CHAT_ENDPOINT = "/v1/chat/completions"
 GEN_ENDPOINT = "/inference/v1/generate"
 RENDER_ENDPOINT = "/v1/chat/completions/render"
 
@@ -66,27 +67,15 @@ async def test_prerendered_features_do_not_evict_processor_cache(client):
             }
         ]
 
-    original_messages = image_messages([original_url])
-
-    # Capture the original hash and placeholder range for a cache-only lookup
-    # after the pre-rendered request has been processed.
-    original_render_resp = await client.post(
-        RENDER_ENDPOINT,
-        json={"model": MODEL_NAME, "messages": original_messages},
-    )
-    original_render_resp.raise_for_status()
-    original_rendered = original_render_resp.json()
+    original_request = {
+        "model": MODEL_NAME,
+        "messages": image_messages([original_url]),
+        "max_tokens": 1,
+        "temperature": 0.0,
+    }
 
     # Warm the generate server's LRU through the regular multimodal endpoint.
-    chat_resp = await client.post(
-        "/v1/chat/completions",
-        json={
-            "model": MODEL_NAME,
-            "messages": original_messages,
-            "max_tokens": 1,
-            "temperature": 0.0,
-        },
-    )
+    chat_resp = await client.post(CHAT_ENDPOINT, json=original_request)
     chat_resp.raise_for_status()
 
     prerendered_urls = [
@@ -113,19 +102,8 @@ async def test_prerendered_features_do_not_evict_processor_cache(client):
     )
     prerendered_resp.raise_for_status()
 
-    # A hash-only request requires resolving the original feature from the LRU.
-    cache_only_resp = await client.post(
-        GEN_ENDPOINT,
-        json={
-            "token_ids": original_rendered["token_ids"],
-            "features": {
-                "mm_hashes": original_rendered["features"]["mm_hashes"],
-                "mm_placeholders": original_rendered["features"]["mm_placeholders"],
-            },
-            "sampling_params": {"max_tokens": 1, "temperature": 0.0},
-        },
-    )
-    cache_only_resp.raise_for_status()
-    cache_only = cache_only_resp.json()
-    assert cache_only["choices"]
-    assert cache_only["choices"][0]["token_ids"]
+    # The sender cache omits the original image tensors on a hit, so the
+    # receiver must still have the cached feature to complete this request.
+    replay_resp = await client.post(CHAT_ENDPOINT, json=original_request)
+    replay_resp.raise_for_status()
+    assert replay_resp.json()["usage"]["completion_tokens"] == 1
