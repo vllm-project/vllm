@@ -13,16 +13,16 @@ import ctypes
 import gc
 import mmap
 from collections.abc import Collection, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import torch
 
 from vllm.device_allocator import (
-    DEFERRABLE_TAGS,
     AllocationData,
     HandleType,
     discardable_allocations,
+    wake_up_allocations,
 )
 from vllm.device_allocator.alloc_conf import (
     EXPANDABLE_SEGMENTS,
@@ -127,6 +127,11 @@ class CuMemAllocator:
         # See discussions in https://github.com/vllm-project/vllm/pull/22724
         self.python_malloc_callback = self._python_malloc_callback
         self.python_free_callback = self._python_free_callback
+        self._unrecoverable_error: str | None = None
+
+    def _check_recoverable(self) -> None:
+        if self._unrecoverable_error is not None:
+            raise RuntimeError(self._unrecoverable_error)
 
     @staticmethod
     def _create_and_map(allocation_handle: HandleType) -> None:
@@ -165,8 +170,6 @@ class CuMemAllocator:
         libcudart.cudaMemcpy(dst_ptr, src_ptr, nbytes)
 
     def _get_pluggable_allocator(self) -> torch.cuda.memory.CUDAPluggableAllocator:
-        if lib_name is None:
-            raise RuntimeError("cumem allocator library is not loaded")
         init_module(self.python_malloc_callback, self.python_free_callback)
         return torch.cuda.memory.CUDAPluggableAllocator(
             lib_name, "my_malloc", "my_free"
@@ -284,6 +287,7 @@ class CuMemAllocator:
                 Weights allocations holding nothing else are discarded too.
 
         """
+        self._check_recoverable()
         if offload_tags is None:
             # by default, allocated tensors are offloaded
             # when the allocator sleeps
@@ -343,6 +347,7 @@ class CuMemAllocator:
 
     def discard(self, tags: tuple[str, ...] | str) -> None:
         """Discard mapped allocations with the given tags without CPU backup."""
+        self._check_recoverable()
         if isinstance(tags, str):
             tags = (tags,)
 
@@ -382,40 +387,40 @@ class CuMemAllocator:
                 memory allocation will be loaded back to GPU memory.
 
         """
+        self._check_recoverable()
         gc.collect()
         torch.accelerator.empty_cache()
 
-        for ptr, data in self.pointer_to_data.items():
-            if not data.is_asleep:
-                continue
-            if (
-                tags is not None
-                and data.tag in DEFERRABLE_TAGS
-                and data.tag not in tags
-            ):
-                continue
-            handle = data.handle
-            self._create_and_map(handle)
-            try:
-                if data.cpu_backup_tensor is not None:
-                    self._copy(data.cpu_backup_tensor.data_ptr(), ptr, handle[1])
-                elif current_platform.is_rocm():
-                    # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
-                    libcudart.cudaMemset(ptr, 0, handle[1])
-                    torch.accelerator.synchronize()
-            except Exception:
-                # A failed restore must not leave the allocation mapped with
-                # undefined contents. Undo the mapping so it stays asleep and
-                # the next wake retries it; any host backup is kept for reuse.
-                try:
-                    self._unmap_and_release(handle)
-                except Exception:
-                    logger.exception(
-                        "Failed to roll back mapping for tag %s during wake_up",
-                        data.tag,
-                    )
-                raise
-            data.is_asleep = False
+        def _restore(ptr: int, data: AllocationData) -> None:
+            if data.cpu_backup_tensor is not None:
+                self._copy(data.cpu_backup_tensor.data_ptr(), ptr, data.handle[1])
+            elif current_platform.is_rocm():
+                # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
+                libcudart.cudaMemset(ptr, 0, data.handle[1])
+                torch.accelerator.synchronize(data.handle[0])
+
+        def _drain_last_error() -> None:
+            if libcudart is not None:
+                # Drain a non-sticky runtime error; a second non-zero read
+                # signals a sticky device/context fault that cannot roll back.
+                libcudart.cudaGetLastError()
+                libcudart.CUDART_CHECK(libcudart.cudaGetLastError())
+
+        def _on_rollback_error(msg: str) -> None:
+            if libcudart is not None:
+                with suppress(Exception):
+                    libcudart.cudaGetLastError()
+            self._unrecoverable_error = msg
+
+        wake_up_allocations(
+            self.pointer_to_data,
+            tags,
+            create_and_map=self._create_and_map,
+            restore=_restore,
+            unmap_and_release=self._unmap_and_release,
+            on_restore_error=_drain_last_error,
+            on_rollback_error=_on_rollback_error,
+        )
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
@@ -428,6 +433,7 @@ class CuMemAllocator:
                 will be used.
 
         """
+        self._check_recoverable()
         if tag is None:
             tag = CuMemAllocator.default_tag
 
@@ -491,6 +497,7 @@ class CuMemAllocator:
     @contextmanager
     def cudagraph_pool(self) -> Generator[tuple[int, int]]:
         """Tag CUDA graph capture allocations and yield the graph pool id."""
+        self._check_recoverable()
         if "cudagraph" not in self.allocator_and_pools:
             allocator = self._get_pluggable_allocator()
             mem_pool = torch.cuda.memory.MemPool(allocator._allocator)

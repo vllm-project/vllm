@@ -752,59 +752,168 @@ def test_cudagraph_pool_sleep(level):
     assert torch.equal(held[1], torch.full_like(x, 5.0))
 
 
+def _patch_wake_ops(
+    monkeypatch: pytest.MonkeyPatch,
+    allocator: cumem.CuMemAllocator | XpuMemAllocator,
+    *,
+    fail_on_call: int,
+    on_unmap=None,
+) -> tuple[list[int], str]:
+    """Fail the Nth wake-up copy with a real cudart error (or RuntimeError on XPU)."""
+    calls = [0]
+    if isinstance(allocator, cumem.CuMemAllocator):
+        real_copy = cumem.libcudart.cudaMemcpy
+
+        def flaky_copy(dst, src, count):
+            calls[0] += 1
+            if calls[0] == fail_on_call:
+                # NULL dst triggers a real non-sticky cudart/HIP error.
+                return real_copy(0, src, count)
+            return real_copy(dst, src, count)
+
+        monkeypatch.setattr(cumem.libcudart, "cudaMemcpy", flaky_copy)
+        if on_unmap is not None:
+            real_unmap = cumem.CuMemAllocator._unmap_and_release
+            monkeypatch.setattr(
+                cumem.CuMemAllocator,
+                "_unmap_and_release",
+                staticmethod(lambda handle: on_unmap(handle, real_unmap)),
+            )
+        return calls, "CUDART error"
+
+    import vllm.device_allocator.xpumem as xpumem
+
+    real_xpu_copy = xpumem._xpu_memcpy_sync
+
+    def flaky_xpu_copy(*args):
+        calls[0] += 1
+        if calls[0] == fail_on_call:
+            raise RuntimeError("injected xpu copy failure")
+        return real_xpu_copy(*args)
+
+    monkeypatch.setattr(xpumem, "_xpu_memcpy_sync", flaky_xpu_copy)
+    if on_unmap is not None:
+        real_xpu_unmap = xpumem.unmap_and_release
+        monkeypatch.setattr(
+            xpumem,
+            "unmap_and_release",
+            lambda handle: on_unmap(handle, real_xpu_unmap),
+        )
+    return calls, "injected xpu copy failure"
+
+
 @create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
-@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
-def test_wake_up_retries_host_backup_after_copy_failure(monkeypatch):
-    allocator = cumem.CuMemAllocator.get_instance()
-    expected = torch.arange(1024, dtype=torch.uint8, device=DEVICE_TYPE)
+def test_wake_up_retries_host_backup_after_copy_failure():
+    """A failed restore rolls back only that allocation and retries cleanly."""
+    allocator = _get_allocator()
+    expected1 = torch.arange(1024, dtype=torch.uint8, device=DEVICE_TYPE)
+    expected2 = (expected1 + 1).contiguous()
+    # Two pools guarantee two distinct VMM allocations across CUDA/ROCm/XPU.
     with allocator.use_memory_pool(tag="weights"):
-        weights = expected.clone()
+        w1 = expected1.clone()
+    with allocator.use_memory_pool(tag="weights"):
+        w2 = expected2.clone()
+
+    allocator.sleep(offload_tags=("weights",))
+    data1 = allocator.pointer_to_data[w1.data_ptr()]
+    data2 = allocator.pointer_to_data[w2.data_ptr()]
+    assert data1 is not data2
+    backup1, backup2 = data1.cpu_backup_tensor, data2.cpu_backup_tensor
+    assert backup1 is not None and backup2 is not None
+    assert data1.is_asleep and data2.is_asleep
+
+    rollback_events: list[str] = []
+    real_sync = torch.accelerator.synchronize
+
+    def record_sync(*args, **kwargs):
+        rollback_events.append("sync")
+        return real_sync(*args, **kwargs)
+
+    def record_unmap(handle, real_unmap):
+        rollback_events.append("unmap")
+        return real_unmap(handle)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(torch.accelerator, "synchronize", record_sync)
+        calls, error_match = _patch_wake_ops(
+            monkeypatch, allocator, fail_on_call=2, on_unmap=record_unmap
+        )
+        with pytest.raises(RuntimeError, match=error_match):
+            allocator.wake_up()
+
+        # First allocation stayed awake; second drained, unmapped, and kept its backup.
+        assert calls[0] == 2
+        assert not data1.is_asleep and data2.is_asleep
+        assert data1.cpu_backup_tensor is backup1
+        assert data2.cpu_backup_tensor is backup2
+        assert rollback_events == ["sync", "unmap"]
+
+        # Retry skips the first allocation, restores the second, and leaves the
+        # runtime error state clean for subsequent torch ops.
+        allocator.wake_up()
+        assert calls[0] == 3
+        assert not data1.is_asleep and not data2.is_asleep
+        assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
+        assert torch.equal(w2.to(torch.int32) + 1, expected2.to(torch.int32) + 1)
+        real_sync()
+
+    # Reusable backups survive into the next sleep/wake cycle.
+    allocator.sleep(offload_tags=("weights",))
+    assert data1.cpu_backup_tensor is backup1 and data2.cpu_backup_tensor is backup2
+    allocator.wake_up()
+    assert torch.equal(w1, expected1) and torch.equal(w2, expected2)
+
+
+@pytest.mark.parametrize("fail_stage", ["unmap", "sync"])
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
+def test_wake_up_failed_rollback_marks_allocator_unrecoverable(fail_stage):
+    """A failed sync or unmap during rollback leaves the allocation mapped and
+    poisons further allocator lifecycle transitions."""
+    allocator = _get_allocator()
+    with allocator.use_memory_pool(tag="weights"):
+        weights = torch.arange(1024, dtype=torch.uint8, device=DEVICE_TYPE)
 
     allocator.sleep(offload_tags=("weights",))
     data = allocator.pointer_to_data[weights.data_ptr()]
-    backup = data.cpu_backup_tensor
-    assert backup is not None and data.is_asleep
-
-    real_cuda_memcpy = cumem.libcudart.cudaMemcpy
-    calls = 0
-
-    def flaky_cuda_memcpy(*args):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("injected host-to-device copy failure")
-        return real_cuda_memcpy(*args)
-
-    monkeypatch.setattr(cumem.libcudart, "cudaMemcpy", flaky_cuda_memcpy)
-
-    with pytest.raises(RuntimeError, match="injected"):
-        allocator.wake_up()
-
-    # The failed restore rolls the allocation back to the asleep state and
-    # keeps its host backup for the retry.
-    assert calls == 1
     assert data.is_asleep
-    assert mapped_usage(allocator) == 0
-    assert data.cpu_backup_tensor is backup
 
-    allocator.wake_up()
+    unmap_called = False
 
-    assert calls == 2
-    assert not data.is_asleep
-    assert data.cpu_backup_tensor is backup
-    assert torch.equal(weights, expected)
+    def fail_sync(*args, **kwargs):
+        raise RuntimeError("injected sync failure")
 
-    # The successful restore keeps the reusable backup for the next sleep.
-    allocator.sleep(offload_tags=("weights",))
-    assert data.cpu_backup_tensor is backup
-    allocator.wake_up()
-    assert torch.equal(weights, expected)
+    def fail_unmap(handle, real_unmap):
+        nonlocal unmap_called
+        unmap_called = True
+        raise RuntimeError("injected rollback failure")
 
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        if fail_stage == "sync":
+            monkeypatch.setattr(torch.accelerator, "synchronize", fail_sync)
+        _, error_match = _patch_wake_ops(
+            monkeypatch, allocator, fail_on_call=1, on_unmap=fail_unmap
+        )
 
-@pytest.mark.skipif(current_platform.is_xpu(), reason="Uses the CuMem allocator")
-def test_get_pluggable_allocator_requires_loaded_library(monkeypatch):
-    allocator = cumem.CuMemAllocator.get_instance()
-    monkeypatch.setattr(cumem, "lib_name", None)
+        with pytest.raises(RuntimeError, match=error_match):
+            allocator.wake_up()
 
-    with pytest.raises(RuntimeError, match="not loaded"):
-        allocator._get_pluggable_allocator()
+        assert unmap_called == (fail_stage == "unmap")
+        assert not data.is_asleep
+        with pytest.raises(RuntimeError, match="unrecoverable"):
+            allocator.wake_up()
+        with pytest.raises(RuntimeError, match="unrecoverable"):
+            allocator.sleep(offload_tags=("weights",))
+        with pytest.raises(RuntimeError, match="unrecoverable"):
+            allocator.discard("weights")
+        with (
+            pytest.raises(RuntimeError, match="unrecoverable"),
+            allocator.use_memory_pool(tag="weights"),
+        ):
+            pass
+
+    # Keeping `is_asleep=False` lets teardown (`~MemPool` -> `my_free` ->
+    # `_python_free_callback`) return the full handle and release the mapping
+    # cleanly without being blocked by `_unrecoverable_error`.
+    del weights
+    allocator.release_pools()
+    assert not allocator.pointer_to_data
