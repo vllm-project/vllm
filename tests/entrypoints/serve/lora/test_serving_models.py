@@ -81,6 +81,29 @@ async def test_load_lora_adapter_success():
 
 
 @pytest.mark.asyncio
+async def test_load_lora_adapter_with_draft_adapter():
+    """The draft adapter path reaches the engine with its target adapter."""
+    serving_models, mock_engine_client = await _async_serving_models_init_with_mock()
+    request = LoadLoRAAdapterRequest(
+        lora_name="adapter", lora_path="/path/to/adapter", draft_lora_path="/draft"
+    )
+    await serving_models.load_lora_adapter(request)
+    (lora_request,) = mock_engine_client.add_lora.call_args.args
+    assert lora_request.draft_lora_path == "/draft"
+    assert serving_models.lora_requests["adapter"].draft_lora_path == "/draft"
+
+
+@pytest.mark.asyncio
+async def test_load_draft_only_lora_adapter():
+    """An adapter can have a draft adapter and no target adapter."""
+    serving_models, mock_engine_client = await _async_serving_models_init_with_mock()
+    request = LoadLoRAAdapterRequest(lora_name="adapter", draft_lora_path="/draft")
+    await serving_models.load_lora_adapter(request)
+    (lora_request,) = mock_engine_client.add_lora.call_args.args
+    assert (lora_request.lora_path, lora_request.draft_lora_path) == ("", "/draft")
+
+
+@pytest.mark.asyncio
 async def test_load_lora_adapter_missing_fields():
     serving_models = await _async_serving_models_init()
     request = LoadLoRAAdapterRequest(lora_name="", lora_path="")

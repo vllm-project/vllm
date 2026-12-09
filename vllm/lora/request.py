@@ -35,13 +35,18 @@ class LoRARequest(
     tensors per expert). Only consulted when the engine is started with
     `enable_mixed_moe_lora_format=True`; otherwise it is ignored and the
     on-disk format is inferred from the base model."""
+    draft_lora_path: str = ""
+    """Adapter for the speculative decoding draft model, applied to the
+    drafts of requests that use this adapter. Requires `enable_draft_lora`.
+    `lora_path` can be left empty for an adapter of the draft model only."""
 
     def __post_init__(self):
         if self.lora_int_id < 1:
             raise ValueError(f"id must be > 0, got {self.lora_int_id}")
 
-        # Ensure lora_path is not empty
-        assert self.lora_path, "lora_path cannot be empty"
+        assert self.lora_path or self.draft_lora_path, (
+            "lora_path and draft_lora_path cannot both be empty"
+        )
 
     @property
     def adapter_id(self):

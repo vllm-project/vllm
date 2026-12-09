@@ -2,10 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """This script contains:
 1. test lora with speculative decoding for batch inference
+2. test lora adapters of the draft model
 """
+
+import json
+from pathlib import Path
 
 import pytest
 import torch
+from huggingface_hub import hf_hub_download
+from safetensors.torch import save_file
 
 import vllm.envs as envs
 from vllm import SamplingParams
@@ -14,7 +20,7 @@ from vllm.lora.request import LoRARequest
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
-from ..utils import assert_request_outputs_match
+from ..utils import assert_request_outputs_match, compute_acceptance_rate
 
 LORA_TEST_PROMPT_MAP: dict[str, str] = {}
 
@@ -129,4 +135,96 @@ def test_batch_inference_correctness(
                 f"LoRA + {method}: target={model_name}, draft={spec_model_name}, "
                 f"adapter={lora_path}"
             ),
+        )
+
+
+def _write_random_draft_adapter(path: Path, draft_model_name: str) -> None:
+    """A rank-8 adapter on the drafter's MLP output with random weights, which
+    wrecks the drafter's predictions."""
+    config = json.loads(
+        Path(hf_hub_download(draft_model_name, "config.json")).read_text()
+    )
+    hidden_size, intermediate_size = config["hidden_size"], config["intermediate_size"]
+    generator = torch.Generator().manual_seed(SEED)
+    prefix = "base_model.model.layers.0.mlp.down_proj"
+    save_file(
+        {
+            f"{prefix}.lora_A.weight": torch.randn(
+                8, intermediate_size, generator=generator
+            ),
+            f"{prefix}.lora_B.weight": torch.randn(hidden_size, 8, generator=generator),
+        },
+        path / "adapter_model.safetensors",
+    )
+    (path / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "r": 8,
+                "lora_alpha": 8,
+                "target_modules": ["down_proj"],
+                "bias": "none",
+            }
+        )
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
+def test_draft_lora_changes_only_its_requests_drafts(
+    monkeypatch: pytest.MonkeyPatch, vllm_runner, tmp_path: Path
+):
+    """A draft adapter changes how well its requests draft, never what they
+    generate: a random one lowers the acceptance of the requests that select
+    it and leaves their outputs, and the other requests, unchanged."""
+    model_name, draft_model_name = "Qwen/Qwen3-1.7B", "AngelSlim/Qwen3-1.7B_eagle3"
+    _write_random_draft_adapter(tmp_path, draft_model_name)
+    draft_only = LoRARequest("random-draft", 1, draft_lora_path=str(tmp_path))
+    prompts = [LORA_TEST_PROMPT_MAP["vllm/qwen-linear-algebra-coder"]] * 16
+    sampling_params = SamplingParams(temperature=0.0, max_tokens=128)
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_BATCH_INVARIANT", "1")
+        m.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+        with vllm_runner(
+            model_name,
+            block_size=None,
+            speculative_config={
+                "method": "eagle3",
+                "model": draft_model_name,
+                "num_speculative_tokens": 3,
+                "max_model_len": 2048,
+            },
+            max_model_len=2048,
+            max_num_seqs=8,
+            enable_draft_lora=True,
+            max_loras=1,
+            max_lora_rank=8,
+            enable_chunked_prefill=None,
+            disable_log_stats=False,
+            compilation_config=CompilationConfig(),
+        ) as runner:
+            llm = runner.llm
+            start = llm.get_metrics()
+            base_outputs = llm.generate(prompts, sampling_params)
+            after_base = llm.get_metrics()
+            adapter_outputs = llm.generate(
+                prompts, sampling_params, lora_request=draft_only
+            )
+            after_adapter = llm.get_metrics()
+            mixed_outputs = llm.generate(
+                prompts, sampling_params, lora_request=[None, draft_only] * 8
+            )
+
+    base_rate = compute_acceptance_rate(after_base, start)
+    adapter_rate = compute_acceptance_rate(after_adapter, after_base)
+    assert base_rate > 0
+    assert adapter_rate < 0.5 * base_rate
+    for outputs in (adapter_outputs, mixed_outputs):
+        assert_request_outputs_match(
+            base_outputs,
+            outputs,
+            required_matches=int(0.90 * len(base_outputs)) + 1,
+            context="draft-only LoRA adapter on eagle3",
         )

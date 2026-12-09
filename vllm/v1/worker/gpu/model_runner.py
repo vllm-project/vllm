@@ -53,6 +53,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
@@ -181,6 +182,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
+from vllm.v1.worker.gpu.spec_decode.lora import DraftLoRA, to_target_lora_request
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
@@ -445,6 +447,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
+                    if self.lora_config and self.lora_config.enable_draft_lora:
+                        self.speculator.load_lora()
                     assert self.speculative_config is not None
                     log_layer_backends(
                         self.speculator.model,
@@ -458,6 +462,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+            elif self.lora_config and self.lora_config.enable_draft_lora:
+                raise ValueError(
+                    "enable_draft_lora requires a speculative decoding method "
+                    "with a draft model."
+                )
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -618,6 +627,56 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not isinstance(speculator, DraftModelSpeculator):
             return None
         return speculator.model
+
+    @property
+    def draft_lora(self) -> DraftLoRA | None:
+        speculator = self.speculator
+        if not isinstance(speculator, DraftModelSpeculator):
+            return None
+        return speculator.lora
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        draft_lora = self.draft_lora
+        if lora_request.draft_lora_path and draft_lora is None:
+            raise ValueError(
+                f"LoRA adapter '{lora_request.lora_name}' has a draft adapter. "
+                "Use --enable-draft-lora to enable draft LoRA adapters."
+            )
+        if not lora_request.lora_path:
+            assert draft_lora is not None
+            loaded = draft_lora.add_lora(lora_request)
+            # An in-place reload can drop the target adapter.
+            super().remove_lora(lora_request.lora_int_id)
+            return loaded
+        # The draft adapter loads first: if it is invalid, the target adapter
+        # is left as it was.
+        draft_loaded = draft_lora is not None and draft_lora.add_lora(lora_request)
+        try:
+            return super().add_lora(lora_request)
+        except Exception:
+            if draft_loaded:
+                assert draft_lora is not None
+                draft_lora.remove_lora(lora_request.lora_int_id)
+            raise
+
+    def remove_lora(self, lora_id: int) -> bool:
+        removed = super().remove_lora(lora_id)
+        if (draft_lora := self.draft_lora) is not None:
+            removed |= draft_lora.remove_lora(lora_id)
+        return removed
+
+    def pin_lora(self, lora_id: int) -> bool:
+        draft_lora = self.draft_lora
+        draft_pinned = draft_lora is not None and draft_lora.pin_lora(lora_id)
+        if draft_pinned and lora_id not in super().list_loras():
+            return True
+        return super().pin_lora(lora_id)
+
+    def list_loras(self) -> set[int]:
+        loras = super().list_loras()
+        if (draft_lora := self.draft_lora) is not None:
+            loras |= draft_lora.list_loras()
+        return loras
 
     @contextmanager
     def draft_context(self) -> Generator[None]:
@@ -1354,7 +1413,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.block_tables.append_block_ids(
                 req_index, new_req_data.block_ids, overwrite=True
             )
-            self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
+            self.lora_state.add_request(
+                req_id, req_index, to_target_lora_request(new_req_data.lora_request)
+            )
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None

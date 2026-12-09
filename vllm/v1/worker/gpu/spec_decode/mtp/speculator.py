@@ -3,6 +3,7 @@
 
 import torch.nn as nn
 
+from vllm.model_executor.models.interfaces import is_mixture_of_experts
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
@@ -10,7 +11,23 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 
 class MTPSpeculator(TargetDependentARSpeculator):
+    lora_adapter_modules = (
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    )
     share_mtp_topk_indices: bool = False
+
+    def load_lora(self) -> None:
+        if is_mixture_of_experts(self.model):
+            raise ValueError(
+                "enable_draft_lora is not supported by MoE MTP draft models."
+            )
+        super().load_lora()
 
     def load_draft_model(
         self,

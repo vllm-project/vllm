@@ -131,6 +131,7 @@ class OpenAIServingModels:
                 lora_path=lora.path,
                 lora_name=lora.name,
                 is_3d_lora_weight=lora.is_3d_lora_weight,
+                draft_lora_path=lora.draft_path,
             )
             load_result = await self.load_lora_adapter(
                 request=load_request, base_model_name=lora.base_model_name
@@ -153,7 +154,7 @@ class OpenAIServingModels:
         lora_cards = [
             ModelCard(
                 id=lora.lora_name,
-                root=lora.path,
+                root=lora.path or lora.draft_lora_path,
                 parent=lora.base_model_name
                 if lora.base_model_name
                 else self.base_model_paths[0].name,
@@ -187,6 +188,7 @@ class OpenAIServingModels:
                 lora_path=lora_path,
                 load_inplace=request.load_inplace,
                 is_3d_lora_weight=request.is_3d_lora_weight,
+                draft_lora_path=request.draft_lora_path,
             )
             if base_model_name is not None and self.is_base_model(base_model_name):
                 lora_request.base_model_name = base_model_name
@@ -196,16 +198,10 @@ class OpenAIServingModels:
             try:
                 await self.engine_client.add_lora(lora_request)
             except Exception as e:
-                if str(
-                    LoRAAdapterNotFoundError(
-                        lora_request.lora_name, lora_request.lora_path
-                    )
-                ) in str(e):
-                    return create_error_response(
-                        LoRAAdapterNotFoundError(
-                            lora_request.lora_name, lora_request.lora_path
-                        )
-                    )
+                for path in (lora_request.lora_path, lora_request.draft_lora_path):
+                    not_found = LoRAAdapterNotFoundError(lora_request.lora_name, path)
+                    if path and str(not_found) in str(e):
+                        return create_error_response(not_found)
                 return create_error_response(
                     message=str(e),
                     err_type="InternalServerError",
@@ -213,14 +209,17 @@ class OpenAIServingModels:
                 )
 
             previous = self.lora_requests.get(lora_name)
-            if previous is not None and previous.lora_path == lora_path:
+            if previous is not None and (
+                previous.lora_path,
+                previous.draft_lora_path,
+            ) == (lora_path, request.draft_lora_path):
                 logger.warning(
                     "Reloaded LoRA adapter '%s' in place from the same path '%s'. "
                     "Prefix-cache blocks computed with its previous weights are "
                     "not invalidated; load changed weights from a new path to "
                     "avoid reusing them.",
                     lora_name,
-                    lora_path,
+                    lora_path or request.draft_lora_path,
                 )
             # Reset load_inplace before caching so the flag does not leak to
             # subsequent generate requests.
@@ -250,10 +249,11 @@ class OpenAIServingModels:
     async def _check_load_lora_adapter_request(
         self, request: LoadLoRAAdapterRequest
     ) -> ErrorResponse | None:
-        # Check if both 'lora_name' and 'lora_path' are provided
-        if not request.lora_name or not request.lora_path:
+        # A draft-only adapter has a 'draft_lora_path' and no 'lora_path'
+        if not request.lora_name or not (request.lora_path or request.draft_lora_path):
             return create_error_response(
-                message="Both 'lora_name' and 'lora_path' must be provided.",
+                message="'lora_name' and one of 'lora_path' and 'draft_lora_path' "
+                "must be provided.",
                 err_type="InvalidUserInput",
                 status_code=HTTPStatus.BAD_REQUEST,
             )

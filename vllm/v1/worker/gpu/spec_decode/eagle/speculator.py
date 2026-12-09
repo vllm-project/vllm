@@ -10,6 +10,16 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 
 class EagleSpeculator(TargetDependentARSpeculator):
+    lora_adapter_modules = (
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    )
+
     def load_draft_model(
         self,
         target_model: nn.Module,

@@ -644,7 +644,13 @@ def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, str, str]]:
     lora_request = request.lora_request
     if not lora_request:
         return []
-    return [("lora", lora_request.lora_name, lora_request.lora_path)]
+    keys = [("lora", lora_request.lora_name, lora_request.lora_path)]
+    if lora_request.draft_lora_path:
+        # Draft KV blocks share the hashes of the target's.
+        keys.append(
+            ("draft_lora", lora_request.lora_name, lora_request.draft_lora_path)
+        )
+    return keys
 
 
 def _gen_prompt_embeds_extra_hash_keys(

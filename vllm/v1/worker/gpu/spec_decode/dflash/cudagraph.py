@@ -87,9 +87,11 @@ class DFlashCudaGraphManager(CudaGraphManager):
         causal: bool | Mapping[int, bool],
         prepare_forward: Callable[[int, dict[str, Any] | None], None],
         progress_bar_desc: str = "Capturing CUDA graphs",
+        lora_capture_hook: Callable[[int, int, int], None] | None = None,
     ) -> None:
         """`prepare_forward(num_reqs, attn_metadata)` is captured ahead of the
-        query forward."""
+        query forward. `lora_capture_hook` sets up the draft LoRA state of each
+        captured graph."""
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -113,6 +115,8 @@ class DFlashCudaGraphManager(CudaGraphManager):
                 causal=causal,
             )
             attn_metadata, slot_mappings = attn_state
+            if lora_capture_hook is not None:
+                lora_capture_hook(desc.num_active_loras, num_reqs, num_tokens)
 
             def forward(cg_mode: CUDAGraphMode) -> None:
                 prepare_forward(num_reqs, attn_metadata)

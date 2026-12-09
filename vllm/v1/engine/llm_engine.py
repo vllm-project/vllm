@@ -111,7 +111,7 @@ class LLMEngine:
         # Convert EngineInput --> EngineCoreRequest.
         self.input_processor = InputProcessor(self.vllm_config, renderer)
         # lora_int_id -> (lora_name, lora_path) of every adapter seen so far.
-        self._lora_adapters: dict[int, tuple[str, str]] = {}
+        self._lora_adapters: dict[int, tuple[str, str, str]] = {}
 
         # Converts EngineCoreOutputs --> RequestOutput.
         self.output_processor = OutputProcessor(
@@ -521,13 +521,18 @@ class LLMEngine:
         the workers would serve it with the other adapter's weights.
         `load_inplace` replaces the adapter behind the id. The online server
         assigns ids itself, so only offline callers can collide."""
-        adapter = (lora_request.lora_name, lora_request.lora_path)
+        adapter = (
+            lora_request.lora_name,
+            lora_request.lora_path,
+            lora_request.draft_lora_path,
+        )
         known = self._lora_adapters.get(lora_request.lora_int_id)
         if known is not None and known != adapter and not lora_request.load_inplace:
             raise VLLMValidationError(
                 f"lora_int_id {lora_request.lora_int_id} is already used by "
-                f"adapter '{known[0]}' from '{known[1]}', so it can't be used "
-                f"for '{adapter[0]}' from '{adapter[1]}'. Give each adapter its "
+                f"adapter '{known[0]}' from '{known[1] or known[2]}', so it "
+                f"can't be used for '{adapter[0]}' from "
+                f"'{adapter[1] or adapter[2]}'. Give each adapter its "
                 "own lora_int_id."
             )
         self._lora_adapters[lora_request.lora_int_id] = adapter

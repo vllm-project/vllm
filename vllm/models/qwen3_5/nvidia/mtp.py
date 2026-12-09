@@ -23,6 +23,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.interfaces import (
     LocalArgmaxMixin,
     MultiModalEmbeddings,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
     _require_is_multimodal,
@@ -156,7 +157,9 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
-class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+class Qwen3_5MTP(
+    LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA
+):
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -164,6 +167,10 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
             "v_proj",
         ],
         "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    embedding_modules = {
+        "embed_tokens": "input_embeddings",
+        "lm_head": "output_embeddings",
     }
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):

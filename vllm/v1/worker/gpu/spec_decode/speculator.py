@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
@@ -37,6 +38,7 @@ from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.lora_utils import create_lora_capture_hook
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
@@ -45,6 +47,7 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.lora import DraftLoRA
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
@@ -166,6 +169,11 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    # Adapter module names a draft LoRA adapter may target: the draft modules
+    # that run once per draft token, or "all" of the draft model's LoRA
+    # modules. None if draft LoRA is unsupported.
+    lora_adapter_modules: tuple[str, ...] | Literal["all"] | None = None
+    lora: DraftLoRA | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -342,6 +350,48 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.num_speculative_steps,
                 self.device,
             )
+
+    def load_lora(self) -> None:
+        """Wrap the loaded draft model for LoRA adapters (`enable_draft_lora`)."""
+        if self.lora_adapter_modules is None:
+            raise ValueError(
+                f"enable_draft_lora is not supported by {type(self).__name__}."
+            )
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            # The draft then runs on rank-local batches.
+            raise ValueError(
+                "enable_draft_lora is not supported with prefill context parallelism."
+            )
+        adapter_modules = self.lora_adapter_modules
+        self.lora = DraftLoRA(
+            self.model,
+            self.vllm_config,
+            self.device,
+            None if adapter_modules == "all" else adapter_modules,
+        )
+
+    @contextmanager
+    def lora_capture(self) -> Iterator[Callable[[int, int, int], None] | None]:
+        """Set up dummy draft adapters for CUDA graph capture, yielding the
+        hook that selects them for each captured graph."""
+        if self.lora is None:
+            yield None
+            return
+        lora_config = self.lora.lora_config
+        with self.lora.maybe_setup_dummy_loras(lora_config):
+            yield create_lora_capture_hook(lora_config, self.lora)
+
+    @property
+    def lora_capture_cases(self) -> list[int] | None:
+        return self.lora.lora_capture_cases if self.lora is not None else None
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self.lora is not None:
+            self.lora.add_request(req_index, new_req_data)
+
+    def on_requests_finished(self, finished_req_ids: set[str]) -> None:
+        if self.lora is not None:
+            self.lora.remove_requests(finished_req_ids)
 
     def free_unused_weights(self, target_model: nn.Module) -> None:
         """Free the draft weights this instance never reads. The model runner

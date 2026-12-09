@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -46,6 +47,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.device,
             decode_mode,
             decode_query_lens={1: self.max_num_reqs},
+            lora_capture_cases=self.lora_capture_cases,
             decode_request_sizes=(
                 self.vllm_config.get_draft_decode_cudagraph_request_sizes()
             ),
@@ -127,6 +129,13 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         if self.prefill_cudagraph_manager.use_breakable_cg:
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
+        with self.lora_capture() as lora_capture_hook:
+            self._capture(lora_capture_hook)
+
+    def _capture(
+        self, lora_capture_hook: Callable[[int, int, int], None] | None
+    ) -> None:
+        assert self.prefill_cudagraph_manager is not None
         input_buffers, attn_groups = self._prefill_capture_inputs()
         self.on_prefill_begin(self.max_num_reqs)
         self.prefill_cudagraph_manager.capture(
@@ -138,6 +147,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.kv_cache_config,
             progress_bar_desc="Capturing prefill CUDA graphs",
             slot_mappings_buffer=self._prefill_capture_slot_mappings(),
+            lora_capture_hook=lora_capture_hook,
         )
         self.on_prefill_end(self.max_num_reqs)
 
@@ -162,6 +172,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             progress_bar_desc="Capturing decode CUDA graphs",
             specialize_spec_tokens=self.supports_decode_metadata_update
             and self.speculative_config.uses_dynamic_speculative_decoding(),
+            lora_capture_hook=lora_capture_hook,
         )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
@@ -175,6 +186,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         seq_lens_cpu_upper_bound: torch.Tensor,
         is_profile: bool,
         num_speculative_steps: int,
+        dummy_run: bool = False,
     ) -> None:
         decode_batch_sync, num_batch_tokens = None, num_reqs
         if dp_sync_state is not None:
@@ -182,6 +194,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             num_reqs = min(num_reqs, dp_sync_state.num_reqs)
             decode_batch_sync, num_batch_tokens = self._build_uniform_batch_dp_sync(
                 dp_sync_state, num_reqs
+            )
+        num_active_loras = 0
+        if self.lora is not None:
+            # Draft decodes run one token per request, unlike the prefill.
+            num_active_loras = self.lora.set_active_loras(
+                input_batch, num_reqs, 1, dummy_run
             )
         decode_batch_desc, decode_batch_sync = dispatch_cg_and_sync_dp(
             self.decode_cudagraph_manager,
@@ -191,6 +209,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             dp_size=self.dp_size,
             dp_rank=self.dp_rank,
             need_eager=is_profile,
+            num_active_loras=num_active_loras,
             dp_sync_state=decode_batch_sync,
             parallel_config=self.vllm_config.parallel_config,
         )

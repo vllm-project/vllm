@@ -694,6 +694,7 @@ class EngineArgs:
     lora_target_modules: list[str] | None = LoRAConfig.target_modules
     enable_lora_embedding_modules: bool = LoRAConfig.enable_embedding_modules
     enable_tower_connector_lora: bool = LoRAConfig.enable_tower_connector_lora
+    enable_draft_lora: bool = LoRAConfig.enable_draft_lora
     specialize_active_lora: bool = LoRAConfig.specialize_active_lora
     enable_mixed_moe_lora_format: bool = LoRAConfig.enable_mixed_moe_lora_format
     enable_moe_shared_loras: bool = LoRAConfig.enable_moe_shared_loras
@@ -1649,6 +1650,9 @@ class EngineArgs:
         lora_group.add_argument(
             "--enable-tower-connector-lora",
             **lora_kwargs["enable_tower_connector_lora"],
+        )
+        lora_group.add_argument(
+            "--enable-draft-lora", **lora_kwargs["enable_draft_lora"]
         )
         lora_group.add_argument("--max-cpu-loras", **lora_kwargs["max_cpu_loras"])
         lora_group.add_argument(
@@ -2784,6 +2788,7 @@ class EngineArgs:
                 target_modules=self.lora_target_modules,
                 enable_embedding_modules=self.enable_lora_embedding_modules,
                 enable_tower_connector_lora=self.enable_tower_connector_lora,
+                enable_draft_lora=self.enable_draft_lora,
                 specialize_active_lora=self.specialize_active_lora,
                 enable_mixed_moe_lora_format=self.enable_mixed_moe_lora_format,
                 enable_moe_shared_loras=self.enable_moe_shared_loras,
@@ -2792,7 +2797,7 @@ class EngineArgs:
                 if self.max_cpu_loras and self.max_cpu_loras > 0
                 else None,
             )
-            if self.enable_lora
+            if self.enable_lora or self.enable_draft_lora
             else None
         )
 

@@ -418,6 +418,45 @@ Currently, vLLM experimentally supports LoRA for the Tower and Connector compone
 
 This feature does not support batch-level DP for the multi-modal encoder (`mm_encoder_tp_mode="data"`).
 
+## LoRA Adapters for Speculative Decoding Draft Models
+
+A LoRA adapter changes what the target model generates, so a draft model trained
+against the base model proposes fewer tokens that the adapted target accepts.
+With `--enable-draft-lora`, a LoRA adapter can name a second adapter for the draft
+model. Requests that use the adapter draft with it; other requests, and adapters
+without a draft adapter, draft with the base draft model. Requests with different
+adapters can share a batch.
+
+An adapter can also have a draft adapter only, for example to adapt the draft model
+to a domain while the target model stays the base model. Leave out `path`:
+`{"name": "math-draft", "draft_path": "/path/to/draft-lora"}`.
+`--enable-draft-lora` enables LoRA like `--enable-lora`, so it can be used alone;
+the target model must still support LoRA.
+
+```bash
+vllm serve Qwen/Qwen3.6-27B \
+    --speculative-config '{"method": "dflash", "model": "z-lab/Qwen3.6-27B-DFlash", "num_speculative_tokens": 16}' \
+    --enable-lora \
+    --enable-draft-lora \
+    --lora-modules '{"name": "math", "path": "/path/to/target-lora", "draft_path": "/path/to/draft-lora"}'
+```
+
+The `/v1/load_lora_adapter` endpoint accepts the draft adapter as `draft_lora_path`,
+and [`LoRARequest`][vllm.lora.request.LoRARequest] has a field of the same name.
+A draft adapter is loaded, evicted, pinned and removed together with its target
+adapter, and is subject to the same `--max-loras` and `--max-lora-rank` limits.
+
+Draft LoRA is currently supported for these draft models:
+
+| Method | Adaptable draft modules |
+|--------|-------------------------|
+| `draft_model` | all LoRA modules of the draft model, except its embeddings and `lm_head` |
+| `eagle`, `eagle3` | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` |
+| `mtp` (dense Qwen3.5 and Qwen3.6 models on NVIDIA GPUs) | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` |
+| `dflash` | `q_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` |
+
+Draft adapters that target other modules are rejected when loaded.
+
 ## Default LoRA Models For Multimodal Models
 
 Some models, e.g., [Granite Speech](https://huggingface.co/ibm-granite/granite-speech-3.3-8b) and [Phi-4-multimodal-instruct](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) multimodal, contain LoRA adapter(s) that are expected to always be applied when a given modality is present. This can be a bit tedious to manage with the above approaches, as it requires the user to send the `LoRARequest` (offline) or to filter requests between the base model and LoRA model (server) depending on the content of the request's multimodal data.

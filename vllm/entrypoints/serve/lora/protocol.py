@@ -6,9 +6,10 @@ from pydantic import BaseModel, Field
 
 class LoadLoRAAdapterRequest(BaseModel):
     lora_name: str
-    lora_path: str
+    lora_path: str = ""
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
+    draft_lora_path: str = ""
 
 
 class UnloadLoRAAdapterRequest(BaseModel):

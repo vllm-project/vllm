@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import load_file
@@ -34,6 +36,7 @@ from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager, WorkerLoRAManage
 from vllm.model_executor.layers.fused_moe import GateLinear
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.lora import DraftLoRA
 
 from .utils import create_peft_lora
 
@@ -1415,3 +1418,73 @@ def test_target_modules_match_packed_runtime_modules(
         ],
         vllm_config=default_vllm_config,
     )
+
+
+def _draft_lora(dummy_model, device, adapter_modules) -> DraftLoRA:
+    lora_config = LoRAConfig(max_lora_rank=8, max_loras=2, lora_dtype=DEFAULT_DTYPE)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(max_model_len=16), lora_config=lora_config
+    )
+    vllm_config.scheduler_config.max_num_seqs = 4
+    vllm_config.scheduler_config.max_num_batched_tokens = 16
+    vllm_config.speculative_config = MagicMock(
+        draft_model_config=vllm_config.model_config
+    )
+    dummy_model.embedding_modules = EMBEDDING_MODULES
+    return DraftLoRA(dummy_model, vllm_config, device, adapter_modules)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_draft_lora_follows_request_adapters(dist_init, dummy_model, device, tmp_path):
+    """A draft token row uses the draft adapter of its request's LoRA adapter;
+    requests without one draft with the base draft model."""
+    create_peft_lora(
+        dummy_model, save_dir=str(tmp_path), target_modules=["dense1"], rank=8
+    )
+    draft_lora = _draft_lora(dummy_model, device, ["dense1"])
+    assert set(draft_lora.lora_manager._adapter_manager.modules) == {
+        "dense1",
+        "layer1.dense1",
+    }
+
+    paired = LoRARequest("paired", 1, "/target", draft_lora_path=str(tmp_path))
+    target_only = LoRARequest("target_only", 2, "/target")
+    lora_requests = [paired, None, target_only]
+    for req_index, lora_request in enumerate(lora_requests):
+        draft_lora.add_request(
+            req_index,
+            SimpleNamespace(req_id=f"req{req_index}", lora_request=lora_request),
+        )
+    input_batch = SimpleNamespace(
+        req_ids=["req2", "req0", "req1"],
+        idx_mapping_np=np.array([2, 0, 1], dtype=np.int32),
+    )
+
+    num_active_loras = draft_lora.set_active_loras(
+        input_batch, num_reqs=3, num_tokens_per_req=2, dummy_run=False
+    )
+
+    assert num_active_loras == 2
+    assert draft_lora.list_loras() == {1}
+    punica_wrapper = draft_lora.lora_manager._adapter_manager.punica_wrapper_mapping[
+        DEFAULT_LANGUAGE_WRAPPER_KEY
+    ]
+    assert punica_wrapper.token_lora_indices.tolist() == [-1, -1, 0, 0, -1, -1]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_draft_lora_rejects_unsupported_modules(
+    dist_init, dummy_model, device, tmp_path
+):
+    """Draft adapters on modules outside the draft token path fail at load,
+    so they are never applied to only part of the draft computation."""
+    create_peft_lora(
+        dummy_model, save_dir=str(tmp_path), target_modules=["dense1", "dense2"], rank=8
+    )
+    draft_lora = _draft_lora(dummy_model, device, ["dense1"])
+
+    with pytest.raises(ValueError, match="cannot adapt.*dense2"):
+        draft_lora.add_lora(
+            LoRARequest("a", 1, "/target", draft_lora_path=str(tmp_path))
+        )
+    assert draft_lora.list_loras() == set()
