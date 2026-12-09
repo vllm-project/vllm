@@ -129,6 +129,38 @@ def build_flashinfer_kda_checkpoint_plan(
     )
 
 
+def compute_prefill_has_any_initial_state(
+    m: CommonAttentionMetadata,
+    num_decodes: int,
+    spec_sequence_masks_cpu: torch.Tensor | None,
+) -> bool | None:
+    """Return False iff all active prefill requests are guaranteed fresh on CPU.
+
+    Uses ``seq_lens_cpu_upper_bound - query_lens_cpu`` so async scheduling and
+    speculative decode never suffer false negatives or D2H synchronizations.
+    Returns ``None`` when CPU sequence length upper bounds are unavailable.
+    """
+    seq_lens_ub = m.seq_lens_cpu_upper_bound
+    if seq_lens_ub is None:
+        return None
+    query_lens_cpu = m.query_start_loc_cpu.diff()
+    prior_ub = seq_lens_ub[: query_lens_cpu.shape[0]] - query_lens_cpu
+    if spec_sequence_masks_cpu is not None:
+        mask = ~spec_sequence_masks_cpu
+        prefill_prior_ub = prior_ub[mask]
+        prefill_qlen = query_lens_cpu[mask]
+    elif num_decodes > 0:
+        prefill_prior_ub = prior_ub[num_decodes:]
+        prefill_qlen = query_lens_cpu[num_decodes:]
+    else:
+        prefill_prior_ub = prior_ub
+        prefill_qlen = query_lens_cpu
+    active = prefill_qlen > 0
+    if not bool(active.any().item()):
+        return False
+    return bool((prefill_prior_ub[active] > 0).any().item())
+
+
 class GDNAttentionBackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -197,6 +229,9 @@ class GDNAttentionMetadata:
     prefill_query_start_loc: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
+    # CPU-computed upper bound indicating whether any prefill request carries
+    # prior recurrent state (False => all fresh, enables zero-gather fast path).
+    prefill_has_any_initial_state: bool | None = None
     aiter_prefill_metadata: object | None = None
 
     # The following attributes are for triton implementation of causal_conv1d
@@ -677,6 +712,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     query_start_loc.device,
                 )
 
+        prefill_has_any_initial_state: bool | None = None
         if num_prefills > 0:
             context_lens_tensor = m.compute_num_computed_tokens()
             has_initial_state = context_lens_tensor > 0
@@ -697,6 +733,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_has_initial_state = has_initial_state[num_decodes:]
             else:
                 prefill_has_initial_state = has_initial_state
+            prefill_has_any_initial_state = (
+                compute_prefill_has_any_initial_state(
+                    m, num_decodes, spec_sequence_masks_cpu
+                )
+            )
         else:
             has_initial_state = None
 
@@ -855,6 +896,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,
+            prefill_has_any_initial_state=prefill_has_any_initial_state,
             aiter_prefill_metadata=aiter_prefill_metadata,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,

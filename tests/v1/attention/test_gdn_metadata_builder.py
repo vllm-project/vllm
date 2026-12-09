@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
     build_flashinfer_kda_checkpoint_plan,
+    compute_prefill_has_any_initial_state,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
@@ -843,3 +844,59 @@ def test_flashinfer_kda_prefill_warmup_keys():
         Key(-5.0, torch.bfloat16, False, False),
         Key(-5.0, torch.bfloat16, False, True),
     ]
+
+
+def test_compute_prefill_has_any_initial_state_cpu_upper_bound():
+    from types import SimpleNamespace
+
+    # 1. All fresh prefills (seq_len_ub == query_len).
+    m_fresh = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 512, 1024], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([512, 512], dtype=torch.int32),
+    )
+    assert compute_prefill_has_any_initial_state(m_fresh, 0, None) is False
+
+    # 2. Resumed chunked prefill with prior context.
+    m_chunk = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 512, 1024], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([512, 1024], dtype=torch.int32),
+    )
+    assert compute_prefill_has_any_initial_state(m_chunk, 0, None) is True
+
+    # 3. Mixed decodes (prior state) + fresh prefills -> prefills are fresh.
+    m_mixed = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 1, 2, 514, 1026], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor(
+            [100, 200, 512, 512], dtype=torch.int32
+        ),
+    )
+    assert compute_prefill_has_any_initial_state(m_mixed, 2, None) is False
+
+    # 4. Mixed spec-decodes + fresh prefill + trailing zero-len pad.
+    m_spec_fresh = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 4, 516, 516], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([128, 512, 99], dtype=torch.int32),
+    )
+    spec_mask = torch.tensor([True, False, False], dtype=torch.bool)
+    assert (
+        compute_prefill_has_any_initial_state(m_spec_fresh, 0, spec_mask)
+        is False
+    )
+
+    # 5. Mixed spec-decodes + resumed chunked prefill.
+    m_spec_resumed = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 4, 516], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([128, 1024], dtype=torch.int32),
+    )
+    spec_mask_2 = torch.tensor([True, False], dtype=torch.bool)
+    assert (
+        compute_prefill_has_any_initial_state(m_spec_resumed, 0, spec_mask_2)
+        is True
+    )
+
+    # 6. Missing CPU upper bound falls back conservatively to None.
+    m_none = SimpleNamespace(
+        query_start_loc_cpu=torch.tensor([0, 512], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=None,
+    )
+    assert compute_prefill_has_any_initial_state(m_none, 0, None) is None
