@@ -71,7 +71,7 @@ BACKENDS: list[str] = sorted(
 # Backends whose prefill and decode compute the same bits.
 DECODE_MATCHES_PREFILL_BACKENDS: list[str] = (
     ["TRITON_ATTN"]
-    if current_platform.is_rocm()
+    if current_platform.is_rocm() or current_platform.is_xpu()
     else [b for b in ("FLASH_ATTN", "FLASHINFER") if b in BACKENDS] or ["FLASH_ATTN"]
 )
 

@@ -23,6 +23,7 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
 
@@ -101,8 +102,6 @@ def _build_serving_chat(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_chat = OpenAIServingChat(
@@ -111,8 +110,6 @@ def _build_serving_chat(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     async def _fake_preprocess_chat(*args, **kwargs):
@@ -215,8 +212,6 @@ def _build_serving_render(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)
@@ -558,16 +553,25 @@ def test_json_schema_response_format_missing_schema():
         )
 
 
+@pytest.fixture
+def mm_policy_renderer():
+    renderer = HfRenderer(
+        MockVllmConfig(MockModelConfig(), MockParallelConfig()), tokenizer=None
+    )
+    try:
+        yield renderer
+    finally:
+        renderer.shutdown()
+
+
 @pytest.mark.asyncio
-async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
-    model_config = MockModelConfig()
-    model_config.multimodal_config = MultiModalConfig()
+async def test_online_renderer_rejects_mm_processor_kwargs_by_default(
+    mm_policy_renderer,
+):
     online_renderer = OnlineRenderer(
-        model_config=model_config,
-        renderer=MagicMock(),
+        model_config=mm_policy_renderer.model_config,
+        renderer=mm_policy_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(
@@ -586,22 +590,15 @@ async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
 @pytest.mark.asyncio
-async def test_online_renderer_rejects_media_io_kwargs_by_default():
-    model_config = MockModelConfig()
-    model_config.multimodal_config = MultiModalConfig()
+async def test_online_renderer_rejects_media_io_kwargs_by_default(mm_policy_renderer):
     online_renderer = OnlineRenderer(
-        model_config=model_config,
-        renderer=MagicMock(),
+        model_config=mm_policy_renderer.model_config,
+        renderer=mm_policy_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(
@@ -617,19 +614,16 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
-def test_trust_request_mm_kwargs_opt_in_allows_overrides():
-    from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
-
-    validate_request_mm_kwargs(
+def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
+    mm_policy_renderer.set_mm_request_policy(
+        MultiModalRequestPolicy(trust_request_mm_kwargs=True)
+    )
+    mm_policy_renderer.validate_request_mm_kwargs(
         mm_processor_kwargs={"use_audio_in_video": True},
         media_io_kwargs={"video": {"num_frames": 4}},
-        trust_request_mm_kwargs=True,
     )
 
 

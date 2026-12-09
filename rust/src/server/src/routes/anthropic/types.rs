@@ -48,6 +48,10 @@ pub(in crate::routes) struct MessagesRequest {
 }
 
 impl MessagesRequest {
+    pub(in crate::routes) fn model(&self) -> &str {
+        &self.input.model
+    }
+
     pub(super) fn media_modalities(&self) -> impl Iterator<Item = MmModality> + '_ {
         self.input.messages.iter().filter_map(|message| {
             let InputMessage::User {
@@ -218,7 +222,7 @@ pub(super) struct ToolChoice {
     #[serde(flatten)]
     pub(super) kind: ToolChoiceKind,
     #[serde(default)]
-    pub(super) disable_parallel_tool_use: bool,
+    pub(super) disable_parallel_tool_use: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,13 +376,10 @@ pub(super) struct ErrorDetail {
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "Variant names match the wire values"
-)]
 pub(super) enum ErrorType {
     InvalidRequestError,
     NotFoundError,
+    RequestTooLarge,
     OverloadedError,
     ApiError,
 }

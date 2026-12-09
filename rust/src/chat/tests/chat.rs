@@ -12,8 +12,9 @@ use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _, ChatBackend, ChatEvent,
     ChatLlm, ChatMessage, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatRole,
     ChatTextBackend, ChatTool, ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor,
-    DynChatRenderer, FinishReason, GenerationPromptMode, NewChatOutputProcessorOptions,
-    ParserSelection, RenderedPrompt, ResolvedParsers, ResolvedToolContext, SamplingParams,
+    DynChatRenderer, FinishReason, GenerationPromptMode, ModelRegistry,
+    NewChatOutputProcessorOptions, ParserSelection, RenderedPrompt, ResolvedParsers,
+    ResolvedToolContext, SamplingParams, register_builtin_models,
 };
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
@@ -39,6 +40,13 @@ use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
 const SPECIAL_STOP_TOKEN_ID: u32 = 256;
 const UNKNOWN_DECODE_TOKEN_ID: u32 = 10_000;
+
+/// The registry with the model families built into `vllm-chat`.
+fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    registry
+}
 
 fn request_output(
     request_id: &str,
@@ -247,6 +255,7 @@ fn resolve_parsers(
         Arc::clone(tokenizer),
         &tool_call_parser,
         &reasoning_parser,
+        &builtin_registry(),
     )
     .unwrap()
 }

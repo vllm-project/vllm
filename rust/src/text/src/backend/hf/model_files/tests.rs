@@ -14,9 +14,10 @@ use expect_test::expect;
 use serde_json::json;
 use tempfile::tempdir;
 use thiserror_ext::AsReport as _;
-use vllm_tokenizer::{TiktokenTokenizer, Tokenizer};
+use vllm_tokenizer::{TiktokenOptions, TiktokenTokenizer, Tokenizer};
 
 use super::{HfToken, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource};
+use crate::backend::hf::load_model_config;
 
 fn source(id: impl AsRef<std::ffi::OsStr>, revision: Option<&str>) -> ModelSource {
     ModelSource {
@@ -884,9 +885,15 @@ async fn tiktoken_real_kimi_k25_tokenizer_files_load_and_handle_special_tokens()
         other => panic!("expected tiktoken tokenizer source, got {other:?}"),
     };
 
+    let model_config = load_model_config(files.config_path.as_deref()).unwrap();
+    let options = TiktokenOptions {
+        model_type: model_config.model_type(),
+        vocab_size: Some(model_config.vocab_size().unwrap()),
+    };
     for backend in [
-        TiktokenTokenizer::new_riptoken(&tokenizer_path).expect("load riptoken backend"),
-        TiktokenTokenizer::new_tiktoken_rs(&tokenizer_path).expect("load tiktoken-rs backend"),
+        TiktokenTokenizer::new_riptoken(&tokenizer_path, options).expect("load riptoken backend"),
+        TiktokenTokenizer::new_tiktoken_rs(&tokenizer_path, options)
+            .expect("load tiktoken-rs backend"),
     ] {
         let think_id = backend.token_to_id("<think>").expect("resolve <think>");
         let end_think_id = backend.token_to_id("</think>").expect("resolve </think>");
