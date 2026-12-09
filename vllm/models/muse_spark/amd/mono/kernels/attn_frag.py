@@ -55,11 +55,11 @@ read back transposed. The reference max of a row moves only when the row's max p
 more than RESCALE_LOG2 (one wave-uniform branch a unit), so acc / l are rarely rescaled. The 8
 waves merge in LDS in a fixed order.
 
-Merge: item = (group, row) -> one output row of 64 d. NR = 1: CTA 2i merges item i with 512
-threads (32 segment lanes x 16 d-quads); NR >= 2: NR / 2 items a CTA. Poll the group's flags,
-load the partials, merge (max trick; a split without keys for the row has m = -inf) per
-thread, over lanes and over waves, out = o / l -> bf16
--> attn_o and the same rows as tagged pairs (P_AO), which the consumer (K3 stage O, HA ng)
+Merge: item = (group, row) -> one output row of 64 d. NR = 1: CTA 2i (merge_top: CTA
+BLOCKS - NI + i) merges item i with 512 threads (32 segment lanes x 16 d-quads); NR >= 2:
+NR / 2 items a CTA. Poll the group's flags, load the partials, merge (max trick; a split
+without keys for the row has m = -inf) per thread, over lanes and over waves, out = o / l ->
+bf16 -> attn_o and the same rows as tagged pairs (P_AO), which the consumer (K3 stage O, HA ng)
 polls directly.
 
 Descriptor (int64 words, device memory; vllm_desc): 0 q, 1 the KV cache base, 2 its block stride
@@ -145,7 +145,15 @@ def default_cpg(NR, swa):
 
 
 def make(
-    NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None, kv_fp8=False, if_flag=True
+    NR,
+    swa,
+    maxk=VLLM_MAX_KEYS,
+    nq=NQ,
+    qcm=0,
+    kvcm=None,
+    kv_fp8=False,
+    if_flag=True,
+    merge_top=False,
 ):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention; kv_fp8 = an e4m3
     cache. It stages enough page ids a CTA for maxk keys a request (PGN); maxk = the most keys a
@@ -154,7 +162,9 @@ def make(
     qcm / kvcm: the q / K / V load cache policies (a launch that wrote q and the KV itself reads
     them at device scope). if_flag=False: no P_IF flag a merged row (and no store drain ahead of
     it), for a consumer that polls the P_AO pairs only. `hooks["pre_merge"]` = (fn, *args), set
-    while the consumer traces, runs at the merge's entry; its result goes to `hooks["early"]`."""
+    while the consumer traces, runs at the merge's entry; its result goes to `hooks["early"]`.
+    merge_top: with fewer output rows than CTAs, the merge items sit on the last CTAs (one
+    item a CTA) when those are clear of the split CTAs, so no CTA both splits and merges."""
     assert swa or (nq == NQ and qcm == 0), (
         "full attention: nq / qcm are SWA-only options"
     )
@@ -175,6 +185,8 @@ def make(
     else:
         IPC = 1
         STR = BLOCKS // NI
+    # merge items on CTAs BLOCKS - NI .. (one a CTA) instead of every STR-th CTA
+    MTOP = merge_top and STR > 1 and G * CPG <= BLOCKS - NI
     TPI = THREADS // IPC
     WPI = TPI // 64
     SL = TPI // 16
@@ -1058,7 +1070,10 @@ def make(
 
     @traced
     def merge(d, tag, health, tid, bid, lane, wave, L):
-        if const_expr(STR > 1):
+        if const_expr(MTOP):
+            has = bid >= BLOCKS - NI
+            item = bid - (BLOCKS - NI)
+        elif const_expr(STR > 1):
             has = (bid % STR) == 0
             item = bid // STR
         else:
@@ -1193,6 +1208,7 @@ def make(
         + (f"_q{nq}_qc{qcm}" if (nq, qcm) != (NQ, 0) else "")
         + ("_kv8" if kv_fp8 else "")
         + ("" if if_flag else "_noif")
+        + ("_mt" if MTOP else "")
         + (f"_pc{NCH}" if (not swa and NCH > 1) else "")
         + f"_{_SRC_HASH}",
     )
