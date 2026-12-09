@@ -802,10 +802,6 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
 
 !!! note
-    For `Mistral3ForConditionalGeneration`, use `--enable-lora --enable-tower-connector-lora`
-    to apply LoRA adapters to the vision tower, patch merger, and projector.
-
-!!! note
     To use `allenai/MolmoWeb-4B` or `allenai/MolmoWeb-8B`, serve the checkpoint
     with the Molmo2 architecture and disable multimodal-prefix attention:
     `--hf-overrides '{"architectures": ["Molmo2ForConditionalGeneration"], "is_mm_prefix_lm": false}'`.
