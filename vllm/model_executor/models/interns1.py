@@ -24,6 +24,7 @@ from transformers.models.internvl.video_processing_internvl import (
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.interns1_vit import InternS1VisionModel
 from vllm.model_executor.models.module_mapping import MultiModelKeys
@@ -545,6 +546,8 @@ class InternS1MultiModalProcessor(BaseMultiModalProcessor[InternS1ProcessingInfo
 class InternS1ForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA
 ):
+    supports_mm_device_do_normalize = True
+
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -587,6 +590,7 @@ class InternS1ForConditionalGeneration(
             self.vision_tower = self._init_vision_model(
                 config,
                 quant_config=quant_config,
+                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
             self.multi_modal_projector = self._init_mlp1(config)
@@ -610,12 +614,14 @@ class InternS1ForConditionalGeneration(
         config: PreTrainedConfig,
         quant_config: QuantizationConfig | None,
         *,
+        input_norm: nn.Module | None = None,
         prefix: str,
     ):
         num_hidden_layers = config.vision_config.num_hidden_layers
         return InternS1VisionModel(
             config.vision_config,
             quant_config=quant_config,
+            input_norm=input_norm,
             num_hidden_layers_override=num_hidden_layers,
             prefix=prefix,
         )
