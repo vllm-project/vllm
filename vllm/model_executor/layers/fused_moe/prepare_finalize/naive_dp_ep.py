@@ -225,9 +225,10 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         scales: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> mk.PrepareResultType | None:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]] | None:
         """Gather the MXFP4 dispatch's values, scales, topk ids and topk
-        weights as one packed buffer (one all-gather instead of four); None
+        weights as one packed buffer (one all-gather instead of four), returned
+        like the EP group's dispatch with the scales as its extra tensor; None
         when it does not apply and the four tensors go separately."""
         from vllm._aiter_ops import rocm_aiter_ops
         from vllm.model_executor.layers.fused_moe.prepare_finalize import (
@@ -245,15 +246,14 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         buffer = pack.pack_mxfp4_dispatch(
             values, scales, topk_weights, topk_ids, layout
         )
-        with self._comm_region():
-            # Gathered as a BF16 view, which the all-gather backends take.
-            gathered = manager.dispatch_packed(
-                buffer.view(torch.bfloat16), self.is_sequence_parallel
-            )
+        # Gathered as a BF16 view, which the all-gather backends take.
+        gathered = manager.dispatch_packed(
+            buffer.view(torch.bfloat16), self.is_sequence_parallel
+        )
         a1q, a1q_scale, topk_weights, topk_ids = pack.unpack_mxfp4_dispatch(
             gathered, layout, values.dtype, scales.dtype
         )
-        return a1q, a1q_scale, None, topk_ids, topk_weights
+        return a1q, topk_weights, topk_ids, [a1q_scale]
 
     def prepare(
         self,
@@ -289,11 +289,6 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             # from the gathered rows. The packed values and the scales are
             # gathered as BF16 views, which the all-gather backends take.
             a1q, a1q_scale_orig = quantize_mxfp4_for_dispatch(a1)
-            packed = self._dispatch_packed_mxfp4(
-                a1q, a1q_scale_orig, topk_weights, topk_ids
-            )
-            if packed is not None:
-                return packed
             mxfp4_dtypes = (a1q.dtype, a1q_scale_orig.dtype)
             a1q = a1q.view(torch.bfloat16)
             scales: list[torch.Tensor] | None = [a1q_scale_orig.view(torch.bfloat16)]
@@ -325,12 +320,27 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             extra_tensors.append(local_token_lora_mapping)
 
         with self._comm_region():
-            res = get_ep_group().dispatch(
-                a1q,
-                topk_weights,
-                topk_ids,
-                is_sequence_parallel=self.is_sequence_parallel,
-                extra_tensors=extra_tensors,
+            packed = None
+            if mxfp4_dtypes is not None:
+                # One packed gather when it applies; the result then goes
+                # through the same steps below as the separate gathers.
+                assert scales is not None
+                packed = self._dispatch_packed_mxfp4(
+                    a1q.view(mxfp4_dtypes[0]),
+                    scales[0].view(mxfp4_dtypes[1]),
+                    topk_weights,
+                    topk_ids,
+                )
+            res = (
+                packed
+                if packed is not None
+                else get_ep_group().dispatch(
+                    a1q,
+                    topk_weights,
+                    topk_ids,
+                    is_sequence_parallel=self.is_sequence_parallel,
+                    extra_tensors=extra_tensors,
+                )
             )
 
         if extra_tensors is None:

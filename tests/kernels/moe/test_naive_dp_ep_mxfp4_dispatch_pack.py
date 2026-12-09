@@ -180,6 +180,31 @@ def test_packed_prepare_matches_unpacked():
         assert torch.equal(packed[i].view(torch.uint8), unpacked[i].view(torch.uint8))
 
 
+def test_packed_prepare_returns_through_the_common_tail():
+    """The packed gather's result goes through the same steps after the gather
+    as the separate gathers', so whatever prepare() does there (such as
+    localizing fused shared expert ids) applies to both."""
+    m, t = 3, 9
+    gathered = (
+        torch.zeros(m * 4, HIDDEN // 2, dtype=torch.uint8),
+        torch.rand(m * 4, t),
+        torch.zeros(m * 4, t, dtype=torch.int32),
+        [torch.zeros(m * 4, HIDDEN // 32, dtype=torch.uint8)],
+    )
+    with patch.object(
+        naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular,
+        "_dispatch_packed_mxfp4",
+        return_value=gathered,
+    ):
+        result, ep_group, _ = _prepare(packed=True)
+    ep_group.dispatch.assert_not_called()
+    # Viewed back to the MXFP4 dtypes after the gather, like the separate
+    # gathers' BF16 views.
+    assert result[0].dtype == torch.float4_e2m1fn_x2
+    assert result[1].dtype == torch.float8_e8m0fnu
+    assert result[3] is gathered[2] and result[4] is gathered[1]
+
+
 def test_packed_prepare_needs_ag_rs_manager():
     _, ep_group, manager = _prepare(packed=True, manager_ok=False)
     ep_group.dispatch.assert_called_once()
