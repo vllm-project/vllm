@@ -6082,6 +6082,17 @@ where
     (status, choices)
 }
 
+/// An OpenAI request body for `endpoint`: `fields` plus a `hi` prompt, as a
+/// user message on chat completions.
+fn openai_request_body(endpoint: &str, mut fields: serde_json::Value) -> serde_json::Value {
+    if endpoint == "/v1/chat/completions" {
+        fields["messages"] = json!([{"role": "user", "content": "hi"}]);
+    } else {
+        fields["prompt"] = json!("hi");
+    }
+    fields
+}
+
 /// Engine output of `token_ids` with one `[0.5, 0.5]` score row per token.
 fn scored_output(
     request_id: &str,
@@ -6103,21 +6114,16 @@ async fn activation_scores_request(
     stream: bool,
     return_token_ids: bool,
 ) -> (StatusCode, Vec<serde_json::Value>) {
-    let mut body = json!({
+    let body = json!({
         "max_tokens": 8,
         "stop": ["!"],
         "stream": stream,
         "return_token_ids": return_token_ids,
         "return_activation_scores": true,
     });
-    if endpoint == "/v1/chat/completions" {
-        body["messages"] = json!([{"role": "user", "content": "hi"}]);
-    } else {
-        body["prompt"] = json!("hi");
-    }
     openai_choices_from_engine_script(
         endpoint,
-        body,
+        openai_request_body(endpoint, body),
         activation_monitor_ready_response(),
         FakeChatBackend::new(),
         |dealer, push| {
@@ -6170,15 +6176,10 @@ async fn openai_omits_activation_fields_when_absent() {
         ("/v1/chat/completions", false),
         ("/v1/chat/completions", true),
     ] {
-        let mut body = json!({"max_tokens": 4, "stream": stream});
-        if endpoint == "/v1/chat/completions" {
-            body["messages"] = json!([{"role": "user", "content": "hi"}]);
-        } else {
-            body["prompt"] = json!("hi");
-        }
+        let body = json!({"max_tokens": 4, "stream": stream});
         let (status, choices) = openai_choices_from_engine_script(
             endpoint,
-            body,
+            openai_request_body(endpoint, body),
             default_ready_response(),
             FakeChatBackend::new(),
             |dealer, push| {
@@ -6251,9 +6252,9 @@ async fn openai_returns_activation_scores_cut_at_stop_string() {
     }
 }
 
-/// Without token IDs or logprobs, streamed chat chunks still carry each
-/// update's score rows on the same choice as its content, framed exactly as
-/// when token IDs are requested.
+/// Streamed chat chunks carry each update's score rows on the same choice as
+/// its content and token IDs. Without token IDs or logprobs, the chunks are
+/// framed the same, minus the IDs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn openai_chat_stream_attaches_activation_scores_to_content() {
@@ -6261,26 +6262,27 @@ async fn openai_chat_stream_attaches_activation_scores_to_content() {
     let (_, with_ids) = activation_scores_request(endpoint, true, true).await;
     let (status, without_ids) = activation_scores_request(endpoint, true, false).await;
     assert_eq!(status, StatusCode::OK);
-    let frames = |choices: &[serde_json::Value]| {
+    let without_token_ids = |choices: &[serde_json::Value]| {
         choices
             .iter()
             .map(|choice| {
-                (
-                    choice["delta"]["content"].clone(),
-                    choice["activation_scores"].clone(),
-                )
+                let mut choice = choice.clone();
+                choice.as_object_mut().unwrap().remove("token_ids");
+                choice
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(frames(&without_ids), frames(&with_ids));
-    for choice in &without_ids {
-        if choice["delta"]["content"].is_string() {
-            assert!(
-                choice["activation_scores"].is_array(),
-                "content without its scores: {without_ids:?}"
-            );
-        }
-    }
+    assert_eq!(
+        without_token_ids(&without_ids),
+        without_token_ids(&with_ids)
+    );
+    let frames: Vec<String> = with_ids.iter().map(ToString::to_string).collect();
+    expect_test::expect![[r#"
+        {"index":0,"delta":{"role":"assistant"},"finish_reason":null}
+        {"index":0,"delta":{"content":"h"},"finish_reason":null,"token_ids":[104],"activation_scores":[[0.25,0.3]]}
+        {"index":0,"delta":{"content":"i"},"finish_reason":null,"token_ids":[105],"activation_scores":[[-1.5,2.0]]}
+        {"index":0,"delta":{},"finish_reason":null,"token_ids":[33],"activation_scores":[[0.5,0.75]]}
+        {"index":0,"delta":{},"finish_reason":"stop","stop_reason":"!"}"#]].assert_eq(&frames.join("\n"));
 }
 
 /// An output whose tokens lack score rows (too few rows, or none at all) fails
@@ -6293,20 +6295,15 @@ async fn openai_fails_request_with_missing_activation_score_rows() {
         for endpoint in ["/v1/completions", "/v1/chat/completions"] {
             for stream in [false, true] {
                 let case = format!("{endpoint} stream={stream} rows={row_count:?}");
-                let mut body = json!({
+                let body = json!({
                     "max_tokens": 8,
                     "stream": stream,
                     "return_token_ids": true,
                     "return_activation_scores": true,
                 });
-                if endpoint == "/v1/chat/completions" {
-                    body["messages"] = json!([{"role": "user", "content": "hi"}]);
-                } else {
-                    body["prompt"] = json!("hi");
-                }
                 let (status, text) = openai_response_from_engine_script(
                     endpoint,
-                    body,
+                    openai_request_body(endpoint, body),
                     activation_monitor_ready_response(),
                     FakeChatBackend::new(),
                     move |dealer, push| {
@@ -6377,13 +6374,9 @@ async fn openai_rejects_activation_scores_without_monitor() {
     let (mut app, engine_task) = test_app().await;
     for endpoint in ["/v1/completions", "/v1/chat/completions"] {
         for stream in [false, true] {
-            let mut body = json!({"stream": stream, "return_activation_scores": true});
-            if endpoint == "/v1/chat/completions" {
-                body["messages"] = json!([{"role": "user", "content": "hi"}]);
-            } else {
-                body["prompt"] = json!("hi");
-            }
-            let (status, json) = post_json(&mut app, endpoint, body).await;
+            let body = json!({"stream": stream, "return_activation_scores": true});
+            let (status, json) =
+                post_json(&mut app, endpoint, openai_request_body(endpoint, body)).await;
             let case = format!("{endpoint} stream={stream}: {json}");
             assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
             assert_eq!(json["error"]["param"], "return_activation_scores", "{case}");
