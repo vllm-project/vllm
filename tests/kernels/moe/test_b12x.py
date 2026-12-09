@@ -1083,9 +1083,12 @@ def _make_b12x_moe_case(
     activation: MoEActivation = MoEActivation.SILU,
     tokens: int = 16,
     seed: int = 19,
+    num_experts: int = 4,
+    hidden_size: int = 512,
+    intermediate_size: int = 128,
+    topk: int = 2,
 ) -> _B12xMoeCase:
     set_random_seed(seed)
-    num_experts, hidden_size, intermediate_size = 4, 512, 128
     dtype = torch.bfloat16
     hidden_states = torch.randn((tokens, hidden_size), device="cuda", dtype=dtype) / 10
     w1_rows = 2 * intermediate_size if activation.is_gated else intermediate_size
@@ -1197,6 +1200,7 @@ def _make_b12x_moe_case(
         quant_config=quant_config,
         activation=activation,
         activation_dtype=activation_dtype,
+        topk=topk,
     )
 
 
@@ -1283,6 +1287,157 @@ def test_b12x_moe_matches_torch(
         dim=0,
     )
     assert cosine > 0.99
+
+
+@pytest.mark.skipif(
+    not _has_b12x_moe() or not hasattr(torch.ops._moe_C, "nvfp4_moe_w4a16"),
+    reason="requires b12x MoE and nvfp4_moe_w4a16 on SM12x",
+)
+@pytest.mark.parametrize("tokens", [1, 3, 8, 9, 16])
+@pytest.mark.parametrize("hidden_size,intermediate_size", [(2048, 512), (4096, 768)])
+@torch.inference_mode()
+def test_b12x_nvfp4_small_batch_matches_torch(
+    tokens: int,
+    hidden_size: int,
+    intermediate_size: int,
+    workspace_init,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Up to 16 tokens of NVFP4 W4A4 layers run on ops.nvfp4_moe_w4a16 with
+    bfloat16 activations, on the weights b12x runs on; 17 tokens run on b12x.
+    Both orders of the two paths on one layer match torch."""
+    calls = []
+    small_batch_op = ops.nvfp4_moe_w4a16
+
+    def spy(*args, **kwargs):
+        calls.append(args[1].shape[0])
+        small_batch_op(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "nvfp4_moe_w4a16", spy)
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        case = _make_b12x_moe_case(
+            "nvfp4",
+            "nvfp4",
+            tokens=17,
+            num_experts=32,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            topk=8,
+        )
+        kernel = _make_b12x_moe_kernel(
+            case.hidden_states,
+            case.w1,
+            case.w2,
+            case.topk,
+            case.activation,
+            case.quant_config,
+        )
+        topk_weights, topk_ids, _ = fused_topk(
+            case.hidden_states, case.score, case.topk, renormalize=False
+        )
+
+        def run(n: int) -> torch.Tensor:
+            return kernel.apply(
+                hidden_states=case.hidden_states[:n],
+                w1=case.w1,
+                w2=case.w2,
+                topk_weights=topk_weights[:n],
+                topk_ids=topk_ids[:n],
+                activation=case.activation,
+                global_num_experts=case.w1.shape[0],
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+
+        small = run(tokens)
+        large = run(17)
+        small_again = run(tokens)
+        reference = torch_moe(
+            case.hidden_states,
+            case.w1_ref,
+            case.w2_ref,
+            case.score,
+            case.topk,
+            activation=case.activation,
+        )
+        large_reference = _nvfp4_activation_reference(
+            case.hidden_states,
+            case.w1_ref,
+            case.w2_ref,
+            topk_weights,
+            topk_ids,
+            case.quant_config.a1_gscale,
+            case.quant_config.a2_gscale,
+        )
+
+    assert calls == [tokens, tokens]
+    for output in (small, small_again):
+        # Outputs are ~0.1, so bound the relative error too (swapped gate and
+        # up halves give ~0.35).
+        expected = reference[:tokens].float()
+        assert (output.float() - expected).norm() / expected.norm() < 2e-2
+        torch.testing.assert_close(output, reference[:tokens], atol=2e-2, rtol=2e-2)
+    # b12x quantizes activations to NVFP4 (tolerance of test_b12x_moe_matches_torch).
+    torch.testing.assert_close(large, large_reference, atol=2e-1, rtol=2e-1)
+
+
+@pytest.mark.skipif(
+    not _has_b12x_moe() or not hasattr(torch.ops._moe_C, "nvfp4_moe_w4a16"),
+    reason="requires b12x MoE and nvfp4_moe_w4a16 on SM12x",
+)
+@pytest.mark.parametrize("tokens", [4, 16])
+@torch.inference_mode()
+def test_b12x_nvfp4_small_batch_skips_unrouted_slots(
+    tokens: int, workspace_init
+) -> None:
+    """Slots with expert id -1 (e.g. padded tokens) contribute nothing."""
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        case = _make_b12x_moe_case(
+            "nvfp4",
+            "nvfp4",
+            tokens=tokens,
+            num_experts=32,
+            hidden_size=2048,
+            intermediate_size=512,
+            topk=8,
+        )
+        kernel = _make_b12x_moe_kernel(
+            case.hidden_states,
+            case.w1,
+            case.w2,
+            case.topk,
+            case.activation,
+            case.quant_config,
+        )
+        topk_weights, topk_ids, _ = fused_topk(
+            case.hidden_states, case.score, case.topk, renormalize=False
+        )
+        unrouted = torch.zeros_like(topk_ids, dtype=torch.bool)
+        unrouted[0] = True
+        unrouted[1:, 5:] = True
+
+        def run(ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+            return kernel.apply(
+                hidden_states=case.hidden_states,
+                w1=case.w1,
+                w2=case.w2,
+                topk_weights=weights,
+                topk_ids=ids,
+                activation=case.activation,
+                global_num_experts=case.w1.shape[0],
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+
+        output = run(topk_ids.masked_fill(unrouted, -1), topk_weights)
+        reference = run(topk_ids, topk_weights.masked_fill(unrouted, 0.0))
+
+    assert torch.all(output[0] == 0)
+    torch.testing.assert_close(output, reference, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not _has_b12x_moe(), reason="requires b12x MoE on SM120")

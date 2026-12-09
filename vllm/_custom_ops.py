@@ -2370,6 +2370,61 @@ def lut_b_moe_gemm(
     )
 
 
+# (hidden_size, intermediate_size) pairs nvfp4_moe_w4a16 is built for (top_k 8).
+NVFP4_MOE_W4A16_SHAPES = frozenset(
+    (h, i) for h in (2048, 4096) for i in (256, 512, 768, 1024, 1536, 2048)
+)
+NVFP4_MOE_W4A16_MAX_TOKENS = 16
+
+
+def nvfp4_moe_w4a16_supported(
+    hidden_size: int, intermediate_size: int, top_k: int
+) -> bool:
+    return (
+        current_platform.is_cuda()
+        and hasattr(torch.ops._moe_C, "nvfp4_moe_w4a16")
+        and top_k == 8
+        and (hidden_size, intermediate_size) in NVFP4_MOE_W4A16_SHAPES
+    )
+
+
+def nvfp4_moe_w4a16(
+    out: torch.Tensor,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_alpha: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_alpha: torch.Tensor,
+    workspace: torch.Tensor,
+) -> None:
+    """Routed experts of up to 16 tokens with NVFP4 weights, BF16 activations.
+
+    `out[t] = sum_j topk_weights[t, j] * (silu(g) * u) @ W2[e].T` with
+    `e = topk_ids[t, j]` (skipped when -1) and `u`, `g` the up and gate halves
+    of `hidden_states[t] @ W13[e].T`, in that order (b12x's kernel order).
+    Weights are packed E2M1 with swizzled E4M3 block
+    scales and a float32 global scale per expert (`w13_alpha`, `w2_alpha`).
+    `workspace` holds `M * top_k * (I + H)` bfloat16 values.
+    """
+    torch.ops._moe_C.nvfp4_moe_w4a16(
+        out,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        w13,
+        w13_scale,
+        w13_alpha,
+        w2,
+        w2_scale,
+        w2_alpha,
+        workspace,
+    )
+
+
 def fp32_router_gemm(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,

@@ -8,6 +8,7 @@ from typing import Any
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import _custom_ops as ops
 from vllm import envs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -16,6 +17,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
+)
+from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+    swap_w13_to_w31,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -126,6 +130,15 @@ def _run_b12x_moe_plan(
 def _is_current_stream_capturing() -> bool:
     is_capturing = getattr(torch.cuda, "is_current_stream_capturing", None)
     return bool(is_capturing is not None and is_capturing())
+
+
+def _swap_w13_halves_(w13: torch.Tensor, w13_scale: torch.Tensor) -> None:
+    """Swaps the two FC1 halves of every expert in place, a few experts at a
+    time: the packed weights and their swizzled block scales [E, 2I, K/16]
+    (whole 128-row blocks, as I % 128 == 0)."""
+    for tensor in (w13, w13_scale):
+        for e in range(0, tensor.shape[0], 16):
+            tensor[e : e + 16] = swap_w13_to_w31(tensor[e : e + 16])
 
 
 def _normalize_topk_ids(topk_ids: torch.Tensor) -> torch.Tensor:
@@ -282,6 +295,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         self._unit_scales: dict[torch.device, torch.Tensor] = {}
         self._plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
         self._apply_router_weight_on_input = False
+        # Whether up to NVFP4_MOE_W4A16_MAX_TOKENS tokens run on
+        # ops.nvfp4_moe_w4a16 (set when the weights are prepared).
+        self._small_batch = False
 
     def _unit_scale(self, device: torch.device, num_experts: int) -> torch.Tensor:
         scale = self._unit_scales.get(device)
@@ -508,6 +524,12 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             )
         self._source_parameters_released = False
         self._refresh_quant_config(layer)
+        self._small_batch = self._supports_small_batch(layer)
+        if self._small_batch:
+            # Both kernels read FC1 in b12x's kernel order ([up; gate]): store it
+            # so now instead of letting b12x flip it in place at its first call.
+            _swap_w13_halves_(layer.w13_weight, layer.w13_weight_scale)
+            self._w13_layout = "w13"
         prepared = self._prepare_experts(
             w1=layer.w13_weight,
             w2=layer.w2_weight,
@@ -518,7 +540,29 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         discards_weights = prepared.plan.discards_source_parameters
         if discards_weights or self._csf_scales:
             self._release_source_parameters(layer, weights=discards_weights)
+        self._small_batch = self._small_batch and not discards_weights
         layer.b12x_warmup_provider = self
+
+    def _supports_small_batch(self, layer: torch.nn.Module) -> bool:
+        """Whether small batches can run on ops.nvfp4_moe_w4a16, which reads
+        the NVFP4 W4A4 weights b12x keeps in place: uncompressed scales, SiLU
+        without a clamp, bfloat16 activations, on SM12x."""
+        return (
+            self._quant_mode == "nvfp4"
+            and not self._csf_scales
+            and current_platform.is_device_capability_family(120)
+            and self.moe_config.in_dtype == torch.bfloat16
+            and layer.activation == MoEActivation.SILU
+            and self._swiglu_params(MoEActivation.SILU)[0] is None
+            and ops.nvfp4_moe_w4a16_supported(
+                int(layer.w2_weight.shape[1]),
+                int(layer.w2_weight.shape[2]) * 2,
+                self.moe_config.experts_per_token,
+            )
+        )
+
+    def _use_small_batch(self, tokens: int) -> bool:
+        return self._small_batch and 0 < tokens <= ops.NVFP4_MOE_W4A16_MAX_TOKENS
 
     @staticmethod
     def is_supported_config(
@@ -846,7 +890,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        del N, global_num_experts, local_num_experts, expert_tokens_meta
+        del global_num_experts, local_num_experts, expert_tokens_meta
         plan = self._plan(
             tokens=M,
             topk=topk,
@@ -857,6 +901,10 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         scratch_elements = max(
             1, (_b12x_scratch_nbytes(plan) + itemsize - 1) // itemsize
         )
+        if self._use_small_batch(M):
+            # ops.nvfp4_moe_w4a16 keeps the activated gate_up output and the
+            # per-expert down output here (workspace13 aliases the output).
+            scratch_elements = max(scratch_elements, M * topk * (N // 2 + K))
         return (0,), (scratch_elements,), (M, K)
 
     def apply(
@@ -877,17 +925,32 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool | None,
     ) -> None:
-        del w1, w2, global_num_experts
-        del a1q_scale, a2_scale, workspace13, expert_tokens_meta
+        del global_num_experts, a1q_scale, a2_scale, workspace13
+        del expert_tokens_meta
         if expert_map is not None:
             raise ValueError("b12x TP MoE does not support expert maps")
         if bool(apply_router_weight_on_input) != self._apply_router_weight_on_input:
             raise ValueError(
                 "apply_router_weight_on_input does not match the prepared b12x MoE plan"
             )
-        prepared = self._prepared()
         topk_ids = _normalize_topk_ids(topk_ids)
         topk_weights = _normalize_topk_weights(topk_weights)
+        if self._use_small_batch(int(hidden_states.shape[0])):
+            ops.nvfp4_moe_w4a16(
+                output,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                w1,
+                self.w1_scale,
+                self.g1_alphas,
+                w2,
+                self.w2_scale,
+                self.g2_alphas,
+                workspace2,
+            )
+            return
+        prepared = self._prepared()
         plan = self._plan(
             tokens=int(hidden_states.shape[0]),
             topk=int(topk_ids.shape[1]),
