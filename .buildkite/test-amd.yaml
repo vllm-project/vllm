@@ -5386,12 +5386,12 @@ steps:
 
 #-------------------------------------------------------  mi355 · quantization  --------------------------------------------------------#
 
-- label: ":amd: (MI355) Quantization Shard %N"
+- label: ":amd: (MI355 DPX) Quantization Shard %N"
   timeout_in_minutes: 115
   parallelism: 4
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
-  agent_pool: mi355_1
+  agent_pool: mi355_dpx
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - csrc/
@@ -6326,6 +6326,8 @@ steps:
   - tests/models/test_deepseek_v4_aiter_mega_moe.py
   - tests/models/deepseek_v41/amd/
   - vllm/models/deepseek_v4/amd/
+  - vllm/distributed/eplb/initial_placement.py
+  - vllm/distributed/eplb/plans/
   - vllm/models/deepseek_v4/common/
   - vllm/models/deepseek_v41/amd/
   - vllm/model_executor/layers/fused_moe/
@@ -6342,6 +6344,7 @@ steps:
   - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
   - pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes_gpu.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
   dind: false
   working_dir: "/vllm-workspace/"
   agent_pool: mi355_1

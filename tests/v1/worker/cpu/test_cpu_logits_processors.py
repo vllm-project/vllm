@@ -48,14 +48,14 @@ def _make_req_states() -> tuple[CPURequestState, int]:
     return req_states, req_states.req_id_to_index["req"]
 
 
-def _context(req_idx: int, input_id: int = COMMITTED_OUTPUT[-1]) -> LogitsContext:
+def _context(req_idx: int, ids=(COMMITTED_OUTPUT[-1],), rows=None) -> LogitsContext:
     return LogitsContext(
-        expanded_idx_mapping=torch.tensor([req_idx], dtype=torch.int64),
+        expanded_idx_mapping=torch.tensor(rows or [req_idx] * len(ids)),
         idx_mapping=torch.tensor([req_idx], dtype=torch.int64),
         idx_mapping_np=np.array([req_idx], dtype=np.intp),
-        expanded_local_pos=torch.zeros(1, dtype=torch.int32),
-        input_ids=torch.tensor([input_id], dtype=torch.int32),
-        pos=torch.zeros(1, dtype=torch.int32),
+        expanded_local_pos=torch.arange(len(ids), dtype=torch.int32),
+        input_ids=torch.tensor(ids, dtype=torch.int32),
+        pos=torch.zeros(len(ids), dtype=torch.int32),
         seq_lens_upper_bound_np=np.ones(1, dtype=np.int64),
     )
 
@@ -198,6 +198,8 @@ def test_cpu_penalties_clear_reused_slot() -> None:
         ([[7, 8, 60]], {60}),
         ([[8, 8, 50]], set()),
         ([[70]], {70}),
+        ([[5, 7, 7, 8, 60]], set()),
+        ([[70], [8, 61], [7, 8, 62], [6, 8, 63]], {70, 61, 62}),
     ],
 )
 def test_cpu_bad_words_match_committed_output_prefix(
@@ -217,9 +219,26 @@ def test_cpu_bad_words_match_committed_output_prefix(
 def test_cpu_bad_words_clear_reused_slot() -> None:
     req_states, req_idx = _make_req_states()
     state = CPUBadWords(None, LogitsProcRequestState.from_request_state(req_states))
-    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=[[7, 8, 60]]))
+    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=[[8, 60]]))
+    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=[[7, 8, 61]]))
+    logits = state.apply(torch.zeros((1, VOCAB_SIZE)), _context(req_idx))
+    assert torch.isinf(logits).nonzero().tolist() == [[0, 61]]
     state.add_request(req_idx, SamplingParams())
 
     logits = torch.zeros((1, VOCAB_SIZE))
     state.apply(logits, _context(req_idx))
     assert not torch.isinf(logits).any()
+
+
+def test_cpu_bad_words_match_across_committed_and_expanded_rows() -> None:
+    req_states, req_idx = _make_req_states()
+    state = CPUBadWords(None, LogitsProcRequestState.from_request_state(req_states))
+    bad_words = [[8, 9, 10, 64], [7, 8, 65], [9, 66], [67]]
+    state.add_request(req_idx, SamplingParams(_bad_words_token_ids=bad_words))
+    ctx = _context(req_idx, (8, 9, 10, 0, 0), [req_idx] * 3 + [-1, req_idx - 1])
+
+    actual = state.apply(torch.zeros((5, VOCAB_SIZE)), ctx)
+    expected = torch.zeros_like(actual)
+    for row, token_ids in enumerate([[65, 67], [66, 67], [64, 67]]):
+        expected[row, token_ids] = -torch.inf
+    torch.testing.assert_close(actual, expected)
