@@ -184,7 +184,9 @@ class RetentionLeases:
         now = time.monotonic()
         self.sweep_expired(now)
         resident = [
-            (key, chunk) for key in keys if (chunk := self._policy.get(key)) is not None
+            (key, chunk)
+            for key in keys
+            if (chunk := self._policy.get(key)) is not None and not chunk.invalidated
         ]
         for lease_id, ttl_s in retains.items():
             self._grant(lease_id, resident, now + ttl_s)
