@@ -551,17 +551,9 @@ def test_candidate_model_decoder_layer_cls(monkeypatch, variant):
     assert type(model.layers[0]) is expected
 
 
-@pytest.mark.parametrize(
-    ("owns_embed", "owns_head", "legacy_head"),
-    [
-        (False, False, False),
-        (False, True, True),
-        (True, False, False),
-        (True, True, False),
-    ],
-)
-def test_dflash2_loads_local_checkpoint_and_shares_missing_vocab(
-    tmp_path, dist_init, monkeypatch, owns_embed, owns_head, legacy_head
+@pytest.mark.parametrize("owns_vocab", [False, True], ids=["shared", "bin-fallback"])
+def test_dflash2_allocates_only_checkpoint_vocab(
+    tmp_path, dist_init, monkeypatch, owns_vocab
 ):
     import json
 
@@ -573,6 +565,9 @@ def test_dflash2_loads_local_checkpoint_and_shares_missing_vocab(
         ParallelConfig,
         SpeculativeConfig,
         VllmConfig,
+    )
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
     )
     from vllm.model_executor.model_loader.utils import initialize_model
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
@@ -607,8 +602,6 @@ def test_dflash2_loads_local_checkpoint_and_shares_missing_vocab(
             "mask_token_id": 63,
         },
     }
-    if legacy_head:
-        draft_config["has_own_lm_head"] = True
     (draft_path / "config.json").write_text(json.dumps(draft_config))
 
     target_config = ModelConfig(
@@ -627,10 +620,8 @@ def test_dflash2_loads_local_checkpoint_and_shares_missing_vocab(
         device_config=DeviceConfig("cpu"),
         compilation_config=CompilationConfig(mode=0),
     )
-    with set_current_vllm_config(vllm_config), torch.no_grad():
+    with set_current_vllm_config(vllm_config):
         target = Qwen3ForCausalLM(vllm_config=vllm_config)
-        target.model.embed_tokens.weight.zero_()
-        target.lm_head.weight.zero_()
     template = initialize_model(
         vllm_config, model_config=spec.draft_model_config, prefix="template"
     )
@@ -640,38 +631,40 @@ def test_dflash2_loads_local_checkpoint_and_shares_missing_vocab(
         if key
         not in {"model.mask_embedding", "model.embed_tokens.weight", "lm_head.weight"}
     }
-    if owns_embed:
-        weights["embed_tokens.weight"] = torch.ones(64, 64)
-    if owns_head:
-        weights["lm_head.weight"] = torch.eye(64)
-    if owns_embed and not owns_head:
-        # The standard loader supports an index pointing at nested shards.
-        (draft_path / "tensors").mkdir()
-        filename = "tensors/draft.safetensors"
-        save_file(weights, draft_path / filename)
+    if owns_vocab:
+        # Stale index with no available shards. The loader uses the .bin instead.
         (draft_path / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": dict.fromkeys(weights, filename)})
+            json.dumps({"weight_map": dict.fromkeys(weights, "missing.safetensors")})
         )
+        weights["embed_tokens.weight"] = torch.ones(64, 64)
+        weights["lm_head.weight"] = torch.ones(64, 64)
+        torch.save(weights, draft_path / "pytorch_model.bin")
     else:
         save_file(weights, draft_path / "model.safetensors")
 
     if not torch.accelerator.is_available():
         # Some PyTorch releases raise when clearing the cache on CPU-only hosts.
         monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
-    draft = load_dflash_model(target, vllm_config)
+    target_vocab = (target.model.embed_tokens, target.lm_head)
+    allocated = []
 
-    assert (draft.model.embed_tokens is target.model.embed_tokens) is not owns_embed
-    assert (draft.lm_head is target.lm_head) is not owns_head
-    assert ("has_own_embed_tokens" in draft.config.dflash_config) is not owns_embed
-    assert ("has_own_lm_head" in draft.config.dflash_config) is not owns_head
-    assert "has_own_embed_tokens" not in spec.draft_model_config.hf_config.dflash_config
-    with set_current_vllm_config(vllm_config):
-        embeds = draft.model.embed_input_ids(torch.tensor([1]))
-        ids, scores = draft.compute_candidates(torch.eye(64)[1:2])
-    torch.testing.assert_close(embeds, torch.full((1, 64), float(owns_embed)))
-    assert scores[0, 0].item() == float(owns_head)
-    if owns_head:
-        assert ids[0, 0].item() == 1
+    def record_vocab(_module, name, child):
+        if isinstance(child, VocabParallelEmbedding) and child not in target_vocab:
+            allocated.append(name)
+
+    with torch.nn.modules.module.register_module_module_registration_hook(record_vocab):
+        draft = load_dflash_model(target, vllm_config)
+
+    if owns_vocab:
+        assert allocated == ["embed_tokens", "lm_head"]
+        torch.testing.assert_close(
+            draft.model.embed_tokens.weight, weights["embed_tokens.weight"]
+        )
+        torch.testing.assert_close(draft.lm_head.weight, weights["lm_head.weight"])
+    else:
+        assert allocated == []
+        assert draft.model.embed_tokens is target.model.embed_tokens
+        assert draft.lm_head is target.lm_head
 
 
 @pytest.mark.skip_global_cleanup
