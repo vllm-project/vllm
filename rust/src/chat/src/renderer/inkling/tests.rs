@@ -13,9 +13,10 @@ use crate::EffortValue;
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
 
 use super::{
-    AUDIO_END, CONTENT_AUDIO_INPUT, CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT,
-    CONTENT_THINKING, CONTENT_XML, END_MESSAGE, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM,
-    MESSAGE_TOOL, MESSAGE_USER,
+    AUDIO_END, AUDIO_SOFT_PLACEHOLDER, CONTENT_AUDIO_INPUT, CONTENT_IMAGE,
+    CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML, END_MESSAGE,
+    IMAGE_SOFT_PLACEHOLDER, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL,
+    MESSAGE_USER,
 };
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
@@ -59,6 +60,8 @@ impl Tokenizer for FixtureTokenizer {
             CONTENT_XML => Some(200024),
             "<|audio_end|>" => Some(200043),
             "<|content_invoke_tool_json|>" => Some(200049),
+            AUDIO_SOFT_PLACEHOLDER => Some(200053),
+            IMAGE_SOFT_PLACEHOLDER => Some(200054),
             _ => None,
         }
     }
@@ -78,6 +81,8 @@ impl Tokenizer for FixtureTokenizer {
             200024 => CONTENT_XML,
             200043 => "<|audio_end|>",
             200049 => "<|content_invoke_tool_json|>",
+            200053 => AUDIO_SOFT_PLACEHOLDER,
+            200054 => IMAGE_SOFT_PLACEHOLDER,
             _ => return None,
         };
         Some(token.to_string())
@@ -151,7 +156,7 @@ fn flush_text_bytes(out: &mut String, text_bytes: &mut Vec<u8>) {
     text_bytes.clear();
 }
 
-fn symbolic_tokens() -> [(&'static str, u32); 13] {
+fn symbolic_tokens() -> [(&'static str, u32); 15] {
     [
         (MESSAGE_USER, 200000),
         (MESSAGE_MODEL, 200001),
@@ -166,6 +171,8 @@ fn symbolic_tokens() -> [(&'static str, u32); 13] {
         (CONTENT_XML, 200024),
         (AUDIO_END, 200043),
         (CONTENT_INVOKE_TOOL_JSON, 200049),
+        (AUDIO_SOFT_PLACEHOLDER, 200053),
+        (IMAGE_SOFT_PLACEHOLDER, 200054),
     ]
 }
 
@@ -178,7 +185,7 @@ fn renders_text_and_image_as_inkling_tokens() {
 }
 
 #[test]
-fn renders_audio_marker_only_blocks() {
+fn renders_audio_blocks_with_soft_placeholder() {
     assert_fixture(
         "text_audio_input.json",
         expect_file!["fixtures/text_audio_output.txt"],

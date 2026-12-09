@@ -666,7 +666,19 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
             wrapper.load_weights(supplied)
     else:
         wrapper.load_weights(supplied)
-        assert wrapper.model.lilicorr._attn_bias is not None
+        wrapper.process_weights_after_loading()
+        head = wrapper.model.lilicorr
+        fused = head._fused_edge_weight
+        assert fused is not None
+        # A weight update reruns only the post-load hook: it must refresh the
+        # buffers in place (captured CUDA graphs keep their addresses).
+        with torch.no_grad():
+            head.out_head.weight.add_(1.0)
+        wrapper.process_weights_after_loading()
+        torch.testing.assert_close(
+            fused[: head.out_head.weight.shape[0]], head.out_head.weight
+        )
+        assert head._fused_edge_weight is fused
 
 
 @pytest.fixture

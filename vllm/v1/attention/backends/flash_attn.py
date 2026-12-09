@@ -1530,10 +1530,13 @@ class FlashAttentionImpl(AttentionImpl):
 
             dynamic_causal = None
             if isinstance(causal, torch.Tensor):
-                if self.vllm_flash_attn_version != 4:
+                fa_version = self.vllm_flash_attn_version
+                if fa_version != 4 and not (
+                    current_platform.is_xpu() and fa_version == 2
+                ):
                     raise NotImplementedError(
-                        "Per-sequence causal requires FA4. Current version: "
-                        f"FA{self.vllm_flash_attn_version}"
+                        "Per-sequence causal requires FA4 or XPU FA2. "
+                        f"Current version: FA{fa_version}"
                     )
                 dynamic_causal = causal
                 has_window = (
