@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
@@ -13,6 +14,8 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.prefix_lm_scheduler import (
     PREFIX_LM_LEN,
     PrefixLMAsyncScheduler,
+    PrefixLMMediaAsyncScheduler,
+    PrefixLMMediaScheduler,
     PrefixLMScheduler,
     prefix_lm_salt,
 )
@@ -22,7 +25,12 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaS
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
-from .utils import EOS_TOKEN_ID, create_scheduler, sliding_window_layer
+from .utils import (
+    EOS_TOKEN_ID,
+    create_requests,
+    create_scheduler,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -195,4 +203,51 @@ def test_async_scheduling_builds_the_async_twin(monkeypatch, async_scheduling):
         async_scheduling=async_scheduling,
     )
     assert isinstance(scheduler, PrefixLMScheduler)
+    assert isinstance(scheduler, AsyncScheduler) == async_scheduling
+
+
+def image_request(prefix_len: int) -> Request:
+    """A 40-token prompt holding a 10-token image, read whole both ways."""
+    (request,) = create_requests(
+        1,
+        num_tokens=40,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=5, length=10)]],
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={PREFIX_LM_LEN: prefix_len}
+        ),
+    )
+    return request
+
+
+@pytest.mark.parametrize(
+    "cls,kept",
+    [
+        (PrefixLMScheduler, False),
+        (PrefixLMMediaScheduler, True),
+        (PrefixLMMediaAsyncScheduler, True),
+    ],
+)
+def test_media_requests_keep_their_prefix_only_where_the_model_reads_them(cls, kept):
+    """A model that reads image prompts both ways must get their prefix length;
+    others read them causally."""
+    request = image_request(40)
+    make_scheduler(cls=cls).add_request(request)
+    assert request.sampling_params is not None
+    assert (PREFIX_LM_LEN in (request.sampling_params.extra_args or {})) == kept
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_async_scheduling_builds_the_media_async_twin(monkeypatch, async_scheduling):
+    monkeypatch.setattr(
+        type(current_platform), "check_and_update_config", classmethod(lambda *_: None)
+    )
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        skip_tokenizer_init=True,
+        mamba_layer_config=MAMBA,
+        scheduler_cls=PrefixLMMediaScheduler,
+        async_scheduling=async_scheduling,
+    )
+    assert isinstance(scheduler, PrefixLMMediaScheduler)
     assert isinstance(scheduler, AsyncScheduler) == async_scheduling

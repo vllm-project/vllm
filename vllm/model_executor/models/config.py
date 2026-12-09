@@ -1267,6 +1267,25 @@ class Lfm3VlForConditionalGenerationConfig(VerifyAndUpdateConfig):
             video_kwargs.setdefault("video_backend", "qwen3_vl")
 
 
+class Lfm3VlForD1DecisionConfig(Lfm3VlForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        Lfm3VlForConditionalGenerationConfig.verify_and_update_model_config(
+            model_config
+        )
+        attention = getattr(model_config.hf_config, "d1_attention", None)
+        if attention not in ("prompt", "set"):
+            raise ValueError(
+                f"unsupported d1_attention {attention!r}; vLLM serves 'prompt' "
+                "and 'set'"
+            )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        vllm_config.cache_config.enable_prefix_caching = False
+        _verify_prefix_lm_serving(vllm_config, media=True)
+
+
 class LlamaBidirectionalConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -1787,6 +1806,7 @@ def _verify_prefix_lm_serving(
     vllm_config: "VllmConfig",
     model_unsupported: dict[str, object] | None = None,
     segments_backend: "AttentionBackendEnum | None" = None,
+    media: bool = False,
 ) -> None:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -1794,6 +1814,8 @@ def _verify_prefix_lm_serving(
     cache_config = vllm_config.cache_config
     scheduler_config = vllm_config.scheduler_config
     prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
+    if media:
+        prefix_lm += "Media"
     prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
     unsupported = {
         "KV transfer connectors": vllm_config.kv_transfer_config,
@@ -2029,6 +2051,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "Lfm3VlForConditionalGeneration": Lfm3VlForConditionalGenerationConfig,
+    "Lfm3VlForD1Decision": Lfm3VlForD1DecisionConfig,
     "LlamaBidirectionalForSequenceClassification": LlamaBidirectionalConfig,
     "LlamaBidirectionalModel": LlamaBidirectionalConfig,
     "LlamaNemotronVLForSequenceClassification": LlamaNemotronVLConfig,

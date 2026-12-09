@@ -1091,6 +1091,7 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "Lfm3AudioForConditionalGeneration": _HfExamplesInfo("LiquidAI/LFM3-Audio-2B"),
     "Lfm3OmniForConditionalGeneration": _HfExamplesInfo("LiquidAI/LFM3-Omni-2B"),
     "Lfm3VlForConditionalGeneration": _HfExamplesInfo("LiquidAI/LFM3-VL-2B"),
+    "Lfm3VlForD1Decision": _HfExamplesInfo("LiquidAI/d1-2B", max_model_len=4096),
     "Llama4ForConditionalGeneration": _HfExamplesInfo(
         "meta-llama/Llama-4-Scout-17B-16E-Instruct",
         max_model_len=10240,
