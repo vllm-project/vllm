@@ -135,12 +135,12 @@ def library_rope(rotary_emb: nn.Module) -> bool:
     return bool(rotary_emb.use_flashinfer)
 
 
-def trtllm_decode(metadata) -> bool:
-    """Whether a layer's decode metadata is the TRT-LLM form attn2 reads (block
+def trtllm_decode(backend) -> bool:
+    """Whether a layer's decode record is the TRT-LLM form attn2 reads (block
     table and sequence lengths), not the native decode wrapper's."""
     from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
-    return isinstance(metadata.decode, FlashInferTrtllmAPIDecode)
+    return isinstance(backend.decode, FlashInferTrtllmAPIDecode)
 
 
 def unsupported(vllm_config) -> str | None:

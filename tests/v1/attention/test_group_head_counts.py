@@ -4,6 +4,7 @@
 
 import contextlib
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -466,5 +467,8 @@ def test_flashinfer_cudagraph_support_ignores_model_heads(monkeypatch, spec_kv_h
     spec = AttentionSpec(
         block_size=16, num_kv_heads=spec_kv_heads, head_size=128, dtype=torch.bfloat16
     )
-    support = backend.FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
+    instance: Any = object.__new__(backend.FlashInferBackend)
+    instance.vllm_config = config
+    instance.kv_cache_spec = spec
+    support = instance.get_cudagraph_support()
     assert support == backend.AttentionCGSupport.UNIFORM_BATCH
