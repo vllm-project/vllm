@@ -746,6 +746,8 @@ class TestHF3FSRecomputeDoesNotReload:
                     "requests": {request.request_id: request},
                     "_kv_fetch_stages": None,
                     "prefix_replay_tokens": 0,
+                    "queued_workload_tally": None,
+                    "_kv_transfer_req_ids": set(),
                 },
             )()
             for name in (
@@ -754,6 +756,7 @@ class TestHF3FSRecomputeDoesNotReload:
                 "_update_from_kv_xfer_finished",
                 "_update_waiting_for_remote_kv",
                 "_mark_prefix_replay",
+                "_refresh_queued_workload",
             ):
                 setattr(scheduler, name, getattr(Scheduler, name).__get__(scheduler))
             output = KVConnectorOutput(
