@@ -9,7 +9,7 @@
 use pyo3::exceptions::{PyAssertionError, PyKeyError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyList};
+use pyo3::types::{PyAny, PyBytes, PyList, PyString};
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::{BlockPool, CacheKey};
@@ -68,93 +68,6 @@ impl RequestState {
     }
 }
 
-enum ComputedGroups<'a> {
-    Borrowed(&'a [BlockTable]),
-    Owned(Vec<BlockTable>),
-}
-
-impl ComputedGroups<'_> {
-    fn as_slice(&self) -> &[BlockTable] {
-        match self {
-            Self::Borrowed(slice) => slice,
-            Self::Owned(vec) => vec,
-        }
-    }
-}
-
-/// Optional per-call parameters for `KVCacheEngine::allocate_slots`.
-/// Omitted (`None`) on the common admission/decode hot path for zero overhead.
-#[pyclass]
-pub(crate) struct AllocOptions {
-    pub(crate) num_external_computed_tokens: usize,
-    pub(crate) num_encoder_tokens: usize,
-    pub(crate) computed_groups: Option<Vec<BlockTable>>,
-    pub(crate) delay_cache_blocks: bool,
-    pub(crate) num_prompt_tokens: Option<usize>,
-    pub(crate) prefill_end: usize,
-    pub(crate) shared_prefix_boundary: usize,
-    pub(crate) req_num_computed_tokens: usize,
-    pub(crate) reserved_blocks: usize,
-    pub(crate) watermark_blocks: usize,
-    pub(crate) full_num_tokens: Option<usize>,
-    pub(crate) skip_zeroing_group_ids: Vec<usize>,
-    pub(crate) reclaim_callback: Option<Py<PyAny>>,
-}
-
-#[pymethods]
-impl AllocOptions {
-    #[new]
-    #[pyo3(signature = (
-        *,
-        num_external_computed_tokens=0,
-        num_encoder_tokens=0,
-        computed_lists=None,
-        delay_cache_blocks=false,
-        num_prompt_tokens=None,
-        prefill_end=0,
-        shared_prefix_boundary=0,
-        req_num_computed_tokens=0,
-        reserved_blocks=0,
-        watermark_blocks=0,
-        full_num_tokens=None,
-        skip_zeroing_group_ids=vec![],
-        reclaim_callback=None,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        num_external_computed_tokens: usize,
-        num_encoder_tokens: usize,
-        computed_lists: Option<Vec<Vec<u32>>>,
-        delay_cache_blocks: bool,
-        num_prompt_tokens: Option<usize>,
-        prefill_end: usize,
-        shared_prefix_boundary: usize,
-        req_num_computed_tokens: usize,
-        reserved_blocks: usize,
-        watermark_blocks: usize,
-        full_num_tokens: Option<usize>,
-        skip_zeroing_group_ids: Vec<usize>,
-        reclaim_callback: Option<Py<PyAny>>,
-    ) -> Self {
-        Self {
-            num_external_computed_tokens,
-            num_encoder_tokens,
-            computed_groups: computed_lists
-                .map(|lists| lists.into_iter().map(BlockTable::from_dense).collect()),
-            delay_cache_blocks,
-            num_prompt_tokens,
-            prefill_end,
-            shared_prefix_boundary,
-            req_num_computed_tokens,
-            reserved_blocks,
-            watermark_blocks,
-            full_num_tokens,
-            skip_zeroing_group_ids,
-            reclaim_callback,
-        }
-    }
-}
-
 struct AllocCheckParams<'a> {
     request_id: &'a str,
     num_tokens: usize,
@@ -205,6 +118,12 @@ pub(crate) struct KVCacheEngine {
     has_remove_skipped: bool,
     pub(crate) has_mamba_prefix_cached: bool,
     has_mamba_prefill_checkpoints: bool,
+    needs_prompt_metadata: bool,
+    watermark_blocks: usize,
+    watermark_statuses: [i64; 2],
+    empty_groups: Vec<BlockTable>,
+    empty_kv_cache_blocks: Py<PyAny>,
+    reclaim_callback: Option<Py<PyAny>>,
     max_admission_blocks: Vec<usize>,
     pub(crate) pool: BlockPool,
     pub(crate) prefix_index: PrefixIndex,
@@ -227,29 +146,67 @@ impl KVCacheEngine {
         self.requests.get_mut(request_id).expect("request exists")
     }
 
-    fn ensure_request(&mut self, request_id: &str) -> &mut RequestState {
-        let group_count = self.num_groups();
-        let has_mamba = self.has_mamba_prefix_cached;
-        self.requests
-            .entry(request_id.to_owned())
-            .or_insert_with(|| RequestState::new(group_count, has_mamba))
+    fn ensure_request(&mut self, request_id: &str) {
+        if !self.requests.contains_key(request_id) {
+            let group_count = self.num_groups();
+            let has_mamba = self.has_mamba_prefix_cached;
+            self.requests.insert(
+                request_id.to_owned(),
+                RequestState::new(group_count, has_mamba),
+            );
+        }
     }
 
-    fn resolve_computed_groups<'a>(
+    fn wrap_alloc_result(
         &self,
-        computed_view: Option<&'a NativeBlockView>,
-        computed_slice: Option<&'a [BlockTable]>,
-        computed_lists: Option<Vec<Vec<u32>>>,
-    ) -> ComputedGroups<'a> {
-        if let Some(view) = computed_view {
-            ComputedGroups::Borrowed(&view.groups)
-        } else if let Some(slice) = computed_slice {
-            ComputedGroups::Borrowed(slice)
-        } else if let Some(lists) = computed_lists {
-            ComputedGroups::Owned(lists.into_iter().map(BlockTable::from_dense).collect())
-        } else {
-            ComputedGroups::Owned(self.prefix_index.empty_groups())
+        py: Python<'_>,
+        new_groups: Option<Vec<BlockTable>>,
+    ) -> PyResult<Py<PyAny>> {
+        match new_groups {
+            Some(groups) => Ok(NativeBlockView::new(groups).into_pyobject(py)?.into_any().unbind()),
+            None => Ok(self.empty_kv_cache_blocks.clone_ref(py)),
         }
+    }
+
+    fn needs_caching(
+        &self,
+        request_id: &str,
+        num_tokens_main_model: usize,
+        processed_computed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> bool {
+        if !self.prefix_index.enable_caching || num_tokens_main_model == 0 {
+            return false;
+        }
+        let Some(state) = self.requests.get(request_id) else {
+            return false;
+        };
+        let max_cacheable = self.get_num_cacheable_tokens(num_tokens_main_model);
+        let hash_bs = self.prefix_index.hash_block_size;
+        for group_id in 0..self.num_groups() {
+            let policy = self.prefix_index.group_policies[group_id];
+            if !policy.is_prefix_cacheable() {
+                continue;
+            }
+            let block_size = self.prefix_index.group_block_sizes[group_id];
+            if state.groups[group_id].cached_blocks < max_cacheable / block_size {
+                return true;
+            }
+            if let Some(prompt_tokens) = num_prompt_tokens {
+                if policy.is_full_attention_family()
+                    && block_size != hash_bs
+                    && state.groups[group_id].cached_blocks <= prompt_tokens / block_size
+                {
+                    return true;
+                }
+                if policy.is_mamba_prefix_cached()
+                    && self.get_num_cacheable_tokens(processed_computed_tokens) <= prompt_tokens
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn validate_group_count(&self, len: usize) -> PyResult<()> {
@@ -548,16 +505,23 @@ impl KVCacheEngine {
     fn allocate_new_computed_blocks(
         &mut self,
         request_id: &str,
-        computed_groups: &[BlockTable],
+        computed_groups: Option<&[BlockTable]>,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
         num_tokens_main_model: usize,
         skip_zeroing_group_ids: &[usize],
     ) -> PyResult<()> {
+        static EMPTY_TABLE: BlockTable = BlockTable {
+            blocks: Vec::new(),
+            first_live: 0,
+        };
+        if let Some(groups) = computed_groups {
+            self.validate_group_count(groups.len())?;
+        }
         if let Some(state) = self.requests.get(request_id)
             && state.has_any_cached_entry()
         {
-            if computed_groups.iter().any(|g| !g.is_empty()) {
+            if computed_groups.is_some_and(|groups| groups.iter().any(|g| !g.is_empty())) {
                 return Err(PyAssertionError::new_err(
                     "a running request cannot add prefix-cache hits",
                 ));
@@ -575,7 +539,8 @@ impl KVCacheEngine {
 
         // Phase 1: touch every group's local cache hits before any external
         // allocation can evict a later group's blocks (issue #33775).
-        for (group_id, group) in computed_groups.iter().enumerate() {
+        for group_id in 0..group_count {
+            let group = computed_groups.map_or(&EMPTY_TABLE, |g| &g[group_id]);
             let policy = self.prefix_index.group_policies[group_id];
             if policy.is_circular_buffer() {
                 continue;
@@ -743,13 +708,12 @@ impl KVCacheEngine {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<(Vec<BlockTable>, bool)> {
+    ) -> PyResult<Option<Vec<BlockTable>>> {
         self.ensure_request(request_id);
         let num_groups = self.num_groups();
-        let mut new_groups = self.prefix_index.empty_groups();
-        let mut allocated_any = false;
+        let mut new_groups: Option<Vec<BlockTable>> = None;
 
-        for (group_id, new_group) in new_groups.iter_mut().enumerate().take(num_groups) {
+        for group_id in 0..num_groups {
             let policy = self.prefix_index.group_policies[group_id];
             let allocated = match policy {
                 GroupPolicy::CircularBuffer => {
@@ -785,11 +749,10 @@ impl KVCacheEngine {
                 )?,
             };
             if let Some(tbl) = allocated {
-                *new_group = tbl;
-                allocated_any = true;
+                new_groups.get_or_insert_with(|| self.prefix_index.empty_groups())[group_id] = tbl;
             }
         }
-        Ok((new_groups, allocated_any))
+        Ok(new_groups)
     }
 
     fn cache_full_attention_partial_tail(
@@ -979,6 +942,9 @@ impl KVCacheEngine {
         needs_kv_cache_zeroing: bool,
         track_metrics: bool,
         retention_interval: Option<usize>,
+        watermark_blocks: usize,
+        watermark_statuses: (i64, i64),
+        empty_kv_cache_blocks: Py<PyAny>,
         group_configs: Vec<GroupConfig>,
     ) -> PyResult<Self> {
         if scheduler_block_size == 0
@@ -1012,6 +978,15 @@ impl KVCacheEngine {
 
         let has_remove_skipped = group_policies.iter().any(|p| p.needs_remove_skipped());
         let has_mamba_prefix_cached = group_policies.iter().any(|p| p.is_mamba_prefix_cached());
+        let has_rswa = group_policies.iter().any(|p| matches!(p, GroupPolicy::Rswa { .. }));
+        let has_full_partial_tail = enable_caching
+            && group_policies.iter().enumerate().any(|(i, p)| {
+                p.is_full_attention_family() && group_block_sizes[i] != hash_block_size
+            });
+        let needs_prompt_metadata = has_mamba_prefix_cached
+            || has_rswa
+            || retention_interval.is_some()
+            || has_full_partial_tail;
         let has_mamba_prefill_checkpoints = group_policies.iter().any(|p| {
             matches!(
                 p,
@@ -1033,6 +1008,7 @@ impl KVCacheEngine {
             group_policies,
             group_block_sizes,
         );
+        let empty_groups = prefix_index.empty_groups();
         let mamba_slots = if has_mamba_prefix_cached {
             group_count
         } else {
@@ -1045,6 +1021,12 @@ impl KVCacheEngine {
             has_remove_skipped,
             has_mamba_prefix_cached,
             has_mamba_prefill_checkpoints,
+            needs_prompt_metadata,
+            watermark_blocks,
+            watermark_statuses: [watermark_statuses.0, watermark_statuses.1],
+            empty_groups,
+            empty_kv_cache_blocks,
+            reclaim_callback: None,
             max_admission_blocks,
             pool,
             prefix_index,
@@ -1153,55 +1135,123 @@ impl KVCacheEngine {
         self.prefix_index.truncate_view(view, num_computed_tokens)
     }
 
+    fn set_reclaim_callback(&mut self, callback: Option<Py<PyAny>>) {
+        self.reclaim_callback = callback;
+    }
+
     #[pyo3(signature = (
-        request_id,
-        num_tokens,
-        num_tokens_main_model,
-        num_local_computed_tokens,
-        computed_view=None,
-        block_hashes=None,
-        num_tokens_to_cache=0,
-        processed_computed_tokens=0,
-        options=None,
+        request,
+        num_new_tokens,
+        num_new_computed_tokens=0,
+        new_computed_blocks=None,
+        num_lookahead_tokens=0,
+        num_external_computed_tokens=0,
+        delay_cache_blocks=false,
+        num_encoder_tokens=0,
+        full_sequence_must_fit=false,
+        reserved_blocks=0,
+        has_scheduled_reqs=true,
+        skip_zeroing_group_ids=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn allocate_slots(
         &mut self,
         py: Python<'_>,
-        request_id: &str,
-        num_tokens: usize,
-        num_tokens_main_model: usize,
-        num_local_computed_tokens: usize,
-        computed_view: Option<&NativeBlockView>,
-        block_hashes: Option<&Bound<'_, PyAny>>,
-        num_tokens_to_cache: usize,
-        processed_computed_tokens: usize,
-        options: Option<&AllocOptions>,
-    ) -> PyResult<Option<NativeBlockView>> {
-        let num_external_computed_tokens = options.map_or(0, |o| o.num_external_computed_tokens);
-        let num_encoder_tokens = options.map_or(0, |o| o.num_encoder_tokens);
-        let opt_computed = options.and_then(|o| o.computed_groups.as_deref());
-        let delay_cache_blocks = options.is_some_and(|o| o.delay_cache_blocks);
-        let num_prompt_tokens = options.and_then(|o| o.num_prompt_tokens);
-        let prefill_end = options.map_or(0, |o| o.prefill_end);
-        let shared_prefix_boundary = options.map_or(0, |o| o.shared_prefix_boundary);
-        let req_num_computed_tokens = options.map_or(0, |o| o.req_num_computed_tokens);
-        let reserved_blocks = options.map_or(0, |o| o.reserved_blocks);
-        let watermark_blocks = options.map_or(0, |o| o.watermark_blocks);
-        let full_num_tokens = options.and_then(|o| o.full_num_tokens);
-        let skip_zeroing_group_ids: &[usize] =
-            options.map_or(&[], |o| o.skip_zeroing_group_ids.as_slice());
-        let reclaim_callback = options.and_then(|o| o.reclaim_callback.as_ref());
+        request: &Bound<'_, PyAny>,
+        num_new_tokens: usize,
+        num_new_computed_tokens: usize,
+        new_computed_blocks: Option<&Bound<'_, PyAny>>,
+        num_lookahead_tokens: usize,
+        num_external_computed_tokens: usize,
+        delay_cache_blocks: bool,
+        num_encoder_tokens: usize,
+        full_sequence_must_fit: bool,
+        reserved_blocks: usize,
+        has_scheduled_reqs: bool,
+        skip_zeroing_group_ids: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        if num_new_tokens == 0 && num_external_computed_tokens == 0 && num_new_computed_tokens == 0
+        {
+            return Err(PyValueError::new_err(
+                "num_new_tokens must be greater than 0 when there are no computed tokens to adopt",
+            ));
+        }
 
-        let has_explicit_computed = computed_view.is_some() || opt_computed.is_some();
-        let resolved = self.resolve_computed_groups(computed_view, opt_computed, None);
-        let computed_groups = resolved.as_slice();
+        let req_id_obj = request.getattr(intern!(py, "request_id"))?;
+        let request_id = req_id_obj.cast::<PyString>()?.to_str()?;
+        let req_num_computed_tokens: usize =
+            request.getattr(intern!(py, "num_computed_tokens"))?.extract()?;
 
+        let num_local_computed_tokens = req_num_computed_tokens + num_new_computed_tokens;
         let unclamped_total = num_local_computed_tokens + num_external_computed_tokens;
         let clamped_total = unclamped_total.min(self.max_model_len);
+        let num_tokens_main_model = clamped_total + num_new_tokens;
+        let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(self.max_model_len);
+
+        let watermark_blocks = if self.watermark_blocks > 0 && has_scheduled_reqs {
+            let status: i64 = request.getattr(intern!(py, "status"))?.extract()?;
+            if status == self.watermark_statuses[0] || status == self.watermark_statuses[1] {
+                self.watermark_blocks
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let num_prompt_tokens = if self.needs_prompt_metadata {
+            Some(request.getattr(intern!(py, "num_prompt_tokens"))?.extract::<usize>()?)
+        } else {
+            None
+        };
+
+        let mut req_num_tokens_cache: Option<usize> = None;
+        let get_req_num_tokens = |cache: &mut Option<usize>| -> PyResult<usize> {
+            if let Some(n) = *cache {
+                return Ok(n);
+            }
+            let n: usize = request.getattr(intern!(py, "num_tokens"))?.extract()?;
+            *cache = Some(n);
+            Ok(n)
+        };
+
+        let prefill_end = if self.has_mamba_prefix_cached
+            && (full_sequence_must_fit || num_tokens_main_model > unclamped_total + 1)
+        {
+            let req_num_tokens = get_req_num_tokens(&mut req_num_tokens_cache)?;
+            num_prompt_tokens.unwrap_or(0).max(req_num_tokens.saturating_sub(1))
+        } else {
+            0
+        };
+
+        let mut view_ref: Option<PyRef<'_, NativeBlockView>> = None;
+        let mut owned_computed: Option<Vec<BlockTable>> = None;
+        let has_explicit_computed = if let Some(blocks) = new_computed_blocks
+            && !blocks.is(&self.empty_kv_cache_blocks)
+        {
+            if let Ok(view_obj) = blocks.getattr(intern!(py, "_view"))
+                && let Ok(v) = view_obj.extract::<PyRef<'_, NativeBlockView>>()
+            {
+                view_ref = Some(v);
+            } else {
+                let lists: Vec<Vec<u32>> =
+                    blocks.call_method0(intern!(py, "get_block_ids"))?.extract()?;
+                owned_computed = Some(lists.into_iter().map(BlockTable::from_dense).collect());
+            }
+            true
+        } else {
+            false
+        };
+        let explicit_computed: Option<&[BlockTable]> = if let Some(v) = &view_ref {
+            Some(v.groups.as_slice())
+        } else {
+            owned_computed.as_deref()
+        };
 
         let mut full_shortfall: isize = 0;
-        if let Some(full_num_tokens) = full_num_tokens {
+        if full_sequence_must_fit {
+            let full_num_tokens =
+                get_req_num_tokens(&mut req_num_tokens_cache)?.min(self.max_model_len);
             let full_required = self.blocks_to_allocate(&AllocCheckParams {
                 request_id,
                 num_tokens: full_num_tokens,
@@ -1209,19 +1259,27 @@ impl KVCacheEngine {
                 num_encoder_tokens,
                 total_computed_tokens: clamped_total,
                 num_local_computed_tokens,
-                computed_groups,
+                computed_groups: explicit_computed.unwrap_or(&self.empty_groups),
                 prefill_end,
                 num_prompt_tokens,
                 apply_admission_cap: true,
             })?;
             full_shortfall =
                 (full_required + watermark_blocks) as isize - self.pool.num_free_blocks() as isize;
-            if full_shortfall > 0 && reclaim_callback.is_none() {
-                return Ok(None);
+            if full_shortfall > 0 && self.reclaim_callback.is_none() {
+                return Ok(py.None());
             }
         }
 
-        self.remove_skipped(request_id, processed_computed_tokens, num_prompt_tokens)?;
+        let processed_computed_tokens = if self.has_remove_skipped {
+            let num_in_flight: usize =
+                request.getattr(intern!(py, "num_in_flight_tokens"))?.extract()?;
+            let processed = clamped_total.saturating_sub(num_in_flight);
+            self.remove_skipped(request_id, processed, num_prompt_tokens)?;
+            processed
+        } else {
+            0
+        };
 
         let needed = self.blocks_to_allocate(&AllocCheckParams {
             request_id,
@@ -1230,7 +1288,7 @@ impl KVCacheEngine {
             num_encoder_tokens,
             total_computed_tokens: unclamped_total,
             num_local_computed_tokens,
-            computed_groups,
+            computed_groups: explicit_computed.unwrap_or(&self.empty_groups),
             prefill_end,
             num_prompt_tokens,
             apply_admission_cap: false,
@@ -1238,8 +1296,11 @@ impl KVCacheEngine {
         let available = self.pool.num_free_blocks() as isize - reserved_blocks as isize;
         let deficit = ((needed + watermark_blocks) as isize - available).max(full_shortfall);
         if deficit > 0 {
-            let any_computed = computed_groups.iter().any(|g| !g.is_empty());
-            let reclaimed = if !any_computed && let Some(cb) = reclaim_callback {
+            let any_computed =
+                explicit_computed.is_some_and(|groups| groups.iter().any(|g| !g.is_empty()));
+            let reclaimed = if !any_computed
+                && let Some(cb) = self.reclaim_callback.as_ref().map(|c| c.clone_ref(py))
+            {
                 cb.bind(py)
                     .call1((request_id, deficit, available - watermark_blocks as isize))?
                     .is_truthy()?
@@ -1247,23 +1308,29 @@ impl KVCacheEngine {
                 false
             };
             if !reclaimed {
-                return Ok(None);
+                return Ok(py.None());
             }
         }
 
         if has_explicit_computed || num_external_computed_tokens > 0 {
-            self.validate_group_count(computed_groups.len())?;
+            let skip_zeroing: Vec<usize> = if num_external_computed_tokens > 0
+                && let Some(skip) = skip_zeroing_group_ids
+            {
+                skip.extract()?
+            } else {
+                Vec::new()
+            };
             self.allocate_new_computed_blocks(
                 request_id,
-                computed_groups,
+                explicit_computed,
                 num_local_computed_tokens,
                 num_external_computed_tokens,
                 num_tokens_main_model,
-                skip_zeroing_group_ids,
+                &skip_zeroing,
             )?;
         }
 
-        let (new_groups, _) = self.allocate_request_blocks(
+        let new_groups = self.allocate_request_blocks(
             request_id,
             num_tokens,
             num_tokens_main_model,
@@ -1271,10 +1338,18 @@ impl KVCacheEngine {
         )?;
 
         if delay_cache_blocks {
-            return Ok(Some(NativeBlockView::new(new_groups)));
+            return self.wrap_alloc_result(py, new_groups);
         }
 
-        if self.has_mamba_prefix_cached {
+        let mut block_hashes_cache: Option<Bound<'_, PyAny>> = None;
+        if self.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
+            let block_hashes = if self.prefix_index.enable_caching {
+                let bh = request.getattr(intern!(py, "block_hashes"))?;
+                block_hashes_cache = Some(bh);
+                block_hashes_cache.as_ref()
+            } else {
+                None
+            };
             self.prepare_mamba_prefill_checkpoints(
                 request_id,
                 block_hashes,
@@ -1285,19 +1360,42 @@ impl KVCacheEngine {
             )?;
         }
 
-        if num_tokens_to_cache > 0
-            && let Some(block_hashes) = block_hashes
-        {
-            self.cache_request_blocks(&CacheContext {
+        if self.prefix_index.enable_caching
+            && self.needs_caching(
                 request_id,
-                block_hashes,
-                num_tokens: num_tokens_to_cache,
+                num_tokens_main_model,
+                processed_computed_tokens,
                 num_prompt_tokens,
-                shared_prefix_boundary,
-                req_num_computed_tokens,
-            })?;
+            )
+        {
+            let req_num_tokens = get_req_num_tokens(&mut req_num_tokens_cache)?;
+            let num_tokens_to_cache = num_tokens_main_model.min(req_num_tokens);
+            if num_tokens_to_cache > 0 {
+                let block_hashes = match &block_hashes_cache {
+                    Some(bh) => bh,
+                    None => {
+                        let bh = request.getattr(intern!(py, "block_hashes"))?;
+                        block_hashes_cache.insert(bh)
+                    }
+                };
+                let shared_prefix_boundary = if self.has_mamba_prefix_cached
+                    || self.prefix_index.retention_interval.is_some()
+                {
+                    request.getattr(intern!(py, "shared_prefix_boundary"))?.extract()?
+                } else {
+                    0
+                };
+                self.cache_request_blocks(&CacheContext {
+                    request_id,
+                    block_hashes,
+                    num_tokens: num_tokens_to_cache,
+                    num_prompt_tokens,
+                    shared_prefix_boundary,
+                    req_num_computed_tokens,
+                })?;
+            }
         }
-        Ok(Some(NativeBlockView::new(new_groups)))
+        self.wrap_alloc_result(py, new_groups)
     }
 
     #[pyo3(signature = (
@@ -1534,7 +1632,15 @@ impl KVCacheEngine {
         num_prompt_tokens: Option<usize>,
         apply_admission_cap: bool,
     ) -> PyResult<usize> {
-        let resolved = self.resolve_computed_groups(computed_view, None, computed_lists);
+        let owned = computed_lists
+            .map(|lists| lists.into_iter().map(BlockTable::from_dense).collect::<Vec<_>>());
+        let computed_groups = if let Some(view) = computed_view {
+            view.groups.as_slice()
+        } else if let Some(owned) = &owned {
+            owned.as_slice()
+        } else {
+            &self.empty_groups
+        };
         self.blocks_to_allocate(&AllocCheckParams {
             request_id,
             num_tokens,
@@ -1542,7 +1648,7 @@ impl KVCacheEngine {
             num_encoder_tokens,
             total_computed_tokens,
             num_local_computed_tokens,
-            computed_groups: resolved.as_slice(),
+            computed_groups,
             prefill_end,
             num_prompt_tokens,
             apply_admission_cap,

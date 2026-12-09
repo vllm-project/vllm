@@ -47,7 +47,6 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 try:
-    from vllm._rust_kv_cache import AllocOptions as _NativeAllocOptions
     from vllm._rust_kv_cache import GroupConfig as _NativeGroupConfig
     from vllm._rust_kv_cache import KVCacheEngine as _NativeKVCacheEngine
     from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
@@ -813,7 +812,7 @@ class RustKVCacheManager:
         self.metrics_collector = metrics_collector
         self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
         self.mamba_shared_prefix_checkpoint = mamba_shared_prefix_checkpoint
-        self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        self._reclaim_blocks: Callable[[str, int, int], bool] | None = None
 
         cache_hit_alignment_tokens = (
             effective_block_sizes[0]
@@ -828,18 +827,15 @@ class RustKVCacheManager:
         self.state_checkpoint_alignment = (
             cache_hit_alignment_tokens if self._has_prefix_cached_mamba else None
         )
-        has_rswa = any(g.manager_cls is RSWAManager for g in groups)
-        self._needs_prompt_metadata = (
-            self._has_prefix_cached_mamba
-            or has_rswa
-            or kv_cache_config.prefix_cache_retention_interval is not None
-        )
 
         if watermark < 0:
             raise ValueError("watermark must be non-negative")
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
         self._has_post_hooks = metrics_collector is not None
 
+        self.empty_kv_cache_blocks = KVCacheBlockIds(
+            tuple(() for _ in range(self._num_groups))
+        )
         self._core = _NativeKVCacheEngine(
             kv_cache_config.num_blocks,
             max_model_len,
@@ -851,10 +847,10 @@ class RustKVCacheManager:
             kv_cache_config.needs_kv_cache_zeroing,
             metrics_collector is not None,
             kv_cache_config.prefix_cache_retention_interval,
+            self.watermark_blocks,
+            (int(RequestStatus.WAITING), int(RequestStatus.PREEMPTED)),
+            self.empty_kv_cache_blocks,
             group_configs,
-        )
-        self.empty_kv_cache_blocks = KVCacheBlockIds(
-            tuple(() for _ in range(self._num_groups))
         )
         self.block_pool = _BlockPoolFacade(
             self,
@@ -1081,6 +1077,15 @@ class RustKVCacheManager:
     # ------------------------------------------------------------------
 
     @property
+    def reclaim_blocks(self) -> Callable[[str, int, int], bool] | None:
+        return self._reclaim_blocks
+
+    @reclaim_blocks.setter
+    def reclaim_blocks(self, callback: Callable[[str, int, int], bool] | None) -> None:
+        self._reclaim_blocks = callback
+        self._core.set_reclaim_callback(callback)
+
+    @property
     def usage(self) -> float:
         return self._core.usage
 
@@ -1178,98 +1183,25 @@ class RustKVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
-        if (
-            num_new_tokens == 0
-            and num_external_computed_tokens == 0
-            and num_new_computed_tokens == 0
-        ):
-            raise ValueError(
-                "num_new_tokens must be greater than 0 when there are no "
-                "computed tokens to adopt"
-            )
-        computed_view: _NativeBlockView | None = None
-        computed_lists: tuple[list[int], ...] | None = None
-        if new_computed_blocks is not None and (
-            new_computed_blocks is not self.empty_kv_cache_blocks
-        ):
-            if isinstance(new_computed_blocks, _NativeKVCacheBlocks):
-                computed_view = new_computed_blocks._view
-            else:
-                computed_lists = new_computed_blocks.get_block_ids()
-
-        num_local_computed_tokens = (
-            request.num_computed_tokens + num_new_computed_tokens
-        )
-        total_computed_tokens = min(
-            num_local_computed_tokens + num_external_computed_tokens,
-            self.max_model_len,
-        )
-        num_tokens_main_model = total_computed_tokens + num_new_tokens
-        num_tokens_need_slot = min(
-            num_tokens_main_model + num_lookahead_tokens, self.max_model_len
-        )
-        cache_now = self.enable_caching and not delay_cache_blocks
-        num_tokens_to_cache = (
-            min(num_tokens_main_model, request.num_tokens) if cache_now else 0
-        )
-        watermark_blocks = (
-            self.watermark_blocks
-            if has_scheduled_reqs
-            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
-            else 0
-        )
-        full_num_tokens = (
-            min(request.num_tokens, self.max_model_len)
-            if full_sequence_must_fit
-            else None
-        )
-        processed_computed_tokens = max(
-            0, total_computed_tokens - request.num_in_flight_tokens
-        )
-        options: _NativeAllocOptions | None = None
-        if (
-            num_external_computed_tokens
-            or num_encoder_tokens
-            or computed_lists is not None
-            or delay_cache_blocks
-            or reserved_blocks
-            or watermark_blocks
-            or full_num_tokens is not None
-            or skip_zeroing_group_ids
-            or self.reclaim_blocks is not None
-            or self._needs_prompt_metadata
-        ):
-            options = _NativeAllocOptions(
-                num_external_computed_tokens=num_external_computed_tokens,
-                num_encoder_tokens=num_encoder_tokens,
-                computed_lists=computed_lists,
-                delay_cache_blocks=delay_cache_blocks,
-                num_prompt_tokens=request.num_prompt_tokens,
-                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-                shared_prefix_boundary=request.shared_prefix_boundary,
-                req_num_computed_tokens=request.num_computed_tokens,
-                reserved_blocks=reserved_blocks,
-                watermark_blocks=watermark_blocks,
-                full_num_tokens=full_num_tokens,
-                skip_zeroing_group_ids=list(skip_zeroing_group_ids),
-                reclaim_callback=self.reclaim_blocks,
-            )
-        view = self._core.allocate_slots(
-            request.request_id,
-            num_tokens_need_slot,
-            num_tokens_main_model,
-            num_local_computed_tokens,
-            computed_view,
-            request.block_hashes if cache_now else None,
-            num_tokens_to_cache,
-            processed_computed_tokens,
-            options,
+        result = self._core.allocate_slots(
+            request,
+            num_new_tokens,
+            num_new_computed_tokens,
+            new_computed_blocks,
+            num_lookahead_tokens,
+            num_external_computed_tokens,
+            delay_cache_blocks,
+            num_encoder_tokens,
+            full_sequence_must_fit,
+            reserved_blocks,
+            has_scheduled_reqs,
+            skip_zeroing_group_ids,
         )
         if self._has_post_hooks:
             self._flush_post_hooks()
-        if view is None:
-            return None
-        return self._wrap_view(view)
+        if result is None or result is self.empty_kv_cache_blocks:
+            return result
+        return _NativeKVCacheBlocks(result, self.block_pool.blocks)
 
     def free(self, request: Request) -> None:
         self._core.free(*self._free_args(request))
