@@ -779,7 +779,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 w1_zeros=self.w1_zp,
                 w2_zeros=self.w2_zp,
                 quant_type_id=self.quant_type_id,
-                apply_router_weight_on_input=apply_router_weight_on_input,
+                apply_router_weight_on_input=False,
                 global_num_experts=global_num_experts,
                 activation=activation,
                 activation_func=self.activation,
@@ -791,7 +791,9 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 # output buffer allocation. Please refer to workspace_shapes().
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
-                mul_topk_weights_in_gemm2=not hooked,
+                mul_topk_weights_in_gemm2=(
+                    not hooked and not apply_router_weight_on_input
+                ),
             )
             return
 
@@ -889,7 +891,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             w1_zeros=self.w1_zp,
             w2_zeros=self.w2_zp,
             quant_type_id=self.quant_type_id,
-            apply_router_weight_on_input=apply_router_weight_on_input,
+            apply_router_weight_on_input=False,
             global_num_experts=global_num_experts,
             activation=activation,
             activation_func=activation_with_lora,
@@ -899,6 +901,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             output=output,
             intermediate_cache13=workspace2,
             intermediate_cache2=workspace13,
+            mul_topk_weights_in_gemm2=not apply_router_weight_on_input,
         )
 
     def moe_sum(

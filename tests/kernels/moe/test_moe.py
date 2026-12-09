@@ -41,8 +41,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     int4_w4a16_moe_quant_config,
     int8_w8a16_moe_quant_config,
+    nvfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+    MarlinExperts,
     batched_fused_marlin_moe,
     fused_marlin_moe,
 )
@@ -3099,3 +3101,127 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA Marlin")
+@pytest.mark.parametrize("quant_format", ["awq", "nvfp4", "awq_lora"])
+@pytest.mark.parametrize("m", [1, 17])
+@pytest.mark.parametrize("route", ["input", "unit_input", "output", "output_top2"])
+def test_modular_marlin_applies_router_weight_once(
+    quant_format, m, route, workspace_init, default_vllm_config
+):
+    """Standard prepare owns input weighting; Marlin must not repeat it."""
+    set_random_seed(20261209)
+    e, n, k = 2, 256, 256
+    topk = 2 if route == "output_top2" else 1
+    on_input = route in ("input", "unit_input")
+    is_awq = quant_format.startswith("awq")
+    dtype = torch.float16 if is_awq else torch.bfloat16
+    quant_type = scalar_types.uint4 if is_awq else scalar_types.float4_e2m1f
+    group_size = 128 if is_awq else 16
+    a = torch.randn((m, k), device="cuda", dtype=dtype) * 0.3
+    w1 = MarlinMoEWeightData.make(
+        torch.randn((e, 2 * n, k), device="cuda", dtype=dtype) * 0.05,
+        quant_type,
+        group_size,
+    )
+    w2 = MarlinMoEWeightData.make(
+        torch.randn((e, k, n), device="cuda", dtype=dtype) * 0.05,
+        quant_type,
+        group_size,
+    )
+    if is_awq:
+        qc = int4_w4a16_moe_quant_config(
+            w1.scales,
+            w2.scales,
+            w1_zp=w1.zeros,
+            w2_zp=w2.zeros,
+            block_shape=[0, group_size],
+        )
+    else:
+        qc = nvfp4_w4a16_moe_quant_config(
+            w1.global_scale, w2.global_scale, w1.scales, w2.scales
+        )
+    moe = make_dummy_moe_config(
+        num_experts=e,
+        experts_per_token=topk,
+        hidden_dim=k,
+        intermediate_size=n,
+        in_dtype=dtype,
+        max_num_tokens=32,
+    )
+    moe.is_lora_enabled = quant_format == "awq_lora"
+    experts = MarlinExperts(moe, qc)
+    if quant_format == "awq_lora":
+        from vllm.config import LoRAConfig
+        from vllm.lora.layers import LoRAMapping
+        from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
+        from vllm.model_executor.layers.fused_moe.experts.lora_context import (
+            MoELoRAContext,
+        )
+
+        wrapper = PunicaWrapperGPU(
+            32, 8, "cuda", lora_config=LoRAConfig(max_loras=1, max_lora_rank=8)
+        )
+        mapping = (1,) * m
+        wrapper.update_metadata(
+            LoRAMapping(mapping, mapping, is_prefill=True), [1, None], 2, k
+        )
+        # Zero adapter deltas isolate the base GEMM in the real LoRA path.
+        experts.set_lora_context(
+            MoELoRAContext(
+                w13_lora_a_stacked=tuple(
+                    torch.randn((1, e, 8, k), device="cuda", dtype=dtype)
+                    for _ in range(2)
+                ),
+                w13_lora_b_stacked=tuple(
+                    torch.zeros((1, e, n, 8), device="cuda", dtype=dtype)
+                    for _ in range(2)
+                ),
+                w2_lora_a_stacked=(
+                    torch.randn((1, e, 8, n), device="cuda", dtype=dtype),
+                ),
+                w2_lora_b_stacked=(
+                    torch.zeros((1, e, k, 8), device="cuda", dtype=dtype),
+                ),
+                adapter_enabled=torch.ones(2, device="cuda", dtype=torch.int32),
+                max_loras=1,
+                top_k=topk,
+                w13_num_slices=2,
+                fully_sharded=False,
+                tp_rank=0,
+                tp_size=1,
+                local_num_experts=e,
+                punica_wrapper=wrapper,
+                use_tuned_config=False,
+            )
+        )
+    kernel = mk.FusedMoEKernel(MoEPrepareAndFinalizeNoDPEPModular(), experts)
+    ids = (torch.arange(m * topk, device="cuda").reshape(m, topk) % e).int()
+    weights = torch.full(
+        (m, topk), 1.0 if route == "unit_input" else 0.5, device="cuda"
+    )
+    expected = torch_experts(
+        a,
+        w1.w_ref,
+        w2.w_ref,
+        weights,
+        ids,
+        apply_router_weights_on_input=on_input,
+    )
+    actual = kernel.apply(
+        hidden_states=a,
+        w1=w1.qweight,
+        w2=w2.qweight,
+        topk_weights=weights,
+        topk_ids=ids,
+        global_num_experts=e,
+        activation=MoEActivation.SILU,
+        expert_map=None,
+        apply_router_weight_on_input=on_input,
+    )
+    assert torch.isfinite(actual).all()
+    reference_norm = expected.float().norm()
+    assert reference_norm > 0
+    relative_l2 = (actual.float() - expected.float()).norm() / reference_norm
+    assert relative_l2 <= 0.03
