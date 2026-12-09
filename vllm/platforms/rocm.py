@@ -524,7 +524,7 @@ def _get_backend_priorities(
     use_sparse: bool,
     use_kv_connector: bool = False,
 ) -> list[AttentionBackendEnum]:
-    from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
+    from vllm._aiter_ops import is_aiter_supported_on_cdna, rocm_aiter_ops
 
     if use_sparse:
         return [AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]
@@ -548,7 +548,7 @@ def _get_backend_priorities(
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
-    if is_aiter_found_and_supported():
+    if is_aiter_supported_on_cdna():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     if rocm_aiter_ops.is_rdna_aiter_enabled():
         if on_rdna4():

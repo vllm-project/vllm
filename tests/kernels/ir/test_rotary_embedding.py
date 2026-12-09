@@ -6,7 +6,7 @@ import torch
 import vllm.kernels  # noqa: F401
 from tests.ir.ir_test_utils import assert_close, clone_args, supported_providers
 from vllm import ir
-from vllm._aiter_ops import is_aiter_found_and_supported
+from vllm._aiter_ops import is_aiter_supported_on_cdna
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.platforms import current_platform
 
@@ -46,7 +46,7 @@ def test_rotary_embedding_registration():
     expected = {
         "native": True,
         "vllm_c": True,
-        "aiter": is_aiter_found_and_supported(),
+        "aiter": is_aiter_supported_on_cdna(),
     }
     actual = {
         provider: impl.supported

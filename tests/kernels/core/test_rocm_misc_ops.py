@@ -175,22 +175,24 @@ def test_rocm_aiter_ops_is_aiter_found():
 
 
 @pytest.mark.parametrize(
-    "cdna_version,rdna,default,with_rdna",
-    [(3, False, True, True), (2, False, False, False), (0, True, False, True)],
+    "cdna_version,rdna,supported,on_cdna",
+    [(3, False, True, True), (2, False, False, False), (0, True, True, False)],
 )
-def test_aiter_support_counts_rdna_only_on_request(
-    monkeypatch, cdna_version, rdna, default, with_rdna
+def test_aiter_support_on_cdna_and_rdna(
+    monkeypatch, cdna_version, rdna, supported, on_cdna
 ):
-    """RDNA has no aiter CK build, so it must not pass the default CK gate."""
+    """RDNA has no aiter CK build, so it must not pass the CDNA gates."""
     import vllm._aiter_ops as aiter_ops
     from vllm.platforms import rocm
 
     monkeypatch.setattr(aiter_ops, "IS_AITER_FOUND", True)
     monkeypatch.setattr(rocm, "get_cdna_version", lambda: cdna_version)
     monkeypatch.setattr(rocm, "on_rdna", lambda: rdna)
+    monkeypatch.setattr(aiter_ops.rocm_aiter_ops, "_AITER_ENABLED", True)
 
-    assert aiter_ops.is_aiter_found_and_supported() is default
-    assert aiter_ops.is_aiter_found_and_supported(include_rdna=True) is with_rdna
+    assert aiter_ops.is_aiter_found_and_supported() is supported
+    assert aiter_ops.is_aiter_supported_on_cdna() is on_cdna
+    assert bool(aiter_ops.rocm_aiter_ops.is_enabled()) is on_cdna
 
 
 def test_rocm_aiter_ops_refresh_env_variables_doesnt_crash():

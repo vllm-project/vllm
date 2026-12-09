@@ -604,9 +604,9 @@ def mxfp4_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if current_platform.is_xpu():
         return xpu_mxfp4_quantize(x)
 
-    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm._aiter_ops import is_aiter_supported_on_cdna
 
-    if is_aiter_found_and_supported() and x.dtype == torch.bfloat16:
+    if is_aiter_supported_on_cdna() and x.dtype == torch.bfloat16:
         from vllm.model_executor.layers.quantization.quark.utils import (
             quark_quantize_weight_to_mxfp4,
         )

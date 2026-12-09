@@ -8,7 +8,7 @@ import torch
 # this import will also register the custom ops
 # import vllm.model_executor.kernels.mhc  # noqa: F401
 import vllm.model_executor.kernels.mhc as mhc_kernels
-from vllm._aiter_ops import is_aiter_found_and_supported
+from vllm._aiter_ops import is_aiter_supported_on_cdna
 from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_tilelang
@@ -29,7 +29,7 @@ def _has_tilelang_mhc() -> bool:
 
 
 HAS_TILELANG_MHC = _has_tilelang_mhc()
-HAS_AITER_MHC = is_aiter_found_and_supported()
+HAS_AITER_MHC = is_aiter_supported_on_cdna()
 
 
 @cache
