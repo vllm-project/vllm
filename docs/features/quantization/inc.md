@@ -27,6 +27,10 @@ On Intel platforms, AutoRound recipes are being enabled progressively by format 
 - **`W4A16`**: weight-only, 4-bit weights with 16-bit activations
 - **`W8A16`**: weight-only, 8-bit weights with 16-bit activations
 
+On Intel XPU, W8A16 linear layers support symmetric AutoRound checkpoints exported
+with `--format auto_round:auto_gptq`. vLLM selects the ARK backend (`auto-round-lib`)
+automatically when available and requires it to run this format on XPU.
+
 Additional recipes and formats will be supported in future releases.
 
 ## Quantizing a Model

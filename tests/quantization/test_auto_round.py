@@ -1707,7 +1707,8 @@ def test_inc_config_from_config_accepts_xpu_int2() -> None:
     assert config.backend == "auto"
 
 
-def test_wna16_xpu_int2_prefers_ark_when_available(monkeypatch) -> None:
+@pytest.mark.parametrize("bits", [2, 8])
+def test_wna16_xpu_requires_ark_prefers_it_when_available(monkeypatch, bits) -> None:
     class DummyQuantLinear:
         pass
 
@@ -1719,17 +1720,18 @@ def test_wna16_xpu_int2_prefers_ark_when_available(monkeypatch) -> None:
     )
 
     method = INCWna16Scheme().get_linear_method(
-        make_config(weight_bits=2, group_size=64),
+        make_config(weight_bits=bits, group_size=64),
         object(),
         "layer",
-        make_layer_config(bits=2, group_size=64),
+        make_layer_config(bits=bits, group_size=64),
     )
 
     assert isinstance(method, INCLinearMethod)
     assert isinstance(method.scheme, INCARKLinearMethod)
 
 
-def test_wna16_xpu_int2_requires_ark_when_unavailable(monkeypatch) -> None:
+@pytest.mark.parametrize("bits", [2, 8])
+def test_wna16_xpu_requires_ark_when_unavailable(monkeypatch, bits) -> None:
     monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
     monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     monkeypatch.setattr(
@@ -1739,13 +1741,13 @@ def test_wna16_xpu_int2_requires_ark_when_unavailable(monkeypatch) -> None:
 
     with pytest.raises(
         NotImplementedError,
-        match="INC int2 on XPU requires the ARK backend",
+        match=f"INC int{bits} on XPU requires the ARK backend",
     ):
         INCWna16Scheme().get_linear_method(
-            make_config(weight_bits=2, group_size=64),
+            make_config(weight_bits=bits, group_size=64),
             object(),
             "layer",
-            make_layer_config(bits=2, group_size=64),
+            make_layer_config(bits=bits, group_size=64),
         )
 
 
