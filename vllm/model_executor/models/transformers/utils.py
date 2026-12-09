@@ -35,7 +35,7 @@ from typing import (
 
 import torch
 from torch import nn
-from transformers import AutoModel, PreTrainedModel
+from transformers import AutoModel
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from vllm.logger import init_logger
@@ -47,7 +47,6 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.models.transformers.fx_utils import forward_parameters
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.transformers_utils.config import iter_rope_parameters
 
@@ -407,22 +406,24 @@ def _is_tensor_type(annotation: object) -> bool:
     )
 
 
-def infer_dynamic_arg_dims(cls: type[nn.Module]) -> "DynamicArgDims":
+def infer_dynamic_arg_dims(cls: type[nn.Module], dim: int = 0) -> "DynamicArgDims":
     """Infer `dynamic_arg_dims` from the signature of `cls.forward`.
 
-    The 0-th dimension is dynamic for every argument which is either unannotated
-    or annotated with a tensor type, optionally in a union with other types.
-    String annotations are not resolved.
+    `dim` is dynamic for every argument which is either unannotated or annotated
+    with a tensor type, optionally in a union with other types, and which has no
+    default other than `None`. String annotations are not resolved.
     """
     dims: DynamicArgDims = {}
     for name, param in inspect.signature(cls.forward).parameters.items():
         if name == "self" or param.kind in {param.VAR_POSITIONAL, param.VAR_KEYWORD}:
             continue
+        if param.default not in (None, param.empty):
+            continue
         annotation = param.annotation
         is_union = get_origin(annotation) in {Union, UnionType}
         members = get_args(annotation) if is_union else (annotation,)
         if annotation is param.empty or any(map(_is_tensor_type, members)):
-            dims[name] = 0
+            dims[name] = dim
     return dims
 
 
@@ -519,17 +520,8 @@ def get_default_seq_pooling_type(model_config: "ModelConfig") -> "SequencePoolin
     return "CLS" if has_bidirectional_attention(model) else "LAST"
 
 
-_HEAD_FORWARD_KWARGS = {
-    "return_dict": True,
-    "use_cache": False,
-    "output_router_logits": False,
-}
-"""Head `forward` arguments which must not ask the base model for more."""
-
-
 class _BaseModelOutput(BaseModelOutputWithPast):
-    """Has every other output a head may read (e.g. `cross_attentions`), as
-    `None`."""
+    """Has every other output a head may read (e.g. `cross_attentions`), as `None`."""
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
@@ -538,42 +530,27 @@ class _BaseModelOutput(BaseModelOutputWithPast):
 
 
 class OpaqueBaseModel(nn.Module):
-    """Stands in for `module`, the base model, and for its submodules (e.g. OPT's
+    """Stands in for `base_model` and for its submodules (e.g. OPT's
     `model.decoder`), returning `inputs_embeds` as its output."""
 
-    def __init__(self, module: nn.Module):
+    def __init__(self, base_model: nn.Module):
         super().__init__()
         # Not registered, so the head doesn't own the base model's parameters
-        self.__dict__["module"] = module
+        self.__dict__["_base_model"] = base_model
 
     def forward(self, *args, inputs_embeds: torch.Tensor, **kwargs):
         return _BaseModelOutput(last_hidden_state=inputs_embeds)
 
+    def get_input_embeddings(self) -> nn.Module:
+        # Read by `PreTrainedModel.get_output_embeddings`, which returns `None` if
+        # this fails
+        return self.__dict__["_base_model"].get_input_embeddings()
+
     def __getattr__(self, name: str):
-        module = self.__dict__.get("module")
-        if module is not None and name in module._modules:
-            return OpaqueBaseModel(module._modules[name])
+        base_model = self.__dict__.get("_base_model")
+        if base_model is not None and name in base_model._modules:
+            return OpaqueBaseModel(base_model._modules[name])
         return super().__getattr__(name)
-
-
-@contextmanager
-def stub_base_model(base_model: nn.Module) -> Iterator[None]:
-    """Make the class of `base_model` build `OpaqueBaseModel(base_model)` instead,
-    so that a head can be built without building its base model again."""
-    cls = type(base_model)
-    original = cls.__dict__.get("__new__")
-
-    def new(c, *args, **kwargs):
-        return OpaqueBaseModel(base_model) if c is cls else object.__new__(c)
-
-    cls.__new__ = new  # type: ignore[assignment]
-    try:
-        yield
-    finally:
-        if original is None:
-            del cls.__new__
-        else:
-            cls.__new__ = original
 
 
 def replace_base_model(model: nn.Module, base_model_cls: type[nn.Module]) -> bool:
@@ -592,9 +569,3 @@ def replace_base_model(model: nn.Module, base_model_cls: type[nn.Module]) -> boo
     if not isinstance(base_model := getattr(parent, child_name), OpaqueBaseModel):
         setattr(parent, child_name, OpaqueBaseModel(base_model))
     return True
-
-
-def head_forward_kwargs(model: PreTrainedModel) -> dict[str, bool]:
-    """The `_HEAD_FORWARD_KWARGS` which `model.forward` takes."""
-    parameters = forward_parameters(type(model))
-    return {k: v for k, v in _HEAD_FORWARD_KWARGS.items() if k in parameters}

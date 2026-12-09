@@ -151,12 +151,10 @@ class AttentionFuser(BaseFuser):
         return module
 
     def layer_index(self, module: nn.Module, prefix: str) -> int | None:
-        """The layer `module` computes attention for, from its `layer_idx` or,
-        failing that, the only index in its qualname."""
-        layer_idx = getattr(module, "layer_idx", None)
-        if isinstance(layer_idx, int):
+        """The module's `layer_idx`, else the only index in `prefix`."""
+        if isinstance(layer_idx := getattr(module, "layer_idx", None), int):
             return layer_idx
-        indices = [int(name) for name in prefix.split(".") if name.isdigit()]
+        indices = [int(part) for part in prefix.split(".") if part.isdigit()]
         return indices[0] if len(indices) == 1 else None
 
     def scale(self, module: nn.Module) -> float | None:

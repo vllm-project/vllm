@@ -35,7 +35,6 @@ from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.model_executor.models.transformers.fx_utils import forward_parameters
 from vllm.model_executor.models.transformers.utils import (
     OpaqueBaseModel,
-    head_forward_kwargs,
     init_on_device_without_buffers,
     replace_base_model,
 )
@@ -62,12 +61,11 @@ class ClassificationHead:
         self.model = model
         self.pooled = pooled
         self.dtype = dtype
-        self.kwargs = head_forward_kwargs(model)
         self.takes_attention_mask = "attention_mask" in forward_parameters(type(model))
 
     def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
         """The logits for `inputs_embeds` of shape `[batch, seq_len, hidden]`."""
-        kwargs = dict(self.kwargs)
+        kwargs = {}
         if self.takes_attention_mask:
             kwargs["attention_mask"] = torch.ones(
                 inputs_embeds.shape[:2], dtype=torch.long, device=inputs_embeds.device

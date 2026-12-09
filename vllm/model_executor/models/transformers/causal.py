@@ -17,8 +17,10 @@
 """Transformers modeling backend mixin for causal language models."""
 
 import copy
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -27,6 +29,7 @@ from torch import nn
 from transformers import PreTrainedModel
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -35,27 +38,52 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
 from vllm.model_executor.models.transformers.utils import (
     OpaqueBaseModel,
-    head_forward_kwargs,
     init_on_device_without_buffers,
-    replace_base_model,
-    stub_base_model,
 )
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.dynamic_module import get_transformers_model_class
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from .base import Base
+from .fx_utils import trace_tokenwise_head
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
-OUTPUT_HEAD_ATTR = "output_head"
-"""Attribute in which to store the output head."""
+
+_stubbed_base_models: dict[type, nn.Module] = {}
+
+
+def _new(cls, *args, **kwargs):
+    if (base_model := _stubbed_base_models.get(cls)) is not None:
+        return OpaqueBaseModel(base_model)
+    return object.__new__(cls)
+
+
+@contextmanager
+def stub_base_model(base_model: nn.Module) -> Generator[None]:
+    """Make the class of `base_model` build `OpaqueBaseModel(base_model)` instead,
+    so that a `ForCausalLM` can be built without building its base model again.
+
+    `_new` stays on the class afterwards and builds it as usual, because deleting
+    an assigned `__new__` leaves CPython passing the class's arguments on to
+    `object.__new__`, which rejects them."""
+    cls = type(base_model)
+    if cls.__new__ is object.__new__:
+        cls.__new__ = _new  # type: ignore[assignment]
+    if cls.__new__ is _new:
+        _stubbed_base_models[cls] = base_model
+    try:
+        yield
+    finally:
+        _stubbed_base_models.pop(cls, None)
 
 
 class _OutputEmbeddings:
@@ -72,42 +100,60 @@ class _OutputEmbeddings:
         return self.project(hidden_states)
 
 
+class HeadKind(Enum):
+    """How the output head of a `ForCausalLM` is run."""
+
+    LM_HEAD = auto()
+    """`lm_head` and `LogitsProcessor` with the probed `scale` and `soft_cap`."""
+    PRE_HEAD = auto()
+    """`pre_head` on every token in `forward`, then `LM_HEAD`, so that
+    LoRA can index its adapters by token."""
+    OPAQUE = auto()
+    """The whole `ForCausalLM` in `compute_logits`, calling `lm_head` itself."""
+
+
 @dataclass
 class OutputHead:
     """What a `ForCausalLM` applies after its base model."""
 
-    module: PreTrainedModel | None
-    """The `ForCausalLM` with its base model stubbed out, or `None` if it applies
-    nothing but its output embeddings, `scale` and `soft_cap`, which `lm_head` and
-    `LogitsProcessor` compute on their own."""
-    output_embeddings: _OutputEmbeddings
-    """Stands in for the output embeddings in `module`."""
+    model: PreTrainedModel | None
+    """The `ForCausalLM` with its base model stubbed out, until `kind` is decided."""
     in_features: int
     """The input size of the output embeddings."""
-    renames: dict[str, str]
-    """Checkpoint name -> vLLM name of the head's weights and their modules."""
-    forward_kwargs: dict[str, bool]
-    """The `head_forward_kwargs` of `module`."""
+    output_embeddings: _OutputEmbeddings = field(default_factory=_OutputEmbeddings)
+    """Stands in for the output embeddings in `model`."""
+    weights_mapper: WeightsMapper = field(default_factory=WeightsMapper)
+    """Maps the checkpoint names of the head's weights and modules to vLLM's."""
+    kind: HeadKind = HeadKind.OPAQUE
     scale: float = 1.0
     soft_cap: float | None = None
-
-    def weights_mapper(self) -> WeightsMapper:
-        renames = {
-            re.compile(rf"^{re.escape(k)}$"): v
-            for k, v in self.renames.items()
-            if k != v
-        }
-        return WeightsMapper(orig_to_new_regex=renames)
+    pre_head: nn.Module | None = None
 
 
-def to_output_head(
-    model: PreTrainedModel, base_model_cls: type[nn.Module] = OpaqueBaseModel
-) -> OutputHead | None:
-    """Turn `model`, a `ForCausalLM`, into its output head in place.
+def _module_renames(renames: dict[str, str]) -> dict[str, str]:
+    """The largest modules whose weights all move together under `renames`, mapped
+    to where they move (e.g. `decoder` -> `lm_head` for Ettin's `decoder.weight` and
+    `decoder.bias`). Unlike weight names, these also rename names below them, such as
+    LoRA's `decoder.lora_A.weight` and quantization configs' module names."""
+    targets: dict[str, set[str]] = {}
+    for name, new_name in renames.items():
+        parts = name.split(".")
+        for i in range(1, len(parts) + 1):
+            suffix = "".join(f".{part}" for part in parts[i:])
+            # "" if the weight's name below this module changes, so it can't move whole
+            target = new_name.removesuffix(suffix) if new_name.endswith(suffix) else ""
+            targets.setdefault(".".join(parts[:i]), set()).add(target)
+    moved = {k: t.pop() for k, t in targets.items() if len(t) == 1 and "" not in t}
+    return {
+        k: v for k, v in moved.items() if k.rpartition(".")[0] not in moved and k != v
+    }
 
-    The base model, the submodule of type `base_model_cls`, is replaced with
-    `OpaqueBaseModel` (unless it already is one), and the output embeddings with
-    `_OutputEmbeddings`, so
+
+def to_output_head(model: PreTrainedModel) -> OutputHead | None:
+    """Turn `model`, a `ForCausalLM` built with `stub_base_model`, into its output
+    head in place.
+
+    The output embeddings are replaced with `_OutputEmbeddings`, so
     `model(inputs_embeds=h)` applies everything the `ForCausalLM` applies after its
     base model (e.g. a dense -> act -> norm transform, a soft cap, a scale).
 
@@ -117,12 +163,21 @@ def to_output_head(
     vocab_size = model.config.get_text_config().vocab_size
     if not isinstance(embeddings, nn.Linear) or embeddings.out_features != vocab_size:
         return None
-    if not replace_base_model(model, base_model_cls):
+    if not any(isinstance(m, OpaqueBaseModel) for m in model.modules()):
         return None
     output_embeddings = _OutputEmbeddings()
     params = {id(embeddings.weight): "lm_head.weight"}
     if embeddings.bias is not None:
         params[id(embeddings.bias)] = "lm_head.bias"
+    # Tying is off, so the sources of ties to the output embeddings (e.g. Roberta's
+    # `lm_head.bias`) are separate parameters, and checkpoints only hold those
+    embeddings_name = next(n for n, m in model.named_modules() if m is embeddings)
+    tied = getattr(model, "_tied_weights_keys", None)
+    for target, source in tied.items() if isinstance(tied, dict) else ():
+        module_name, _, param_name = target.rpartition(".")
+        if module_name == embeddings_name:
+            with suppress(AttributeError):
+                params[id(model.get_parameter(source))] = f"lm_head.{param_name}"
     renames: dict[str, str] = {}
     for name, module in list(model.named_modules(remove_duplicate=False)):
         for param_name, param in list(module.named_parameters(recurse=False)):
@@ -136,17 +191,18 @@ def to_output_head(
                 delattr(module, child_name)
                 setattr(module, child_name, output_embeddings)
     for name, _ in model.named_parameters():
-        renames[name] = maybe_prefix(OUTPUT_HEAD_ATTR, name)
-    # Quantization configs name modules, not parameters
-    for name, new_name in list(renames.items()):
-        if "." in name:
-            renames.setdefault(name.rpartition(".")[0], new_name.rpartition(".")[0])
+        renames[name] = maybe_prefix("opaque_head", name)
+    # Into `opaque_head` first, as Ettin's `lm_head` moves there and `decoder` to it
+    module_renames = sorted(
+        _module_renames(renames).items(),
+        key=lambda kv: not kv[1].startswith("opaque_head."),
+    )
+    prefixes = {re.compile(rf"^{re.escape(k)}(?=\.|$)"): v for k, v in module_renames}
     return OutputHead(
-        module=model,
+        model=model,
         output_embeddings=output_embeddings,
         in_features=embeddings.in_features,
-        renames=renames,
-        forward_kwargs=head_forward_kwargs(model),
+        weights_mapper=WeightsMapper(orig_to_new_regex=prefixes),
     )
 
 
@@ -156,13 +212,22 @@ def probe_output_head(
     """The `scale` and `soft_cap` of `LogitsProcessor` which `output_head` applies
     after its output embeddings, which must still be the identity, or `None` if it
     applies anything else."""
-    assert (model := output_head.module) is not None
+    assert (model := output_head.model) is not None
     # Heads with parameters apply more than a scale or a soft cap
     if next(model.parameters(), None) is not None:
         return None
-    hidden_states = 50 * torch.randn(1, 3, hidden_size)
-    hidden_states[0, 0, :2] = torch.tensor([1.0, 1e6])
-    logits = model(inputs_embeds=hidden_states, **output_head.forward_kwargs).logits
+    # On the CPU in float64 whatever vLLM's defaults are, so that bf16 rounding can't
+    # hide a scale and meta tensors can't be read
+    kwargs = dict(dtype=torch.float64, device="cpu")
+    hidden_states = torch.linspace(-50, 50, 3 * hidden_size, **kwargs)
+    hidden_states = hidden_states.view(1, 3, hidden_size)
+    hidden_states[0, 0, :2] = torch.tensor([1.0, 1e6], **kwargs)
+    try:
+        logits = model(inputs_embeds=hidden_states).logits.double()
+    except Exception:
+        return None
+    if logits.shape != hidden_states.shape:
+        return None
     # A scale maps 1 to itself and a soft cap maps large logits to itself
     scale, soft_cap = logits[0, 0, :2].tolist()
     if torch.allclose(logits, scale * hidden_states):
@@ -172,8 +237,38 @@ def probe_output_head(
     return None
 
 
+class _PPMissingLinear(PPMissingLayer, LinearBase):
+    def __init__(self):
+        nn.Module.__init__(self)
+
+
+def split_tokenwise_head(head: OutputHead) -> None:
+    assert head.model is not None
+    projection = nn.Identity()
+    head.output_embeddings.project = projection
+    try:
+        transform, renames = trace_tokenwise_head(head.model, projection)
+    finally:
+        head.output_embeddings.project = None
+
+    moved_modules = _module_renames(
+        {f"opaque_head.{path}": f"pre_head.{name}" for path, name in renames.items()}
+    )
+    head.weights_mapper |= WeightsMapper(
+        orig_to_new_regex={
+            re.compile(rf"^{re.escape(path)}(?=\.|$)"): target
+            for path, target in moved_modules.items()
+        }
+    )
+    head.pre_head = transform
+    head.model = None
+    head.kind = HeadKind.PRE_HEAD
+
+
 class CausalMixin(VllmModelForTextGeneration, Base):
     embedding_modules = {"lm_head": "output_embeddings"}
+    lm_head: nn.Module
+    logits_processor: LogitsProcessor
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip VllmModelForTextGeneration.__init__ and call the next class in MRO
@@ -181,25 +276,34 @@ class CausalMixin(VllmModelForTextGeneration, Base):
             vllm_config=vllm_config, prefix=prefix
         )
 
-        if not self.pp_group.is_last_rank:
-            self.lm_head = PPMissingLayer()
-            return
-
-        output_head = self._output_head
-        vocab_size = self.text_config.vocab_size
-        if output_head is None:
-            in_features = self.text_config.hidden_size
-            scale = getattr(self.text_config, "logit_scale", 1.0)
-            soft_cap = getattr(self.text_config, "final_logit_softcapping", None)
+        spec = self._head_spec
+        self.pre_head: nn.Module | None = None
+        self.opaque_head: nn.Module | None = None
+        if self.pp_group.is_last_rank:
+            self._init_lm_head(spec, prefix)
         else:
-            in_features = output_head.in_features
-            scale, soft_cap = output_head.scale, output_head.soft_cap
+            self.lm_head = PPMissingLayer()
+        match spec.kind:
+            case HeadKind.LM_HEAD:
+                # Batch-sharded sampling checks for this
+                self.compute_logits_local = lambda hidden_states: self.logits_processor(
+                    self.lm_head, hidden_states, self.lm_head.bias, skip_gather=True
+                )
+            case HeadKind.PRE_HEAD:
+                assert spec.pre_head is not None
+                self._init_pre_head(spec.pre_head)
+            case HeadKind.OPAQUE:
+                assert spec.model is not None
+                self._init_opaque_head(spec.model, spec.output_embeddings)
+
+    def _init_lm_head(self, spec: OutputHead, prefix: str) -> None:
+        vocab_size = self.text_config.vocab_size
         self.logits_processor = LogitsProcessor(
-            vocab_size, scale=scale, soft_cap=soft_cap
+            vocab_size, scale=spec.scale, soft_cap=spec.soft_cap
         )
         self.lm_head = ParallelLMHead(
             vocab_size,
-            in_features,
+            spec.in_features,
             quant_config=self.quant_config,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
@@ -208,48 +312,86 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                 if isinstance(module, VocabParallelEmbedding):
                     self.lm_head = self.lm_head.tie_weights(module)
                     break
-        if output_head is not None:
-            self._use_output_head(output_head)
-        # Batch-sharded sampling checks for this, and kept heads need the full vocab
-        if output_head is None or output_head.module is None:
-            self.compute_logits_local = lambda hidden_states: self.logits_processor(
-                self.lm_head, hidden_states, self.lm_head.bias, skip_gather=True
+
+    def _init_pre_head(self, transform: nn.Module) -> None:
+        if not self.pp_group.is_last_rank:
+            self.pre_head = PPMissingLayer()
+            for name, layer in transform.named_children():
+                if isinstance(layer, nn.Linear):
+                    self.pre_head.add_module(name, _PPMissingLinear())
+            return
+        self.pre_head = transform
+        self.recursive_replace(self.pre_head, prefix="pre_head")
+        self.init_parameters(self.pre_head)
+        drafter = self.vllm_config.speculative_config
+        if drafter is not None and drafter.uses_target_hidden_states:
+            self.register_buffer(
+                "_drafter_hidden_states",
+                torch.empty(
+                    self.vllm_config.scheduler_config.max_num_batched_tokens,
+                    self.text_config.hidden_size,
+                    dtype=self.model_config.dtype,
+                ),
+                persistent=False,
             )
+            self.get_mtp_target_hidden_states = lambda: self._drafter_hidden_states
+
+    def _init_opaque_head(
+        self, model: PreTrainedModel, output_embeddings: _OutputEmbeddings
+    ) -> None:
+        if not self.pp_group.is_last_rank:
+            self.opaque_head = PPMissingLayer()
+            return
+        # The head runs after the projection, so every rank needs all logits
+        self.logits_processor.use_all_gather = True
+        output_embeddings.project = self._project
+        self.recursive_replace(model, prefix="opaque_head")
+        self.init_parameters(model)
+        self.opaque_head = model
 
     def _create_hf_to_vllm_mapper(self):
         super()._create_hf_to_vllm_mapper()
         # Created here so the quantization config also gets the head's renames
-        self._output_head = None
-        if self.pp_group.is_last_rank:
-            self._output_head = self._create_output_head()
-        if self._output_head is not None:
-            # Before the base model's mappings, which expect the base model's names
-            mapper = self._output_head.weights_mapper()
-            self.hf_to_vllm_mapper = mapper | self.hf_to_vllm_mapper
+        self._head_spec = self._create_output_head()
+        # Before the base model's mappings, which expect the base model's names
+        mapper = self._head_spec.weights_mapper
+        self.hf_to_vllm_mapper = mapper | self.hf_to_vllm_mapper
 
-    def _create_output_head(self) -> OutputHead | None:
-        """The output head of the model's Transformers class, or `None` if there is
-        none, in which case `lm_head` and the config's logit scaling are assumed."""
+    def _create_output_head(self) -> OutputHead:
+        """The output head of the model's Transformers class, run as the first
+        `HeadKind` it supports, or `lm_head` with the config's logit scaling if it has
+        none or it cannot be run."""
+        hidden_size = self.text_config.hidden_size
+        fallback = OutputHead(
+            model=None,
+            in_features=hidden_size,
+            kind=HeadKind.LM_HEAD,
+            scale=getattr(self.text_config, "logit_scale", None) or 1.0,
+            soft_cap=getattr(self.text_config, "final_logit_softcapping", None),
+        )
         for architecture in self.config.architectures or []:
             model_cls = get_transformers_model_class(architecture, self.model_config)
             if model_cls is not None:
                 break
         else:
-            return None
+            return fallback
+        # Already built as `self.model` (e.g. Llama4, whose `AutoModel` is its
+        # `ForConditionalGeneration`), so there is no head after it to run
+        if model_cls is type(self.model):
+            return fallback
         # Tying would look for the input embeddings in the base model, a stub
         config = copy.deepcopy(self.config)
         config.tie_word_embeddings = False
         config.get_text_config().tie_word_embeddings = False
-        hidden_size = self.text_config.hidden_size
         try:
             with init_on_device_without_buffers("meta"), stub_base_model(self.model):
                 model = model_cls._from_config(config, dtype=self.model_config.dtype)
             output_head = to_output_head(model.eval())
             if output_head is None:
-                return None
+                return fallback
             # Fails for heads which need more of the base model than its output
             hidden_states = torch.empty(1, 3, hidden_size, device="meta")
-            model(inputs_embeds=hidden_states, **output_head.forward_kwargs)
+            model(inputs_embeds=hidden_states)
         except Exception as e:
             logger.warning(
                 "Could not run the output head of %s, so `lm_head` and the "
@@ -257,24 +399,14 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                 model_cls.__name__,
                 e,
             )
-            return None
+            return fallback
         if logit_transform := probe_output_head(output_head, hidden_size):
             output_head.scale, output_head.soft_cap = logit_transform
-            output_head.module = None
+            output_head.model = None
+            output_head.kind = HeadKind.LM_HEAD
+        elif self.vllm_config.lora_config is not None:
+            split_tokenwise_head(output_head)
         return output_head
-
-    def _use_output_head(self, output_head: OutputHead):
-        """Run the head on the logits of `lm_head`, unless it is only the output
-        embeddings."""
-        if (module := output_head.module) is None:
-            return
-        # The head runs after the projection, so every rank needs all logits
-        self.logits_processor.use_all_gather = True
-        output_head.output_embeddings.project = self._project
-        self.replace_modules(module, prefix=OUTPUT_HEAD_ATTR)
-        self.init_parameters(module)
-        self.output_head_kwargs = output_head.forward_kwargs
-        setattr(self, OUTPUT_HEAD_ATTR, module)
 
     def _project(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """The output embeddings, which give the logits on every TP rank."""
@@ -284,7 +416,7 @@ class CausalMixin(VllmModelForTextGeneration, Base):
 
     def load_weights(self, weights: Iterable[tuple[str, "torch.Tensor"]]) -> set[str]:
         """A thin wrapper around `Base.load_weights` to handle the lm_head bias."""
-        lm_head_bias = set()
+        lm_head_bias: set[str] = set()
         load_device = self.vllm_config.load_config.device or self.device_config.device
 
         def auto_load_lm_head_bias(weights):
@@ -296,17 +428,25 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                     with torch.device(load_device):
                         self.lm_head._register_bias()
                     self.lm_head.bias.weight_loader(self.lm_head.bias, weight)
-                    lm_head_bias.add(name)
+                    lm_head_bias.add("lm_head.bias")
                 else:
                     yield name, weight
 
         return super().load_weights(auto_load_lm_head_bias(weights)) | lm_head_bias
 
+    def forward(self, *args, **kwargs) -> torch.Tensor | IntermediateTensors:
+        output = super().forward(*args, **kwargs)
+        if self.pre_head is None or isinstance(output, IntermediateTensors):
+            return output
+        hidden_states, *aux = output if isinstance(output, tuple) else (output,)
+        if (buffer := getattr(self, "_drafter_hidden_states", None)) is not None:
+            offset = dbo_current_ubatch_token_offset()
+            buffer[offset : offset + hidden_states.shape[0]].copy_(hidden_states)
+        hidden_states = self.pre_head(hidden_states)
+        return (hidden_states, *aux) if aux else hidden_states
+
     def compute_logits(self, hidden_states: "torch.Tensor") -> "torch.Tensor | None":
-        output_head = getattr(self, OUTPUT_HEAD_ATTR, None)
-        if output_head is None:
+        if (opaque_head := self.opaque_head) is None:
             return self.logits_processor(self.lm_head, hidden_states, self.lm_head.bias)
-        output = output_head(
-            inputs_embeds=hidden_states.unsqueeze(0), **self.output_head_kwargs
-        )
+        output = opaque_head(inputs_embeds=hidden_states.unsqueeze(0))
         return output.logits.squeeze(0)

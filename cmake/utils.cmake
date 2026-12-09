@@ -1,3 +1,5 @@
+include("${CMAKE_CURRENT_LIST_DIR}/cuda_archs.cmake")
+
 #
 # Attempt to find the python package that uses the same python executable as
 # `EXECUTABLE` and is one of the `SUPPORTED_VERSIONS`.
@@ -369,175 +371,130 @@ macro(set_gencode_flags_for_srcs)
 endmacro()
 
 #
-# For the given `SRC_CUDA_ARCHS` list of gencode versions in the form
-#  `<major>.<minor>[letter]` compute the "loose intersection" with the
-#  `TGT_CUDA_ARCHS` list of gencodes. We also support the `+PTX` suffix in
-#  `SRC_CUDA_ARCHS` which indicates that the PTX code should be built when there
-#  is a CUDA_ARCH in `TGT_CUDA_ARCHS` that is equal to or larger than the
-#  architecture in `SRC_CUDA_ARCHS`.
-# The loose intersection is defined as:
-#   { max{ x \in tgt | x <= y } | y \in src, { x \in tgt | x <= y } != {} }
-#  where `<=` is the version comparison operator.
-# In other words, for each version in `TGT_CUDA_ARCHS` find the highest version
-#  in `SRC_CUDA_ARCHS` that is less or equal to the version in `TGT_CUDA_ARCHS`.
-# We have special handling for x.0a, if x.0a is in `SRC_CUDA_ARCHS` and x.0 is
-#  in `TGT_CUDA_ARCHS` then we should remove x.0a from `SRC_CUDA_ARCHS` and add
-#  x.0a to the result (and remove x.0 from TGT_CUDA_ARCHS).
-# The result is stored in `OUT_CUDA_ARCHS`.
+# Select the architectures a kernel supports with the current CUDA compiler and
+# take their loose intersection with `TGT_CUDA_ARCHS`.
+#
+# The supported architectures (ARGN) are listed after the minimum CUDA version
+# that can build them, written as a `<version>:` marker; architectures before
+# the first marker need no minimum version. A family target overrides covered
+# arch-specific targets declared for older compilers. Lists can be concatenated.
 #
 # Example:
-#   SRC_CUDA_ARCHS="7.5;8.0;8.6;9.0;9.0a"
-#   TGT_CUDA_ARCHS="8.0;8.9;9.0"
-#   cuda_archs_loose_intersection(OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)
-#   OUT_CUDA_ARCHS="8.0;8.6;9.0;9.0a"
+#   cuda_archs_for_compiler(OUT "9.0;10.0"
+#     12.0: 9.0a
+#     12.8: 10.0a 10.1a 10.3a
+#     13.0: 10.0f 10.7f)
+#   OUT is "9.0a;10.0a" with CUDA 12.9 and "9.0a;10.0f" with CUDA 13.0.
 #
-# Example With PTX:
-#   SRC_CUDA_ARCHS="8.0+PTX"
-#   TGT_CUDA_ARCHS="9.0"
-#   cuda_archs_loose_intersection(OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)
-#   OUT_CUDA_ARCHS="8.0+PTX"
-#
-function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)
-  set(_SRC_CUDA_ARCHS "${SRC_CUDA_ARCHS}")
-  set(_TGT_CUDA_ARCHS ${TGT_CUDA_ARCHS})
-
-  # handle +PTX suffix: separate base arch for matching, record PTX requests
-  set(_PTX_ARCHS)
-  foreach(_arch ${_SRC_CUDA_ARCHS})
-    if(_arch MATCHES "\\+PTX$")
-      string(REPLACE "+PTX" "" _base "${_arch}")
-      list(APPEND _PTX_ARCHS "${_base}")
-      list(REMOVE_ITEM _SRC_CUDA_ARCHS "${_arch}")
-      list(APPEND _SRC_CUDA_ARCHS "${_base}")
-    endif()
-  endforeach()
-  list(REMOVE_DUPLICATES _PTX_ARCHS)
-  list(REMOVE_DUPLICATES _SRC_CUDA_ARCHS)
-
-  # Handle architecture-specific suffixes (a/f) for SRC entries. Each step runs
-  # over all SRC entries before the next, so a family fallback never takes a
-  # TGT entry that another SRC entry matches by name:
-  #  1. exact base match: TGT has x.y, output SRC's x.ya / x.yf;
-  #  2. cross-suffix match: TGT has x.ya (preferred) or x.yf, output that;
-  #  3. family fallback ('f' only): x.yf code never runs on a lower minor, so
-  #     take the first remaining TGT entry with the same major and a version
-  #     >= x.y, highest x.y first (an approximation of the CUDA family table).
-  #     E.g. SRC="12.0f" matches TGT="12.1a". The output uses TGT's value to
-  #     preserve the user's compilation flags.
-  set(_CUDA_ARCHS)
-  foreach(_arch ${_SRC_CUDA_ARCHS})
-    if(_arch MATCHES "[af]$")
-      string(REGEX REPLACE "[af]$" "" _base "${_arch}")
-      if("${_base}" IN_LIST _TGT_CUDA_ARCHS)
-        list(REMOVE_ITEM _SRC_CUDA_ARCHS "${_arch}")
-        list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_base}")
-        list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_base}a" "${_base}f")
-        list(APPEND _CUDA_ARCHS "${_arch}")
+function(cuda_archs_for_compiler OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
+  set(_min 0)
+  set(_supported)
+  foreach(_tok ${ARGN})
+    if(_tok MATCHES "^(.+):$")
+      set(_min ${CMAKE_MATCH_1})
+    elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL _min)
+      list(APPEND _supported ${_tok})
+      if(NOT DEFINED _min_${_tok} OR _min VERSION_GREATER _min_${_tok})
+        set(_min_${_tok} "${_min}")
       endif()
     endif()
   endforeach()
-
-  set(_family_bases)
-  foreach(_arch ${_SRC_CUDA_ARCHS})
-    if(_arch MATCHES "[af]$")
-      list(REMOVE_ITEM _SRC_CUDA_ARCHS "${_arch}")
-      string(REGEX REPLACE "[af]$" "" _base "${_arch}")
-      if("${_base}a" IN_LIST _TGT_CUDA_ARCHS)
-        list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_base}a")
-        list(APPEND _CUDA_ARCHS "${_base}a")
-      elseif("${_base}f" IN_LIST _TGT_CUDA_ARCHS)
-        list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_base}f")
-        list(APPEND _CUDA_ARCHS "${_base}f")
-      elseif(_arch MATCHES "f$")
-        list(APPEND _family_bases "${_base}")
-      endif()
-    endif()
-  endforeach()
-
-  list(SORT _family_bases COMPARE NATURAL ORDER DESCENDING)
-  foreach(_base ${_family_bases})
-    string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _src_major "${_base}")
-    foreach(_tgt ${_TGT_CUDA_ARCHS})
-      string(REGEX REPLACE "[af]$" "" _tgt_base "${_tgt}")
-      string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" _tgt_major "${_tgt_base}")
-      if(_tgt_major STREQUAL _src_major AND
-         _tgt_base VERSION_GREATER_EQUAL _base)
-        list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_tgt}")
-        list(APPEND _CUDA_ARCHS "${_tgt}")
-        break()
-      endif()
-    endforeach()
-  endforeach()
-
-  # Symmetric handling: if TGT has x.ya/f and SRC has x.y (without suffix),
-  # preserve TGT's suffix in the output.
-  set(_tgt_copy ${_TGT_CUDA_ARCHS})
-  foreach(_arch ${_tgt_copy})
-    if(_arch MATCHES "[af]$")
-      string(REGEX REPLACE "[af]$" "" _base "${_arch}")
-      if ("${_base}" IN_LIST _SRC_CUDA_ARCHS)
-        list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_arch}")
-        list(APPEND _CUDA_ARCHS "${_arch}")
-        if (NOT "${_base}" IN_LIST _TGT_CUDA_ARCHS)
-          list(REMOVE_ITEM _SRC_CUDA_ARCHS "${_base}")
+  foreach(_family ${_supported})
+    if(_family MATCHES "^([0-9]+[.][0-9]+)f$")
+      set(_family_ver "${CMAKE_MATCH_1}")
+      foreach(_arch ${_supported})
+        if(_arch MATCHES "^([0-9]+[.][0-9]+)a$")
+          set(_arch_ver "${CMAKE_MATCH_1}")
+          if(NOT _min_${_family} VERSION_GREATER _min_${_arch})
+            continue()
+          endif()
+          _vllm_cuda_family_covers(_covered "${_family_ver}" "${_arch_ver}")
+          if(_covered)
+            list(REMOVE_ITEM _supported "${_arch}")
+          endif()
         endif()
-      endif()
+      endforeach()
     endif()
   endforeach()
-
-  list(SORT _SRC_CUDA_ARCHS COMPARE NATURAL ORDER ASCENDING)
-
-  # for each ARCH in TGT_CUDA_ARCHS find the highest arch in SRC_CUDA_ARCHS that
-  # is less or equal to ARCH (but has the same major version since SASS binary
-  # compatibility is only forward compatible within the same major version).
-  foreach(_ARCH ${_TGT_CUDA_ARCHS})
-    set(_TMP_ARCH)
-    # Extract the major version of the target arch
-    string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" TGT_ARCH_MAJOR "${_ARCH}")
-    foreach(_SRC_ARCH ${_SRC_CUDA_ARCHS})
-      # Extract the major version of the source arch
-      string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" SRC_ARCH_MAJOR "${_SRC_ARCH}")
-      # Check version-less-or-equal, and allow PTX arches to match across majors
-      if (_SRC_ARCH VERSION_LESS_EQUAL _ARCH)
-        if (_SRC_ARCH IN_LIST _PTX_ARCHS OR SRC_ARCH_MAJOR STREQUAL TGT_ARCH_MAJOR)
-          set(_TMP_ARCH "${_SRC_ARCH}")
-        endif()
-      else()
-        # If we hit a version greater than the target, we can break
-        break()
-      endif()
-    endforeach()
-
-    # If we found a matching _TMP_ARCH, append it to _CUDA_ARCHS
-    if (_TMP_ARCH)
-      list(APPEND _CUDA_ARCHS "${_TMP_ARCH}")
-    endif()
-  endforeach()
-
-  list(REMOVE_DUPLICATES _CUDA_ARCHS)
-
-  # reapply +PTX suffix to architectures that requested PTX
-  set(_FINAL_ARCHS)
-  foreach(_arch ${_CUDA_ARCHS})
-    if(_arch IN_LIST _PTX_ARCHS)
-      list(APPEND _FINAL_ARCHS "${_arch}+PTX")
-    else()
-      list(APPEND _FINAL_ARCHS "${_arch}")
-    endif()
-  endforeach()
-  set(_CUDA_ARCHS ${_FINAL_ARCHS})
-
-  set(${OUT_CUDA_ARCHS} ${_CUDA_ARCHS} PARENT_SCOPE)
+  cuda_archs_loose_intersection(_archs "${_supported}" "${TGT_CUDA_ARCHS}")
+  set(${OUT_CUDA_ARCHS} ${_archs} PARENT_SCOPE)
 endfunction()
 
-
-function(cuda_archs_sm90plus OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
-    cuda_archs_loose_intersection(_archs "9.0a;10.0f;10.7f;11.0f;12.0f" "${TGT_CUDA_ARCHS}")
+#
+# Add CUDA sources to an extension when the compiler and target architectures
+# support them.
+#
+# optional_cuda_sources(<name>
+#   ARCHS <archs>                  - supported archs, see cuda_archs_for_compiler;
+#                                    x.yaf (or x.y*) is x.yf from CUDA 13.0 and
+#                                    x.ya before
+#   SRCS <src>...                  - built for the selected archs
+#   [EXT <prefix>]                 - extension to add to (default
+#                                    VLLM_STABLE_EXT): SRCS go to <prefix>_SRC,
+#                                    DEFINES to <prefix>_DEFINES
+#   [DEFINES <def>...]             - extension compile definitions
+#   [COMPILE_OPTIONS <opt>...]     - extra CUDA compile options for SRCS
+#   [INCLUDE_DIRECTORIES <dir>...] - extra include directories for SRCS
+# )
+#
+function(optional_cuda_sources NAME)
+  cmake_parse_arguments(ocs "" "EXT"
+    "ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES" ${ARGN})
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1f")
   else()
-    cuda_archs_loose_intersection(_archs "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${TGT_CUDA_ARCHS}")
+    list(TRANSFORM ocs_ARCHS REPLACE "^([0-9.]+)(af|[*])$" "\\1a")
   endif()
-  set(${OUT_CUDA_ARCHS} ${_archs} PARENT_SCOPE)
+  if(NOT ocs_EXT)
+    set(ocs_EXT VLLM_STABLE_EXT)
+  endif()
+  cuda_archs_for_compiler(_archs "${CUDA_ARCHS}" ${ocs_ARCHS})
+  if(NOT _archs)
+    message(STATUS "Not building ${NAME}: no supported archs for CUDA "
+                   "${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
+    return()
+  endif()
+  set_gencode_flags_for_srcs(SRCS "${ocs_SRCS}" CUDA_ARCHS "${_archs}")
+  if(ocs_COMPILE_OPTIONS)
+    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY COMPILE_OPTIONS
+      "$<$<COMPILE_LANGUAGE:CUDA>:${ocs_COMPILE_OPTIONS}>")
+  endif()
+  if(ocs_INCLUDE_DIRECTORIES)
+    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY INCLUDE_DIRECTORIES
+      ${ocs_INCLUDE_DIRECTORIES})
+  endif()
+  set(${ocs_EXT}_SRC ${${ocs_EXT}_SRC} ${ocs_SRCS} PARENT_SCOPE)
+  set(${ocs_EXT}_DEFINES ${${ocs_EXT}_DEFINES} ${ocs_DEFINES} PARENT_SCOPE)
+  message(STATUS "Building ${NAME} for archs: ${_archs}")
+endfunction()
+
+#
+# Run a Python kernel generator at configure time. It reruns only when the
+# script or its ARGS change; its output goes to <binary dir>/<name>_generation.log.
+#
+function(generate_cuda_sources NAME SCRIPT)
+  cmake_parse_arguments(gen "" "" "ARGS;PYTHONPATH" ${ARGN})
+  file(MD5 "${SCRIPT}" _hash)
+  set(_key "${_hash};${gen_ARGS}")
+  string(TOUPPER "${NAME}_GEN_KEY" _cache_var)
+  if("$CACHE{${_cache_var}}" STREQUAL "${_key}")
+    message(STATUS "${NAME} generation script has not changed, skipping generation.")
+    return()
+  endif()
+  set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
+  list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
+  list(JOIN gen_PYTHONPATH ":" _pythonpath)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_pythonpath}"
+      ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
+    RESULT_VARIABLE _result
+    OUTPUT_FILE "${_log}"
+    ERROR_FILE "${_log}")
+  if(NOT _result EQUAL 0)
+    message(FATAL_ERROR "${NAME} generation failed (${_result}), see ${_log}")
+  endif()
+  set(${_cache_var} "${_key}" CACHE INTERNAL "")
+  message(STATUS "${NAME} generation completed successfully.")
 endfunction()
 
 #
