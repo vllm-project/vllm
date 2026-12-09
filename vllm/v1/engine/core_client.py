@@ -1493,7 +1493,7 @@ class AsyncMPClient(MPClient):
         return await self.call_utility_consensus_async("get_weight_version")
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
-        return await self.call_utility_async("add_lora", lora_request)
+        return await self.call_utility_consensus_async("add_lora", lora_request)
 
     async def remove_lora_async(self, lora_id: int) -> bool:
         return await self.call_utility_async("remove_lora", lora_id)
