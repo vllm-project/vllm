@@ -24,7 +24,7 @@ The identity does not cover the vLLM code that computes the KV, so engines on di
 
 ## Reading the identity
 
-- The `kv_identity` label of `vllm:cache_config_info` carries the identity, so a router can pair engines whose labels are equal.
+- The `kv_identity` label of `vllm:cache_config_info` carries the identity. Equal labels are necessary for a router to pair two engines, but not sufficient: NIXL pairs must also run the same vLLM version and match the other settings in [What must match between P and D](nixl_connector_compatibility.md#what-must-match-between-p-and-d).
 - `GET /kv_identity` returns the identity and its components for each data-parallel rank, so a mismatch names its cause:
 
 ```json
