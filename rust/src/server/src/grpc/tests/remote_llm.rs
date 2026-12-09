@@ -1410,6 +1410,77 @@ async fn remote_llm_engine_error_reaches_the_client() {
         ]"#]].assert_eq(&pretty(&json!(responses)));
 }
 
+/// An engine error mid-stream ends a streaming `/v1/responses` with
+/// `response.failed`. A local engine reports the usage and that the model
+/// failed. Over `GrpcLlm` the worker turns the error into a gRPC status, so
+/// the usage never arrives and the message differs. Pinned here as the current
+/// behavior.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_responses_stream_engine_error_differs_from_local() {
+    let body = json!({"model": "test-model", "input": "hello", "stream": true});
+    let (app, server_task, engine_task) = remote_llm_app(
+        FakeTextBackend::default(),
+        serve_request(h_then_engine_error, drop),
+    )
+    .await;
+    let (_, remote) = post_json(app, "/v1/responses", &body).await;
+    finish_engine(engine_task).await;
+    server_task.abort();
+    let (app, engine_task) = local_app(serve_request(h_then_engine_error, drop)).await;
+    let (_, local) = post_json(app, "/v1/responses", &body).await;
+    finish_engine(engine_task).await;
+
+    let [remote, local] = [remote, local].map(|events| {
+        let last = events.as_array().and_then(|e| e.last()).expect("events").clone();
+        let response = &last["response"];
+        json!({
+            "type": last["type"],
+            "status": response["status"],
+            "usage": response["usage"],
+            "error": response["error"],
+        })
+    });
+    expect![[r#"
+        {
+          "remote": {
+            "type": "response.failed",
+            "status": "failed",
+            "usage": null,
+            "error": {
+              "code": "server_error",
+              "message": "The response stream failed before generation completed."
+            }
+          },
+          "local": {
+            "type": "response.failed",
+            "status": "failed",
+            "usage": {
+              "input_tokens": 5,
+              "input_tokens_details": {
+                "cached_tokens": 2,
+                "cache_write_tokens": 3,
+                "input_tokens_per_turn": [],
+                "cached_tokens_per_turn": []
+              },
+              "output_tokens": 1,
+              "output_tokens_details": {
+                "reasoning_tokens": 0,
+                "tool_output_tokens": 0,
+                "output_tokens_per_turn": [],
+                "tool_output_tokens_per_turn": []
+              },
+              "total_tokens": 6
+            },
+            "error": {
+              "code": "server_error",
+              "message": "The model failed to generate a response."
+            }
+          }
+        }"#]]
+    .assert_eq(&pretty(&json!({"remote": remote, "local": local})));
+}
+
 /// What `ScriptedInference` answers `GenerateStream` with: a status before the
 /// stream starts, or the stream's frames.
 type ScriptedFrames = Result<Vec<Result<pb::GenerateResponse, Status>>, Status>;
