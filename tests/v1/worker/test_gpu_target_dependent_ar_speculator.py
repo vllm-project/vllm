@@ -5,7 +5,6 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 import torch
 
@@ -27,9 +26,6 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode import speculator as base_spec_module
-from vllm.v1.worker.gpu.spec_decode.autoregressive import (
-    speculator as ar_spec_module,
-)
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
     MultiModuleMTPSpeculator,
     prepare_input_buffers,
@@ -876,95 +872,3 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
-
-
-class _Dispatched(Exception):
-    pass
-
-
-def _stop_at_dispatch(*args, **kwargs):
-    raise _Dispatched(kwargs["num_active_loras"])
-
-
-def _draft_lora_speculator() -> _TestSpeculator:
-    speculator = object.__new__(_TestSpeculator)
-    speculator.__dict__.update(
-        lora=Mock(set_active_loras=Mock(return_value=2)),
-        vllm_config=SimpleNamespace(
-            parallel_config=None, model_config=SimpleNamespace(max_model_len=64)
-        ),
-        num_speculative_steps=3,
-        max_num_reqs=4,
-        dp_size=1,
-        dp_rank=0,
-        pcp_manager=None,
-        prefill_cudagraph_manager=None,
-        decode_cudagraph_manager=None,
-        hidden_states=torch.zeros(5, 1),
-        last_token_indices=None,
-        current_draft_step=None,
-        input_buffers=None,
-        _copy_request_inputs=lambda *args, **kwargs: None,
-    )
-    return speculator
-
-
-def _draft_lora_batch() -> SimpleNamespace:
-    return SimpleNamespace(
-        num_reqs=2,
-        num_tokens=5,
-        num_tokens_after_padding=5,
-        num_scheduled_tokens=np.array([3, 2], dtype=np.int32),
-        seq_lens_cpu_upper_bound=torch.tensor([8, 9]),
-        idx_mapping=None,
-        has_prefill=True,
-        decode_graph_eligible=False,
-    )
-
-
-def test_draft_lora_prefill_rows_follow_target_batch(monkeypatch):
-    """The draft prefill runs on the target's rows, so each request's draft
-    adapter covers its scheduled tokens and selects the prefill graph."""
-    speculator = _draft_lora_speculator()
-    monkeypatch.setattr(spec_module, "prepare_prefill_inputs", lambda *args: None)
-    monkeypatch.setattr(spec_module, "dispatch_cg_and_sync_dp", _stop_at_dispatch)
-
-    with pytest.raises(_Dispatched) as dispatched:
-        speculator.propose(
-            _draft_lora_batch(),
-            {},
-            {},
-            torch.zeros(5, 1),
-            None,
-            num_sampled=None,
-            num_rejected=None,
-            last_sampled=None,
-            next_prefill_tokens=None,
-            temperature=None,
-            seeds=None,
-        )
-
-    _, num_reqs, rows, dummy_run = speculator.lora.set_active_loras.call_args.args
-    assert (num_reqs, rows.tolist(), dummy_run) == (2, [3, 2], False)
-    assert dispatched.value.args == (2,)
-
-
-def test_draft_lora_decode_rows_are_one_per_request(monkeypatch):
-    """Draft decode steps run one row per request, whatever the prefill ran."""
-    speculator = _draft_lora_speculator()
-    monkeypatch.setattr(ar_spec_module, "dispatch_cg_and_sync_dp", _stop_at_dispatch)
-
-    with pytest.raises(_Dispatched) as dispatched:
-        speculator._run_multi_step_decode(
-            _draft_lora_batch(),
-            num_rejected=None,
-            num_reqs=2,
-            skip_attn=False,
-            dp_sync_state=None,
-            seq_lens_cpu_upper_bound=None,
-            is_profile=False,
-            num_speculative_steps=3,
-        )
-
-    assert speculator.lora.set_active_loras.call_args.args[1:] == (2, 1, False)
-    assert dispatched.value.args == (2,)

@@ -38,13 +38,6 @@ def to_draft_lora_request(lora_request: LoRARequest | None) -> LoRARequest | Non
     )
 
 
-def to_target_lora_request(lora_request: LoRARequest | None) -> LoRARequest | None:
-    """`lora_request` if it has an adapter for the target model, else None."""
-    if lora_request is None or not lora_request.lora_path:
-        return None
-    return lora_request
-
-
 class DraftWorkerLoRAManager(LRUCacheWorkerLoRAManager):
     """LoRA manager of a draft model. `adapter_modules`, if given, restricts
     adapters to the modules that run once per draft token."""
@@ -61,20 +54,17 @@ class DraftWorkerLoRAManager(LRUCacheWorkerLoRAManager):
             frozenset(adapter_modules) if adapter_modules is not None else None
         )
 
-    def _adapter_module_names(self) -> set[str]:
-        manager = self._adapter_manager
-        names = set(manager.modules) - set(manager.packed_modules)
-        for packed_names in manager.packed_modules.values():
-            names.update(packed_names)
-        return {
-            name for name in names if name.rsplit(".", 1)[-1] in self.adapter_modules
-        }
-
     def _load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
         lora = super()._load_adapter(lora_request)
         if self.adapter_modules is None:
             return lora
-        supported = self._adapter_module_names()
+        manager = self._adapter_manager
+        names = set(manager.modules) - set(manager.packed_modules)
+        for packed_names in manager.packed_modules.values():
+            names.update(packed_names)
+        supported = {
+            name for name in names if name.rsplit(".", 1)[-1] in self.adapter_modules
+        }
         loras = {}
         unsupported = []
         for name, weights in lora.loras.items():

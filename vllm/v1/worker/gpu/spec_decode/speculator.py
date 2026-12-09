@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -371,7 +371,7 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
     @contextmanager
-    def lora_capture(self) -> Iterator[Callable[[int, int, int], None] | None]:
+    def lora_capture(self) -> Generator[Callable[[int, int, int], None] | None]:
         """Set up dummy draft adapters for CUDA graph capture, yielding the
         hook that selects them for each captured graph."""
         if self.lora is None:

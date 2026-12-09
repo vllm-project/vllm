@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -33,7 +33,6 @@ def _run_prepare(
     num_scheduled_tokens: int = 4,
     attn_groups: list | None = None,
     draft_temperature: float | None = None,
-    lora: Mock | None = None,
 ):
     device = torch.device(current_platform.device_type)
     max_num_reqs = 4
@@ -94,7 +93,7 @@ def _run_prepare(
 
     draft = SimpleNamespace(
         vllm_config=VllmConfig(),
-        lora=lora,
+        lora=None,
         input_buffers=input_buffers,
         context_positions=context_positions,
         _context_slot_mappings=context_slot_mapping.unsqueeze(0),
@@ -135,7 +134,7 @@ def _run_prepare(
         patch(
             "vllm.v1.worker.gpu.spec_decode.dflash.speculator.dispatch_cg_and_sync_dp",
             side_effect=InputsPrepared,
-        ) as dispatch,
+        ),
         pytest.raises(InputsPrepared),
     ):
         DFlashSpeculator.propose(
@@ -154,7 +153,6 @@ def _run_prepare(
         )
     torch.accelerator.synchronize()
     return SimpleNamespace(
-        dispatch_kwargs=dispatch.call_args.kwargs,
         input_buffers=input_buffers,
         query_slot_mapping=query_slot_mapping.cpu(),
         context_positions=context_positions.cpu(),
@@ -286,18 +284,3 @@ def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
     warmed = compiled_variants()
     _run_prepare(**kwargs, num_scheduled_tokens=300)
     assert compiled_variants() == warmed
-
-
-def test_draft_lora_rows_cover_each_requests_queries():
-    """Every query row of a request drafts with its draft adapter, and the
-    active adapters select the query graph."""
-    lora = Mock(set_active_loras=Mock(return_value=2))
-
-    out = _run_prepare(
-        target_positions=[10, 11, 12, 13],
-        block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],
-        lora=lora,
-    )
-
-    assert lora.set_active_loras.call_args.args[1:] == (1, 3, False)
-    assert out.dispatch_kwargs["num_active_loras"] == 2

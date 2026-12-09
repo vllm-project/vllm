@@ -449,7 +449,7 @@ adapter, and is subject to the same `--max-loras` and `--max-lora-rank` limits.
 Draft LoRA is currently supported for these draft models:
 
 | Method | Adaptable draft modules |
-|--------|-------------------------|
+| -------- | ------------------------- |
 | `draft_model` | all LoRA modules of the draft model, except its embeddings and `lm_head` |
 | `eagle`, `eagle3` | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` |
 | `mtp` (dense Qwen3.5 and Qwen3.6 models on NVIDIA GPUs) | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` |

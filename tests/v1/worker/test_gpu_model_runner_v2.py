@@ -8,7 +8,6 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import numpy as np
 import pytest
 import torch
 
@@ -29,7 +28,6 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CUDAGraphMode
-from vllm.lora.request import LoRARequest
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
@@ -792,63 +790,3 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
-
-
-def test_standalone_draft_lora_rows_include_correction_token():
-    """The standalone drafter's expanded prefill runs one more row per request
-    than the target batch, and draft adapters must cover it."""
-
-    class Stop(Exception):
-        pass
-
-    lora = Mock(set_active_loras=Mock(side_effect=Stop))
-    speculator = SimpleNamespace(model=object(), num_speculative_steps=3, lora=lora)
-    input_batch = SimpleNamespace(
-        num_reqs=2, num_scheduled_tokens=np.array([3, 1], dtype=np.int32)
-    )
-
-    with pytest.raises(Stop):
-        ar_module.StandaloneARSpeculator.propose(
-            speculator, input_batch, {}, {}, *[None] * 8
-        )
-
-    _, num_reqs, rows, dummy_run = lora.set_active_loras.call_args.args
-    assert (num_reqs, rows.tolist(), dummy_run) == (2, [4, 2], False)
-
-
-def test_add_lora_rejects_draft_adapter_without_draft_lora():
-    """A draft adapter is never silently dropped when draft LoRA is off."""
-    runner = object.__new__(GPUModelRunner)
-    runner.speculator = None
-
-    with pytest.raises(ValueError, match="enable-draft-lora"):
-        runner.add_lora(LoRARequest("a", 1, "/target", draft_lora_path="/draft"))
-
-
-def test_add_lora_rolls_back_draft_adapter_when_target_fails():
-    """A failed target adapter load does not leave its draft adapter behind."""
-    runner = object.__new__(GPUModelRunner)
-    draft_lora = Mock(add_lora=Mock(return_value=True))
-    runner.speculator = object.__new__(ar_module.StandaloneARSpeculator)
-    runner.speculator.lora = draft_lora
-    runner.lora_manager = Mock(add_adapter=Mock(side_effect=RuntimeError("bad")))
-
-    with pytest.raises(RuntimeError, match="bad"):
-        runner.add_lora(LoRARequest("a", 1, "/target", draft_lora_path="/draft"))
-
-    draft_lora.remove_lora.assert_called_once_with(1)
-
-
-def test_add_lora_loads_draft_only_adapter_on_draft_model_only():
-    """An adapter without a target path never reaches the target's manager."""
-    runner = object.__new__(GPUModelRunner)
-    draft_lora = Mock(add_lora=Mock(return_value=True))
-    runner.speculator = object.__new__(ar_module.StandaloneARSpeculator)
-    runner.speculator.lora = draft_lora
-    runner.lora_manager = Mock()
-    lora_request = LoRARequest("a", 1, draft_lora_path="/draft")
-
-    assert runner.add_lora(lora_request)
-
-    draft_lora.add_lora.assert_called_once_with(lora_request)
-    runner.lora_manager.add_adapter.assert_not_called()

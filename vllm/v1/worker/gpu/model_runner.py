@@ -182,7 +182,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
-from vllm.v1.worker.gpu.spec_decode.lora import DraftLoRA, to_target_lora_request
+from vllm.v1.worker.gpu.spec_decode.lora import DraftLoRA
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
     get_max_chunk_logits,
@@ -1413,9 +1413,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.block_tables.append_block_ids(
                 req_index, new_req_data.block_ids, overwrite=True
             )
-            self.lora_state.add_request(
-                req_id, req_index, to_target_lora_request(new_req_data.lora_request)
-            )
+            lora_request = new_req_data.lora_request
+            if lora_request is not None and not lora_request.lora_path:
+                lora_request = None
+            self.lora_state.add_request(req_id, req_index, lora_request)
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
