@@ -757,8 +757,9 @@ class FusedMoEQuantConfig:
     def quant_schema(self) -> FusedMoEQuantSchema:
         return self._schema
 
-    def with_schema(self, schema: FusedMoEQuantSchema) -> Self:
-        """Return a config with the given schema and shared runtime data."""
+    def schema_replace(self, **changes: Any) -> Self:
+        """Return a config with updated schema fields and shared runtime data."""
+        schema = replace(self.quant_schema, **changes)
         return replace(self, _schema=schema)
 
     @property

@@ -535,16 +535,16 @@ def test_int4_emulation_uses_bf16_tuning_config() -> None:
     assert config.config_name(torch.bfloat16) == "int4_w4a16"
 
 
-def test_schema_keeps_deferred_activation_when_layout_changes() -> None:
+def test_schema_replace_preserves_deferred_activation_and_runtime_data() -> None:
     config = mxfp4_w4a16_moe_quant_config(
         _scale(), _scale(), deferred_activation_key=kMxfp8Dynamic
     )
-    schema = replace(config.quant_schema, is_scale_swizzled=False)
-    updated = config.with_schema(schema)
+    updated = config.schema_replace(is_scale_swizzled=False, gemm1_clamp_limit=0.0)
 
     assert config.is_scale_swizzled is True
+    assert config.gemm1_clamp_limit is None
     assert updated.is_scale_swizzled is False
-    assert updated.quant_schema is schema
+    assert updated.gemm1_clamp_limit == 0.0
     assert updated.quant_schema.activation_key is None
     assert updated.deferred_activation_key == kMxfp8Dynamic
     assert updated.use_mxfp4_w4a16

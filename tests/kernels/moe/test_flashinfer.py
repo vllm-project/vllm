@@ -873,9 +873,7 @@ def test_trtllm_fp8_block_moe_deferred_finalize(
         )
         is_block = block_shape == [128, 128]
         if is_block and not transposed:
-            quant_config = quant_config.with_schema(
-                replace(quant_config.quant_schema, is_scale_transposed=False)
-            )
+            quant_config = quant_config.schema_replace(is_scale_transposed=False)
         # One rank of a TP group, which deferral needs.
         moe_config = FusedMoEConfig(
             num_experts=e,
@@ -946,9 +944,7 @@ def test_trtllm_fp8_block_moe_deferred_finalize(
             assert a1q_scale is not None
             assert a1q_scale.t().is_contiguous()
             # Bitwise-equal to running with row-major scales.
-            row_major = quant_config.with_schema(
-                replace(quant_config.quant_schema, is_scale_transposed=False)
-            )
+            row_major = quant_config.schema_replace(is_scale_transposed=False)
             torch.testing.assert_close(
                 apply(kernel), apply(make_kernel(row_major)), atol=0, rtol=0
             )
