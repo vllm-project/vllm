@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tree verification as an add-on of the model state of a Mamba2 hybrid,
-hosted the way `MambaHybridModelState` hosts `RecoverSSMState`.
+"""Tree verification as a mixin of the model state of a Mamba2 hybrid, used
+the way `PrefixLMMixin` is: listed before the model state it extends.
 
 Nothing here depends on what proposed the tree, but a tree layer of the target
 is taken to be either a Mamba2 layer or attention over a paged key/value
@@ -18,8 +18,11 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.spec_decode.tree_utils.acceptor import TreeAcceptor
 from vllm.v1.worker.gpu.spec_decode.tree_utils.commit import (
     KeyValueCommit,
@@ -29,19 +32,23 @@ from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import (
     TreeState,
     TreeVerifyLayer,
 )
-from vllm.v1.worker.utils import get_uniform_decode_token_count
+from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
 
-class TreeVerifyState:
-    """Carries the tree of a verify step to the tree layers of a target with
-    Mamba2 layers and attention over a paged key/value cache without
-    positional encoding, to the acceptor and to the commit.
+class TreeVerifyMixin(DefaultModelState):
+    """Model-state mixin that verifies draft trees: it carries the tree of a
+    verify step to the tree layers of a target with Mamba2 layers and
+    attention over a paged key/value cache without positional encoding, to
+    the acceptor and to the commit. Place it before the model state of the
+    target.
 
-    The hosting model state forwards `custom_sampler`, `initialize_kv_cache`
-    (after its own), `prepare_attn` to `record_step` (with the metadata it
-    built and the slot mappings it got) and `postprocess_state` to
-    `commit_step` (before its own, which reads the state slot of the accepted
-    position).
+    It overrides four hooks of that model state. `custom_sampler` replaces
+    the base's result: the tree acceptor takes the place of the rejection
+    sampler. The other three call the base: `initialize_kv_cache` binds the
+    commit after the base bound its own state, `prepare_attn` records the
+    step (`record_tree_step`) with the metadata the base built, and
+    `postprocess_state` commits the accepted path (`commit_tree_step`) before
+    the base, which reads the state slot of the accepted position.
 
     The FULL CUDA graph of one request with N rows, one per tree node, holds
     the tree kernels and a replay runs no Python of the layers: `tree.active`
@@ -52,34 +59,41 @@ class TreeVerifyState:
         self,
         vllm_config: VllmConfig,
         model: nn.Module,
+        encoder_cache: EncoderCache | None,
         device: torch.device,
-        conv_history: int = 0,
     ) -> None:
-        """Bind a new tree state to the tree layers of `model`; raises
+        super().__init__(vllm_config, model, encoder_cache, device)
+        self.bind_tree_layers()
+
+    def get_tree_conv_history(self) -> int:
+        """One less than the kernel size of the causal conv of the target's
+        Mamba2 layers; 0 for a target without such layers."""
+        return 0
+
+    def bind_tree_layers(self) -> None:
+        """Bind a new tree state to the tree layers of the model; raises
         `ValueError` unless every layer with a cache is one.
 
-        A tree has `num_speculative_tokens + 1` nodes. `conv_history` is the
-        kernel size of the causal conv of the target's Mamba2 layers - 1, and
-        0 for a target without such layers.
+        A tree has `num_speculative_tokens + 1` nodes and the conv history of
+        `get_tree_conv_history`.
         """
-        self.vllm_config = vllm_config
-        self.device = device
+        vllm_config = self.vllm_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.tree = TreeState(
             vllm_config.scheduler_config.max_num_seqs,
-            device,
+            self.device,
             num_nodes=speculative_config.num_speculative_tokens + 1,
-            conv_history=conv_history,
+            conv_history=self.get_tree_conv_history(),
         )
 
         # The name under which a layer's cache and metadata are looked up.
-        self._layers = vllm_config.compilation_config.static_forward_context
-        layer_names = {id(layer): name for name, layer in self._layers.items()}
+        self._tree_layers = vllm_config.compilation_config.static_forward_context
+        layer_names = {id(layer): name for name, layer in self._tree_layers.items()}
         key_value_layers: list[str] = []
         mamba_layers: list[str] = []
         stock_layers: list[str] = []
-        for module in model.modules():
+        for module in self.model.modules():
             is_attention = isinstance(module, Attention)
             layer = module.impl if is_attention else module
             if isinstance(layer, TreeVerifyLayer):
@@ -92,22 +106,22 @@ class TreeVerifyState:
         if stock_layers or not (key_value_layers or mamba_layers):
             raise ValueError(
                 "tree verification requires a target model whose layers with a "
-                f"cache all verify draft trees ({type(model).__name__} has "
+                f"cache all verify draft trees ({type(self.model).__name__} has "
                 f"{len(key_value_layers) + len(mamba_layers)} tree layers and "
                 f"these others: {sorted(set(stock_layers))})"
             )
-        self._layer_names = frozenset(key_value_layers + mamba_layers)
+        self._tree_layer_names = frozenset(key_value_layers + mamba_layers)
         # In the order of the commit: key/value rows, then Mamba2 states.
         commits = (
             (KeyValueCommit(self.tree), key_value_layers),
             (MambaCommit(self.tree), mamba_layers),
         )
-        self._commits = [(commit, names) for commit, names in commits if names]
+        self._tree_commits = [(commit, names) for commit, names in commits if names]
         # Metadata and slot mappings of the tree step whose commit is pending.
-        self._attn_metadata: dict[str, Any] = {}
-        self._slot_mappings: torch.Tensor | None = None
+        self._tree_attn_metadata: dict[str, Any] = {}
+        self._tree_slot_mappings: torch.Tensor | None = None
 
-    def custom_sampler(self, sampler: Sampler) -> tuple[Sampler, TreeAcceptor]:
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Replace the rejection sampler by the tree acceptor; `sampler` stays
         in use."""
         speculative_config = self.vllm_config.speculative_config
@@ -115,13 +129,16 @@ class TreeVerifyState:
         acceptor = TreeAcceptor(sampler, speculative_config, self.device, self.tree)
         return sampler, acceptor
 
-    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
         """Bind the commit to the caches that were just allocated.
 
         Raises `ValueError` unless decode steps, and no others, run as FULL
         CUDA graphs: the graph mode is resolved after the speculator checked
         the rest of the serving shape.
         """
+        super().initialize_kv_cache(kv_cache_config, block_tables)
         cudagraph_mode = self.vllm_config.compilation_config.cudagraph_mode
         if (
             cudagraph_mode.decode_mode() != CUDAGraphMode.FULL
@@ -132,11 +149,48 @@ class TreeVerifyState:
                 f"FULL_DECODE_ONLY, got {cudagraph_mode.name}: tree steps are "
                 "validated with FULL decode graphs only"
             )
-        for commit, layer_names in self._commits:
-            kv_caches = [self._layers[name].kv_cache for name in layer_names]
+        for commit, layer_names in self._tree_commits:
+            kv_caches = [self._tree_layers[name].kv_cache for name in layer_names]
             commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
 
-    def record_step(
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
+        attn_metadata = super().prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+            model_specific_attn_metadata,
+        )
+        self.record_tree_step(input_batch, attn_metadata, slot_mappings)
+        return attn_metadata
+
+    def postprocess_state(
+        self,
+        idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> None:
+        # The base reads the state slot of the accepted position, so the
+        # accepted path is first moved to where a chain verify leaves it.
+        self.commit_tree_step()
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
+
+    def record_tree_step(
         self,
         input_batch: InputBatch,
         attn_metadata: dict[str, Any],
@@ -163,28 +217,28 @@ class TreeVerifyState:
             uniform_token_count == tree.num_nodes
             and input_batch.num_reqs == 1
             # Memory profiling runs the Mamba layers without metadata.
-            and attn_metadata.keys() >= self._layer_names
+            and attn_metadata.keys() >= self._tree_layer_names
         )
         if not tree.active:
             return
-        self._attn_metadata = attn_metadata
-        self._slot_mappings = slot_mappings
+        self._tree_attn_metadata = attn_metadata
+        self._tree_slot_mappings = slot_mappings
         if input_batch.has_prefill or input_batch.num_draft_tokens == 0:
             tree.set_chain()
         tree.prepare_step(input_batch.seq_lens)
 
-    def commit_step(self) -> None:
+    def commit_tree_step(self) -> None:
         """Move the accepted path of the last tree step into chain order, if
         the acceptor accepted a path of a tree in this step."""
         tree = self.tree
         if not tree.commit_pending:
             return
         # The acceptor sets `commit_pending` in a tree step only, which
-        # `record_step` recorded.
-        slot_mappings = self._slot_mappings
+        # `record_tree_step` recorded.
+        slot_mappings = self._tree_slot_mappings
         assert slot_mappings is not None
-        for commit, _ in self._commits:
-            commit.commit(self._attn_metadata, slot_mappings)
+        for commit, _ in self._tree_commits:
+            commit.commit(self._tree_attn_metadata, slot_mappings)
         tree.commit_pending = False
-        self._attn_metadata = {}
-        self._slot_mappings = None
+        self._tree_attn_metadata = {}
+        self._tree_slot_mappings = None

@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A LiteTree verify step on the layers of Nemotron-H, up to the commit.
 
-One Mamba2 layer and one attention layer run behind a `TreeVerifyState`, as a
-worker runs them: the add-on prepares the step, the Mamba2 layer verifies its
-rows and both layers commit the accepted path. The reference is the stock
-chain step of the same layer on a root path.
+One Mamba2 layer and one attention layer run behind the model state of
+Nemotron-H, as a worker runs them: the model state prepares the step, the
+Mamba2 layer verifies its rows and both layers commit the accepted path. The
+reference is the stock chain step of the same layer on a root path.
 """
 
 from types import SimpleNamespace
@@ -47,6 +47,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (  # noqa: E402
 )
 from vllm.model_executor.layers.mamba.ops import ssu_dispatch  # noqa: E402
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry  # noqa: E402
+from vllm.models.nemotron_h.common.model_state import NemotronHModelState  # noqa: E402
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_attention_window import (  # noqa: E402
     _TREE_ATTENTION_WINDOW_KERNEL,
 )
@@ -63,9 +64,6 @@ from vllm.v1.attention.backends.mamba2_attn import (  # noqa: E402
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.tree_utils.tree import TreeState  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode.tree_utils.verify_state import (  # noqa: E402
-    TreeVerifyState,
-)
 
 DTYPE = torch.bfloat16
 MAMBA, ATTENTION = "mamba", "attention"
@@ -205,8 +203,8 @@ class MambaLayer:
 
 
 class AttentionLayer(Attention):
-    """The attention layer of a `VerifyStep` as the add-on finds it: its tree
-    path is in the backend implementation."""
+    """The attention layer of a `VerifyStep` as the model state finds it: its
+    tree path is in the backend implementation."""
 
     def __init__(self, step: VerifyStep) -> None:
         nn.Module.__init__(self)
@@ -216,13 +214,13 @@ class AttentionLayer(Attention):
 
 class Step:
     """A step of the tree `parent` behind `prefix_len` committed tokens, on
-    one Mamba2 layer and one attention layer behind a `TreeVerifyState`.
+    one Mamba2 layer and one attention layer behind a `NemotronHModelState`.
 
     The sizes of the step come from where a server has them. Its
     configuration gives the number of nodes, to the two layers when they are
-    built and to the add-on for its tree state; the conv kernel of the model
-    gives the conv history, to the Mamba2 layer as its kernel size and to the
-    add-on as the model state of Nemotron-H passes it."""
+    built and to the model state for its tree state; the conv kernel in the
+    config of the model gives the conv history, to the Mamba2 layer as its
+    kernel size and to the model state for its tree state."""
 
     def __init__(
         self, monkeypatch: pytest.MonkeyPatch, parent: tuple[int, ...], prefix_len: int
@@ -236,7 +234,8 @@ class Step:
         model.mamba = self.mamba.mixer
         model.attention = AttentionLayer(self.attention)
         layers = {MAMBA: model.mamba, ATTENTION: model.attention}
-        # The fields of the server configuration that the add-on reads.
+        # The fields of the server configuration that the tree verification
+        # of the model state reads.
         config = SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=1),
             speculative_config=vllm_config.speculative_config,
@@ -245,16 +244,31 @@ class Step:
                 static_forward_context=layers,
             ),
         )
-        self.state = TreeVerifyState(
-            config, model, DEVICE, conv_history=CONV_KERNEL - 1
-        )
-        self.tree = self.attention.tree = self.state.tree
-        # Each layer in a cache group of its own.
+        # The model state without its constructor: the fields that its tree
+        # verification reads, then those that the Mamba-hybrid state reads
+        # when the caches are bound. `use_replayssm` and the two flags are
+        # False so that it assigns no ReplaySSM planners and returns before it
+        # builds its prefix-caching and ReplaySSM context, which a tree step
+        # does not read.
+        self.state = state = object.__new__(NemotronHModelState)
+        state.vllm_config = config
+        state.model_config = SimpleNamespace(hf_text_config=HF_CONFIG)
+        state.model = model
+        state.device = DEVICE
+        state.cache_config = SimpleNamespace(use_replayssm=False)
+        state.prefix_caching = False
+        state._use_replayssm_trackers = False
+        state.bind_tree_layers()
+        self.tree = self.attention.tree = state.tree
+        # Each layer in a cache group of its own. No hook that the step runs
+        # reads the block tables.
         groups = [SimpleNamespace(layer_names=[name]) for name in layers]
-        self.state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=groups))
+        state.initialize_kv_cache(
+            SimpleNamespace(kv_cache_groups=groups), SimpleNamespace()
+        )
 
         # What a worker does before the forward of a tree step: the drafter's
-        # tree is in `parent`, the add-on decides and prepares the step.
+        # tree is in `parent`, the model state decides and prepares the step.
         self.tree.parent.copy_(torch.tensor([parent]))
         batch = SimpleNamespace(
             num_reqs=1,
@@ -275,7 +289,7 @@ class Step:
             (len(groups), num_nodes), -1, dtype=torch.int64, device=DEVICE
         )
         slot_mappings[list(layers).index(ATTENTION)] = self.attention.slot_mapping
-        self.state.record_step(batch, metadata, slot_mappings)
+        self.state.record_tree_step(batch, metadata, slot_mappings)
         assert self.tree.active
 
 
@@ -347,7 +361,7 @@ def test_layers_verify_and_commit_a_tree_step(
     nodes = attention.read(attention.positions)
     before = attention.kv_cache.clone()
     accept(step.tree, path)
-    step.state.commit_step()
+    step.state.commit_tree_step()
     _, chain_caches = mamba.chain_step(start, rows[path], NUM_ACCEPTED)
     columns = slice(0, FIRST_ROW_COLUMN + len(path))
     assert torch.equal(
@@ -432,7 +446,7 @@ def test_tree_step_compiles_no_kernel_after_warmup(
 
     The layers register when they are built, with the sizes they take from the
     server configuration and the conv kernel of the model; a step launches
-    with the sizes of the tables of the add-on's tree state. Also for a server
+    with the sizes of the tables of the model state's tree. Also for a server
     whose trees have another number of nodes."""
     kernels = (
         _TREE_CAUSAL_CONV1D_KERNEL,
