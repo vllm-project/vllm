@@ -232,12 +232,12 @@ def _impl_stub(backend_cls, num_heads, dims, vllm_config) -> Any:
         kv_lora_rank=dims.kv_lora_rank,
         qk_rope_head_dim=dims.qk_rope_head_dim,
         scale=(dims.qk_nope_head_dim + dims.qk_rope_head_dim) ** -0.5,
-        topk_indices_buffer=torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            SPARSE_CONFIG["index_topk"],
-            dtype=torch.int32,
-            device="cuda",
-        ),
+    )
+    impl.topk_indices_buffer = torch.empty(
+        vllm_config.scheduler_config.max_num_batched_tokens,
+        SPARSE_CONFIG["index_topk"],
+        dtype=torch.int32,
+        device="cuda",
     )
     return impl
 

@@ -851,8 +851,8 @@ def test_shardq_plans_rank_local_rows_and_preserves_decode(num_decode):
     assert len(decode_state.plan_calls) == num_decode
     if num_decode:
         assert decode_state.plan_calls[0][1].tolist() == [1]
-    local = backend._shardq_state(backend.shardq)
-    assert local.state is shardq_state and local.prefill_state is None
+    local = backend._shardq_state(backend.shardq, cam)
+    assert local.state is shardq_state and local.prefill_state is shardq_state
 
 
 @pytest.mark.skipif(
