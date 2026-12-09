@@ -272,20 +272,19 @@ class LoadStoreMover:
             )
 
 
-def check_rocm_copy_environment() -> bool:
+def check_rocm_copy_environment() -> None:
     """Warn unless the copy stream can get a high-priority hardware queue."""
     if os.environ.get("DEBUG_HIP_IGNORE_STREAM_PRIORITY") == "0" and (
         os.environ.get("ROCPROFILER_QUEUE_INTERPOSITION") == "1"
         or os.environ.get("HSA_TOOLS_DISABLE_REGISTER") == "1"
     ):
-        return True
+        return
     logger.warning(
         "Peer L1 copies may share a normal-priority HIP queue with other "
         "streams and delay them. Launch with DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 "
         "and ROCPROFILER_QUEUE_INTERPOSITION=1 before HIP initialization; "
         "legacy profiler interception drops hardware queue priority."
     )
-    return False
 
 
 class PeerWorker:

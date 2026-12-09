@@ -1436,8 +1436,8 @@ class EngineCoreProc(EngineCore):
             )
             connector = self.scheduler.get_kv_connector()
             if connector is not None:
-                wakeup = (EngineCoreRequestType.WAKEUP, None)
-                connector.set_engine_wakeup(partial(self.input_queue.put_nowait, wakeup))
+                wake = (EngineCoreRequestType.WAKEUP, None)
+                connector.set_engine_wakeup(partial(self.input_queue.put_nowait, wake))
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (

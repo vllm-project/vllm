@@ -366,7 +366,7 @@ def test_decode_admission_loss_stays_bounded_across_window_recomputation(
     if absorb_before_alloc:
         peer.build()
     assert (
-        free - pool.free_block_queue.num_free_blocks + peer.admission_reserve(-1) <= cap
+        free - pool.free_block_queue.num_free_blocks + peer.admission_reserve() <= cap
     )
     available = pool.get_num_free_blocks()
     allocated = pool.get_new_blocks(available)
@@ -743,19 +743,16 @@ def test_decode_capacity_shortens_a_remote_hit_instead_of_recomputing(async_sche
 
 
 def test_default_decode_capacity_covers_a_long_multigroup_prefix(scheduler_resources):
-    from tests.v1.kv_connector.unit.moriio.test_moriio_pd_replay import (
-        new_manager,
-        request_of,
-    )
+    from tests.v1.kv_connector.unit.hybrid_cache_utils import hybrid_cache_config
 
     base, _, _ = scheduler_resources
     config = deepcopy(base.config)
     config.model_config.max_model_len = 131072
     config.kv_transfer_config.kv_connector_extra_config["role"] = "decode"
-    cache = replace(new_manager().kv_cache_config, num_blocks=44000)
+    cache = hybrid_cache_config(44000)
     peer = PeerScheduler(config, cache, tuple(range(5)))
     try:
-        request = request_of("long-prefix", 100003)
+        request = make_request("long-prefix", list(range(100003)), 4, sha256)
         length, hashes = peer._lookup.find_longest_cache_hit(
             request.block_hashes,
             99840,
@@ -939,14 +936,14 @@ def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_pe
     pool.free_blocks(blocks, evict_first=True)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == 90
-    assert peer.admission_reserve(-1) == 10
+    assert peer.admission_reserve() == 10
     # The RPC runs after the reserve observed at absorb. Its six new pins make
     # trimming to five unsafe even though the raw free list still has 90 rows.
     raced = channel.acquire_exact(keys)
     assert raced is not None
     request = make_request("trim-racing-pin", list(range(80 * 16)), 16, sha256)
     assert manager.allocate_slots(request, 80 * 16, reserved_blocks=5) is None
-    assert peer.admission_reserve(-1) == peer._owner.admission_reserve() == 10
+    assert peer.admission_reserve() == peer._owner.admission_reserve() == 10
     assert peer._owner.refs == 6
 
     channel.cancel_unsubmitted(raced.sequence)
@@ -960,11 +957,11 @@ def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_pe
     assert allocated is not None and len(allocated.blocks[0]) == 80
     assert head not in allocated.blocks[0]
     assert head.block_hash is None and peer._owner.refs == 1
-    assert peer.admission_reserve(-1) == peer._owner.admission_reserve() == 4
+    assert peer.admission_reserve() == peer._owner.admission_reserve() == 4
 
     manager.free(request)
     channel.cancel_unsubmitted(pinned.sequence)
     wait_until(lambda: not channel.cleanup.pending)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == 90
-    assert peer.admission_reserve(-1) == 10
+    assert peer.admission_reserve() == 10

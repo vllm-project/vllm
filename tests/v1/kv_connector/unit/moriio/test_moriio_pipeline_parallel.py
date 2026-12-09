@@ -111,7 +111,6 @@ class _DecodeScheduler(MoRIIOConnectorScheduler):
 def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
     """A decode scheduler that records its notifications, or sends them."""
     scheduler = _DecodeScheduler.__new__(_DecodeScheduler)
-    scheduler.pd_replay = None
     scheduler.mode = MoRIIOMode.WRITE
     scheduler.is_producer = False
     scheduler.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={})

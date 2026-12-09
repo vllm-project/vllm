@@ -16,9 +16,6 @@ import msgspec
 import numpy as np
 
 from vllm.config import VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.lookup import (
-    ExternalKVCacheLookup,
-)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -41,6 +38,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
 from .decode import DecodeCacheOrder
+from .lookup import ExternalKVCacheLookup
 from .native import CleanupQueue, NativeOwner, PlacementReplica
 from .registry import IPC_LEASE_MS, CandidateReplicas, Domain, Manifest, Resolver
 from .session import (
@@ -182,8 +180,6 @@ class PeerScheduler:
         self._rdma_disabled = False
         self._cooldowns: dict[str, _Cooldown] = {}
         self._control_backoffs: dict[tuple[str, int], float] = {}
-        self._cooldown_s = RDMA_COOLDOWN_S
-        self._cooldown_max_s = RDMA_COOLDOWN_MAX_S
         self._quarantine_limit = int(
             max(0, cache.num_blocks - 1) * RDMA_QUARANTINE_FRACTION
         )
@@ -505,7 +501,7 @@ class PeerScheduler:
         assert self._reserve >= 0
         return withheld
 
-    def admission_reserve(self, max_reserve: int) -> int:
+    def admission_reserve(self, max_reserve: int = -1) -> int:
         if 0 <= max_reserve < self._reserve and self._owner is not None:
             self._reserve = self._owner.admission_reserve(max_reserve)
         return self._reserve
@@ -561,13 +557,11 @@ class PeerScheduler:
         self,
         request: Request,
         local_tokens: int,
-        limit: int,
         peer: int,
         grant: Grant,
         length: int,
         positions: tuple[tuple[int, int], ...],
     ) -> tuple[int, bool]:
-        self._decision(request, limit - local_tokens, length - local_tokens)
         source = self._peer_memory.get(self._ranks[peer])
         self._stats.inc(
             "reader_tokens",
@@ -602,23 +596,22 @@ class PeerScheduler:
     ) -> tuple[int, bool]:
         if not waiting.deadline_reported:
             self._stats.inc("reader_deadline_fallbacks")
-            self._decision(
-                request, eligible, 0, reason="deadline", positions=waiting.positions
+            self._log_fallback(
+                request, eligible, reason="deadline", positions=waiting.positions
             )
             self._cancel_queued(waiting)
             waiting.deadline_reported = True
         return 0, False
 
-    def _decision(
+    def _log_fallback(
         self,
         request: Request,
         eligible: int,
-        hit: int,
         *,
-        reason: str = "no_match",
+        reason: str,
         positions: int = 0,
     ) -> None:
-        if not hit and eligible:
+        if eligible:
             logger.debug(
                 "Peer L1 fallback request=%s positions=%d granted=0 reason=%s",
                 request.request_id,
@@ -764,7 +757,7 @@ class PeerScheduler:
             * self.alignment
         )
         if self._replica is None or not self._channels:
-            self._decision(request, max(0, limit - local_tokens), 0, reason="no_peers")
+            self._log_fallback(request, max(0, limit - local_tokens), reason="no_peers")
             return 0, False
         replica = self._replica
         if limit <= local_tokens:
@@ -810,8 +803,8 @@ class PeerScheduler:
                 except _LookupExpired:
                     self._cancel_queued(waiting)
                     self._busy.pop(request.request_id, None)
-                    self._decision(
-                        request, limit - local_tokens, 0, reason="rpc_deadline"
+                    self._log_fallback(
+                        request, limit - local_tokens, reason="rpc_deadline"
                     )
                     return 0, False
                 except (OwnerBusy, OwnerGated):
@@ -820,7 +813,6 @@ class PeerScheduler:
                     return self._accept(
                         request,
                         local_tokens,
-                        limit,
                         queued.peer,
                         grant,
                         queued.tokens,
@@ -828,10 +820,9 @@ class PeerScheduler:
                     )
                 self._cancel_queued(waiting)
                 waiting.terminal = True
-                self._decision(
+                self._log_fallback(
                     request,
                     limit - local_tokens,
-                    0,
                     reason="deferred_rejected",
                     positions=len(queued.positions),
                 )
@@ -1099,15 +1090,12 @@ class PeerScheduler:
             waiting = None
         if selected is not None:
             length, peer, positions, grant = selected
-            return self._accept(
-                request, local_tokens, limit, peer, grant, length, positions
-            )
+            return self._accept(request, local_tokens, peer, grant, length, positions)
         if waiting is not None and waiting.generations:
             return None, False
-        self._decision(
+        self._log_fallback(
             request,
             limit - local_tokens,
-            0,
             reason=fallback_reason,
             positions=fallback_positions,
         )
@@ -1231,7 +1219,7 @@ class PeerScheduler:
             previous = self._cooldowns.get(endpoint)
             failures = 1 if previous is None else previous.failures + 1
             delay = min(
-                self._cooldown_max_s, self._cooldown_s * 2 ** min(failures - 1, 30)
+                RDMA_COOLDOWN_MAX_S, RDMA_COOLDOWN_S * 2 ** min(failures - 1, 30)
             )
             self._cooldowns[endpoint] = _Cooldown(failures, monotonic() + delay)
         assert self._pool is not None

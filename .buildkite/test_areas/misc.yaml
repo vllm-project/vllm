@@ -215,6 +215,7 @@ steps:
   - vllm/distributed/kv_transfer/kv_connector/v1/ssm_conv_transfer_utils.py
   - examples/disaggregated/disaggregated_serving/moriio_toy_proxy_server.py
   - tests/v1/kv_connector/unit/moriio/
+  - tests/v1/kv_connector/unit/hybrid_cache_utils.py
   - tests/v1/kv_connector/unit/utils.py
   - requirements/test/rocm.txt
   commands:
@@ -268,7 +269,7 @@ steps:
   - tests/v1/kv_connector/unit/test_peer_l1
   - tests/v1/kv_connector/unit/peer_l1_utils.py
   - tests/v1/kv_connector/unit/utils.py
-  - tests/v1/kv_connector/unit/moriio/test_moriio_pd_replay.py
+  - tests/v1/kv_connector/unit/hybrid_cache_utils.py
   - tests/v1/core/test_prefix_caching.py
   - tests/v1/core/utils.py
   commands:

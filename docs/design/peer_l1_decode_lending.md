@@ -102,27 +102,7 @@ grammar and streaming waiters do not count as decode compute pressure.
 
 ## PD replay storage
 
-MoRIIO's explicit `pd_replay_retention` option enables request-scoped absolute
-block ranges. A range is the minimal contiguous suffix covering the normal PD
-window and each manager's required tails at `replay_boundaries`. Dense segment
-tails are disabled for this calculation. Storage, attention reach and prefix-hit
-requirements remain separate.
-
-The producer holds storage through chunked prefill and completion-ACK delayed
-free. It exports only computed prompt blocks and validates each range has no
-nulls. The consumer validates geometry/hash/speculation settings, allocates the
-same range, and pairs by absolute position, excluding fully local blocks and
-whole trailing recompute/speculative blocks. Copying a partial valid block
-retains the existing block-granular transfer semantics.
-
-The consumer records allocation generations against the actual local scheduler
-output object. Core reconciles load errors before lifting the extra constraint;
-free/pop discard old generations. Worker metadata and the default PD wire
-format are unchanged when disabled. Confirmed failures only lift the extra
-constraint: core retains ownership of error recovery and physical references.
-Existing synchronous HMA READ failure recovery remains fail-stop.
-
-Capacity planning includes `max(1, H) + A - 1` tokens plus normal re-prefill
-retention and block rounding. Bounded-replay groups need only the normal READ's
-recomputed-last-token margin. This storage-only parameter is excluded from the
-KV compatibility representation and never expands attention or hit masks.
+Decode lending bounds the rows held by peer readers. MoRIIO separately retains
+temporary storage for PD reads when `pd_replay_retention` is enabled. See
+[Retaining replay tails](../features/moriio_connector_usage.md#retaining-replay-tails)
+for block ranges, allocation lifetimes and capacity planning.

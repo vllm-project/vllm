@@ -319,12 +319,18 @@ blocks at those same positions, excluding its local recompute and speculative
 trailing blocks. Geometry, hash lookahead and speculative retention settings
 must match. Full-attention groups keep their normal prefix range.
 
-Extra storage is retained through chunked prefill and the producer's normal
-completion-ACK delayed free. The consumer releases the extra constraint only
-when the scheduler processes that load step's result, then resumes normal
-window eviction. Preemption invalidates the old allocation generation.
-Startup capacity planning includes a conservative bound on the extra storage.
-Attention reach and prefix-hit requirements do not change.
+The producer holds these blocks through chunked prefill until its normal
+completion acknowledgment permits free. For each read, the consumer scheduler
+includes the allocation generation in the step's connector metadata. Workers
+echo it in their results. After reconciling load errors, the scheduler lifts
+retention only if all ranks returned the current generation. A completion from
+before preemption cannot release a new allocation.
+
+For ordinary sliding windows, capacity planning adds `max(1, H) + A - 1` tokens,
+where `H` is hash lookahead in tokens and `A` is the least common multiple of
+the layer block sizes. Bounded-replay groups need one extra token for the last
+recomputed token. Both allowances add to normal re-prefill retention before
+block rounding. They preserve attention reach, prefix-hit rules and KV compatibility.
 
 This option supports READ mode, full attention and ordinary sliding-window
 managers, with DCP=PCP=1. `DFlashSlidingWindowManager` groups and WRITE mode
@@ -333,8 +339,7 @@ supported; the restriction is on the manager type, not the speculative method.
 Existing multi-group READ failure recovery remains fail-stop; this option does
 not add HMA recompute recovery or alter the connector's DMA failure contract.
 
-Producer requests require `max_tokens=1`. Invalid request metadata is rejected
-without stopping the engine. A missing remote engine falls back to recompute.
+Invalid request metadata is rejected without stopping the engine. A missing remote engine falls back to recompute.
 A local prefix hit backs only its ordinary attention tail; exported storage
 starts no earlier than that backed tail, even with re-prefill storage enabled.
 Failed admissions discard their provisional retention allocation before retry.

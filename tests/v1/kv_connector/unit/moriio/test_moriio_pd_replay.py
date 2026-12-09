@@ -7,11 +7,10 @@ from dataclasses import replace
 
 import msgspec
 import pytest
-import torch
 from transformers import OPTConfig
 
 from tests.v1.core.test_prefix_caching import make_request
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.kv_connector.unit.hybrid_cache_utils import hybrid_cache_config
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -43,7 +42,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
@@ -52,33 +50,11 @@ INVALID_REPLAY_VALUES: tuple[object, ...] = ("false", "true", 0, 1, None, [], {}
 
 
 def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0, replay=False):
-    groups = []
-    for i, (size, window) in enumerate(
-        ((64, 128), (64, 128), (256, 0), (8, 128), (4, 8))
-    ):
-        spec = AttentionSpec(
-            block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float32
-        )
-        policy = (
-            SlidingWindowManager.layer_config(
-                spec,
-                sliding_window=window,
-                extra_retained_tokens=extra_retained_tokens,
-                storage_retention_tokens=max(1, lookahead) + 255 if planned else 0,
-                bounded_replay=replay and i < 2,
-                rebuilt_by_replay=replay and i > 2,
-            )
-            if window
-            else spec
-        )
-        groups.append(new_kv_cache_group([f"layer{i}"], policy))
-    cache = KVCacheConfig(
+    cache = hybrid_cache_config(
         6000,
-        [],
-        groups,
-        hash_block_size=256 if replay else 4,
-        cache_hit_alignment_tokens=256,
-        prefix_cache_retention_interval=0,
+        extra_retained_tokens=extra_retained_tokens,
+        storage_retention_tokens=max(1, lookahead) + 255 if planned else 0,
+        replay=replay,
     )
     init_none_hash(sha256)
     return KVCacheManager(

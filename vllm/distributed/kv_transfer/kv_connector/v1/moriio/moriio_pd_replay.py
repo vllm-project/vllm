@@ -7,6 +7,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+    MoRIIOMode,
+    get_moriio_mode,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
@@ -36,9 +40,10 @@ def pd_replay_retention_enabled(config: "KVTransferConfig | None") -> bool:
     if not isinstance(enabled, bool):
         raise ValueError("pd_replay_retention must be a JSON boolean")
     if enabled:
-        if config.kv_connector != "MoRIIOConnector" or str(
-            options.get("read_mode", False)
-        ).strip().lower() not in ("true", "1"):
+        if (
+            config.kv_connector != "MoRIIOConnector"
+            or get_moriio_mode(config) != MoRIIOMode.READ
+        ):
             raise ValueError("pd_replay_retention requires MoRIIOConnector READ mode")
         if config.kv_role not in ("kv_producer", "kv_consumer"):
             raise ValueError("PD replay retention requires a producer or consumer role")
@@ -232,7 +237,7 @@ class PDReplayRetention:
             )
         return source
 
-    def validate_request(self, request: "Request") -> None:
+    def validate_request(self, request: "Request") -> dict[str, Any] | None:
         params = request.kv_transfer_params or {}
         if self.producer and params.get("do_remote_decode"):
             if request.max_tokens != 1:
@@ -240,7 +245,8 @@ class PDReplayRetention:
                     "PD replay producer requests require max_tokens=1"
                 )
         elif not self.producer and params.get("do_remote_prefill"):
-            self.source(request)
+            return self.source(request)
+        return None
 
     def prepare(
         self, request: "Request", local_tokens: int, external_tokens: int
@@ -255,7 +261,7 @@ class PDReplayRetention:
         )
         if not active:
             return False
-        self.validate_request(request)
+        source = self.validate_request(request)
         if request.request_id in self.allocations:
             return False
         if self.producer:
@@ -265,7 +271,7 @@ class PDReplayRetention:
                 local_tokens=local_tokens,
             )
         else:
-            source = self.source(request)
+            assert source is not None
             ranges = tuple((r[0], r[1]) for r in source["ranges"])
             backed = self.ranges(
                 request.num_prompt_tokens,
