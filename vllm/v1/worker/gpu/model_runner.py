@@ -1027,6 +1027,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.activation_monitor is not None:
             self.activation_monitor.check_aux_hidden_states(aux_hidden_states)
+            if is_profile:
+                assert aux_hidden_states is not None
+                self.activation_monitor.profile(aux_hidden_states, input_batch)
 
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
