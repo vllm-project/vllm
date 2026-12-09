@@ -22,6 +22,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
@@ -85,6 +86,7 @@ from vllm.transformers_utils.configs.muse_spark import (
 )
 
 from . import fp8_dense
+from . import ulysses_ce as uce
 from . import ulysses_sp as usp
 from .decode_moe import MuseSparkDecodeMoE, prequant_split_replicas
 from .expert_replicas import (
@@ -99,6 +101,7 @@ from .muse_moe_runner import (
     MuseSparkAiterMxfp4Experts,
     MuseSparkAiterRouteExperts,
     MuseSparkRoutedExperts,
+    packed_moe_output,
     token_sharded_moe_output,
 )
 from .ops import fp8_a2a
@@ -203,9 +206,17 @@ class TokenShard:
 
 class UlyssesShard(TokenShard):
     """A token-sharded step that runs Ulysses attention and gathers the MoE input as
-    MXFP4 (`ulysses_sp`)."""
+    MXFP4 (`ulysses_sp`). `copy_engine`: the exchanges of a step that moves its
+    payloads on the copy engines (`ulysses_ce`)."""
 
-    __slots__ = ()
+    __slots__ = ("copy_engine",)
+
+    def __init__(
+        self, num_tokens: int, copy_engine: "uce.CopyEngine | None" = None
+    ) -> None:
+        super().__init__(num_tokens)
+        covered = copy_engine is not None and copy_engine.covers(num_tokens)
+        self.copy_engine = copy_engine if covered else None
 
 
 def norm_residual_then_norm(
@@ -647,6 +658,13 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
                 )
             experts_out = shard.local(experts_out)
         else:
+            if (
+                isinstance(shard, UlyssesShard)
+                and shard.copy_engine is not None
+                and self._experts_take_expanded_input
+                and not self.is_sequence_parallel
+            ):
+                return self._reduce_scatter_ce(hidden_states, router_logits, shard)
             experts_out = self.experts(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -668,6 +686,31 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
             experts_out = experts_out[:num_tokens]
 
         return experts_out
+
+    def _reduce_scatter_ce(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        shard: UlyssesShard,
+    ) -> torch.Tensor:
+        """The experts, whose finalize packs INT8 rows for the copy-engine token
+        reduce-scatter (`ulysses_ce`), then the unpooler on the shard's rows."""
+        hidden = hidden_states.shape[1]
+        send = uce.rs_send_buffer(shard, hidden)
+        with packed_moe_output(send, uce.RS_GROUP):
+            self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        if usp.take_prequant(hidden_states) is not None:
+            raise RuntimeError("The MoE experts did not take the MXFP4 input.")
+        if self.moe_router.take_precomputed_routes() is not None:
+            raise RuntimeError("The MoE router did not take the gathered routes.")
+        unpooler, dtype = self.unpooler, hidden_states.dtype
+        quant = unpooler is not None and fp8_dense.is_fp8(unpooler)
+        reduced = uce.reduce_scatter(send, shard, hidden, dtype, quant)
+        if quant:
+            assert isinstance(reduced, tuple) and unpooler is not None
+            return uce.unpool_fp8(unpooler, *reduced, dtype)
+        assert isinstance(reduced, torch.Tensor)
+        return reduced if unpooler is None else unpooler(reduced)[0]
 
 
 class MuseSparkAttention(nn.Module):
@@ -1514,6 +1557,11 @@ class MuseSparkModel(LlamaModel):
             vllm_config, self.token_shard_min_tokens
         )
         self.ulysses_output_only = self.ulysses_prefill and usp.output_only(vllm_config)
+        self.ulysses_copy_engine = self.ulysses_prefill and usp.copy_engine_enabled(
+            vllm_config, self.token_shard_min_tokens
+        )
+        # Built after weight loading (`ulysses_ce`).
+        self.copy_engine: uce.CopyEngine | None = None
         if self.ulysses_prefill:
             for layer in self.layers[self.start_layer : self.end_layer]:
                 usp.require_bf16_o_proj(
@@ -1573,7 +1621,11 @@ class MuseSparkModel(LlamaModel):
             and num_tokens % self.token_shard_divisor == 0
             and not torch.cuda.is_current_stream_capturing()
         ):
-            shard = (UlyssesShard if self.ulysses_prefill else TokenShard)(num_tokens)
+            shard = (
+                UlyssesShard(num_tokens, self.copy_engine)
+                if self.ulysses_prefill
+                else TokenShard(num_tokens)
+            )
             x = shard.local(x)
         for idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer] if mono_out is None else [],
@@ -1848,6 +1900,15 @@ class MuseSparkForCausalLM(
                 len(layers),
                 nbytes / 2**30,
             )
+            if self.model.ulysses_copy_engine and self.model.copy_engine is None:
+                try:
+                    self.model.copy_engine = uce.CopyEngine(
+                        self.vllm_config.scheduler_config.max_num_batched_tokens,
+                        self.model.config.moe_hidden_size,
+                    )
+                except CopyEngineUnavailable as e:
+                    logger.warning("Muse Spark Ulysses exchanges stay on RCCL: %s", e)
+                    self.model.ulysses_copy_engine = False
 
 
 __all__ = [

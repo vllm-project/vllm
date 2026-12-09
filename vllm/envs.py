@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_MUSE_SP_MIN_TOKENS: int = 1024
+    VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -1386,6 +1387,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "VLLM_ROCM_MUSE_SP_MIN_TOKENS",
             os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024"),
         )
+    ),
+    # Muse Spark on ROCm: test hook that makes the Ulysses copy-engine setup fail,
+    # so the exchanges stay on RCCL.
+    "VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL": lambda: bool(
+        int(os.getenv("VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL", "0"))
     ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops

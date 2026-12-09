@@ -106,6 +106,28 @@ def token_sharded_moe_output() -> Generator[None]:
         _token_sharded_output = previous
 
 
+# Set while the MoE finalize packs its rows for the copy-engine reduce-scatter:
+# `(buffer, group)` (see `packed_moe_output`).
+_packed_output: tuple[torch.Tensor, int] | None = None
+_packed_written = False
+
+
+@contextmanager
+def packed_moe_output(buffer: torch.Tensor, group: int) -> Generator[None]:
+    """Make the expert-parallel finalize write each token's row to the uint8
+    `buffer` as INT8 values with one float32 scale per `group` values
+    (`fp8_a2a.post_expert_finalize_packed`) instead of to the returned tensor,
+    which is left unwritten. Raises if no finalize wrote the buffer."""
+    global _packed_output, _packed_written
+    previous, _packed_output, _packed_written = _packed_output, (buffer, group), False
+    try:
+        yield
+        if not _packed_written:
+            raise RuntimeError("The MoE finalize did not write the packed output.")
+    finally:
+        _packed_output = previous
+
+
 def _validate_tp_post_norm_deployment(
     moe_config: FusedMoEConfig, precision: str
 ) -> None:
@@ -267,6 +289,32 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
                 get_tensor_model_parallel_world_size(),
                 gather=False,
             )
+            return output
+
+        if _packed_output is not None:
+            global _packed_written
+            if (
+                expert_map is None
+                or self.pre_norm_all_reduce
+                or self.fused_norm is None
+            ):
+                raise NotImplementedError(
+                    "The packed MoE output needs the expert-parallel fused finalize."
+                )
+            from .ops.fp8_a2a import post_expert_finalize_packed
+
+            post_expert_finalize_packed(
+                routed,
+                self.fused_norm.weight if self.fused_norm.has_weight else None,
+                topk_weights,
+                self.fused_norm.variance_epsilon,
+                self.fused_norm.fused_gain_center,
+                self.fused_norm.applies_weight_before_norm,
+                topk_ids,
+                expert_map,
+                *_packed_output,
+            )
+            _packed_written = True
             return output
 
         token_sharded = (
