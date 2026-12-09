@@ -34,6 +34,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
@@ -42,8 +43,7 @@ from vllm.sequence import IntermediateTensors
 
 from ..configs import ErgoConfig
 from .attention import ErgoAttention
-from .hybrid_moe import ErgoHybridMoE, trtllm_max_tokens
-from .mega_moe import ErgoMegaMoE
+from .mega_moe import ErgoMegaMoE, trtllm_max_tokens
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import residual_norm
@@ -110,10 +110,6 @@ class ErgoDecoderLayer(nn.Module):
                 config,
                 prefix=f"{prefix}.feed_forward",
             )
-        elif sequence_parallel and trtllm_max_tokens(vllm_config):
-            self.feed_forward = ErgoHybridMoE(
-                vllm_config, config, prefix=f"{prefix}.feed_forward"
-            )
         else:
             self.feed_forward = ErgoMegaMoE(
                 vllm_config, config, prefix=f"{prefix}.feed_forward"
@@ -142,16 +138,15 @@ class ErgoDecoderLayer(nn.Module):
             self.post_attention_norm.variance_epsilon,
         )
         shared = shared_scale = None
-        if isinstance(self.feed_forward, ErgoHybridMoE):
-            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
-        elif isinstance(self.feed_forward, ErgoMoE):
+        if isinstance(self.feed_forward, ErgoMoE):
             ffn_output, shared = self.feed_forward(ffn_input)
-        elif isinstance(self.feed_forward, ErgoMLP):
-            ffn_output = self.feed_forward(ffn_input, sequence_parallel)
-        else:
-            ffn_output = self.feed_forward(ffn_input)
-        if shared is not None:
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
+        elif isinstance(self.feed_forward, ErgoMegaMoE):
+            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
+            if shared is not None:
+                shared_scale = self.feed_forward.experts.shared_post_expert_norm_scale
+        else:
+            ffn_output = self.feed_forward(ffn_input, sequence_parallel)
         return residual_norm(
             ffn_output,
             residual,
@@ -174,10 +169,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
         self.sequence_parallel = use_sequence_parallel(vllm_config)
-        # Steps up to this many tokens keep the tokens replicated (hybrid MoE).
-        self.replicated_max_tokens = (
-            trtllm_max_tokens(vllm_config) if self.sequence_parallel else 0
-        )
+        # Smaller steps stay replicated (hybrid MoE).
+        self.sp_min_tokens = trtllm_max_tokens(vllm_config) + 1
         gemm_rs = self.sequence_parallel and envs.VLLM_ENABLE_GEMM_RS
         if gemm_rs:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
@@ -221,7 +214,9 @@ class ErgoModel(nn.Module, EagleModelMixin):
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
         num_tokens = positions.shape[0]
-        if not self.sequence_parallel or num_tokens <= self.replicated_max_tokens:
+        if not is_sequence_parallel_active(
+            self.sequence_parallel, num_tokens, self.sp_min_tokens
+        ):
             return self._forward_layers(positions, inputs_embeds, False)
         # MegaMoE reads the padding mask of the rows it routes: this shard's.
         forward_context = None
@@ -232,11 +227,9 @@ class ErgoModel(nn.Module, EagleModelMixin):
                 None if is_padding is None else is_padding[:num_tokens],
                 inputs_embeds,
             )
-        try:
-            output = self._forward_layers(positions, sp_shard(inputs_embeds), True)
-        finally:
-            if forward_context is not None:
-                forward_context.is_padding = is_padding
+        output = self._forward_layers(positions, sp_shard(inputs_embeds), True)
+        if forward_context is not None:
+            forward_context.is_padding = is_padding
         if isinstance(output, tuple):
             hidden_states, aux_hidden_states = output
             return sp_all_gather(hidden_states)[:num_tokens], [
@@ -280,8 +273,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         },
         orig_to_new_suffix={
             ".gate_kernel": ".gate.weight",
-            ".shared_up_proj": ".shared_up_proj.weight",
-            ".shared_down_proj": ".shared_down_proj.weight",
+            ".shared_up_proj": ".shared_expert.up_proj.weight",
+            ".shared_down_proj": ".shared_expert.down_proj.weight",
             ".expert_output_norm.scale": (
                 ".experts.routed_experts.expert_output_norm_scale"
             ),

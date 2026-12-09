@@ -265,57 +265,6 @@ def check_deep_gemm_mega_moe_supported(
         )
 
 
-def check_deep_gemm_mega_moe_kernel_options(
-    weight_format: MegaMoEWeightFormat,
-    activation: MegaMoEActivation,
-    post_expert_norm: bool,
-) -> None:
-    """Raise unless the installed DeepGEMM kernel takes `activation` and, if
-    asked, the post-expert norm.
-
-    Raises:
-        RuntimeError: If DeepGEMM lacks one of them.
-
-    """
-    if activation.name != "relu2" and not post_expert_norm:
-        return
-    from vllm.utils.deep_gemm import _import_deep_gemm
-
-    deep_gemm = _import_deep_gemm()
-    missing = []
-    if activation.name == "relu2" and "relu2" not in getattr(
-        deep_gemm, "FP8_FP4_MEGA_MOE_ACTIVATIONS", ()
-    ):
-        missing.append("the relu2 activation")
-    if post_expert_norm:
-        try:
-            buffer_api = set(
-                signature(deep_gemm.get_symm_buffer_for_mega_moe).parameters
-            )
-        except (AttributeError, TypeError, ValueError):
-            buffer_api = set()
-        try:
-            api = set(signature(getattr(deep_gemm, weight_format.kernel)).parameters)
-        except (AttributeError, TypeError, ValueError):
-            api = set()
-        if (
-            "with_post_expert_norm" not in buffer_api
-            or not {
-                "post_expert_norm_scales",
-                "post_expert_norm_eps",
-            }
-            <= api
-        ):
-            missing.append("the post-expert norm")
-    if missing:
-        raise RuntimeError(
-            f"DeepGEMM MegaMoE {weight_format.name} experts need "
-            f"{' and '.join(missing)}, which the installed DeepGEMM lacks. "
-            "Install a DeepGEMM build with the FP8/FP4 MegaMoE extension, "
-            "or build vLLM with DEEPGEMM_SRC_DIR pointing to that source."
-        )
-
-
 def _linear_weight_scale(linear: nn.Module) -> torch.Tensor | None:
     scale = getattr(linear, "weight_scale", None)
     return getattr(linear, "weight_scale_inv", None) if scale is None else scale
@@ -455,9 +404,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 "The MegaMoE post-expert norm runs in the SM100 fp8_fp4_mega_moe "
                 f"kernel only, not with {weight_format.name} experts."
             )
-        check_deep_gemm_mega_moe_kernel_options(
-            weight_format, activation, post_expert_norm_eps is not None
-        )
         self._kernel_kwargs = activation.kernel_kwargs()
         self.eplb_state = EplbLayerState()
         # Max of w2_input_scale, set after loading.
@@ -507,12 +453,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
     ) -> tuple[int, MegaMoEWeightSpec | None]:
         """How many shared experts the launch fuses, and in which precision."""
         if shared_experts is None:
-            return 0, None
-        if not self.activation.is_gated:
-            logger.warning_once(
-                "Disabling MegaMoE shared-expert fusion: %s experts are not gated.",
-                self.activation.name,
-            )
             return 0, None
         gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
         hidden, inter = self.hidden_size, self.intermediate_size

@@ -2,16 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's MoE on one DeepGEMM MegaMoE launch (`--moe-backend
 deep_gemm_mega_moe`): the routed ReLU² experts, the BF16 shared expert and
-every per-expert output RMSNorm."""
+every per-expert output RMSNorm. MXFP4 at TEP4/TEP8 runs small replicated
+steps on TRT-LLM over the same weights."""
 
 from collections.abc import Iterable
 
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_ep_group,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_MXFP4,
@@ -20,6 +28,17 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MegaMoEActivation,
     MegaMoEWeightFormat,
     MegaMoEWeightSpec,
+)
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    UnfinalizedMoEOutput,
+    convert_flashinfer_moe_output,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    convert_weight_to_mxfp4_moe_kernel_format,
+)
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    fused_post_expert_finalize,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
@@ -30,14 +49,41 @@ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
 )
+from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+    activation_to_flashinfer_int,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     mxfp8_e4m3_quantize,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.utils.math_utils import cdiv
+from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
+from .moe import ErgoSharedExpert
+
+# Total tokens of a step up to which TRT-LLM beats MegaMoE: on B300 at TEP4 and
+# TEP8 with DSpark k=8, TRT-LLM wins at 32 requests (288 tokens) and MegaMoE at
+# 40 (360 tokens).
+_TRTLLM_MAX_TOKENS = 288
+
+
+def trtllm_max_tokens(vllm_config: VllmConfig) -> int:
+    """Tokens up to which a step stays replicated and runs TRT-LLM on the
+    MegaMoE weights; 0 without the hybrid."""
+    parallel = vllm_config.parallel_config
+    if (
+        vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        and isinstance(vllm_config.quant_config, Mxfp4Config)
+        and not parallel.enable_eplb
+        and parallel.tensor_parallel_size in (4, 8)
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+    ):
+        return _TRTLLM_MAX_TOKENS
+    return 0
 
 
 def _check_online_mxfp8(vllm_config: VllmConfig, prefix: str) -> None:
@@ -74,7 +120,28 @@ def _check_online_mxfp8(vllm_config: VllmConfig, prefix: str) -> None:
     )
 
 
-def _weight_format(vllm_config: VllmConfig, prefix: str) -> MegaMoEWeightFormat:
+def _weight_format(
+    vllm_config: VllmConfig, config: ErgoConfig, prefix: str
+) -> MegaMoEWeightFormat:
+    """The routed experts' MegaMoE format: MXFP4 or MXFP8 under EP, fused with
+    the BF16 shared expert these checkpoints keep.
+
+    Raises:
+        NotImplementedError: If MegaMoE cannot run this configuration.
+
+    """
+    if not vllm_config.parallel_config.enable_expert_parallel:
+        raise NotImplementedError(
+            "Ergo MegaMoE requires expert parallel. Enable it with "
+            "--enable-expert-parallel."
+        )
+    assert config.shared_intermediate_size is not None
+    assert config.moe_intermediate_size is not None
+    if config.shared_intermediate_size % config.moe_intermediate_size:
+        raise NotImplementedError(
+            f"Ergo's shared expert width {config.shared_intermediate_size} is "
+            f"not a multiple of the routed {config.moe_intermediate_size}."
+        )
     quant_config = vllm_config.quant_config
     if isinstance(quant_config, Mxfp4Config):
         return MEGA_MOE_MXFP4
@@ -107,24 +174,11 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
     def _fusable_shared_experts(
         self, shared_experts: nn.Module | None
     ) -> tuple[int, MegaMoEWeightSpec | None]:
-        """Ergo's shared expert, fused unconditionally.
-
-        Raises:
-            NotImplementedError: If the kernel cannot fuse it.
-
-        """
-        size, spec = self._shared_intermediate_size, MEGA_MOE_BF16.routed
-        if size % self.intermediate_size:
-            raise NotImplementedError(
-                f"Ergo's shared expert width {size} is not a multiple of the "
-                f"routed {self.intermediate_size}."
-            )
-        if not self._kernel_fuses_shared_experts(spec):
-            raise NotImplementedError(
-                "The installed DeepGEMM cannot fuse Ergo's BF16 shared expert; "
-                "install the build pinned in cmake/external_projects/deepgemm.cmake."
-            )
-        return size // self.intermediate_size, spec
+        """Ergo's BF16 shared expert, fused unconditionally."""
+        return (
+            self._shared_intermediate_size // self.intermediate_size,
+            MEGA_MOE_BF16.routed,
+        )
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
@@ -160,6 +214,128 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
         yield from names
 
 
+class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
+    """TRT-LLM for small replicated batches; MegaMoE for sequence shards.
+
+    The routed MXFP4 experts are stored once, in TRT-LLM's layout, which
+    MegaMoE reads as `weight_layout="trtllm"`.
+    """
+
+    def __init__(self, vllm_config: VllmConfig, **kwargs) -> None:
+        self.trtllm_max_tokens = trtllm_max_tokens(vllm_config)
+        super().__init__(vllm_config, **kwargs)
+        self._kernel_kwargs["weight_layout"] = "trtllm"
+        # Local slot of each expert, -1 for other ranks' experts.
+        expert_map = torch.full((self.num_experts,), -1, dtype=torch.int32)
+        expert_map[self.experts_start_idx : self.experts_end_idx] = torch.arange(
+            self.num_local_experts, dtype=torch.int32
+        )
+        self.register_buffer("_expert_map", expert_map, persistent=False)
+
+    def _create_weights(self) -> None:
+        super()._create_weights()
+        # UE8M0 bytes `[E, N, K / 32]`, shuffled in place after loading.
+        for name in ("w13", "w2"):
+            e, n, packed_k = getattr(self, f"{name}_weight").shape
+            scale = torch.zeros(e, n, packed_k // 16, dtype=torch.uint8)
+            self.register_parameter(
+                f"{name}_weight_scale", nn.Parameter(scale, requires_grad=False)
+            )
+
+    def _load_weight(
+        self, dst: torch.Tensor, src: torch.Tensor, shard_id: str, is_scale: bool
+    ) -> None:
+        if is_scale:
+            dst.copy_(src.view(torch.uint8))
+        else:
+            super()._load_weight(dst, src, shard_id, is_scale)
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        params = (
+            self.w13_weight,
+            self.w2_weight,
+            self.w13_weight_scale,
+            self.w2_weight_scale,
+        )
+        if self.w13_weight.is_meta:
+            return
+        converted = convert_weight_to_mxfp4_moe_kernel_format(
+            Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+            self,
+            *params,
+            _cache_permute_indices={},
+        )
+        for param, tensor in zip(params, converted):
+            assert isinstance(tensor, torch.Tensor)
+            param.data.copy_(tensor.view(param.dtype))
+
+    def forward_trtllm(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """This rank's experts' share of the routed output of replicated
+        tokens, unreduced."""
+        from flashinfer import trtllm_fp4_block_scale_routed_moe
+
+        num_tokens = hidden_states.shape[0]
+        topk_ids = topk_ids.to(torch.int32)
+        x, x_scale = mxfp8_e4m3_quantize(hidden_states, False, 256)
+        raw = trtllm_fp4_block_scale_routed_moe(
+            topk_ids=(topk_ids, topk_weights),
+            routing_bias=None,
+            hidden_states=x,
+            hidden_states_scale=x_scale.view(torch.float8_e4m3fn),
+            gemm1_weights=self.w13_weight.view(torch.uint8),
+            gemm1_weights_scale=self.w13_weight_scale.view(torch.float8_e4m3fn),
+            gemm1_bias=None,
+            gemm1_alpha=None,
+            gemm1_beta=None,
+            gemm1_clamp_limit=None,
+            gemm2_weights=self.w2_weight.view(torch.uint8),
+            gemm2_weights_scale=self.w2_weight_scale.view(torch.float8_e4m3fn),
+            gemm2_bias=None,
+            output1_scale_scalar=None,
+            output1_scale_gate_scalar=None,
+            output2_scale_scalar=None,
+            num_experts=self.num_experts,
+            top_k=self.top_k,
+            n_group=None,
+            topk_group=None,
+            intermediate_size=self.intermediate_size,
+            local_expert_offset=self.experts_start_idx,
+            local_num_experts=self.num_local_experts,
+            routed_scaling_factor=None,
+            routing_method_type=RoutingMethodType.Renormalize,
+            do_finalize=False,
+            enable_pdl=True,
+            activation_type=activation_to_flashinfer_int(MoEActivation.RELU2_NO_MUL),
+            tune_max_num_tokens=self.trtllm_max_tokens,
+        )
+        routed = convert_flashinfer_moe_output(
+            raw, do_finalize=False, num_tokens=num_tokens, top_k=self.top_k
+        )
+        assert isinstance(routed, UnfinalizedMoEOutput)
+        assert self.post_expert_norm_eps is not None
+        output = torch.empty_like(hidden_states)
+        fused_post_expert_finalize(
+            routed.gemm2_permuted,
+            self.post_expert_norm_scale,
+            routed.expert_weights,
+            self.post_expert_norm_eps,
+            0.0,
+            False,
+            output,
+            topk_ids=topk_ids,
+            expert_map=self._expert_map,
+            permuted_idx=routed.expanded_idx_to_permuted_idx,
+            round_routes=True,
+        )
+        return output
+
+
 class ErgoMegaMoE(nn.Module):
     """`ErgoMoE` as one MegaMoE launch, which applies every norm and sums the
     shared expert in. The shared expert is replicated on every rank (about
@@ -168,8 +344,8 @@ class ErgoMegaMoE(nn.Module):
 
     # Checkpoint tensors (after the model's mapper) the experts own.
     _SHARED_TENSORS = {
-        "shared_up_proj.weight": "shared_experts.w1.weight",
-        "shared_down_proj.weight": "shared_experts.w2.weight",
+        "shared_expert.up_proj.weight": "shared_experts.w1.weight",
+        "shared_expert.down_proj.weight": "shared_experts.w2.weight",
     }
     _NORM_SCALES = {
         "experts.routed_experts.expert_output_norm_scale": "post_expert_norm_scale",
@@ -183,11 +359,6 @@ class ErgoMegaMoE(nn.Module):
         if not config.moe_expert_output_rms_norm:
             raise ValueError("Ergo requires moe_expert_output_rms_norm=true")
         parallel_config = vllm_config.parallel_config
-        if not parallel_config.enable_expert_parallel:
-            raise NotImplementedError(
-                "Ergo MegaMoE requires expert parallel. Enable it with "
-                "--enable-expert-parallel."
-            )
         if parallel_config.enable_elastic_ep:
             raise NotImplementedError("Ergo does not support elastic EP yet.")
         num_experts = config.num_experts
@@ -219,8 +390,12 @@ class ErgoMegaMoE(nn.Module):
             torch.empty(num_experts, dtype=torch.float32), requires_grad=False
         )
         experts_prefix = f"{prefix}.experts"
-        weight_format = _weight_format(vllm_config, experts_prefix)
-        self.experts = ErgoMegaMoEExperts(
+        weight_format = _weight_format(vllm_config, config, experts_prefix)
+        self.use_hybrid_moe = trtllm_max_tokens(vllm_config) > 0
+        experts_cls = (
+            ErgoHybridMoEExperts if self.use_hybrid_moe else ErgoMegaMoEExperts
+        )
+        self.experts = experts_cls(
             vllm_config,
             shared_intermediate_size=config.shared_intermediate_size,
             prequantized=weight_format == MEGA_MOE_MXFP4
@@ -242,12 +417,30 @@ class ErgoMegaMoE(nn.Module):
             post_expert_norm_eps=config.rms_norm_eps,
             prefix=experts_prefix,
         )
+        if self.use_hybrid_moe:
+            # TRT-LLM steps run the shared expert tensor-parallel, as `ErgoMoE`,
+            # reduced together with the routed output, overlapping it on
+            # the aux stream.
+            self.shared_expert = ErgoSharedExpert(
+                config,
+                vllm_config.quant_config,
+                prefix=f"{prefix}.shared_expert",
+                reduce_results=False,
+            )
+            self._aux_stream = (
+                None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+            )
+            self._events = (torch.cuda.Event(), torch.cuda.Event())
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, weight in weights:
             if name in self._SHARED_TENSORS:
+                if self.use_hybrid_moe:
+                    param = params[name]
+                    param.weight_loader(param, weight)
+                    loaded.add(name)
                 name, weight = self._SHARED_TENSORS[name], weight.to(torch.bfloat16)
             if name in self._NORM_SCALES:
                 name = f"experts.{self._NORM_SCALES[name]}"
@@ -261,10 +454,31 @@ class ErgoMegaMoE(nn.Module):
             loaded.add(name)
         return loaded
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """The routed plus normed shared output of the rows of `x`."""
+    def forward(
+        self, x: torch.Tensor, sequence_parallel: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """MegaMoE: the routed plus normed shared output. TRT-LLM (hybrid,
+        small replicated batches): the routed output and the shared expert's
+        before its norm."""
+        experts = self.experts
+        if not sequence_parallel and isinstance(experts, ErgoHybridMoEExperts):
+            overlap = x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            routed, shared = maybe_execute_in_parallel(
+                lambda: experts.forward_trtllm(x, *self._route(x)),
+                lambda: self.shared_expert(x),
+                *self._events,
+                self._aux_stream if overlap else None,
+            )
+            # One all-reduce sums both partial outputs.
+            routed, shared = tensor_model_parallel_all_reduce(
+                torch.stack((routed, shared))
+            )
+            return routed, shared
+        return experts(x, *self._route(x)), None
+
+    def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         router_logits, _ = self.gate(x)
-        topk_weights, topk_ids = fused_topk_bias(
+        return fused_topk_bias(
             hidden_states=x,
             gating_output=router_logits,
             scoring_func="sigmoid",
@@ -273,4 +487,3 @@ class ErgoMegaMoE(nn.Module):
             renormalize=True,
             routed_scaling_factor=self.routed_scaling_factor,
         )
-        return self.experts(x, topk_weights, topk_ids)

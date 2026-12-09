@@ -5,7 +5,6 @@ input staging, and numerics against a dequantized reference for every routed
 format, activation and shared-expert fusion in the feature matrix."""
 
 import importlib
-from inspect import signature
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +23,6 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
     MegaMoEWeightSpec,
-    check_deep_gemm_mega_moe_kernel_options,
 )
 from vllm.model_executor.layers.fused_moe.prepare_megamoe import (
     prepare_megamoe_inputs,
@@ -1760,21 +1758,9 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
     assert F.cosine_similarity(output.float(), expected, dim=-1).min() > 0.99
 
 
-def _has_relu2_post_expert_norm() -> bool:
-    if not (is_sm100 and is_deep_gemm_supported()):
-        return False
-    try:
-        check_deep_gemm_mega_moe_kernel_options(
-            MEGA_MOE_MXFP8, MegaMoEActivation("relu2"), post_expert_norm=True
-        )
-    except RuntimeError:
-        return False
-    return True
-
-
 @pytest.mark.skipif(
-    not _has_relu2_post_expert_norm(),
-    reason="DeepGEMM fp8_fp4_mega_moe lacks relu2 or the per-expert post norm",
+    not (is_sm100 and is_deep_gemm_supported()),
+    reason="DeepGEMM MegaMoE with ReLU² needs SM100",
 )
 @pytest.mark.parametrize("fuse_shared", [False, True])
 def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
@@ -1783,11 +1769,6 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
     """Ergo's MXFP8 ReLU² experts: each route RMS-normalized with its expert's
     scale before the weighted sum; the fused BF16 shared expert runs on the
     BF16 input with its own norm scale and weight 1."""
-    if (
-        fuse_shared
-        and "x_bf16" not in signature(_import_deep_gemm().fp8_fp4_mega_moe).parameters
-    ):
-        pytest.skip("DeepGEMM fp8_fp4_mega_moe lacks BF16 shared experts")
     fmt, eps = MEGA_MOE_MXFP8, 1e-6
     shared_inter = 2 * INTER
     torch.manual_seed(0)

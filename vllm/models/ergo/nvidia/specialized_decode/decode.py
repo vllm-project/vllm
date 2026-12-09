@@ -134,13 +134,13 @@ class DecodeLayer:
         experts = None
         if self.moe:
             self.shared_down = Unpooler(
-                ffn.shared_down_proj.weight,
+                ffn.shared_expert.down_proj.weight,
                 ffn_boundary.mailboxes[1],
                 shape=OPROJ,
                 rows=rows,
             )
             self.shared_up = Unpooler(
-                ffn.shared_up_proj.weight, shape=SHARED_UP, rows=rows
+                ffn.shared_expert.up_proj.weight, shape=SHARED_UP, rows=rows
             )
             routed = ffn.experts.routed_experts
             self.routed = routed
@@ -203,7 +203,7 @@ class SpecializedDecode:
         self.ffn_input = buffer("ffn_input", H, torch.bfloat16)
         self.query = buffer("query", layers[0].attention.q_size, torch.bfloat16)
         qf.prepare(rows=(self.q,))
-        shared = layers[-1].feed_forward.shared_up_proj.weight.shape[0]
+        shared = layers[-1].feed_forward.shared_expert.up_proj.weight.shape[0]
         self.shared_up = buffer("shared_up", shared, torch.bfloat16)
         self.partial = buffer("partial", H, torch.bfloat16)
         # The shared expert's down output (aux stream; it publishes itself).
@@ -348,7 +348,7 @@ class SpecializedDecode:
             )
             self.quantized.record()
             up = layer.shared_up.run(x, self.shared_up[:b])
-            layer.shared_down.run(ffn.shared_act_fn(up), self.shared_out[:b])
+            layer.shared_down.run(ffn.shared_expert.act_fn(up), self.shared_out[:b])
             self.shared_done.record()
         ids, weights = self.topk_ids[:b], self.topk_weights[:b]
         gate, bias, scale = ffn.gate, ffn.router_bias, ffn.routed_scaling_factor

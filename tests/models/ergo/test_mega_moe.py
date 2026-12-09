@@ -76,19 +76,12 @@ SAMPLING_PARAMS = SamplingParams(
 )
 
 _RELU2_MEGA_MOE_PROBE = """
-from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
-    MEGA_MOE_MXFP8,
-    MegaMoEActivation,
-    check_deep_gemm_mega_moe_kernel_options,
-)
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 if not (
     current_platform.is_device_capability_family(100) and is_deep_gemm_supported()
 ):
     raise SystemExit(1)
-relu2 = MegaMoEActivation("relu2")
-check_deep_gemm_mega_moe_kernel_options(MEGA_MOE_MXFP8, relu2, post_expert_norm=True)
 """
 
 
@@ -103,7 +96,7 @@ def _has_relu2_mega_moe() -> bool:
 
 pytestmark = pytest.mark.skipif(
     not _has_relu2_mega_moe(),
-    reason="Needs SM100 and DeepGEMM MegaMoE with relu2 and the post-expert norm",
+    reason="Needs SM100 and DeepGEMM MegaMoE",
 )
 
 

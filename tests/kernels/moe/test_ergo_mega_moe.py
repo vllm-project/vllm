@@ -18,7 +18,6 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP8,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
-    check_deep_gemm_mega_moe_kernel_options,
 )
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
@@ -49,9 +48,6 @@ MODULE = "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe"
 @pytest.fixture(autouse=True)
 def skip_mega_moe_support_check(monkeypatch):
     monkeypatch.setattr(f"{MODULE}.check_deep_gemm_mega_moe_supported", lambda *a: None)
-    monkeypatch.setattr(
-        f"{MODULE}.check_deep_gemm_mega_moe_kernel_options", lambda *a: None
-    )
 
 
 def _relu2_experts(
@@ -144,7 +140,6 @@ def _fake_deep_gemm(launches: list | None = None, buffers: list | None = None):
             )
 
     return SimpleNamespace(
-        FP8_FP4_MEGA_MOE_ACTIVATIONS=("relu2",),
         get_symm_buffer_for_mega_moe=get_symm_buffer_for_mega_moe,
         fp8_fp4_mega_moe=fp8_fp4_mega_moe,
         get_block_m_for_mega_moe=lambda *args: 8,
@@ -308,51 +303,6 @@ def test_ergo_bf16_load_is_bit_identical_to_online_mxfp8(monkeypatch):
         assert torch.equal(scale, _kernel_scale(scales[logical]))
 
 
-@pytest.mark.parametrize(
-    ("supports_relu2", "buffer_takes_norm", "kernel_takes_norm", "missing"),
-    [
-        (True, True, True, None),
-        (False, True, True, "the relu2 activation"),
-        (False, False, True, "the relu2 activation and the post-expert norm"),
-        (True, False, True, "the post-expert norm"),
-        (True, True, False, "the post-expert norm"),
-    ],
-)
-def test_relu2_and_post_expert_norm_need_a_deep_gemm_that_takes_them(
-    monkeypatch, supports_relu2, buffer_takes_norm, kernel_takes_norm, missing
-):
-    """A DeepGEMM build without ReLU² or the post-expert norm fails at layer
-    construction, naming the build to install."""
-
-    def fp8_fp4_mega_moe(y, post_expert_norm_scales=None, post_expert_norm_eps=None):
-        pass
-
-    def old_kernel(y):
-        pass
-
-    def buffer(group, with_post_expert_norm=False):
-        pass
-
-    def old_buffer(group):
-        pass
-
-    fake = SimpleNamespace(
-        FP8_FP4_MEGA_MOE_ACTIVATIONS=("relu2",) if supports_relu2 else ("swiglu",),
-        get_symm_buffer_for_mega_moe=buffer if buffer_takes_norm else old_buffer,
-        fp8_fp4_mega_moe=fp8_fp4_mega_moe if kernel_takes_norm else old_kernel,
-    )
-    monkeypatch.setattr("vllm.utils.deep_gemm._import_deep_gemm", lambda: fake)
-    monkeypatch.setattr(
-        f"{MODULE}.check_deep_gemm_mega_moe_kernel_options",
-        check_deep_gemm_mega_moe_kernel_options,
-    )
-    if missing is None:
-        _relu2_experts()
-        return
-    with pytest.raises(RuntimeError, match=f"need {missing}.*DEEPGEMM_SRC_DIR"):
-        _relu2_experts()
-
-
 def test_post_expert_norm_needs_the_fp8_fp4_kernel():
     with pytest.raises(NotImplementedError, match="post-expert norm"):
         _relu2_experts(weight_format=MEGA_MOE_BF16, activation=MegaMoEActivation())
@@ -376,27 +326,6 @@ def test_bf16_shared_expert_is_unsharded_non_gated_and_owns_a_norm_row(
     assert len(eplb) == 5 and all(t.shape[0] == 2 for t in eplb)
 
 
-def _old_kernel(y, shared_l1_weights=None, shared_l2_weights=None):
-    """`fp8_fp4_mega_moe` from before BF16 shared experts."""
-
-
-@pytest.mark.parametrize(
-    ("shared_size", "api", "match"),
-    [(INTER + 64, True, "multiple"), (SHARED_INTER, False, "deepgemm.cmake")],
-    ids=["size", "old_api"],
-)
-def test_ergo_shared_expert_that_cannot_fuse_raises(
-    monkeypatch, shared_size, api, match
-):
-    """Ergo has no shared MLP to fall back on when the kernel cannot fuse."""
-    fake = _fake_deep_gemm()
-    if not api:
-        fake.fp8_fp4_mega_moe = _old_kernel
-    monkeypatch.setattr("vllm.utils.deep_gemm._import_deep_gemm", lambda: fake)
-    with pytest.raises(NotImplementedError, match=match):
-        _relu2_experts(shared_intermediate_size=shared_size)
-
-
 def test_ergo_loads_norm_scales_and_the_shared_expert_into_the_fused_layer(
     monkeypatch,
 ):
@@ -408,6 +337,7 @@ def test_ergo_loads_norm_scales_and_the_shared_expert_into_the_fused_layer(
     moe = ErgoMegaMoE.__new__(ErgoMegaMoE)
     nn.Module.__init__(moe)
     moe.experts = experts
+    moe.use_hybrid_moe = False
     g = torch.Generator().manual_seed(0)
     up = torch.randn(SHARED_INTER, HIDDEN, generator=g)
     down = torch.randn(HIDDEN, SHARED_INTER, generator=g)
@@ -416,8 +346,8 @@ def test_ergo_loads_norm_scales_and_the_shared_expert_into_the_fused_layer(
 
     loaded = moe.load_weights(
         [
-            ("shared_up_proj.weight", up),
-            ("shared_down_proj.weight", down),
+            ("shared_expert.up_proj.weight", up),
+            ("shared_expert.down_proj.weight", down),
             ("experts.routed_experts.expert_output_norm_scale", routed_scale),
             ("shared_expert_output_norm.scale", shared_scale),
         ]
