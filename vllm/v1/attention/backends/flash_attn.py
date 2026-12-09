@@ -1775,7 +1775,9 @@ class FlashAttentionImpl(AttentionImpl):
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
-            num_splits=attn_metadata.max_num_splits,
+            # Keys are only the new tokens (at most max_query_len), and this
+            # call has no AOT scheduler metadata, so never split KV here.
+            num_splits=1,
             s_aux=self.sinks,
         )
         assert context_attn_out_cor.shape == query_attn_out.shape
