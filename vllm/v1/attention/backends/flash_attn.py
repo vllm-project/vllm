@@ -884,7 +884,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # per request, so decodes in a mixed batch launch mostly empty CTAs and
         # miss the max_seqlen_q=1 packed-GQA/split-KV path. Run them separately.
         self.split_mixed_batch = (
-            fa_version == 2
+            fa_versions == {2}
             and self.dcp_world_size == 1
             and not current_platform.is_xpu()
         )
