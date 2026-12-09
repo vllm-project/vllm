@@ -28,13 +28,16 @@ from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (  # noqa: E402
     minimax_m3_nvfp4_kv_dequant_pages,
     minimax_m3_nvfp4_kv_insert,
 )
-from vllm.models.minimax_m3.common.ops.index_topk import (  # noqa: E402
-    minimax_m3_index_decode_score,
-    minimax_m3_index_score,
-)
-from vllm.models.minimax_m3.common.ops.sparse_attn import (  # noqa: E402
+from vllm.models.minimax_m3.amd.ops.sparse_attn import (  # noqa: E402
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
+)
+from vllm.models.minimax_m3.amd.ops.sparse_attn_nvfp4 import (  # noqa: E402
+    minimax_m3_sparse_attn_decode_nvfp4,
+    minimax_m3_sparse_attn_nvfp4,
+)
+from vllm.models.minimax_m3.common.ops.sparse_attn import (  # noqa: E402
+    minimax_m3_sparse_attn as common_sparse_attn,
 )
 
 DEV = "cuda"
@@ -234,7 +237,7 @@ def test_sparse_decode_matches_bf16(kv, scale):
     got = torch.empty_like(q)
     want = torch.empty_like(q)
     args = (kv["tk"], kv["bt"], kv["seq_lens"], HKV, SM_SCALE)
-    minimax_m3_sparse_attn_decode(q, kv["cache"], *args, got, kv["ql"], **kw)
+    minimax_m3_sparse_attn_decode_nvfp4(q, kv["cache"], *args, got, kv["ql"], **kw)
     minimax_m3_sparse_attn_decode(q, _scaled(kv["bf"], scale), *args, want, kv["ql"])
     torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=0)
 
@@ -261,10 +264,13 @@ def test_sparse_prefill_matches_bf16(kv):
     one = torch.ones(1, device=DEV)
     got = torch.empty_like(q)
     want = torch.empty_like(q)
-    minimax_m3_sparse_attn(
+    minimax_m3_sparse_attn_nvfp4(
         q, kv["cache"], *_prefill_args(kv, kv["btp"]), got, k_scale=one, v_scale=one
     )
-    minimax_m3_sparse_attn(q, kv["bf"], *_prefill_args(kv, kv["btp"]), want)
+    # The NVFP4 kernel reads `min(topk, visible blocks)` entries like the common
+    # kernel; the ROCm fork counts non-negative entries instead, which differs
+    # on these unpadded random top-k rows.
+    common_sparse_attn(q, kv["bf"], *_prefill_args(kv, kv["btp"]), want)
     torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=0)
 
 
@@ -321,11 +327,8 @@ def _score_args(kv, block_table):
     )
 
 
-@pytest.mark.parametrize("scorer", ["common", "rocm"])
-def test_index_prefill_score(kv, index, scorer):
-    score = (
-        minimax_m3_index_score if scorer == "common" else amd_it.minimax_m3_index_score
-    )
+def test_index_prefill_score(kv, index):
+    score = amd_it.minimax_m3_index_score
     q = torch.randn(int(kv["qlens"].sum()), 1, D, device=DEV).bfloat16()
     got = score(q, index["icache"], *_score_args(kv, kv["btp"]))
     want = score(q, index["ibf"], *_score_args(kv, kv["btp"]))
@@ -357,21 +360,6 @@ def test_index_dequant_pages(kv, index, dtype):
     ref_s = amd_it.minimax_m3_index_score(q, want, *_score_args(kv, btp))
     fin = _prefill_visible(kv, ref_s)
     torch.testing.assert_close(got[fin], ref_s[fin], atol=1e-3, rtol=0)
-
-
-def test_index_decode_score(kv, index):
-    reqs, ql, seq_lens = kv["reqs"], kv["ql"], kv["seq_lens"]
-    q = torch.randn(reqs * ql, 1, D, device=DEV).bfloat16()
-    args = (kv["bt"], seq_lens, int(seq_lens.max()), 0, 1, 1, ql, ql)
-    got = minimax_m3_index_decode_score(q, index["icache"], *args)
-    want = minimax_m3_index_decode_score(q, index["ibf"], *args)
-    w = min(got.shape[-1], want.shape[-1])
-    got, want = got[..., :w], want[..., :w]
-    rows = torch.arange(reqs * ql, device=DEV)
-    pos = seq_lens.long()[rows // ql] - ql + rows % ql
-    vis = torch.arange(w, device=DEV)[None, None, :] <= (pos // BLK)[None, :, None]
-    fin = vis & torch.isfinite(want) & (want.abs() < 1e28)
-    torch.testing.assert_close(got[fin], want[fin], atol=5e-2, rtol=0)
 
 
 @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn])

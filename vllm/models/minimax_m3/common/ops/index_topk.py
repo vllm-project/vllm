@@ -16,10 +16,6 @@ feed the block-sparse attention kernels in `sparse_attn`.
 
 import torch
 
-from vllm.models.minimax_m3.amd.ops.nvfp4_triton import (
-    NVFP4_TILE_UNIT,
-    nvfp4_index_tile,
-)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
@@ -106,7 +102,6 @@ def _index_block_score_kernel(
     BLOCK_SIZE_Q: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
     USE_SPLIT_K: tl.constexpr,
-    NVFP4_INDEX: tl.constexpr = False,  # uint8 NVFP4 index pages
 ):
     pid_q = tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -135,9 +130,7 @@ def _index_block_score_kernel(
     # upcast only when the operands differ: there is no mixed-dtype fp8 MMA,
     # including across fp8 flavours (fp8e4nv vs fp8e4b8). bf16 and fp32 loads
     # always stay in their stored dtype.
-    if NVFP4_INDEX:
-        q = q.to(tl.float16)  # fp16 dots against the fp16 NVFP4 tiles
-    elif q.dtype.is_fp8() and q.dtype != ik_cache_ptr.dtype.element_ty:
+    if q.dtype.is_fp8() and q.dtype != ik_cache_ptr.dtype.element_ty:
         q = q.to(tl.bfloat16)
     q_start = prefix_len + pid_q * BLOCK_SIZE_Q
 
@@ -167,20 +160,15 @@ def _index_block_score_kernel(
         # we don't need masked load for K, because KV cache ensures
         # allocation is multiple of BLOCK_SIZE_K.
         # for tokens beyond seqlen, they will be masked in qk later.
-        if NVFP4_INDEX:
-            k = tl.trans(nvfp4_index_tile(ik_cache_ptr + page * stride_ik_blk))
-        else:
-            k = tl.load(
-                ik_cache_ptr
-                + page * stride_ik_blk
-                + off_k[None, :] * stride_ik_pos
-                + off_d[:, None] * stride_ik_d,
-            )
-            if k.dtype.is_fp8() and k.dtype != q.dtype:
-                k = k.to(tl.bfloat16)
+        k = tl.load(
+            ik_cache_ptr
+            + page * stride_ik_blk
+            + off_k[None, :] * stride_ik_pos
+            + off_d[:, None] * stride_ik_d,
+        )
+        if k.dtype.is_fp8() and k.dtype != q.dtype:
+            k = k.to(tl.bfloat16)
         qk = tl.dot(q, k, out_dtype=tl.float32)
-        if NVFP4_INDEX:
-            qk = qk * NVFP4_TILE_UNIT
         # apply causal mask as needed
         if q_start < i + BLOCK_SIZE_K:
             qk = tl.where(off_q[:, None] >= pos[None, :], qk, float("-inf"))
@@ -351,7 +339,6 @@ def _decode_index_score_kernel(
     BLOCK_SIZE_Q: tl.constexpr,
     num_kv_chunks,
     USE_PDL: tl.constexpr,
-    NVFP4_INDEX: tl.constexpr = False,  # uint8 NVFP4 index pages
 ):
     BLOCK_SIZE_HQ: tl.constexpr = num_idx_heads * BLOCK_SIZE_Q
     pid_r = tl.program_id(0)
@@ -395,9 +382,7 @@ def _decode_index_score_kernel(
         mask=q_mask[None, :],
         other=0.0,
     )  # [D,HQ]
-    if NVFP4_INDEX:
-        q = q.to(tl.float16)  # fp16 dots against the fp16 NVFP4 tiles
-    elif q.dtype.is_fp8() and q.dtype != ik_cache_ptr.dtype.element_ty:
+    if q.dtype.is_fp8() and q.dtype != ik_cache_ptr.dtype.element_ty:
         q = q.to(tl.bfloat16)
     for blk in tl.range(chunk_start_block, chunk_end_block):
         page = tl.load(bt_row + blk).to(tl.int64)
@@ -406,23 +391,18 @@ def _decode_index_score_kernel(
         # we don't need masked load for K, because KV cache ensures
         # allocation is multiple of BLOCK_SIZE_K.
         # for tokens beyond seqlen, they will be masked in qk later.
-        if NVFP4_INDEX:
-            k = nvfp4_index_tile(ik_cache_ptr + page * stride_ik_blk)  # [N,D]
-        else:
-            k = tl.load(
-                ik_cache_ptr
-                + page * stride_ik_blk
-                + off_k[:, None] * stride_ik_pos
-                + off_d * stride_ik_d,
-            )  # [N,D]
-            # Matched fp8 operands keep the native FP8 MMA; any mismatch upcasts,
-            # since no mixed-dtype fp8 MMA exists. FP32 accumulation preserves
-            # score accuracy either way. BF16/FP32 loads stay as stored.
-            if k.dtype.is_fp8() and k.dtype != q.dtype:
-                k = k.to(tl.bfloat16)
+        k = tl.load(
+            ik_cache_ptr
+            + page * stride_ik_blk
+            + off_k[:, None] * stride_ik_pos
+            + off_d * stride_ik_d,
+        )  # [N,D]
+        # Matched fp8 operands keep the native FP8 MMA; any mismatch upcasts,
+        # since no mixed-dtype fp8 MMA exists. FP32 accumulation preserves
+        # score accuracy either way. BF16/FP32 loads stay as stored.
+        if k.dtype.is_fp8() and k.dtype != q.dtype:
+            k = k.to(tl.bfloat16)
         kq = tl.dot(k, q, out_dtype=tl.float32)  # [N,HQ]
-        if NVFP4_INDEX:
-            kq = kq * NVFP4_TILE_UNIT
         kq = tl.where(pos_mask & q_mask[None, :], kq, float("-inf"))
         score = tl.max(kq, axis=0)  # [HQ]
         is_visible_block = blk < num_blocks_q
@@ -760,7 +740,6 @@ def minimax_m3_index_score(
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
         USE_SPLIT_K=split_k > 1,
-        NVFP4_INDEX=index_kv_cache.dtype == torch.uint8,
     )
     return score
 
@@ -911,7 +890,6 @@ def minimax_m3_index_decode_score(
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
         num_kv_chunks=num_kv_chunks,
         USE_PDL=use_pdl,
-        NVFP4_INDEX=index_kv_cache.dtype == torch.uint8,
         **score_kwargs,
     )
     return score
