@@ -355,7 +355,6 @@ class DSpineQwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert self.lm_head is not None
         return self.logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.transition_top_k
         )
@@ -366,7 +365,6 @@ class DSpineQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         final_pre_injection: torch.Tensor,
         anchor_token_ids: torch.Tensor,
     ) -> torch.Tensor:
-        assert self.lm_head is not None
         return _score_transitions(
             self.model.injection,
             self.model.norm,

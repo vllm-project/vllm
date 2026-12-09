@@ -263,7 +263,6 @@ def test_draft_lm_head_shard_is_16_aligned_at_tp8(
         torch.device("meta"),
     ):
         lm_head = dspark.MuseSparkDSparkForCausalLM(vllm_config=vllm_config).lm_head
-    assert lm_head is not None
     assert isinstance(lm_head.quant_method, Fp8PtpcOnlineLinearMethod)
     assert lm_head.num_embeddings_per_partition % 16 == 0
 

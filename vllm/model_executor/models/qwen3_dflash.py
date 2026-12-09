@@ -60,6 +60,7 @@ from .utils import (
     get_draft_quant_config,
     map_draft_quant_config,
     maybe_prefix,
+    process_eagle_weight,
 )
 
 logger = init_logger(__name__)
@@ -70,28 +71,12 @@ _DEFER_DFLASH_VOCAB = ContextVar("defer_dflash_vocab", default=False)
 
 @contextmanager
 def defer_dflash_vocab(enabled: bool) -> Generator[None]:
-    """Defer unknown vocabulary modules for loaders that stream checkpoint keys."""
+    """Defer vocabulary modules when loading a draft that can share them."""
     token = _DEFER_DFLASH_VOCAB.set(enabled)
     try:
         yield
     finally:
         _DEFER_DFLASH_VOCAB.reset(token)
-
-
-def _allocate_vocab_module(ownership: bool | None) -> bool:
-    return ownership is True or (ownership is None and not _DEFER_DFLASH_VOCAB.get())
-
-
-def dflash_vocab_module_ownership(config: Qwen3Config, module: str) -> bool | None:
-    """Return configured ownership, or None for legacy key-based detection."""
-    dflash_config = getattr(config, "dflash_config", None) or {}
-    key = f"has_own_{module}"
-    if key in dflash_config:
-        return bool(dflash_config[key])
-    if module == "lm_head" and getattr(config, key, False):
-        return True
-
-    return None
 
 
 def _is_mxfp8_linear(layer: nn.Module) -> bool:
@@ -450,6 +435,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
 
 @support_torch_compile
 class DFlashQwen3Model(nn.Module):
+    embed_tokens: VocabParallelEmbedding
     decoder_layer_cls = DFlashQwen3DecoderLayer
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -514,13 +500,12 @@ class DFlashQwen3Model(nn.Module):
 
         current_vllm_config = get_current_vllm_config()
 
-        embed_ownership = dflash_vocab_module_ownership(self.config, "embed_tokens")
         self._embed_tokens_prefix = maybe_prefix(prefix, "embed_tokens")
-        self.embed_tokens: VocabParallelEmbedding | None = (
-            self._make_embed_tokens()
-            if _allocate_vocab_module(embed_ownership)
-            else None
-        )
+        if _DEFER_DFLASH_VOCAB.get():
+            # The checkpoint loader or target sharing installs this module.
+            self.register_module("embed_tokens", None)
+        else:
+            self.embed_tokens = self._make_embed_tokens()
 
         # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
         # checkpoints will have the mask embedding in the vocabulary embedding table
@@ -582,7 +567,6 @@ class DFlashQwen3Model(nn.Module):
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        assert self.embed_tokens is not None
         # A shared target embedding may be wider (Ergo embeds in fp32).
         embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
@@ -928,10 +912,8 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         assert speculative_config is not None
         self.draft_model_config = speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
-        draft_vocab_size = getattr(self.config, "draft_vocab_size", None)
-        if draft_vocab_size is None:
-            draft_vocab_size = self.config.vocab_size
-            self.config.draft_vocab_size = draft_vocab_size
+        if getattr(self.config, "draft_vocab_size", None) is None:
+            self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = self.model_cls(
             vllm_config=vllm_config,
@@ -939,25 +921,22 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             start_layer_id=target_layer_num,
         )
 
-        lm_head_ownership = dflash_vocab_module_ownership(self.config, "lm_head")
-        self.has_own_embed_tokens = self.model.embed_tokens is not None
+        owns_lm_head = getattr(self.config, "has_own_lm_head", False)
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self._lm_head_prefix = maybe_prefix(prefix, "lm_head")
-        self.lm_head: ParallelLMHead | None = (  # ty: ignore[incompatible-attribute-override]
-            self._make_lm_head(  # type: ignore[assignment]
-                get_draft_quant_config(vllm_config)
-                if lm_head_ownership is True
-                else None
+        if _DEFER_DFLASH_VOCAB.get() and not owns_lm_head:
+            self.register_module("lm_head", None)
+        else:
+            self.lm_head = self._make_lm_head(
+                get_draft_quant_config(vllm_config) if owns_lm_head else None
             )
-            if _allocate_vocab_module(lm_head_ownership)
-            else None
+        self.logits_processor = LogitsProcessor(
+            self.config.draft_vocab_size, scale=logit_scale
         )
-        self.has_own_lm_head = self.lm_head is not None
-        self.logits_processor = LogitsProcessor(draft_vocab_size, scale=logit_scale)
         target_vocab_size = vllm_config.model_config.get_vocab_size()
-        if draft_vocab_size != target_vocab_size:
+        if self.config.draft_vocab_size != target_vocab_size:
             self.draft_id_to_target_id = nn.Parameter(
-                torch.zeros(draft_vocab_size, dtype=torch.long),
+                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
                 requires_grad=False,
             )
         else:
@@ -1001,7 +980,6 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        assert self.lm_head is not None
         logits = self.logits_processor(self.lm_head, hidden_states)
         if self.draft_id_to_target_id is None:
             return logits
@@ -1060,7 +1038,6 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         model_weights = {}
         includes_draft_id_mapping = False
         includes_embed_tokens = False
-        includes_lm_head = False
         for name, loaded_weight in weights:
             assert "mask_hidden" not in name, (
                 "DFlash embeds masked slots via mask_token_id (optionally "
@@ -1076,22 +1053,17 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 name = "model." + name
             if "embed_tokens" in name:
                 includes_embed_tokens = True
-            if "lm_head" in name:
-                includes_lm_head = True
             model_weights[name] = loaded_weight
+            process_eagle_weight(self, name)
 
-        if dflash_vocab_module_ownership(self.config, "embed_tokens") is None:
-            self.has_own_embed_tokens = includes_embed_tokens
-        if dflash_vocab_module_ownership(self.config, "lm_head") is None:
-            self.has_own_lm_head = includes_lm_head
         if _DEFER_DFLASH_VOCAB.get():
             # The loader's device context ends after construction. Use the
             # device of the draft's already constructed weights here.
             with self.model.mask_embedding.device:
-                if self.has_own_embed_tokens and self.model.embed_tokens is None:
+                if includes_embed_tokens and self.model.embed_tokens is None:
                     self.model.embed_tokens = self.model._make_embed_tokens()
                     record_metadata_for_reloading(self.model.embed_tokens)
-                if self.has_own_lm_head and self.lm_head is None:
+                if getattr(self, "has_own_lm_head", False) and self.lm_head is None:
                     self.lm_head = self._make_lm_head()
                     record_metadata_for_reloading(self.lm_head)
 

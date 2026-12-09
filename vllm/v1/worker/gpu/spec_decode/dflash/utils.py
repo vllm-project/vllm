@@ -17,7 +17,6 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     from vllm.model_executor.models.qwen3_dflash import (
         defer_dflash_vocab,
         dflash_has_any_non_causal,
-        dflash_vocab_module_ownership,
     )
 
     speculative_config = vllm_config.speculative_config
@@ -43,22 +42,25 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         load_config=get_draft_load_config(vllm_config),
     )
     draft_vllm_config = speculative_config.apply_draft_eplb_overrides(draft_vllm_config)
+    target_language_model = (
+        target_model.get_language_model()
+        if hasattr(target_model, "get_language_model")
+        else target_model
+    )
+    target_lm_head = get_target_lm_head(target_model, target_language_model)
     loader = get_model_loader(draft_vllm_config.load_config)
     # The default loader calls the model's load_weights with the checkpoint keys.
     with (
         set_model_tag("dflash_head"),
-        defer_dflash_vocab(type(loader) is DefaultModelLoader),
+        defer_dflash_vocab(
+            type(loader) is DefaultModelLoader and target_lm_head is not None
+        ),
     ):
         dflash_model = loader.load_model(
             vllm_config=draft_vllm_config,
             model_config=draft_model_config,
         )
 
-    target_language_model = (
-        target_model.get_language_model()
-        if hasattr(target_model, "get_language_model")
-        else target_model
-    )
     # MuseGlimmerForCausalLM marks its inner MuseGlimmerModel as the language
     # model, so get_language_model() already returns the inner module and has
     # no .model of its own.
@@ -67,11 +69,10 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
 
     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
 
-    target_lm_head = get_target_lm_head(target_model, target_language_model)
     draft_lm_head = getattr(dflash_model, "lm_head", None)
     if (
         target_lm_head is not None
-        and dflash_vocab_module_ownership(dflash_model.config, "lm_head") is not True
+        and not getattr(dflash_model.config, "has_own_lm_head", False)
         and _should_share(
             dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
         )

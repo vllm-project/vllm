@@ -86,12 +86,6 @@ Draft sampling defaults to `greedy`; set `draft_sample_method` to
 Set `enable_adaptive_verification` to `true` in the speculative config to
 enable [adaptive verification](adaptive_verification.md).
 
-For DFlash checkpoints, the default loader allocates input embeddings and output
-heads only if the checkpoint contains them or declares explicit ownership.
-The drafter shares missing modules with the target. DFlash checkpoints
-can also declare ownership explicitly with the boolean
-`dflash_config.has_own_embed_tokens` and `dflash_config.has_own_lm_head` fields.
-
 ## Custom Speculators (Experimental)
 
 You can plug in your own speculator by registering it as a speculative method
