@@ -163,6 +163,7 @@ def test_adaptive_verification_ignores_invalid_draft_logits(vllm_runner, monkeyp
     """Malformed draft logits use fallback confidence without training on it."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     model = "Qwen/Qwen3-0.6B"
+    prompts = ["The capital of France is"]
     with vllm_runner(
         model,
         enforce_eager=False,
@@ -180,7 +181,7 @@ def test_adaptive_verification_ignores_invalid_draft_logits(vllm_runner, monkeyp
     ) as runner:
         runner.collective_rpc(_invalidate_draft_logits)
         outputs = runner.get_llm().generate(
-            ["The capital of France is"],
+            prompts,
             SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
         )
         states = runner.collective_rpc(_acceptance_estimator_state)
@@ -188,12 +189,10 @@ def test_adaptive_verification_ignores_invalid_draft_logits(vllm_runner, monkeyp
     assert len(outputs[0].outputs[0].token_ids) == 8
     assert states
     for state in states:
-        assert state["predictions"] == [[0.0, 0.0]]
-        assert state["confidence"] == [[0.0, 0.0]]
-        assert state["features"] == [[0.0, 0.0]]
-        assert state["counts"] == [0.0, 0.0]
-        assert state["info"] == [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
-        assert state["grad"] == [[0.0, 0.0], [0.0, 0.0]]
+        for name in ("predictions", "features", "counts", "info", "grad"):
+            assert not torch.tensor(state[name]).any(), name
+        # Rows past the batch are never written; the buffer is uninitialized.
+        assert not torch.tensor(state["confidence"][: len(prompts)]).any()
 
 
 @pytest.mark.parametrize(
