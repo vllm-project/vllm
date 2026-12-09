@@ -237,7 +237,9 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.args = args
         self.ignored_layers: list[str] = args.ignore
         self.quantized_layers: dict[str, tuple[str, str, str | None]] = {}
-        # `targets` patterns that selected at least one layer.
+        # `targets` patterns that selected at least one layer. Unlike
+        # `quantized_layers`, this also counts layers that keep their checkpoint
+        # weights, e.g. under an activation-only target.
         self.matched_target_patterns: set[str] = set()
         self.online_quantization_time = 0.0
 
@@ -247,10 +249,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
         config order. Only meaningful once every layer of the model is built."""
         if self.args.targets is None:
             return []
-        matched = self.matched_target_patterns | {
-            pattern for _, _, pattern in self.quantized_layers.values() if pattern
-        }
-        return [pattern for pattern in self.args.targets if pattern not in matched]
+        return [
+            pattern
+            for pattern in self.args.targets
+            if pattern not in self.matched_target_patterns
+        ]
 
     @property
     def quantized_layer_summaries(self) -> list[str]:

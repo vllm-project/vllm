@@ -1992,22 +1992,22 @@ def test_log_online_quantization_for_composable_config(monkeypatch) -> None:
 def test_online_quantization_unmatched_target_patterns() -> None:
     """Patterns that select no layer are reported in config order."""
     config = OnlineQuantizationConfig(
-        QuantizationConfigArgs(
+        quant_config_args(
             targets={
                 r"re:.*self_atn\.o_proj": "fp8_per_tensor",
                 r"re:.*self_attn\.o_proj": "fp8_per_tensor",
                 "lm_head": "fp8_per_channel",
-                "*experts*": "mxfp4",
+                "*experts*": {"activation": "mxfp8"},
             }
         )
     )
     config.resolve_quant_method_cls(LinearBase, "model.layers.0.self_attn.o_proj")
-    # Layers recorded by model-specific paths count as matched.
-    config.quantized_layers["model.layers.0.mlp.experts"] = (
-        "targets",
-        "mxfp4",
-        "*experts*",
+    # An activation-only target selects a layer without quantizing it online.
+    assert (
+        config.resolve_quant_method_cls(RoutedExperts, "model.layers.0.mlp.experts")
+        is None
     )
+    assert not config.quantized_layers.get("model.layers.0.mlp.experts")
 
     assert config.unmatched_target_patterns == [
         r"re:.*self_atn\.o_proj",
