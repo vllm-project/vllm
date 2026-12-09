@@ -31,7 +31,7 @@ from vllm import envs
 from vllm.config.utils import config
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
@@ -140,14 +140,18 @@ class SdsaConfig:
         return phase == "prefill" if rule == "auto" else rule
 
 
-def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
+def get_sdsa_config(
+    text_config: Any, kv_cache_dtype: str, k_proj: LinearBase
+) -> SdsaConfig:
     """The one place that builds an SDSA layer's config, from the model's text
     config: K is `index_topk`, and the `sdsa_*` fields set the others, each
     "auto" when the checkpoint's config does not have it.
     `--hf-overrides` sets any of them, for example
     `--hf-overrides '{"text_config": {"sdsa_prefill_core": "token"}}'`.
-    `sdsa_indexer_dtype` "auto" gives NVFP4 if the checkpoint quantizes the
-    indexer's key projection `k_proj`, and BF16 if not. The config is frozen."""
+    `sdsa_indexer_dtype` "auto" follows the KV cache dtype: NVFP4 for an NVFP4
+    KV cache, BF16 otherwise. By default, an MTP head has the main model's KV
+    cache dtype, even when the checkpoint leaves the head unquantized, so both
+    get the same indexer. The config is frozen."""
     if text_config.index_topk not in RANK_AND_CAPACITY:
         raise ValueError(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
@@ -157,16 +161,14 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
         text_config, "sdsa_indexer_dtype", "auto"
     )
     source = "config"
-    if indexer_dtype == "auto" and isinstance(
-        k_proj.quant_method, UnquantizedLinearMethod
-    ):
+    if indexer_dtype == "auto" and kv_cache_dtype == "nvfp4":
+        indexer_dtype, source = "nvfp4", "KV cache dtype"
+    elif indexer_dtype == "auto":
         if k_proj.params_dtype != torch.bfloat16:
             raise ValueError(
                 f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
             )
         indexer_dtype, source = "bf16", "model dtype"
-    elif indexer_dtype == "auto":
-        indexer_dtype, source = "nvfp4", "quantized k_proj"
     sdsa_config = SdsaConfig(
         top_k=text_config.index_topk,
         indexer_dtype=indexer_dtype,

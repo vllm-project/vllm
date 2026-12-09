@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from vllm.config import CompilationConfig, CompilationMode
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.models.nemotron_shortcut.nvidia.sdsa import (
     SdsaAttention,
     SdsaConfig,
@@ -21,25 +21,22 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import (
 
 from ..configuration_nemotron4 import Nemotron4TextConfig as TextConfig
 
-# Stand-ins for the indexer's key projection: BF16, quantized or not.
-UNQUANTIZED = SimpleNamespace(
-    quant_method=UnquantizedLinearMethod(), params_dtype=torch.bfloat16
-)
-QUANTIZED = SimpleNamespace(quant_method=object(), params_dtype=torch.bfloat16)
+# Stand-ins for the indexer's key projection, of which only the dtype matters.
+BF16_PROJ = SimpleNamespace(params_dtype=torch.bfloat16)
+FP16_PROJ = SimpleNamespace(params_dtype=torch.float16)
 
 
 def test_sdsa_config_comes_from_the_model_config() -> None:
     """K is index_topk and the sdsa_* fields set the rest, "auto" when the
     config does not have them, as checkpoints' configs do not. An "auto" k cache
-    dtype is NVFP4 if the checkpoint quantizes the indexer's key projection,
-    BF16 if not; a set one wins."""
+    dtype follows the KV cache dtype, NVFP4 or else BF16; a set one wins."""
     config = TextConfig(index_topk=512, sdsa_prefill_core="token")
     expected = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="token")
-    assert get_sdsa_config(config, UNQUANTIZED) == expected
+    assert get_sdsa_config(config, "auto", BF16_PROJ) == expected
     config = TextConfig(index_topk=2048)
-    assert get_sdsa_config(config, QUANTIZED).indexer_dtype == "nvfp4"
+    assert get_sdsa_config(config, "nvfp4", BF16_PROJ).indexer_dtype == "nvfp4"
     config = TextConfig(index_topk=2048, sdsa_indexer_dtype="bf16")
-    assert get_sdsa_config(config, QUANTIZED).indexer_dtype == "bf16"
+    assert get_sdsa_config(config, "nvfp4", BF16_PROJ).indexer_dtype == "bf16"
 
 
 @pytest.mark.parametrize("include_drafts", [None, False, True])
@@ -50,7 +47,7 @@ def test_mtp_draft_token_inclusion_comes_from_text_config(include_drafts) -> Non
     projection = LinearBase(
         16, 128, bias=False, params_dtype=torch.bfloat16, disable_tp=True
     )
-    resolved = get_sdsa_config(config, projection)
+    resolved = get_sdsa_config(config, "auto", projection)
     assert resolved.mtp_include_draft_tokens is (include_drafts is not False)
     assert resolved.top_k == 512
 
@@ -59,15 +56,12 @@ def test_sdsa_config_refuses_what_sdsa_does_not_have() -> None:
     """A K other than 512 or 2048, a core that SDSA does not have, and a BF16 k
     cache for a model that is not BF16."""
     with pytest.raises(ValueError, match="index_topk"):
-        get_sdsa_config(TextConfig(index_topk=1024), UNQUANTIZED)
+        get_sdsa_config(TextConfig(index_topk=1024), "auto", BF16_PROJ)
     config = TextConfig(index_topk=512, sdsa_prefill_core="fa5")
     with pytest.raises(ValueError, match="prefill_core"):
-        get_sdsa_config(config, UNQUANTIZED)
-    float16 = SimpleNamespace(
-        quant_method=UnquantizedLinearMethod(), params_dtype=torch.float16
-    )
+        get_sdsa_config(config, "auto", BF16_PROJ)
     with pytest.raises(ValueError, match="BF16 model"):
-        get_sdsa_config(TextConfig(index_topk=512), float16)
+        get_sdsa_config(TextConfig(index_topk=512), "auto", FP16_PROJ)
 
 
 def compilation(mode, splitting_ops, use_inductor_graph_partition=False):
