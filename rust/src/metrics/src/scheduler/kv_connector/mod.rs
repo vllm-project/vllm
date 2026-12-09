@@ -296,6 +296,7 @@ mod tests {
         NixlStats {
             transfer_duration: vec![0.01, 0.02],
             post_duration: vec![0.001, 0.002],
+            prefill_pin_duration: vec![0.125, 30.0],
             bytes_transferred: vec![4096, 8192],
             num_descriptors: vec![2, 4],
             num_failed_transfers: vec![],
@@ -357,6 +358,8 @@ mod tests {
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.003
+            vllm:nixl_prefill_pin_duration_seconds_count{model_name="model",engine="0"} 2
+            vllm:nixl_prefill_pin_duration_seconds_sum{model_name="model",engine="0"} 30.125
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 2
             vllm:nixl_xfer_time_seconds_sum{model_name="model",engine="0"} 0.03"#]]
         .assert_eq(&connector_series());
@@ -426,6 +429,8 @@ mod tests {
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_prefill_pin_duration_seconds_count{model_name="model",engine="0"} 0
+            vllm:nixl_prefill_pin_duration_seconds_sum{model_name="model",engine="0"} 0.0
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_xfer_time_seconds_sum{model_name="model",engine="0"} 0.0"#]]
         .assert_eq(&connector_series);

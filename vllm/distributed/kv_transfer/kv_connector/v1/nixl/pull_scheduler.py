@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific scheduler-side logic for the NIXL connector."""
 
-import time
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -268,8 +267,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             )
             # Lets the consumer decline reads of recycled blocks. P blocks: the
             # initial lease, extended by heartbeats; D blocks: the turn-2 TTL.
-            blocks_expiry_time = time.perf_counter() + request_kv_blocks_ttl
-            self._reqs_need_send[request.request_id] = blocks_expiry_time
+            blocks_expiry_time = self._defer_block_free(
+                request.request_id, request_kv_blocks_ttl, is_prefill=is_p_node
+            )
             # NOTE HMA will "mark" empty/null blocks in groups with 0s (eg SWA ones),
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.

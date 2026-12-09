@@ -513,6 +513,7 @@ exported when NixlConnector is active:
 | Metric name | Type | Description |
 | ------------- | ------ | ------------- |
 | `vllm:nixl_xfer_time_seconds` | Histogram | Per-transfer RDMA copy duration (seconds). |
+| `vllm:nixl_prefill_pin_duration_seconds` | Histogram | Time in seconds that a finished prefill request holds its KV blocks for a decoder. Observed once on the prefiller when the transfer completes or the lease expires. Applies to NIXL pull and push. |
 | `vllm:nixl_post_time_seconds` | Histogram | Time to submit the transfer request to the RDMA backend (seconds). |
 | `vllm:nixl_bytes_transferred` | Histogram | Bytes moved per transfer. |
 | `vllm:nixl_num_descriptors` | Histogram | Descriptor count per transfer. |

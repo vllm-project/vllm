@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlHandshakePayload,
     ReqId,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import NixlKVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -133,6 +134,8 @@ class NixlBaseConnectorScheduler:
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
+        self._prefill_pin_started_at: dict[ReqId, float] = {}
+        self._stats = NixlKVConnectorStats()
         self._reqs_in_batch: set[ReqId] = set()
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
@@ -685,10 +688,31 @@ class NixlBaseConnectorScheduler:
 
         return meta
 
+    def _defer_block_free(
+        self, req_id: ReqId, ttl: float, *, is_prefill: bool
+    ) -> float:
+        now = time.perf_counter()
+        expires_at = now + ttl
+        self._reqs_need_send[req_id] = expires_at
+        if is_prefill:
+            self._prefill_pin_started_at[req_id] = now
+        return expires_at
+
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
-        """Stop heartbeating for requests whose KV transfer completed."""
+        """Account for released prefill leases and stop completed heartbeats."""
         for req_id in connector_output.finished_recving or ():
             self._stop_heartbeat(req_id)
+        if self._prefill_pin_started_at and connector_output.finished_sending:
+            now = time.perf_counter()
+            for req_id in connector_output.finished_sending:
+                started_at = self._prefill_pin_started_at.pop(req_id, None)
+                if started_at is not None:
+                    self._stats.record_prefill_pin_duration(now - started_at)
+
+    def get_kv_connector_stats(self) -> NixlKVConnectorStats | None:
+        if not self._stats.is_empty():
+            return self._stats.clone_and_reset()
+        return None
 
     def has_pending_push_work(self) -> bool:
         return False

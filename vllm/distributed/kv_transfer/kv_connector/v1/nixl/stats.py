@@ -4,9 +4,10 @@
 
 import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+from prometheus_client import Histogram
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -29,12 +30,15 @@ class NixlKVConnectorStats(KVConnectorStats):
         if not self.data:
             # Empty container init, no data is passed in.
             self.reset()
+        else:
+            self.data.setdefault("prefill_pin_duration", [])
 
     def reset(self):
         # Must be serializable
         self.data: dict[str, list[float | int]] = {
             "transfer_duration": [],
             "post_duration": [],
+            "prefill_pin_duration": [],
             "bytes_transferred": [],
             "num_descriptors": [],
             "num_failed_transfers": [],
@@ -57,6 +61,9 @@ class NixlKVConnectorStats(KVConnectorStats):
     def record_failed_transfer(self):
         """Record a failed NIXL transfer operation."""
         self.data["num_failed_transfers"].append(1)
+
+    def record_prefill_pin_duration(self, duration: float) -> None:
+        self.data["prefill_pin_duration"].append(duration)
 
     def record_failed_notification(self):
         """Record a failed NIXL notification (send_notif)."""
@@ -87,6 +94,7 @@ class NixlKVConnectorStats(KVConnectorStats):
         # Do not discard metrics update that are entirely failures related.
         return (
             self.num_successful_transfers == 0
+            and not self.data["prefill_pin_duration"]
             and len(self.data["num_failed_transfers"]) == 0
             and len(self.data["num_failed_notifications"]) == 0
             and len(self.data["num_failed_handshakes"]) == 0
@@ -201,6 +209,17 @@ class NixlPromMetrics(KVConnectorPromMetrics):
         self.nixl_histogram_xfer_time = create_metric_per_engine(
             nixl_histogram_xfer_time, self.per_engine_labelvalues
         )
+        histogram_cls = cast("type[Histogram]", self._histogram_cls)
+        prefill_pin_duration = histogram_cls(
+            name="vllm:nixl_prefill_pin_duration_seconds",
+            documentation="Time from prefill completion to KV block release "
+            "after transfer completion or lease expiry, once per request.",
+            buckets=[*buckets, 10, 30, 60, 120],
+            labelnames=labelnames,
+        )
+        self.histogram_prefill_pin_duration = create_metric_per_engine(
+            prefill_pin_duration, self.per_engine_labelvalues
+        )
         nixl_histogram_post_time = self._histogram_cls(
             name="vllm:nixl_post_time_seconds",
             documentation="Histogram of transfer post time for NIXL KV"
@@ -311,12 +330,14 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 self.nixl_histogram_post_time,
                 self.nixl_histogram_bytes_transferred,
                 self.nixl_histogram_num_descriptors,
+                self.histogram_prefill_pin_duration,
             ],
             [
                 "transfer_duration",
                 "post_duration",
                 "bytes_transferred",
                 "num_descriptors",
+                "prefill_pin_duration",
             ],
         ):
             for list_item in transfer_stats_data[list_item_key]:
