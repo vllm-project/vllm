@@ -4760,9 +4760,13 @@ async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
     ];
     let batch0 = kv_event_batch(stores.map(KvCacheEvent::BlockStored).to_vec());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last_publish = None;
     loop {
-        publisher.publish(0, &batch0).await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        if last_publish.is_none_or(|t: tokio::time::Instant| t.elapsed() >= Duration::from_secs(1))
+        {
+            publisher.publish(0, &batch0).await;
+            last_publish = Some(tokio::time::Instant::now());
+        }
         if kv_snapshot(&service).await.1.next_sequence_number > 0 {
             break;
         }
@@ -4770,6 +4774,7 @@ async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
             tokio::time::Instant::now() < deadline,
             "observer did not receive batch 0"
         );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     // Block 5 loses its parent while still no live subscriber is open.
