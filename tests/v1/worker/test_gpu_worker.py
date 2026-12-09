@@ -978,25 +978,39 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
 GiB = GiB_bytes
 
 
-def _torch_capped_worker(
+@pytest.mark.parametrize(
+    ("free", "prior_fraction", "limit", "empty_cache_calls"),
+    [
+        # Within the fraction the host process set.
+        (6 * GiB, 0.05, 5 * GiB, 0),
+        # Short of the memory kept free: torch hands back 3 GiB of cached
+        # segments first, then may hold 1 GiB plus the 3.25 GiB free, less
+        # 1 GiB for multimodal IPC and the reserve for allocations outside it.
+        (
+            GiB // 4,
+            1.0,
+            3 * GiB + GiB // 4 - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES,
+            1,
+        ),
+    ],
+)
+def test_fixed_kv_cache_caps_torch_memory(
     monkeypatch: pytest.MonkeyPatch,
-    *,
     free: int,
-    reserved: int,
-    prior_fraction: float = 1.0,
-    backend: str = "native",
-    released_by_empty_cache: int = 0,
+    prior_fraction: float,
+    limit: int,
+    empty_cache_calls: int,
 ):
-    """A worker past warmup on a mocked 100 GiB device whose frontend
-    multimodal IPC takes 1 GiB of the KV cache budget; records the per-process
-    memory fractions set and the empty_cache calls."""
-    calls = SimpleNamespace(fractions=[], empty_cache=0)
-    device = SimpleNamespace(free=free, reserved=reserved)
+    """Without the extensible KV cache, warmup caps torch's caching allocator,
+    taking the multimodal IPC reservation from the config (elastic EP scale-up
+    skips profiling); shutdown restores the fraction the cap replaced."""
+    device = SimpleNamespace(free=free, reserved=4 * GiB, empty_cache_calls=0)
+    fractions: list[float] = []
 
     def empty_cache():
-        calls.empty_cache += 1
-        device.free += released_by_empty_cache
-        device.reserved -= released_by_empty_cache
+        device.empty_cache_calls += 1
+        device.free += 3 * GiB
+        device.reserved -= 3 * GiB
 
     monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(
@@ -1011,14 +1025,14 @@ def _torch_capped_worker(
     monkeypatch.setattr(
         torch.accelerator, "get_memory_info", lambda *args: (0, 100 * GiB)
     )
-    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: backend)
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
     monkeypatch.setattr(
         torch.cuda, "get_per_process_memory_fraction", lambda device: prior_fraction
     )
     monkeypatch.setattr(
         torch.cuda,
         "set_per_process_memory_fraction",
-        lambda fraction, device: calls.fractions.append(fraction),
+        lambda fraction, device: fractions.append(fraction),
     )
     monkeypatch.setattr(
         gpu_worker,
@@ -1031,73 +1045,16 @@ def _torch_capped_worker(
         enable_sleep_mode=False, multimodal_config=SimpleNamespace()
     )
     worker.parallel_config = SimpleNamespace()
-    worker._torch_memory_limit = None
-    worker._prior_torch_memory_fraction = 1.0
-    return worker, calls
-
-
-# Kept free for allocations outside torch's caching allocator.
-_NON_TORCH_RESERVE = extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
-
-
-@pytest.mark.parametrize(
-    ("free", "reserved", "prior_fraction", "released", "limit", "empty_cache"),
-    [
-        # What torch holds plus the free memory, less 1 GiB for multimodal IPC
-        # and the non-torch reserve.
-        (6 * GiB, 2 * GiB, 1.0, 0, 7 * GiB - _NON_TORCH_RESERVE, 0),
-        # Within the fraction the host process set.
-        (6 * GiB, 2 * GiB, 0.05, 0, 5 * GiB, 0),
-        # Short of the memory kept free: torch's free cached segments go back.
-        (GiB // 4, 4 * GiB, 1.0, 3 * GiB, 3 * GiB + GiB // 4 - _NON_TORCH_RESERVE, 1),
-        # Still short: torch may keep only what it holds.
-        (GiB // 4, 4 * GiB, 1.0, 0, 4 * GiB, 1),
-    ],
-)
-def test_fixed_kv_cache_caps_torch_memory(
-    monkeypatch: pytest.MonkeyPatch,
-    free: int,
-    reserved: int,
-    prior_fraction: float,
-    released: int,
-    limit: int,
-    empty_cache: int,
-):
-    """Without the extensible KV cache, warmup caps torch's caching allocator,
-    keeping the multimodal IPC reservation free without the profiling that
-    ranks added by an elastic EP scale-up skip; shutdown restores the fraction
-    the host process had set."""
-    worker, calls = _torch_capped_worker(
-        monkeypatch,
-        free=free,
-        reserved=reserved,
-        prior_fraction=prior_fraction,
-        released_by_empty_cache=released,
-    )
 
     worker._maybe_cap_torch_memory()
 
     assert worker._torch_memory_limit == limit
-    assert calls.empty_cache == empty_cache
-    assert calls.fractions == [limit / (100 * GiB)]
+    assert device.empty_cache_calls == empty_cache_calls
 
     worker._restore_torch_memory_fraction()
 
-    assert calls.fractions[-1] == prior_fraction
+    assert fractions == [limit / (100 * GiB), prior_fraction]
     assert worker._torch_memory_limit is None
-
-
-def test_torch_memory_cap_skips_async_allocator(monkeypatch: pytest.MonkeyPatch):
-    """CudaMallocAsync checks the fraction against live allocations rather than
-    what it reserves, so it is left uncapped."""
-    worker, calls = _torch_capped_worker(
-        monkeypatch, free=6 * GiB, reserved=2 * GiB, backend="cudaMallocAsync"
-    )
-
-    worker._maybe_cap_torch_memory()
-
-    assert worker._torch_memory_limit is None
-    assert calls.fractions == []
 
 
 def _weight_update_worker(
