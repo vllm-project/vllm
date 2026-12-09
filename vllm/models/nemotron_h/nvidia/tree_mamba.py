@@ -101,7 +101,7 @@ class TreeMambaMixer2(MambaMixer2):
         if self.use_replayssm and not flashinfer_replayssm_supports_trees():
             raise ValueError(
                 "ReplaySSM with LiteTree needs a FlashInfer with checkpointing_ssu "
-                "tree_mask and ring_path (flashinfer-ai/flashinfer#10611)"
+                "tree_mask (flashinfer-ai/flashinfer#10611)"
             )
 
     def bind_tree(self, tree: "TreeState") -> None:
@@ -211,8 +211,8 @@ class TreeMambaMixer2(MambaMixer2):
     ) -> None:
         """The state update of a tree step with FlashInfer ReplaySSM: the call
         of the stock speculative decode step, with the ancestor masks of the
-        tree. FlashInfer first puts the ring rows of the path that the last
-        tree step accepted into chain order (`TreeState.ring_path_len`)."""
+        tree. It appends the rows of the nodes to the ring in node order;
+        `MambaCommit` moves those of the accepted path into chain order."""
         tree = self.tree
         assert tree is not None
         state_indices = metadata.replayssm_state_indices_d
@@ -249,6 +249,4 @@ class TreeMambaMixer2(MambaMixer2):
             state_batch_indices=state_indices,
             scratch=metadata.replayssm_scratch,
             tree_mask=tree.ancestors[:batch],
-            ring_path=tree.accepted_path[:batch],
-            ring_path_len=tree.ring_path_len[:batch],
         )

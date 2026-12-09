@@ -118,8 +118,7 @@ unchanged.
   stored, is a small set of index tables that `TreeState` derives from `parent`
   once per step. With FlashInfer ReplaySSM (`--use-replayssm`) the state
   update runs in FlashInfer's `checkpointing_ssu` with the tree's ancestor
-  mask; FlashInfer also puts the accepted rows of the previous step into chain
-  order.
+  mask.
 - **Attention.** The stock FlashInfer decode kernel reads the committed context
   once for all rows, as a chain step does. With N rows, what that call leaves
   out for a row lies within 2N - 1 keys: the last N - 1 context tokens and the
@@ -168,9 +167,9 @@ with other noise.
 The tree forward writes only the stock caches. After acceptance the key/value
 rows, Mamba states and convolution columns of the accepted path are moved to
 prefix order, so the next step starts from the caches a chain step leaves.
-With ReplaySSM only the convolution columns move here: the next step's
-state update puts the ring rows of the path into chain order, and the stock
-ring trackers advance as after a chain step.
+With ReplaySSM the ring rows of the accepted nodes move into chain order in
+place of the Mamba states, together with the convolution columns, and the
+stock ring trackers advance as after a chain step.
 
 ## Requirements
 
@@ -198,7 +197,7 @@ reveal the next.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
   bfloat16 Mamba conv and SSM states (the default for a bfloat16 model) and no
   Mamba cache stochastic rounding. ReplaySSM (`--use-replayssm`) needs a
-  FlashInfer whose `checkpointing_ssu` takes `tree_mask` and `ring_path`.
+  FlashInfer whose `checkpointing_ssu` takes `tree_mask`.
 - Tensor, pipeline, data and context parallel sizes of 1.
 - Full CUDA graphs for decode steps: `cudagraph_mode` `FULL_AND_PIECEWISE` (the
   default) or `FULL_DECODE_ONLY`, with the attention ops among

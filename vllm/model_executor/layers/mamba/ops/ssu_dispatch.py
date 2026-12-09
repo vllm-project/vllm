@@ -400,14 +400,12 @@ def flashinfer_replayssm_autotune_supported() -> bool:
 @cache
 def flashinfer_replayssm_supports_trees() -> bool:
     """Return True when FlashInfer's ReplaySSM verifies draft trees: it takes
-    their ancestor masks (`tree_mask`) and puts the accepted rows of the last
-    one into chain order in the ring (`ring_path`, `ring_path_len`)."""
+    their ancestor masks (`tree_mask`)."""
     try:
         from flashinfer.mamba.checkpointing_ssu import checkpointing_ssu
     except ImportError:
         return False
-    parameters = inspect.signature(checkpointing_ssu).parameters
-    return {"tree_mask", "ring_path", "ring_path_len"} <= parameters.keys()
+    return "tree_mask" in inspect.signature(checkpointing_ssu).parameters
 
 
 def selective_state_update_replayssm_flashinfer(
@@ -436,21 +434,14 @@ def selective_state_update_replayssm_flashinfer(
     max_seqlen: int | None = None,
     enable_pdl: bool = False,
     tree_mask: torch.Tensor | None = None,
-    ring_path: torch.Tensor | None = None,
-    ring_path_len: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run FlashInfer checkpointing SSU with model-owned tracker metadata.
 
     With stochastic rounding, `rand_seed` is a one-element int64 CUDA tensor
     refreshed by the caller each step; without one, a seed is drawn here.
-    `tree_mask`, `ring_path` and `ring_path_len` are passed on for a step
-    that verifies a draft tree (`flashinfer_replayssm_supports_trees`).
+    `tree_mask` is passed on for a step that verifies a draft tree
+    (`flashinfer_replayssm_supports_trees`).
     """
-    tree = (
-        {}
-        if tree_mask is None
-        else dict(tree_mask=tree_mask, ring_path=ring_path, ring_path_len=ring_path_len)
-    )
     if _flashinfer_replayssm_kernel is None:
         raise RuntimeError(
             "FlashInfer ReplaySSM has not been initialized. "
@@ -505,7 +496,8 @@ def selective_state_update_replayssm_flashinfer(
         cb_scaled=cb_scaled,
         cumAdt_vec=cumAdt_vec,
         cb_old=cb_old,
-        **tree,
+        # Only a FlashInfer that verifies trees takes the argument.
+        **({} if tree_mask is None else {"tree_mask": tree_mask}),
     )
 
 
