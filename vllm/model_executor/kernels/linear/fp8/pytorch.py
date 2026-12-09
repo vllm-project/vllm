@@ -11,8 +11,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
 )
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
 from .base import (
@@ -279,6 +281,71 @@ class ChannelWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
         if bias is not None:
             output = output + bias
         return output.to(out_dtype).view(*output_shape)
+
+
+_FP8_WEIGHT_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2)
+
+
+class TorchW8A16Fp8LinearKernel(Fp8LinearKernel):
+    """FP8 weight-only checkpoint fallback: dequantizes the weight once after
+    loading and runs a plain GEMM in the activation dtype. It keeps the
+    accuracy of the checkpoint, but the weight takes 16-bit memory."""
+
+    @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        return None
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        return True, None
+
+    @classmethod
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        key = config.weight_quant_key
+        if key not in (kFp8StaticChannelSym, kFp8StaticTensorSym):
+            return False, "supports only per-channel and per-tensor weight scales."
+        if key.dtype not in _FP8_WEIGHT_DTYPES:
+            return False, f"does not support {key.dtype} weights."
+        return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Callers pass the weight in (K, N) layout with per-output-channel
+        # scales; per-tensor scales are expanded to channels beforehand.
+        n, k = self.config.weight_shape
+        weight = layer.weight
+        assert weight.dtype in _FP8_WEIGHT_DTYPES, weight.dtype
+        assert getattr(layer, "processed_weight_dims", None) == (0, 1)
+        assert weight.shape == (k, n), (weight.shape, (k, n))
+        assert layer.weight_scale.numel() == n, layer.weight_scale.shape
+        weight = weight.to(torch.float32) * layer.weight_scale.view(1, n)
+        replace_parameter(
+            layer, "weight", weight.to(self.config.input_dtype).t().contiguous()
+        )
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return torch.nn.functional.linear(x, layer.weight, bias)
+
+    def apply_scaled_mm(
+        self,
+        *,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+        output_shape: list,
+    ) -> torch.Tensor:
+        raise NotImplementedError("apply_weights does not quantize activations.")
 
 
 class BlockWiseTorchFp8LinearKernel(Fp8BlockLinearKernel):
