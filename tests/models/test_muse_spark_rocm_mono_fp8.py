@@ -35,6 +35,7 @@ from vllm.models.muse_spark.amd.mono.decoder import (  # noqa: E402
     K3_ROWS,
     K5_ROWS,
     built_buckets,
+    mono_rows,
 )
 from vllm.models.muse_spark.amd.mono.kernels.k3 import (  # noqa: E402
     DM,
@@ -351,7 +352,7 @@ OUTPUTS = {
 
 
 @pytest.mark.parametrize("next_rope", [True, False])
-@pytest.mark.parametrize("S", built_buckets(K5_ROWS[-1], fp8=True))
+@pytest.mark.parametrize("S", built_buckets(mono_rows(K5_ROWS[-1], None, fp8=True)))
 def test_fp8_dense_launch_matches_bf16_on_dequantized_weights(S, next_rope) -> None:
     """Every FP8 build the decoder makes (K3, and HA + HB up to their cap)."""
     kind = "k3" if S in K3_ROWS else "k5"
@@ -387,7 +388,7 @@ KV_SCALES = [(0.5, 2.0), (2.0**-9, 2.0**-7)]
 @pytest.mark.parametrize("k_scale, v_scale", KV_SCALES)
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16-dense", "fp8-dense"])
 @pytest.mark.parametrize("next_rope", [True, False])
-@pytest.mark.parametrize("S", built_buckets(K5_ROWS[-1], fp8=True))
+@pytest.mark.parametrize("S", built_buckets(mono_rows(K5_ROWS[-1], None, fp8=True)))
 def test_fp8_kv_insert_matches_the_stock_insert(
     S, next_rope, fp8, k_scale, v_scale
 ) -> None:
