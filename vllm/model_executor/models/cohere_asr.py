@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import BatchFeature, PreTrainedConfig
 
+from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -899,9 +900,14 @@ class CohereASRRotaryDecoder(nn.Module):
 # ----- Encoder START -----
 class MaskedConvSequential(nn.Sequential):
     def forward(
-        self, x: torch.Tensor, lengths: torch.Tensor
+        self,
+        x: torch.Tensor,
+        lengths: torch.Tensor,
+        lengths_cpu: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x = x.unsqueeze(1)  # (batch, 1, time, features)
+        if lengths_cpu is not None:
+            return self._forward_host_lengths(x, lengths, lengths_cpu)
         current_lengths = lengths.clone().float()
         mask = self._create_mask(x, current_lengths.long())
 
@@ -930,6 +936,80 @@ class MaskedConvSequential(nn.Sequential):
         # Final masking
         x = self.apply_channel_mask(x, mask)
         return x, current_lengths.long()
+
+    def _forward_host_lengths(
+        self, x: torch.Tensor, lengths: torch.Tensor, lengths_cpu: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` with host-side lengths: the same output, cheaper.
+
+        The layers run channels-last, where the padded frames of a clip are
+        one contiguous block, zeroed in place instead of multiplied by a mask.
+        Only layers that mix frames (time kernel > 1) need zeros at the
+        padding; activations and 1x1 convolutions leave the valid frames as
+        they are, so they are not masked before. The output is masked once.
+        """
+        x = x.contiguous(memory_format=torch.channels_last)
+        current_lengths = lengths_cpu.clone().float()
+        for layer in self:
+            if isinstance(layer, nn.Conv2d):
+                if layer.kernel_size[0] > 1:
+                    self._zero_padding(x, current_lengths)
+                x = self._conv_channels_last(layer, x)
+            else:
+                x = layer(x)
+            if hasattr(layer, "stride") and layer.stride != (1, 1):
+                if hasattr(layer, "_left_padding"):
+                    padding = (layer._left_padding, layer._right_padding)
+                else:
+                    padding = layer.padding
+                current_lengths = self.calculate_conv_output_size(
+                    current_lengths, layer.kernel_size[0], layer.stride[0], padding
+                )
+        self._zero_padding(x, current_lengths)
+        return x, self.output_lengths(lengths)
+
+    @staticmethod
+    def _conv_channels_last(layer: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+        """`layer(x)` for channels-last `x`. The 1x1 and single-input-channel
+        convolutions run as GEMMs with the bias in the GEMM epilogue, writing
+        the channels-last output directly; the others run as is."""
+        plain = layer.groups == 1 and layer.padding_mode == "zeros"
+        if plain and layer.kernel_size == (1, 1) and layer.stride == (1, 1):
+            # (batch, time, freq, C_in) is the channels-last memory of x.
+            y = F.linear(x.permute(0, 2, 3, 1), layer.weight.flatten(1), layer.bias)
+            return y.permute(0, 3, 1, 2)
+        if plain and layer.in_channels == 1 and isinstance(layer.padding, tuple):
+            batch, _, time, freq = x.shape
+            (kt, kf), (st, sf) = layer.kernel_size, layer.stride
+            (pt, pf), (dt, df) = layer.padding, layer.dilation
+            out_t = (time + 2 * pt - dt * (kt - 1) - 1) // st + 1
+            out_f = (freq + 2 * pf - df * (kf - 1) - 1) // sf + 1
+            # With one input channel, channels-last is the contiguous layout.
+            cols = F.unfold(
+                x.contiguous(),
+                layer.kernel_size,
+                layer.dilation,
+                layer.padding,
+                layer.stride,
+            )
+            # 2-D, so the bias goes into the GEMM epilogue; K padded with zeros
+            # to a multiple of 8 for an aligned GEMM kernel.
+            weight = layer.weight.flatten(1)
+            pad = -weight.shape[1] % 8
+            cols = F.pad(cols.transpose(1, 2), (0, pad))
+            cols = cols.view(batch * out_t * out_f, -1)
+            y = F.linear(cols, F.pad(weight, (0, pad)), layer.bias)
+            return y.view(batch, out_t, out_f, -1).permute(0, 3, 1, 2)
+        return layer(x)
+
+    @staticmethod
+    def _zero_padding(x: torch.Tensor, lengths_cpu: torch.Tensor) -> None:
+        """Zero the frames of `x` (batch, C, time, F) past each clip's
+        host-side length."""
+        time = x.shape[2]
+        for i, length in enumerate(lengths_cpu.long().tolist()):
+            if length < time:
+                x[i, :, max(length, 0) :].zero_()
 
     def output_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
         """The lengths `forward` returns, computed the same way without the
@@ -1105,9 +1185,13 @@ class ConvSubsampling(nn.Module):
         return lengths.to(dtype=torch.int)
 
     def forward(
-        self, x: torch.Tensor, lengths: torch.Tensor
+        self,
+        x: torch.Tensor,
+        lengths: torch.Tensor,
+        lengths_cpu: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x, lengths = self.conv(x, lengths)
+        """`lengths_cpu`: `lengths` on the host, if known (faster)."""
+        x, lengths = self.conv(x, lengths, lengths_cpu)
 
         if self.conv2d_subsampling:
             b, c, t, f = x.size()
@@ -1417,8 +1501,17 @@ class ConformerConvolution(nn.Module):
             x, self.pointwise_conv1.weight.squeeze(-1), self.pointwise_conv1.bias
         )
         x = nn.functional.glu(x, dim=-1)
-        x = self.depthwise_conv(frames.unpack(x).transpose(1, 2))
-        x = frames.pack(x.transpose(1, 2))
+        conv = self.depthwise_conv
+        # (batch, left + time + right, d) is (batch, d, 1, width) channels-last,
+        # so the convolution reads and writes the packed-friendly layout as is.
+        x = frames.unpack_padded(x, conv._left_padding, conv._right_padding)
+        x = F.conv2d(
+            x.transpose(1, 2).unsqueeze(2),
+            conv.weight.unsqueeze(2),
+            conv.bias,
+            groups=conv.groups,
+        )
+        x = frames.pack(x.squeeze(2).transpose(1, 2))
         x = self.activation(self.batch_norm(x))
         return F.linear(
             x, self.pointwise_conv2.weight.squeeze(-1), self.pointwise_conv2.bias
@@ -1800,22 +1893,26 @@ class ConformerLayer(torch.nn.Module):
         return x
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat((-x2, x1), dim=-1)
-
-
 class SwiGLUFeedForward(nn.Module):
-    """`down(SiLU(gate(x)) * up(x))` feed-forward block."""
+    """`down(SiLU(gate(x)) * up(x))` feed-forward block. The gate and up
+    projections are one GEMM (`gate_up_proj`, loaded from `gate_proj` and
+    `up_proj`), followed by the fused `SiluAndMul`."""
 
     def __init__(self, d_model: int, hidden_size: int, use_bias: bool) -> None:
         super().__init__()
-        self.gate_proj = nn.Linear(d_model, hidden_size, bias=use_bias)
-        self.up_proj = nn.Linear(d_model, hidden_size, bias=use_bias)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            d_model,
+            [hidden_size] * 2,
+            bias=use_bias,
+            return_bias=False,
+            disable_tp=True,
+        )
+        # The encoder runs eagerly, so use the fused kernel.
+        self.act_fn = SiluAndMul(enforce_enable=True)
         self.down_proj = nn.Linear(hidden_size, d_model, bias=use_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(self.act_fn(self.gate_up_proj(x)))
 
 
 def _valid_frame_index(
@@ -1858,6 +1955,42 @@ class PackedFrames:
             F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)), device=device
         )
         self.max_seqlen = lengths.max().to(torch.int32)
+        # Built once per encoder call and shared by every layer.
+        self._rope: dict[tuple, torch.Tensor] = {}
+        self._padded_index: dict[tuple[int, int], torch.Tensor] = {}
+
+    def rope_cos_sin_cache(
+        self, head_dim: int, theta: float, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """The `(time, head_dim)` cos/sin cache of the rotary embedding
+        kernel (cos in the first half, sin in the second) for positions
+        `0 .. time - 1`; `positions` index it."""
+        key = (head_dim, theta, device, dtype)
+        if key not in self._rope:
+            # Frequencies and the trigonometry are evaluated in fp32, then cast
+            # to the activation dtype.
+            inv_freq = 1.0 / (
+                theta
+                ** (
+                    torch.arange(0, head_dim, 2, device=device, dtype=torch.float32)
+                    / head_dim
+                )
+            )
+            positions = torch.arange(self.time, device=device, dtype=torch.float32)
+            freqs = torch.outer(positions, inv_freq)
+            self._rope[key] = torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(dtype)
+        return self._rope[key]
+
+    def unpack_padded(self, x: torch.Tensor, left: int, right: int) -> torch.Tensor:
+        """`x` (n_valid, d) as `(batch, left + time + right, d)`, zero at the
+        padding and at the `left`/`right` margins."""
+        width = left + self.time + right
+        if (left, right) not in self._padded_index:
+            row = torch.div(self.index, self.time, rounding_mode="floor")
+            self._padded_index[(left, right)] = self.index + row * (left + right) + left
+        out = x.new_zeros(self.batch * width, x.shape[-1])
+        out.index_copy_(0, self._padded_index[(left, right)], x)
+        return out.view(self.batch, width, x.shape[-1])
 
     def pack(self, x: torch.Tensor) -> torch.Tensor:
         return x.reshape(self.batch * self.time, *x.shape[2:]).index_select(
@@ -1902,9 +2035,15 @@ class RoPEMultiHeadAttention(nn.Module):
         self.d_k = n_feat // n_head
         if self.d_k % 2 != 0:
             raise ValueError(f"RoPE requires an even head dim, got {self.d_k}.")
-        self.linear_q = nn.Linear(n_feat, n_feat, bias=qkv_bias)
-        self.linear_k = nn.Linear(n_feat, n_feat, bias=qkv_bias)
-        self.linear_v = nn.Linear(n_feat, n_feat, bias=qkv_bias)
+        # Loaded from ``linear_q``, ``linear_k`` and ``linear_v``.
+        self.qkv_proj = QKVParallelLinear(
+            n_feat,
+            self.d_k,
+            n_head,
+            bias=qkv_bias,
+            return_bias=False,
+            disable_tp=True,
+        )
         self.linear_out = nn.Linear(n_feat, n_feat, bias=output_bias)
         self.q_norm: nn.RMSNorm | None = None
         self.k_norm: nn.RMSNorm | None = None
@@ -1922,41 +2061,32 @@ class RoPEMultiHeadAttention(nn.Module):
                 f"of {[b.name for b in _ROPE_MHA_BACKENDS]}."
             )
 
-    def _cos_sin(
-        self, length: int, device: torch.device, dtype: torch.dtype
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Frequencies and the trigonometry are evaluated in fp32, then cast to
-        # the activation dtype.
-        inv_freq = 1.0 / (
-            self.rope_theta
-            ** (
-                torch.arange(0, self.d_k, 2, device=device, dtype=torch.float32)
-                / self.d_k
-            )
-        )
-        positions = torch.arange(length, device=device, dtype=torch.float32)
-        freqs = torch.outer(positions, inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos().to(dtype), emb.sin().to(dtype)
-
     def forward(self, x: torch.Tensor, frames: PackedFrames) -> torch.Tensor:
         """`x`: (n_valid, n_feat) packed frames."""
         n_valid = x.shape[0]
-        shape = (1, n_valid, self.h, self.d_k)
-        q = self.linear_q(x).view(shape)
-        k = self.linear_k(x).view(shape)
-        v = self.linear_v(x).view(shape)
+        shape = (n_valid, self.h, self.d_k)
+        q, k, v = self.qkv_proj(x).view(n_valid, 3, self.h, self.d_k).unbind(1)
         if self.q_norm is not None and self.k_norm is not None:
             q = self.q_norm(q)
             k = self.k_norm(k)
-        cos, sin = self._cos_sin(frames.time, x.device, q.dtype)
-        cos = cos[frames.positions].unsqueeze(1)
-        sin = sin[frames.positions].unsqueeze(1)
-        q = q * cos + _rotate_half(q) * sin
-        k = k * cos + _rotate_half(k) * sin
+        else:
+            q, k = q.contiguous(), k.contiguous()
+        # Split-half (NeoX) rotation of q and k, in place.
+        ops.rotary_embedding(
+            frames.positions,
+            q,
+            k,
+            self.d_k,
+            frames.rope_cos_sin_cache(self.d_k, self.rope_theta, x.device, q.dtype),
+            True,
+        )
 
         out = self.attn(
-            q, k, v, cu_seqlens=frames.cu_seqlens, max_seqlen=frames.max_seqlen
+            q.view(1, *shape),
+            k.view(1, *shape),
+            v.view(1, *shape),
+            cu_seqlens=frames.cu_seqlens,
+            max_seqlen=frames.max_seqlen,
         )
         return self.linear_out(out.reshape(n_valid, self.h * self.d_k))
 
@@ -2294,7 +2424,7 @@ class ConformerEncoder(nn.Module):
         out_time = int(self.pre_encode.output_lengths(torch.tensor([time]))[0])
         cap = self.encoder_frame_cap
         if batch <= 1 or batch * out_time <= cap:
-            return self.pre_encode(x=x, lengths=length)
+            return self.pre_encode(x=x, lengths=length, lengths_cpu=length_cpu)
         if length_cpu is None:
             length_cpu = length.cpu()
         out_lengths = self.pre_encode.output_lengths(length_cpu).tolist()
@@ -2316,7 +2446,9 @@ class ConformerEncoder(nn.Module):
             rows = async_tensor_h2d(chunk, device=x.device, dtype=torch.long)
             chunk_x = x[:, : int(length_cpu[chunk[0]])].index_select(0, rows)
             chunk_out, _ = self.pre_encode(
-                x=chunk_x, lengths=length.index_select(0, rows)
+                x=chunk_x,
+                lengths=length.index_select(0, rows),
+                lengths_cpu=length_cpu[chunk],
             )
             out[:, : chunk_out.shape[1]].index_copy_(0, rows, chunk_out)
         return out, self.pre_encode.output_lengths(length)
@@ -2681,6 +2813,18 @@ class CohereASRModel(nn.Module):
             (".ffn.gate_up_proj", ".ffn.gate_proj", 0),
             (".ffn.gate_up_proj", ".ffn.up_proj", 1),
         ]
+        encoder = getattr(self, "encoder", None)
+        if getattr(encoder, "arch_version", None) == 2:
+            # Version-2 encoder layers fuse these projections.
+            stacked_params_mapping += [
+                (".self_attn.qkv_proj", ".self_attn.linear_q", "q"),
+                (".self_attn.qkv_proj", ".self_attn.linear_k", "k"),
+                (".self_attn.qkv_proj", ".self_attn.linear_v", "v"),
+                (".feed_forward1.gate_up_proj", ".feed_forward1.gate_proj", 0),
+                (".feed_forward1.gate_up_proj", ".feed_forward1.up_proj", 1),
+                (".feed_forward2.gate_up_proj", ".feed_forward2.gate_proj", 0),
+                (".feed_forward2.gate_up_proj", ".feed_forward2.up_proj", 1),
+            ]
         params_dict = dict(self.named_parameters())
         buffers_dict = dict(self.named_buffers())
         params_dict.update(buffers_dict)
