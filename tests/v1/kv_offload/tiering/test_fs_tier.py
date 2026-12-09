@@ -95,7 +95,9 @@ def _make_offloading_spec(
         enable_kv_cache_events=enable_kv_cache_events,
         extra_config={},
         engine_id="test-engine",
-        model=OffloadingModelConfig(name="test-model", dtype="float32"),
+        model=OffloadingModelConfig(
+            name="test-model", dtype="float32", kv_identity="test"
+        ),
         cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
         parallel=OffloadingParallelConfig(
             rank=rank,

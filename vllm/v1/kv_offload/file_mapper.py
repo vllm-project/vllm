@@ -33,12 +33,12 @@ class FileMapper:
         dcp_size: int,
         rank: int,
         dtype: str,
+        kv_identity: str,
         kv_cache_groups: list[dict] | None = None,
         inference_engine: str = "vllm",
         parallel_agnostic: bool = False,
         replicated_layout: bool = False,
         canonical_format: str | None = None,
-        kv_identity: str | None = None,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -60,6 +60,7 @@ class FileMapper:
             "dtype": str(dtype),
             "kv_cache_groups": kv_cache_groups or [],
             "inference_engine": inference_engine,
+            "kv_identity": kv_identity,
         }
         if not parallel_agnostic:
             self.fields["parallel_agnostic"] = False
@@ -72,9 +73,6 @@ class FileMapper:
         # identity participates in the storage namespace.
         if canonical_format is not None:
             self.fields["canonical_format"] = canonical_format
-        # Only written when set so existing deployments' paths are unchanged.
-        if kv_identity is not None:
-            self.fields["kv_identity"] = kv_identity
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -99,6 +97,8 @@ class FileMapper:
         if config.canonical_layout:
             assert config.kv_cache_layout is not None
             canonical_format = canonical_format_id(config.kv_cache_layout)
+        # The engine sets its KV identity before the KV connectors start.
+        assert config.model.kv_identity is not None
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,
