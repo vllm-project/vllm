@@ -260,6 +260,11 @@ class TreeState:
             written by the acceptor: the accepted node at each depth
             `k <= num_accepted_drafts`, the root first, and the number of
             draft nodes it accepted, the depth of the last accepted node.
+        ring_path_len: [num_reqs], with FlashInfer ReplaySSM: the rows of
+            `accepted_path` that the last step appended to the ring in node
+            order, `num_accepted_drafts + 1` after the commit of a tree step
+            and 0 after any other step. The Mamba2 state update of the next
+            tree step puts them into chain order.
         active: host flag: this step is a tree step, which the tree kernels
             verify.
         commit_pending: host flag, set by the acceptor when it accepted a
@@ -306,6 +311,7 @@ class TreeState:
         self.num_accepted_drafts = torch.zeros(
             num_reqs, dtype=torch.int32, device=device
         )
+        self.ring_path_len = torch.zeros_like(self.num_accepted_drafts)
         self.active = False
         self.commit_pending = False
         self.on_accept: OnAccept | None = None

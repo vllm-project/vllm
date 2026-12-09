@@ -120,6 +120,8 @@ class TreeVerifyMixin(DefaultModelState):
         # Metadata and slot mappings of the tree step whose commit is pending.
         self._tree_attn_metadata: dict[str, Any] = {}
         self._tree_slot_mappings: torch.Tensor | None = None
+        # Whether the Mamba2 layers run FlashInfer ReplaySSM.
+        self._replay = False
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Replace the rejection sampler by the tree acceptor; `sampler` stays
@@ -153,9 +155,10 @@ class TreeVerifyMixin(DefaultModelState):
             layers = [self._tree_layers[name] for name in layer_names]
             kv_caches = [layer.kv_cache for layer in layers]
             if isinstance(commit, MambaCommit):
-                # With ReplaySSM the commit moves ring rows, not state slots.
+                # With ReplaySSM the commit moves the conv columns only.
+                self._replay = layers[0].use_replayssm
                 commit.bind_kv_caches(
-                    kv_cache_config, layer_names, kv_caches, layers[0].use_replayssm
+                    kv_cache_config, layer_names, kv_caches, self._replay
                 )
             else:
                 commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
@@ -238,6 +241,13 @@ class TreeVerifyMixin(DefaultModelState):
         """Move the accepted path of the last tree step into chain order, if
         the acceptor accepted a path of a tree in this step."""
         tree = self.tree
+        if self._replay:
+            # The ring rows that the state update of the next tree step puts
+            # into chain order: those of the path of a committed tree step.
+            if tree.commit_pending:
+                torch.add(tree.num_accepted_drafts, 1, out=tree.ring_path_len)
+            else:
+                tree.ring_path_len.zero_()
         if not tree.commit_pending:
             return
         # The acceptor sets `commit_pending` in a tree step only, which

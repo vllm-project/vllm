@@ -528,11 +528,27 @@ def ring_rows(
     return [ring[slot][:, rows] for ring in caches[2:5]]
 
 
+def put_path_in_chain_order(
+    caches: tuple[torch.Tensor, ...], slot: int, path: list[int]
+) -> None:
+    """What FlashInfer does first in the state update of a tree step: the ring
+    rows of the path that the last step accepted, which it appended in node
+    order, to chain order. Row `base + path[k]` goes to `base + k`, `base`
+    being where the last step's rows start."""
+    ring_start, committed = caches[5][slot].tolist()
+    ring_len = caches[2].shape[2]
+    base = ring_start + committed - len(path)
+    src = [(base + node) % ring_len for node in path]
+    dst = [(base + k) % ring_len for k in range(len(path))]
+    for ring in caches[2:5]:
+        ring[slot][:, dst] = ring[slot][:, src]
+
+
 def committed_state(
     caches: tuple[torch.Tensor, ...], slot: int, A: torch.Tensor
 ) -> torch.Tensor:
     """The fp32 state of `slot`: its checkpoint advanced by the ring rows of
-    its trackers, by the recurrence of the tree kernel's docstring."""
+    its trackers."""
     x_ring, b_ring, dt_ring, trackers = caches[2:6]
     ring_start, committed = trackers[slot].tolist()
     state = caches[1][slot].float()
@@ -546,19 +562,25 @@ def committed_state(
     return state
 
 
+@pytest.mark.skipif(
+    not ssu_dispatch.flashinfer_replayssm_supports_trees(),
+    reason="needs a FlashInfer whose checkpointing_ssu takes tree_mask and ring_path",
+)
 @torch.inference_mode()
 def test_tree_steps_with_replayssm_match_the_replayssm_chain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Steps of 12-node trees on a Mamba2 layer with FlashInfer ReplaySSM, as
-    a server runs them: the layer verifies the tree from the checkpoint and
-    the ring of the request's one state slot, the add-on commits the accepted
-    path and the stock ring trackers advance. Each step continues the caches
-    of the last one and is compared with the stock ReplaySSM step from the
-    same caches: the output row of every node with the chain on its root path,
-    and after the commit the chain on the accepted path: the conv line, the
-    rows of the ring window that the trackers then hold, and the state of the
-    slot. The steps cross checkpoints and the end of the ring."""
+    a server runs them: the layer verifies the tree in FlashInfer's state
+    update from the checkpoint and the ring of the request's one state slot,
+    the add-on commits the conv columns of the accepted path and the stock
+    ring trackers advance. Each step continues the caches of the last one and
+    is compared with the stock ReplaySSM step from the same caches with the
+    last path in chain order: the output row of every node with the chain on
+    its root path, the committed ring rows, which FlashInfer put into chain
+    order, and after the commit the chain on the accepted path: its ring rows,
+    the conv line and the state of the slot. The steps cross checkpoints and
+    the end of the ring."""
     num_nodes = 12
     flashinfer = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
     vllm_config = tree_server_config(num_nodes, mamba_config=flashinfer)
@@ -617,9 +639,14 @@ def test_tree_steps_with_replayssm_match_the_replayssm_chain(
     rng = random.Random(0)
     num_accepted = 1
     checkpoints = wraps = 0
+    # The path that the last step accepted; none before the first.
+    path: list[int] = []
     for step in range(8):
         parent = random_tree(step, num_nodes)
         before = tuple(cache.clone() for cache in caches)
+        chain_before = tuple(cache.clone() for cache in caches)
+        if path:
+            put_path_in_chain_order(chain_before, live, path)
         start, committed = trackers[live].tolist()
         checkpoint = committed + num_nodes > window
         checkpoints += checkpoint
@@ -641,15 +668,23 @@ def test_tree_steps_with_replayssm_match_the_replayssm_chain(
         output = mamba.step(rows, num_accepted)
 
         for node in range(num_nodes):
-            path = root_path(parent, node)
-            chain_output, _ = mamba.chain_step(before, rows[path], num_accepted)
+            chain_output, _ = mamba.chain_step(
+                chain_before, rows[root_path(parent, node)], num_accepted
+            )
             # FlashInfer's step multiplies bf16 operands.
             assert rel_rms(output[node], chain_output[-1]) < 1e-2, (step, node)
+        # The committed rows, with those of the last path moved, bit for bit.
+        held = [(start + i) % ring_len for i in range(committed)]
+        for tree_row, chain_row in zip(
+            ring_rows(caches, live, held), ring_rows(chain_before, live, held)
+        ):
+            assert torch.equal(tree_row, chain_row), step
 
         path = root_path(parent, rng.randrange(num_nodes))
         accept(tree, path)
         state.commit_tree_step()
-        _, chain_caches = mamba.chain_step(before, rows[path], num_accepted)
+        assert tree.ring_path_len.tolist() == [len(path)]
+        _, chain_caches = mamba.chain_step(chain_before, rows[path], num_accepted)
         ring_trackers.postprocess(
             idx_mapping=None,
             query_metadata=ints([num_nodes]),
@@ -663,18 +698,21 @@ def test_tree_steps_with_replayssm_match_the_replayssm_chain(
         )
         num_accepted = len(path)
 
-        # The trackers advance as after the chain step, and the window they
-        # now hold has the chain's rows: those of earlier steps and the
-        # appended rows of the path.
+        # The trackers advance as after the chain step. The rows of the path
+        # are behind the committed rows in node order, those of the chain
+        # step in path order.
         next_start, next_committed = trackers[live].tolist()
         assert (next_start, next_committed) == (
             ((start + committed) % ring_len, len(path))
             if checkpoint
             else (start, committed + len(path))
         )
-        held = [(next_start + i) % ring_len for i in range(next_committed)]
+        base = start + committed
+        tree_rows = [(base + node) % ring_len for node in path]
+        chain_rows = [(base + k) % ring_len for k in range(len(path))]
         for tree_row, chain_row in zip(
-            ring_rows(caches, live, held), ring_rows(chain_caches, live, held)
+            ring_rows(caches, live, tree_rows),
+            ring_rows(chain_caches, live, chain_rows),
         ):
             if tree_row.dtype == torch.float32:
                 torch.testing.assert_close(tree_row, chain_row, rtol=1e-5, atol=1e-6)
@@ -685,14 +723,12 @@ def test_tree_steps_with_replayssm_match_the_replayssm_chain(
             conv_line(caches, live)[:, columns],
             conv_line(chain_caches, live)[:, columns],
         )
-        # A checkpoint leaves the committed state in the slot: the fp32 replay
-        # of the ring, rounded once to the state dtype. Otherwise the slot
-        # keeps the checkpoint.
+        # A checkpoint leaves the committed state in the slot: the replay of
+        # the ring in chain order (FlashInfer multiplies bf16 operands).
+        # Otherwise the slot keeps the checkpoint.
         if checkpoint:
-            expected = committed_state(before, live, layer.A)
-            torch.testing.assert_close(
-                caches[1][live].float(), expected, rtol=2**-8, atol=1e-6
-            )
+            expected = committed_state(chain_before, live, layer.A)
+            assert rel_rms(caches[1][live], expected) < 1e-3, step
         else:
             assert torch.equal(caches[1][live], before[1][live])
     assert checkpoints and checkpoints < 8 and wraps
