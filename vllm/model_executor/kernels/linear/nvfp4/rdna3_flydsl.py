@@ -100,8 +100,9 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from .rdna3.kernel import prepare_nvfp4_weights
+        from .rdna3.warmup import register_warmup
 
-        layer.nvfp4_out_features = layer.weight.shape[0]
+        layer.nvfp4_out_features, packed_k = layer.weight.shape
         layer.nvfp4_num_cu = current_platform.num_compute_units(
             layer.weight.device.index
         )
@@ -111,6 +112,7 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
         replace_parameter(layer, "weight", weight)
         replace_parameter(layer, "weight_scale", scales)
         replace_parameter(layer, "nvfp4_decode_tables", table)
+        register_warmup(layer, 2 * packed_k, self.config.act_dtype)
 
     def apply_weights(
         self,

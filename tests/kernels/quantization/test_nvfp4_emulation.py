@@ -1110,6 +1110,60 @@ def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
             torch.testing.assert_close(output, expected, atol=0.008, rtol=0.012)
 
 
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx1151 and FlyDSL",
+)
+def test_rdna_nvfp4_linear_warms_projection_schedules(dist_init):
+    """Loading two matching projections warms their shared launch schedules."""
+    from vllm.config import SchedulerConfig
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.kernel import _compiled_gemms
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+    set_random_seed(741)
+    n, k = 1120, 976
+    dtype = torch.bfloat16
+    weight = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    scales = torch.rand(n, k // 16, device="cuda").to(torch.float8_e4m3fn)
+
+    def make_layer():
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(weight.clone(), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(scales.clone(), requires_grad=False)
+        layer.weight_global_scale = torch.tensor(0.25, device="cuda")
+        return layer
+
+    config = VllmConfig(
+        kernel_config=KernelConfig(linear_backend="flydsl"),
+        scheduler_config=SchedulerConfig.default_factory(max_num_batched_tokens=321),
+    )
+    registry = JitWarmupRegistry(config)
+    with registry.activate(), set_current_vllm_config(config):
+        kernel = init_nvfp4_linear_kernel(use_a16=True, act_dtype=dtype)
+        layer, peer = make_layer(), make_layer()
+        kernel.process_weights_after_loading(layer)
+        kernel.process_weights_after_loading(peer)
+    registry.warmup()
+    warmed_launchers = set(_compiled_gemms)
+
+    with set_current_vllm_config(
+        VllmConfig(kernel_config=KernelConfig(linear_backend="emulation"))
+    ):
+        reference = init_nvfp4_linear_kernel(use_a16=True, act_dtype=dtype)
+    original = make_layer()
+    reference.process_weights_after_loading(original)
+    for rows in (1, 17, 65, 192, 321):
+        x = torch.randn(rows, k, device="cuda", dtype=dtype) / 8
+        torch.testing.assert_close(
+            kernel.apply_weights(peer, x),
+            reference.apply_weights(original, x),
+            atol=0.008,
+            rtol=0.012,
+        )
+    assert set(_compiled_gemms) == warmed_launchers
+    assert len(registry) == 1
+
+
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("invert_global_scales", [True, False])
 @pytest.mark.parametrize("experts_per_chunk", [1, 2, 3, 8])

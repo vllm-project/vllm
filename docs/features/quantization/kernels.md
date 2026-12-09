@@ -88,7 +88,8 @@ the compressed weights at load time. The selector uses the output grid and
 K dimension to choose a wave32 WMMA schedule with fused weight decode. Long
 prefill on narrow projections can decode the layer once before GEMM. W4A4
 checkpoints use the NVFP4 activation quantize/dequantize step. W4A16 layers
-use activations in the model dtype.
+use activations in the model dtype. JIT warmup prepares the launchers for
+each distinct projection and the scheduler's batch token range at startup.
 
 You can select the backend for W4A4 layers with:
 
