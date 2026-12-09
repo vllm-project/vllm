@@ -201,10 +201,6 @@ impl GroupPolicy {
         matches!(self, Self::FullAttention | Self::Rswa { .. })
     }
 
-    pub(crate) fn is_rswa(self) -> bool {
-        matches!(self, Self::Rswa { .. })
-    }
-
     pub(crate) fn is_mamba(self) -> bool {
         matches!(self, Self::Mamba { .. })
     }

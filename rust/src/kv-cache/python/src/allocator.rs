@@ -9,7 +9,7 @@
 use pyo3::exceptions::{PyAssertionError, PyKeyError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyList, PyString};
+use pyo3::types::{PyAny, PyBytes, PyList};
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::{BlockPool, CacheKey};
@@ -19,7 +19,6 @@ use crate::prefix_index::{
     pack_block_tables_to_pybytes,
 };
 
-type BatchAllocResult<'py> = (usize, Vec<usize>, Bound<'py, PyBytes>, Vec<usize>);
 type BlockMetadata = (u32, Option<(usize, Py<PyBytes>)>, usize);
 type PendingCheckpoints = Vec<(usize, Vec<(String, usize, u32)>)>;
 
@@ -204,7 +203,6 @@ pub(crate) struct KVCacheEngine {
     pub(crate) num_hash_lookahead_tokens: usize,
     needs_kv_cache_zeroing: bool,
     has_remove_skipped: bool,
-    has_rswa: bool,
     pub(crate) has_mamba_prefix_cached: bool,
     has_mamba_prefill_checkpoints: bool,
     max_admission_blocks: Vec<usize>,
@@ -324,52 +322,6 @@ impl KVCacheEngine {
         table.set(block_idx, cow_bid)?;
         pending_cow_copies.push((source_block_id, cow_bid));
         pool.inc_ref(cow_bid)
-    }
-
-    /// Tight allocation-count check for `allocate_running_batch` (no admission
-    /// cap, no CrossAttention, no detached prefill checkpoints, no partial hits).
-    fn running_blocks_to_allocate(
-        &self,
-        state: &RequestState,
-        num_tokens: usize,
-        num_tokens_main_model: usize,
-    ) -> usize {
-        let mut needed = 0usize;
-        for (group_id, grp) in state.groups.iter().enumerate() {
-            let policy = self.prefix_index.group_policies[group_id];
-            let block_size = self.prefix_index.group_block_sizes[group_id];
-            let len = grp.table.total_len();
-            needed += match policy {
-                GroupPolicy::CircularBuffer => usize::from(len == 0),
-                GroupPolicy::Mamba {
-                    enable_prefix_caching: true,
-                    num_speculative_blocks,
-                    ..
-                } => {
-                    let req = num_tokens_main_model.div_ceil(block_size) + num_speculative_blocks;
-                    let diff = req.saturating_sub(len);
-                    let cap = if state.mamba(group_id).allocated {
-                        1
-                    } else {
-                        1 + num_speculative_blocks
-                    };
-                    diff.min(cap)
-                }
-                GroupPolicy::Mamba {
-                    enable_prefix_caching: false,
-                    num_speculative_blocks,
-                    ..
-                } => (num_tokens + block_size * num_speculative_blocks)
-                    .div_ceil(block_size)
-                    .saturating_sub(len),
-                _ => {
-                    let unbacked =
-                        policy.unbacked_leading_blocks(num_tokens_main_model, block_size);
-                    num_tokens.div_ceil(block_size).saturating_sub(len.max(unbacked))
-                }
-            };
-        }
-        needed
     }
 
     fn blocks_to_allocate(&self, p: &AllocCheckParams<'_>) -> PyResult<usize> {
@@ -840,17 +792,6 @@ impl KVCacheEngine {
         Ok((new_groups, allocated_any))
     }
 
-    fn has_uncached_full_blocks(&self, state: &RequestState, cacheable_tokens: usize) -> bool {
-        if !self.prefix_index.enable_caching || cacheable_tokens == 0 {
-            return false;
-        }
-        self.prefix_index.group_policies.iter().enumerate().any(|(gid, policy)| {
-            policy.is_prefix_cacheable()
-                && state.groups[gid].cached_blocks
-                    < cacheable_tokens / self.prefix_index.group_block_sizes[gid]
-        })
-    }
-
     fn cache_full_attention_partial_tail(
         &mut self,
         ctx: &CacheContext<'_>,
@@ -1070,7 +1011,6 @@ impl KVCacheEngine {
         }
 
         let has_remove_skipped = group_policies.iter().any(|p| p.needs_remove_skipped());
-        let has_rswa = group_policies.iter().any(|p| p.is_rswa());
         let has_mamba_prefix_cached = group_policies.iter().any(|p| p.is_mamba_prefix_cached());
         let has_mamba_prefill_checkpoints = group_policies.iter().any(|p| {
             matches!(
@@ -1103,7 +1043,6 @@ impl KVCacheEngine {
             num_hash_lookahead_tokens,
             needs_kv_cache_zeroing,
             has_remove_skipped,
-            has_rswa,
             has_mamba_prefix_cached,
             has_mamba_prefill_checkpoints,
             max_admission_blocks,
@@ -1359,125 +1298,6 @@ impl KVCacheEngine {
             })?;
         }
         Ok(Some(NativeBlockView::new(new_groups)))
-    }
-
-    /// Speculative batched slot allocation for already-running requests in one
-    /// FFI call. Stops before mutating the first request that cannot fit so the
-    /// scheduler's existing preemption loop can resume at that exact index.
-    fn allocate_running_batch<'py>(
-        &mut self,
-        py: Python<'py>,
-        requests: &Bound<'py, PyList>,
-        num_new_tokens_list: &Bound<'py, PyList>,
-        num_lookahead_tokens: usize,
-    ) -> PyResult<BatchAllocResult<'py>> {
-        let batch_len = requests.len();
-        if batch_len != num_new_tokens_list.len() {
-            return Err(PyValueError::new_err(
-                "requests and num_new_tokens_list must have equal length",
-            ));
-        }
-
-        let attr_request_id = intern!(py, "request_id");
-        let attr_num_computed_tokens = intern!(py, "num_computed_tokens");
-        let attr_num_in_flight_tokens = intern!(py, "num_in_flight_tokens");
-        let attr_num_tokens = intern!(py, "num_tokens");
-        let attr_block_hashes = intern!(py, "block_hashes");
-        let attr_num_prompt_tokens = intern!(py, "num_prompt_tokens");
-        let attr_shared_prefix_boundary = intern!(py, "shared_prefix_boundary");
-
-        let mut allocated_count = 0usize;
-        let mut non_empty_indices: Vec<usize> = Vec::new();
-        let mut non_empty_groups: Vec<BlockTable> = Vec::new();
-
-        for i in 0..batch_len {
-            let req = requests.get_item(i)?;
-            let num_new_tokens: usize = num_new_tokens_list.get_item(i)?.extract()?;
-            let req_id_obj = req.getattr(attr_request_id)?;
-            let req_id = req_id_obj.cast::<PyString>()?.to_str()?;
-            let num_computed_tokens: usize = req.getattr(attr_num_computed_tokens)?.extract()?;
-
-            let total_computed_tokens = num_computed_tokens.min(self.max_model_len);
-            let num_tokens_main_model = total_computed_tokens + num_new_tokens;
-            let num_tokens_need_slot =
-                (num_tokens_main_model + num_lookahead_tokens).min(self.max_model_len);
-
-            let mut prompt_tokens_opt: Option<usize> = None;
-            if self.has_remove_skipped {
-                let in_flight: usize = req.getattr(attr_num_in_flight_tokens)?.extract()?;
-                let processed = total_computed_tokens.saturating_sub(in_flight);
-                if self.has_rswa || self.has_mamba_prefix_cached {
-                    prompt_tokens_opt = Some(req.getattr(attr_num_prompt_tokens)?.extract()?);
-                }
-                self.remove_skipped(req_id, processed, prompt_tokens_opt)?;
-            }
-
-            let Some(state) = self.requests.get(req_id) else {
-                return Err(PyKeyError::new_err(format!(
-                    "running request {req_id:?} has no allocated blocks"
-                )));
-            };
-            let needed =
-                self.running_blocks_to_allocate(state, num_tokens_need_slot, num_tokens_main_model);
-            if needed > self.pool.num_free_blocks() {
-                break;
-            }
-
-            if needed > 0 {
-                let (new_groups, allocated_any) = self.allocate_request_blocks(
-                    req_id,
-                    num_tokens_need_slot,
-                    num_tokens_main_model,
-                    0,
-                )?;
-                if allocated_any {
-                    non_empty_indices.push(i);
-                    non_empty_groups.extend(new_groups);
-                }
-            }
-
-            let cacheable_main = self.get_num_cacheable_tokens(num_tokens_main_model);
-            let state = &self.requests[req_id];
-            if self.has_uncached_full_blocks(state, cacheable_main) {
-                let req_num_tokens: usize = req.getattr(attr_num_tokens)?.extract()?;
-                let num_tokens_to_cache = num_tokens_main_model.min(req_num_tokens);
-                if self.has_uncached_full_blocks(
-                    state,
-                    self.get_num_cacheable_tokens(num_tokens_to_cache),
-                ) {
-                    let block_hashes = req.getattr(attr_block_hashes)?;
-                    let shared_prefix_boundary = if self.prefix_index.retention_interval.is_some() {
-                        if prompt_tokens_opt.is_none() {
-                            prompt_tokens_opt =
-                                Some(req.getattr(attr_num_prompt_tokens)?.extract()?);
-                        }
-                        req.getattr(attr_shared_prefix_boundary)?.extract()?
-                    } else {
-                        0
-                    };
-                    if self.has_mamba_prefix_cached && prompt_tokens_opt.is_none() {
-                        prompt_tokens_opt = Some(req.getattr(attr_num_prompt_tokens)?.extract()?);
-                    }
-                    self.cache_request_blocks(&CacheContext {
-                        request_id: req_id,
-                        block_hashes: &block_hashes,
-                        num_tokens: num_tokens_to_cache,
-                        num_prompt_tokens: prompt_tokens_opt,
-                        shared_prefix_boundary,
-                        req_num_computed_tokens: num_computed_tokens,
-                    })?;
-                }
-            }
-
-            allocated_count += 1;
-        }
-
-        let (raw, flat_lens) = if non_empty_groups.is_empty() {
-            (PyBytes::new(py, &[]), Vec::new())
-        } else {
-            pack_block_tables_to_pybytes(py, &non_empty_groups)?
-        };
-        Ok((allocated_count, non_empty_indices, raw, flat_lens))
     }
 
     #[pyo3(signature = (

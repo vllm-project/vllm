@@ -828,25 +828,11 @@ class RustKVCacheManager:
         self.state_checkpoint_alignment = (
             cache_hit_alignment_tokens if self._has_prefix_cached_mamba else None
         )
-        has_cross_attention = any(
-            g.manager_cls is CrossAttentionManager for g in groups
-        )
         has_rswa = any(g.manager_cls is RSWAManager for g in groups)
-        has_mamba_prefill_checkpoints = any(
-            isinstance(g.manager_config.params, MambaManager.Params)
-            and g.manager_config.params.num_prefill_checkpoint_blocks > 0
-            for g in groups
-        )
         self._needs_prompt_metadata = (
             self._has_prefix_cached_mamba
             or has_rswa
             or kv_cache_config.prefix_cache_retention_interval is not None
-        )
-        self._can_batch_running_alloc = (
-            not has_cross_attention
-            and not has_mamba_prefill_checkpoints
-            and not enable_partial_hash_hits
-            and self._num_groups > 0
         )
 
         if watermark < 0:
@@ -1284,66 +1270,6 @@ class RustKVCacheManager:
         if view is None:
             return None
         return self._wrap_view(view)
-
-    def allocate_running_batch(
-        self,
-        requests: Sequence[Request],
-        num_new_tokens_list: Sequence[int],
-        num_lookahead_tokens: int = 0,
-    ) -> list[KVCacheBlocks]:
-        """Allocate slots for a batch of already-running requests in one FFI call."""
-        if (
-            not self._can_batch_running_alloc
-            or self.reclaim_blocks is not None
-            or "allocate_slots" in self.__dict__
-        ):
-            allocated: list[KVCacheBlocks] = []
-            for request, num_new_tokens in zip(
-                requests, num_new_tokens_list, strict=True
-            ):
-                new_blocks = self.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_lookahead_tokens=num_lookahead_tokens,
-                )
-                if new_blocks is None:
-                    break
-                allocated.append(new_blocks)
-            return allocated
-
-        req_list = requests if isinstance(requests, list) else list(requests)
-        tok_list = (
-            num_new_tokens_list
-            if isinstance(num_new_tokens_list, list)
-            else list(num_new_tokens_list)
-        )
-        allocated_count, non_empty_indices, raw, flat_lens = (
-            self._core.allocate_running_batch(req_list, tok_list, num_lookahead_tokens)
-        )
-        if self._has_post_hooks:
-            self._flush_post_hooks()
-        results: list[KVCacheBlocks] = [self.empty_kv_cache_blocks] * allocated_count
-        if not non_empty_indices:
-            return results
-        buf = np.frombuffer(raw, dtype=np.int32)
-        num_groups = self._num_groups
-        block_lookup = self.block_pool.blocks
-        offset = 0
-        len_pos = 0
-        for req_idx in non_empty_indices:
-            groups: list[npt.NDArray[np.int32]] = []
-            for _ in range(num_groups):
-                end = offset + flat_lens[len_pos]
-                len_pos += 1
-                groups.append(buf[offset:end])
-                offset = end
-            inst = KVCacheBlockIds.__new__(KVCacheBlockIds)
-            inst._worker_block_ids = tuple(groups)
-            inst._list_block_ids = None
-            inst._blocks_view = None
-            inst._block_lookup = block_lookup
-            results[req_idx] = inst
-        return results
 
     def free(self, request: Request) -> None:
         self._core.free(*self._free_args(request))

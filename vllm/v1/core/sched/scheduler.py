@@ -827,42 +827,61 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        if len(self.running) > 1 and token_budget > 0:
-            (
-                req_index,
-                token_budget,
-                input_budget,
-                prefill_scheduled,
-                drafts_needed,
-            ) = self._schedule_running_batch(
-                token_budget=token_budget,
-                input_budget=input_budget,
-                draft_slots=draft_slots,
-                defer_prefills=defer_prefills,
-                long_prefill_token_threshold=long_prefill_token_threshold,
-                prefill_scheduled=prefill_scheduled,
-                drafts_needed=drafts_needed,
-                scheduled_running_reqs=scheduled_running_reqs,
-                req_to_new_blocks=req_to_new_blocks,
-                num_scheduled_tokens=num_scheduled_tokens,
-                scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            )
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
 
-            num_new_tokens = self._compute_running_req_tokens(
-                request,
-                token_budget=token_budget,
-                input_budget=input_budget,
-                draft_slots=draft_slots,
-                defer_prefills=defer_prefills,
-                long_prefill_token_threshold=long_prefill_token_threshold,
-            )
-            if num_new_tokens is None:
+            if self._needs_no_more_steps(request):
+                # Async scheduling: Avoid scheduling an extra step when we are sure that
+                # the in-flight steps reach request.max_tokens. We don't schedule
+                # partial draft tokens since this prevents uniform decode optimizations.
                 req_index += 1
                 continue
+
+            if self.current_step < request.next_decode_eligible_step:
+                # PP+async: enforce `pp_size` steps between same-req decodes
+                # to match worker-side sampled-tokens broadcast slot ring cadence.
+                req_index += 1
+                continue
+
+            if defer_prefills and request.is_prefill_chunk:
+                # DP prefill balancing: defer this in-progress prefill chunk to a
+                # cadence-aligned step; decodes still run to fill this step.
+                req_index += 1
+                continue
+
+            if self._ec_transfer_pending(
+                request, request.num_computed_tokens - request.num_output_placeholders
+            ):
+                req_index += 1
+                continue
+
+            num_new_tokens = (
+                request.num_tokens_with_spec
+                + request.num_output_placeholders
+                - request.num_computed_tokens
+            )
+            if 0 < long_prefill_token_threshold < num_new_tokens:
+                num_new_tokens = long_prefill_token_threshold
+            num_new_tokens = min(
+                num_new_tokens, token_budget, input_budget - draft_slots
+            )
+
+            # Make sure the input position does not exceed the max model len.
+            # This is necessary when using spec decoding.
+            num_new_tokens = min(
+                num_new_tokens,
+                self.max_model_len
+                - request.num_computed_tokens
+                - self.num_sampled_tokens_per_step,
+            )
+
+            # Apply Mamba alignment before encoder caps.
+            if self.need_mamba_block_aligned_split:
+                num_new_tokens = self._mamba_block_aligned_split(
+                    request, num_new_tokens
+                )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1036,9 +1055,23 @@ class Scheduler(SchedulerInterface):
                 request, request.num_computed_tokens, num_new_tokens
             )
 
-            self._consume_scheduled_spec_tokens(
-                request, num_new_tokens, scheduled_spec_decode_tokens
-            )
+            # Speculative decode related.
+            if request.spec_token_ids:
+                num_scheduled_spec_tokens = (
+                    num_new_tokens
+                    + request.num_computed_tokens
+                    - request.num_tokens
+                    - request.num_output_placeholders
+                )
+                if num_scheduled_spec_tokens > 0:
+                    spec_token_ids = request.spec_token_ids
+                    if len(spec_token_ids) > num_scheduled_spec_tokens:
+                        spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+                    scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
+
+                # New spec tokens will be set in `update_draft_token_ids` before the
+                # next step when applicable.
+                request.spec_token_ids = []
 
             # Encoder-related.
             if publication_inputs and self.ec_connector is not None:
@@ -2087,157 +2120,6 @@ class Scheduler(SchedulerInterface):
                 EngineCoreOutput(req.request_id, [], finish_reason=FinishReason.LENGTH)
             )
         self.dropped_streaming_updates.clear()
-
-    def _compute_running_req_tokens(
-        self,
-        request: Request,
-        *,
-        token_budget: int,
-        input_budget: int,
-        draft_slots: int,
-        defer_prefills: bool,
-        long_prefill_token_threshold: int,
-    ) -> int | None:
-        if (
-            self._needs_no_more_steps(request)
-            or self.current_step < request.next_decode_eligible_step
-            or (defer_prefills and request.is_prefill_chunk)
-            or self._ec_transfer_pending(
-                request,
-                request.num_computed_tokens - request.num_output_placeholders,
-            )
-        ):
-            return None
-        num_new_tokens = (
-            request.num_tokens_with_spec
-            + request.num_output_placeholders
-            - request.num_computed_tokens
-        )
-        if 0 < long_prefill_token_threshold < num_new_tokens:
-            num_new_tokens = long_prefill_token_threshold
-        num_new_tokens = min(
-            num_new_tokens,
-            token_budget,
-            input_budget - draft_slots,
-            self.max_model_len
-            - request.num_computed_tokens
-            - self.num_sampled_tokens_per_step,
-        )
-        if self.need_mamba_block_aligned_split:
-            num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
-        return num_new_tokens
-
-    @staticmethod
-    def _consume_scheduled_spec_tokens(
-        request: Request,
-        num_new_tokens: int,
-        scheduled_spec_decode_tokens: dict[str, list[int]],
-    ) -> None:
-        if not request.spec_token_ids:
-            return
-        num_scheduled_spec_tokens = (
-            num_new_tokens
-            + request.num_computed_tokens
-            - request.num_tokens
-            - request.num_output_placeholders
-        )
-        if num_scheduled_spec_tokens > 0:
-            spec_token_ids = request.spec_token_ids
-            if len(spec_token_ids) > num_scheduled_spec_tokens:
-                spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
-            scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
-        request.spec_token_ids = []
-
-    def _schedule_running_batch(
-        self,
-        *,
-        token_budget: int,
-        input_budget: int,
-        draft_slots: int,
-        defer_prefills: bool,
-        long_prefill_token_threshold: int,
-        prefill_scheduled: bool,
-        drafts_needed: bool,
-        scheduled_running_reqs: list[Request],
-        req_to_new_blocks: dict[str, KVCacheBlocks],
-        num_scheduled_tokens: dict[str, int],
-        scheduled_spec_decode_tokens: dict[str, list[int]],
-    ) -> tuple[int, int, int, bool, bool]:
-        """Speculatively allocate running requests in one batch call.
-
-        Stops collecting at encoder inputs or budget exhaustion, and stops
-        committing at the first OOM request so the main loop's preemption
-        path resumes seamlessly at that exact index.
-        """
-        batch_reqs: list[Request] = []
-        batch_num_new: list[int] = []
-        batch_indices: list[int] = []
-        rem_tok, rem_inp = token_budget, input_budget
-        i = 0
-        num_running = len(self.running)
-        while i < num_running and rem_tok > 0 and rem_inp > draft_slots:
-            request = self.running[i]
-            if request.has_encoder_inputs:
-                break
-            num_new_tokens = self._compute_running_req_tokens(
-                request,
-                token_budget=rem_tok,
-                input_budget=rem_inp,
-                draft_slots=draft_slots,
-                defer_prefills=defer_prefills,
-                long_prefill_token_threshold=long_prefill_token_threshold,
-            )
-            if num_new_tokens is None:
-                i += 1
-                continue
-            num_new_tokens = self._reserve_prefill_lookahead(
-                request, request.num_computed_tokens, num_new_tokens
-            )
-            if num_new_tokens == 0:
-                i += 1
-                continue
-            batch_reqs.append(request)
-            batch_num_new.append(num_new_tokens)
-            batch_indices.append(i)
-            rem_tok -= num_new_tokens
-            rem_inp -= num_new_tokens + draft_slots
-            i += 1
-
-        if not batch_reqs:
-            return i, token_budget, input_budget, prefill_scheduled, drafts_needed
-
-        with record_function_or_nullcontext("schedule: allocate_slots"):
-            allocated_blocks = self.kv_cache_manager.allocate_running_batch(
-                batch_reqs, batch_num_new, self.num_lookahead_tokens
-            )
-        for request, num_new_tokens, new_blocks in zip(
-            batch_reqs, batch_num_new, allocated_blocks
-        ):
-            scheduled_running_reqs.append(request)
-            prefill_scheduled |= request.is_prefill_chunk
-            request_id = request.request_id
-            req_to_new_blocks[request_id] = new_blocks
-            num_scheduled_tokens[request_id] = num_new_tokens
-            token_budget -= num_new_tokens
-            input_budget -= num_new_tokens + draft_slots
-            drafts_needed = drafts_needed or not self._drafts_unused(
-                request, request.num_computed_tokens, num_new_tokens
-            )
-            self._consume_scheduled_spec_tokens(
-                request, num_new_tokens, scheduled_spec_decode_tokens
-            )
-
-        allocated_count = len(allocated_blocks)
-        next_index = (
-            i if allocated_count == len(batch_reqs) else batch_indices[allocated_count]
-        )
-        return (
-            next_index,
-            token_budget,
-            input_budget,
-            prefill_scheduled,
-            drafts_needed,
-        )
 
     def _make_cached_request_data(
         self,

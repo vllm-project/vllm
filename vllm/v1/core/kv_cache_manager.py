@@ -736,29 +736,6 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
-    def allocate_running_batch(
-        self,
-        requests: Sequence[Request],
-        num_new_tokens_list: Sequence[int],
-        num_lookahead_tokens: int = 0,
-    ) -> list[KVCacheBlocks]:
-        """Allocate slots for a batch of already-running requests.
-
-        Stops before the first request that cannot fit so the caller can resume
-        its preemption loop at that index.
-        """
-        allocated: list[KVCacheBlocks] = []
-        for request, num_new_tokens in zip(requests, num_new_tokens_list, strict=True):
-            new_blocks = self.allocate_slots(
-                request,
-                num_new_tokens,
-                num_lookahead_tokens=num_lookahead_tokens,
-            )
-            if new_blocks is None:
-                break
-            allocated.append(new_blocks)
-        return allocated
-
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted

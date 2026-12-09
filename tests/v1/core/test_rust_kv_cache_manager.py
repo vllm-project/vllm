@@ -880,12 +880,11 @@ def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch
     assert rs_cold == py_cold
     assert rs_warm == py_warm
     assert rs_order == py_order
-    # Both Python and Rust execute the same batched Scheduler <-> KVCacheManager API.
+    # Both Python and Rust execute the same Scheduler <-> KVCacheManager API,
+    # using batched cache-aware probing without per-request probe calls.
     assert rs_calls == py_calls
-    assert max(rs_calls) < num_running + num_waiting
-    assert {"allocate_running_batch", "get_num_cached_tokens_batch"} <= py_methods
-    assert {"allocate_running_batch", "get_num_cached_tokens_batch"} <= rs_methods
-    assert "allocate_slots" not in py_methods and "allocate_slots" not in rs_methods
+    assert "get_num_cached_tokens_batch" in py_methods
+    assert "get_num_cached_tokens_batch" in rs_methods
     assert (
         "get_num_cached_tokens" not in py_methods
         and "get_num_cached_tokens" not in rs_methods
@@ -1552,27 +1551,23 @@ def test_rust_kv_cache_build_wiring():
         assert "pyo3/abi3-py310" in (ext.features or ())
 
 
-def test_batch_kv_cache_manager_api_parity(monkeypatch: pytest.MonkeyPatch):
-    """Verify get_num_cached_tokens_batch and allocate_running_batch behave
-    identically on Python KVCacheManager and RustKVCacheManager, including
-    OOM early-stop, reclaim_blocks, and monkeypatched single-request methods."""
+def test_batch_probe_kv_cache_manager_api_parity(monkeypatch: pytest.MonkeyPatch):
+    """Verify get_num_cached_tokens_batch behaves identically on Python
+    KVCacheManager and RustKVCacheManager, including lookup-disabled requests
+    and monkeypatched get_num_cached_tokens."""
     pytest.importorskip("vllm._rust_kv_cache")
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
     cfg = _make_hybrid_kv_cache_config(bs, num_blocks=6, spec_types=["full"])
-
-    def build_pair():
-        kwargs = dict(
-            kv_cache_config=cfg,
-            max_model_len=256,
-            scheduler_block_size=bs,
-            hash_block_size=bs,
-            enable_caching=True,
-        )
-        return KVCacheManager(**kwargs), RustKVCacheManager(**kwargs)
-
-    py_mgr, rs_mgr = build_pair()
+    kwargs = dict(
+        kv_cache_config=cfg,
+        max_model_len=256,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    py_mgr, rs_mgr = KVCacheManager(**kwargs), RustKVCacheManager(**kwargs)
 
     # Seed one 32-token prefix into both managers.
     for mgr in (py_mgr, rs_mgr):
@@ -1595,61 +1590,7 @@ def test_batch_kv_cache_manager_api_parity(monkeypatch: pytest.MonkeyPatch):
     rs_hits = rs_mgr.get_num_cached_tokens_batch(tuple(probe_reqs))
     assert py_hits == rs_hits == [32, 16, 0, 0]
 
-    # Running batch allocation: req0 stays within existing block (empty),
-    # req1 crosses block boundary (+1 block), req2 crosses boundary and hits OOM.
-    def run_alloc_scenario(mgr):
-        r0 = make_request("r0", list(range(10)), bs, sha256)
-        r1 = make_request("r1", list(range(100, 116)), bs, sha256)
-        r2 = make_request("r2", list(range(200, 232)), bs, sha256)
-        for req in (r0, r1, r2):
-            assert mgr.allocate_slots(req, req.num_tokens) is not None
-            req.num_computed_tokens = req.num_tokens
-        # Used blocks: r0=1, r1=1, r2=2 => 4 used + 1 null => 1 free block left.
-        for req in (r0, r1, r2):
-            req.append_output_token_ids(7)
-        batch_out = mgr.allocate_running_batch((r0, r1, r2), (1, 1, 1))
-        return (
-            len(batch_out),
-            [b.get_block_ids(allow_none=True) is not None for b in batch_out],
-            mgr.block_pool.get_num_free_blocks(),
-        )
-
-    py_res = run_alloc_scenario(build_pair()[0])
-    rs_res = run_alloc_scenario(build_pair()[1])
-    assert py_res == rs_res == (2, [False, True], 0)
-
-    # Monkeypatching single-request methods is honored on both managers.
-    py_mgr2, rs_mgr2 = build_pair()
-    for mgr in (py_mgr2, rs_mgr2):
+    # Monkeypatching single-request get_num_cached_tokens is honored on both.
+    for mgr in (py_mgr, rs_mgr):
         monkeypatch.setattr(mgr, "get_num_cached_tokens", lambda _req: 42)
         assert mgr.get_num_cached_tokens_batch(probe_reqs[:2]) == [42, 42]
-
-        r = make_request("m0", list(range(10)), bs, sha256)
-        assert mgr.allocate_slots(r, r.num_tokens) is not None
-        r.num_computed_tokens = r.num_tokens
-        monkeypatch.setattr(mgr, "allocate_slots", lambda *_a, **_kw: None)
-        assert mgr.allocate_running_batch([r], [1]) == []
-
-    # reclaim_blocks hook attached dynamically is honored by allocate_running_batch.
-    py_mgr3, rs_mgr3 = build_pair()
-    for mgr in (py_mgr3, rs_mgr3):
-        r0 = make_request("rc0", list(range(16)), bs, sha256)
-        r1 = make_request("rc1", list(range(100, 164)), bs, sha256)
-        assert mgr.allocate_slots(r0, 16) is not None
-        assert mgr.allocate_slots(r1, 64) is not None
-        r0.num_computed_tokens = 16
-        r1.num_computed_tokens = 64
-        reclaim_calls: list[tuple[str, int]] = []
-
-        def fake_reclaim(
-            req_id: str,
-            deficit: int,
-            _avail: int,
-            calls: list[tuple[str, int]] = reclaim_calls,
-        ) -> bool:
-            calls.append((req_id, deficit))
-            return False
-
-        mgr.reclaim_blocks = fake_reclaim
-        assert mgr.allocate_running_batch([r0, r1], [1, 1]) == []
-        assert reclaim_calls == [("rc0", 1)]
