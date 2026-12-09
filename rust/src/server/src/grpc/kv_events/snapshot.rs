@@ -18,6 +18,7 @@ use vllm_engine_core_client::protocol::kv_events::{
 use super::ledger::{chains, rooted_subset};
 use super::{extra_key_to_proto, hash_to_proto, pb};
 
+/// The medium of the device cache; mirrors `MEDIUM_GPU` in `vllm/distributed/kv_events.py`.
 const DEVICE_MEDIUM: &str = "GPU";
 /// Encoded size at which a snapshot response is sent. Arbitrary; gRPC's default limit is 4 MiB.
 const RESPONSE_BYTES: usize = 1 << 20;
@@ -808,7 +809,7 @@ impl Blocks {
 
 /// Full-attention cache groups form contiguous prefix chains; non-full-attention groups
 /// (such as `mamba` and `sliding_window`) mask or recycle blocks so their blocks cannot be
-/// chained back to a root.
+/// chained back to a root. Mirrors `KVCacheSpecKind` in `vllm/v1/kv_cache_interface.py`.
 fn is_tracked_kind(kind: Option<&str>) -> bool {
     matches!(
         kind,

@@ -610,14 +610,15 @@ impl EngineCoreClient {
 
     /// Registers an observer called on a blocking thread with each decoded
     /// batch of `data_parallel_rank` before it is forwarded to subscribers,
-    /// and starts connecting the relay in the background.
-    pub fn start_kv_events_observer(
+    /// connecting the relay inline (or retrying in the background on failure).
+    pub async fn start_kv_events_observer(
         &self,
         data_parallel_rank: u32,
         observer: KvEventObserver,
     ) -> Result<()> {
         self.kv_event_relays
             .start_observer(data_parallel_rank, observer, self.runtime.handle())
+            .await
     }
 
     /// Whether the KV event relay of `data_parallel_rank` has connected.
@@ -1315,7 +1316,11 @@ impl EngineCoreClient {
         ];
         tasks.extend(coordinator_task);
         tasks.extend(coordinator_output_task);
-        tasks.extend(kv_event_relays.into_tasks());
+        let connect_tasks = kv_event_relays.take_connect_tasks();
+        connect_tasks.iter().for_each(|t| t.abort());
+        join_all(connect_tasks).await;
+
+        tasks.extend(kv_event_relays.into_relay_tasks());
 
         tasks.iter().for_each(|t| t.abort());
         join_all(tasks).await;

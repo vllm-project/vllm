@@ -1294,9 +1294,10 @@ def test_kv_event_batch_matches_rust_frontend_vector():
                 "GPU",
                 None,
                 [("salt", b"digest", ("img", 3)), None, None],
+                reuse_report=True,
             ),
             BlockRemoved([7], "GPU"),
-            AllBlocksCleared(),
+            AllBlocksCleared(medium="GPU"),
         ],
         0,
     )

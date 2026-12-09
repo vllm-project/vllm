@@ -37,6 +37,7 @@ from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_STORAGE,
+    AllBlocksCleared,
     BlockRemoved,
     BlockStored,
 )
@@ -537,6 +538,21 @@ def test_block_removed_relabeled_medium_cpu() -> None:
         )
     stored = [e for e in events if isinstance(e, BlockStored)]
     assert len(stored) == 2
+
+
+def test_all_blocks_cleared_relabeled_medium_cpu() -> None:
+    """Resetting the CPU block pool emits AllBlocksCleared relabeled to CPU."""
+    fix = make_events_scheduler(num_cpu_blocks=8, num_gpu_blocks=16)
+    sched = fix.scheduler
+
+    _do_eager_store(fix, num_blocks=2)
+    list(sched.take_events())
+
+    assert sched.reset()
+    events = list(sched.take_events())
+    cleared = [e for e in events if isinstance(e, AllBlocksCleared)]
+    assert len(cleared) == 1
+    assert cleared[0].medium == MEDIUM_CPU
 
 
 # ---------------------------------------------------------------------------

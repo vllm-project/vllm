@@ -4479,7 +4479,7 @@ async fn kv_events_service(
     )
     .await;
     let shutdown = tokio_util::sync::CancellationToken::new();
-    (KvEventsServiceImpl::new(state, shutdown), engine_task)
+    (KvEventsServiceImpl::new(state, shutdown).await, engine_task)
 }
 
 /// Subscribe to rank 0, from the next batch or, with `snapshot`, from a snapshot.
@@ -4704,21 +4704,16 @@ fn kv_snapshot_store(hashes: &[u64], token_ids: &[u32]) -> pb::BlockStored {
     }
 }
 
-/// Subscribe to rank 0 from a snapshot, once the service has connected to the
-/// publisher: the snapshot's events, its end, and the stream after it.
+/// Subscribe to rank 0 from a snapshot: the snapshot's events, its end, and
+/// the stream after it.
 async fn kv_snapshot_events(
     service: &KvEventsServiceImpl,
 ) -> (Vec<pb::KvCacheEvent>, pb::KvSnapshotEnd, KvEventStream) {
     use pb::subscribe_kv_events_response::Item;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut stream = loop {
-        match subscribe_kv_events_from(service, true).await {
-            Ok(stream) => break stream,
-            Err(status) => assert!(tokio::time::Instant::now() < deadline, "{status}"),
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let mut stream = subscribe_kv_events_from(service, true)
+        .await
+        .expect("snapshot subscription should succeed once the service is built");
     let mut events = Vec::new();
     loop {
         match stream.next().await.expect("a snapshot ends with `snapshot_end`").unwrap().item {
@@ -4751,16 +4746,11 @@ async fn read_kv_events_up_to(stream: &mut KvEventStream, sequence_number: u64) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
-    use vllm_engine_core_client::protocol::kv_events::AllBlocksCleared;
-
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let mut publisher = MockKvEventPublisher::bind(&ipc).await;
     let (service, _engine_task) = kv_events_service(Some(publisher.config.clone())).await;
-    // The service follows the engine before any client subscribes.
-    assert!(kv_snapshot(&service).await.1.complete);
-    let mut live = subscribe_kv_events(&service).await.unwrap();
-    publish_kv_events_until_received(&mut publisher, 0, &mut live).await;
 
+    // Publish batch 0 with stores and no AllBlocksCleared before any subscriber connects.
     let stores = [
         kv_blocks_stored(&[1, 2, 3], None, &[11, 12, 13]),
         kv_blocks_stored(&[4], Some(2), &[14]),
@@ -4768,12 +4758,21 @@ async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
         // A second copy of block 1.
         kv_blocks_stored(&[1], None, &[11]),
     ];
-    let mut events = vec![KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
-        medium: Some("GPU".to_string()),
-    })];
-    events.extend(stores.map(KvCacheEvent::BlockStored));
-    publisher.publish(1, &kv_event_batch(events)).await;
-    // Block 5 loses its parent.
+    let batch0 = kv_event_batch(stores.map(KvCacheEvent::BlockStored).to_vec());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        publisher.publish(0, &batch0).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if kv_snapshot(&service).await.1.next_sequence_number > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "observer did not receive batch 0"
+        );
+    }
+
+    // Block 5 loses its parent while still no live subscriber is open.
     let removed = BlockRemoved {
         block_hashes: vec![ExternalBlockHash::Unsigned(3)],
         medium: Some("GPU".to_string()),
@@ -4781,14 +4780,21 @@ async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
     };
     publisher
         .publish(
-            2,
+            1,
             &kv_event_batch(vec![KvCacheEvent::BlockRemoved(removed)]),
         )
         .await;
-    read_kv_events_up_to(&mut live, 2).await;
-
-    // The snapshot holds every batch the subscriber was sent.
-    let (stores, end, mut stream) = kv_snapshot(&service).await;
+    let (stores, end, mut stream) = loop {
+        let result = kv_snapshot(&service).await;
+        if result.1.next_sequence_number == 2 {
+            break result;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "observer did not receive batch 1"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(
         stores,
         [
@@ -4796,15 +4802,24 @@ async fn kv_snapshot_holds_the_device_cache_and_joins_the_stream() {
             kv_snapshot_store(&[1], &[11])
         ]
     );
-    assert_eq!((end.next_sequence_number, end.complete), (3, true));
+    assert_eq!((end.next_sequence_number, end.complete), (2, true));
 
-    // The stream goes on from the snapshot's end, and ends at a gap.
-    publisher.publish(3, &kv_event_batch(vec![])).await;
+    // The stream continues contiguously from `end.next_sequence_number` and ends at a gap.
+    publisher
+        .publish(
+            2,
+            &kv_event_batch(vec![KvCacheEvent::BlockStored(kv_blocks_stored(
+                &[6],
+                Some(4),
+                &[16],
+            ))]),
+        )
+        .await;
     assert_eq!(
         next_kv_event_batch(&mut stream).await.unwrap().sequence_number,
-        3
+        2
     );
-    publisher.publish(5, &kv_event_batch(vec![])).await;
+    publisher.publish(4, &kv_event_batch(vec![])).await;
     let status = next_kv_event_batch(&mut stream).await.unwrap_err();
     assert_eq!(status.code(), Code::DataLoss);
 }

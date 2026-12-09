@@ -59,37 +59,40 @@ pub struct KvEventsServiceImpl {
 }
 
 impl KvEventsServiceImpl {
-    pub fn new(state: Arc<AppState>, shutdown: CancellationToken) -> Self {
+    pub async fn new(state: Arc<AppState>, shutdown: CancellationToken) -> Self {
         let client = state.engine_core_client();
         let mut snapshots = BTreeMap::new();
         for ready in client.ready_responses() {
             let Some(config) = ready.kv_events_config.as_ref() else {
                 continue;
             };
-            if !config.grpc_snapshot
-                || client.check_kv_events_rank(ready.data_parallel_rank).is_err()
-            {
+            if !config.grpc_snapshot {
                 continue;
             }
             let rank = ready.data_parallel_rank;
             let blocks: Arc<Mutex<Blocks>> = Arc::default();
             let blocks_for_observer = blocks.clone();
-            if client
-                .start_kv_events_observer(
-                    rank,
-                    Arc::new(move |sequenced| {
-                        blocks_for_observer.lock().apply(sequenced);
-                    }),
-                )
-                .is_ok()
-            {
-                snapshots.insert(
-                    rank,
-                    RankSnapshot {
-                        blocks,
-                        one_snapshot: Arc::default(),
-                    },
-                );
+            let observer = Arc::new(move |sequenced: &SequencedKvEventBatch| {
+                blocks_for_observer.lock().apply(sequenced);
+            });
+            match client.start_kv_events_observer(rank, observer).await {
+                Ok(()) => {
+                    snapshots.insert(
+                        rank,
+                        RankSnapshot {
+                            blocks,
+                            one_snapshot: Arc::default(),
+                        },
+                    );
+                }
+                Err(EngineCoreError::KvEventsNotPublished { .. }) => {}
+                Err(error) => {
+                    warn!(
+                        rank,
+                        error = %error.as_report(),
+                        "failed to register KV snapshot observer"
+                    );
+                }
             }
         }
         Self {
