@@ -68,7 +68,6 @@ impl GrpcLlm {
         let info = LlmInfo {
             max_model_len: max_model_len.get(),
             model_dtype: None,
-            mm_device_do_normalize: false,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,

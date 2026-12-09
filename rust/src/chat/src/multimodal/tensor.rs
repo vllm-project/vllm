@@ -13,26 +13,6 @@ use vllm_engine_core_client::protocol::tensor::{WireArrayData, WireTensor};
 
 use crate::error::{Error, Result, bail_multimodal, multimodal};
 
-/// Target dtypes for lowering preprocessed multimodal tensors to wire format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TensorEncoding {
-    /// Floating-point dtype for normalized primary inputs and model-specific
-    /// float tensors.
-    pub float_dtype: ModelDtype,
-    /// When `true`, ship raw `uint8` primary pixel bytes for device-side
-    /// normalization instead of normalizing to `float_dtype` on the frontend.
-    pub device_do_normalize: bool,
-}
-
-impl TensorEncoding {
-    pub(crate) fn float(float_dtype: ModelDtype) -> Self {
-        Self {
-            float_dtype,
-            device_do_normalize: false,
-        }
-    }
-}
-
 /// Representation for multimodal kwarg values for transformation.
 #[derive(Debug)]
 pub(super) enum KwargValue {
@@ -51,7 +31,8 @@ pub(super) enum KwargValue {
 pub(super) fn collect_tensors(
     preprocessed: PreprocessedEncoderInputs,
     primary_key: &str,
-    encoding: TensorEncoding,
+    float_dtype: ModelDtype,
+    device_do_normalize: bool,
 ) -> Result<HashMap<String, KwargValue>> {
     let PreprocessedEncoderInputs {
         encoder_input,
@@ -59,19 +40,16 @@ pub(super) fn collect_tensors(
         ..
     } = preprocessed;
 
-    let primary_value = if encoding.device_do_normalize {
+    let primary_value = if device_do_normalize {
         KwargValue::from_u8_encoder_input(encoder_input)?
     } else {
-        KwargValue::from_f32_array(encoder_input.into_f32(), encoding.float_dtype)?
+        KwargValue::from_f32_array(encoder_input.into_f32(), float_dtype)?
     };
 
     let mut tensors = HashMap::new();
     tensors.insert(primary_key.to_string(), primary_value);
     for (key, value) in model_specific {
-        tensors.insert(
-            key,
-            KwargValue::from_model_specific(value, encoding.float_dtype)?,
-        );
+        tensors.insert(key, KwargValue::from_model_specific(value, float_dtype)?);
     }
     Ok(tensors)
 }
@@ -367,12 +345,8 @@ mod tests {
             let expected: Vec<u8> = array.iter().flat_map(|v| v.to_ne_bytes()).collect();
             let shape = array.shape().to_vec();
             let preprocessed = PreprocessedEncoderInputs::new(array, vec![6], vec![(3, 2)]);
-            let tensors = collect_tensors(
-                preprocessed,
-                "pixel_values",
-                TensorEncoding::float(ModelDtype::Float32),
-            )
-            .unwrap();
+            let tensors =
+                collect_tensors(preprocessed, "pixel_values", ModelDtype::Float32, false).unwrap();
 
             let ProtocolKwargValue::Tensor(tensor) =
                 ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
@@ -398,40 +372,31 @@ mod tests {
             divisor: [127.5; 3],
             channel_block: 1,
         };
-        let encoder_input = EncoderInput::bytes(
-            Array2::from_shape_vec((1, 3), vec![0_u8, 128, 255]).unwrap(),
-            norm,
+        let u8_in = PreprocessedEncoderInputs::new(
+            EncoderInput::bytes(
+                Array2::from_shape_vec((1, 3), vec![0_u8, 128, 255]).unwrap(),
+                norm,
+            ),
+            vec![1],
+            vec![(1, 3)],
         );
-        let preprocessed = PreprocessedEncoderInputs::new(encoder_input, vec![1], vec![(1, 3)]);
-
-        let encoding = TensorEncoding {
-            float_dtype: ModelDtype::Float32,
-            device_do_normalize: true,
-        };
-        let tensors = collect_tensors(preprocessed, "pixel_values", encoding).unwrap();
-        let ProtocolKwargValue::Tensor(tensor) =
-            ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
-        else {
+        let tensors = collect_tensors(u8_in, "pixel_values", ModelDtype::Float32, true).unwrap();
+        let KwargValue::Tensor { wire } = &tensors["pixel_values"] else {
             panic!("expected tensor");
         };
-
-        assert_eq!(tensor.dtype, TensorDtype::U8);
-        assert_eq!(tensor.shape, [1, 3]);
         assert_eq!(
-            tensor.data.into_raw_view().unwrap().as_ref(),
-            &[0, 128, 255]
+            (wire.dtype, wire.shape.as_slice()),
+            (TensorDtype::U8, &[1, 3][..])
         );
+        assert_eq!(wire.data.as_raw_view().unwrap(), [0, 128, 255].as_slice());
 
-        let f32_input = PreprocessedEncoderInputs::new(
+        let f32_in = PreprocessedEncoderInputs::new(
             Array2::from_shape_vec((1, 3), vec![0.0_f32, 0.5, 1.0]).unwrap(),
             vec![1],
             vec![(1, 3)],
         );
-        let error = collect_tensors(f32_input, "pixel_values", encoding).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::Multimodal(message) if message.contains("raw u8 pixel bytes")
-        ));
+        let err = collect_tensors(f32_in, "pixel_values", ModelDtype::Float32, true).unwrap_err();
+        assert!(err.to_string().contains("raw u8 pixel bytes"));
     }
 
     #[test]

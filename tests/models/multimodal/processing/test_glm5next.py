@@ -61,7 +61,6 @@ def test_rust_engine_profiles_synthetic_patches(
     count,
     mm_device_do_normalize,
     expected_dtype,
-    default_vllm_config,
 ):
     """Synthetic patch rows and placeholder lengths agree without HF media IO."""
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")

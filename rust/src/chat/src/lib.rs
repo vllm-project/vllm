@@ -86,8 +86,6 @@ pub struct ChatRequestProcessor {
     /// Effective model dtype that media tensors are encoded in; multimodal
     /// requests are rejected without one.
     model_dtype: Option<ModelDtype>,
-    /// Whether the engine normalizes multimodal image/video pixels on device.
-    mm_device_do_normalize: bool,
     /// Effective runtime context length. Absent for render-only frontends
     /// without a configured `--max-model-len`.
     max_model_len: Option<usize>,
@@ -119,20 +117,12 @@ impl ChatRequestProcessor {
         Self {
             backend,
             model_dtype,
-            mm_device_do_normalize: false,
             max_model_len: max_model_len.map(|len| len as usize),
             tool_strict_level: None,
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
         }
-    }
-
-    /// Configure whether the engine normalizes multimodal image/video pixels on
-    /// device (receiving raw `uint8` pixel bytes from the frontend).
-    pub fn with_mm_device_do_normalize(mut self, enabled: bool) -> Self {
-        self.mm_device_do_normalize = enabled;
-        self
     }
 
     /// Configure the server-side floor for tool-call structural tags, or
@@ -183,10 +173,7 @@ impl ChatRequestProcessor {
                     request,
                     rendered,
                     self.backend.multimodal_model_info(),
-                    multimodal::TensorEncoding {
-                        float_dtype: model_dtype,
-                        device_do_normalize: self.mm_device_do_normalize,
-                    },
+                    model_dtype,
                     self.max_model_len,
                     mm_cache,
                 )
@@ -218,10 +205,7 @@ impl ChatRequestProcessor {
                 &mut features,
                 raw,
                 token_ids,
-                multimodal::TensorEncoding {
-                    float_dtype: model_dtype,
-                    device_do_normalize: self.mm_device_do_normalize,
-                },
+                model_dtype,
                 self.max_model_len,
                 self.mm_processor_cache.as_deref(),
             )
@@ -430,10 +414,13 @@ impl ChatLlm {
     /// Create a new chat facade from a text-generation facade plus a chat
     /// backend.
     pub fn new(text: TextLlm, backend: DynChatBackend) -> Self {
-        let info = text.llm().info();
+        let llm = text.llm();
+        let info = llm.info();
+        if let Some(mm_info) = backend.multimodal_model_info() {
+            mm_info.set_device_do_normalize(llm.mm_device_do_normalize());
+        }
         let processor =
-            ChatRequestProcessor::new(backend, info.model_dtype, Some(info.max_model_len))
-                .with_mm_device_do_normalize(info.mm_device_do_normalize);
+            ChatRequestProcessor::new(backend, info.model_dtype, Some(info.max_model_len));
 
         Self { text, processor }
     }
@@ -441,7 +428,7 @@ impl ChatLlm {
     /// Verify that the backend's vision processors can serve the engine's
     /// `mm_device_do_normalize` setting.
     pub fn validate_mm_device_do_normalize(&self) -> Result<()> {
-        if self.processor.mm_device_do_normalize
+        if self.text.llm().mm_device_do_normalize()
             && let Some(info) = self.processor.backend.multimodal_model_info()
         {
             info.validate_mm_device_do_normalize()?;

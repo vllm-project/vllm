@@ -301,7 +301,7 @@ pub(super) mod tests {
                 .prepare_multimodal(
                     vec![media.clone(), media],
                     &mut tokens,
-                    crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
+                    ModelDtype::Float32,
                     None,
                     cache,
                 )
@@ -331,7 +331,7 @@ pub(super) mod tests {
                 .prepare_multimodal(
                     vec![media_part],
                     &mut tokens,
-                    crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
+                    ModelDtype::Float32,
                     None,
                     Some(&shm),
                 )
@@ -411,14 +411,8 @@ pub(super) mod tests {
         cache: Option<&MmProcessorCache>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        info.prepare_multimodal(
-            parts,
-            &mut tokens,
-            crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
-            None,
-            cache,
-        )
-        .await
+        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache)
+            .await
     }
 
     #[tokio::test]

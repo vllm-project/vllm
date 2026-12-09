@@ -62,8 +62,6 @@ pub struct LlmInfo {
     /// Effective model dtype, used to encode multimodal tensors. `None` when
     /// it is not reported, which disables multimodal inputs.
     pub model_dtype: Option<ModelDtype>,
-    /// Whether the engine normalizes multimodal image/video pixels on device.
-    pub mm_device_do_normalize: bool,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
@@ -92,6 +90,11 @@ pub struct LlmInfo {
 pub trait Llm: Any + Send + Sync {
     /// Facts fixed when this `Llm` was created.
     fn info(&self) -> &LlmInfo;
+
+    /// Whether the engine normalizes multimodal image/video pixels on device.
+    fn mm_device_do_normalize(&self) -> bool {
+        false
+    }
 
     /// Subscribe to health. It changes permanently to `false` once this `Llm`
     /// fails and can never serve again; restarting the process is the remedy.
@@ -180,7 +183,6 @@ impl EngineCoreLlm {
         let info = LlmInfo {
             max_model_len: client.max_model_len(),
             model_dtype: Some(client.model_dtype()),
-            mm_device_do_normalize: client.ready_response().mm_device_do_normalize,
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,
@@ -451,6 +453,10 @@ impl EngineCoreLlm {
 impl Llm for EngineCoreLlm {
     fn info(&self) -> &LlmInfo {
         &self.info
+    }
+
+    fn mm_device_do_normalize(&self) -> bool {
+        self.client.ready_response().mm_device_do_normalize
     }
 
     fn subscribe_health(&self) -> watch::Receiver<bool> {

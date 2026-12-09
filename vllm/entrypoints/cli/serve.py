@@ -9,6 +9,7 @@ import uvloop
 
 import vllm
 import vllm.envs as envs
+from vllm.config import MultiModalConfig
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -32,6 +33,8 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 from vllm.v1.utils import (
     APIServerProcessManager,
     RustFrontendProcessManager,
+    RustFrontendVerdict,
+    probe_rust_frontend,
     wait_for_completion_or_failure,
 )
 
@@ -278,6 +281,24 @@ def run_headless(args: argparse.Namespace):
         logger.info("Shutting down.")
 
 
+def _apply_rust_frontend_verdict(
+    mm_config: MultiModalConfig,
+    requested: bool | None,
+    verdict: RustFrontendVerdict,
+) -> None:
+    if not verdict.supported:
+        detail = f": {verdict.reason}" if verdict.reason else ""
+        raise RuntimeError(f"Rust frontend cannot serve this configuration{detail}")
+    if requested is None:
+        mm_config.mm_device_do_normalize = verdict.mm_device_do_normalize
+    elif mm_config.mm_device_do_normalize and not verdict.mm_device_do_normalize:
+        logger.warning(
+            "Rust frontend does not support mm_device_do_normalize for this model, "
+            "forcing mm_device_do_normalize = False."
+        )
+        mm_config.mm_device_do_normalize = False
+
+
 def run_multi_api_server(args: argparse.Namespace):
     assert not args.headless
     rust_frontend_path = (
@@ -329,6 +350,17 @@ def run_multi_api_server(args: argparse.Namespace):
 
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+
+    if (
+        rust_frontend_path
+        and (mm_config := vllm_config.model_config.multimodal_config) is not None
+        and vllm_config.model_config._model_info.supports_mm_device_do_normalize
+        and (requested := getattr(args, "mm_device_do_normalize", None)) is not False
+    ):
+        verdict = probe_rust_frontend(
+            rust_frontend_path, args, model_config=vllm_config.model_config
+        )
+        _apply_rust_frontend_verdict(mm_config, requested, verdict)
 
     if num_api_servers > 1 and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
         raise ValueError(

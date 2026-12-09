@@ -28,13 +28,14 @@
 //!   them (`prompt_replacements_with_media`), falling back to the
 //!   processor-synthesized `video_timestamps` otherwise.
 //!
-//! The engine consumes flat patch rows (`pixel_values`, `pixel_values_videos`)
-//! with per-item grids kept on CPU, mirroring `_get_mm_fields_config`. Both
-//! processors emit raw `u8` patch rows paired with [`PixelNorm`], so
-//! device-normalizing engines receive raw bytes directly while
-//! frontend-normalizing engines materialize normalized floats. Both lanes
-//! use the image processor's CLIP stats — what the Python serving path's
-//! on-device `FusedMMInputNorm` applies to `pixel_values` and
+//! The engine consumes flat normalized patch rows (`pixel_values`,
+//! `pixel_values_videos`) with per-item grids kept on CPU, mirroring
+//! `_get_mm_fields_config`. Normalization happens in the processor: the Rust
+//! frontend always launches the engine with `VLLM_USE_RUST_FRONTEND=1`, which
+//! forces `mm_device_do_normalize=False`, so the model builds
+//! `IdentityInputNorm` and pixels would otherwise pass through unnormalized.
+//! Both lanes use the image processor's CLIP stats — what the Python serving
+//! path's on-device `FusedMMInputNorm` applies to `pixel_values` and
 //! `pixel_values_videos` alike. The frontend's flat
 //! slicing reads per-item sizes from a companion tensor (the
 //! `FieldLayout::Flat` contract, as in `muse_spark`), so the processor emits
@@ -1424,61 +1425,6 @@ mod tests {
         DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([120, 30, 200])))
     }
 
-    fn hy4_info() -> MultimodalModelInfo {
-        let context = MultimodalModelContext {
-            model_id: "hy4-vl-test".to_string(),
-            model_type: Some("hy_v4_vl".to_string()),
-            config: hy4_config(),
-            tokenizer: TokenizerResolver(Arc::new(WireTestTokenizer::new())),
-        };
-        let registry = crate::multimodal::models::test_helpers::builtin();
-        MultimodalModelInfo::from_loaded(
-            context,
-            &Hy4VLSpec,
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            HashMap::new(),
-            &Default::default(),
-            &registry,
-        )
-        .unwrap()
-        .expect("hy_v4_vl multimodal support should resolve")
-    }
-
-    #[test]
-    fn vision_processors_emit_raw_pixel_bytes() {
-        let info = hy4_info();
-        info.validate_mm_device_do_normalize().unwrap();
-
-        let image = solid_rgb(512, 512);
-        let raw_image = info.image.as_ref().unwrap().processor.preprocess(&[&image]).unwrap();
-        let llm_multimodal::EncoderInput::U8 { patches, .. } = &raw_image.encoder_input else {
-            panic!("image processor must emit raw pixel bytes");
-        };
-        assert_eq!(patches.shape(), &[1024, 768]);
-        let row = patches.rows().into_iter().next().unwrap();
-        let row = row.as_slice().unwrap();
-        assert!(row[..256].iter().all(|&value| value == 120));
-        assert!(row[256..512].iter().all(|&value| value == 30));
-        assert!(row[512..].iter().all(|&value| value == 200));
-
-        let frames =
-            vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(512, 512, Rgb([10, 20, 30]))); 2];
-        let clip = llm_multimodal::VideoClipOptions::sampled_at(2.0);
-        let raw_video =
-            info.video.as_ref().unwrap().processor.preprocess_video(&frames, &clip).unwrap();
-        let llm_multimodal::EncoderInput::U8 { patches, .. } = &raw_video.encoder_input else {
-            panic!("video processor must emit raw pixel bytes");
-        };
-        assert_eq!(patches.shape(), &[2048, 768]);
-        let row = patches.rows().into_iter().next().unwrap();
-        let row = row.as_slice().unwrap();
-        assert!(row[..256].iter().all(|&value| value == 10));
-        assert!(row[256..512].iter().all(|&value| value == 20));
-        assert!(row[512..].iter().all(|&value| value == 30));
-    }
-
     /// The image lane's primary is declared `Flat` with sizes key
     /// `image_patch_counts`: per-item slices of a multi-image batch must come
     /// from the processor-emitted counts tensor (the grid row products), or
@@ -1495,7 +1441,7 @@ mod tests {
             &spec,
             preprocessed,
             vec!["first".to_string(), "second".to_string()],
-            crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
+            ModelDtype::Float32,
         )
         .unwrap();
 
@@ -1574,7 +1520,7 @@ mod tests {
                     support,
                     clip(frames, hash),
                     format!("content:{hash}"),
-                    crate::multimodal::TensorEncoding::float(ModelDtype::Float32),
+                    ModelDtype::Float32,
                 )
                 .await
                 .unwrap();
