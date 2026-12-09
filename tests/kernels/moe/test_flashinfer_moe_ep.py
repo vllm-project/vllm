@@ -29,6 +29,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -1525,8 +1526,8 @@ def _megakernel_runner(
         if weight_format == "fp8_block"
         else _sm90_fp4_adapter(moe)
     )
-    method = object.__new__(method_cls)
-    method.mxfp4_backend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL  # type: ignore[attr-defined]
+    method: Any = object.__new__(method_cls)
+    method.mxfp4_backend = Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL
     method.moe_kernel = mk.FusedMoEKernel(PassThroughPrepareAndFinalize(), experts)
 
     def logged(name: str, result: Callable) -> Callable:

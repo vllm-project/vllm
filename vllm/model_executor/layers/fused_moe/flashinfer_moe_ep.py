@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -656,7 +656,7 @@ class FlashInferMoeEp:
     @contextlib.contextmanager
     def folding(
         self, addend: torch.Tensor, before_reduce: Callable[[], None] | None
-    ) -> Iterator[None]:
+    ) -> Generator[None, None, None]:
         """While open, the reducer of a call stores `output + addend`, after
         calling `before_reduce`."""
         self._addend = (addend, before_reduce)
