@@ -289,9 +289,7 @@ def _make_tier(
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
     if store_config is None:
-        store_config = (
-            _INFINIA_STORE_CONFIG if client == "nixl-infinia" else _STORE_CONFIG
-        )
+        store_config = _STORE_CONFIG
     with (
         patch(
             "vllm.v1.kv_offload.tiering.obj.manager.nixl_agent_config",
@@ -1122,7 +1120,7 @@ class TestInfiniaStoreConfig:
 def test_infinia_tier_store_and_lookup_roundtrip():
     """The infinia client exercises the same submit/lookup state machine
     as the default nixl-obj client, routed through the INFINIA NIXL backend."""
-    tier, _ = _make_tier(client="nixl-infinia")
+    tier, _ = _make_tier(client="nixl-infinia", store_config=_INFINIA_STORE_CONFIG)
     try:
         assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
         tier.submit_store(make_job(1, [key(1)], [0]))
