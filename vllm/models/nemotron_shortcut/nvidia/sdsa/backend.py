@@ -1252,12 +1252,11 @@ class SdsaAttentionImpl(AttentionImpl):
         decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
         prefill = indexer.prefill
         core_table = attn_metadata.block_table
-        # The decode rows' K/V pages: the same rows of the core's own table.
-        decode_table = core_table[indexer.table_rows]
 
         hisparse = self.index_group is not None
-        # Under HiSparse the core's rows are the resolver's, not the indexer's pages.
-        decode_table = None if hisparse else core_decode_table(attn_metadata, indexer)
+        # The decode rows' K/V pages: the same rows of the core's own table. Under
+        # HiSparse the core's rows are the resolver's, not the indexer's pages.
+        decode_table = None if hisparse else core_table[indexer.table_rows]
         block_scales = None
         if hisparse:
             # The hot cache's token rows [K | V]; the resolver's row ids index it.
