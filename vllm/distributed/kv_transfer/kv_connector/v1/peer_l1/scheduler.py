@@ -37,6 +37,7 @@ from .data import (
     PeerMetadata,
     PeerWorkerMetadata,
 )
+from .decode import DecodeRole
 from .lookup import ExternalKVCacheLookup
 from .owner import PeerOwner
 from .placement import (
@@ -55,6 +56,8 @@ from .registry import (
 )
 from .session import (
     CREDENTIAL_BYTES,
+    CapacityLimit,
+    Gated,
     Granted,
     Key,
     OwnerServer,
@@ -172,6 +175,8 @@ class _Pending:
     origin: str
     reply: Reply | None = None
     read: _Read | None = None
+    shortened: bool = False
+    retry_capacity: int | None = None
 
     @property
     def expiry(self) -> float | None:
@@ -257,9 +262,10 @@ class _PeerMatch:
         )
         return order
 
-    def _read_budget(self, blocks: _BlockPresence, bound: int) -> tuple[int, int]:
+    def _read_budget(
+        self, blocks: _BlockPresence, bound: int, max_num_blocks: int
+    ) -> int:
         scheduler, local_tokens = self.scheduler, self.local_tokens
-        max_num_blocks = min(self.block_budget, scheduler.pin_cap)
         is_local = blocks.is_local
         if self.sliding_counts is None:
             if self.full_prefix_verified and local_tokens:
@@ -275,18 +281,26 @@ class _PeerMatch:
             self.sliding_counts = scheduler._local_sliding_counts(
                 self.request, local_tokens, is_local
             )
-        length = scheduler._full_budget(
+        return scheduler._full_budget(
             bound, local_tokens, max_num_blocks, self.sliding_counts
         )
-        return length, max_num_blocks
 
     def plan_read(
-        self, peer: int, bound: int, best: int, blocks: _BlockPresence
+        self,
+        peer: int,
+        bound: int,
+        best: int,
+        blocks: _BlockPresence,
+        capacity: int | None = None,
     ) -> _ReadPlan | None:
         """Return a read plan, or None if this peer cannot improve the match."""
         scheduler, local_tokens = self.scheduler, self.local_tokens
         blocks.peer, blocks.bound = peer, bound
-        length, max_num_blocks = self._read_budget(blocks, bound)
+        max_num_blocks = min(self.block_budget, scheduler.pin_cap)
+        capacity_limited = capacity is not None and capacity < max_num_blocks
+        if capacity is not None:
+            max_num_blocks = min(max_num_blocks, capacity)
+        length = self._read_budget(blocks, bound, max_num_blocks)
         budget_truncated = length < bound
         presence, is_local = blocks.presence, blocks.is_local
         num_requested_blocks = None
@@ -318,7 +332,10 @@ class _PeerMatch:
             reason = (
                 "pin_window" if self.block_budget <= scheduler.pin_cap else "pin_cap"
             )
-            scheduler._stats.inc("reader_truncations", reason=reason)
+            scheduler._stats.inc(
+                "reader_truncations",
+                reason="protected_cap" if capacity_limited else reason,
+            )
         keys: list[Key] = []
         for group, index in positions:
             h = hashes[group][index]
@@ -361,11 +378,20 @@ class PeerScheduler:
             raise ValueError("pin_window and pin_cap must be positive.")
         self._stats = PeerL1Stats()
         self._sliding_window_groups = self._sliding_windows()
+        self.decode = DecodeRole(
+            self.peer_config,
+            vllm_config,
+            kv_cache_config,
+            supported_group_ids,
+            pin_cap,
+            self._stats,
+        )
         self.owner = PeerOwner(
             kv_cache_config,
             supported_group_ids,
             pin_cap,
             self._stats,
+            self.decode if self.decode.decode_only else None,
         )
         self._quarantine_limit = int(
             max(0, kv_cache_config.num_blocks - 1) * RDMA_QUARANTINE_FRACTION
@@ -381,6 +407,7 @@ class PeerScheduler:
         self._reader: Reader
         self._channels_by_owner: dict[tuple[str, int], ReaderChannel] = {}
         self._control_backoffs: dict[tuple[str, int], float] = {}
+        self._capacity_hints: dict[tuple[str, int], tuple[int, float]] = {}
         self._reads: dict[str, _Read] = {}
         self._pending: dict[str, _Pending | None] = {}
         self._arrivals: OrderedDict[str, tuple[Request, ReaderChannel | None]] = (
@@ -429,7 +456,14 @@ class PeerScheduler:
 
     def bind(self, manager: KVCacheManager) -> None:
         self._manager = manager
-        self.owner.bind(manager.block_pool)
+        pool = manager.block_pool
+        self.owner.bind(pool)
+        self.decode.bind(pool, self._prefill_copies)
+
+    def _prefill_copies(self, keys: list[int]) -> tuple[int, list[bool] | None]:
+        if self._listener is None or self._replica is None:
+            return 0, None
+        return self._listener.query_copies(self._replica, keys)
 
     def handshake(self, metadata: PeerHandshake) -> None:
         if self.owner.server is not None:
@@ -444,7 +478,12 @@ class PeerScheduler:
         self.peer_config = replace(self.peer_config, credential=credential)
 
         local = next(member for member in metadata.members if member.rank == self.rank)
-        peers = [member for member in metadata.members if member.rank != self.rank]
+        peers = [
+            m
+            for m in metadata.members
+            if m.rank != self.rank and self.decode.accepts_peer(m)
+        ]
+        peer_descriptors = [replace(m, ipc_endpoint="") for m in peers]
         replica = PlacementReplica(len(peers))
         self._reader = (local.instance_id, local.rank, local.epoch)
         self._local_replica = replica
@@ -496,7 +535,7 @@ class PeerScheduler:
                 self._resolver = IndexResolver(
                     self.peer_config,
                     local,
-                    [m for m in public if m.rank != self.rank],
+                    peer_descriptors,
                     feed,
                     local_slots,
                 )
@@ -510,7 +549,7 @@ class PeerScheduler:
                 self._resolver.start()
             self._channels = channels
             self._channels_by_owner = {(ch.endpoint, ch.epoch): ch for ch in channels}
-            self._members = [m for m in public if m.rank != self.rank]
+            self._members = peer_descriptors
             self._replica = replica
             self.owner.server = server
             stack.pop_all()
@@ -557,6 +596,9 @@ class PeerScheduler:
             if epochs.get(endpoint, epoch) != epoch:
                 channel.retire()
         active = {(ch.endpoint, ch.epoch) for ch in self._channels}
+        self._capacity_hints = {
+            k: v for k, v in self._capacity_hints.items() if k in active
+        }
         self._control_backoffs = {
             key: t for key, t in self._control_backoffs.items() if key in active
         }
@@ -572,7 +614,8 @@ class PeerScheduler:
 
     def pending(self) -> bool:
         return bool(
-            self._releases
+            self.decode.maintenance
+            or self._releases
             or self.owner.pending()
             or (
                 self._reader_deadline is not None
@@ -686,6 +729,9 @@ class PeerScheduler:
         )
 
     def on_new_request(self, request: Request) -> None:
+        self.decode.new_request(request)
+        if self.decode.decode_only:
+            return
         if (
             not request.skip_reading_external_kv
             and request.kv_transfer_params is None
@@ -700,6 +746,8 @@ class PeerScheduler:
         if not self._drained:
             self._drain()
             self._drained = True
+        if self.decode.decode_only:
+            return 0, False
         request_id = request.request_id
         if request.skip_reading_external_kv:
             self.finished(request_id)
@@ -749,11 +797,22 @@ class PeerScheduler:
         self, request_id: str, pending: _Pending, *, at_lookup: bool = False
     ) -> bool:
         if pending.reply is None:
-            pending.reply = pending.channel.collect(pending.sequence)
-            if pending.reply is None and at_lookup:
+            ch = pending.channel
+            reply = pending.reply = ch.collect(pending.sequence)
+            if reply is None and at_lookup:
                 # A reply can arrive after the first lookup drained the channels.
-                self._drain_channel(pending.channel)
-                pending.reply = pending.channel.collect(pending.sequence)
+                self._drain_channel(ch)
+                reply = pending.reply = ch.collect(pending.sequence)
+            identity = ch.endpoint, ch.epoch
+            if isinstance(reply, Gated):
+                self._control_backoffs[identity] = monotonic() + CONTROL_BACKOFF_S
+            elif isinstance(reply, CapacityLimit):
+                self._capacity_hints[identity] = (
+                    reply.available_blocks,
+                    monotonic() + CONTROL_BACKOFF_S,
+                )
+                if reply.available_blocks and not pending.shortened:
+                    pending.retry_capacity = reply.available_blocks
         if pending.reply is not None and not isinstance(pending.reply, Granted):
             if pending.origin == "demand":
                 return True
@@ -822,13 +881,23 @@ class PeerScheduler:
         tried = pending.tried if pending else set()
         deadline = pending.deadline if pending else None
         blocks = _BlockPresence(self, match.replica, local_tokens)
+        now = monotonic()
+        capacities = {
+            key: cap
+            for key, (cap, expiry) in self._capacity_hints.items()
+            if now < expiry
+        }
+        retry = pending if pending and pending.retry_capacity is not None else None
         eligible = [
             peer
             for peer, ch in enumerate(self._channels)
             if not ch.retired
             and not self._rdma_blocked(peer)
-            and (ch.endpoint, ch.epoch) not in tried
-            and self._control_backoffs.get((ch.endpoint, ch.epoch), 0) <= monotonic()
+            and capacities.get((ch.endpoint, ch.epoch)) != 0
+            and (
+                (ch.endpoint, ch.epoch) not in tried or (retry and ch is retry.channel)
+            )
+            and self._control_backoffs.get((ch.endpoint, ch.epoch), 0) <= now
         ]
         order = match.ordered_prefixes(eligible, blocks)
         while order:
@@ -840,7 +909,18 @@ class PeerScheduler:
                     minimum += MIN_GAIN_BLOCKS * self.alignment - 1
                 if bound <= minimum:
                     continue
-                plan = match.plan_read(peer, bound, minimum, blocks)
+                channel = self._channels[peer]
+                capacity = capacities.get((channel.endpoint, channel.epoch))
+                if retry and channel is retry.channel:
+                    capacity = retry.retry_capacity
+                plan = match.plan_read(peer, bound, minimum, blocks, capacity)
+                if (
+                    retry
+                    and channel is retry.channel
+                    and plan
+                    and plan.length >= retry.plan.length
+                ):
+                    continue
                 if plan is not None:
                     best, selected = plan.length, (peer, plan)
             if selected is None:
@@ -873,9 +953,13 @@ class PeerScheduler:
                     deadline,
                     tried,
                     origin,
+                    shortened=retry is not None and ch is retry.channel,
                 )
                 return None, False
             order = [(i, bound) for i, bound in order if i != peer]
+        if pending and pending.shortened:
+            # Allocation may be delayed after the shortened acquire also failed.
+            self._pending[request.request_id] = None
         return 0, False
 
     def allocated(self, request: Request, blocks: KVCacheBlocks, tokens: int) -> None:
@@ -905,6 +989,7 @@ class PeerScheduler:
             "reader_tokens",
             tokens,
             transport="rdma" if pending.channel.lease_s is not None else "ipc",
+            owner_role=self._members[read.peer].role,
         )
         self._stats.inc("reader_granted_blocks", len(pending.plan.keys))
 
@@ -984,6 +1069,7 @@ class PeerScheduler:
                     CopyJob(member.rank, read.blocks, grant, request_id, member)
                 )
         self._reads.clear()
+        self.decode.finish_step()
         if self._quarantine_poll is not None and monotonic() >= self._quarantine_poll:
             self._quarantine_poll = monotonic() + 0.1
         self._set_deadline()
@@ -1099,6 +1185,7 @@ class PeerScheduler:
 
     def finished(self, request_id: str) -> None:
         self._arrivals.pop(request_id, None)
+        self.decode.finished(request_id, self._wake)
         self._cancel_pending(request_id)
         read = self._reads.pop(request_id, None)
         if read is not None:

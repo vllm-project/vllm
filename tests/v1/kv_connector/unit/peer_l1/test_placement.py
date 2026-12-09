@@ -87,13 +87,15 @@ def test_placement_follows_each_publishers_events_and_sequence():
         send(2, store(7))
         wait_until(lambda: all(key in s for s in replica.slots))
         next_key = placement_key(other, 1)
+        clears, copies = listener.query_copies(replica, [key, next_key])
+        assert copies == [True, False]
         send(4, store(other.to_bytes(16, "big")))
         wait_until(lambda: [next_key in s for s in replica.slots] == [True, False])
-        assert [key in s for s in replica.slots] == [False, True]
+        assert listener.query_copies(replica, [key]) == (clears + 1, [True])
 
         publisher.publish(
             KVEventBatch(ts=0, events=[store(7), AllBlocksCleared(), store(other)])
         )
         wait_until(lambda: all(next_key in s for s in replica.slots))
-        assert not any(key in s for s in replica.slots)
+        assert listener.query_copies(replica, [key]) == (clears + 2, [False])
         assert replica.first_misses([next_key, key], [0, 16], [1, 0]) == [16, 16]

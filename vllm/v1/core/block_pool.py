@@ -3,7 +3,7 @@
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
-from typing import Any
+from typing import Any, Protocol
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -35,6 +35,20 @@ from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
+
+
+class BlockEvictionOrderPolicy(Protocol):
+    """Optional hint for the order in which freed cached blocks are evicted."""
+
+    def classify(self, blocks: list[KVCacheBlock]) -> list[bool]:
+        """Returns one flag per freed cached block; True evicts the block first."""
+        ...
+
+    def reset(self) -> None: ...
+
+    def on_reuse(self, block: KVCacheBlock) -> None:
+        """Called when a free cached block is taken back into use."""
+        ...
 
 
 class BlockHashToBlockMap:
@@ -180,6 +194,7 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        self.eviction_order_policy: BlockEvictionOrderPolicy | None = None
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -633,6 +648,8 @@ class BlockPool:
         if block.block_hash is None:
             return []
 
+        if self.eviction_order_policy is not None:
+            self.eviction_order_policy.on_reuse(block)
         block_hashes = [block.block_hash]
         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
 
@@ -834,6 +851,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+                if self.eviction_order_policy is not None:
+                    self.eviction_order_policy.on_reuse(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -870,6 +889,16 @@ class BlockPool:
                     blocks_to_evict_first.append(block)
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
+                    blocks_to_evict_last.append(block)
+
+        if self.eviction_order_policy is not None and blocks_to_evict_last:
+            freed_cached = blocks_to_evict_last
+            redundant = self.eviction_order_policy.classify(freed_cached)
+            blocks_to_evict_last = []
+            for block, first in zip(freed_cached, redundant, strict=True):
+                if first:
+                    blocks_to_evict_first.append(block)
+                else:
                     blocks_to_evict_last.append(block)
 
         # Blocks to reuse first are prepended to the front of the free queue.
@@ -932,6 +961,8 @@ class BlockPool:
         for block in self.blocks:
             block.reset_hash()
         self.free_block_queue.reset_cached_head()
+        if self.eviction_order_policy is not None:
+            self.eviction_order_policy.reset()
 
         if self.metrics_collector:
             self.metrics_collector.reset()

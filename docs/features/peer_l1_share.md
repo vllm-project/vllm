@@ -82,8 +82,8 @@ vllm serve ibm-research/PowerMoE-3b \
   }'
 ```
 
-- Every instance needs `"kv_load_failure_policy": "recompute"` and the same
-  secret.
+- Cross-instance readers require `"kv_load_failure_policy": "recompute"`. All instances
+  must use the same secret.
 - With direct discovery, an instance reads from the instances it reaches
   through `peer_seeds`. To share in both directions, list each instance in
   the other's seeds.
@@ -135,6 +135,8 @@ cross-instance options above:
 }
 ```
 
+Decode instances can also [lend their cached KV to prefill](peer_l1_decode_lending.md).
+
 ## Start a placement index
 
 Direct discovery is the default. To use an index, set the same secret in the
@@ -158,6 +160,7 @@ Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `role` | `full` | `full` reads from peers and lends to them. `decode` only lends; see [decode lending](peer_l1_decode_lending.md). |
 | `instance_id` | Empty | Unique name of this instance. Required across instances; omit for same-instance sharing. |
 | `kv_compatibility_id` | Empty | Instances share KV only if this value matches. Required across instances. |
 | `control_host` | Empty | Numeric IPv4 address that other instances use to reach this instance. Required across instances. |
@@ -166,7 +169,22 @@ Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
 | `index_endpoint` | Unset | TCP membership endpoint of the placement index. Requires `control_host`, `control_port` and `shared_secret_env`. |
 | `shared_secret_env` | Empty | Name of an environment variable that holds the shared secret. Required with `control_host`. The variable must be set and nonempty for every worker. The secret cannot be set directly. |
 | `rdma_transport` | Unset | RDMA transport name; `mori` is the only one provided. If unset, exactly one transport must be installed. |
+| `protected_cap_blocks` | Derived | `decode` role only. Maximum KV blocks that peer reads can hold on the decode instance. The default is twice the KV blocks of one `max_model_len` prompt, at most 65536. `0` stops lending. |
 | `read_timeout_s` | `1.0` | RDMA only. A read that makes no progress for this many seconds fails, and the prefix is recomputed. |
+| `rebuild_sliding_window` | `false` | DeepSeek-V4 on ROCm. A JSON boolean; see [DeepSeek-V4 on ROCm](#deepseek-v4-on-rocm). |
+
+### DeepSeek-V4 on ROCm
+
+With `"rebuild_sliding_window": true`, DeepSeek-V4 keeps its sliding-window
+cache and compressor states out of prefix caching. Peer reads then carry only
+the compressed KV, and the scheduler recomputes the last window of each hit.
+The rebuilt sliding-window state is an approximation; see the
+[UMBP connector](umbp_store_connector_usage.md#deepseek-v4-on-rocm).
+
+In a PD deployment, set the option in every `MultiConnector` child on both PD
+instances. MoRIIO also needs READ mode and `pd_replay_retention`; see
+[MoRIIO](moriio_connector_usage.md#deepseek-v4-swa-replay-on-rocm). Instances
+with and without this option must not share a `kv_compatibility_id`.
 
 ## Limitations
 
@@ -216,15 +234,19 @@ Metrics use the `vllm:peer_l1_` prefix and vLLM's per-engine labels.
 | Name | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `reader_lookups_total` | Counter | | Peer prefix lookups, including retries. |
-| `reader_tokens_total` | Counter | `transport` | Prompt tokens selected from peer caches, including reads that are later cancelled or fail. |
+| `reader_tokens_total` | Counter | `transport`, `owner_role` | Prompt tokens selected from peer caches, including reads that are later cancelled or fail. |
 | `reader_granted_blocks_total` | Counter | | KV blocks in selected peer reads. |
 | `reader_truncations_total` | Counter | `reason` | Peer hits shortened to a per-read block limit. |
 | `reader_deadline_fallbacks_total` | Counter | | Requests that stopped waiting for a busy source and computed the prefix. |
-| `worker_copy_bytes_total` | Counter | `transport` | Bytes submitted to peer copies, including RDMA reads that later fail. |
+| `worker_copy_bytes_total` | Counter | `transport`, `owner_role` | Bytes submitted to peer copies, including RDMA reads that later fail. |
 | `worker_rdma_reads_total` | Counter | | RDMA reads that were posted. |
-| `worker_rdma_failures_total` | Counter | `reason` | Failed RDMA reads, counted once each. |
+| `worker_rdma_failures_total` | Counter | `reason`, `owner_role` | Failed RDMA reads, counted once each. |
 | `reader_quarantine_refs` | Gauge | | KV blocks reserved because a failed RDMA read might still write to them. |
 | `reader_rdma_quarantine_disabled` | Gauge | | `1` while RDMA reads are stopped because too many blocks are reserved this way. |
+| `owner_protected_blocks` | Gauge | | `decode` role: KV blocks held by peer reads. |
+| `owner_protected_high_water` | Gauge | | `decode` role: highest value of `owner_protected_blocks` since startup. |
+| `decode_gate_open` | Gauge | | `decode` role: `1` while the instance accepts new peer reads. |
+| `decode_order_blocks_total` | Counter | `action` | `decode` role: eviction-order changes; see [decode lending](peer_l1_decode_lending.md#metrics). |
 | `owner_rejections_total` | Counter | `reason` | Peer reads this rank refused as a source. |
 
 `worker_rdma_failures_total` reasons are `deadline_before_post`,

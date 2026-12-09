@@ -8,10 +8,13 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import KVEventsConfig
+from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import (
     PeerL1Config,
     kv_events_endpoint,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
+    PeerL1Connector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
     RangePlan,
@@ -29,8 +32,38 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize(
+    "role,enabled",
+    [("full", None), ("decode", False), ("full", True), ("decode", True)],
+)
+def test_peer_replay_opt_in_is_accepted_for_readers_and_decode_owners(role, enabled):
+    options = {"role": role}
+    if enabled is not None:
+        options["rebuild_sliding_window"] = enabled
+    config = KVTransferConfig(
+        kv_connector="PeerL1Connector",
+        kv_role="kv_both",
+        kv_connector_extra_config=options,
+    )
+    assert PeerL1Config.from_options(options).role == role
+    assert PeerL1Connector.requests_sliding_window_replay(config) is (enabled is True)
+
+
+@pytest.mark.parametrize(
     "options,message",
     [
+        (
+            {"rebuild_sliding_window": "false"},
+            "rebuild_sliding_window must be a JSON boolean",
+        ),
+        (
+            {"rebuild_sliding_window": 1},
+            "rebuild_sliding_window must be a JSON boolean",
+        ),
+        ({"role": "unknown"}, "role must be full or decode"),
+        (
+            {"role": "decode", "protected_cap_blocks": -1},
+            "protected_cap_blocks must be nonnegative",
+        ),
         ({"unexpected": 1}, "does not support the following options: unexpected"),
         (
             {"shared_secret": "plain-text-secret"},
@@ -63,6 +96,10 @@ pytestmark = pytest.mark.cpu_test
         ),
     ],
     ids=[
+        None,
+        None,
+        None,
+        None,
         "options4-does not support the following options: unexpected",
         "options5-does not support the following options: shared_secret",
         "options6-read_timeout_s must be finite and positive",
@@ -76,6 +113,14 @@ def test_peer_options_reject_invalid_settings(options, message, monkeypatch):
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "deployment secret")
     with pytest.raises(ValueError, match=message):
         PeerL1Config.from_options(options)
+    if "rebuild_sliding_window" in options:
+        config = KVTransferConfig(
+            kv_connector="PeerL1Connector",
+            kv_role="kv_both",
+            kv_connector_extra_config=options,
+        )
+        with pytest.raises(ValueError, match=message):
+            PeerL1Connector.requests_sliding_window_replay(config)
 
 
 def test_control_ports_are_consecutive_through_last_tcp_port(monkeypatch):

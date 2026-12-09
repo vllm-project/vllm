@@ -704,13 +704,16 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
         (False, "compatibility"),
         (True, "instance_id"),
         (False, "kv_compatibility_id"),
+        (False, "role"),
     ],
 )
 def test_dp_identity_rejects_mismatched_members(
     peer_config, explicit, field, monkeypatch
 ):
     members = dp_members(peer_config, explicit, monkeypatch)
-    members[1] = replace(members[1], **{field: "different"})
+    members[1] = replace(
+        members[1], **{field: "decode" if field == "role" else "different"}
+    )
     with pytest.raises(ValueError):
         validated_members(members, rank=0, derive_instance_id=not explicit)
 

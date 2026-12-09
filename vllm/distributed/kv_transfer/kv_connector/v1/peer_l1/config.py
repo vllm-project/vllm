@@ -7,7 +7,7 @@ import ipaddress
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import regex as re
@@ -15,6 +15,7 @@ import regex as re
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import ZmqEventPublisher
 
+from .data import PeerRole
 from .transport import transport_loader
 
 # Bound inactivity after the first RDMA post.
@@ -47,6 +48,13 @@ def feed_endpoint(endpoint: str) -> str:
     return f"{endpoint.rsplit(':', 1)[0]}:{port + 1}"
 
 
+def rebuild_sliding_window_enabled(options: dict[str, Any]) -> bool:
+    enabled = options.get("rebuild_sliding_window", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("rebuild_sliding_window must be a JSON boolean.")
+    return enabled
+
+
 @dataclass(frozen=True)
 class PeerL1Config:
     """An empty instance ID selects IPC within the local DP group."""
@@ -57,13 +65,16 @@ class PeerL1Config:
     port: int = 0
     seeds: tuple[str, ...] = ()
     credential: bytes = field(default=b"", repr=False)
+    role: PeerRole = "full"
     rdma_transport: str | None = None
+    protected_cap_blocks: int | None = None
     timeout_s: float = _DEFAULT_READ_TIMEOUT_S
     index_endpoint: str = ""
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "PeerL1Config":
         allowed = {
+            "role",
             "instance_id",
             "kv_compatibility_id",
             "control_host",
@@ -72,7 +83,9 @@ class PeerL1Config:
             "index_endpoint",
             "shared_secret_env",
             "rdma_transport",
+            "protected_cap_blocks",
             "read_timeout_s",
+            "rebuild_sliding_window",
         }
         unknown = options.keys() - allowed
         if unknown:
@@ -80,6 +93,7 @@ class PeerL1Config:
                 "PeerL1Connector does not support the following options: "
                 f"{', '.join(sorted(unknown))}."
             )
+        rebuild_sliding_window_enabled(options)
         secret = ""
         secret_env = str(options.get("shared_secret_env", ""))
         if secret_env:
@@ -99,9 +113,19 @@ class PeerL1Config:
             port=int(options.get("control_port", 0)),
             seeds=tuple(options.get("peer_seeds", ())),
             credential=hashlib.sha256(secret.encode()).digest() if secret else b"",
+            role=cast(PeerRole, str(options.get("role", "full"))),
             rdma_transport=options.get("rdma_transport"),
+            protected_cap_blocks=(
+                int(options["protected_cap_blocks"])
+                if "protected_cap_blocks" in options
+                else None
+            ),
             timeout_s=float(options.get("read_timeout_s", _DEFAULT_READ_TIMEOUT_S)),
         )
+        if result.role not in ("full", "decode"):
+            raise ValueError("role must be full or decode.")
+        if result.protected_cap_blocks is not None and result.protected_cap_blocks < 0:
+            raise ValueError("protected_cap_blocks must be nonnegative.")
         if not math.isfinite(result.timeout_s) or result.timeout_s <= 0:
             raise ValueError("read_timeout_s must be finite and positive.")
         if result.rdma_transport is not None:

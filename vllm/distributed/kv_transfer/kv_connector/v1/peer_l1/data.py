@@ -3,7 +3,7 @@
 """Serializable peer memory descriptions and scheduler/worker messages."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
@@ -22,6 +22,12 @@ class Grant:
     sent_at: float
     remaining_s: float
 
+
+if TYPE_CHECKING:
+    PeerRole = Literal["full", "decode"]
+else:
+    # Discovery filters unsupported roles per member after decoding the manifest.
+    PeerRole = str
 
 # Group, then layer in spec order, then (offset, block stride, length) in bytes.
 Geometry = tuple[tuple[tuple[tuple[int, int, int], ...], ...], ...]
@@ -46,6 +52,7 @@ class PeerMemory:
     rdma: bytes = field(default=b"", repr=False)
     rdma_transport: str = ""
     lease_s: float = RDMA_LEASE_S
+    role: PeerRole = "full"
     layout: str = "LBNHC"
     backing_bytes: int = 0
 

@@ -109,8 +109,8 @@ def test_peer_worker_restores_prefix_on_another_dp_rank(async_scheduling, peer_o
                         name_1="peer restore",
                     )
                     if (
-                        counters[1, "reader_tokens,ipc"] > 0
-                        and counters[1, "worker_copy_bytes,ipc"] > 0
+                        counters[1, "reader_tokens,ipc,full"] > 0
+                        and counters[1, "worker_copy_bytes,ipc,full"] > 0
                     ):
                         break
                     attempt += 1

@@ -20,6 +20,7 @@ from tests.v1.kv_connector.unit.peer_l1.utils import (
     bound_scheduler,
     cached_prefix_hashes,
     collect_match,
+    collect_reply,
     complete,
     copy_bytes,
     copy_example,
@@ -394,7 +395,7 @@ def test_mtp_lookahead_peer_hit_matches_local_five_group_hit(
 
 def test_peer_stats_survive_msgpack_and_reach_prometheus():
     stats = PeerL1Stats()
-    stats.inc("worker_copy_bytes", 3072, transport="ipc")
+    stats.inc("worker_copy_bytes", 3072, transport="ipc", owner_role="full")
     output = EngineCoreOutputs(
         scheduler_stats=SchedulerStats(kv_connector_stats=stats.clone_and_reset().data)
     )
@@ -421,6 +422,7 @@ def test_peer_stats_survive_msgpack_and_reach_prometheus():
                     "model_name": "test",
                     "engine": "0",
                     "transport": "ipc",
+                    "owner_role": "full",
                 },
             )
             == 3072
@@ -506,20 +508,6 @@ def test_peer_extends_local_prefix_with_only_the_missing_blocks(remote_scheduler
         source.owner.pool.get_num_free_blocks() == source.kv_cache_config.num_blocks - 3
     )
     reader.finished(request.request_id)
-
-
-def collect_reply(peer, channel, seq):
-    reply = None
-
-    def received():
-        nonlocal reply
-        peer.build()
-        channel.drain()
-        reply = channel.collect(seq)
-        return reply is not None
-
-    wait_until(received)
-    return reply
 
 
 def test_publication_waits_for_watermark_on_every_insertion(

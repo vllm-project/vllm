@@ -60,6 +60,8 @@ def compatible(local: PeerMemory, remote: PeerMemory) -> bool:
         return False
     return bool(
         local.kv_compatibility_id
+        and remote.role in ("full", "decode")
+        and (local.role != "decode" or remote.role == "full")
         and local.kv_compatibility_id == remote.kv_compatibility_id
         and local.compatibility == remote.compatibility
         and local.hash_settings == remote.hash_settings

@@ -102,6 +102,20 @@ def make_member(
     )
 
 
+def collect_reply(peer, channel, seq):
+    reply = None
+
+    def received():
+        nonlocal reply
+        peer.build()
+        channel.drain()
+        reply = channel.collect(seq)
+        return reply is not None
+
+    wait_until(received)
+    return reply
+
+
 def complete(peer, step):
     peer.update(KVConnectorOutput(kv_connector_worker_meta=PeerWorkerMetadata(step)))
 

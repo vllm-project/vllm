@@ -241,6 +241,28 @@ def _lookahead_connector_config(supported: bool) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("peer", [False, True])
+def test_pd_lend_replay_requires_every_child_opt_in(peer):
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "rebuild_sliding_window": True,
+            "connectors": [
+                {
+                    "kv_connector": "PeerL1Connector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "role": "decode",
+                        "rebuild_sliding_window": peer,
+                    },
+                },
+            ],
+        },
+    )
+    assert MultiConnector.requests_sliding_window_replay(config) is peer
+
+
 def test_register_finished_partial_tail_notifies_every_connector():
     connector = object.__new__(MultiConnector)
     first = MagicMock(spec_set=KVConnectorBase_V1)

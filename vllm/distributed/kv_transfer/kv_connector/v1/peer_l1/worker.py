@@ -107,6 +107,7 @@ def memory_descriptor(
         handles={},
         instance_id=peer_config.instance_id or transfer.engine_id,
         kv_compatibility_id=peer_config.kv_compatibility_id,
+        role=peer_config.role,
         layout=layout.name,
         backing_bytes=backing_bytes,
         hash_settings=hash_settings,
@@ -148,6 +149,8 @@ def validated_members(
             raise ValueError(
                 "Peer L1 instance IDs or prefix hash settings differ across ranks."
             )
+        if member.role != local.role:
+            raise ValueError("role must be the same on all ranks in an instance.")
     return members
 
 
@@ -393,7 +396,10 @@ class PeerWorker:
                 )
             )
             self._stats.inc(
-                "worker_copy_bytes", int(ranges.sizes.sum()), transport="ipc"
+                "worker_copy_bytes",
+                int(ranges.sizes.sum()),
+                transport="ipc",
+                owner_role="full",
             )
         if copies:
             assert self._mover is not None

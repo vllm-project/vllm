@@ -36,7 +36,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from .config import PeerL1Config, kv_events_endpoint
+from .config import PeerL1Config, kv_events_endpoint, rebuild_sliding_window_enabled
 from .data import PeerHandshake, PeerMetadata
 from .scheduler import PeerScheduler
 from .stats import PeerL1PromMetrics, PeerL1Stats
@@ -68,6 +68,14 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
     """Share cached prefix blocks between data-parallel workers."""
 
     _cache_hit_source = CacheHitSource.P2P
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        return rebuild_sliding_window_enabled(
+            kv_transfer_config.kv_connector_extra_config
+        )
 
     @classmethod
     def build_kv_connector_stats(
@@ -146,6 +154,7 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("PeerL1Connector requires kv_role=kv_both.")
         if (
             peer_config.instance_id
+            and peer_config.role != "decode"
             and self._kv_transfer_config.kv_load_failure_policy != "recompute"
         ):
             raise ValueError(

@@ -82,7 +82,10 @@ A grant takes one pool reference per distinct source block and returns the ID
 for each requested position. Each serving batch can take at most half the
 initial free blocks off the free queue. Already referenced blocks cost no
 free capacity. The owner also limits outstanding peer references to 65536.
-A request that exceeds either limit gets a busy reply.
+Full owners reply busy when either limit is exceeded. A decode owner also
+checks its local load and protected-block cap when serving each acquire.
+See [decode lending](peer_l1_decode_lending.md) for the capacity reply and
+shorter-prefix retry.
 
 ## Copy completion and cleanup
 
@@ -94,7 +97,8 @@ because an outstanding device copy may still read the source.
 
 The I/O thread acknowledges a release once queued. The reader resends
 outstanding releases every 100 ms until acknowledged. The owner drops the
-pool references once per grant.
+pool references once per grant. Decode owners use prefill placement hints when ordering
+newly freed blocks.
 
 ## Read transport
 

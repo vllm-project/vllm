@@ -65,6 +65,7 @@ class PlacementListener:
         self._local = frozenset(local)
         self._peers = self._local
         self._lock = Lock()
+        self._clear_count = 0
         self._groups = groups
         self._decoder = msgspec.msgpack.Decoder(_Batch)
         self._sequences: dict[PlacementSlot, int] = {}
@@ -113,7 +114,21 @@ class PlacementListener:
             for sock in sockets.values():
                 sock.close(linger=0)
 
+    def query_copies(
+        self, replica: PlacementReplica, keys: list[int]
+    ) -> tuple[int, list[bool] | None]:
+        # A concurrent clear must not turn a missing hint into an observed removal.
+        if not self._lock.acquire(blocking=False):
+            return self._clear_count, None
+        try:
+            return self._clear_count, [
+                any(key in slot for slot in replica.slots) for key in keys
+            ]
+        finally:
+            self._lock.release()
+
     def _clear(self, slot: PlacementSlot) -> None:
+        self._clear_count += 1
         slot.replica.slots[slot.index].clear()
         self._sequences.pop(slot, None)
 
@@ -128,15 +143,15 @@ class PlacementListener:
         previous = self._sequences.get(slot)
         if previous is not None and sequence != previous + 1:
             self._clear(slot)
-        self._sequences[slot] = sequence
         for event in batch.events:
             if isinstance(event, AllBlocksCleared):
-                slot.replica.slots[slot.index].clear()
+                self._clear(slot)
             elif event.medium == MEDIUM_GPU and event.group_idx in self._groups:
                 keys = slot.replica.slots[slot.index]
                 update = keys.add if isinstance(event, _Stored) else keys.discard
                 for block_hash in event.block_hashes:
                     update(placement_key(block_hash, event.group_idx))
+        self._sequences[slot] = sequence
 
     def close(self) -> None:
         self._stop.set()

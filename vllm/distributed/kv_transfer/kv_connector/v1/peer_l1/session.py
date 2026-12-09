@@ -83,6 +83,14 @@ class Busy(_Reply):
     pass
 
 
+class CapacityLimit(_Reply):
+    available_blocks: Annotated[int, msgspec.Meta(ge=0)]
+
+
+class Gated(_Reply):
+    pass
+
+
 class Rejected(_Reply):
     reason: str
     requested_epoch: int | None = None
@@ -92,7 +100,7 @@ class Queued(_Reply):
     pass
 
 
-Reply = Granted | Missed | Busy | Rejected | Queued
+Reply = Granted | Missed | Busy | CapacityLimit | Gated | Rejected | Queued
 
 _decode_descriptor = msgspec.msgpack.Decoder(Descriptor | Rejected).decode
 _decode_header = msgspec.msgpack.Decoder(Header).decode

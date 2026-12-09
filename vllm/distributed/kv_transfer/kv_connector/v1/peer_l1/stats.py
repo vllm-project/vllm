@@ -28,7 +28,11 @@ class ReadFailure(StrEnum):
 
 
 RDMA_FAILURE_REASONS = tuple(reason.value for reason in ReadFailure)
-TRANSPORT_LABELS: dict[str, tuple[str, ...]] = {"transport": ("ipc", "rdma")}
+OWNER_ROLES = ("full", "decode")
+TRANSPORT_LABELS: dict[str, tuple[str, ...]] = {
+    "transport": ("ipc", "rdma"),
+    "owner_role": OWNER_ROLES,
+}
 # Label vocabularies are closed; peer identities never enter the payload.
 COUNTERS: Definitions = {
     "reader_lookups": ("Peer prefix lookups, including retries.", {}),
@@ -40,12 +44,12 @@ COUNTERS: Definitions = {
     "reader_truncations": (
         "Candidate plans shortened by a block limit.",
         {
-            "reason": ("pin_window", "pin_cap"),
+            "reason": ("pin_window", "pin_cap", "protected_cap"),
         },
     ),
     "owner_rejections": (
         "Reads refused by the source.",
-        {"reason": ("missing_peer_key", "budget", "pin_cap")},
+        {"reason": ("missing_peer_key", "budget", "pin_cap", "protected_cap", "gate")},
     ),
     "reader_prefetch_refusals": ("Speculative acquires refused by an owner.", {}),
     "reader_hold_expirations": ("Ready grants expired before allocation.", {}),
@@ -54,12 +58,24 @@ COUNTERS: Definitions = {
     "worker_rdma_reads": ("RDMA receive grants submitted.", {}),
     "worker_rdma_failures": (
         "Failed asynchronous receive requests.",
-        {"reason": RDMA_FAILURE_REASONS},
+        {"reason": RDMA_FAILURE_REASONS, "owner_role": OWNER_ROLES},
+    ),
+    "decode_order_blocks": (
+        "Blocks examined or moved by decode eviction ordering.",
+        {
+            "action": ("front", "retired", "scanned"),
+        },
     ),
 }
 GAUGES: Definitions = {
     "reader_quarantine_refs": ("Target block references held for uncertain DMA.", {}),
     "reader_rdma_quarantine_disabled": ("RDMA selection disabled by quarantine.", {}),
+    "owner_protected_blocks": ("Distinct blocks held by peer reads.", {}),
+    "owner_protected_high_water": (
+        "Lifetime maximum distinct blocks held by peer reads.",
+        {},
+    ),
+    "decode_gate_open": ("Whether decode load gates allow new acquires.", {}),
 }
 
 

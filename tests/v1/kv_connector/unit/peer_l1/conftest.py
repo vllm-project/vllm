@@ -7,6 +7,7 @@ import sys
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from types import ModuleType
 
@@ -233,10 +234,14 @@ def peer_config(tmp_path, request):
 
 
 @pytest.fixture
-def local_scheduler(peer_config):
+def local_scheduler(peer_config, request):
+    options = peer_config.vllm_config.kv_transfer_config.kv_connector_extra_config
+    options.update(getattr(request, "param", {}))
     with bound_scheduler(peer_config, pin_cap=4) as (peer, manager):
         local = make_member(
-            epoch=101, num_blocks=peer_config.kv_cache_config.num_blocks
+            epoch=101,
+            role=peer.peer_config.role,
+            num_blocks=peer_config.kv_cache_config.num_blocks,
         )
         peer.handshake(PeerHandshake([local], peer_config.credential))
         channel = ReaderChannel(
@@ -323,6 +328,7 @@ def tcp_members(peer_config):
                 instance_id="source",
                 kv_compatibility_id="weights",
                 hash_settings="sha256-seed-fixed",
+                role=owner.peer_config.role,
                 rdma=b"registered memory",
                 backing_bytes=128,
             )
@@ -389,10 +395,18 @@ def async_scheduler(async_config, tcp_members, monkeypatch):
             prompt_tokens=1024,
             num_blocks=None,
             lease_s=None,
+            remote_cap=None,
+            enqueue=True,
         ):
             config = async_config.vllm_config
             cache = async_config.kv_cache_config
-            remote, member = tcp_members.create(config=async_config)
+            remote_config = async_config
+            if remote_cap is not None:
+                remote_config = deepcopy(async_config)
+                remote_config.vllm_config.kv_transfer_config.kv_connector_extra_config.update(
+                    role="decode", protected_cap_blocks=remote_cap
+                )
+            remote, member = tcp_members.create(config=remote_config)
             if lease_s is not None:
                 member = replace(member, lease_s=lease_s)
             tcp_members.publish([(remote, member)])
@@ -415,6 +429,7 @@ def async_scheduler(async_config, tcp_members, monkeypatch):
                 kv_events_endpoint=f"tcp://127.0.0.1:{events_port}",
                 epoch=911,
                 instance_id="reader",
+                role="full",
                 host="reader",
             )
             config.kv_transfer_config.kv_load_failure_policy = "recompute"
@@ -473,7 +488,8 @@ def async_scheduler(async_config, tcp_members, monkeypatch):
             seed(slot.replica, slot.index, remote, prompt_tokens, remote_tokens)
             if ipc is not None:
                 seed(policy._local_replica, 0, ipc, ipc_tokens)
-            scheduler.add_request(request)
+            if enqueue:
+                scheduler.add_request(request)
             return AsyncScheduler(scheduler, request, remote, ipc)
 
         yield start
