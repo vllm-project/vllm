@@ -3,6 +3,7 @@
 """Muse Spark ROCm decode MoE kernels."""
 
 from types import SimpleNamespace
+from typing import TypeVar
 
 import numpy as np
 import pytest
@@ -36,6 +37,8 @@ from .moe.test_muse_spark_rocm_bf16_moe import (
     _rms_norm,
     _route_launcher,
 )
+
+T = TypeVar("T")
 
 NUM_EXPERTS = 256
 TOP_K = 8
@@ -414,7 +417,7 @@ def test_compact_experts_match_the_flydsl_stages(
 REPLICA_LAYOUTS = [(4, 4), (4, 8), (8, 8)]
 # Decode also takes the "ring1" placement (every rank copies the next rank's
 # experts).
-DECODE_REPLICA_LAYOUTS = REPLICA_LAYOUTS + [(4, "ring1"), (8, "ring1")]
+DECODE_REPLICA_LAYOUTS = REPLICA_LAYOUTS + [(2, "ring1"), (4, "ring1"), (8, "ring1")]
 
 
 def _expert_load(ranks: int) -> np.ndarray:
@@ -462,6 +465,21 @@ _EXPERT_DTYPES = (
 # cost units of the mean, so its moves show on mildly skewed routing; heavily
 # skewed steps stay on the owners.
 RING1_SKEW = 0.5
+
+
+def _ring1_routes(num_tokens: int, ranks: int, device) -> torch.Tensor:
+    """Routes on distinct experts where rank 1 selects one expert more than an
+    even share and rank 0 one fewer, so that handing one expert down the ring
+    balances the step (needs `num_tokens * TOP_K + ranks <= NUM_EXPERTS`)."""
+    n = num_tokens * TOP_K
+    local = NUM_EXPERTS // ranks
+    counts = [n // ranks] * ranks
+    counts[0] -= 1
+    counts[1] += 1
+    ids = torch.cat([r * local + torch.arange(c) for r, c in enumerate(counts)])
+    g = torch.Generator().manual_seed(num_tokens + ranks)
+    ids = ids[torch.randperm(n, generator=g)]
+    return ids.view(num_tokens, TOP_K).to(torch.int32).to(device)
 
 
 def _plan(load: np.ndarray, ranks: int, replicas: int | str):
@@ -667,44 +685,40 @@ def test_compact_experts_with_replicas_ignore_padding_rows(
     torch.testing.assert_close(results[0], results[1])
 
 
-def _lds_window_kinds(llir: str) -> list[set[str]]:
-    """Per barrier interval of a compiled kernel's LLVM IR, the kinds of its
-    LDS accesses: "raw" (an integer cast to an LDS pointer) or "triton" (based
-    on Triton's own `@global_smem`)."""
-    import regex as re
+def test_ring1_lds_check_refuses_mixed_barrier_intervals() -> None:
+    """The once-per-kernel ring1 LDS check accepts raw and Triton LDS accesses
+    in separate barrier intervals and refuses them in one, or a shared size
+    below the assignment's words."""
+    from vllm.models.muse_spark.amd.ops import compact_moe as cm
 
-    body = llir[llir.index("define ") :]
-    origin: dict[str, str] = {}
-    for m in re.finditer(
-        r"(%[\w.]+) = (?:getelementptr[^\n]*?ptr addrspace\(3\) (@global_smem|%[\w.]+)"
-        r"|inttoptr [^\n]*to ptr addrspace\(3\))",
-        body,
-    ):
-        v, base = m.group(1), m.group(2)
-        if base is None:
-            origin[v] = "raw"
-        else:
-            origin[v] = "triton" if base == "@global_smem" else origin.get(base, "?")
-    kinds = []
-    for seg in re.split(r"call void @llvm\.amdgcn\.s\.barrier\(\)", body):
-        found = set()
-        for m in re.finditer(
-            r"(?:load [^\n]*?|store [^\n]*?|atomicrmw \w+ |cmpxchg )"
-            r"ptr addrspace\(3\) (inttoptr \(|%[\w.]+|@global_smem)",
-            seg,
-        ):
-            o = m.group(1)
-            if o.startswith("inttoptr"):
-                found.add("raw")
-            else:
-                found.add("triton" if o == "@global_smem" else origin.get(o, "?"))
-        kinds.append(found)
-    return kinds
+    raw = "store i32 %v, ptr addrspace(3) inttoptr (i64 4 to ptr addrspace(3))\n"
+    tri = (
+        "%p = getelementptr i8, ptr addrspace(3) @global_smem, i32 8\n"
+        "store i32 %w, ptr addrspace(3) %p\n"
+    )
+    barrier = "call void @llvm.amdgcn.s.barrier()\n"
+
+    def kernel(body: str, shared: int = 4096) -> SimpleNamespace:
+        return SimpleNamespace(
+            metadata=SimpleNamespace(shared=shared),
+            asm={"llir": "define void @k() {\n" + body + "}\n"},
+        )
+
+    assert cm.lds_window_kinds(kernel(tri + barrier + raw).asm["llir"]) == [
+        {"triton"},
+        {"raw"},
+    ]
+    cm._check_ring1_lds(kernel(tri + barrier + raw), 16)
+    with pytest.raises(RuntimeError, match="mixes"):
+        cm._check_ring1_lds(kernel(tri + raw), 16)
+    with pytest.raises(RuntimeError, match="shared size"):
+        cm._check_ring1_lds(kernel(raw, shared=32), 16)
 
 
 @pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
 @pytest.mark.parametrize("ranks", [2, 4, 8])
-@pytest.mark.parametrize("num_tokens", [1, 24, COMPACT_MAX_TOKENS])
+# One call size per power-of-two route bucket of the routing kernel.
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5, 9, 17, 33, 65, 129, 257])
 @pytest.mark.parametrize("padded", [False, True])
 @torch.inference_mode()
 def test_ring1_assignment_lds_stays_apart_from_tritons(
@@ -746,7 +760,7 @@ def test_ring1_assignment_lds_stays_apart_from_tritons(
     (kernel,) = compiled
     words = NUM_EXPERTS + 2 * ranks + local + 5
     assert kernel.metadata.shared >= 4 * words
-    kinds = _lds_window_kinds(kernel.asm["llir"])
+    kinds = cm.lds_window_kinds(kernel.asm["llir"])
     assert any("raw" in k for k in kinds)
     assert all(k == {"raw"} for k in kinds if "raw" in k), kinds
 
@@ -794,9 +808,12 @@ def test_decode_moe_with_replicas_matches_the_owners(
     # The compact experts take every call here; the stage kernels are unused.
     kernels = decode_moe.StageKernels("", {}, 32)
     x = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
-    topk_ids = _skewed_routes(
-        num_tokens, load, True, device, RING1_SKEW if ring1 else 3.0
-    )
+    if ring1 and num_tokens * TOP_K + ranks <= NUM_EXPERTS:
+        topk_ids = _ring1_routes(num_tokens, ranks, device)
+    else:
+        topk_ids = _skewed_routes(
+            num_tokens, load, True, device, RING1_SKEW if ring1 else 3.0
+        )
     topk_weights = torch.softmax(torch.randn(num_tokens, TOP_K, device=device), -1)
     owners = torch.zeros(num_tokens, HIDDEN, dtype=torch.float32, device=device)
     with_replicas = torch.zeros_like(owners)
@@ -822,6 +839,12 @@ def test_decode_moe_with_replicas_matches_the_owners(
     assert torch.isfinite(with_replicas).all()
     rel = (with_replicas - owners).norm() / owners.norm().clamp_min(1e-30)
     assert rel < REPLICA_SUM_REL_L2, f"relative L2 {rel:.2e}"
+
+
+def _hot(x: T | None) -> T:
+    """A prefill-split field, which only the hot placement builds."""
+    assert x is not None
+    return x
 
 
 def _prefill_split_tokens() -> list[int]:
@@ -856,11 +879,11 @@ def test_prefill_replica_split_computes_every_route_once(
         for r in range(ranks)
     ]
     topk_ids = _skewed_routes(num_tokens, load, routing == "skewed", device)
-    split = [split_routes(layer.split, topk_ids) for layer in layers]
+    split = [split_routes(_hot(layer.split), topk_ids) for layer in layers]
     for other in split[1:]:
         assert torch.equal(other, split[0])
     phys = split[0].long()
-    held = torch.stack([layer.mask[phys] for layer in layers])
+    held = torch.stack([_hot(layer.mask)[phys] for layer in layers])
     assert bool((held.sum(0) == 1).all()), "a route has no holder or several"
     # The logical expert of every physical id (-1: unused slot).
     logical = torch.full(
@@ -969,10 +992,10 @@ def test_prefill_replica_split_matches_the_owners(
         split = decode_moe.prequant_split_replicas(
             layer, num_tokens, TOP_K, own[0], HIDDEN, mask
         )
-        ids = topk_ids if split is None else split_routes(split.split, topk_ids)
+        ids = topk_ids if split is None else split_routes(_hot(split.split), topk_ids)
         with_split += rank_output(own, mask, ids, split)
         if split is not None:
-            moved += int((split.local_index[ids.long()] >= local).sum())
+            moved += int((_hot(split.local_index)[ids.long()] >= local).sum())
     # Not vacuous: the routing is skewed toward the replicated experts.
     assert (moved > 0) == (stages == "native")
     assert torch.isfinite(with_split).all()
@@ -1074,6 +1097,11 @@ def test_expert_replica_plan_ring1(monokernel: bool) -> None:
     plan = er.ExpertReplicaPlan.from_vllm_config(config)
     assert plan is not None and plan.ring1 and plan.profile is None
     assert plan.replicas == 8
+    # 4 experts a rank: fewer than one warp of ring1 candidates.
+    config.parallel_config.tensor_parallel_size = 8
+    config.model_config.hf_text_config.num_local_experts = 32
+    with pytest.raises(ValueError, match="power-of-two count"):
+        er.ExpertReplicaPlan.from_vllm_config(config)
     entries = er.plan_ring1(32, 4)
     assert [e for e, _, _ in entries] == list(range(32))
     for e, c, s in entries:
@@ -1087,6 +1115,7 @@ def test_expert_replica_plan_ring1(monokernel: bool) -> None:
         (2, (6, 32), {"tensor_parallel_size": 16}, "2 to 8"),
         (2, (6, 32), {"monokernel": True}, "monokernel"),
         (2, (6, 32), {"use_ubatching": True}, "micro-batching"),
+        (2, (6, 32), {"data_parallel_size": 2}, "data_parallel_size 1"),
         (2, (5, 32), {}, "has shape"),
         (2, -1, {}, "non-negative"),
         (2, 0, {}, "selects no expert"),
@@ -1124,6 +1153,11 @@ def test_expert_replica_plan_rejects(
             {"num_replicas": 2, "load_profile": "p.npy"},
             {"enable_expert_parallel": False},
             "needs enable_expert_parallel",
+        ),
+        (
+            {"placement": "ring1"},
+            {"expert_placement_strategy": "round_robin"},
+            "linear expert placement",
         ),
         (
             {"num_replicas": 2, "load_profile": "p.npy"},

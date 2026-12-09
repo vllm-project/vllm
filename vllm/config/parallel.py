@@ -284,13 +284,13 @@ class ExpertReplicaConfig:
     - "ring1": every expert of the next rank (rank r copies rank r + 1's, the
       last rank rank 0's), without a profile. The copies are as large as the
       rank's own experts, so this trades the most KV cache for the widest
-      choice of moves."""
+      choice of moves. Unlike "hot", it can be combined with the monokernel."""
 
     num_replicas: int = Field(default=0, ge=0)
     """Copies of other ranks' experts each expert-parallel rank holds per MoE
     layer with the "hot" placement (per rank, unlike EPLB's global
-    `num_redundant_experts`); 0 (default) disables replicas. Each copy is
-    allocated after the weights, so it comes out of the KV cache."""
+    `num_redundant_experts`); with "hot", 0 (default) disables replicas. Each
+    copy is allocated after the weights, so it comes out of the KV cache."""
 
     load_profile: str | None = None
     """Path of a `.npy` float array `[num_hidden_layers, num_experts]` of
@@ -388,7 +388,7 @@ class ParallelConfig:
     expert_replica_config: ExpertReplicaConfig = Field(
         default_factory=ExpertReplicaConfig
     )
-    """Hot-expert replica configuration (expert parallelism without EPLB)."""
+    """Expert replica configuration (expert parallelism without EPLB)."""
     expert_placement_strategy: ExpertPlacementStrategy = "linear"
     """The expert placement strategy for MoE layers:
 
@@ -871,6 +871,11 @@ class ParallelConfig:
                 raise ValueError("expert_replica_config needs enable_expert_parallel.")
             if self.enable_eplb:
                 raise ValueError("expert_replica_config cannot be combined with EPLB.")
+            if self.expert_placement_strategy != "linear":
+                raise ValueError(
+                    "expert_replica_config needs the linear expert placement, got "
+                    f"expert_placement_strategy={self.expert_placement_strategy!r}."
+                )
             if replicas.placement == "hot" and not replicas.load_profile:
                 raise ValueError(
                     "expert_replica_config.num_replicas needs a load_profile."

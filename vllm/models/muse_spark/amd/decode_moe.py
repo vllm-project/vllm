@@ -471,6 +471,7 @@ def prequant_routes_experts(
         # The stages are picked for the own experts' count (above).
         weights = replicas.storages
         expert_mask, local_index = replicas.mask, replicas.local_index
+        assert expert_mask is not None and local_index is not None
     routes = _native_routes_experts(
         a1,
         topk_ids,

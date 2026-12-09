@@ -18,9 +18,9 @@ views of its first rows, the copies its last `R` rows in slot order.
   (`ops/compact_moe.py`) the routing kernel computes from the step's routes,
   identically in every program of every rank, which replicated experts move to
   their copy. With "ring1", ranks hand their highest-indexed used experts to
-  the rank below when that brings every rank within a few experts' cost of
-  the mean (`ops/compact_moe._ring1_assignment`); otherwise the step stays on
-  the owners.
+  the rank below when that brings every rank within two experts' cost of the
+  mean (`ops/compact_moe._ring1_assignment`); otherwise the step stays on the
+  owners.
 * Prefill (hot placement): on token-sharded steps of at least
   `PREFILL_SPLIT_MIN_TOKENS` tokens that take the pre-quantized native-routes
   experts, an expert's cost follows its route count, and each replicated
@@ -32,6 +32,7 @@ the owners. The owners' placement stays linear, so weight loading and every
 other expert path are unchanged.
 """
 
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -40,7 +41,12 @@ import torch
 
 from vllm.logger import init_logger
 
-from .ops.compact_moe import REPLICA_MAX_RANKS, ReplicaTable, replica_table
+from .ops.compact_moe import (
+    REPLICA_MAX_RANKS,
+    ReplicaTable,
+    replica_table,
+    ring1_supports,
+)
 from .ops.prefill_replicas import SplitTable, split_table
 
 if TYPE_CHECKING:
@@ -74,17 +80,28 @@ class ExpertReplicaPlan:
         if not config.enabled:
             return None
         parallel = vllm_config.parallel_config
-        world = parallel.tensor_parallel_size * parallel.data_parallel_size
+        if parallel.data_parallel_size != 1:
+            # Every rank's assignment must see the same routes: tensor-parallel
+            # ranks of one data-parallel group.
+            raise ValueError(
+                "Muse Spark expert replicas need data_parallel_size 1, got "
+                f"{parallel.data_parallel_size}."
+            )
+        world = parallel.tensor_parallel_size
         if not 2 <= world <= REPLICA_MAX_RANKS:
             raise ValueError(
                 f"Muse Spark expert replicas need 2 to {REPLICA_MAX_RANKS} "
                 f"expert-parallel ranks, got {world}."
             )
         ring1 = config.placement == "ring1"
+        # Monokernel steps keep the owners; the copies serve the layer-wise
+        # calls of the steps it does not take. "ring1" is the placement a
+        # monokernel EP ring can share; hot replicas beside the monokernel are
+        # not supported.
         if vllm_config.kernel_config.monokernel and not ring1:
             raise ValueError(
-                "Muse Spark hot-expert replicas apply to the layer-wise MoE and "
-                "cannot be combined with --monokernel."
+                "Muse Spark hot-expert replicas cannot be combined with "
+                '--monokernel; use the "ring1" placement.'
             )
         if parallel.use_ubatching:
             # Each layer's copies keep one per-step expert index.
@@ -101,6 +118,11 @@ class ExpertReplicaPlan:
                 f"divide over the {world} expert-parallel ranks."
             )
         if ring1:
+            if not ring1_supports(num_experts, world):
+                raise ValueError(
+                    f'Muse Spark expert replicas "ring1" need a power-of-two count '
+                    f"of 8 to 128 experts per rank, got {num_experts} over {world}."
+                )
             return cls(num_experts // world, None, ring1=True)
         if config.num_replicas > num_experts // world:
             raise ValueError(
@@ -136,12 +158,12 @@ class LayerExpertReplicas:
     # experts' entries).
     table: ReplicaTable
     step_index: torch.Tensor
-    # Prefill: the split's entries, and the `[E + world * R + 1]` 0/1 mask over
-    # physical ids (AITER's EP convention) with the matching `[E + world * R]`
-    # local index (-1: another rank's).
-    split: SplitTable
-    mask: torch.Tensor
-    local_index: torch.Tensor
+    # Prefill (hot placement; None for ring1): the split's entries, and the
+    # `[E + world * R + 1]` 0/1 mask over physical ids (AITER's EP convention)
+    # with the matching `[E + world * R]` local index (-1: another rank's).
+    split: SplitTable | None
+    mask: torch.Tensor | None
+    local_index: torch.Tensor | None
     # The copies are all of rank r + 1's experts in its slot order.
     ring1: bool = False
 
@@ -215,6 +237,11 @@ def layer_replicas(
         assert t.shape[0] == local + replicas and t.is_contiguous()
     step_index = torch.full((num_experts,), -1, dtype=torch.int32)
     step_index[rank * local : (rank + 1) * local] = torch.arange(local)
+    table = layer_table(plan, rank, world, num_experts, replicas, device, ring1)
+    if ring1:
+        return LayerExpertReplicas(
+            storages, table, step_index.to(device), None, None, None, ring1=True
+        )
     mask = torch.zeros(num_experts + world * replicas + 1, dtype=torch.int32)
     mask[rank * local : (rank + 1) * local] = 1
     mask[num_experts + rank * replicas : num_experts + (rank + 1) * replicas] = 1
@@ -223,12 +250,11 @@ def layer_replicas(
     ).to(torch.int32)
     return LayerExpertReplicas(
         storages=storages,
-        table=layer_table(plan, rank, world, num_experts, replicas, device, ring1),
+        table=table,
         step_index=step_index.to(device),
         split=split_table(plan, num_experts, world, replicas, device),
         mask=mask.to(device),
         local_index=local_index.to(device),
-        ring1=ring1,
     )
 
 
@@ -348,8 +374,9 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
     ep = get_ep_group()
     rank, world = ep.rank_in_group, ep.world_size
     replicas = plan_config.replicas
-    nbytes = own_bytes = 0
+    nbytes = 0
     layers = 0
+    start = time.perf_counter()
     allocated = torch.accelerator.memory_allocated()
     for layer in model.model.layers[model.model.start_layer : model.model.end_layer]:
         moe = getattr(layer, "feed_forward", None)
@@ -400,7 +427,6 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
         moe.expert_replicas = layer_replicas(
             plan, rank, world, num_experts, replicas, storages, plan_config.ring1
         )
-        own_bytes += sum(t.nbytes // (local + replicas) * local for t in storages)
         layers += 1
     if layers == 0:
         raise ValueError(
@@ -411,28 +437,31 @@ def attach_expert_replicas(model: "MuseSparkForCausalLM") -> None:
     # The own experts' previous storages must be gone: the copies are the only
     # extra memory.
     grown = torch.accelerator.memory_allocated() - allocated
-    if grown > nbytes + own_bytes / 2 + 2**30:
+    if grown > nbytes + 2**30:
         raise RuntimeError(
             f"Muse Spark expert replicas: the expert storages grew by "
             f"{grown / 2**30:.2f} GiB for {nbytes / 2**30:.2f} GiB of copies; "
             "another tensor still holds the previous expert storages."
         )
     torch.accelerator.empty_cache()
+    seconds = time.perf_counter() - start
     if plan_config.ring1:
         logger.info(
             "Muse Spark expert replicas (ring1): rank %d holds rank %d's experts "
-            "on %d layers (%.2f GiB).",
+            "on %d layers (%.2f GiB, copied in %.1f s).",
             rank,
             (rank + 1) % world,
             layers,
             nbytes / 2**30,
+            seconds,
         )
         return
     logger.info(
-        "Muse Spark expert replicas: %d per rank on %d layers (%.2f GiB); prefill "
-        "steps of >= %d tokens split their routes over them.",
+        "Muse Spark expert replicas: %d per rank on %d layers (%.2f GiB, copied in "
+        "%.1f s); prefill steps of >= %d tokens split their routes over them.",
         replicas,
         layers,
         nbytes / 2**30,
+        seconds,
         PREFILL_SPLIT_MIN_TOKENS,
     )

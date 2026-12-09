@@ -977,7 +977,7 @@ def supports_hc_sp(
 
 @runtime_checkable
 class SupportsExpertReplicas(Protocol):
-    """Support `ParallelConfig.expert_replica_config` (hot-expert replicas)."""
+    """Support `ParallelConfig.expert_replica_config` (expert replicas)."""
 
     supports_expert_replicas: ClassVar[Literal[True]] = True
 
