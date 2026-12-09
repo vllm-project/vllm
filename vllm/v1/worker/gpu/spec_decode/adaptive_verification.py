@@ -483,14 +483,15 @@ class AdaptiveVerificationManager:
         batch_desc: "BatchExecutionDescriptor",
         dp_sync_state: "DPSyncState | None",
         num_tokens: int,
-        has_prefill: bool = False,
+        *,
+        decode_graph_eligible: bool,
     ) -> int:
         """Admit more scheduled drafts within a DP-synced varlen decode graph."""
         batch_budget = self._batch_budget
         if (
             batch_budget is None
             or dp_sync_state is None
-            or has_prefill
+            or not decode_graph_eligible
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_desc.max_query_len is None
             or num_tokens >= batch_desc.num_tokens

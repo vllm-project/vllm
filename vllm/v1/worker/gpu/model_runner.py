@@ -1962,7 +1962,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert batch_req_state is not None
             if self.adaptive_verification is not None and self.pcp_manager is None:
                 num_toks = self.adaptive_verification.refill_draft_budget(
-                    batch_desc, dp_sync_state, num_toks, batch_req_state.has_prefill
+                    batch_desc,
+                    dp_sync_state,
+                    num_toks,
+                    decode_graph_eligible=batch_req_state.decode_graph_eligible,
                 )
                 batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
