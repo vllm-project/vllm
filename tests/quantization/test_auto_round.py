@@ -2138,6 +2138,63 @@ def test_resolve_awq_moe_uses_marlin_when_supported(monkeypatch) -> None:
     assert captured["moe"] is DummyLayer.moe_config
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Marlin MoE backend selection requires CUDA",
+)
+@pytest.mark.parametrize(
+    ("packing_format", "sym", "expected_cls_name"),
+    [
+        ("auto_round:auto_gptq", True, "AutoGPTQMoEMethod"),
+        ("auto_round:auto_awq", False, "AutoAWQMoEMethod"),
+    ],
+)
+def test_inc_wna16_moe_enables_marlin_for_unaligned_intermediate(
+    packing_format: str,
+    sym: bool,
+    expected_cls_name: str,
+    default_vllm_config,
+) -> None:
+    """AutoRound GPTQ/AWQ MoE layers use Marlin tile padding when N % 64 != 0."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import WNA16MoEBackend
+
+    moe_config = make_dummy_moe_config(
+        num_experts=4,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=160,
+        in_dtype=torch.bfloat16,
+    )
+    config = make_config(
+        weight_bits=4,
+        group_size=32,
+        sym=sym,
+        packing_format=packing_format,
+    )
+    expert_map_manager = ExpertMapManager(
+        max_num_batched_tokens=8,
+        top_k=2,
+        global_num_experts=4,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=moe_config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    layer = RoutedExperts(
+        "model.layers.0.mlp.experts",
+        torch.bfloat16,
+        moe_config,
+        quant_config=config,
+        expert_map_manager=expert_map_manager,
+    )
+
+    assert type(layer.quant_method).__name__ == expected_cls_name
+    assert layer.quant_method.wna16_moe_backend == WNA16MoEBackend.MARLIN
+
+
 # ---------------------------------------------------------------------------
 # Tests for get_layer_config step 4 (fused QKV / packed_modules_mapping)
 # ---------------------------------------------------------------------------

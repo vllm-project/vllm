@@ -725,3 +725,204 @@ def test_moe_wna16_experts_follow_the_checkpoint_exclusions(
     method = config.get_quant_method(_routed_experts_layer(), prefix)
 
     assert isinstance(method, UnquantizedFusedMoEMethod) is unquantized
+
+
+def _pack_gptq_int4(q: torch.Tensor) -> torch.Tensor:
+    """Pack uint4 [E, K, N] along K into GPTQ int32 [E, K // 8, N]."""
+    packed = torch.zeros(
+        (q.shape[0], q.shape[1] // 8, q.shape[2]), dtype=torch.int32, device=q.device
+    )
+    for i in range(8):
+        packed |= (q[:, i::8, :] & 0xF) << (4 * i)
+    return packed
+
+
+def _pack_awq_int4(q: torch.Tensor) -> torch.Tensor:
+    """Pack uint4 [E, K, N] along N using AWQ nibble order [0, 2, 4, 6, 1, 3, 5, 7]."""
+    awq_order = [0, 2, 4, 6, 1, 3, 5, 7]
+    reordered = q.reshape(*q.shape[:-1], q.shape[-1] // 8, 8)[..., awq_order]
+    packed = torch.zeros(reordered.shape[:-1], dtype=torch.int32, device=q.device)
+    for i in range(8):
+        packed |= (reordered[..., i] & 0xF) << (4 * i)
+    return packed
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Marlin MoE kernels require CUDA",
+)
+@pytest.mark.parametrize(
+    ("quant_method", "hidden_size", "intermediate_size", "group_size"),
+    [
+        # hidden_size > group_size >= intermediate_size: w13 must permute scales
+        # using K=hidden_size (scale_perm), not intermediate_size (scale_perm_single).
+        ("gptq", 256, 128, 128),
+        # Tile-padded AWQ where intermediate_size <= group_size < padded_N:
+        # both w13 and padded w2 cross the group_size threshold.
+        ("awq", 256, 32, 32),
+        # Tile-padded GPTQ with non-multiple-of-64 intermediate_size.
+        ("gptq", 256, 160, 32),
+    ],
+)
+def test_moe_marlin_scale_permutation_matches_reference(
+    quant_method,
+    hidden_size,
+    intermediate_size,
+    group_size,
+    workspace_init,
+    default_vllm_config,
+):
+    """Marlin MoE scale permutation must use each projection's actual K and padded N."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQMoEMethod
+    from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQMoEMethod
+
+    torch.manual_seed(0)
+    num_experts, topk, num_tokens = 2, 2, 4
+    dtype = torch.float16
+    device = torch.device("cuda")
+
+    if quant_method == "gptq":
+        quant_config = AutoGPTQConfig(
+            weight_bits=4,
+            group_size=group_size,
+            desc_act=False,
+            is_sym=True,
+            lm_head_quantized=False,
+            dynamic={},
+            full_config={
+                "quant_method": "gptq",
+                "bits": 4,
+                "group_size": group_size,
+                "desc_act": False,
+                "sym": True,
+            },
+        )
+        expected_method_cls = AutoGPTQMoEMethod
+    else:
+        quant_config = AutoAWQConfig(
+            weight_bits=4,
+            group_size=group_size,
+            zero_point=True,
+            lm_head_quantized=False,
+        )
+        expected_method_cls = AutoAWQMoEMethod
+
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        in_dtype=dtype,
+    )
+    moe_config.moe_backend = "marlin"
+    expert_map_manager = ExpertMapManager(
+        max_num_batched_tokens=num_tokens,
+        top_k=topk,
+        global_num_experts=num_experts,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=moe_config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    layer = RoutedExperts(
+        "model.layers.0.mlp.experts",
+        dtype,
+        moe_config,
+        quant_config=quant_config,
+        expert_map_manager=expert_map_manager,
+    ).to(device)
+    assert isinstance(layer.quant_method, expected_method_cls)
+    assert layer.quant_method.wna16_moe_backend == WNA16MoEBackend.MARLIN
+
+    q13 = torch.randint(
+        0, 16, (num_experts, hidden_size, 2 * intermediate_size), dtype=torch.int32
+    )
+    s13 = (
+        torch.rand(
+            num_experts,
+            hidden_size // group_size,
+            2 * intermediate_size,
+            dtype=torch.float32,
+        )
+        * 0.1
+        + 0.02
+    ).to(dtype)
+    q2 = torch.randint(
+        0, 16, (num_experts, intermediate_size, hidden_size), dtype=torch.int32
+    )
+    s2 = (
+        torch.rand(
+            num_experts,
+            intermediate_size // group_size,
+            hidden_size,
+            dtype=torch.float32,
+        )
+        * 0.1
+        + 0.02
+    ).to(dtype)
+
+    if quant_method == "gptq":
+        zp13 = torch.full(
+            (num_experts, hidden_size // group_size, 2 * intermediate_size), 8.0
+        )
+        zp2 = torch.full(
+            (num_experts, intermediate_size // group_size, hidden_size), 8.0
+        )
+        layer.w13_qweight.data.copy_(_pack_gptq_int4(q13).to(device))
+        layer.w2_qweight.data.copy_(_pack_gptq_int4(q2).to(device))
+    else:
+        zp13 = torch.randint(
+            4,
+            12,
+            (num_experts, hidden_size // group_size, 2 * intermediate_size),
+            dtype=torch.int32,
+        )
+        zp2 = torch.randint(
+            4,
+            12,
+            (num_experts, intermediate_size // group_size, hidden_size),
+            dtype=torch.int32,
+        )
+        layer.w13_qweight.data.copy_(_pack_awq_int4(q13).to(device))
+        layer.w2_qweight.data.copy_(_pack_awq_int4(q2).to(device))
+        layer.w13_qzeros.data.copy_(_pack_awq_int4(zp13).to(device))
+        layer.w2_qzeros.data.copy_(_pack_awq_int4(zp2).to(device))
+
+    layer.w13_scales.data.copy_(s13.to(device))
+    layer.w2_scales.data.copy_(s2.to(device))
+    layer.quant_method.process_weights_after_loading(layer)
+
+    x = (torch.randn(num_tokens, hidden_size, dtype=torch.float32) * 0.25).to(
+        dtype=dtype, device=device
+    )
+    topk_ids = torch.tensor(
+        [[0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.int32, device=device
+    )
+    topk_weights = torch.full(
+        (num_tokens, topk), 0.5, dtype=torch.float32, device=device
+    )
+
+    out = layer.quant_method.apply(layer, x, topk_weights, topk_ids, None, None)
+
+    w13_ref = (q13.float() - zp13.float().repeat_interleave(group_size, dim=1)) * (
+        s13.float().repeat_interleave(group_size, dim=1)
+    )
+    w2_ref = (q2.float() - zp2.float().repeat_interleave(group_size, dim=1)) * (
+        s2.float().repeat_interleave(group_size, dim=1)
+    )
+    ref = torch.zeros(num_tokens, hidden_size, dtype=torch.float32)
+    x_cpu = x.cpu().float()
+    ids_cpu = topk_ids.cpu()
+    weights_cpu = topk_weights.cpu()
+    for t in range(num_tokens):
+        for slot in range(topk):
+            expert = int(ids_cpu[t, slot])
+            gate_up = x_cpu[t] @ w13_ref[expert]
+            gate, up = gate_up[:intermediate_size], gate_up[intermediate_size:]
+            hidden = torch.nn.functional.silu(gate) * up
+            ref[t] += weights_cpu[t, slot] * (hidden @ w2_ref[expert])
+
+    torch.testing.assert_close(out.cpu(), ref.to(dtype), rtol=5e-2, atol=5e-2)

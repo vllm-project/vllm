@@ -367,6 +367,7 @@ class INCWNA16MoEScheme:
         } and check_moe_marlin_supports_layer(
             layer,
             group_size,
+            allow_tile_padding=True,
         )
 
         if use_marlin:
@@ -413,6 +414,7 @@ class INCWNA16MoEScheme:
         ) and check_moe_marlin_supports_layer(
             layer,
             group_size,
+            allow_tile_padding=True,
         )
 
         if use_marlin:
