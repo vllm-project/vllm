@@ -74,12 +74,15 @@ not repeat the column names:
 {"token_ids": [123, 456], "activation_scores": [[0.25], [0.75]]}
 ```
 
-Responses without scores omit the field, so existing clients see the same
-response shape as before.
+Scores do not need `return_token_ids`; the example sets it only to show which
+token each row scores. Responses without scores omit the field, so existing
+clients see the same response shape as before.
 
 Streaming responses carry the rows for the tokens in each chunk. Scores are
 hidden by the same rule as `token_ids`, so each row scores a token the response
-covers.
+covers. With a reasoning parser and `include_reasoning=false`, the Python server
+hides `token_ids` for the whole response, so it omits the score rows for answer
+tokens too.
 
 Requests fail for `return_activation_scores` with beam search, for prompt-only
 completions (`echo=true, max_tokens=0`), on `/v1/chat/completions/batch`, and on

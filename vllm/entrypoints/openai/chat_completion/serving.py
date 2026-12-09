@@ -758,9 +758,9 @@ class OpenAIServingChat(GenerateBaseServing):
                         logprobs = None
 
                     if delta_message is None:
-                        # NOTE: If return_token_ids or logprobs are enabled, we
-                        # still need to send a chunk even if delta_message is None
-                        # to ensure all tokens are included in the response
+                        # The parser may hold this token's text back, yet its
+                        # token ids, logprobs or score rows belong to this step,
+                        # so they still go out in a chunk with an empty delta.
                         if (
                             output.finish_reason is None
                             and logprobs is None
