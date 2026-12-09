@@ -444,7 +444,6 @@ class KimiK3DSAAttention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         reduce_results: bool = True,
-        fused_gemm_comms: bool = False,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream: torch.cuda.Stream | None = None,
     ) -> None:
@@ -524,7 +523,6 @@ class KimiK3DSAAttention(nn.Module):
             self.hidden_size,
             bias=False,
             reduce_results=reduce_results,
-            fused_gemm_comms=fused_gemm_comms,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )

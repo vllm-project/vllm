@@ -355,7 +355,6 @@ class MuseSparkQKVOGateParallelLinear(ColumnParallelLinear):
         *,
         tp_rank: int | None = None,
         tp_size: int | None = None,
-        fused_gemm_comms: bool = False,
     ) -> None:
         self.head_size = head_size
         super().__init__(
@@ -366,7 +365,6 @@ class MuseSparkQKVOGateParallelLinear(ColumnParallelLinear):
             prefix=prefix,
             tp_rank=tp_rank,
             tp_size=tp_size,
-            fused_gemm_comms=fused_gemm_comms,
         )
         assert total_num_heads % self.tp_size == 0
         assert total_num_kv_heads % self.tp_size == 0, (

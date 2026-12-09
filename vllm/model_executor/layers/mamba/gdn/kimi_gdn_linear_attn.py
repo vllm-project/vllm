@@ -187,7 +187,6 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         config: KimiLinearConfig,
         vllm_config: VllmConfig,
         prefix: str = "",
-        fused_gemm_comms: bool = False,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
 
@@ -324,11 +323,6 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.hidden_size,
             bias=False,
             quant_config=self.quant_config,
-            # Under sequence parallel the layer owns the reduce-scatter at
-            # its output: fused through the bound MMRS kernel when it
-            # accepts the forward, explicit otherwise.
-            reduce_results=not fused_gemm_comms,
-            fused_gemm_comms=fused_gemm_comms,
             prefix=f"{prefix}.o_proj",
         )
 
