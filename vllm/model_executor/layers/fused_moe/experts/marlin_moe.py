@@ -153,6 +153,7 @@ def _fused_marlin_moe(
     if up_projection_scale is not None:
         # GEMM1 uses the gate global scale for both SwiGLU halves. Restore
         # the up half before adding the adapter in checkpoint coordinates.
+        assert topk_ids is not None, "up_projection_scale requires routed expert IDs"
         ids = topk_ids.flatten()
         if expert_map is not None:
             ids = expert_map[ids.clamp(0, expert_map.numel() - 1)]

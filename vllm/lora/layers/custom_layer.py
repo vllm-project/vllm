@@ -296,12 +296,20 @@ class MuseSparkQKVOGateWithLoRA(MergedColumnParallelLinearWithLoRA):
 
     @classmethod
     def can_replace_layer(
-        cls, source_layer, lora_config, packed_modules_list, model_config=None
+        cls,
+        source_layer,
+        lora_config,
+        packed_modules_list,
+        model_config=None,
+        decorate: bool = True,
     ) -> bool:
         return (
             type(source_layer).__name__ == "MuseSparkQKVOGateParallelLinear"
-            and issubclass(cls, MergedColumnParallelLinearWithShardedLoRA)
-            == lora_config.fully_sharded_loras
+            and (
+                not decorate
+                or issubclass(cls, MergedColumnParallelLinearWithShardedLoRA)
+                == lora_config.fully_sharded_loras
+            )
         )
 
     def set_lora(
