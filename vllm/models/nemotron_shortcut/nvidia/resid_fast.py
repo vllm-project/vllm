@@ -1467,8 +1467,14 @@ def model_supported(model, vllm_config) -> str | None:
     """None if the fast path applies to this NemotronShortcutTextModel, else
     the reason."""
     from vllm.distributed import get_pp_group
+    from vllm.model_executor.offloader import NoopOffloader, get_offloader
 
     cfg = model.config
+    # CPU weight prefetch wraps each layer's forward() to wait for that layer's
+    # weights and start the next layer's load; the fused backbones (this one
+    # and resid_quant's, which needs it) call the blocks without forward().
+    if not isinstance(get_offloader(), NoopOffloader):
+        return "CPU weight prefetch is active"
     if get_pp_group().world_size != 1:
         return "pipeline parallel"
     if not getattr(cfg, "residual_in_fp32", False):
