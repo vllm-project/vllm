@@ -6,10 +6,7 @@ import torch
 
 from vllm import forward_context
 from vllm.forward_context import ForwardContext
-from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
-
-logger = init_logger(__name__)
 
 _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.
