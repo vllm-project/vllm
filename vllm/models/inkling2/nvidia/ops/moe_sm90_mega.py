@@ -15,7 +15,10 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
-from vllm.utils.deep_gemm import NVFP4Weights
+from vllm.utils.deep_gemm import (
+    NVFP4Weights,
+    transform_nvfp4_weights_for_sm90_mega_moe,
+)
 from vllm.utils.math_utils import cdiv
 
 
@@ -33,19 +36,8 @@ def mega_rank_group() -> GroupCoordinator:
 
 
 class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
-    """MegaMoE experts whose parameters are the `w13` and `w2` NVFP4 weights
-    already in the SM90 kernel layout
-    (`transform_nvfp4_weights_for_sm90_mega_moe`), this rank's contiguous
-    slice of the experts of the launch group (`_group`, the EP group).
-
-    Args:
-        l1: `w13` codes, scales and global scales; rows interleave gate/up.
-        l2: `w2` codes, scales and global scales.
-        top_k: Experts per token.
-        gate_cap: Softcap of the SiTU gate.
-        up_cap: Softcap of the SiTU up projection.
-
-    """
+    """MegaMoE experts over checkpoint NVFP4 `w13` and `w2`, this rank's
+    contiguous slice of the experts of the launch group (`_group`)."""
 
     # `Inkling2MoE` captures the routed experts of each layer visit itself.
     capture_fn = property(lambda self: None, lambda self, fn: None)
@@ -53,14 +45,12 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
     def __init__(
         self,
         vllm_config: VllmConfig,
+        config,
         l1: NVFP4Weights,
         l2: NVFP4Weights,
-        *,
-        top_k: int,
-        gate_cap: float,
-        up_cap: float,
         prefix: str,
     ):
+        l1, l2 = transform_nvfp4_weights_for_sm90_mega_moe(l1, l2)
         self._kernel_layout_weights = {"w13": l1, "w2": l2}
         num_local_experts, gate_up_size, packed_hidden_size = l1[0].shape
         group = self._group()
@@ -69,10 +59,12 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
             num_experts=num_local_experts * group.world_size,
             num_local_experts=num_local_experts,
             experts_start_idx=num_local_experts * group.rank_in_group,
-            top_k=top_k,
+            top_k=config.num_experts_per_tok,
             hidden_size=2 * packed_hidden_size,
             intermediate_size=gate_up_size // 2,
-            activation=MegaMoEActivation("situ", alpha=gate_cap, beta=up_cap),
+            activation=MegaMoEActivation(
+                "situ", alpha=config.mlp_gate_softcap, beta=config.mlp_up_softcap
+            ),
             weight_format=MEGA_MOE_NVFP4_SM90,
             prefix=prefix,
         )
@@ -95,3 +87,7 @@ class Inkling2LocalMegaMoEExperts(Inkling2MegaMoEExperts):
     def _mean_num_tokens(self, num_tokens: int) -> int:
         # About 1 / tp of the tokens' slots land on this rank's experts.
         return cdiv(num_tokens, get_tensor_model_parallel_world_size())
+
+    def get_block_m(self, num_tokens: int) -> int:
+        # `forward` picks BLOCK_M from `_mean_num_tokens` on SM90.
+        return super().get_block_m(self._mean_num_tokens(num_tokens))

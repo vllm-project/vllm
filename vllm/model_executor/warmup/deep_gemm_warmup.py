@@ -181,16 +181,6 @@ def _mega_moe_uses_mega_gate(module: torch.nn.Module) -> "TypeGuard[DeepseekV4Mo
     return dsv4 is not None and isinstance(module, dsv4.DeepseekV4MoE)
 
 
-def _is_inkling2_moe(module: torch.nn.Module) -> "TypeGuard[Inkling2MoE]":
-    inkling2 = sys.modules.get("vllm.models.inkling2.nvidia.moe")
-    return inkling2 is not None and isinstance(module, inkling2.Inkling2MoE)
-
-
-def _mega_moe_experts(module: "MegaMoEModule"):
-    # Inkling2 builds its MegaMoE experts after weight loading.
-    return module.experts.mega if _is_inkling2_moe(module) else module.experts
-
-
 def _mega_moe_may_use_deep_gemm(
     module: torch.nn.Module,
 ) -> "TypeGuard[MegaMoEModule]":
@@ -199,15 +189,15 @@ def _mega_moe_may_use_deep_gemm(
     qwen4_exp = sys.modules.get("vllm.models.qwen4_exp.nvidia.mega_moe")
     if qwen4_exp is not None and isinstance(module, qwen4_exp.Qwen4ExpMegaMoeBlock):
         return True
-    if _is_inkling2_moe(module):
-        return getattr(module.experts, "mega", None) is not None
     kimi = sys.modules.get("vllm.models.kimi_k3.nvidia.model")
     minimax = sys.modules.get("vllm.models.minimax_m3.nvidia.model")
     glm = sys.modules.get("vllm.models.glm5next.common.model")
+    inkling2 = sys.modules.get("vllm.models.inkling2.nvidia.moe")
     return (
         (kimi is not None and isinstance(module, kimi.KimiMoE))
         or (minimax is not None and isinstance(module, minimax.MiniMaxM3MoE))
         or (glm is not None and isinstance(module, glm.Glm5NextMoE))
+        or (inkling2 is not None and isinstance(module, inkling2.Inkling2MoE))
     ) and module.use_mega_moe
 
 
@@ -524,7 +514,8 @@ FP8_FP4_MEGA_MOE_WARMUP_CACHE: set[tuple] = set()
 
 
 def _get_fp8_fp4_mega_moe_warmup_key(module: "MegaMoEModule") -> tuple:
-    gate, experts = module.gate, _mega_moe_experts(module)
+    gate = module.gate
+    experts = getattr(module.experts, "mega", None) or module.experts
     return (
         gate.output_size,
         getattr(gate, "tid2eid", None) is not None,
@@ -543,7 +534,7 @@ def _get_fp8_fp4_mega_moe_m_values(
     """Get the M values that reach every MegaMoE kernel and, where used,
     bf16_mega_gate config."""
     dg = _import_deep_gemm()
-    gate, experts = module.gate, _mega_moe_experts(module)
+    gate, experts = module.gate, getattr(module.experts, "mega", None) or module.experts
     uses_mega_gate = _mega_moe_uses_mega_gate(module) and module.use_mega_gate
     if module.use_sequence_parallel:
         max_tokens = cdiv(max_tokens, module.tp_size)
@@ -561,10 +552,9 @@ def _get_fp8_fp4_mega_moe_m_values(
         # Keep the largest M: DeepSeek-V4 only calls bf16_mega_gate above a
         # small token threshold, and a config's largest M is always above it.
         m_values[key] = num_tokens
-        # One NVFP4 BLOCK_M spans a small-M and a large-M kernel, switched inside
-        # DeepGEMM: SM100 decode-shaped and bulk, SM90 3 and 2 math warpgroups.
-        fmt = experts.weight_format
-        if fmt.uses_nvfp4_api or fmt.name == "nvfp4_sm90":
+        # One NVFP4 BLOCK_M spans two kernels: decode-shaped launches at small
+        # M and bulk launches at large M. DeepGEMM does not expose the switch.
+        if experts.weight_format.uses_nvfp4_api:
             m_values.setdefault(("smallest", *key), num_tokens)
     return sorted(set(m_values.values()))
 
@@ -581,7 +571,8 @@ def _deepgemm_fp8_fp4_mega_moe_warmup(
     m_values = _get_fp8_fp4_mega_moe_m_values(module, max_tokens)
     max_m = m_values[-1]  # sorted
 
-    device = _mega_moe_experts(module).get_symm_buffer().x.device
+    experts = getattr(module.experts, "mega", None) or module.experts
+    device = experts.get_symm_buffer().x.device
     input_ids = torch.zeros(max_m, device=device, dtype=torch.int64)
     hidden_states = torch.zeros(
         (max_m, module.gate.input_size), device=device, dtype=torch.bfloat16

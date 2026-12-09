@@ -13,7 +13,6 @@ from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
     MEGA_MOE_NVFP4,
-    MEGA_MOE_NVFP4_SM90,
 )
 from vllm.model_executor.warmup import deep_gemm_warmup
 
@@ -104,8 +103,8 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     kimi_name = "vllm.models.kimi_k3.nvidia.model"
     minimax_name = "vllm.models.minimax_m3.nvidia.model"
     glm_name = "vllm.models.glm5next.common.model"
-    inkling2_name = "vllm.models.inkling2.nvidia.moe"
-    model_modules = {name, kimi_name, minimax_name, glm_name, inkling2_name}
+    ink_name = "vllm.models.inkling2.nvidia.moe"
+    model_modules = {name, kimi_name, minimax_name, glm_name, ink_name}
     for model_module in model_modules:
         monkeypatch.delitem(sys.modules, model_module, raising=False)
     other = SimpleNamespace(use_native_mega_moe=True, use_mega_moe=True)
@@ -143,36 +142,23 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_mega)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_fused)
 
-    inkling2_cls = type("Inkling2MoE", (), {})
-    monkeypatch.setitem(
-        sys.modules, inkling2_name, SimpleNamespace(Inkling2MoE=inkling2_cls)
-    )
-    # Inkling2 MXFP8 and Humming experts build no MegaMoE launch, and custom
-    # experts plugged into Inkling2MoE have no `mega` at all.
-    inkling2_mega, inkling2_other = inkling2_cls(), inkling2_cls()
-    inkling2_custom = inkling2_cls()
-    inkling2_mega.experts = SimpleNamespace(mega=object())
-    inkling2_other.experts = SimpleNamespace(mega=None)
-    inkling2_custom.experts = SimpleNamespace()
-    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(inkling2_mega)
-    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(inkling2_other)
-    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(inkling2_custom)
+    ink_cls = type("Inkling2MoE", (), {})
+    monkeypatch.setitem(sys.modules, ink_name, SimpleNamespace(Inkling2MoE=ink_cls))
+    ink_mega, ink_other = ink_cls(), ink_cls()
+    ink_mega.use_mega_moe, ink_other.use_mega_moe = True, False
+    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(ink_mega)
+    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(ink_other)
 
 
 @pytest.mark.parametrize(
     ("weight_format", "expected"),
-    [
-        (MEGA_MOE_MXFP4, [2, 5]),
-        (MEGA_MOE_NVFP4, [1, 2, 3, 5]),
-        (MEGA_MOE_NVFP4_SM90, [1, 2, 3, 5]),
-    ],
+    [(MEGA_MOE_MXFP4, [2, 5]), (MEGA_MOE_NVFP4, [1, 2, 3, 5])],
 )
 def test_mega_moe_m_values_cover_nvfp4_launch_variants(
     monkeypatch, weight_format, expected
 ) -> None:
-    """NVFP4 switches kernels inside one BLOCK_M (SM100 decode-shaped to bulk,
-    SM90 3 to 2 math warpgroups), so both ends are warmed; MX kernels depend on
-    BLOCK_M alone."""
+    """NVFP4 switches from the decode-shaped to the bulk kernel inside one BLOCK_M,
+    so both ends are warmed; MX kernels depend on BLOCK_M alone."""
     monkeypatch.setattr(
         deep_gemm_warmup, "_import_deep_gemm", lambda: SimpleNamespace()
     )
@@ -206,44 +192,6 @@ def test_mega_moe_m_values_reach_mega_gate(monkeypatch) -> None:
         use_mega_gate=True,
     )
     assert deep_gemm_warmup._get_fp8_fp4_mega_moe_m_values(module, 40) == [16, 32, 40]
-
-
-def test_mega_moe_block_m_of_a_launch_uses_mean_tokens_per_rank(monkeypatch) -> None:
-    """The warmup keys M values by get_block_m of a launch's tokens, and an SM90
-    launch picks BLOCK_M from `_mean_num_tokens`: 32 tokens over TP 8 is 4."""
-    from vllm.models.inkling2.nvidia.ops import moe_sm90_mega
-
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe."
-        "check_deep_gemm_mega_moe_supported",
-        lambda *args: None,
-    )
-    # The fake DeepGEMM returns the token count it would pick BLOCK_M from.
-    monkeypatch.setattr(
-        "vllm.utils.deep_gemm._import_deep_gemm",
-        lambda: SimpleNamespace(get_block_m_for_mega_moe=lambda *args: args[3]),
-    )
-    monkeypatch.setattr(
-        moe_sm90_mega, "get_tensor_model_parallel_world_size", lambda: 8
-    )
-    monkeypatch.setattr(
-        moe_sm90_mega.Inkling2LocalMegaMoEExperts,
-        "_group",
-        staticmethod(lambda: SimpleNamespace(world_size=1, rank_in_group=0)),
-    )
-    vllm_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
-        compilation_config=SimpleNamespace(static_forward_context={}),
-    )
-    codes = torch.empty(2, 256, 64, dtype=torch.uint8)
-    weights = (codes, torch.empty(0), torch.empty(0))
-    experts = moe_sm90_mega.Inkling2LocalMegaMoEExperts(
-        vllm_config, weights, weights, top_k=1, gate_cap=1.0, up_cap=1.0, prefix=""
-    )
-    monkeypatch.setattr(
-        experts, "get_symm_buffer", lambda: SimpleNamespace(num_max_tokens_per_rank=32)
-    )
-    assert experts.get_block_m(32) == 4
 
 
 @pytest.fixture

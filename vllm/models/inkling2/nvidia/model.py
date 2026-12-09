@@ -211,10 +211,7 @@ class Inkling2DecoderLayer(nn.Module):
             else "nvfp4"
         )
         self.mlp = Inkling2MoE(
-            config,
-            expert_format,
-            config.layer_visit_ids(layer_id),
-            prefix=f"{prefix}.mlp",
+            config, expert_format, config.layer_visit_ids(layer_id), f"{prefix}.mlp"
         )
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(

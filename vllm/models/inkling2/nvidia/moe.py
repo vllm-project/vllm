@@ -28,7 +28,6 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import transform_nvfp4_weights_for_sm90_mega_moe
 
 from .ops import use_sm100_kernels
 from .ops.activation import swiglu_quantize
@@ -106,7 +105,6 @@ class Inkling2Experts(nn.Module):
 
     def __init__(self, config, quant_format: QuantFormat, prefix: str = "") -> None:
         super().__init__()
-        self.prefix = prefix
         vllm_config = get_current_vllm_config_or_none()
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
         self.dp_ep = (
@@ -177,7 +175,9 @@ class Inkling2Experts(nn.Module):
                 mega_cls = Inkling2LocalMegaMoEExperts
                 # Collective: every rank builds the same layers.
                 mega_rank_group()
-            self.make_mega = functools.partial(mega_cls, vllm_config)
+            self.make_mega = functools.partial(
+                mega_cls, vllm_config, config, prefix=f"{prefix}.mega"
+            )
         self.mega: Inkling2MegaMoEExperts | None = None
         self.token_rows: torch.Tensor | None = None
         self.register_buffer(
@@ -263,21 +263,11 @@ class Inkling2Experts(nn.Module):
                 global_scale,
             )
         if self.make_mega is not None:
-            l1, l2 = transform_nvfp4_weights_for_sm90_mega_moe(
-                weights["w13"], weights["w2"]
-            )
-            self.mega = self.make_mega(
-                l1,
-                l2,
-                top_k=self.topk,
-                gate_cap=self.gate_cap,
-                up_cap=self.up_cap,
-                prefix=f"{self.prefix}.mega",
-            )
+            self.mega = self.make_mega(weights["w13"], weights["w2"])
             if not self.dp_ep and self.ep_size > 1:
                 # The launch writes 0 to the rows of tokens with no local expert.
                 self.token_rows = torch.arange(
-                    self.mega.max_num_tokens, dtype=torch.int32, device=l1[0].device
+                    self.mega.max_num_tokens, dtype=torch.int32, device=self.ones.device
                 )
         else:
             self.humming = (
@@ -420,6 +410,10 @@ class Inkling2MoE(nn.Module):
             persistent=False,
         )
 
+    @property
+    def use_mega_moe(self) -> bool:
+        return getattr(self.experts, "mega", None) is not None
+
     def routed_expert_ids(self, x: torch.Tensor) -> torch.Tensor:
         """Each token's top-k expert ids `[T, topk]` over all experts: the
         selection of the routing kernels (`select_experts`, `route`)."""
@@ -437,12 +431,11 @@ class Inkling2MoE(nn.Module):
         lora: ExpertsLoRA | None = None,
         pass_idx: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-        """bf16 [T, H] -> bf16 [T, H], reduced over the expert-parallel group
-        (with expert parallelism over data-parallel ranks, the output of this
-        rank's own tokens; `reduce` and `push` do not apply); without
-        `reduce`, the unreduced `(down, src2dst)` of `Inkling2Experts`, or
-        (with `push`) pushes this rank's partial sums to the token shard
-        owners.
+        """bf16 [T, H] -> bf16 [T, H], reduced over the expert-parallel group;
+        without `reduce`, the unreduced `(down, src2dst)` of
+        `Inkling2Experts`, or (with `push`) pushes this rank's partial sums
+        to the token shard owners. With expert parallelism over data-parallel
+        ranks, `reduce` and `push` do not apply.
         Padding tokens (`is_padding` of the forward context) are routed to
         no expert and come out as 0. `lora` (`Inkling2MoEWithLoRA`) adds
         per-expert LoRA deltas inside the expert GEMMs, before any reduce or
@@ -468,9 +461,8 @@ class Inkling2MoE(nn.Module):
     def _forward_gathered(
         self, x: torch.Tensor, is_padding: torch.Tensor | None
     ) -> torch.Tensor:
-        """Expert parallelism over data-parallel ranks without a MegaMoE
-        launch: each rank runs its experts on every rank's tokens
-        (all-gather) and reduce-scatters the partial sums back."""
+        """Runs this rank's experts on every DP rank's tokens and
+        reduce-scatters the partial sums back."""
         ep_group = get_ep_group()
         dp_metadata = get_forward_context().dp_metadata
         assert dp_metadata is not None, "needs the token counts of every DP rank"
@@ -482,9 +474,7 @@ class Inkling2MoE(nn.Module):
                 [x, is_padding.view(torch.uint8)], 0, sizes
             )
             is_padding = is_padding.view(torch.bool)
-        result = self._forward(gathered, is_padding, reduce=False)
-        down, src2dst = cast(tuple[torch.Tensor, torch.Tensor], result)
-        out = combine(down, src2dst, self.experts.topk, x.dtype)
+        out = cast(torch.Tensor, self._forward(gathered, is_padding))
         return ep_group.reduce_scatterv(out, 0, sizes)
 
     def _forward(

@@ -635,15 +635,8 @@ NVFP4Weights = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def transform_nvfp4_weights_for_sm90_mega_moe(
     l1: NVFP4Weights, l2: NVFP4Weights
 ) -> tuple[NVFP4Weights, NVFP4Weights]:
-    """Lay out checkpoint NVFP4 experts for SM90 MegaMoE.
-
-    Each projection is `(codes [E, N, K / 2], E4M3 scales [E, N, K / 16],
-    FP32 global scales [E])`; L1 rows alternate gate and up.
-
-    Raises:
-        ValueError: If a shape is unsupported or a scale is negative or NaN.
-
-    """
+    """Lay out NVFP4 `(codes, E4M3 scales, FP32 global scales)` experts for
+    SM90 MegaMoE; L1 rows alternate gate and up."""
     _lazy_init()
     if _transform_nvfp4_weights_for_sm90_mega_moe_impl is None:
         return _missing()
