@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Activation monitors with speculators that read aux hidden states."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 from transformers import Qwen3Config
@@ -60,11 +58,6 @@ def _speculative_config(
     """A real speculative config over a tiny Qwen3 target, built offline.
     The DFlash and EAGLE-3 drafters both read aux layers 1 and 3. `draft_kind`
     is the kind of draft checkpoint, by default the method's."""
-    target_path = tmp_path / "target"
-    if not target_path.exists():
-        Qwen3Config(architectures=["Qwen3ForCausalLM"], **_TINY_QWEN3).save_pretrained(
-            target_path
-        )
     draft_kind = draft_kind or method
     if draft_kind == "dflash":
         draft = Qwen3Config(architectures=[dflash_architecture], **_TINY_QWEN3)
@@ -86,10 +79,20 @@ def _speculative_config(
     return SpeculativeConfig(
         method=method,
         num_speculative_tokens=kwargs.pop("num_speculative_tokens", 3),
-        target_model_config=ModelConfig(str(target_path), skip_tokenizer_init=True),
+        target_model_config=_target_model_config(tmp_path),
         target_parallel_config=ParallelConfig(),
         **kwargs,
     )
+
+
+def _target_model_config(tmp_path):
+    """The config of a tiny Qwen3 target, built offline."""
+    target_path = tmp_path / "target"
+    if not target_path.exists():
+        Qwen3Config(architectures=["Qwen3ForCausalLM"], **_TINY_QWEN3).save_pretrained(
+            target_path
+        )
+    return ModelConfig(str(target_path), skip_tokenizer_init=True)
 
 
 class _CustomEagle3SpeculatorConfig(Eagle3SpeculatorConfig):
@@ -176,11 +179,11 @@ def test_monitor_rejects_unsupported_speculation(
         config.verify_with_speculative_config(spec_config)
 
 
-def _target_model(spec_config):
+def _target_model(model_config):
     """The tiny Qwen3 target, with random weights."""
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
-    vllm_config = VllmConfig(model_config=spec_config.target_model_config)
+    vllm_config = VllmConfig(model_config=model_config)
     with set_current_vllm_config(vllm_config):
         return Qwen3ForCausalLM(vllm_config=vllm_config)
 
@@ -201,8 +204,50 @@ def test_resolve_drafter_aux_layers(tmp_path, dist_init, method, eagle3_layers, 
     """The layers a drafter reads, which its setup and the monitor's both
     resolve: the draft config's, as listed, else the target's defaults."""
     spec_config = _speculative_config(tmp_path, method, eagle3_layers=eagle3_layers)
-    model = _target_model(spec_config)
+    model = _target_model(spec_config.target_model_config)
     assert resolve_eagle3_aux_layers(model, spec_config) == layers
+
+
+@pytest.fixture
+def gpu_platform(monkeypatch):
+    """VllmConfig accepts a monitor, and speculative decoding, only on CUDA
+    and ROCm."""
+    from vllm.config.vllm import current_platform
+
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "uses_standalone_cpu_model_runner", lambda: False
+    )
+
+
+def _init_monitor(tmp_path, spec_config, tap_layers):
+    """The tiny target model and the runner init_activation_monitor builds
+    for it, with a linear probe on `tap_layers`."""
+    model_config = (
+        _target_model_config(tmp_path)
+        if spec_config is None
+        else spec_config.target_model_config
+    )
+    model = _target_model(model_config)
+    hidden = _TINY_QWEN3["hidden_size"]
+    config = _write_probe(
+        tmp_path,
+        {f"layers.{i}.weight": torch.randn(1, hidden) for i in tap_layers},
+        architecture="linear",
+        tap_ids=[f"layer.{i}.input" for i in tap_layers],
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        speculative_config=spec_config,
+        activation_monitor_config=config,
+    )
+    return model, init_activation_monitor(model, vllm_config, CPU)
+
+
+def _aux_hidden_states(layers, num_tokens=4):
+    """One aux hidden state per layer, filled with its layer index."""
+    hidden = _TINY_QWEN3["hidden_size"]
+    return [torch.full((num_tokens, hidden), float(i)) for i in layers]
 
 
 @pytest.mark.parametrize(
@@ -211,120 +256,71 @@ def test_resolve_drafter_aux_layers(tmp_path, dist_init, method, eagle3_layers, 
     ids=["dflash", "eagle3", "eagle3-default-layers"],
 )
 def test_drafter_and_monitor_share_residual_taps(
-    tmp_path, dist_init, method, eagle3_layers
+    tmp_path, dist_init, gpu_platform, method, eagle3_layers
 ):
     """With the runner built by init_activation_monitor, the decoder returns
     the drafter's and the probe's layers once each, in forward order, and
     each consumer reads its own: the drafter the same layers as without a
     monitor."""
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
     spec_config = _speculative_config(tmp_path, method, eagle3_layers=eagle3_layers)
-    model = _target_model(spec_config)
-
     # The layers the drafter reads without a monitor.
+    model = _target_model(spec_config.target_model_config)
     set_eagle3_aux_hidden_state_layers(model, spec_config)
     drafter_layers = model.model.aux_hidden_state_layers
 
-    hidden = _TINY_QWEN3["hidden_size"]
-    config = _write_probe(
-        tmp_path,
-        {
-            "layers.2.weight": torch.randn(1, hidden),
-            "layers.3.weight": torch.randn(1, hidden),
-        },
-        architecture="linear",
-        tap_ids=["layer.2.input", "layer.3.input"],
-    )
-    runner = init_activation_monitor(
-        model,
-        SimpleNamespace(
-            activation_monitor_config=config,
-            parallel_config=ParallelConfig(),
-            model_config=spec_config.target_model_config,
-            speculative_config=spec_config,
-        ),
-        CPU,
-    )
+    model, runner = _init_monitor(tmp_path, spec_config, tap_layers=(2, 3))
     layers = model.model.aux_hidden_state_layers
     assert layers == (1, 2, 3)
-    drafter_aux_indices = runner.drafter_aux_indices
-    assert drafter_aux_indices is not None
-    assert tuple(layers[i] for i in drafter_aux_indices) == drafter_layers
+    aux_hidden_states = _aux_hidden_states(layers)
+    runner.check_aux_hidden_states(aux_hidden_states)
+    # A decoder that skips a layer fails the dummy runs.
+    with pytest.raises(ValueError, match="one aux hidden state per layer"):
+        runner.check_aux_hidden_states(aux_hidden_states[1:])
 
-    # The drafter reads its own layers, and the probe layers 2 and 3.
-    aux_hidden_states = [torch.randn(4, hidden) for _ in range(3)]
-    torch.testing.assert_close(
-        GPUModelRunner._drafter_aux_hidden_states(
-            SimpleNamespace(activation_monitor=runner), aux_hidden_states
-        ),
-        [aux_hidden_states[i] for i in drafter_aux_indices],
-    )
+    drafter_aux_hidden_states = runner.drafter_aux_hidden_states(aux_hidden_states)
+    assert drafter_aux_hidden_states is not None
+    assert [int(h[0, 0]) for h in drafter_aux_hidden_states] == list(drafter_layers)
+
     batch = InputBatch.make_dummy(1, 4, InputBuffers(4, 8, CPU))
     runner.add_request(batch.req_ids[0], SamplingParams(return_activation_scores=True))
     scored = runner.score(aux_hidden_states, batch)
     assert scored is not None
-    expected = runner.monitor([h[batch.logits_indices] for h in aux_hidden_states[1:]])
+    expected = runner.monitor(
+        [h[batch.logits_indices] for h in _aux_hidden_states((2, 3))]
+    )
     torch.testing.assert_close(scored[0], expected, atol=0, rtol=0)
 
 
-class _FakeDecoder:
+@pytest.mark.parametrize("method", [None, "ngram"], ids=["no-speculator", "ngram"])
+def test_monitor_alone_reads_only_its_layers(tmp_path, dist_init, gpu_platform, method):
+    """Without a drafter that reads aux hidden states, the decoder returns
+    only the probe's layers, and the speculator gets none: MTP and EAGLE-1
+    would take any it gets for EAGLE-3's."""
+    spec_config = None if method is None else _speculative_config(tmp_path, method)
+    model, runner = _init_monitor(tmp_path, spec_config, tap_layers=(2,))
+    assert model.model.aux_hidden_state_layers == (2,)
+    assert runner.drafter_aux_hidden_states(_aux_hidden_states((2,))) is None
+
+
+class _RecordingDecoder:
     """Records the aux layers it is asked to return."""
 
     def __init__(self):
         self.calls = []
 
-    def get_eagle3_default_aux_hidden_state_layers(self):
-        # Like the default (2, num_layers // 2, num_layers - 3) of a 4-layer
-        # model: out of order, with a duplicate.
-        return (2, 2, 1)
-
     def set_aux_hidden_state_layers(self, layers):
         self.calls.append(layers)
 
 
-@pytest.mark.parametrize(
-    ("method", "eagle3_layers", "layers", "aux_indices", "drafter_aux_indices"),
-    [
-        (None, None, (1,), [0], None),
-        ("ngram", None, (1,), [0], None),
-        ("dflash", None, (1, 3), [0], [0, 1]),
-        ("eagle3", [3, 1], (1, 3), [0], [0, 1]),
-        # Without layer ids, the drafter reads the decoder's defaults.
-        ("eagle3", None, (1, 2), [0], [0, 1]),
-        ("eagle3", [3, 0], (0, 1, 3), [1], [0, 2]),
-    ],
-    ids=[
-        "no-speculator",
-        "ngram",
-        "dflash",
-        "eagle3",
-        "eagle3-default-layers",
-        "eagle3-layer-below-probe",
-    ],
-)
-def test_runner_sets_aux_layers_once(
-    tmp_path, method, eagle3_layers, layers, aux_indices, drafter_aux_indices
-):
-    """The decoder returns the probe's and the drafter's layers once each, in
-    layer order, set exactly once: some decoders, such as the Transformers
-    backend, add hooks on every call."""
-    spec_config = (
-        None
-        if method is None
-        else _speculative_config(tmp_path, method, eagle3_layers=eagle3_layers)
-    )
+@pytest.mark.parametrize("method", [None, "eagle3"], ids=["no-speculator", "eagle3"])
+def test_runner_sets_aux_layers_once(tmp_path, method):
+    """The decoder is told its layers exactly once: some decoders, such as
+    the Transformers backend, add hooks on every call."""
+    spec_config = None if method is None else _speculative_config(tmp_path, method)
     runner = ActivationMonitorRunner(
         load_activation_monitor(_monitor_config(tmp_path), HIDDEN, NUM_LAYERS, CPU)
     )
-    model = _FakeDecoder()
+    model = _RecordingDecoder()
     runner.set_aux_layers(model, spec_config)
-    assert model.calls == [layers]
-    assert runner.aux_indices == aux_indices
-    assert runner.drafter_aux_indices == drafter_aux_indices
-
-    # The dummy runs check that the decoder returns every layer it was given.
-    states = [torch.zeros(1, HIDDEN) for _ in layers]
-    runner.check_aux_hidden_states(states)
-    with pytest.raises(ValueError, match="one aux hidden state per layer"):
-        runner.check_aux_hidden_states(states[1:])
+    # The probe's layer 1 and, for EAGLE-3, the drafter's layers 1 and 3.
+    assert model.calls == [(1,) if method is None else (1, 3)]

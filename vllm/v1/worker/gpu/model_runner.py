@@ -2312,12 +2312,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         With a monitor, these are the drafter's own layers, or None if the
         drafter reads no aux hidden states.
         """
-        monitor = self.activation_monitor
-        if monitor is None:
+        if self.activation_monitor is None:
             return aux_hidden_states
-        if monitor.drafter_aux_indices is None or aux_hidden_states is None:
-            return None
-        return [aux_hidden_states[i] for i in monitor.drafter_aux_indices]
+        return self.activation_monitor.drafter_aux_hidden_states(aux_hidden_states)
 
     @torch.inference_mode()
     @step_eplb_after()
