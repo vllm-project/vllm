@@ -498,8 +498,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                             engine_input = engine_inputs[prompt_idx]
                             echo_mask = (
                                 engine_input.get("prompt_echo_mask")
-                                if not request.return_token_ids
-                                and engine_input["type"] == "token"
+                                if engine_input["type"] == "token"
                                 else None
                             )
                             echo_token_ids, echo_logprobs = _get_echoed_prompt_logprobs(
