@@ -86,6 +86,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         is_kv_consumer: false,
         max_mm_embeds_per_request: None,
         device_type: None,
+        reports_iteration_details: false,
     }
 }
 

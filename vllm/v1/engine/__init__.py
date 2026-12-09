@@ -198,6 +198,10 @@ class EngineCoreReadyResponse:
     device_type: str | None = None
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
+    # Whether the engine reports iteration details in its scheduler stats, for
+    # frontends without a VllmConfig (the Rust frontend): it was started with
+    # --enable-logging-iteration-details and collects stats.
+    reports_iteration_details: bool = False
 
 
 class EngineCoreRequest(

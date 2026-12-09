@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import get_type_hints
+
 import pytest
 from prometheus_client import CollectorRegistry
 
@@ -123,6 +125,57 @@ def test_scheduler_iteration_details_serialization():
     assert decoded.scheduler_stats.kv_cache_usage == 0.5
     assert decoded.scheduler_stats.iteration_records == [iteration_details]
     assert decoded.scheduler_stats.queued_workload == queued_workload
+
+
+def test_iteration_details_are_the_ones_the_rust_frontend_streams():
+    """The Rust frontend decodes the iteration details field by field to
+    stream them over gRPC: it does not forward a field it does not know, and
+    fails on one whose type changed."""
+    stats = get_type_hints(SchedulerStats)
+    details = (SchedulerIterationDetails, ScheduledWorkload, QueuedWorkload)
+    fields = {cls.__name__: get_type_hints(cls) for cls in details} | {
+        "SchedulerStats": {
+            name: stats[name]
+            for name in ("iteration_records", "queued_workload", "engine_idle")
+        }
+    }
+    assert fields == {
+        "SchedulerStats": {
+            "iteration_records": list[SchedulerIterationDetails],
+            "queued_workload": QueuedWorkload | None,
+            "engine_idle": bool | None,
+        },
+        "SchedulerIterationDetails": {
+            "iteration_index": int,
+            "num_ctx_requests": int,
+            "num_ctx_tokens": int,
+            "num_generation_requests": int,
+            "num_generation_tokens": int,
+            "elapsed_ms": float | None,
+            "num_encoder_inputs": int,
+            "num_encoder_output_tokens": int,
+            "is_dummy": bool,
+            "scheduled_workload": ScheduledWorkload | None,
+        },
+        "ScheduledWorkload": {
+            "sum_prefill_kv_tokens": int,
+            "var_prefill_length": float,
+            "sum_decode_kv_tokens": int,
+            "var_decode_kv_tokens": float,
+        },
+        "QueuedWorkload": {
+            "num_prefill_requests": int,
+            "sum_prefill_tokens": int,
+            "var_prefill_length": float,
+            "num_decode_requests": int,
+            "sum_decode_kv_tokens": int,
+            "var_decode_kv_tokens": float,
+        },
+    }, (
+        "Iteration details changed: update the decoder in "
+        "rust/src/engine-core-client/src/protocol/stats.rs and the messages in "
+        "rust/proto/iteration_details.proto, then this list."
+    )
 
 
 def test_prefix_cache_stats_hits_by_source_accumulate():

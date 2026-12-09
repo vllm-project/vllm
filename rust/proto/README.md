@@ -29,8 +29,10 @@ vllm-proto = "0.7"
 ```
 
 For example, import `vllm_proto::inference_client::InferenceClient`,
-`vllm_proto::control_client::ControlClient`, or
-`vllm_proto::kv_events_client::KvEventsClient`. The vLLM frontend uses this same crate.
+`vllm_proto::control_client::ControlClient`,
+`vllm_proto::kv_events_client::KvEventsClient`, or
+`vllm_proto::iteration_details_client::IterationDetailsClient`. The vLLM
+frontend uses this same crate.
 The package includes the canonical `.proto` files and generates bindings during
 compilation using `protox` and `tonic-prost-build`. Consumers do not need Buf
 credentials, the vLLM checkout, or a separately installed `protoc`.
@@ -88,3 +90,29 @@ gap in the sequence numbers means batches were lost.
 Each batch is one gRPC message. Requests that set `kv_cache_report_mode=full`
 can produce batches above the 4 MiB that gRPC clients accept by default, so
 subscribers should raise their receive limit.
+
+## Iteration details
+
+`IterationDetails.SubscribeIterationDetails` streams the iteration details of
+an engine started with `--enable-logging-iteration-details` and without
+`--disable-log-stats`, one stream per data-parallel rank: the record of each
+engine iteration with its scheduled workload, the queued workload, and whether
+the engine is idle. Start the frontend with `--grpc-port`; it also logs each
+iteration. `Control.GetServerInfo` reports the ranks of the server in
+`parallelism`.
+
+The first message says whether the engine is idle, as it last reported. Each
+later message carries these fields of one `SchedulerStats` that the engine
+sends; the frontend keeps no history. An engine reports that it is idle when
+it stops stepping, then sends nothing until it resumes. Idle does not mean
+that no request is queued: a paused engine is idle too.
+
+Where the engine times iterations on the GPU, the default on CUDA, it reports
+an iteration once its timing has completed, with later stats. The last
+iterations before the engine goes idle therefore arrive after it resumes.
+
+A subscriber that falls more than 1024 messages behind loses some, which
+nothing in the messages would show, so its stream ends with `DATA_LOSS`;
+subscribing again starts from the current idle state. Under
+`VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`, a failed engine leaves its streams open and
+silent; the `liveness` health service reports the failure.

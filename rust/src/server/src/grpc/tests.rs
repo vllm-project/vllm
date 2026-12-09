@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use expect_test::expect;
 use futures::StreamExt as _;
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{SslConnector, SslFiletype, SslMethod};
@@ -51,6 +52,9 @@ use vllm_engine_core_client::protocol::output::{
     UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
+use vllm_engine_core_client::protocol::stats::{
+    QueuedWorkload, ScheduledWorkload, SchedulerIterationDetails, SchedulerStats,
+};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
@@ -72,8 +76,8 @@ use super::health::{EngineHealth, HealthMonitor};
 use super::pb::control_client::ControlClient;
 use super::pb::inference_client::InferenceClient;
 use super::{
-    ControlServer, ControlServiceImpl, InferenceServer, InferenceServiceImpl, KvEventsServiceImpl,
-    pb,
+    ControlServer, ControlServiceImpl, InferenceServer, InferenceServiceImpl,
+    IterationDetailsServiceImpl, KvEventsServiceImpl, pb,
 };
 use crate::listener::{Listener, MaybeTlsListener};
 use crate::state::AppState;
@@ -3897,4 +3901,232 @@ async fn kv_events_require_an_engine_that_publishes_them() {
     let (service, _engine_task) = kv_events_service(None).await;
     let status = subscribe_kv_events(&service).await.err().unwrap();
     assert_eq!(status.code(), Code::FailedPrecondition);
+}
+
+type SchedulerStatsStream =
+    <IterationDetailsServiceImpl as pb::iteration_details_server::IterationDetails>::SubscribeIterationDetailsStream;
+
+/// An iteration details service over a mock engine of rank 0 that sends the
+/// scheduler stats given to the returned sender, with the token that shuts
+/// the service down.
+async fn iteration_details_service(
+    reports_iteration_details: bool,
+) -> (
+    IterationDetailsServiceImpl,
+    tokio::sync::mpsc::UnboundedSender<SchedulerStats>,
+    tokio_util::sync::CancellationToken,
+    MockEngineTask,
+) {
+    let mut ready = default_ready_response();
+    ready.reports_iteration_details = reports_iteration_details;
+    let (engine_stats, mut stats) = tokio::sync::mpsc::unbounded_channel();
+    let (state, _engine_health, engine_task) = setup_app_state_with_engine_script(
+        b"engine-iteration-details".to_vec(),
+        ready,
+        Arc::new(FakeTextBackend::default()),
+        move |_, push| {
+            boxed_test_future(async move {
+                while let Some(stats) = stats.recv().await {
+                    let outputs = RequestBatchOutputs {
+                        scheduler_stats: Some(Box::new(stats)),
+                        ..Default::default()
+                    };
+                    send_outputs(push, outputs.into()).await;
+                }
+            })
+        },
+    )
+    .await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let service = IterationDetailsServiceImpl::new(state, shutdown.clone());
+    (service, engine_stats, shutdown, engine_task)
+}
+
+async fn subscribe_iteration_details(
+    service: &IterationDetailsServiceImpl,
+    data_parallel_rank: u32,
+) -> Result<SchedulerStatsStream, Status> {
+    use pb::iteration_details_server::IterationDetails as _;
+
+    let request = pb::SubscribeIterationDetailsRequest { data_parallel_rank };
+    Ok(service.subscribe_iteration_details(Request::new(request)).await?.into_inner())
+}
+
+async fn next_scheduler_stats(
+    stream: &mut SchedulerStatsStream,
+) -> Result<pb::SchedulerStats, Status> {
+    stream.next().await.expect("the stream ends with a status")
+}
+
+/// The first message of a stream.
+fn idle_state(engine_idle: bool) -> pb::SchedulerStats {
+    pb::SchedulerStats {
+        engine_idle: Some(engine_idle),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iteration_details_stream_the_idle_state_then_each_scheduler_stats() {
+    let (service, engine_stats, shutdown, _engine_task) = iteration_details_service(true).await;
+    let mut first = subscribe_iteration_details(&service, 0).await.unwrap();
+    assert_eq!(
+        next_scheduler_stats(&mut first).await.unwrap(),
+        idle_state(false)
+    );
+
+    let stats = SchedulerStats {
+        iteration_records: vec![
+            SchedulerIterationDetails {
+                iteration_index: 7,
+                num_ctx_requests: 1,
+                num_ctx_tokens: 8,
+                num_generation_requests: 2,
+                num_generation_tokens: 3,
+                elapsed_ms: Some(1.5),
+                num_encoder_inputs: 4,
+                num_encoder_output_tokens: 64,
+                is_dummy: false,
+                scheduled_workload: Some(ScheduledWorkload {
+                    sum_prefill_kv_tokens: 5,
+                    var_prefill_length: 0.25,
+                    sum_decode_kv_tokens: 30,
+                    var_decode_kv_tokens: 6.25,
+                }),
+            },
+            SchedulerIterationDetails {
+                iteration_index: 9,
+                is_dummy: true,
+                ..Default::default()
+            },
+        ],
+        queued_workload: Some(QueuedWorkload {
+            num_prefill_requests: 1,
+            sum_prefill_tokens: 7,
+            var_prefill_length: 0.5,
+            num_decode_requests: 2,
+            sum_decode_kv_tokens: 20,
+            var_decode_kv_tokens: 4.0,
+        }),
+        engine_idle: Some(true),
+        ..Default::default()
+    };
+    engine_stats.send(stats).unwrap();
+    expect![[r#"
+        SchedulerStats {
+            iteration_records: [
+                SchedulerIterationDetails {
+                    iteration_index: 7,
+                    num_ctx_requests: 1,
+                    num_ctx_tokens: 8,
+                    num_generation_requests: 2,
+                    num_generation_tokens: 3,
+                    elapsed_ms: Some(
+                        1.5,
+                    ),
+                    num_encoder_inputs: 4,
+                    num_encoder_output_tokens: 64,
+                    is_dummy: false,
+                    scheduled_workload: Some(
+                        ScheduledWorkload {
+                            sum_prefill_kv_tokens: 5,
+                            var_prefill_length: 0.25,
+                            sum_decode_kv_tokens: 30,
+                            var_decode_kv_tokens: 6.25,
+                        },
+                    ),
+                },
+                SchedulerIterationDetails {
+                    iteration_index: 9,
+                    num_ctx_requests: 0,
+                    num_ctx_tokens: 0,
+                    num_generation_requests: 0,
+                    num_generation_tokens: 0,
+                    elapsed_ms: None,
+                    num_encoder_inputs: 0,
+                    num_encoder_output_tokens: 0,
+                    is_dummy: true,
+                    scheduled_workload: None,
+                },
+            ],
+            queued_workload: Some(
+                QueuedWorkload {
+                    num_prefill_requests: 1,
+                    sum_prefill_tokens: 7,
+                    var_prefill_length: 0.5,
+                    num_decode_requests: 2,
+                    sum_decode_kv_tokens: 20,
+                    var_decode_kv_tokens: 4.0,
+                },
+            ),
+            engine_idle: Some(
+                true,
+            ),
+        }
+    "#]]
+    .assert_debug_eq(&next_scheduler_stats(&mut first).await.unwrap());
+
+    // The engine does not repeat what it reported to `first`.
+    let mut second = subscribe_iteration_details(&service, 0).await.unwrap();
+    assert_eq!(
+        next_scheduler_stats(&mut second).await.unwrap(),
+        idle_state(true)
+    );
+    engine_stats.send(SchedulerStats::default()).unwrap();
+    for stream in [&mut first, &mut second] {
+        assert_eq!(
+            next_scheduler_stats(stream).await.unwrap(),
+            pb::SchedulerStats::default()
+        );
+    }
+
+    shutdown.cancel();
+    for stream in [&mut first, &mut second] {
+        let status = next_scheduler_stats(stream).await.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iteration_details_require_a_connected_engine_that_reports_them() {
+    let (service, _engine_stats, _shutdown, _engine_task) = iteration_details_service(false).await;
+    let status = subscribe_iteration_details(&service, 0).await.err().unwrap();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    let status = subscribe_iteration_details(&service, 1).await.err().unwrap();
+    assert_eq!(status.code(), Code::InvalidArgument);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iteration_details_stream_ends_for_a_subscriber_that_falls_behind() {
+    let (service, engine_stats, _shutdown, _engine_task) = iteration_details_service(true).await;
+    let mut slow = subscribe_iteration_details(&service, 0).await.unwrap();
+    let mut prompt = subscribe_iteration_details(&service, 0).await.unwrap();
+    for stream in [&mut slow, &mut prompt] {
+        next_scheduler_stats(stream).await.unwrap();
+    }
+
+    // The idle report is one more than the 1024 scheduler stats that a
+    // subscriber may fall behind by. `prompt` reads it before the others are
+    // sent, so only `slow` loses it.
+    let idle_report = SchedulerStats {
+        engine_idle: Some(true),
+        ..Default::default()
+    };
+    engine_stats.send(idle_report).unwrap();
+    next_scheduler_stats(&mut prompt).await.unwrap();
+    for _ in 0..1024 {
+        engine_stats.send(SchedulerStats::default()).unwrap();
+    }
+    for _ in 0..1024 {
+        next_scheduler_stats(&mut prompt).await.unwrap();
+    }
+
+    let status = next_scheduler_stats(&mut slow).await.unwrap_err();
+    assert_eq!(status.code(), Code::DataLoss);
+    assert!(slow.next().await.is_none());
+    let mut resubscribed = subscribe_iteration_details(&service, 0).await.unwrap();
+    assert_eq!(
+        next_scheduler_stats(&mut resubscribed).await.unwrap(),
+        idle_state(true)
+    );
 }

@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+syntax = "proto3";
+package vllm;
+
+// The iteration details that an engine started with
+// `--enable-logging-iteration-details`, and without `--disable-log-stats`,
+// reports in its scheduler stats (`vllm/v1/metrics/stats.py`).
+service IterationDetails {
+  // Streams the scheduler stats of one data-parallel rank. The first message
+  // is sent at once and carries only `engine_idle`: what the engine last
+  // reported, false if it has not reported yet. Each later message is one
+  // `SchedulerStats` the engine sends to this server from then on.
+  //
+  // An idle engine sends nothing. An engine that times iterations on the GPU
+  // reports an iteration once its timing has completed, in later stats, so
+  // the last iterations before it stops stepping follow only after it
+  // resumes.
+  //
+  // INVALID_ARGUMENT: the rank is not connected to this server.
+  // FAILED_PRECONDITION: the engine does not report iteration details.
+  // DATA_LOSS: the subscriber fell too far behind and lost messages;
+  //   subscribing again starts from the current `engine_idle`.
+  // UNAVAILABLE: the server is shutting down.
+  rpc SubscribeIterationDetails (SubscribeIterationDetailsRequest) returns (stream SchedulerStats) {}
+}
+
+message SubscribeIterationDetailsRequest {
+  uint32 data_parallel_rank = 1;
+}
+
+// The fields of `SchedulerStats` that `--enable-logging-iteration-details`
+// adds.
+message SchedulerStats {
+  // The iterations reported with these stats, in `iteration_index` order;
+  // often none.
+  repeated SchedulerIterationDetails iteration_records = 1;
+  // The waiting requests when these stats were made, which is later than the
+  // iterations in `iteration_records` ran. Set on every message but the
+  // first.
+  QueuedWorkload queued_workload = 2;
+  // Set on the first message, and on the stats the engine sends when it
+  // stops stepping (true) and when it resumes (false). A paused engine is
+  // idle even with requests queued.
+  optional bool engine_idle = 3;
+}
+
+// `SchedulerIterationDetails`: one engine iteration.
+message SchedulerIterationDetails {
+  // Counts the iterations of the rank. An iteration the engine does not
+  // report leaves a gap.
+  uint64 iteration_index = 1;
+  // The prefill requests of the iteration and the tokens scheduled for them.
+  uint64 num_ctx_requests = 2;
+  uint64 num_ctx_tokens = 3;
+  // The same for its decode requests.
+  uint64 num_generation_requests = 4;
+  uint64 num_generation_tokens = 5;
+  // GPU time. Unset where the engine does not time iterations.
+  optional double elapsed_ms = 6;
+  uint64 num_encoder_inputs = 7;
+  uint64 num_encoder_output_tokens = 8;
+  bool is_dummy = 9;
+  // Unset for a dummy iteration.
+  ScheduledWorkload scheduled_workload = 10;
+}
+
+// `ScheduledWorkload`: KV context lengths of the requests scheduled in one
+// iteration, in tokens. A request's context is what it has computed before
+// the iteration. Its prefill length is that context plus half of the tokens
+// scheduled for it. The variances are population variances.
+message ScheduledWorkload {
+  uint64 sum_prefill_kv_tokens = 1;
+  double var_prefill_length = 2;
+  uint64 sum_decode_kv_tokens = 3;
+  double var_decode_kv_tokens = 4;
+}
+
+// `QueuedWorkload`: the requests in the waiting queues, deferred ones
+// included. Preempted requests and requests waiting for remote KV count as
+// decode work with their computed tokens, the others as prefill work with all
+// their tokens.
+message QueuedWorkload {
+  uint64 num_prefill_requests = 1;
+  uint64 sum_prefill_tokens = 2;
+  double var_prefill_length = 3;
+  uint64 num_decode_requests = 4;
+  uint64 sum_decode_kv_tokens = 5;
+  double var_decode_kv_tokens = 6;
+}

@@ -581,6 +581,7 @@ class EngineCoreReadyResponse:
     is_kv_consumer: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
+    reports_iteration_details: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -635,6 +636,7 @@ ready_response = EngineCoreReadyResponse(
     is_kv_consumer=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
+    reports_iteration_details=True,
 )
 
 nixl_stats = {

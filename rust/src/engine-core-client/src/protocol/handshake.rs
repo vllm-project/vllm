@@ -169,6 +169,11 @@ pub struct EngineCoreReadyResponse {
     /// `None` from engines that predate the field.
     #[serde(default)]
     pub device_type: Option<String>,
+    /// Whether the engine reports iteration details in its scheduler stats:
+    /// it was started with `--enable-logging-iteration-details` and collects
+    /// stats.
+    #[serde(default)]
+    pub reports_iteration_details: bool,
 }
 
 impl EngineCoreReadyResponse {
