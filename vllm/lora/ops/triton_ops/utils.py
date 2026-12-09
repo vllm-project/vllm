@@ -30,6 +30,24 @@ _LORA_A_PTR_DICT: dict[tuple[int, ...], tuple[torch.tensor, ...]] = {}
 _LORA_B_PTR_DICT: dict[tuple[int, ...], tuple[torch.tensor, ...]] = {}
 
 
+def _expand_cast_type(
+    inputs: torch.Tensor,
+    lora_b_weights: list[torch.Tensor],
+    use_fp8_w8a8: bool,
+) -> bool:
+    """Whether the expand kernel must cast its A operand.
+
+    The default shrink buffer is float32 (see PunicaWrapperGPU.add_lora_linear),
+    so float32 inputs with float16/bfloat16 lora_b_weights are valid input, and
+    tl.dot needs the operands cast to a common dtype.
+    """
+    return (
+        not use_fp8_w8a8
+        and inputs.dtype == torch.float32
+        and lora_b_weights[0].dtype in (torch.float16, torch.bfloat16)
+    )
+
+
 def _get_lora_a_ptr(lora_a_weights: list[torch.Tensor], device: torch.device):
     """`_LORA_A_PTR_DICT` collects the required information during `profile_run`,
     After this, it remains constant and subsequent usage is through LUT.
@@ -88,7 +106,22 @@ def _get_lora_b_ptr(
     https://github.com/triton-lang/triton/blob/release/3.1.x/python/tutorials/08-grouped-gemm.py
 
     """
-    key = tuple(lora_weight.data_ptr() for lora_weight in lora_weights)
+    # offset_start is baked into slice_start_tensor below, so it must be part
+    # of the key: two calls with the same lora_b_weights but different
+    # offset_start would otherwise reuse the first call's cached offsets and
+    # write LoRA updates into stale output columns. Shape and stride catch a
+    # reallocated tensor that reused a freed data_ptr.
+    key = (
+        offset_start,
+        tuple(
+            (
+                lora_weight.data_ptr(),
+                tuple(lora_weight.shape),
+                tuple(lora_weight.stride()),
+            )
+            for lora_weight in lora_weights
+        ),
+    )
     if values := _LORA_B_PTR_DICT.get(key):
         return values
     slice_offset_lst = []

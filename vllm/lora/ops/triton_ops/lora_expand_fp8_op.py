@@ -9,7 +9,9 @@ https://arxiv.org/abs/2310.18547
 import torch
 
 from vllm.lora.ops.triton_ops.fp8_kernel_utils import do_expand_kernel_fp8
+from vllm.platforms import current_platform
 from vllm.lora.ops.triton_ops.utils import (
+    _expand_cast_type,
     _get_lora_b_ptr,
     get_lora_op_configs,
 )
@@ -264,7 +266,11 @@ def _lora_expand_fp8(
     ADD_INPUTS = add_inputs
     MAX_LORAS = lora_ids.size(0)
 
-    CAST_TYPE = False
+    CAST_TYPE = _expand_cast_type(inputs, lora_b_weights, use_fp8_w8a8)
+    if CAST_TYPE and current_platform.is_cuda() and current_platform.is_device_capability(90):
+        # Pipelined wgmma with a register A operand is miscompiled by
+        # ptxas < 13.3 on SM90 (triton-lang/triton#9433), same as _lora_expand.
+        NUM_STAGES = 1
     NUM_SLICES = len(lora_b_weights)
 
     # Triton kernel configs.

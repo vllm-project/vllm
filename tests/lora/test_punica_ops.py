@@ -9,7 +9,12 @@ import vllm.lora.ops.torch_ops as torch_ops
 import vllm.lora.ops.triton_ops as triton_ops
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.lora.ops.triton_ops import LoRAKernelMeta
-from vllm.lora.ops.triton_ops.utils import _LORA_A_PTR_DICT, _LORA_B_PTR_DICT
+from vllm.lora.ops.triton_ops.utils import (
+    _LORA_A_PTR_DICT,
+    _LORA_B_PTR_DICT,
+    _expand_cast_type,
+    _get_lora_b_ptr,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -708,3 +713,32 @@ def test_torch_ops_bgmv_skips_no_lora_tokens():
     )
     assert torch.equal(ys[1], torch.full((out_dim + offset,), 5.0))
     torch.testing.assert_close(ys[0, offset : offset + out_dim], xe[0] @ b[0].T)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_lora_b_ptr_cache_respects_offset_start():
+    """Regression: _get_lora_b_ptr cached slice_start without keying on
+    offset_start, so a second call with the same lora_b_weights and a
+    different offset_start reused the first call's cached offsets and wrote
+    LoRA updates into stale output columns."""
+    _LORA_B_PTR_DICT.clear()
+    lora_b_weights = [torch.zeros(2, 8, 16, dtype=torch.float16)]
+    first = _get_lora_b_ptr(lora_b_weights, 0, torch.device("cpu"))
+    second = _get_lora_b_ptr(lora_b_weights, 8, torch.device("cpu"))
+    assert first[0] == 0
+    assert second[0] == 8
+
+
+@torch.inference_mode()
+def test_expand_cast_type():
+    """float32 inputs (the default shrink buffer) with float16/bfloat16
+    lora_b_weights need a cast before tl.dot; fp8 paths and matching dtypes
+    do not."""
+    fp32 = torch.zeros(1, dtype=torch.float32)
+    bf16 = torch.zeros(1, dtype=torch.bfloat16)
+    fp8 = torch.zeros(1, dtype=torch.float8_e4m3fn)
+    assert _expand_cast_type(fp32, [bf16], use_fp8_w8a8=False)
+    assert not _expand_cast_type(bf16, [bf16], use_fp8_w8a8=False)
+    assert not _expand_cast_type(fp32, [bf16], use_fp8_w8a8=True)
+    assert not _expand_cast_type(fp32, [fp8], use_fp8_w8a8=True)

@@ -24,6 +24,7 @@ import vllm.lora.ops.triton_ops as triton_ops
 from vllm.lora.ops.triton_ops import LoRAKernelMeta
 from vllm.lora.ops.triton_ops.lora_expand_fp8_op import (
     _EXPAND_LORA_SCALE_PTR_DICT,
+    _lora_expand_fp8,
 )
 from vllm.lora.ops.triton_ops.lora_shrink_fp8_op import (
     _SHRINK_LORA_SCALE_PTR_DICT,
@@ -957,4 +958,48 @@ def test_lora_expand_fp8(
         quant_mode=quant_mode,
         group_k=group_k,
         group_n=group_n,
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_lora_expand_fp8_accepts_fp32_shrink_buffer(device):
+    """Regression: _lora_expand_fp8 allowed float32 inputs (the default
+    shrink buffer) with float16/bfloat16 lora_b_weights but hardcoded
+    CAST_TYPE=False, so tl.dot failed on mismatched operand dtypes."""
+    torch.set_default_device(device)
+    set_random_seed(SEED[0])
+    with _dict_lock:
+        _LORA_B_PTR_DICT.clear()
+    m, rank, hidden = 4, 8, 32
+    inputs = torch.ones((1, m, rank), dtype=torch.float32)
+    lora_b_weights = [torch.ones((1, hidden, rank), dtype=torch.bfloat16)]
+    token_lora_mapping = torch.zeros(m, dtype=torch.int32)
+    token_indices_sorted_by_lora_ids = torch.arange(m, dtype=torch.int32)
+    num_tokens_per_lora = torch.tensor([m], dtype=torch.int32)
+    lora_token_start_loc = torch.tensor([0, m], dtype=torch.int32)
+    lora_ids = torch.tensor([0], dtype=torch.int32)
+    no_lora_flag_cpu = torch.tensor([False], device="cpu")
+    output_tensor = torch.zeros((m, hidden), dtype=torch.bfloat16)
+
+    _lora_expand_fp8(
+        inputs,
+        lora_b_weights,
+        output_tensor,
+        token_lora_mapping,
+        token_indices_sorted_by_lora_ids,
+        num_tokens_per_lora,
+        lora_token_start_loc,
+        lora_ids,
+        no_lora_flag_cpu,
+        1,
+        b_scale=None,
+        use_fp8_w8a8=False,
+    )
+
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    assert torch.allclose(
+        output_tensor.float(),
+        torch.full((m, hidden), float(rank), dtype=torch.float32),
     )

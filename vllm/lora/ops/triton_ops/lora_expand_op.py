@@ -11,6 +11,7 @@ import torch
 from vllm import envs
 from vllm.lora.ops.triton_ops.kernel_utils import do_expand_kernel
 from vllm.lora.ops.triton_ops.utils import (
+    _expand_cast_type,
     _get_lora_b_ptr,
     get_lora_op_configs,
     supports_pdl,
@@ -227,15 +228,11 @@ def _lora_expand(
 
     EVEN_K = K % BLOCK_K == 0
 
-    if inputs.dtype == torch.float32 and lora_b_weights[0].dtype in [
-        torch.float16,
-        torch.bfloat16,
-    ]:
-        CAST_TYPE = True
-        # Pipelined wgmma with a register A operand is miscompiled by
-        # ptxas < 13.3 on SM90 (triton-lang/triton#9433).
-        if current_platform.is_cuda() and current_platform.is_device_capability(90):
-            NUM_STAGES = 1
+    CAST_TYPE = _expand_cast_type(inputs, lora_b_weights, use_fp8_w8a8=False)
+    # Pipelined wgmma with a register A operand is miscompiled by
+    # ptxas < 13.3 on SM90 (triton-lang/triton#9433).
+    if CAST_TYPE and current_platform.is_cuda() and current_platform.is_device_capability(90):
+        NUM_STAGES = 1
 
     # TODO (varun): This grid formulation maximizes parallelization at the
     # cost of wasteful thread block launch when only a few input tokens require
