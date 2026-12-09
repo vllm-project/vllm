@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayout,
     KVCaches,
     KVCacheTensor,
+    KVMemory,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -209,14 +210,16 @@ def allocate_hisparse_kv_caches(
             kernel_block_size=kernel_block_sizes[host_group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
-    (device_pool,) = device_caches.pools
+    (device_pool,) = device_caches.memory.pools
     assert host_pool.registered is not None
     return KVCaches(
         kv_caches,
-        pools=(device_pool, backing),
-        backing=(device_pool, host_pool.registered),
-        placement=get_kv_cache_placement(kv_cache_config, layout),
-        kernel_block_sizes=device_caches.kernel_block_sizes,
+        KVMemory(
+            pools=(device_pool, backing),
+            backing=(device_pool, host_pool.registered),
+            placement=get_kv_cache_placement(kv_cache_config, layout),
+            kernel_block_sizes=device_caches.memory.kernel_block_sizes,
+        ),
     )
 
 

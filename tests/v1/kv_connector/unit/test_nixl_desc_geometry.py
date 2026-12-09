@@ -245,7 +245,7 @@ def _make_packed_mla_view_worker(
         )
         worker.use_mla = True
         worker.register_kv_caches(caches)
-    return worker, caches.pools[0]
+    return worker, caches.memory.pools[0]
 
 
 def _stage_descs(worker, engine_id="remote", rank=0):
@@ -512,7 +512,7 @@ def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0)
     caches = allocate_kv_cache(
         kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC
     )
-    (allocation,) = caches.pools
+    (allocation,) = caches.memory.pools
 
     worker_cls = NixlPushConnectorWorker if push_pp else NixlConnectorWorker
     worker = object.__new__(worker_cls)
@@ -781,7 +781,7 @@ def _make_mla_hybrid_worker(
         )
         worker.register_kv_caches(caches)
     # Layer i of every group: [B * ppl, page / ppl] kernel blocks.
-    pool = caches.pools[0].view(torch.uint8)
+    pool = caches.memory.pools[0].view(torch.uint8)
     tensors = [
         pool[i * layer_stride : (i + 1) * layer_stride].view(
             num_logical_blocks * ppl, unified_page // ppl
@@ -1169,7 +1169,7 @@ def _whole_row_draft_worker(
             [_ROW_KERNEL_BLOCK, _ROW_BLOCK],
         )
         worker.register_kv_caches(caches)
-    pool = caches.pools[0].view(torch.uint8)
+    pool = caches.memory.pools[0].view(torch.uint8)
     raw = {
         name: pool[index * layer_stride : (index + 1) * layer_stride]
         for index, name in enumerate(layers)

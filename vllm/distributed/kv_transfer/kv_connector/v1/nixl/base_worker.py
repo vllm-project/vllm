@@ -1466,7 +1466,7 @@ class NixlBaseConnectorWorker:
         config = self.kv_cache_config
         self._physical_blocks_per_group = [
             config.kv_cache_groups[group_id].block_size
-            // kv_caches.kernel_block_sizes[group_id]
+            // kv_caches.memory.kernel_block_sizes[group_id]
             for group_id in config.transfer_group_ids
         ]
         self.transfer_topo = TransferTopology(
@@ -1570,11 +1570,11 @@ class NixlBaseConnectorWorker:
                 contiguous = True
             else:
                 # A page of several runs (heads apart) starts at its first.
-                regions = kv_caches.placement.layers[layer_name]
-                base_addr = kv_caches.address(regions[0])
+                regions = kv_caches.memory.placement.layers[layer_name]
+                base_addr = kv_caches.memory.address(regions[0])
                 memory = next(
                     b
-                    for b in kv_caches.backing
+                    for b in kv_caches.memory.backing
                     if 0 <= base_addr - b.data_ptr() < b.nbytes
                 )
                 memory_ptr, memory_len = memory.data_ptr(), memory.nbytes

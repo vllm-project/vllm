@@ -372,8 +372,8 @@ class KVConnectorBase_V1(ABC):
 
         Args:
             kv_caches: the per-layer cache views by layer name, with the
-                memory behind them (`backing`, to register) and where each
-                layer's pages are in it (`placement`).
+                memory they view (`memory`): what to register and where each
+                layer's pages are in it.
 
         """
         return

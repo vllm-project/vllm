@@ -78,7 +78,7 @@ class OffloadingConnectorWorker:
 
     def register_kv_caches(self, kv_caches: KVCaches):
         kv_cache_config = self.kv_cache_config
-        placement = kv_caches.placement
+        memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         mappings = derive_canonical_mappings(
             self.vllm_config, kv_cache_config, kv_caches
@@ -91,7 +91,7 @@ class OffloadingConnectorWorker:
         for group_id in selected_group_ids:
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             assert not kv_cache_group.host_resident
-            split = kv_caches.kernel_block_sizes[group_id] != kv_cache_group.block_size
+            split = memory.kernel_block_sizes[group_id] != kv_cache_group.block_size
             for layer_name, spec in kv_cache_group.kv_cache_specs.items():
                 if isinstance(spec, AttentionSpec):
                     unpadded = spec.unpadded_page_size_bytes
@@ -107,10 +107,8 @@ class OffloadingConnectorWorker:
                     unpadded = replace(spec, page_size_padded=None).page_size_bytes
                 else:
                     raise NotImplementedError
-                regions = placement.layers[layer_name]
-                tensors_per_block[layer_name] = tuple(
-                    map(kv_caches.region_view, regions)
-                )
+                regions = memory.placement.layers[layer_name]
+                tensors_per_block[layer_name] = tuple(map(memory.region_view, regions))
                 unpadded_page_size_bytes[layer_name] = unpadded // len(regions)
 
         # Packed layouts (e.g. DSv4) interleave all layers within each manager
@@ -120,7 +118,7 @@ class OffloadingConnectorWorker:
             (
                 region
                 for layer_name in tensors_per_block
-                for region in placement.layers[layer_name]
+                for region in memory.placement.layers[layer_name]
                 if region.block_stride != region.length
             ),
             None,
@@ -129,12 +127,12 @@ class OffloadingConnectorWorker:
             packed_region is not None
             and kv_cache_config.hisparse_host_num_blocks is None
         ):
-            segment = placement.segment_of(packed_region)
+            segment = memory.placement.segment_of(packed_region)
             self._init_worker(
                 CanonicalKVCaches(
                     [
                         CanonicalKVCacheTensor(
-                            kv_caches.region_view(segment), segment.block_stride
+                            memory.region_view(segment), segment.block_stride
                         )
                     ],
                     [

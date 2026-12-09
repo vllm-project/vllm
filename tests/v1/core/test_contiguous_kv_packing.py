@@ -310,7 +310,7 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
         _mock_vllm_config(layout.name), groups, NUM_BLOCKS
     )
     kv_caches = _bind(config, layout.name)
-    placement = kv_caches.placement
+    placement = kv_caches.memory.placement
     assert placement.layers.keys() == _pages(groups).keys()
     for name, regions in placement.layers.items():
         spec = next(g.kv_cache_specs[name] for g in groups if name in g.layer_names)
@@ -334,7 +334,7 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
         assert segment.length == segment.block_stride
         assert segment.offset >= end
         end = segment.offset + NUM_BLOCKS * segment.block_stride
-    assert end <= kv_caches.pools[0].numel()
+    assert end <= kv_caches.memory.pools[0].numel()
 
 
 MAIN_KV_PAGE_BYTES = 2_048

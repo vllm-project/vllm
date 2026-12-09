@@ -1219,9 +1219,10 @@ def _page_runs(
     return sorted((sum(offsets), run_length) for offsets in product(*outer_offsets))
 
 
-class KVCaches(dict[str, torch.Tensor]):
-    """A worker's per-layer `[B, H, N, C]` KV cache views by layer name, with
-    the memory they view and where each layer's pages are in it."""
+@dataclass(frozen=True, eq=False)
+class KVMemory:
+    """The memory a worker's KV cache is in, and where each layer's pages are
+    in it."""
 
     pools: tuple[torch.Tensor, ...]
     """Each block pool's allocation, by pool ID: the bytes that placement
@@ -1237,21 +1238,6 @@ class KVCaches(dict[str, torch.Tensor]):
     """Tokens per kernel block of each cache group: a page of the group splits
     into `block_size // kernel_block_size` equal kernel pages."""
 
-    def __init__(
-        self,
-        views: Mapping[str, torch.Tensor],
-        *,
-        pools: Sequence[torch.Tensor],
-        backing: Sequence[torch.Tensor],
-        placement: KVCachePlacement,
-        kernel_block_sizes: Sequence[int],
-    ):
-        super().__init__(views)
-        self.pools = tuple(pools)
-        self.backing = tuple(backing)
-        self.placement = placement
-        self.kernel_block_sizes = tuple(kernel_block_sizes)
-
     def address(self, region: KVCacheRegion) -> int:
         """The address of block 0's bytes of `region`."""
         return self.pools[region.pool].data_ptr() + region.offset
@@ -1264,3 +1250,12 @@ class KVCaches(dict[str, torch.Tensor]):
             (region.block_stride, 1),
             pool.storage_offset() + region.offset,
         )
+
+
+class KVCaches(dict[str, torch.Tensor]):
+    """A worker's per-layer `[B, H, N, C]` KV cache views by layer name, and the
+    memory they view."""
+
+    def __init__(self, views: Mapping[str, torch.Tensor], memory: KVMemory):
+        super().__init__(views)
+        self.memory = memory

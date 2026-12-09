@@ -605,13 +605,14 @@ def extend_kv_cache(
     buffer = kv_cache.buffer
     runner.kv_caches_by_layer = KVCaches(
         views,
-        pools=allocated.pools,
-        backing=(
-            *map(buffer.segment_view, range(buffer.num_segments)),
-            *allocated.pools[1:],
+        replace(
+            allocated.memory,
+            backing=(
+                *map(buffer.segment_view, range(buffer.num_segments)),
+                *allocated.memory.pools[1:],
+            ),
+            placement=get_kv_cache_placement(runner.kv_cache_config, layout),
         ),
-        placement=get_kv_cache_placement(runner.kv_cache_config, layout),
-        kernel_block_sizes=allocated.kernel_block_sizes,
     )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer

@@ -2860,7 +2860,7 @@ def test_register_kv_caches(
         assert mock_wrapper_instance.get_reg_descs.called
         caches_data, _ = mock_wrapper_instance.get_reg_descs.call_args[0]
         ((base_addr, size, _tp_rank, _),) = caches_data
-        (pool,) = kv_caches.pools
+        (pool,) = kv_caches.memory.pools
         assert (base_addr, size) == (pool.data_ptr(), pool.nbytes)
 
         # Every contiguous byte run a block of each region holds, expanded to
@@ -2999,7 +2999,7 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
         _, kv_caches = allocate_kv_caches(
             vllm_config, kv_cache_config.kv_cache_groups, num_blocks
         )
-        (segment,) = kv_caches.placement.segments
+        (segment,) = kv_caches.memory.placement.segments
         assert segment.block_stride == packed_block_len
         connector.register_kv_caches(kv_caches)
 
