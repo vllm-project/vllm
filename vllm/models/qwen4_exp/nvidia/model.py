@@ -33,11 +33,13 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MambaStateShapes,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsHCSP,
     SupportsLoRA,
     SupportsMRoPE,
@@ -488,7 +490,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-class Qwen4ExpModel(nn.Module):
+class Qwen4ExpModel(nn.Module, EagleModelMixin):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -589,6 +591,18 @@ class Qwen4ExpModel(nn.Module):
         else:
             self._mtp_hidden_buffer = None
 
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if layers and (self.start_layer != 0 or self.end_layer != len(self.layers)):
+            raise ValueError(
+                "Qwen4Exp draft feature capture requires a single pipeline stage."
+            )
+        if any(index < 1 or index > len(self.layers) for index in layers):
+            raise ValueError(
+                "Qwen4Exp draft features must refer to completed decoder layers."
+            )
+        # The draft projection consumes its feature groups in checkpoint order.
+        self.aux_hidden_state_layers = tuple(layers)
+
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
         if all(buffer is None or not buffer.is_meta for buffer in buffers):
@@ -630,7 +644,7 @@ class Qwen4ExpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -658,6 +672,7 @@ class Qwen4ExpModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        draft_features: dict[int, torch.Tensor] = {}
         block_output = None
         injection = None
         last_layer = None
@@ -714,6 +729,21 @@ class Qwen4ExpModel(nn.Module):
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
 
+            capture_layer = layer_idx + 1
+            if capture_layer in self.aux_hidden_state_layers:
+                # The MLP update is normally deferred to the next layer's HC mix.
+                feature = hidden_states
+                if block_output is not None:
+                    feature = layer.mlp_hyper_connection.combine(
+                        feature, block_output, injection
+                    )
+                feature = feature.reshape(
+                    -1, self.config.hc_count, self.config.hidden_size
+                ).mean(1)
+                if self.use_hc_sequence_parallel:
+                    feature = sp_all_gather(feature)[:full_num_tokens]
+                draft_features[capture_layer] = feature
+
         if not get_pp_group().is_last_rank:
             # PP transports one tensor, not the delayed HC tuple. Materialize
             # with the HC module that produced the pending injection.
@@ -754,6 +784,10 @@ class Qwen4ExpModel(nn.Module):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if draft_features:
+            return sample_hidden_states, [
+                draft_features[index] for index in self.aux_hidden_state_layers
+            ]
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -803,6 +837,7 @@ class Qwen4ExpModel(nn.Module):
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
+    SupportsEagle3,
     SupportsHCSP,
     SupportsLoRA,
     SupportsMRoPE,
@@ -882,7 +917,7 @@ class Qwen4ExpForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
         return self.model(
@@ -1220,7 +1255,7 @@ class Qwen4ExpForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if intermediate_tensors is not None:
             inputs_embeds = None
         if inputs_embeds is not None and get_pp_group().is_first_rank:

@@ -357,6 +357,13 @@ can occur due to following factors:
 
 For mitigation strategies, please refer to the FAQ entry *Can the output of a prompt vary across runs in vLLM?* in the [FAQs](../../usage/faq.md).
 
+## Qwen4Exp with linear DFlash2
+
+A Qwen4Exp target can verify proposals from a BF16 or NVFP4 DFlash2 drafter.
+The single-GPU example supports a separate quantized vocabulary head or a sparse
+vocabulary head calibrated on locally selected prompts.
+See the [Qwen4Exp DFlash2 example](../../../examples/offline_inference/qwen4exp_dflash2/README.md).
+
 ## Known Feature Incompatibility
 
 1. Pipeline parallelism is not composable with speculative decoding as of `vllm<=0.15.0`

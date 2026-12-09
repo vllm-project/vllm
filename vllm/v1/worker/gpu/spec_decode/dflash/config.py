@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING
 
-from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config
+from vllm.v1.worker.gpu.spec_decode.eagle.config import (
+    check_draft_lm_head_quantization,
+    wrap_eagle_hf_config,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     DraftModelSpeculatorConfig,
 )
@@ -16,6 +19,9 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator"
     )
+    supported_options = DraftModelSpeculatorConfig.supported_options | {
+        "draft_lm_head_quantization"
+    }
     uses_target_hidden_states = True
     parallel_drafting = True
     supports_watermarking = True
@@ -43,6 +49,20 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         assert cls.base_method is not None
         wrap_eagle_hf_config(spec, cls.base_method)
+
+    @classmethod
+    def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        if spec.draft_lm_head_quantization is None:
+            return
+        # Other DFlash-family proposers may index the dense head weight directly.
+        if not {"DFlashDraftModel", "DFlash2DraftModel"}.intersection(
+            spec.draft_model_config.architectures
+        ):
+            raise ValueError(
+                "draft_lm_head_quantization requires a DFlashDraftModel or "
+                "DFlash2DraftModel with a shared target lm_head."
+            )
+        check_draft_lm_head_quantization(spec)
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: "ModelConfig") -> bool:
