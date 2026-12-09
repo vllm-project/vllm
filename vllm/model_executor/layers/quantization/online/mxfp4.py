@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     _backend_activation_key,
+    _user_moe_activation_override,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -170,6 +171,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self.activation_quant_key = self.resolve_activation_quant_key(
             activation_quant_key, explicit=True
         )
+        self.moe_activation_override = _user_moe_activation_override()
         self.weight_block_size: list[int] = [1, MXFP4_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
         # Set in `_setup_kernel` for Triton backends.
@@ -263,6 +265,8 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_bias=w2_bias,
                 activation=self.moe.activation,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
+                activation_quant_key=self.moe_activation_override,
+                requested_activation_key=self.activation_quant_key,
             )
         )
 
