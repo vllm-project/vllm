@@ -56,6 +56,10 @@ logger = init_logger(__name__)
 # Largest MoE call (tokens) that takes this path.
 MAX_TOKENS = 2048
 
+# Stage 1 of the pre-quantized prefill routes: AITER's MXMOE gemm1 writes sorted-order
+# MXFP4 rows, which the FlyDSL stage 2 reads by sorted position.
+_SORTED_ROWS_STAGE1 = "flydsl_mxmoe_g1_a4w4_128x256x256"
+
 
 class StageKernels(NamedTuple):
     """The AITER FlyDSL expert stages of one `[T, top_k]` routes shape."""
@@ -264,6 +268,28 @@ def _stage_kernels_for(
     return kernels
 
 
+@functools.cache
+def _sorted_rows_block_m() -> int | None:
+    """The row block of the sorted-rows stage pair (the MXMOE gemm1 and a stage 2
+    that reads its rows by sorted position), or None when the installed AITER
+    lacks the kernel or does not take the pair's arguments."""
+    try:
+        import aiter.fused_moe as fused_moe
+        from aiter.ops.flydsl import moe_kernels as fly
+
+        inspect.signature(fly.flydsl_moe_stage2).bind_partial(
+            a_sorted_tokens=1, sort_block_m=1
+        )
+        # The stage-1 launcher also takes **kwargs: the names must be parameters.
+        stage1 = inspect.signature(fused_moe._mxfp4_a4w4_stage1_fw).parameters
+        block_m = int(fused_moe._parse_mxfp4_g1_kname(_SORTED_ROWS_STAGE1)["BM"])
+    except (ImportError, AttributeError, TypeError, ValueError, KeyError):
+        return None
+    if not {"block_m", "w1_scale", "a1_scale", "kernelName1"} <= stage1.keys():
+        return None
+    return block_m
+
+
 def _flydsl_stage_kernels(metadata: Any) -> StageKernels | None:
     """The stages of AITER's MoE `metadata` when both are FlyDSL MXFP4 kernels
     with a bf16 stage-1 output and the installed AITER takes the arguments
@@ -460,6 +486,10 @@ def _native_routes_experts(
     `SORT_QUANT_MAX_TOKENS` tokens, `sort_quant` does the sorting and that quant
     in one launch.
 
+    Pre-quantized rows of calls that AITER sorts in 64-row blocks run stage 1 on
+    AITER's MXMOE gemm1 (sorted-order rows) and stage 2 on those rows by sorted
+    position, when the installed AITER supports it.
+
     Bf16 rows of calls that `supports_compact_moe` accepts take `compact_moe_experts`
     instead, with the same quant rules and output. They are still gated on
     `kernels`: `MuseSparkDecodeMoE.kernels` sends a call to the per-route path
@@ -480,6 +510,13 @@ def _native_routes_experts(
             hidden_states, topk_ids, local_index, w1, w2, w1_scale, w2_scale
         )
     block_m = kernels.block_m
+    # Calls that AITER sorts in 64-row blocks take the sorted-rows stage pair, whose
+    # stage 1 runs taller tiles; sorting then uses the gemm1 kernel's row block.
+    sorted_rows_block_m = (
+        _sorted_rows_block_m() if prequant_scale is not None and block_m == 64 else None
+    )
+    if sorted_rows_block_m is not None:
+        block_m = sorted_rows_block_m
     e8m0, fp4x2 = torch.float8_e8m0fnu, torch.float4_e2m1fn_x2
     device = hidden_states.device
 
@@ -538,6 +575,37 @@ def _native_routes_experts(
                 block_m,
                 num_tokens * top_k,
             )
+    if sorted_rows_block_m is not None:
+        import aiter.fused_moe as fused_moe
+
+        inter_rows, inter_scale = fused_moe._mxfp4_a4w4_stage1_fw(
+            a1,
+            w1,
+            w2,
+            sorted_ids,
+            sorted_eids,
+            num_valid,
+            None,
+            top_k,
+            block_m=block_m,
+            w1_scale=w1_scale.view(e8m0),
+            a1_scale=a1_scale.view(torch.uint8),
+            kernelName1=_SORTED_ROWS_STAGE1,
+        )
+        out = fly.flydsl_moe_stage2(
+            inter_rows.view(fp4x2),
+            w2,
+            sorted_ids,
+            sorted_eids,
+            num_valid,
+            None,
+            top_k,
+            w2_scale=w2_scale.view(e8m0),
+            a2_scale=inter_scale.view(e8m0),
+            a_sorted_tokens=num_tokens,
+            **{**kernels.stage2, "sort_block_m": block_m},
+        )
+        return out.view(num_tokens, top_k, hidden)
     a2_bf16 = _flydsl_stage1_wrapper(
         a1,
         w1,
