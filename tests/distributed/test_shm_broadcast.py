@@ -1259,6 +1259,127 @@ def test_arena_pickler_noncontig_falls_through(monkeypatch):
     del out
 
 
+def test_arena_parallel_copy_roundtrip_and_alignment(monkeypatch):
+    monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_MIN_BYTES", 64 << 10)
+    monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_CHUNK_BYTES", 128 << 10)
+    monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_MAX_THREADS", 4)
+    monkeypatch.setattr(shm_tensor_arena, "available_cpu_count", lambda: 4)
+
+    writer, (reader,) = _make_arena(n_reader=1, slot_bytes=2 << 20, n_slots=2)
+    pool = None
+    try:
+        # Below threshold stays single-threaded and avoids creating the pool.
+        small = torch.ones(32 << 10, dtype=torch.uint8)
+        idx = writer.write_tensor(small)
+        assert idx is not None
+        assert writer._copy_pool is None
+        out = _get_view(reader, idx, small)
+        assert torch.equal(out, small)
+        del out
+        _drain(reader)
+
+        # Unaligned byte length and 2D bfloat16 tensor split cleanly across workers.
+        tensors = [
+            torch.randint(0, 255, ((1 << 20) + 123,), dtype=torch.uint8),
+            torch.randn(512, 1025, dtype=torch.bfloat16),
+        ]
+        recorded_ranges: list[tuple[int, int]] = []
+        orig_copy_slice = shm_tensor_arena._copy_slice
+
+        def spy_copy_slice(dst, src, start, end):
+            recorded_ranges.append((start, end))
+            orig_copy_slice(dst, src, start, end)
+
+        with mock.patch.object(
+            shm_tensor_arena, "_copy_slice", side_effect=spy_copy_slice
+        ):
+            for t in tensors:
+                recorded_ranges.clear()
+                idx = writer.write_tensor(t)
+                assert idx is not None
+                nbytes = t.numel() * t.element_size()
+                ranges = sorted(recorded_ranges)
+                assert len(ranges) > 1
+                assert [s for s, _ in ranges] == [0, *(e for _, e in ranges[:-1])]
+                assert ranges[-1][1] == nbytes
+                out = _get_view(reader, idx, t)
+                assert out.dtype == t.dtype and out.shape == t.shape
+                assert torch.equal(out.view(torch.uint8), t.view(torch.uint8))
+                del out
+                _drain(reader)
+
+        pool = writer._copy_pool
+        assert pool is not None
+        assert not pool._shutdown
+    finally:
+        del reader, writer
+
+    assert pool is not None
+    assert pool._shutdown
+
+
+def test_arena_parallel_copy_threshold_and_single_cpu(monkeypatch):
+    writer, _ = _make_arena(n_reader=1, slot_bytes=256 << 10, n_slots=1)
+    try:
+        min_bytes = shm_tensor_arena._PARALLEL_COPY_MIN_BYTES
+        with mock.patch.object(shm_tensor_arena, "available_cpu_count", return_value=8):
+            assert writer._copy_thread_count(min_bytes - 1) == 1
+            assert writer._copy_thread_count(min_bytes) >= 2
+            assert (
+                writer._copy_thread_count(
+                    shm_tensor_arena._PARALLEL_COPY_MAX_THREADS
+                    * shm_tensor_arena._PARALLEL_COPY_CHUNK_BYTES
+                )
+                == shm_tensor_arena._PARALLEL_COPY_MAX_THREADS
+            )
+            assert writer._copy_pool is None
+
+        # Single-CPU quota disables the worker pool even above threshold.
+        monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_MIN_BYTES", 64 << 10)
+        monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_CHUNK_BYTES", 16 << 10)
+        single_writer, _ = _make_arena(n_reader=1, slot_bytes=256 << 10, n_slots=1)
+        try:
+            with mock.patch.object(
+                shm_tensor_arena, "available_cpu_count", return_value=1
+            ):
+                assert single_writer._copy_thread_count(128 << 10) == 1
+                assert (
+                    single_writer.write_tensor(torch.ones(128 << 10, dtype=torch.uint8))
+                    == 0
+                )
+                assert single_writer._copy_pool is None
+        finally:
+            del single_writer
+    finally:
+        del writer
+
+
+def test_arena_parallel_copy_propagates_worker_error(monkeypatch):
+    monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_MIN_BYTES", 64 << 10)
+    monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_CHUNK_BYTES", 32 << 10)
+    monkeypatch.setattr(shm_tensor_arena, "_PARALLEL_COPY_MAX_THREADS", 4)
+    monkeypatch.setattr(shm_tensor_arena, "available_cpu_count", lambda: 4)
+
+    writer, _ = _make_arena(n_reader=1, slot_bytes=256 << 10, n_slots=2)
+    try:
+        orig_copy_slice = shm_tensor_arena._copy_slice
+
+        def fail_worker(dst, src, start, end):
+            if start > 0:
+                raise RuntimeError("boom in copy slice")
+            orig_copy_slice(dst, src, start, end)
+
+        with (
+            mock.patch.object(shm_tensor_arena, "_copy_slice", side_effect=fail_worker),
+            pytest.raises(RuntimeError, match="boom in copy slice"),
+        ):
+            writer.write_tensor(torch.zeros(128 << 10, dtype=torch.uint8))
+        # Failed claim left slot reusable and arena usable on subsequent writes.
+        assert writer.write_tensor(torch.ones(128 << 10, dtype=torch.uint8)) == 0
+    finally:
+        del writer
+
+
 @pytest.mark.parametrize("case", ["requires_grad", "conj"])
 def test_arena_pickler_excludes_requires_grad_and_conj(monkeypatch, case: str):
     """Tensors `_reduce_tensor` excludes (requires_grad, or an exotic
