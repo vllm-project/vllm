@@ -82,37 +82,44 @@ and TCP on each engine's own node otherwise (under
 `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes).
 `Control.GetKvEventSources` lists the stream as a source with transport `grpc`.
 
-The stream carries live batches only, from the next one the engine publishes;
-the frontend keeps no history and does not replay. As with a ZMQ subscriber, a
-gap in the sequence numbers means batches were lost.
+By default the stream carries live batches only, from the next one the engine
+publishes; the frontend keeps no history and does not replay. As with a ZMQ
+subscriber, a gap in the sequence numbers means batches were lost.
 
 Each batch is one gRPC message. Requests that set `kv_cache_report_mode=full`
 can produce batches above the 4 MiB that gRPC clients accept by default, so
 subscribers should raise their receive limit.
 
-`KvEvents.GetKvSnapshot` returns the blocks one rank holds across GPU and
-offloaded tiers (`CPU`, `STORAGE`, local or remote), as the `KvCacheEvent`s
-that recreate them, parents first, followed by the number of the first batch it
-does not include. A client that starts after the engine, or that sees a gap in
-the sequence numbers, subscribes, then loads a snapshot, then applies the
-batches from that number on: the snapshot holds every batch a subscriber was
-sent before the call. The frontend builds snapshots from the events themselves,
-which it follows from the engine's first batch, so the engine does no work for
-one. A snapshot covers full-attention cache groups (`full_attention`,
-`mla_attention`, `sink_full_attention`, or unannotated) and leaves out
-non-full-attention groups (such as `mamba` and `sliding_window`), GPU blocks
-whose GPU parent is no longer held, and token-less offload stores whose tokens
-were not learned before eviction. Evicted ancestors still needed by offloaded
-descendants are temporarily emitted as `GPU` `BlockStored` events before their
-descendants and removed afterward with `BlockRemoved`. When the frontend misses
-batches, hits a digest collision, or sheds lower-tier entries at the ledger cap,
-snapshots report `complete: false` until each affected medium clears its cache.
+A subscriber that sets `start.snapshot` first receives the blocks one rank holds
+across GPU and offloaded tiers (`CPU`, `STORAGE`, local or remote), as the
+`KvCacheEvent`s that recreate them, parents first, then a `snapshot_end` with
+the number of the first batch they do not include, then every batch from that
+number on. The frontend makes the cut: no batch is missing or repeated between
+the snapshot and the batches after it. If it would have to skip a batch, because
+it missed one or the client fell more than 1024 batches behind, it ends the
+stream with `DATA_LOSS`, and the client reopens the stream to load a new
+snapshot. A client that starts after the engine therefore needs one loop: clear
+its state, open the stream with `start.snapshot`, apply what it receives, and
+reopen when the stream ends. The frontend builds snapshots from the events
+themselves, which it follows from the engine's first batch, so the engine does
+no work for one. A snapshot covers full-attention cache groups
+(`full_attention`, `mla_attention`, `sink_full_attention`, or unannotated) and
+leaves out non-full-attention groups (such as `mamba` and `sliding_window`), GPU
+blocks whose GPU parent is no longer held, and token-less offload stores whose
+tokens were not learned before eviction. Evicted ancestors still needed by
+offloaded descendants are temporarily emitted as `GPU` `BlockStored` events
+before their descendants and removed afterward with `BlockRemoved`. When the
+frontend misses batches, hits a digest collision, or sheds lower-tier entries at
+the ledger cap, snapshots report `complete: false` until each affected medium
+clears its cache.
 
 Snapshots are on whenever KV cache events are. They cost frontend memory for
 every block the cache holds: about 160 bytes plus 3 bytes per token, and more
 for a block with extra keys of its own, such as a multimodal one. To turn them
-off, set `"grpc_snapshot": false` in `--kv-events-config`; the call then fails
-with `FAILED_PRECONDITION`, and the event stream is unaffected:
+off, set `"grpc_snapshot": false` in `--kv-events-config`; a subscription with
+`start.snapshot` then fails with `FAILED_PRECONDITION`, and one without it is
+unaffected. `Control.GetKvEventSources` reports the setting as `grpc_snapshot`
+on the `grpc` source:
 
 ```bash
 vllm-rs serve MODEL --grpc-port 50051 \

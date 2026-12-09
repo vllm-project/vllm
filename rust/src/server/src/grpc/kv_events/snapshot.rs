@@ -328,11 +328,13 @@ impl Blocks {
         self.next = sequenced.sequence_number + 1;
     }
 
-    /// The responses of a snapshot of the blocks held now, `end` last. Taking it clones
-    /// only lightweight indexes and `Arc` references under the lock; event building runs
+    /// The stream items of a snapshot of the blocks held now, `snapshot_end` last. Taking it
+    /// clones only lightweight indexes and `Arc` references under the lock; event building runs
     /// off the lock.
-    pub fn snapshot(&self) -> impl Iterator<Item = pb::GetKvSnapshotResponse> + Send + use<> {
-        use pb::get_kv_snapshot_response::Item;
+    pub fn snapshot(
+        &self,
+    ) -> impl Iterator<Item = pb::subscribe_kv_events_response::Item> + Send + use<> {
+        use pb::subscribe_kv_events_response::Item;
 
         let records: FxHashMap<u64, SnapshotRecord> = self
             .records
@@ -374,12 +376,11 @@ impl Blocks {
                 bytes += event.encoded_len();
                 events.push(event);
             }
-            let item = if events.is_empty() {
-                Item::End(end.take()?)
+            Some(if events.is_empty() {
+                Item::SnapshotEnd(end.take()?)
             } else {
-                Item::Blocks(pb::KvSnapshotBlocks { events })
-            };
-            Some(pb::GetKvSnapshotResponse { item: Some(item) })
+                Item::SnapshotBlocks(pb::KvSnapshotBlocks { events })
+            })
         })
     }
 
@@ -1302,14 +1303,15 @@ mod tests {
     }
 
     fn snapshot_events(blocks: &Blocks) -> (Vec<pb::KvCacheEvent>, pb::KvSnapshotEnd) {
-        use pb::get_kv_snapshot_response::Item;
+        use pb::subscribe_kv_events_response::Item;
 
         let mut events = Vec::new();
         let mut end = None;
-        for response in blocks.snapshot() {
+        for item in blocks.snapshot() {
+            let response = pb::SubscribeKvEventsResponse { item: Some(item) };
             assert!(response.encoded_len() < 2 * RESPONSE_BYTES);
             match response.item {
-                Some(Item::Blocks(chunk)) => {
+                Some(Item::SnapshotBlocks(chunk)) => {
                     for event in chunk.events {
                         if let Some(pb::kv_cache_event::Event::BlockStored(ref store)) = event.event
                         {
@@ -1328,11 +1330,11 @@ mod tests {
                         events.push(event);
                     }
                 }
-                Some(Item::End(e)) => end = Some(e),
-                None => panic!("empty snapshot item"),
+                Some(Item::SnapshotEnd(e)) => end = Some(e),
+                other => panic!("unexpected snapshot item: {other:?}"),
             }
         }
-        (events, end.expect("snapshot must end with End"))
+        (events, end.expect("snapshot must end with SnapshotEnd"))
     }
 
     fn snapshot_stores(blocks: &Blocks) -> Vec<pb::BlockStored> {

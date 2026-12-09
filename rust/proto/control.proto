@@ -198,4 +198,7 @@ message KvEventSource {
   uint32 buffer_steps = 8;
   uint32 hwm = 9;
   uint32 max_queue_size = 10;
+  // Transport `grpc` only: whether `KvEvents.SubscribeKvEvents` can start
+  // with a snapshot of this rank (`grpc_snapshot` in its KV events config).
+  bool grpc_snapshot = 11;
 }

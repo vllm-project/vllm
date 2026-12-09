@@ -32,6 +32,9 @@ use crate::state::AppState;
 
 pub(crate) type KvEventsGrpcService = KvEventsServer<KvEventsServiceImpl>;
 
+/// One item of a `SubscribeKvEvents` stream.
+type SnapshotItem = pb::subscribe_kv_events_response::Item;
+
 /// Snapshot responses built ahead of the client reading them. Arbitrary.
 const SNAPSHOT_RESPONSES_AHEAD: usize = 2;
 /// Total time a client has to finish reading a snapshot before it is aborted.
@@ -100,30 +103,37 @@ impl KvEventsServiceImpl {
 #[tonic::async_trait]
 impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
     type SubscribeKvEventsStream =
-        Pin<Box<dyn Stream<Item = Result<pb::KvEventBatch, Status>> + Send>>;
-    type GetKvSnapshotStream =
-        Pin<Box<dyn Stream<Item = Result<pb::GetKvSnapshotResponse, Status>> + Send>>;
+        Pin<Box<dyn Stream<Item = Result<pb::SubscribeKvEventsResponse, Status>> + Send>>;
 
     async fn subscribe_kv_events(
         &self,
         request: Request<pb::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
-        let rank = request.into_inner().data_parallel_rank;
-        let live = (self.state.engine_core_client().subscribe_kv_events(rank).await)
-            .map_err(|error| subscribe_status(rank, error))?;
+        use pb::subscribe_kv_events_request::Start;
 
-        Ok(Response::new(Box::pin(kv_event_responses(
-            live,
-            rank,
-            self.shutdown.clone(),
-        ))))
+        let request = request.into_inner();
+        let rank = request.data_parallel_rank;
+        let stream = match request.start {
+            None => {
+                let live = (self.state.engine_core_client().subscribe_kv_events(rank).await)
+                    .map_err(|error| subscribe_status(rank, error))?;
+                Box::pin(kv_event_responses(live, rank, self.shutdown.clone())) as _
+            }
+            Some(Start::Snapshot(pb::KvSnapshotStart {})) => {
+                Box::pin(self.subscribe_from_snapshot(rank).await?) as _
+            }
+        };
+        Ok(Response::new(stream))
     }
+}
 
-    async fn get_kv_snapshot(
+impl KvEventsServiceImpl {
+    /// A snapshot of `rank`, then every batch after it.
+    async fn subscribe_from_snapshot(
         &self,
-        request: Request<pb::GetKvSnapshotRequest>,
-    ) -> Result<Response<Self::GetKvSnapshotStream>, Status> {
-        let rank = request.into_inner().data_parallel_rank;
+        rank: u32,
+    ) -> Result<impl Stream<Item = Result<pb::SubscribeKvEventsResponse, Status>> + use<>, Status>
+    {
         let client = self.state.engine_core_client();
         client
             .check_kv_events_rank(rank)
@@ -153,6 +163,11 @@ impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
                 ))
             })?,
         };
+        // Subscribe before the snapshot is taken: the relay applies a batch to
+        // `blocks` before it sends it, so every batch the snapshot lacks is
+        // sent after this receiver exists.
+        let live = (client.subscribe_kv_events(rank).await)
+            .map_err(|error| subscribe_status(rank, error))?;
         let blocks = snapshot.blocks.clone();
         let (responses, received) = mpsc::channel(SNAPSHOT_RESPONSES_AHEAD);
         let timed_out = Arc::new(AtomicBool::new(false));
@@ -164,13 +179,13 @@ impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
         tokio::task::spawn_blocking(move || {
             let _one_snapshot = one_snapshot;
             let snapshot = blocks.lock().snapshot();
-            for response in snapshot {
+            for item in snapshot {
                 // A client that went away or stopped reading must not hold up
                 // the rank's next snapshot or server shutdown.
                 let send = async {
                     tokio::select! {
                         _ = shutdown.cancelled() => false,
-                        result = tokio::time::timeout_at(deadline, responses.send(response)) => {
+                        result = tokio::time::timeout_at(deadline, responses.send(item)) => {
                             match result {
                                 Ok(Ok(())) => true,
                                 Ok(Err(_)) => false,
@@ -188,11 +203,13 @@ impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
                 }
             }
         });
-        Ok(Response::new(Box::pin(kv_snapshot_responses(
+        Ok(snapshot_then_live_responses(
             received,
             timed_out,
+            live,
+            rank,
             self.shutdown.clone(),
-        ))))
+        ))
     }
 }
 
@@ -218,7 +235,7 @@ async fn kv_event_responses(
     mut live: broadcast::Receiver<Arc<SequencedKvEventBatch>>,
     data_parallel_rank: u32,
     shutdown: CancellationToken,
-    mut y: TryYielder<pb::KvEventBatch, Status>,
+    mut y: TryYielder<pb::SubscribeKvEventsResponse, Status>,
 ) -> Result<(), Status> {
     loop {
         let batch = tokio::select! {
@@ -241,40 +258,82 @@ async fn kv_event_responses(
                 return Err(Status::unavailable("the KV event relay stopped"));
             }
         };
-        y.yield_ok(batch_to_proto(sequence_number, batch)).await;
+        y.yield_ok(batch_response(sequence_number, batch)).await;
     }
 }
 
 #[try_stream]
-async fn kv_snapshot_responses(
-    mut responses: mpsc::Receiver<pb::GetKvSnapshotResponse>,
+async fn snapshot_then_live_responses(
+    mut snapshot: mpsc::Receiver<SnapshotItem>,
     timed_out: Arc<AtomicBool>,
+    mut live: broadcast::Receiver<Arc<SequencedKvEventBatch>>,
+    data_parallel_rank: u32,
     shutdown: CancellationToken,
-    mut y: TryYielder<pb::GetKvSnapshotResponse, Status>,
+    mut y: TryYielder<pb::SubscribeKvEventsResponse, Status>,
 ) -> Result<(), Status> {
-    use pb::get_kv_snapshot_response::Item;
-
-    let mut ended = false;
-    loop {
-        let response = tokio::select! {
+    let mut next = loop {
+        let item = tokio::select! {
             _ = shutdown.cancelled() => {
                 return Err(Status::unavailable("the server is shutting down"));
             }
-            response = responses.recv() => response,
+            item = snapshot.recv() => item,
         };
-        let Some(response) = response else {
-            if ended {
-                return Ok(());
-            }
+        let Some(item) = item else {
             if timed_out.load(Ordering::Relaxed) {
                 return Err(Status::deadline_exceeded("KV snapshot read timed out"));
             }
             return Err(Status::internal("KV snapshot ended before completion"));
         };
-        if matches!(response.item, Some(Item::End(_))) {
-            ended = true;
+        let next = match &item {
+            SnapshotItem::SnapshotEnd(end) => Some(end.next_sequence_number),
+            _ => None,
+        };
+        y.yield_ok(pb::SubscribeKvEventsResponse { item: Some(item) }).await;
+        if let Some(next) = next {
+            break next;
         }
-        y.yield_ok(response).await;
+    };
+
+    loop {
+        let batch = tokio::select! {
+            _ = shutdown.cancelled() => {
+                return Err(Status::unavailable("the server is shutting down"));
+            }
+            batch = live.recv() => batch,
+        };
+        let SequencedKvEventBatch {
+            sequence_number,
+            batch,
+        } = match batch {
+            Ok(batch) => Arc::unwrap_or_clone(batch),
+            Err(RecvError::Lagged(skipped)) => {
+                warn!(data_parallel_rank, skipped, "KV event subscriber lagged");
+                return Err(Status::data_loss(format!(
+                    "fell {skipped} batches behind the KV events of rank {data_parallel_rank}"
+                )));
+            }
+            Err(RecvError::Closed) => {
+                return Err(Status::unavailable("the KV event relay stopped"));
+            }
+        };
+        // Batches the snapshot already holds.
+        if sequence_number < next {
+            continue;
+        }
+        if sequence_number > next {
+            return Err(Status::data_loss(format!(
+                "lost KV event batches {next} to {} of rank {data_parallel_rank}",
+                sequence_number - 1
+            )));
+        }
+        next += 1;
+        y.yield_ok(batch_response(sequence_number, batch)).await;
+    }
+}
+
+fn batch_response(sequence_number: u64, batch: KvEventBatch) -> pb::SubscribeKvEventsResponse {
+    pb::SubscribeKvEventsResponse {
+        item: Some(SnapshotItem::Batch(batch_to_proto(sequence_number, batch))),
     }
 }
 
@@ -374,29 +433,103 @@ mod tests {
 
     use super::*;
 
+    fn snapshot_stream(
+        items: Vec<SnapshotItem>,
+        timed_out: bool,
+        live: broadcast::Receiver<Arc<SequencedKvEventBatch>>,
+    ) -> Pin<Box<impl Stream<Item = Result<pb::SubscribeKvEventsResponse, Status>>>> {
+        let (tx, rx) = mpsc::channel(items.len().max(1));
+        for item in items {
+            tx.try_send(item).unwrap();
+        }
+        drop(tx);
+        Box::pin(snapshot_then_live_responses(
+            rx,
+            Arc::new(AtomicBool::new(timed_out)),
+            live,
+            0,
+            CancellationToken::new(),
+        ))
+    }
+
+    fn sequenced(sequence_number: u64) -> Arc<SequencedKvEventBatch> {
+        Arc::new(SequencedKvEventBatch {
+            sequence_number,
+            batch: KvEventBatch {
+                ts: 0.0,
+                events: Vec::new(),
+                data_parallel_rank: Some(0),
+            },
+        })
+    }
+
+    fn end(next_sequence_number: u64) -> SnapshotItem {
+        SnapshotItem::SnapshotEnd(pb::KvSnapshotEnd {
+            next_sequence_number,
+            complete: true,
+        })
+    }
+
+    fn sequence_number(response: pb::SubscribeKvEventsResponse) -> u64 {
+        match response.item {
+            Some(SnapshotItem::Batch(batch)) => batch.sequence_number,
+            other => panic!("expected a batch, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn snapshot_stream_errors_when_producer_stops_before_end() {
-        for (timed_out_flag, expected_code) in
-            [(false, Code::Internal), (true, Code::DeadlineExceeded)]
+        for (timed_out, expected_code) in [(false, Code::Internal), (true, Code::DeadlineExceeded)]
         {
-            let (tx, rx) = mpsc::channel(2);
-            tx.send(pb::GetKvSnapshotResponse {
-                item: Some(pb::get_kv_snapshot_response::Item::Blocks(
-                    pb::KvSnapshotBlocks { events: Vec::new() },
-                )),
-            })
-            .await
-            .unwrap();
-            drop(tx);
-
-            let mut stream = Box::pin(kv_snapshot_responses(
-                rx,
-                Arc::new(AtomicBool::new(timed_out_flag)),
-                CancellationToken::new(),
-            ));
+            let (_live_tx, live) = broadcast::channel(4);
+            let blocks = SnapshotItem::SnapshotBlocks(pb::KvSnapshotBlocks { events: Vec::new() });
+            let mut stream = snapshot_stream(vec![blocks], timed_out, live);
             assert!(stream.next().await.unwrap().is_ok());
             let status = stream.next().await.unwrap().unwrap_err();
             assert_eq!(status.code(), expected_code);
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_stream_forwards_the_batches_after_the_snapshot() {
+        let (live_tx, live) = broadcast::channel(8);
+        // Batches 3 and 4 were applied before the snapshot was taken.
+        for sequence_number in [3, 4, 5, 6] {
+            live_tx.send(sequenced(sequence_number)).unwrap();
+        }
+        let mut stream = snapshot_stream(vec![end(5)], false, live);
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(first.item, Some(SnapshotItem::SnapshotEnd(_))));
+        for expected in [5, 6] {
+            assert_eq!(
+                sequence_number(stream.next().await.unwrap().unwrap()),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_stream_ends_with_data_loss_on_a_gap() {
+        let (live_tx, live) = broadcast::channel(8);
+        for sequence_number in [5, 7] {
+            live_tx.send(sequenced(sequence_number)).unwrap();
+        }
+        let mut stream = snapshot_stream(vec![end(5)], false, live);
+        stream.next().await.unwrap().unwrap();
+        assert_eq!(sequence_number(stream.next().await.unwrap().unwrap()), 5);
+        let status = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::DataLoss);
+    }
+
+    #[tokio::test]
+    async fn snapshot_stream_ends_with_data_loss_when_the_client_lags() {
+        let (live_tx, live) = broadcast::channel(2);
+        for sequence_number in 5..10 {
+            live_tx.send(sequenced(sequence_number)).unwrap();
+        }
+        let mut stream = snapshot_stream(vec![end(5)], false, live);
+        stream.next().await.unwrap().unwrap();
+        let status = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::DataLoss);
     }
 }
