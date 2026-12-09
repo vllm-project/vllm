@@ -308,6 +308,7 @@ class DeepseekV32Model(torch.nn.Module):
                     continue
                 param = params_dict[name]
                 param.weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
                 break
             else:
                 is_expert_weight = False
@@ -370,10 +371,7 @@ class DeepseekV32Model(torch.nn.Module):
                             return_success=True,
                         )
                         if success:
-                            if not is_fusion_moe_shared_experts_layer:
-                                name = name_mapped
-                            else:
-                                loaded_params.add(name_mapped)
+                            loaded_params.add(name_mapped)
                             break
                     else:
                         if is_expert_weight:
@@ -388,8 +386,7 @@ class DeepseekV32Model(torch.nn.Module):
                         param = params_dict[name]
                         loader = getattr(param, "weight_loader", default_weight_loader)
                         loader(param, loaded_weight)
-            if name is not None and not is_fusion_moe_shared_experts_layer:
-                loaded_params.add(name)
+                        loaded_params.add(name)
         return loaded_params
 
 
