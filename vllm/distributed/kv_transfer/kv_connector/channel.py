@@ -104,7 +104,7 @@ class KVConnectorChannelSender:
         )
         # Fail instead of dropping reports while the engine core is not connected.
         self._socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
-        # Peers send nothing but the engine core's connection probe.
+        # Peers send nothing but the engine core's first message.
         self._socket.setsockopt(zmq.RCVHWM, 1)
         self.address: str = self._socket.getsockopt(zmq.LAST_ENDPOINT).decode()
         self._engine_id = engine_id
@@ -126,8 +126,8 @@ class KVConnectorChannelSender:
             except zmq.ZMQError as e:
                 if e.errno != zmq.EHOSTUNREACH:
                     raise
-            # The engine core's connection announces itself with an empty
-            # message; anything that arrives is discarded unread.
+            # The engine core announces its connection with an empty message;
+            # anything that arrives is discarded unread.
             timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
             if not self._socket.poll(timeout_ms):
                 raise RuntimeError(
@@ -146,9 +146,7 @@ class KVConnectorChannelReceiver:
 
     def __init__(self, worker_addresses: list[str], engine_id: bytes):
         self._ctx = zmq.Context()
-        # Only the receiver thread uses the sockets once it starts. Each new
-        # connection sends an empty message, which tells the worker that it
-        # can send.
+        # Only the receiver thread uses the sockets once it starts.
         sockets = [
             make_zmq_socket(
                 self._ctx,
@@ -157,10 +155,13 @@ class KVConnectorChannelReceiver:
                 bind=False,
                 identity=engine_id,
                 linger=0,
-                probe_router=True,
             )
             for address in worker_addresses
         ]
+        for socket in sockets:
+            # As the engine cores do on the frontend's input socket: a first
+            # message tells the worker that it can send to this routing id.
+            socket.send(b"")
         self._incoming = queue.SimpleQueue[KVReport]()
         self._streams = KVReportStreams()
         threading.Thread(
