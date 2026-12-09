@@ -475,6 +475,7 @@ def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
         speculative_config=SimpleNamespace(
             draft_model_config=SimpleNamespace(
                 hf_config=hf_config,
+                model="test-draft",
                 quantization=None,
             ),
             num_speculative_tokens=4,
@@ -571,6 +572,8 @@ def _dflash_vocab_test_config(
     architecture: str,
     has_embed_tokens: bool | None,
     has_lm_head: bool | None,
+    *,
+    checkpoint: str = "test-draft",
 ):
     dflash_config = {"selector_rank": 2, "selector_top_k": 2}
     if has_embed_tokens is not None:
@@ -589,7 +592,7 @@ def _dflash_vocab_test_config(
     )
     return SimpleNamespace(
         speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(hf_config=hf_config)
+            draft_model_config=SimpleNamespace(hf_config=hf_config, model=checkpoint)
         ),
         model_config=SimpleNamespace(
             dtype=torch.float32,
@@ -685,12 +688,16 @@ def test_legacy_non_dflash2_config_keeps_eager_vocab_modules(monkeypatch):
     assert model.has_own_lm_head is False
 
 
-def test_legacy_dflash2_config_defaults_to_shared_vocab_modules(monkeypatch):
+@pytest.mark.parametrize(
+    "checkpoint", ["incoai/Qwen3.8-27B-DFlash2", "z-lab/Qwen3.8-27B-DFlash2"]
+)
+def test_original_dflash2_checkpoints_default_to_shared_vocab(monkeypatch, checkpoint):
     _patch_dflash_vocab_modules(monkeypatch)
     vllm_config = _dflash_vocab_test_config(
         "DFlash2DraftModel",
         None,
         None,
+        checkpoint=checkpoint,
     )
     with set_current_vllm_config(vllm_config):
         model = DFlash2Qwen3ForCausalLM(vllm_config=vllm_config)
@@ -699,6 +706,40 @@ def test_legacy_dflash2_config_defaults_to_shared_vocab_modules(monkeypatch):
     assert model.lm_head is None
     assert model.has_own_embed_tokens is False
     assert model.has_own_lm_head is False
+
+
+def test_unrecognized_legacy_dflash2_loads_checkpoint_vocab_weights(monkeypatch):
+    _patch_dflash_vocab_modules(monkeypatch)
+    vllm_config = _dflash_vocab_test_config("DFlash2DraftModel", None, None)
+    with set_current_vllm_config(vllm_config):
+        model = DFlash2Qwen3ForCausalLM(vllm_config=vllm_config)
+
+    embedding = torch.full((8, 4), 2.0)
+    lm_head = torch.full((8, 4), 3.0)
+    model.load_weights(
+        [("embed_tokens.weight", embedding), ("lm_head.weight", lm_head)]
+    )
+
+    assert model.has_own_embed_tokens and model.has_own_lm_head
+    torch.testing.assert_close(model.model.embed_tokens.weight, embedding)
+    torch.testing.assert_close(model.lm_head.weight, lm_head)
+
+
+def test_legacy_dflash2_top_level_head_flag_overrides_sharing_default(monkeypatch):
+    _patch_dflash_vocab_modules(monkeypatch)
+    vllm_config = _dflash_vocab_test_config(
+        "DFlash2DraftModel", None, None, checkpoint="incoai/Qwen3.8-27B-DFlash2"
+    )
+    vllm_config.speculative_config.draft_model_config.hf_config.has_own_lm_head = True
+    with set_current_vllm_config(vllm_config):
+        model = DFlash2Qwen3ForCausalLM(vllm_config=vllm_config)
+
+    lm_head = torch.full((8, 4), 3.0)
+    model.load_weights([("lm_head.weight", lm_head)])
+
+    assert model.model.embed_tokens is None
+    assert model.has_own_lm_head
+    torch.testing.assert_close(model.lm_head.weight, lm_head)
 
 
 @pytest.mark.skip_global_cleanup

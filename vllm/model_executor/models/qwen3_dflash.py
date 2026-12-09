@@ -12,7 +12,7 @@ from transformers import Qwen3Config
 
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
@@ -60,20 +60,28 @@ from .utils import (
 logger = init_logger(__name__)
 
 _SLIDING_ATTENTION = "sliding_attention"
+_SHARED_VOCAB_DFLASH2_CHECKPOINTS = frozenset(
+    {"incoai/Qwen3.8-27B-DFlash2", "z-lab/Qwen3.8-27B-DFlash2"}
+)
 
 
-def _get_vocab_module_ownership(config: Qwen3Config, module: str) -> bool | None:
+def _get_vocab_module_ownership(
+    draft_model_config: ModelConfig, module: str
+) -> bool | None:
     """Return configured ownership, or None for legacy key-based detection."""
+    config = draft_model_config.hf_config
     dflash_config = getattr(config, "dflash_config", None) or {}
     key = f"has_own_{module}"
     if key in dflash_config:
         return bool(dflash_config[key])
+    if module == "lm_head" and getattr(config, key, False):
+        return True
 
-    # The original DFlash2 checkpoint predates explicit ownership metadata and
-    # shares both vocabulary modules with its target. Preserve that behavior
-    # without imposing it on future DFlash2 checkpoints that set the flags.
-    architectures = getattr(config, "architectures", None) or []
-    if "DFlash2DraftModel" in architectures:
+    # The original DFlash2 release and its mirror omit both vocabulary modules.
+    if (
+        "DFlash2DraftModel" in (getattr(config, "architectures", None) or [])
+        and draft_model_config.model in _SHARED_VOCAB_DFLASH2_CHECKPOINTS
+    ):
         return False
     return None
 
@@ -498,7 +506,9 @@ class DFlashQwen3Model(nn.Module):
 
         current_vllm_config = get_current_vllm_config()
 
-        embed_ownership = _get_vocab_module_ownership(self.config, "embed_tokens")
+        embed_ownership = _get_vocab_module_ownership(
+            speculative_config.draft_model_config, "embed_tokens"
+        )
         self.embed_tokens: VocabParallelEmbedding | None = (
             VocabParallelEmbedding(
                 self.config.vocab_size,
@@ -919,8 +929,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             start_layer_id=target_layer_num,
         )
 
-        embed_ownership = _get_vocab_module_ownership(self.config, "embed_tokens")
-        lm_head_ownership = _get_vocab_module_ownership(self.config, "lm_head")
+        embed_ownership = _get_vocab_module_ownership(
+            self.draft_model_config, "embed_tokens"
+        )
+        lm_head_ownership = _get_vocab_module_ownership(
+            self.draft_model_config, "lm_head"
+        )
         # Unknown legacy configs keep their eagerly constructed modules unless
         # the standard loader later determines that the checkpoint omits them.
         self.has_own_embed_tokens = embed_ownership is not False
@@ -934,7 +948,6 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 quant_config=(
                     get_draft_quant_config(vllm_config)
                     if lm_head_ownership is True
-                    or getattr(self.config, "has_own_lm_head", False)
                     else None
                 ),
                 prefix=maybe_prefix(prefix, "lm_head"),
@@ -1059,8 +1072,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 includes_lm_head = True
             model_weights[name] = loaded_weight
 
-        embed_ownership = _get_vocab_module_ownership(self.config, "embed_tokens")
-        lm_head_ownership = _get_vocab_module_ownership(self.config, "lm_head")
+        embed_ownership = _get_vocab_module_ownership(
+            self.draft_model_config, "embed_tokens"
+        )
+        lm_head_ownership = _get_vocab_module_ownership(
+            self.draft_model_config, "lm_head"
+        )
         if embed_ownership is None:
             self.has_own_embed_tokens = includes_embed_tokens
         if lm_head_ownership is None:
