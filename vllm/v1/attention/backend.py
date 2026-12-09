@@ -1111,7 +1111,7 @@ class AttentionImplBase(ABC, Generic[T]):
     def get_impl_variants(self) -> tuple["AttentionImplBase", ...]:
         return (self,)
 
-    def prepare_for_batch(self, attn_metadata: T | None) -> None:
+    def prepare_for_batch(self, backend: "AttentionBackend | None") -> None:
         """Prepare implementation-specific state for the current batch."""
 
     def reserve_workspace(self) -> None:
