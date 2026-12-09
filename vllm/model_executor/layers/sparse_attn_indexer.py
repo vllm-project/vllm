@@ -25,6 +25,7 @@ from vllm.distributed import (
     get_pcp_group,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
@@ -97,6 +98,8 @@ if TYPE_CHECKING:
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
+
+logger = init_logger(__name__)
 
 
 def _assert_cutedsl_dcp_merge_supported(

@@ -7,6 +7,7 @@ import time
 
 import torch
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import init_logger
@@ -151,9 +152,6 @@ def deep_select_topk(
 # ---------------------------------------------------------------------------
 # Backend selection
 # ---------------------------------------------------------------------------
-
-
-logger = init_logger(__name__)
 
 
 @functools.cache
