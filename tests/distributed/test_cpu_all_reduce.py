@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for cpu_all_reduce_ (gloo, CPU only)."""
 
+import time
+from datetime import timedelta
+
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from vllm.config.parallel import ParallelConfig
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.distributed.utils import (
     cpu_all_reduce_,
@@ -70,6 +74,16 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
     cpu_all_reduce_(t, stateless_pg)
     torch.testing.assert_close(t, expected, rtol=0, atol=0)
 
+    # The DP state sync all-gathers per-rank scheduler state in the same reduce.
+    has_unfinished, pause_consensus, states = ParallelConfig().sync_dp_state(
+        stateless_pg,
+        has_unfinished=rank == 0,
+        pending_pause=True,
+        scheduler_state=[rank + 0.1, -rank / 3],
+    )
+    assert has_unfinished and pause_consensus
+    assert states == [[r + 0.1, -r / 3] for r in range(world_size)]
+
     dist.destroy_process_group()
 
 
@@ -82,3 +96,23 @@ def test_cpu_all_reduce(world_size: int):
         nprocs=world_size,
         join=True,
     )
+
+
+def _timeout_worker(rank: int, world_size: int, port: int):
+    pg = stateless_init_torch_distributed_process_group(
+        "127.0.0.1", port, rank, world_size, backend="gloo"
+    )
+    if rank != 0:
+        # Never joins the all-reduce; rank 0's p2p wait must time out
+        # well before this peer goes away.
+        time.sleep(5)
+        return
+    t = _make_input(rank, world_size, 0)
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="Timed out"):
+        cpu_all_reduce_(t, pg, timeout=timedelta(seconds=1))
+    assert time.monotonic() - start < 3
+
+
+def test_cpu_all_reduce_timeout():
+    mp.spawn(_timeout_worker, args=(2, get_open_port()), nprocs=2, join=True)

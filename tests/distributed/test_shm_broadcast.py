@@ -10,6 +10,7 @@ import threading
 import time
 import weakref
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import multiprocess as mp
@@ -50,7 +51,7 @@ def distributed_run(fn, world_size, timeout=60, mp_context=None):
         fn: Function to run in each process
         world_size: Number of processes to spawn
         timeout: Maximum time in seconds to wait for processes (default: 60)
-        mp_context: Optional multiprocess context (e.g. ``mp.get_context("spawn")``)
+        mp_context: Optional multiprocess context (e.g. `mp.get_context("spawn")`)
             for workers that must not inherit the parent's thread/CUDA state.
 
     """
@@ -133,7 +134,7 @@ def worker_fn():
     else:
         recv = [None, None]
         dist.broadcast_object_list(recv, src=0)
-        ip, port = recv  # type: ignore
+        ip, port = recv
 
     stateless_pg = StatelessProcessGroup.create(ip, port, rank, dist.get_world_size())
 
@@ -148,7 +149,7 @@ def worker_fn():
         else:
             recv = [None]
             dist.broadcast_object_list(recv, writer_rank)
-            seed = recv[0]  # type: ignore
+            seed = recv[0]
 
         if pg == dist.group.WORLD:
             dist.barrier()
@@ -668,6 +669,33 @@ def test_reader_rechecks_shm_after_idle_wait_timeout_without_notify():
             socket.close(linger=0)
 
 
+def test_busy_reader_consumes_write_notifications():
+    """A reader that never goes idle must still service its notify socket,
+    otherwise libzmq queues a command per notification and memory grows with
+    every message read.
+    """
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024,
+        max_chunks=1,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    notify_socket = reader._spin_condition.local_notify_socket
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+
+        writer.enqueue("payload")
+        assert notify_socket.poll(timeout=5000)
+        with mock.patch.object(shm_broadcast, "SHM_NOTIFY_POLL_INTERVAL_S", 0):
+            assert reader.dequeue(timeout=5) == "payload"
+        assert not notify_socket.poll(timeout=0)
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
 def test_acquire_read_releases_slot_when_reader_raises():
     writer = MessageQueue(
         n_reader=1,
@@ -699,6 +727,83 @@ def test_acquire_read_releases_slot_when_reader_raises():
         reader.shutdown()
 
 
+def test_readable_reports_pending_message_without_consuming():
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024 * 1024,
+        max_chunks=2,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+
+        assert not reader.readable()
+        writer.enqueue("first")
+        writer.enqueue("second")
+        # Checking readability doesn't consume the message.
+        assert reader.readable()
+        assert reader.readable()
+        assert reader.dequeue(timeout=5) == "first"
+        assert reader.readable()
+        assert reader.dequeue(timeout=5) == "second"
+        assert not reader.readable()
+
+        reader.shutdown()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            reader.readable()
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
+def test_spin_until_readable_returns_on_each_condition():
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024 * 1024,
+        max_chunks=2,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+        far_future = time.monotonic() + 60
+
+        # None of these would return before the deadline if the condition failed.
+        reader.spin_until_readable(["input"], far_future)
+        reader.spin_until_readable([], time.monotonic())
+        assert not reader.readable()
+
+        threading.Timer(0.05, writer.enqueue, args=("message",)).start()
+        reader.spin_until_readable([], far_future)
+        assert reader.readable()
+        # Doesn't consume the message.
+        assert reader.dequeue(timeout=5) == "message"
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
+def test_spin_until_readable_sleeps_on_remote_socket():
+    reader = mock.Mock(_is_local_reader=False, _is_remote_reader=True)
+    MessageQueue.spin_until_readable(reader, [], time.monotonic() + 60)
+    reader.remote_socket.poll.assert_called_once_with(
+        timeout=shm_broadcast.REMOTE_POLL_WAIT_MS
+    )
+    reader.buffer.get_metadata.assert_not_called()
+
+
+def test_readable_does_not_wait_on_remote_socket():
+    reader = mock.Mock(
+        shutting_down=False, _is_local_reader=False, _is_remote_reader=True
+    )
+    reader.remote_socket.poll.return_value = 0
+    assert MessageQueue.readable(reader) is False
+    reader.remote_socket.poll.assert_called_once_with(timeout=0)
+
+
 def test_reader_in_reference_cycle_is_collected_without_blocking():
     writer = MessageQueue(
         n_reader=1,
@@ -707,7 +812,7 @@ def test_reader_in_reference_cycle_is_collected_without_blocking():
         max_chunks=1,
     )
     reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    reader.cycle = reader
+    reader.cycle = reader  # type: ignore[attr-defined]
     reader_ref = weakref.ref(reader)
     del reader
 
@@ -913,7 +1018,10 @@ def test_remote_subscribe_addr_unique_concurrent_writers(
 def _make_arena(n_reader: int = 2, slot_bytes: int = 4 << 20, n_slots: int = 3):
     """Writer arena plus attached per-reader arenas (same process)."""
     writer = ShmTensorArena(n_reader, slot_bytes, n_slots)
-    readers = [ShmTensorArena(*writer.handle(), reader_rank=i) for i in range(n_reader)]
+    readers = [
+        ShmTensorArena(*writer.handle(), reader_rank=i)  # type: ignore[misc]
+        for i in range(n_reader)
+    ]
     return writer, readers
 
 
@@ -1279,6 +1387,7 @@ def test_tensor_arena_registry_is_weak_and_survives_shutdown():
     handle = writer_mq.export_handle()
     reader_mq = MessageQueue.create_from_handle(handle, rank=0)
 
+    assert reader_mq.tensor_arena is not None
     name = reader_mq.tensor_arena.shared_memory.name
     assert shm_tensor_arena._TENSOR_ARENAS[name] is reader_mq.tensor_arena
 
@@ -1302,6 +1411,7 @@ def test_create_from_handle_tolerates_arena_attach_failure():
     as the sibling `ShmRingBuffer` path."""
     writer_mq = MessageQueue(n_reader=1, n_local_reader=1, enable_shm_tensor_arena=True)
     handle = writer_mq.export_handle()
+    assert handle.tensor_arena_handle is not None
     n_reader, slot_bytes, n_slots, _real_name = handle.tensor_arena_handle
     bogus_handle = dataclasses.replace(
         handle,
@@ -1337,7 +1447,7 @@ def worker_fn_arena_broadcast():
             max_chunk_bytes=8 * 1024 * 1024,
             enable_shm_tensor_arena=True,
         )
-        handles = [message_queue.export_handle()]
+        handles: list[Any] = [message_queue.export_handle()]
         dist.broadcast_object_list(handles, src=writer_rank)
     else:
         handles = [None]

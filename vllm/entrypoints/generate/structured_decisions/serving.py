@@ -73,6 +73,14 @@ class ServingStructuredDecisions(BaseServingDecisions):
     ) -> StructuredDecisionResponse | ErrorResponse:
         if (error := await self._check_model(request)) is not None:  # type: ignore[arg-type]
             return error
+        renderer = self.strategy.context.online_renderer
+        if (
+            error := renderer.validate_chat_template(
+                request_chat_template=None,
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
+        ) is not None:
+            return error
         engine_client = self.strategy.context.engine_client
         if engine_client.errored:
             raise engine_client.dead_error
@@ -81,6 +89,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
         request_id = f"decision-{base_id}"
         try:
             questions = parse_questions(request, self.limits)
+            read_kwargs = self._read_kwargs(request.read_kwargs)
             media = self._media(request)
             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
             joint = self._admit(questions, request.joint)
@@ -101,6 +110,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
                 media=media,
+                **read_kwargs,
             )
         except StructuredDecisionError as e:
             return self.create_error_response(e)

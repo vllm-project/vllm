@@ -8,14 +8,15 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
-use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
-use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::utility::PauseMode as EnginePauseMode;
+use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
+use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
 
 use super::{ControlServer, pb};
 use crate::config::LoraModulePath;
-use crate::lora::{LoadLoraError, LoraDisabledError, LoraPathAccessError, UnloadLoraError};
+use crate::lora::{
+    LoadLoraError, LoadedLora, LoraDisabledError, LoraPathAccessError, UnloadLoraError,
+};
 use crate::state::AppState;
 
 pub(crate) type ControlGrpcService = ControlServer<ControlServiceImpl>;
@@ -100,6 +101,14 @@ impl ControlServiceImpl {
         })
     }
 
+    fn require_profiler(&self) -> Result<(), Status> {
+        self.state.profiler.is_some().then_some(()).ok_or_else(|| {
+            Status::failed_precondition(
+                "the profiler is not configured; start vLLM with --profiler-config",
+            )
+        })
+    }
+
     fn require_sleep_mode(&self) -> Result<(), Status> {
         self.sleep_mode_enabled().then_some(()).ok_or_else(|| {
             Status::failed_precondition(
@@ -146,7 +155,7 @@ fn weight_version(value: String) -> Result<String, Status> {
     Ok(value)
 }
 
-fn lora_to_proto(adapter: &LoraRequest) -> pb::LoraAdapter {
+fn lora_to_proto(adapter: &LoadedLora) -> pb::LoraAdapter {
     pb::LoraAdapter {
         lora_id: adapter.lora_int_id.min(i64::MAX as u64) as i64,
         lora_name: adapter.lora_name.clone(),
@@ -158,6 +167,7 @@ fn load_lora_status(error: LoadLoraError) -> Status {
     let code = match &error {
         LoadLoraError::Disabled(_) => Code::FailedPrecondition,
         LoadLoraError::InvalidAdapter { .. } => Code::InvalidArgument,
+        LoadLoraError::PathAccess(LoraPathAccessError::NotFound { .. }) => Code::NotFound,
         LoadLoraError::PathAccess(LoraPathAccessError::InvalidPath { .. }) => Code::InvalidArgument,
         LoadLoraError::PathAccess(LoraPathAccessError::InvalidConfiguration { .. }) => {
             Code::Internal
@@ -174,9 +184,7 @@ fn unload_lora_status(error: UnloadLoraError) -> Status {
     let code = match &error {
         UnloadLoraError::Disabled(_) => Code::FailedPrecondition,
         UnloadLoraError::NotFound { .. } => Code::NotFound,
-        UnloadLoraError::IntIdMismatch { .. }
-        | UnloadLoraError::Engine { .. }
-        | UnloadLoraError::NotRemoved { .. } => Code::Internal,
+        UnloadLoraError::IntIdMismatch { .. } | UnloadLoraError::Engine { .. } => Code::Internal,
     };
     Status::new(code, error.to_report_string())
 }
@@ -218,6 +226,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             rl_capabilities: Some(self.rl_capabilities()),
             proto_version: pb::VERSION.to_string(),
             effective_attention_block_size: self.client().effective_attention_block_size(),
+            num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
         }))
     }
 
@@ -230,8 +239,9 @@ impl pb::control_server::Control for ControlServiceImpl {
             model_id: self.state.chat.text().model_id().to_string(),
             served_model_name: self.state.primary_model_name().to_string(),
             served_model_aliases: served.iter().skip(1).cloned().collect(),
-            // GenerateRequest accepts both prompt representations.
-            supports_text_input: true,
+            // Without a tokenizer (`--skip-tokenizer-init`), text prompts,
+            // text output and stop strings are rejected.
+            supports_text_input: self.state.chat.text().has_tokenizer(),
             supports_token_ids_input: true,
             supports_lora: self.ready().supports_lora,
             supports_multimodal: self.state.chat.supports_multimodal(),
@@ -326,7 +336,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
         let client = self.state.engine_core_client();
-        let sources = client.ready_responses().into_iter().filter_map(kv_event_source).collect();
+        let sources = client.ready_responses().into_iter().flat_map(kv_event_sources).collect();
         Ok(Response::new(pb::GetKvEventSourcesResponse { sources }))
     }
 
@@ -376,10 +386,14 @@ impl pb::control_server::Control for ControlServiceImpl {
         self.require_sleep_mode()?;
         let request = request.into_inner();
         let mode = pause_mode(request.mode)?;
-        let level = request.level.unwrap_or(1);
+        let level = match request.level {
+            Some(level) => SleepLevel::try_from(level).map_err(Status::invalid_argument)?,
+            None => SleepLevel::OffloadWeights,
+        };
+        let reset_connector = request.reset_connector.unwrap_or(true);
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .sleep(level, mode)
+            .sleep(level, mode, reset_connector)
             .await
             .map_err(|error| utility_status("sleep", error))?;
         Ok(Response::new(pb::SleepResponse {}))
@@ -517,15 +531,74 @@ impl pb::control_server::Control for ControlServiceImpl {
             weight_version,
         }))
     }
-}
 
-pub(super) fn kv_event_source(response: &EngineCoreReadyResponse) -> Option<pb::KvEventSource> {
-    let config = response.kv_events_config.as_ref()?;
-    if !config.enable_kv_cache_events || config.publisher != "zmq" {
-        return None;
+    async fn reset_prefix_cache(
+        &self,
+        request: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        let request = request.into_inner();
+        let success = self
+            .client()
+            .reset_prefix_cache(request.reset_running_requests, request.reset_external)
+            .await
+            .map_err(|error| utility_status("reset_prefix_cache", error))?;
+        Ok(Response::new(pb::ResetPrefixCacheResponse { success }))
     }
 
-    Some(pb::KvEventSource {
+    async fn start_profile(
+        &self,
+        request: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        self.require_profiler()?;
+        let request = request.into_inner();
+        let profiler_kwargs = (!request.profiler_kwargs_json.is_empty())
+            .then(|| json_object(&request.profiler_kwargs_json, "profiler_kwargs_json"))
+            .transpose()?;
+        self.client()
+            .start_profile(
+                request.profile_prefix.as_deref(),
+                request.delay_iterations,
+                request.max_iterations,
+                profiler_kwargs.as_ref().and_then(JsonValue::as_object),
+            )
+            .await
+            .map_err(|error| match error {
+                EngineCoreClientError::ProfileAlreadyActive => Status::failed_precondition(
+                    "a profiling session is already active; call StopProfile before starting \
+                     another session",
+                ),
+                EngineCoreClientError::InvalidProfilePrefix => {
+                    Status::invalid_argument(error.to_string())
+                }
+                error => utility_status("start_profile", error),
+            })?;
+        Ok(Response::new(pb::StartProfileResponse {}))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        self.require_profiler()?;
+        self.client()
+            .stop_profile(None)
+            .await
+            .map_err(|error| utility_status("stop_profile", error))?;
+        Ok(Response::new(pb::StopProfileResponse {}))
+    }
+}
+
+/// The engine's ZMQ publisher, and the `KvEvents` stream of this server when
+/// the engine publishes to it.
+pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::KvEventSource> {
+    let Some(config) = response.kv_events_config.as_ref() else {
+        return Vec::new();
+    };
+    if !config.enable_kv_cache_events || config.publisher != "zmq" {
+        return Vec::new();
+    }
+
+    let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),
         endpoint: config.endpoint.clone(),
         topic: config.topic.clone(),
@@ -536,5 +609,31 @@ pub(super) fn kv_event_source(response: &EngineCoreReadyResponse) -> Option<pb::
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
-    })
+    }];
+    if config.frontend_endpoint.is_some() {
+        sources.push(pb::KvEventSource {
+            transport: "grpc".to_string(),
+            data_parallel_rank: Some(response.data_parallel_rank),
+            encoding: "protobuf".to_string(),
+            schema_version: 1,
+            ..Default::default()
+        });
+    }
+    sources
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::Code;
+
+    use super::load_lora_status;
+    use crate::lora::{LoadLoraError, LoraPathAccessError};
+
+    #[test]
+    fn load_lora_reports_missing_adapter_path_as_not_found() {
+        let status = load_lora_status(LoadLoraError::PathAccess(LoraPathAccessError::NotFound {
+            lora_path: "/not/an/adapter".to_string(),
+        }));
+        assert_eq!(status.code(), Code::NotFound);
+    }
 }

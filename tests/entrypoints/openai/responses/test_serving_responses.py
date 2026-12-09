@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
@@ -34,9 +35,12 @@ from openai.types.responses.tool import (
 )
 from openai_harmony import Message as OpenAIHarmonyMessage
 from openai_harmony import Role
+from pydantic import ValidationError
+from starlette.requests import Request
 
 import vllm.envs as envs
 from tests.entrypoints.openai.chat_completion.test_serving_chat import MockModelConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -71,22 +75,39 @@ from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
-from vllm.renderers import TokenizeParams
+from vllm.renderers import BaseRenderer, TokenizeParams
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.stats import RequestStateStats
 
 pytestmark = pytest.mark.skip_global_cleanup
 
 
+def _mock_responses_renderer(
+    *, chat_template_config: ChatTemplateConfig | None = None, **kwargs
+) -> MagicMock:
+    renderer = MagicMock(chat_template_config=chat_template_config, **kwargs)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.resolve_responses_chat_params = (
+        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
+    )
+    return renderer
+
+
 def _new_online_renderer() -> OnlineRenderer:
     renderer = OnlineRenderer.__new__(OnlineRenderer)
     renderer.exclude_tools_when_tool_choice_none = False
     renderer.parser = None
-    renderer.trust_request_chat_template = True
+    renderer.renderer = MagicMock(
+        chat_template_config=ChatTemplateConfig(trust_request_chat_template=True)
+    )
+    renderer.renderer.validate_chat_template = (
+        BaseRenderer.validate_chat_template.__get__(renderer.renderer)
+    )
     return renderer
 
 
@@ -182,6 +203,117 @@ def test_extract_tool_types(monkeypatch: pytest.MonkeyPatch) -> None:
     }
 
 
+def _echoed_response(**request_fields) -> dict:
+    """Build a request with the given fields and return the response as JSON."""
+    request = ResponsesRequest(
+        model="test-model",
+        input="Alice and Bob are going to a science fair on Friday.",
+        **request_fields,
+    )
+
+    r = ResponsesResponse.from_request(
+        request=request,
+        sampling_params=request.to_sampling_params(default_max_tokens=16),
+        model_name="test-model",
+        created_time=0,
+        output=[],
+        status="completed",
+        usage=None,
+    )
+
+    return r.model_dump(mode="json")
+
+
+def test_prompt_cache_key_is_echoed() -> None:
+    response = _echoed_response(
+        prompt_cache_key="tenant-a",
+        safety_identifier="user-1234",
+        prompt_cache_retention="in_memory",
+    )
+
+    assert response["prompt_cache_key"] == "tenant-a"
+
+
+def test_safety_identifier_is_echoed() -> None:
+    response = _echoed_response(safety_identifier="user-1234")
+    assert response["safety_identifier"] == "user-1234"
+
+
+def test_safety_identifier_defaults_to_none() -> None:
+    assert _echoed_response()["safety_identifier"] is None
+
+
+@pytest.mark.parametrize(
+    "sent, echoed",
+    [("in_memory", "in_memory"), ("in-memory", "in_memory"), ("24h", "24h")],
+)
+def test_prompt_cache_retention_is_echoed(sent: str, echoed: str) -> None:
+    response = _echoed_response(prompt_cache_retention=sent)
+    assert response["prompt_cache_retention"] == echoed
+
+
+def test_prompt_cache_retention_rejects_unknown_value() -> None:
+    with pytest.raises(ValidationError):
+        ResponsesRequest(model="test-model", input="hi", prompt_cache_retention="1w")
+
+
+def test_prompt_cache_options_echo_applied_defaults() -> None:
+    response = _echoed_response(
+        prompt_cache_options={"mode": "explicit"},
+    )
+
+    assert response["prompt_cache_options"] == {
+        "mode": "explicit",
+        "ttl": "30m",
+        "comparison_response_id": None,
+    }
+
+
+def test_prompt_cache_options_rejects_unknown_ttl() -> None:
+    with pytest.raises(ValidationError):
+        ResponsesRequest(
+            model="test-model",
+            input="hi",
+            prompt_cache_options={"ttl": "1h"},
+        )
+
+
+def test_prompt_cache_options_request_accepts_prewarm() -> None:
+    request = ResponsesRequest(
+        model="test-model",
+        input="hi",
+        prompt_cache_options={"mode": "explicit", "prewarm": True},
+    )
+
+    assert request.prompt_cache_options is not None
+    assert request.prompt_cache_options.prewarm is True
+
+
+def test_prompt_cache_options_response_drops_prewarm() -> None:
+    response = _echoed_response(
+        prompt_cache_options={"mode": "explicit", "prewarm": True},
+    )
+
+    assert response["prompt_cache_options"] == {
+        "mode": "explicit",
+        "ttl": "30m",
+        "comparison_response_id": None,
+    }
+
+
+def test_created_event_carries_echoed_fields() -> None:
+    event = ResponseCreatedEvent(
+        type="response.created",
+        sequence_number=0,
+        response=_echoed_response(
+            prompt_cache_key="tenant-a", safety_identifier="user-1234"
+        ),
+    )
+
+    assert event.response.prompt_cache_key == "tenant-a"
+    assert event.response.safety_identifier == "user-1234"
+
+
 @pytest.mark.skip_global_cleanup
 def test_response_created_event_uses_public_json_schema_alias() -> None:
     schema = {
@@ -236,19 +368,26 @@ def test_response_created_event_uses_public_json_schema_alias() -> None:
 async def test_online_renderer_renders_non_harmony_responses_with_explicit_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    renderer = _new_online_renderer()
-    renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {"server_default": "kept"}
-    renderer.parser = None
-    preprocess_chat = AsyncMock(
+    base_renderer = _mock_responses_renderer(
+        is_mistral_tokenizer=False,
+        chat_template_config=ChatTemplateConfig(
+            chat_template="server-template",
+            chat_template_content_format="string",
+            default_chat_template_kwargs={"server_default": "kept"},
+        ),
+    )
+    renderer = OnlineRenderer(
+        model_config=MockModelConfig(),
+        renderer=base_renderer,
+        request_logger=None,
+    )
+    render_chat = AsyncMock(
         return_value=(
-            [],
+            [[]],
             [tokens_input([11, 12, 13], cache_salt="request-salt")],
         )
     )
-    monkeypatch.setattr(renderer, "preprocess_chat", preprocess_chat)
+    monkeypatch.setattr(base_renderer, "render_chat_async", render_chat)
     previous_messages = [
         {"role": "system", "content": "old instructions"},
         {"role": "user", "content": "first"},
@@ -295,11 +434,94 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert previous_messages[0]["content"] == "old instructions"
     assert previous_outputs[0].content[0].text == "prior answer"
 
-    preprocess_kwargs = preprocess_chat.call_args.kwargs
-    assert preprocess_kwargs["default_template"] == "server-template"
-    assert preprocess_kwargs["default_template_content_format"] == "string"
-    assert preprocess_kwargs["default_template_kwargs"]["server_default"] == "kept"
-    assert preprocess_kwargs["default_template_kwargs"]["request_default"] == "kept"
+    chat_params = render_chat.call_args.args[1]
+    assert chat_params.chat_template == "server-template"
+    assert chat_params.chat_template_content_format == "string"
+    assert chat_params.chat_template_kwargs["server_default"] == "kept"
+    assert chat_params.chat_template_kwargs["request_default"] == "kept"
+
+
+_REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chat_template", "content_format", "exclude_tools", "expected"),
+    [
+        (
+            _REFERENCE_TEMPLATE,
+            "openai",
+            False,
+            [{"type": "tool_reference", "name": "jira_search"}],
+        ),
+        ("{{ messages }}", "openai", False, None),
+        # Parts would be flattened to their names.
+        (_REFERENCE_TEMPLATE, "string", False, None),
+        # tool_choice="none" with the tools left out of the template.
+        (_REFERENCE_TEMPLATE, "openai", True, None),
+    ],
+    ids=[
+        "template_renders_tool_reference",
+        "template_does_not",
+        "string_content_format",
+        "tools_excluded",
+    ],
+)
+async def test_online_renderer_tool_search_output_follows_template(
+    monkeypatch: pytest.MonkeyPatch,
+    chat_template,
+    content_format,
+    exclude_tools,
+    expected,
+):
+    import vllm.renderers.online_renderer as online_renderer_module
+    from vllm.renderers.hf import HfRenderer
+
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.chat_template_config.chat_template = None
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
+    renderer.model_config = MockModelConfig()
+    renderer.renderer = MagicMock(
+        spec=HfRenderer, chat_template_config=renderer.chat_template_config
+    )
+    renderer.renderer.tokenizer = MagicMock()
+    renderer.exclude_tools_when_tool_choice_none = exclude_tools
+    renderer.renderer.resolve_chat_template.return_value = chat_template
+    monkeypatch.setattr(
+        online_renderer_module,
+        "resolve_chat_template_content_format",
+        MagicMock(return_value=content_format),
+    )
+    monkeypatch.setattr(
+        renderer,
+        "preprocess_chat",
+        AsyncMock(return_value=([], [tokens_input([1, 2])])),
+    )
+    jira = {
+        "type": "function",
+        "name": "jira_search",
+        "defer_loading": True,
+        "parameters": {"type": "object", "properties": {}},
+    }
+    request = ResponsesRequest(
+        input=[
+            {"type": "tool_search_call", "call_id": "c1", "arguments": {}},
+            {"type": "tool_search_output", "call_id": "c1", "tools": [jira]},
+        ],
+        tools=[{"type": "tool_search", "execution": "client"}, jira],
+        tool_choice="none" if exclude_tools else "auto",
+    )
+
+    result = await renderer.render_responses(request)
+
+    assert not isinstance(result, ErrorResponse)
+    content = result.messages[-1]["content"]
+    if expected is None:
+        assert json.loads(content)["name"] == "jira_search"
+    else:
+        assert content == expected
 
 
 _REUSED_IDS = [10, 20, 30]
@@ -315,10 +537,11 @@ async def _render_responses_with_reuse(
 ):
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(),
+        renderer=MagicMock(chat_template_config=None, is_mistral_tokenizer=False),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
+    )
+    online_renderer.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
     monkeypatch.setattr(online_renderer.renderer, "render_chat_async", render_chat)
@@ -412,11 +635,11 @@ async def test_online_renderer_rejects_untrusted_responses_chat_template(
 ):
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {}
+    renderer.chat_template_config.chat_template = "server-template"
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.exclude_tools_when_tool_choice_none = False
-    renderer.trust_request_chat_template = False
+    renderer.chat_template_config.trust_request_chat_template = False
     renderer.parser = None
     preprocess_chat = AsyncMock(
         return_value=([], [tokens_input([1])]),
@@ -484,10 +707,8 @@ async def test_online_renderer_adjusts_harmony_tool_choice(
     renderer.parser = StubParser
     renderer.model_config = SimpleNamespace(max_model_len=100)
     tokenizer = SimpleNamespace(truncation_side="left")
-    renderer.renderer = SimpleNamespace(
-        tokenizer=tokenizer,
-        get_tokenizer=lambda: tokenizer,
-    )
+    renderer.renderer.tokenizer = tokenizer
+    monkeypatch.setattr(renderer.renderer, "get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -518,9 +739,7 @@ async def test_online_renderer_applies_responses_token_budget_to_harmony_prompt(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=5)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1, 2, 3, 4, 5, 6],
@@ -549,9 +768,7 @@ async def test_online_renderer_renders_harmony_continuation_with_call_linkage(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -640,9 +857,7 @@ async def test_online_renderer_preserves_missing_harmony_builtin_tool_behavior(
     renderer = _new_online_renderer()
     renderer.use_harmony = True
     renderer.model_config = SimpleNamespace(max_model_len=100)
-    renderer.renderer = SimpleNamespace(
-        tokenizer=SimpleNamespace(truncation_side="left")
-    )
+    renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
     monkeypatch.setattr(
         "vllm.renderers.online_renderer.render_for_completion",
         lambda messages: [1],
@@ -767,7 +982,7 @@ class TestInitializeToolSessions:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -779,12 +994,62 @@ class TestInitializeToolSessions:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
             tool_server=tool_server,
         )
 
         return instance
+
+    @pytest.mark.asyncio
+    @pytest.mark.cpu_test
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "header,expected_rank", [(None, None), ("invalid", None), ("0", 0), ("3", 3)]
+    )
+    async def test_responses_data_parallel_rank(
+        self, serving_responses_instance, stream, header, expected_rank
+    ):
+        serving = serving_responses_instance
+        serving._check_model = AsyncMock(return_value=None)
+        serving._preflight = MagicMock()
+        serving._maybe_get_adapters = MagicMock(return_value=None)
+        serving._validate_generator_input = MagicMock(return_value=None)
+        serving._make_response_parser = MagicMock(return_value=None)
+        serving._get_trace_headers = AsyncMock(return_value=None)
+        serving.online_renderer.validate_chat_template.return_value = None
+        serving._render_resolved_response_inputs = AsyncMock(
+            return_value=SimpleNamespace(messages=[], engine_input=tokens_input([1, 2]))
+        )
+        serving.override_max_tokens = None
+        serving.tool_server = None
+
+        async def generate(*args, **kwargs):
+            if False:
+                yield
+
+        async def consume(request, sampling_params, result_generator, *args):
+            async for _ in result_generator:
+                pass
+            yield "done"
+
+        async def consume_full(*args):
+            return [item async for item in consume(*args)]
+
+        serving.engine_client.generate.side_effect = generate
+        serving.responses_stream_generator = consume
+        serving.responses_full_generator = consume_full
+        headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]
+        raw_request = Request({"type": "http", "headers": headers})
+        request = ResponsesRequest(input="hi", stream=stream, store=False)
+
+        result = await serving._create_responses(request, raw_request)
+        if stream:
+            result = [item async for item in result]
+        assert result == ["done"]
+        serving.engine_client.generate.assert_called_once()
+        assert (
+            serving.engine_client.generate.call_args.kwargs["data_parallel_rank"]
+            == expected_rank
+        )
 
     @pytest.mark.asyncio
     async def test_stateful_harmony_delegates_named_tool_choice_to_renderer(
@@ -858,8 +1123,13 @@ class TestInitializeToolSessions:
         assert render_request.cache_salt == "request-salt"
 
     @pytest.mark.asyncio
+    @pytest.mark.cpu_test
+    @pytest.mark.parametrize("data_parallel_rank", [None, 0, 3])
     async def test_harmony_tool_followup_preserves_render_params(
-        self, serving_responses_instance, monkeypatch: pytest.MonkeyPatch
+        self,
+        serving_responses_instance,
+        monkeypatch: pytest.MonkeyPatch,
+        data_parallel_rank,
     ):
         class ToolCallingHarmonyContext(HarmonyContext):
             def __init__(self):
@@ -892,9 +1162,7 @@ class TestInitializeToolSessions:
             lambda messages: [1, 2, 3, 4],
         )
         online_renderer = serving_responses_instance.online_renderer
-        online_renderer.renderer = SimpleNamespace(
-            tokenizer=SimpleNamespace(truncation_side="left")
-        )
+        online_renderer.renderer.tokenizer = SimpleNamespace(truncation_side="left")
         serving_responses_instance.online_renderer.render_responses_harmony_messages = (
             OnlineRenderer.render_responses_harmony_messages.__get__(online_renderer)
         )
@@ -902,6 +1170,7 @@ class TestInitializeToolSessions:
 
         async for _ in serving_responses_instance._generate_with_builtin_tools(
             request_id="req",
+            data_parallel_rank=data_parallel_rank,
             engine_input=tokens_input([1], cache_salt="request-salt"),
             sampling_params=MagicMock(),
             context=context,
@@ -914,6 +1183,10 @@ class TestInitializeToolSessions:
             pass
 
         assert serving_responses_instance.engine_client.generate.call_count == 2
+        assert all(
+            call.kwargs["data_parallel_rank"] == data_parallel_rank
+            for call in serving_responses_instance.engine_client.generate.call_args_list
+        )
         assert context.request_metrics_cover_all_generation_turns is False
         followup_engine_input = (
             serving_responses_instance.engine_client.generate.call_args_list[1].args[0]
@@ -967,6 +1240,58 @@ class TestInitializeToolSessions:
             pass
 
         assert max_tokens_per_turn == [10, 10]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_tool_calls", [0, 2])
+    async def test_builtin_tool_loop_honors_max_tool_calls(
+        self, serving_responses_instance, max_tool_calls
+    ):
+        """Built-in tool calls past max_tool_calls are ignored, per the spec."""
+
+        class AlwaysToolCallingHarmonyContext(HarmonyContext):
+            def __init__(self):
+                self._messages = []
+                self.request = None
+                self.num_tool_calls = 0
+
+            def append_output(self, output) -> None:
+                pass
+
+            def need_builtin_tool_call(self) -> bool:
+                return True
+
+            async def call_tool(self):
+                # Fail fast instead of hanging if the loop ignores the limit.
+                assert self.num_tool_calls < max_tool_calls
+                self.num_tool_calls += 1
+                return []
+
+            def append_tool_output(self, output) -> None:
+                pass
+
+        async def generate_output(*args, **kwargs):
+            yield MagicMock()
+
+        serving_responses_instance.engine_client.generate.side_effect = generate_output
+        serving_responses_instance.online_renderer.render_responses_harmony_messages = (
+            MagicMock(return_value=tokens_input([1, 2, 3]))
+        )
+        context = AlwaysToolCallingHarmonyContext()
+
+        async for _ in serving_responses_instance._generate_with_builtin_tools(
+            request_id="req",
+            engine_input=tokens_input([1]),
+            sampling_params=SamplingParams(max_tokens=10),
+            context=context,
+            max_tool_calls=max_tool_calls,
+        ):
+            pass
+
+        assert context.num_tool_calls == max_tool_calls
+        assert (
+            serving_responses_instance.engine_client.generate.call_count
+            == max_tool_calls + 1
+        )
 
     @pytest.mark.asyncio
     async def test_initialize_tool_sessions(
@@ -1036,7 +1361,7 @@ class TestValidateGeneratorInput:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -1046,8 +1371,6 @@ class TestValidateGeneratorInput:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
         return instance
@@ -1096,7 +1419,7 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = _mock_responses_renderer()
 
     tokenizer = _Qwen3FakeTokenizer()
     engine_client.renderer.get_tokenizer.return_value = tokenizer
@@ -1106,8 +1429,6 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser="qwen3",
     )
     return serving, tokenizer
@@ -1488,15 +1809,13 @@ def _make_serving_instance(
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = _mock_responses_renderer()
 
     return OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser=reasoning_parser,
         enable_auto_tools=tool_parser is not None,
         tool_parser=tool_parser,
@@ -1557,6 +1876,7 @@ async def test_responses_per_request_metrics_follow_server_flag():
     enabled_response = await _make_full_metrics_response(True)
     assert enabled_response.metrics is not None
     assert enabled_response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert enabled_response.metrics.time_to_first_content_token_ms is None
 
 
 @pytest.mark.asyncio
@@ -1567,12 +1887,15 @@ async def test_responses_streaming_metrics_only_on_completed_event():
         "hello", [10, 20], metrics=_PER_REQUEST_STATS
     )
 
+    async def result_generator():
+        yield context
+
     events = [
         event
         async for event in serving.responses_stream_generator(
             request=request,
             sampling_params=SamplingParams(max_tokens=16),
-            result_generator=_empty_context_generator(),
+            result_generator=result_generator(),
             context=context,
             model_name="test-model",
             tokenizer=MagicMock(),
@@ -1580,11 +1903,16 @@ async def test_responses_streaming_metrics_only_on_completed_event():
         )
     ]
 
+    assert any(event.type == "response.output_text.delta" for event in events)
     for event in events[:-1]:
-        assert "metrics" not in event.response.model_dump(mode="json")
+        payload = event.model_dump(mode="json")
+        assert "metrics" not in payload.get("response", payload)
     assert isinstance(events[-1], ResponseCompletedEvent)
     assert events[-1].response.metrics is not None
     assert events[-1].response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert events[-1].response.metrics.time_to_first_content_token_ms == pytest.approx(
+        1500.0
+    )
 
 
 async def _stream_truncated_by_length(serving: OpenAIServingResponses):
@@ -1612,8 +1940,8 @@ async def _stream_truncated_by_length(serving: OpenAIServingResponses):
 
 @pytest.mark.asyncio
 async def test_responses_stream_truncated_by_length_reports_incomplete():
-    """A max_output_tokens cut must end the stream with ``response.incomplete``
-    and mark the cut item ``incomplete`` in both ``output_item.done`` and the
+    """A max_output_tokens cut must end the stream with `response.incomplete`
+    and mark the cut item `incomplete` in both `output_item.done` and the
     final response (#57998)."""
     events = await _stream_truncated_by_length(_make_serving_instance())
 
@@ -1629,8 +1957,8 @@ async def test_responses_stream_truncated_by_length_reports_incomplete():
 
 @pytest.mark.asyncio
 async def test_background_stream_replay_stops_on_response_incomplete():
-    """Replaying a stored background stream must end at ``response.incomplete``
-    as it does at ``response.completed``, instead of waiting for more events."""
+    """Replaying a stored background stream must end at `response.incomplete`
+    as it does at `response.completed`, instead of waiting for more events."""
     serving = _make_serving_instance()
     events = await _stream_truncated_by_length(serving)
     assert isinstance(events[-1], ResponseIncompleteEvent)
@@ -1668,7 +1996,7 @@ def _identity_increment(event):
     seq = getattr(_identity_increment, "_counter", 0)
     if hasattr(event, "sequence_number"):
         event.sequence_number = seq
-    _identity_increment._counter = seq + 1  # type: ignore
+    _identity_increment._counter = seq + 1
     return event
 
 
@@ -1736,7 +2064,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -1802,7 +2130,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -1863,7 +2191,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -1941,7 +2269,7 @@ class TestAutoToolStreaming:
         )
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -2234,25 +2562,43 @@ def _harmony_segments(msg, *, streamed: bool = True) -> list[Segment]:
     return (delta if streamed else []) + [completed]
 
 
-async def _harmony_stream_events(segment_chunks: list[list[Segment]]):
-    serving = _make_serving_instance()
+async def _harmony_stream_events(
+    segment_chunks: list[list[Segment]], *, enable_per_request_metrics: bool = False
+):
+    serving = _make_serving_instance(
+        enable_per_request_metrics=enable_per_request_metrics
+    )
     serving.use_harmony = True
     parser = MagicMock(spec=HarmonyParser)
     parser.process_chunk.side_effect = [
         ChunkResult(segments=segments, reasoning_token_count=0)
         for segments in segment_chunks
     ]
-    context = HarmonyContext([], [], frozenset({"get_weather"}), parser)
+    request = ResponsesRequest(input="hi", stream=True, store=False)
+    context = HarmonyContext(
+        [], [], frozenset({"get_weather"}), parser, request=request
+    )
 
     async def result_generator():
         for token_id in range(len(segment_chunks)):
-            context.append_output(_make_request_output("", [token_id]))
+            metrics = (
+                RequestStateStats(
+                    queued_ts=1.0,
+                    scheduled_ts=1.5,
+                    first_token_ts=2.0,
+                    last_token_ts=2.0 + token_id * 0.5,
+                )
+                if enable_per_request_metrics
+                else None
+            )
+            context.append_output(_make_request_output("", [token_id], metrics))
+            context.request_metrics = metrics
             yield context
 
     return [
         event
         async for event in serving.responses_stream_generator(
-            request=ResponsesRequest(input="hi", stream=True, store=False),
+            request=request,
             sampling_params=SamplingParams(max_tokens=16),
             result_generator=result_generator(),
             context=context,
@@ -2273,7 +2619,10 @@ async def test_harmony_stream_completed_response_reuses_streamed_ids():
         _harmony_msg("final", "Sunny"),
     ]
 
-    events = await _harmony_stream_events([_harmony_segments(msg) for msg in messages])
+    events = await _harmony_stream_events(
+        [_harmony_segments(msg) for msg in messages],
+        enable_per_request_metrics=True,
+    )
 
     streamed = [e.item for e in events if e.type == "response.output_item.done"]
     output = events[-1].response.output
@@ -2281,6 +2630,10 @@ async def test_harmony_stream_completed_response_reuses_streamed_ids():
     assert [item.id for item in output] == [item.id for item in streamed]
     assert output[1].call_id == streamed[1].call_id
     assert output[2].content[0].text == "Sunny"
+    assert events[-1].response.metrics is not None
+    assert events[-1].response.metrics.time_to_first_content_token_ms == pytest.approx(
+        1500.0
+    )
 
 
 @pytest.mark.asyncio

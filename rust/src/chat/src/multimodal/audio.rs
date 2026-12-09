@@ -5,18 +5,22 @@
 
 use std::sync::Arc;
 
-use llm_multimodal::{AudioClip, Modality, PreprocessedEncoderInputs};
+use llm_multimodal::{AudioClip, AudioSource, Modality, PreprocessedEncoderInputs};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{AudioModalitySupport, MultimodalModelInfo, PreparedMedia, item};
-use crate::error::{Error, Result, bail_multimodal, multimodal};
+use super::{
+    AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+    RawMediaInput,
+};
+use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary audio encoder input.
 pub(super) const AUDIO_PRIMARY_KEY: &str = "input_audio_features";
 
 impl MultimodalModelInfo {
-    /// Preprocess fetched audio clips as one batch and build per-item features.
+    /// Decode and preprocess fetched audio inputs as one batch, skipping
+    /// decode and preprocessing on SHM cache hits.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -25,41 +29,45 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_audios(
         &self,
-        clips: Vec<Arc<AudioClip>>,
-        uuids: Vec<Option<String>>,
+        sources: Vec<(RawMediaInput<AudioSource>, String)>,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
-        let support = self.audio.as_ref().ok_or_else(|| Error::UnsupportedModality {
-            modality: Modality::Audio.to_string(),
-        })?;
-        let preprocessed = self.preprocess_audios(support, &clips).await?;
-        let replacements = support.spec.prompt_replacements_for(&self.context, &preprocessed)?;
-        if replacements.len() != clips.len() {
-            bail_multimodal!(
-                "number of audio prompt replacements {} does not match number of audio clips {}",
-                replacements.len(),
-                clips.len()
-            );
-        }
+        let support = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
 
-        let hashes = clips.iter().map(|clip| clip.hash.clone()).collect();
-        let items = item::build_batched_items(
-            &support.spec,
-            preprocessed,
-            hashes,
-            uuids,
-            ModelDtype::Float32,
-        )?;
-
-        Ok(PreparedMedia {
-            modality: Modality::Audio,
-            placeholder: support.placeholder.clone(),
-            replacements,
-            items,
-        })
+        self.prepare_media(
+            Modality::Audio,
+            &support.placeholder,
+            sources,
+            mm_cache,
+            async |misses| {
+                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
+                    |(input, key)| async move {
+                        let (raw, ()) = input
+                            .resolve_bytes(Modality::Audio, |s| {
+                                self.media_connector.fetch_audio_bytes(s)
+                            })
+                            .await?;
+                        let clip = self.media_connector.decode_audio(raw.bytes, raw.source).await?;
+                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        Ok::<_, crate::error::Error>(clip)
+                    },
+                ))
+                .await?;
+                let preprocessed = self.preprocess_audios(support, &clips).await?;
+                support
+                    .spec
+                    .build_batch(&self.context, preprocessed, hashes, ModelDtype::Float32)
+            },
+        )
+        .await
     }
 
     /// Run CPU-heavy audio preprocessing in a blocking task.
-    async fn preprocess_audios(
+    pub(super) async fn preprocess_audios(
         &self,
         support: &AudioModalitySupport,
         clips: &[Arc<AudioClip>],
@@ -82,16 +90,59 @@ mod tests {
     use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
     use vllm_tokenizer::test_utils::TestTokenizer;
 
-    use super::super::{MultimodalModelContext, TokenizerResolver};
+    use super::super::tests::from_context;
+    use super::super::{MultimodalModelContext, TokenizerResolver, item};
     use super::*;
+    use crate::request::{ChatContentPart, ChatMessage, ChatRequest};
+    use crate::{ChatRenderer, InklingChatRenderer};
 
     const AUDIO_PAD_ID: u32 = 151_676;
+    const INKLING_IMAGE_MARKER_ID: u32 = 200_005;
+    const INKLING_IMAGE_EMBED_ID: u32 = 200_054;
+    const INKLING_END_MESSAGE_ID: u32 = 200_010;
     const INKLING_AUDIO_MARKER_ID: u32 = 200_020;
+    const INKLING_AUDIO_END_ID: u32 = 200_043;
     const INKLING_AUDIO_EMBED_ID: i32 = 200_053;
+    const INKLING_AUDIO_SOFT_PLACEHOLDER: &str = "<|unused_200053|>";
+    const INKLING_IMAGE_SOFT_PLACEHOLDER: &str = "<|unused_200054|>";
+    /// 41x2 RGBA PNG.
+    const INKLING_TEST_IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAACCAYAAADFC/UDAAAAF0lEQVR4nGM8wcDAwMDAwDaYMRPDEAAA6bUBvJDJE7sAAAAASUVORK5CYII=";
+
+    /// Inkling's media and framing tokens, enough for both the multimodal spec
+    /// and the native renderer.
+    fn inkling_tokenizer() -> TestTokenizer {
+        [
+            ("<|message_user|>", 200_000),
+            ("<|message_model|>", 200_001),
+            ("<|message_system|>", 200_002),
+            ("<|message_tool|>", 200_003),
+            ("<|content_text|>", 200_004),
+            ("<|content_image|>", INKLING_IMAGE_MARKER_ID),
+            ("<|content_model_end_sampling|>", 200_006),
+            ("<|content_thinking|>", 200_008),
+            ("<|end_message|>", INKLING_END_MESSAGE_ID),
+            ("<|content_audio_input|>", INKLING_AUDIO_MARKER_ID),
+            ("<|content_xml|>", 200_024),
+            ("<|audio_end|>", INKLING_AUDIO_END_ID),
+            ("<|content_invoke_tool_json|>", 200_049),
+            (
+                INKLING_AUDIO_SOFT_PLACEHOLDER,
+                INKLING_AUDIO_EMBED_ID as u32,
+            ),
+            (INKLING_IMAGE_SOFT_PLACEHOLDER, INKLING_IMAGE_EMBED_ID),
+        ]
+        .into_iter()
+        .fold(TestTokenizer::new(), |tokenizer, (token, id)| {
+            tokenizer.with_regular_token(token, id)
+        })
+    }
 
     fn inkling_info(decoder_dmodel: serde_json::Value) -> MultimodalModelInfo {
         let config = serde_json::json!({
             "model_type": "inkling_mm_model",
+            // Keep the vision tower enabled so audio gating alone decides
+            // whether the model still resolves multimodal support.
+            "vision_config": {"decoder_dmodel": 6144},
             "audio_config": {
                 "decoder_dmodel": decoder_dmodel,
                 "n_mel_bins": 80,
@@ -100,18 +151,16 @@ mod tests {
                 "dmel_max_value": 2.0
             }
         });
-        let tokenizer = TestTokenizer::new()
-            .with_regular_token("<|content_image|>", 200_005)
-            .with_regular_token("<|content_audio_input|>", INKLING_AUDIO_MARKER_ID);
         let context = MultimodalModelContext {
             model_id: "inkling-test".to_string(),
             model_type: Some("inkling_mm_model".to_string()),
             config,
-            tokenizer: TokenizerResolver(Arc::new(tokenizer)),
+            tokenizer: TokenizerResolver(Arc::new(inkling_tokenizer())),
         };
 
-        MultimodalModelInfo::from_loaded(
+        from_context(
             context,
+            PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             HashMap::new(),
@@ -130,8 +179,9 @@ mod tests {
             )),
         };
 
-        MultimodalModelInfo::from_loaded(
+        from_context(
             context,
+            PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             HashMap::new(),
@@ -166,11 +216,16 @@ mod tests {
         let info = inkling_info(serde_json::json!(1024));
         let support = info.audio.as_ref().expect("audio support");
 
+        // The spec renders the checkpoint's soft placeholder; the template's
+        // `<|content_audio_input|>` marker rides in the structural prefix.
         assert_eq!(
             info.placeholder_token(Modality::Audio),
-            Some("<|content_audio_input|>")
+            Some(INKLING_AUDIO_SOFT_PLACEHOLDER)
         );
-        assert_eq!(support.placeholder.marker_token_id, INKLING_AUDIO_MARKER_ID);
+        assert_eq!(
+            support.placeholder.marker_token_ids,
+            vec![INKLING_AUDIO_EMBED_ID as u32]
+        );
         assert_eq!(
             support.placeholder.embed_token_id,
             INKLING_AUDIO_EMBED_ID as u32
@@ -179,10 +234,10 @@ mod tests {
         assert!(matches!(
             &support.spec.field_layouts.encoder_input,
             llm_multimodal::FieldLayout::Flat { sizes_key }
-                if sizes_key == "num_audio_tokens"
+                if sizes_key == "tokens_per_item"
         ));
         assert!(matches!(
-            support.spec.field_layouts.model_specific.get("num_audio_tokens"),
+            support.spec.field_layouts.model_specific.get("tokens_per_item"),
             Some(llm_multimodal::FieldLayout::Batched)
         ));
     }
@@ -204,7 +259,7 @@ mod tests {
             info.placeholder_token(Modality::Audio),
             Some("<|audio_pad|>")
         );
-        assert_eq!(support.placeholder.marker_token_id, AUDIO_PAD_ID);
+        assert_eq!(support.placeholder.marker_token_ids, vec![AUDIO_PAD_ID]);
         assert_eq!(support.placeholder.embed_token_id, AUDIO_PAD_ID);
         assert!(matches!(
             support.spec.field_layouts.encoder_input,
@@ -212,7 +267,7 @@ mod tests {
         ));
 
         let preprocessed = PreprocessedEncoderInputs {
-            encoder_input: ArrayD::zeros(vec![1, 128, 4]),
+            encoder_input: ArrayD::zeros(vec![1, 128, 4]).into(),
             feature_token_counts: vec![1],
             item_sizes: vec![(128, 4)],
             model_specific: HashMap::from([
@@ -230,7 +285,6 @@ mod tests {
             &support.spec,
             preprocessed,
             vec!["<hash>".to_string()],
-            vec![None],
             ModelDtype::Float32,
         )
         .unwrap()
@@ -245,31 +299,50 @@ mod tests {
 
     #[tokio::test]
     async fn audio_pipeline_attributes_stage_timings_to_request() {
+        use std::sync::LazyLock;
+
         use tracing::Instrument as _;
-        use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
+        use vllm_tracing::timing::RequestTimingStats;
 
         use crate::{mm_request_span, mm_timing_layer};
 
+        // Installed globally, like `vllm-bench mm-processor` does: callsite
+        // interest is cached process-wide, so a scoped subscriber misses the
+        // stages whose callsites a concurrent test registers first without it.
+        static TIMINGS: LazyLock<RequestTimingStats> = LazyLock::new(|| {
+            let (layer, timings) = mm_timing_layer();
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+                .expect("install global subscriber");
+            timings
+        });
+        // Multimodal requests of other tests also reach the global layer.
+        const REQUEST_ID: &str = "audio-stage-timings";
+
         let info = qwen3_asr_info();
-        let (layer, timings) = mm_timing_layer();
+        LazyLock::force(&TIMINGS);
         let parts = vec![MediaContentPart::AudioData {
             data: wav_i16_mono(16_000, &[0; 1_600]),
             mime_type: Some("audio/wav".to_string()),
             uuid: Some("audio-1".to_string()),
         }];
-        async {
-            info.prepare_multimodal(parts, &mut vec![AUDIO_PAD_ID], ModelDtype::Float32, None)
-                .instrument(mm_request_span("request-1"))
-                .await
-                .unwrap();
-        }
-        .with_subscriber(tracing_subscriber::registry().with(layer))
-        .await;
+        info.prepare_multimodal(
+            parts,
+            &mut vec![AUDIO_PAD_ID],
+            ModelDtype::Float32,
+            None,
+            None,
+        )
+        .instrument(mm_request_span(REQUEST_ID))
+        .await
+        .unwrap();
 
-        let records = timings.stat();
-        assert_eq!(records.len(), 1);
-        let mut stages = records["request-1"].keys().collect::<Vec<_>>();
+        let mut stages = TIMINGS
+            .stat()
+            .remove(REQUEST_ID)
+            .expect("request timings")
+            .into_keys()
+            .collect::<Vec<_>>();
         stages.sort();
         expect_test::expect![[r#"
             [
@@ -286,17 +359,19 @@ mod tests {
     async fn tracker_processor_and_lowering_preserve_audio_contract() {
         let info = qwen3_asr_info();
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
-        let expected_hash = llm_multimodal::hasher::hash_audio(&wav);
         let fetched = info
-            .fetch_media(vec![MediaContentPart::AudioData {
-                data: wav,
-                mime_type: Some("audio/wav".to_string()),
-                uuid: Some("audio-1".to_string()),
-            }])
+            .fetch_raw_media(
+                vec![MediaContentPart::AudioData {
+                    data: wav,
+                    mime_type: Some("audio/wav".to_string()),
+                    uuid: Some("audio-1".to_string()),
+                }],
+                None,
+            )
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, fetched.audio_uuids).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -306,8 +381,7 @@ mod tests {
                 .all(|token| *token == AUDIO_PAD_ID as i32)
         );
         let item = &prepared.items[0];
-        assert_eq!(item.hash, expected_hash);
-        assert_eq!(item.uuid.as_deref(), Some("audio-1"));
+        assert_eq!(item.mm_hash, "uuid:audio-1");
 
         let features = &item.data[AUDIO_PRIMARY_KEY];
         assert!(matches!(&features.field, MmField::Batched(_)));
@@ -329,31 +403,32 @@ mod tests {
     async fn inkling_tracker_and_processor_use_standard_audio_key() {
         let info = inkling_info(serde_json::json!(1024));
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
-        let expected_hash = llm_multimodal::hasher::hash_audio(&wav);
         let fetched = info
-            .fetch_media(vec![MediaContentPart::AudioData {
-                data: wav,
-                mime_type: Some("audio/wav".to_string()),
-                uuid: Some("audio-1".to_string()),
-            }])
+            .fetch_raw_media(
+                vec![MediaContentPart::AudioData {
+                    data: wav,
+                    mime_type: Some("audio/wav".to_string()),
+                    uuid: Some("audio-1".to_string()),
+                }],
+                None,
+            )
             .await
             .unwrap();
 
-        let prepared = info.prepare_audios(fetched.audios, fetched.audio_uuids).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
-        assert_eq!(
-            prepared.replacements[0].tokens[0],
-            INKLING_AUDIO_MARKER_ID as i32
-        );
+        // Every replacement token is the soft placeholder; the typed
+        // `<|content_audio_input|>` marker is the structural prefix owned by
+        // the chat template.
         assert!(
-            prepared.replacements[0].tokens[1..]
+            prepared.replacements[0]
+                .tokens
                 .iter()
                 .all(|token| *token == INKLING_AUDIO_EMBED_ID)
         );
         let item = &prepared.items[0];
-        assert_eq!(item.hash, expected_hash);
-        assert_eq!(item.uuid.as_deref(), Some("audio-1"));
+        assert_eq!(item.mm_hash, "uuid:audio-1");
 
         let features = &item.data[AUDIO_PRIMARY_KEY];
         assert!(matches!(&features.field, MmField::Flat(_)));
@@ -362,12 +437,78 @@ mod tests {
             Some(MmKwargValue::Tensor(tensor))
                 if tensor.dtype.as_str() == "float32" && tensor.shape.get(1) == Some(&80)
         ));
-        let count = &item.data["num_audio_tokens"];
+        let count = &item.data["tokens_per_item"];
         assert!(matches!(&count.field, MmField::Batched(_)));
         assert!(matches!(
             count.data.as_ref(),
             Some(MmKwargValue::Tensor(tensor))
                 if tensor.dtype.as_str() == "int64" && tensor.shape.is_empty()
         ));
+    }
+
+    /// The native Inkling renderer's media blocks expand with the resolved
+    /// model spec into the Python processor's prompt: each marker kept as a
+    /// structural token, followed by one embedded pad per feature token.
+    #[tokio::test]
+    async fn native_renderer_media_blocks_expand_like_python_processor() {
+        let info = inkling_info(serde_json::json!(1024));
+        let renderer =
+            InklingChatRenderer::new(Arc::new(inkling_tokenizer()), Default::default()).unwrap();
+        let request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![
+                ChatContentPart::image_url(INKLING_TEST_IMAGE),
+                ChatContentPart::audio_url("data:audio/wav;base64,"),
+            ])],
+            ..ChatRequest::for_test()
+        };
+        let mut tokens = renderer.render(&request).unwrap().prompt.into_token_ids().unwrap();
+        let media = vec![
+            MediaContentPart::ImageUrl {
+                url: INKLING_TEST_IMAGE.to_string().into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            },
+            MediaContentPart::AudioData {
+                data: wav_i16_mono(16_000, &[0; 1_600]),
+                mime_type: Some("audio/wav".to_string()),
+                uuid: None,
+            },
+        ];
+
+        let features = info
+            .prepare_multimodal(media, &mut tokens, ModelDtype::BFloat16, None, None)
+            .await
+            .unwrap();
+
+        let [image, audio] = [&features[0], &features[1]].map(|feature| {
+            let position = &feature.mm_position;
+            let is_embed = position.is_embed.as_ref().unwrap().data.as_raw_view().unwrap();
+            let is_embed = is_embed.iter().map(|&byte| byte != 0).collect::<Vec<_>>();
+            (position.offset, is_embed)
+        });
+        // The processors' feature counts for the 41x2 image and the 0.1 s clip.
+        let (image_pads, audio_pads) = (2, 2);
+        let message_user = 200_000;
+        let user_start = tokens.iter().position(|&token| token == message_user).unwrap();
+        let expected = [
+            vec![message_user, INKLING_IMAGE_MARKER_ID],
+            vec![INKLING_IMAGE_EMBED_ID; image_pads],
+            vec![
+                INKLING_END_MESSAGE_ID,
+                message_user,
+                INKLING_AUDIO_MARKER_ID,
+            ],
+            vec![INKLING_AUDIO_EMBED_ID as u32; audio_pads],
+            vec![INKLING_AUDIO_END_ID, INKLING_END_MESSAGE_ID, 200_001],
+        ]
+        .concat();
+        assert_eq!(tokens[user_start..], expected);
+        let marker_then_pads = |pads| [vec![false], vec![true; pads]].concat();
+        assert_eq!(image, (user_start + 1, marker_then_pads(image_pads)));
+        assert_eq!(
+            audio,
+            (user_start + image_pads + 4, marker_then_pads(audio_pads))
+        );
     }
 }

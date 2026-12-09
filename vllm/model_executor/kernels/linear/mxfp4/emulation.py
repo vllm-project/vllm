@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp6_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Dynamic,
+    kMxfp4Static,
     kMxfp6E2M3Dynamic,
     kMxfp6E3M2Dynamic,
 )
@@ -46,9 +47,8 @@ class EmulationMxfp4LinearKernel(MxFp4LinearKernel):
         super().__init__(config)
         if config.activation_quant_key is None:
             # no input Q/DQ for weight-only
-            self.quant_dequant_func: Callable[[torch.Tensor], torch.Tensor] = (
-                lambda x: x
-            )
+            qdq_fn: Callable[[torch.Tensor], torch.Tensor] = lambda x: x
+            self.quant_dequant_func = qdq_fn
         else:
             self.quant_dequant_func = _ACTIVATION_QUANT_DEQUANT_FUNCS[
                 config.activation_quant_key
@@ -59,6 +59,16 @@ class EmulationMxfp4LinearKernel(MxFp4LinearKernel):
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
         return True, None
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return weight_key == kMxfp4Static and (
+            activation_key is None or activation_key in _ACTIVATION_QUANT_DEQUANT_FUNCS
+        )
 
     @classmethod
     def can_implement(cls, config: MxFp4LinearLayerConfig) -> tuple[bool, str | None]:
@@ -73,6 +83,11 @@ class EmulationMxfp4LinearKernel(MxFp4LinearKernel):
         if not has_quark():
             return False, "amd-quark package not available"
 
+        activations = (
+            "unquantized activations"
+            if config.activation_quant_key is None
+            else "activation QDQ (quantize and dequantize)"
+        )
         if (
             current_platform.is_rocm()
             and current_platform.supports_mx()
@@ -82,20 +97,23 @@ class EmulationMxfp4LinearKernel(MxFp4LinearKernel):
                 "The current platform supports native MXFP4/MXFP6 computation, "
                 f"but kernels for activation_quant_key={config.activation_quant_key} "
                 f"are not yet integrated in vLLM. Using EmulationMxfp4LinearKernel, "
-                "with simulated weight dequantization and activation "
-                "QDQ (quantize and dequantize), with the linear "
-                "layers computed in high precision."
+                f"with simulated weight dequantization and {activations}, with "
+                "the linear layers computed in high precision."
             )
 
         if not current_platform.supports_mx():
             logger.warning_once(
                 "The current platform does not support native MXFP4 "
                 "computation. Using EmulationMxfp4LinearKernel, with simulated weight "
-                "dequantization and activation QDQ (quantize and dequantize), with "
-                "the linear layers computed in high precision."
+                f"dequantization and {activations}, with the linear layers "
+                "computed in high precision."
             )
 
         return True, None
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Match the MXFP8 emulation path when explicitly enabled: dequantize
