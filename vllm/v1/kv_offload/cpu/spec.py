@@ -103,7 +103,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             ),
             CPUOffloadingMetrics.CPU_ALLOCATION_SIZE: OffloadingHistogramMetadata(
                 documentation=(
-                    "Histogram of the number of CPU chunks requested by each "
+                    "Histogram of physical CPU slots requested by each "
                     "KV offload prepare_store call."
                 ),
                 buckets=(1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144),
@@ -127,8 +127,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             ),
             CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
                 documentation=(
-                    "Capacity evictions by whether a GPU load or a peer ever "
-                    "demanded the chunk."
+                    "Physical CPU slots removed by capacity eviction, by whether "
+                    "a GPU load or a peer ever demanded the owning key."
                 ),
                 labelnames=("ever_used",),
             ),

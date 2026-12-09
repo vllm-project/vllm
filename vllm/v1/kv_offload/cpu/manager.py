@@ -556,6 +556,7 @@ class CPUOffloadingManager(OffloadingManager):
                     )
                 self._chunk_stats.increase_counter(
                     CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
+                    chunk.num_slots,
                     labelvalues=("true" if chunk.ever_used else "false",),
                 )
                 self._free_chunk(key, chunk)

@@ -497,6 +497,25 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     }
 
 
+def test_mixed_cpu_eviction_metric_counts_physical_slots():
+    manager = CPUOffloadingManager(5, group_slot_counts={0: 1, 1: 4})
+    trigger = StoreTrigger.ON_COMPUTE
+    replica = make_offload_key(b"replica", 0)
+    split = make_offload_key(b"split", 1)
+    replacement = make_offload_key(b"replacement", 1)
+    first = [replica, split]
+    assert manager.prepare_store(first, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.complete_store(first, _EMPTY_REQ_CTX, trigger=trigger)
+    assert manager.prepare_store([replacement], _EMPTY_REQ_CTX, trigger=trigger)
+
+    stats = manager.get_stats()
+
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("false",): 5
+    }
+
+
 def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
 
@@ -3340,3 +3359,20 @@ def test_weighted_policy_eviction_is_atomic_when_slots_are_protected(cache_polic
     assert evicted is not None
     assert sum(chunk.num_slots for _, chunk in evicted) >= 2
     assert keys[1] in [key for key, _ in evicted]
+
+
+def test_arc_partition_target_counts_physical_slots():
+    policy = ARCCachePolicy(5)
+    split, replica = to_keys([1, 2])
+    split_chunk = ChunkStatus(0, num_slots=4)
+    replica_chunk = ChunkStatus(4)
+    split_chunk.ref_cnt = replica_chunk.ref_cnt = 0
+    ctx = make_req_context("arc-slots")
+    policy.insert(split, split_chunk, ctx)
+    policy.insert(replica, replica_chunk, ctx)
+    policy.on_request_finished([[split, replica]], set(), {replica}, ctx)
+    policy.target_t1_size = 4
+
+    evicted = policy.evict(1, set())
+
+    assert evicted == [(split, split_chunk)]
