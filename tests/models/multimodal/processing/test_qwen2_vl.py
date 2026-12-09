@@ -994,7 +994,7 @@ def test_size_hints_keep_scoped_budget() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model_id", "max_model_len", "mm_processor_kwargs", "video_shape"),
+    ("model_id", "max_model_len", "mm_processor_kwargs", "video_shape", "dummy_tokens"),
     [
         (
             "Qwen/Qwen2-VL-2B-Instruct",
@@ -1004,8 +1004,9 @@ def test_size_hints_keep_scoped_budget() -> None:
                 "videos_kwargs": {"max_pixels": 200704},
             },
             (14, 448, 224),
+            512,
         ),
-        ("Qwen/Qwen2.5-VL-3B-Instruct", 40000, None, (8, 896, 672)),
+        ("Qwen/Qwen2.5-VL-3B-Instruct", 40000, None, (8, 896, 672), 32768),
     ],
 )
 def test_frame_hint_keeps_video_budget(
@@ -1013,6 +1014,7 @@ def test_frame_hint_keeps_video_budget(
     max_model_len: int,
     mm_processor_kwargs: dict[str, object] | None,
     video_shape: tuple[int, int, int],
+    dummy_tokens: int,
 ) -> None:
     budgets = []
     for video_options in (1, {"count": 1, "num_frames": 4}):
@@ -1032,7 +1034,7 @@ def test_frame_hint_keeps_video_budget(
     video = _process_video(processor, *video_shape)
 
     assert budgets[1] == budgets[0]
-    assert _count_video_tokens(dummy) <= budgets[1]
+    assert _count_video_tokens(dummy) == dummy_tokens
     assert _count_video_tokens(video) <= budgets[1]
 
 
