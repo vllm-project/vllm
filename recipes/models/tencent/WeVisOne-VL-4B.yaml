@@ -14,7 +14,7 @@ model:
   parameter_count: 4B
   active_parameters: 4B
   context_length: 262144
-  docker_image: vllm/vllm-omni:nightly
+  docker_image: vllm/vllm-openai:v0.35.0
   base_args: []
   base_env: {}
 variants:
@@ -28,8 +28,8 @@ guide: |
 
   Serve the [WeVisOne-VL-4B checkpoint](https://modelscope.cn/models/tencent-community/WeVisOne-VL-4B)
   with the standard vLLM vision-language chat server. The single RTX 4090
-  deployment uses the nightly container and default model arguments. A request
-  containing an image of a red circle returned the correct color, shape and a
+  deployment uses the v0.35.0 container and default model arguments. A request
+  containing an image of a blue rectangle returned the correct color, shape and a
   bounding box. The model's context limit is distinct from the KV cache
   capacity available on this 24 GB card.
 
