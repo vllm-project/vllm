@@ -1608,6 +1608,7 @@ def test_prefill_block_m_selection(monkeypatch, num_sms: int) -> None:
     # Unsupported head sizes, dtypes and GQA ratios.
     assert _select_prefill_block_m([8192], (32, 8), 256) is None
     assert _select_prefill_block_m([8192], (32, 8), 128, torch.float32) is None
+    assert _select_prefill_block_m([8192], (32, 8), 128, FP8_DTYPE) == 128
     assert _select_prefill_block_m([8192], (64, 2), 128) is None
     # A decode or verify row with a longer KV than every prefill row would be
     # the slowest program with the larger tile.
@@ -1716,6 +1717,76 @@ def test_triton_unified_attn_prefill_tile(
         sinks=sinks,
     )
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(89),
+    reason="the larger prefill tile with an fp8 KV cache is only used on sm89",
+)
+@pytest.mark.parametrize("q_dtype", [FP8_DTYPE, torch.bfloat16])
+@torch.inference_mode()
+def test_triton_unified_attn_prefill_tile_fp8_kv(monkeypatch, q_dtype) -> None:
+    """With an fp8 KV cache (fp8 or bf16 query) the tile is used and matches."""
+    query_lens, kv_lens = [3000, 1500, 800], [3000, 3500, 800]
+    num_query_heads, num_kv_heads, head_size = 32, 8, 128
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    block_size, num_blocks = 16, 2048
+    scale = head_size**-0.5
+    dtype = torch.bfloat16
+    query = torch.randn(sum(query_lens), num_query_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype
+    )
+    value_cache = torch.randn_like(key_cache)
+    block_tables = torch.randint(
+        0, num_blocks, (len(query_lens), 3500 // block_size + 1), dtype=torch.int32
+    )
+    q_scale, k_scale, v_scale = 0.75, 0.5, 0.25
+    descale_shape = (len(query_lens), num_kv_heads)
+    if q_dtype == FP8_DTYPE:
+        q, q_descale = (query / q_scale).to(FP8_DTYPE), torch.tensor(q_scale)
+    else:
+        q, q_descale = query, None
+    spy = _LaunchSpy(attention.kernel_unified_attention)
+    monkeypatch.setattr(attention, "kernel_unified_attention", spy)
+    call = dict(
+        q=q,
+        k=(key_cache / k_scale).to(FP8_DTYPE),
+        v=(value_cache / v_scale).to(FP8_DTYPE),
+        cu_seqlens_q=torch.tensor([0] + query_lens, dtype=torch.int32).cumsum(
+            dim=0, dtype=torch.int32
+        ),
+        seqused_k=torch.tensor(kv_lens, dtype=torch.int32),
+        max_seqlen_q=max(query_lens),
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=torch.full(descale_shape, k_scale),
+        v_descale=torch.full(descale_shape, v_scale),
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
+    )
+    unified_attention(out=torch.empty_like(query), **call)
+    assert spy.launches[-1]["BLOCK_M"] == 16
+    output = torch.empty_like(query)
+    unified_attention(out=output, prefill_tile=True, **call)
+    assert spy.launches[-1]["BLOCK_M"] == 128
+
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=None,
+    )
+    torch.testing.assert_close(output, ref_output, atol=1.5e-1, rtol=1.5e-1)
 
 
 @requires_prefill_tile_gpu
