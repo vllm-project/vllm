@@ -15,8 +15,9 @@ block runs its NVFP4 experts on the NVFP4 W4A16 Triton kernel of
   `MistralXpuModelOptMixedPrecisionConfig` copy of the checkpoint's
   `ModelOptMixedPrecisionConfig`, whose routed experts with `quant_algo`
   `NVFP4` get `MistralXpuModelOptNvFp4FusedMoE` under `--moe-backend auto`
-  (every other layer, and every layer under an explicit `--moe-backend`,
-  resolves as in the shared config);
+  (every other layer, every layer under an explicit `--moe-backend`, and
+  experts requantized by an online `--quantization-config` resolve as in the
+  shared config);
 - that method takes the shared ModelOpt weight handling of the `emulation`
   backend (checkpoint layout: packed e2m1 weights, e4m3 block scales and the
   fp32 per-expert `weight_scale_2`, unchanged) and swaps its experts for
@@ -55,6 +56,9 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptMixedPrecisionConfig,
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
+)
+from vllm.model_executor.layers.quantization.online.requantization import (
+    is_requantization_source,
 )
 from vllm.models.mistral.xpu.ops.nvfp4_moe import (
     nvfp4_moe_config,
@@ -217,6 +221,7 @@ class MistralXpuModelOptMixedPrecisionConfig(ModelOptMixedPrecisionConfig):
         if (
             isinstance(layer, RoutedExperts)
             and layer.moe_config.moe_backend == "auto"
+            and not is_requantization_source()
             and not self.is_layer_excluded(prefix)
             and self._resolve_quant_algo(prefix) == "NVFP4"
         ):

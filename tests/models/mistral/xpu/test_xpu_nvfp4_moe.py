@@ -15,6 +15,7 @@ if not current_platform.is_xpu():
     pytest.skip("XPU-only kernels", allow_module_level=True)
 
 from vllm.config import VllmConfig, set_current_vllm_config  # noqa: E402
+from vllm.config.quantization import resolve_quantization_config  # noqa: E402
 from vllm.model_executor.layers.fused_moe import (  # noqa: E402
     RoutedExperts,
     UnquantizedFusedMoEMethod,
@@ -41,6 +42,12 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (  # noqa: E402
 from vllm.model_executor.layers.quantization.modelopt import (  # noqa: E402
     ModelOptMixedPrecisionConfig,
     ModelOptNvFp4FusedMoE,
+)
+from vllm.model_executor.layers.quantization.online.base import (  # noqa: E402
+    OnlineQuantizationConfig,
+)
+from vllm.model_executor.layers.quantization.online.mxfp4 import (  # noqa: E402
+    Mxfp4OnlineMoEMethod,
 )
 from vllm.models.mistral.xpu import nvfp4  # noqa: E402
 from vllm.models.mistral.xpu.ops import nvfp4_moe  # noqa: E402
@@ -296,6 +303,21 @@ def test_explicit_moe_backend_overrides_the_ml4_method():
     method = _routed_experts(quant, NVFP4_EXPERTS, "emulation").quant_method
     assert type(method) is ModelOptNvFp4FusedMoE
     assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+
+
+@pytest.mark.usefixtures("default_vllm_config", "dist_init")
+def test_ml4_nvfp4_experts_requantize_to_online_mxfp4():
+    """`--quantization-config '{"moe": {"weight": "mxfp4"}}'` requantizes the
+    ML4 NVFP4 experts at load: the shared ModelOpt NVFP4 method only
+    dequantizes them for the online MXFP4 method, so the ML4 experts, which
+    need a compute backend, are not built."""
+    quant = nvfp4.mistral_nvfp4_quant_config(_ml4_quant())
+    quant.online_quantization_config = OnlineQuantizationConfig(
+        resolve_quantization_config(None, {"moe": {"weight": "mxfp4"}})
+    )
+    method = _routed_experts(quant, NVFP4_EXPERTS).quant_method
+    assert type(method) is Mxfp4OnlineMoEMethod
+    assert type(method.requantization_source) is ModelOptNvFp4FusedMoE
 
 
 @pytest.mark.parametrize("make_quant", [_ml4_quant, _fp8_and_nvfp4_quant])
