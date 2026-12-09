@@ -709,11 +709,8 @@ def test_nvfp4_kv_cache_with_mla_config_checks(
             target_parallel_config=config.parallel_config,
         )
 
-    if error is not None:
-        with pytest.raises(ValueError, match=error):
-            config.validate_nvfp4_kv_cache_with_mla()
-    else:
-        config.validate_nvfp4_kv_cache_with_mla()
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        config.validate_nvfp4_kv_cache_with_mla()  # ty: ignore[not-callable]
 
 
 @pytest.mark.parametrize(
