@@ -1392,9 +1392,8 @@ class SimpleStreamingEventProcessor:
         handlers = self._STATE_HANDLERS.get(self.state.current_state)
         if handlers is None:
             return []
-        if self.state.current_state == _StateType.CONTENT and self.pending_logprobs:
-            self.state.accumulated_logprobs.extend(self.pending_logprobs)
-            self.pending_logprobs = []
+        # held logprobs are of tokens that produced no output text
+        self.pending_logprobs = []
         events = handlers.done_fn(self.state, status)
         self.output_items.extend(
             event.item

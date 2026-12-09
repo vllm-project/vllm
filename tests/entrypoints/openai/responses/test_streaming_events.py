@@ -244,15 +244,24 @@ class TestDeferredLogprobs:
         assert [d.delta for d in deltas] == ["\U0001fabf"]
         assert [lp.token for lp in deltas[0].logprobs] == ["t1", "t2", "t3"]
 
-    def test_trailing_empty_text_logprobs_kept_on_content_part(self):
+    def test_trailing_empty_text_logprobs_not_on_content_part(self):
+        """The content part has the logprobs of its text deltas, so a token
+        that produced no text after the last delta is left out."""
         processor = SimpleStreamingEventProcessor()
-        _stream_steps(processor, [("hi", ["t1"]), ("", ["eos"])])
+        _stream_steps(processor, [("hi", ["t1"]), ("", ["<|im_end|>"])])
         processor.close_current()
 
-        assert [lp.token for lp in processor.state.accumulated_logprobs] == [
-            "t1",
-            "eos",
-        ]
+        assert [lp.token for lp in processor.state.accumulated_logprobs] == ["t1"]
+
+    def test_tool_call_markup_logprobs_not_on_content_part(self):
+        processor = SimpleStreamingEventProcessor()
+        _stream_steps(processor, [("Let me check.", ["t1"]), ("", ["<tool_call>"])])
+        tc = _make_tool_call(0, name="get_weather")
+        events = _run_through_processor(processor, DeltaMessage(tool_calls=[tc]))
+
+        done = [e for e in events if e.type == "response.content_part.done"]
+        assert [lp.token for lp in done[0].part.logprobs] == ["t1"]
+        assert processor.pending_logprobs == []
 
     def test_empty_step_inside_tool_call_is_not_deferred(self):
         processor = SimpleStreamingEventProcessor()
