@@ -1920,6 +1920,59 @@ def supports_eagle3(
 
 
 @runtime_checkable
+class SupportsDraftCombine(Protocol):
+    """The interface of target models that apply a draft's aux hidden state
+    combine in their forward and return the combined features as their only
+    aux hidden state, e.g. to combine each rank's rows of a token-sharded step
+    before one gather."""
+
+    supports_draft_combine: ClassVar[Literal[True]] = True
+    """
+    A flag that indicates this model can apply the draft's combine.
+
+    Note:
+        There is no need to redefine this flag if this class is in the
+        MRO of your model class.
+    """
+
+    def set_draft_combine(self, combine: Callable[..., Tensor]) -> None:
+        """Bind the draft's `combine_hidden_states(hidden_states,
+        rows_replicated)` (`SupportsCombineOnTarget`)."""
+        ...
+
+
+def supports_draft_combine(model: object) -> TypeIs[SupportsDraftCombine]:
+    return isinstance(model, SupportsDraftCombine)
+
+
+@runtime_checkable
+class SupportsCombineOnTarget(Protocol):
+    """The interface of draft models whose aux hidden state combine a
+    `SupportsDraftCombine` target may run in its forward."""
+
+    supports_combine_on_target: ClassVar[Literal[True]] = True
+    """
+    A flag that indicates the draft's combine may run in the target.
+
+    Note:
+        There is no need to redefine this flag if this class is in the
+        MRO of your model class.
+    """
+
+    def combine_hidden_states(
+        self, hidden_states: Tensor, rows_replicated: bool = True
+    ) -> Tensor:
+        """Combine the concatenated aux hidden states. `rows_replicated`: every
+        TP rank holds the same rows; False for each rank's own rows of a
+        token-sharded step."""
+        ...
+
+
+def supports_combine_on_target(model: object) -> TypeIs[SupportsCombineOnTarget]:
+    return isinstance(model, SupportsCombineOnTarget)
+
+
+@runtime_checkable
 class SupportsMRoPE(Protocol):
     """The interface required for all models that support M-RoPE."""
 

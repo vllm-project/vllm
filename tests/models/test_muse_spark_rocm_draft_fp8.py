@@ -352,3 +352,22 @@ def test_fp8_draft_keeps_its_head_when_the_target_head_is_equal(drafts) -> None:
     hidden = torch.randn(9, HIDDEN, generator=gen, device="cuda").bfloat16()
     logits = [model.compute_draft_logits(hidden) for model in (bf16, fp8)]
     assert 0 < _rel(logits[1], logits[0]) < W8A8_REL
+
+
+def test_draft_layer_boundaries_track_the_unfused_layer(drafts) -> None:
+    """The draft layers run the target layer's fused attention / MLP boundary (in
+    the FP8 draft the MLP norm also quantizes the gate_up_proj input). It stays
+    within rounding error of the unfused BF16 layer."""
+    from vllm.models.muse_spark.common.layers import norm_then_gated_residual
+
+    bf16, fp8 = drafts
+    gen = torch.Generator(device="cuda").manual_seed(2)
+    stream = torch.randn(9, HIDDEN, generator=gen, device="cuda")
+    attn_out = torch.randn(9, HIDDEN, generator=gen, device="cuda").bfloat16()
+    layer = bf16.model.layers[0]
+    mid = layer.add_attn(stream=stream, branch=layer.post_attn_norm(attn_out))
+    mlp = layer.feed_forward(layer.pre_ffn_norm(mid.to(torch.bfloat16)))
+    ref = layer.add_ffn(stream=mid, branch=layer.post_ffn_norm(mlp))
+    for model, bound in ((bf16, 2**-7), (fp8, W8A8_REL)):
+        out = model.model.layers[0].after_attention(stream.clone(), attn_out)
+        assert _rel(norm_then_gated_residual(out), ref) < bound
