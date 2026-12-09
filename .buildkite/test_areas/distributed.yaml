@@ -11,10 +11,12 @@ steps:
   num_devices: 2
   source_file_dependencies:
   - vllm/distributed
+  - vllm/v1/worker/expert_load_stats.py
   - vllm/v1/attention/ops/cp_common.py
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed
   commands:
+  - pytest -v -s tests/distributed/test_expert_load_stats_collective_order.py
   - pytest -v -s tests/distributed/test_localization.py
   - pytest -v -s tests/distributed/test_comm_ops.py
   - pytest -v -s tests/distributed/test_nvlink_fabric.py
@@ -971,6 +973,7 @@ steps:
   commands:
   - pytest -v -s tests/distributed/test_pp_cudagraph.py
   - pytest -v -s tests/distributed/test_pipeline_parallel.py
+  - pytest -v -s tests/distributed/test_expert_load_stats_collective_order.py::test_context_parallel_stats_follow_production_group_ownership
   - pytest -v -s tests/v1/distributed/test_pp_dp_v2.py
   - pytest -v -s tests/benchmarks/test_forward_cli.py::test_bench_forward_pipeline
   mirror:

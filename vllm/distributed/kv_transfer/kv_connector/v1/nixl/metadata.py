@@ -205,7 +205,7 @@ def compute_nixl_compatibility_hash(
     cache_config = vllm_config.cache_config
     is_hma_enabled = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
 
-    factors = {
+    factors: dict[str, object] = {
         # Version compatibility
         "vllm_version": vllm_version,
         "nixl_connector_version": NIXL_CONNECTOR_VERSION,

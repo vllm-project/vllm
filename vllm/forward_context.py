@@ -79,6 +79,16 @@ class DPMetadata:
 
     # NOTE: local_sizes should only be set by the chunked_sizes context manager
     local_sizes: list[int] | None = None
+    _num_tokens_across_dp_list: list[int] | None = field(
+        default=None, init=False, repr=False
+    )
+
+    @property
+    def num_tokens_across_dp_list(self) -> list[int]:
+        """CPU token counts, materialized at most once per forward context."""
+        if self._num_tokens_across_dp_list is None:
+            self._num_tokens_across_dp_list = self.num_tokens_across_dp_cpu.tolist()
+        return self._num_tokens_across_dp_list
 
     @staticmethod
     def make(

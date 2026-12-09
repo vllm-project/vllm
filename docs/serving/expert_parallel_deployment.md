@@ -280,6 +280,13 @@ Draft EPLB for DSpark is not supported with Elastic EP; set
 
 ### EPLB Parameters
 
+To inspect routed assignments by physical expert slot, use
+[`--expert-load-stats-config`](../features/expert_load_stats.md). Statistics
+work with EPLB enabled or disabled, report latest-step balancedness, and can
+write bounded JSONL trace windows. With EPLB enabled, statistics reuse the
+shared physical-load state without a second count update. They do not change
+expert placement.
+
 Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. The available keys and their descriptions are:
 
 | Parameter | Description | Default |

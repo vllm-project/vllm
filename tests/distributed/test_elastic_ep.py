@@ -290,3 +290,54 @@ def test_elastic_ep_scaling(
             f"(diff: {scale_down_accuracy - initial_accuracy:+.3f})"
         )
         print(f"  Tolerance:  {ACCURACY_TOL:.3f}")
+
+
+@pytest.mark.parametrize(
+    ("stats_args", "mode"),
+    [
+        pytest.param(
+            ["--expert-load-stats-config", '{"enabled":true,"log_interval":1}'],
+            "explicit",
+            id="explicit",
+        ),
+        pytest.param(
+            ["--eplb-config.log_balancedness", "true"],
+            "legacy",
+            id="legacy",
+        ),
+    ],
+)
+@multi_gpu_test(num_gpus=4)
+def test_elastic_ep_joiner_registers_expert_stats_after_commit(
+    stats_args: list[str], mode: str
+):
+    from vllm.distributed.eplb.eplb_communicator import has_nixl
+
+    if not has_nixl():
+        pytest.skip("Async EPLB with elastic EP requires NIXL (not installed)")
+    if current_platform.is_xpu():
+        pytest.skip("Elastic EP with NIXL is not supported on XPU")
+
+    serve_args = _base_serve_args(2, 4, enforce_eager=True)
+    serve_args.extend(stats_args)
+    with RemoteOpenAIServer(
+        MODEL_NAME,
+        serve_args,
+        max_wait_seconds=1200,
+    ) as server:
+        request = {
+            "model": MODEL_NAME,
+            "prompt": "Hello",
+            "max_tokens": 2,
+        }
+        response = requests.post(
+            server.url_for("v1/completions"), json=request, timeout=120
+        )
+        assert response.status_code == 200, f"{mode} pre-scale request failed"
+
+        assert _send_scale_command(server, 4), f"{mode} Elastic EP scale-up failed"
+
+        response = requests.post(
+            server.url_for("v1/completions"), json=request, timeout=120
+        )
+        assert response.status_code == 200, f"{mode} post-scale request failed"

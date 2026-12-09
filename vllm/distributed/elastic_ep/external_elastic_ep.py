@@ -13,6 +13,7 @@ import msgspec
 import msgspec.msgpack
 import zmq
 
+from vllm.config.expert_load import explicit_stats_ep_size_error
 from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.engine import (
@@ -676,6 +677,15 @@ class ExternalElasticEPScaleCoordinator:
                 "--elastic-ep-max-dp-size is "
                 f"{parallel_config.elastic_ep_max_dp_size}."
             )
+        new_ep_size = (
+            new_data_parallel_size
+            * parallel_config.prefill_context_parallel_size
+            * parallel_config.tensor_parallel_size
+        )
+        if error := explicit_stats_ep_size_error(
+            self.client.vllm_config.expert_load_stats_config, new_ep_size
+        ):
+            raise ValueError(f"Cannot prepare external Elastic EP resize: {error}")
         # Validate expert capacity on every rank: rank 0 publishes no epoch
         # when validation fails, so peers must reject before polling for one.
         num_redundant_experts = self._calculate_num_redundant_experts(

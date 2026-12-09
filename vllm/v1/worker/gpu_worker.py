@@ -1068,6 +1068,9 @@ class Worker(WorkerBase):
             # One-off autotuning is excluded by kernel_warmup, and a compile
             # by the tracker.
             peak_tracker_token = active_peak_tracker.set(PeakTracker(self.device))
+        expert_load_stats = getattr(self.model_runner, "expert_load_stats", None)
+        if expert_load_stats is not None:
+            expert_load_stats.active = False
         warmup_sizes: list[int] = []
 
         if (
@@ -1260,6 +1263,9 @@ class Worker(WorkerBase):
             from vllm._aiter_ops import rocm_aiter_ops
 
             rocm_aiter_ops.log_untuned_gemm_shapes()
+        if expert_load_stats is not None:
+            expert_load_stats.warmup()
+            expert_load_stats.active = True
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
@@ -1519,9 +1525,14 @@ class Worker(WorkerBase):
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
 
         with self.annotate_profile(scheduler_output):
-            output = self.model_runner.execute_model(
-                scheduler_output, intermediate_tensors
-            )
+            try:
+                output = self.model_runner.execute_model(
+                    scheduler_output, intermediate_tensors
+                )
+            except BaseException:
+                if self.model_runner.expert_load_stats is not None:
+                    self.model_runner.expert_load_stats.abort_step()
+                raise
             if self.model_runner.is_pooling_model and output is None:
                 output = self.model_runner.pool()
             if isinstance(
@@ -1627,6 +1638,7 @@ class Worker(WorkerBase):
             self.model_runner.decode_query_len,
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
+            stats_scheduler_step=True,
             num_active_loras=0,
             allow_skip_drafts=True,
         )

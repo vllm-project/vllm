@@ -24,6 +24,7 @@ import zmq.asyncio
 
 from vllm import envs
 from vllm.config import VllmConfig
+from vllm.config.expert_load import explicit_stats_ep_size_error
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
@@ -2059,6 +2060,15 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 "--elastic-ep-max-dp-size is "
                 f"{parallel_config.elastic_ep_max_dp_size}."
             )
+        new_ep_size = (
+            new_data_parallel_size
+            * parallel_config.prefill_context_parallel_size
+            * parallel_config.tensor_parallel_size
+        )
+        if error := explicit_stats_ep_size_error(
+            self.vllm_config.expert_load_stats_config, new_ep_size
+        ):
+            raise ValueError(f"Cannot prepare Elastic EP resize: {error}")
         num_experts = self.vllm_config.model_config.get_num_experts()
         num_physical_experts = (
             num_experts + parallel_config.eplb_config.num_redundant_experts

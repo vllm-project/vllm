@@ -16,6 +16,8 @@ import pytest_asyncio
 import requests
 
 from tests.utils import RemoteOpenAIServer
+from vllm.config import ParallelConfig, VllmConfig
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
@@ -118,6 +120,27 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
         await asyncio.wait_for(coordinator.prepare(4, 2), timeout=1)
 
     assert not store.values
+    assert coordinator.prepared_scale is None
+
+
+@pytest.mark.asyncio
+async def test_external_elastic_ep_rejects_singleton_explicit_stats_before_store():
+    config = VllmConfig(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True),
+        parallel_config=ParallelConfig(
+            data_parallel_size=2,
+            data_parallel_rank=0,
+            elastic_ep_max_dp_size=4,
+            enable_expert_parallel=True,
+        ),
+    )
+    client = cast("DPAsyncMPClient", SimpleNamespace(vllm_config=config))
+    coordinator = ExternalElasticEPScaleCoordinator(client)
+
+    with pytest.raises(ValueError, match="EP size greater than one; got 1"):
+        await coordinator.prepare(2, 1)
+
+    assert coordinator.active_epoch is None
     assert coordinator.prepared_scale is None
 
 

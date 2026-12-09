@@ -17,7 +17,6 @@ import pytest
 import torch
 
 from vllm.distributed.eplb.eplb_state import (
-    _compute_eplb_load_stats,  # pyright: ignore[reportPrivateUsage]
     compute_logical_maps,
 )
 from vllm.distributed.eplb.policy import EplbStats
@@ -27,6 +26,7 @@ from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcessError,
 )
 from vllm.platforms import current_platform
+from vllm.v1.worker.expert_load_stats import _compute_legacy_eplb_load_stats
 
 
 @pytest.mark.parametrize(
@@ -329,7 +329,7 @@ def test_eplb_load_stats_reduce_across_ranks():
         dtype=torch.float32,
     )
 
-    avg_tokens, max_tokens = _compute_eplb_load_stats(num_tokens_per_rank)
+    avg_tokens, max_tokens = _compute_legacy_eplb_load_stats(num_tokens_per_rank)
 
     assert avg_tokens.item() == 50
     assert max_tokens.item() == 200

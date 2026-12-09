@@ -27,7 +27,6 @@ physical experts.
 
 import threading
 import time
-from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -36,6 +35,7 @@ from torch.distributed import ProcessGroup, all_reduce
 
 from vllm.config import ModelConfig, ParallelConfig
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.expert_load import ExpertLoadModelState, ExpertLoadState
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     get_ep_group,
@@ -66,12 +66,13 @@ from .rebalance_execute import (
 logger = init_logger(__name__)
 
 
-def _compute_eplb_load_stats(
-    num_tokens_per_rank: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    avg_tokens = num_tokens_per_rank.mean(dim=1).sum()
-    max_tokens = num_tokens_per_rank.max(dim=1).values.sum()
-    return avg_tokens, max_tokens
+def _eplb_policy_load_window(
+    expert_load_window: torch.Tensor, eligible: torch.Tensor
+) -> torch.Tensor:
+    assert expert_load_window.shape[0] == eligible.numel()
+    return expert_load_window * eligible.to(
+        device=expert_load_window.device, dtype=expert_load_window.dtype
+    ).view(-1, 1, 1)
 
 
 def _rank_load_imbalance(
@@ -194,6 +195,11 @@ class EplbModelState:
     See:
     https://github.com/vllm-project/vllm/pull/22167#pullrequestreview-3086143856
     """
+    physical_slot_owners: tuple[int, ...] | None
+    """EP rank owning each global physical slot."""
+    map_generations: list[int] | None
+    map_snapshots: list[dict[int, tuple[int, ...]]] | None
+    """Current and recent physical-to-logical maps, keyed by layer/generation."""
     last_expert_load: torch.Tensor
     """Global logical-expert totals from the last reshuffle; equal demand initially."""
     model_name: str
@@ -251,6 +257,12 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with `dbo_current_ubatch_id()`.
     """
+    expert_load_storage: torch.Tensor | None = None
+    """Storage backing the pass counter."""
+    expert_load_state: ExpertLoadModelState | None = None
+    expert_load_window_buffer: torch.Tensor | None = None
+    """Backing view for the active-width EPLB history."""
+    map_snapshot_capacity: int = 3
 
     def _commit_eplb_maps_for_layer(
         self,
@@ -275,6 +287,14 @@ class EplbModelState:
         if PIN_MEMORY and src.is_cpu:
             src = src.new_empty(src.shape, pin_memory=True).copy_(src)
         dst.copy_(src, non_blocking=True)
+        if self.map_generations is not None and self.map_snapshots is not None:
+            generation = self.map_generations[layer] + 1
+            self.map_generations[layer] = generation
+            self.map_snapshots[layer][generation] = tuple(
+                new_physical_to_logical_map.detach().cpu().reshape(-1).tolist()
+            )
+            while len(self.map_snapshots[layer]) > self.map_snapshot_capacity:
+                del self.map_snapshots[layer][min(self.map_snapshots[layer])]
 
         num_logical_experts = self.logical_to_physical_map.shape[1]
         new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
@@ -310,6 +330,16 @@ class EplbModelState:
             assert dst.shape == src.shape
             self.physical_to_logical_map = dst
         dst.copy_(src, non_blocking=True)
+
+        if self.map_generations is not None and self.map_snapshots is not None:
+            for layer, row in enumerate(new_physical_to_logical_map):
+                generation = self.map_generations[layer] + 1
+                self.map_generations[layer] = generation
+                self.map_snapshots[layer][generation] = tuple(
+                    row.detach().cpu().reshape(-1).tolist()
+                )
+                while len(self.map_snapshots[layer]) > self.map_snapshot_capacity:
+                    del self.map_snapshots[layer][min(self.map_snapshots[layer])]
 
         num_logical_experts = self.logical_to_physical_map.shape[1]
         new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
@@ -359,23 +389,36 @@ class EplbState:
 
     model_state_cls: type[EplbModelState] = EplbModelState
 
-    def __init__(self, parallel_config: ParallelConfig, device: torch.device):
+    def __init__(
+        self,
+        parallel_config: ParallelConfig,
+        device: torch.device,
+        trace_window_size: int = 0,
+        track_stats: bool = False,
+        expert_load_state: ExpertLoadState | None = None,
+    ):
         self.parallel_config = parallel_config
         self.device = device
+        self.trace_window_size = trace_window_size
+        self.map_snapshot_capacity = min(3, max(1, trace_window_size + 1))
+        self.track_stats = track_stats
         self.model_states: dict[str, EplbModelState] = {}
         self.policy: AbstractEplbPolicy = self.create_policy()
         """
         Selected EPLB algorithm
         """
         self.policy_process: EplbPolicyProcess | None = None
-        self.expert_load_window_step: int = 0
-        """
-        Current step in the sliding window.
-
-        Different from `expert_rearrangement_step`, 
-        each EP rank may have its own `expert_load_window_step`.
-        """
-        self.expert_load_window_size: int = 0
+        self.expert_load_window_size = parallel_config.eplb_config.window_size
+        expert_load_history_size = self.expert_load_window_size + trace_window_size
+        self.expert_load_state = expert_load_state or ExpertLoadState(
+            device,
+            expert_load_history_size,
+            policy_window_size=self.expert_load_window_size,
+            trace_window_size=trace_window_size,
+        )
+        assert self.expert_load_state.history_size == expert_load_history_size
+        if trace_window_size:
+            assert self.expert_load_state.policy_eligibility is not None
         """
         Size of the expert load sliding window.
         This is a constant and is taken from the config.
@@ -405,11 +448,6 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
-        self._pending_balancedness: deque[
-            tuple[int, torch.Event, list[tuple[str, str, torch.Tensor]]]
-        ] = deque()
-        """Balancedness stats whose copies to the host are in flight, oldest
-        first."""
         self.is_async: bool = False
         """
         The flag indicates whether the EPLB is running in async mode.
@@ -441,6 +479,30 @@ class EplbState:
             self.device_index = self.device.index
             if self.device_index is None and torch.accelerator.is_available():
                 self.device_index = torch.accelerator.current_device_index()
+
+    @property
+    def expert_load_window_step(self) -> int:
+        return self.expert_load_state.history_step
+
+    @expert_load_window_step.setter
+    def expert_load_window_step(self, value: int) -> None:
+        self.expert_load_state.history_step = value
+
+    @property
+    def expert_load_history_size(self) -> int:
+        return self.expert_load_state.history_size
+
+    @expert_load_history_size.setter
+    def expert_load_history_size(self, value: int) -> None:
+        self.expert_load_state.history_size = value
+
+    @property
+    def expert_load_policy_eligibility(self) -> torch.Tensor | None:
+        return self.expert_load_state.policy_eligibility
+
+    @expert_load_policy_eligibility.setter
+    def expert_load_policy_eligibility(self, value: torch.Tensor | None) -> None:
+        self.expert_load_state.policy_eligibility = value
 
     @staticmethod
     def build_initial_global_physical_to_logical_map(
@@ -586,22 +648,38 @@ class EplbState:
             .contiguous()
         )
 
-        expert_load_pass_buffer = torch.zeros(
-            (model.num_moe_layers, physical_expert_capacity),
-            dtype=torch.int32,
-            device=self.device,
+        assert (
+            self.expert_load_window_size == self.parallel_config.eplb_config.window_size
         )
-        expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
-        self.expert_load_window_size = self.parallel_config.eplb_config.window_size
-        expert_load_window = torch.zeros(
-            (
-                self.expert_load_window_size,
-                model.num_moe_layers,
-                model.num_physical_experts,
-            ),
-            dtype=torch.int32,
-            device=self.device,
+        load_state = self.expert_load_state.add_model(
+            model.num_moe_layers,
+            model.num_physical_experts,
+            physical_expert_capacity,
+            separate_history=self.parallel_config.enable_elastic_ep,
         )
+        expert_load_storage = load_state.storage
+        expert_load_pass_buffer = load_state.current_buffer
+        expert_load_pass = load_state.current
+        expert_load_window_buffer = load_state.history_buffer
+        expert_load_window = load_state.history
+        assert expert_load_window is not None
+
+        physical_slot_owners = None
+        if self.track_stats:
+            ep_size = get_ep_group().world_size
+            local_slots = model.num_local_physical_experts
+            if local_slots > 0 and local_slots * ep_size == model.num_physical_experts:
+                physical_slot_owners = tuple(
+                    rank for rank in range(ep_size) for _ in range(local_slots)
+                )
+        initial_map_snapshots = None
+        map_generations = None
+        if self.map_snapshot_capacity > 1:
+            initial_map_snapshots = [
+                {0: tuple(physical_to_logical_map_list)}
+                for _ in range(model.num_moe_layers)
+            ]
+            map_generations = [0] * model.num_moe_layers
 
         # Set the initial progress of rearrangement to 3/4
         eplb_step_interval = self.parallel_config.eplb_config.step_interval
@@ -625,7 +703,16 @@ class EplbState:
             logical_to_physical_map,
             logical_replica_count,
         )
-        self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        self._propagate_shared_tensors(
+            model,
+            num_unpadded_tokens_tensors,
+            expert_load_window,
+            physical_slot_owners,
+            map_generations,
+            initial_map_snapshots,
+            expert_load_window_buffer,
+            load_state,
+        )
 
         backend = self.parallel_config.eplb_config.communicator
         assert backend is not None, (
@@ -654,6 +741,12 @@ class EplbState:
             expert_load_pass=expert_load_pass,
             expert_load_pass_buffer=expert_load_pass_buffer,
             expert_load_window=expert_load_window,
+            expert_load_window_buffer=expert_load_window_buffer,
+            expert_load_state=load_state,
+            physical_slot_owners=physical_slot_owners,
+            map_generations=map_generations,
+            map_snapshots=initial_map_snapshots,
+            map_snapshot_capacity=self.map_snapshot_capacity,
             last_expert_load=torch.ones(
                 (model.num_moe_layers, model.num_logical_experts),
                 dtype=torch.int64,
@@ -667,6 +760,7 @@ class EplbState:
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
+            expert_load_storage=expert_load_storage,
         )
         self.model_states[hash_config_cached(model_config)] = model_state
 
@@ -703,11 +797,22 @@ class EplbState:
                 val = max(0, min(num_unpadded_tokens, ts.stop) - ts.start)
                 tensors[i].fill_(val)
 
+    def commit_load_step(self, *, policy_record: bool, stats_trace: bool) -> int | None:
+        return self.expert_load_state.commit_step(
+            policy_record=policy_record,
+            trace_record=stats_trace,
+            clear_current=False,
+        )
+
     def step(
         self,
         is_dummy: bool = False,
         is_profile: bool = False,
         log_stats: bool = False,
+        stats_record: bool = False,
+        stats_trace: bool = False,
+        load_committed: bool = False,
+        clear_load_state: bool = False,
     ) -> None:
         """Step the EPLB state.
 
@@ -720,6 +825,10 @@ class EplbState:
                 `profile_run` to reserve enough memory
                 for the communication buffer.
             log_stats (bool): If `True`, log the expert load metrics.
+            stats_record (bool): If `True`, collect load for the stats reader.
+            stats_trace (bool): If `True`, retain this step in the shared trace window.
+            load_committed (bool): If `True`, the owner already committed this step.
+            clear_load_state (bool): If `True`, clear the owner's pass counters.
 
         # Stats
             The metrics are all summed up across layers.
@@ -729,91 +838,23 @@ class EplbState:
 
         """
         ep_group = get_ep_group().device_group
-        if is_dummy:
-            # Do not record load metrics for dummy steps
-            for eplb_model_state in self.model_states.values():
-                eplb_model_state.expert_load_pass.zero_()
-
         if is_profile:
             self.rearrange(is_profile=True)
             return
 
-        if log_stats:
-            self._maybe_log_balancedness()
-        if (
-            log_stats
-            and self.expert_rearrangement_step
-            % self.parallel_config.eplb_config.log_balancedness_interval
-            == 0
-        ):
-            # Sync the expert load pass for each model (main and drafter).
-            # expert_load_pass: (num_moe_layers, num_physical_experts)
-            expert_load_pass_list = self._sync_load_pass()
-            ep_group = get_ep_group().device_group
-            if ep_group.rank() == 0:
-                in_progress = self._async_rearrangement_in_progress()
-                steps_left = (
-                    self.expert_rearrangement_step_interval
-                    - self.expert_rearrangement_step
-                )
-                stats: list[tuple[str, str, torch.Tensor]] = []
-                for expert_load_pass, eplb_model_state in zip(
-                    expert_load_pass_list, self.model_states.values()
-                ):
-                    # num_tokens_per_rank: (num_moe_layers, num_ranks)
-                    num_tokens_per_rank = (
-                        expert_load_pass.reshape(
-                            expert_load_pass.shape[0], ep_group.size(), -1
-                        )
-                        .sum(dim=-1)
-                        .float()
-                    )
-                    # Compute balancedness ratio:
-                    # for each layer:
-                    #   (mean load across ranks) / (max load across ranks)
-                    avg_tokens_tensor, max_tokens_tensor = _compute_eplb_load_stats(
-                        num_tokens_per_rank
-                    )
-                    if in_progress:
-                        rearrangement_status = (
-                            "async rearrangement in progress: "
-                            f"{eplb_model_state.num_committed_layers}/"
-                            f"{eplb_model_state.model.num_moe_layers} "
-                            "layers committed"
-                        )
-                    else:
-                        rearrangement_status = (
-                            f"steps until the next rearrangement: {steps_left}"
-                        )
-                    # A blocking read here would wait for the queued forward.
-                    tokens = torch.stack([avg_tokens_tensor, max_tokens_tensor])
-                    stats.append(
-                        (
-                            eplb_model_state.model_name,
-                            rearrangement_status,
-                            tokens.to("cpu", non_blocking=True),
-                        )
-                    )
-                copied = torch.Event()
-                copied.record()
-                self._pending_balancedness.append(
-                    (self.expert_rearrangement_step, copied, stats)
-                )
-
         # Update the expert load sliding window
         if not is_dummy:
-            should_record = self._should_record_current_step(log_stats=log_stats)
-            for eplb_model_state in self.model_states.values():
-                if should_record:
-                    eplb_model_state.expert_load_window[
-                        self.expert_load_window_step
-                    ].copy_(eplb_model_state.expert_load_pass)
-                    eplb_model_state.expert_load_pass.zero_()
-
-            if should_record:
-                self.expert_load_window_step += 1
-                if self.expert_load_window_step >= self.expert_load_window_size:
-                    self.expert_load_window_step = 0
+            if load_committed:
+                if clear_load_state:
+                    self.expert_load_state.clear_current()
+            else:
+                policy_record = self._should_record_current_step(log_stats=log_stats)
+                should_record = policy_record or stats_trace
+                self.expert_load_state.commit_step(
+                    policy_record=policy_record,
+                    trace_record=stats_trace,
+                    clear_current=should_record or stats_record,
+                )
 
         # Step the expert rearrangement step
         # Note that even if this is a dummy step, we still increment the
@@ -847,12 +888,14 @@ class EplbState:
                 # Still performing asynchronous rearrangement; update
                 # should_record (step > step_interval, so always True) and
                 # bail out before the step counter is reset.
-                self._update_layer_should_record(log_stats=log_stats)
+                self._update_layer_should_record(
+                    log_stats=log_stats, stats_record=stats_record
+                )
                 return
             self.expert_rearrangement_step = 0
             self.rearrange()
 
-        self._update_layer_should_record(log_stats=log_stats)
+        self._update_layer_should_record(log_stats=log_stats, stats_record=stats_record)
 
     def _async_rearrangement_in_progress(self) -> bool:
         return self.is_async and any(
@@ -889,27 +932,6 @@ class EplbState:
                 stage,
             )
 
-    def _maybe_log_balancedness(self) -> None:
-        pending = self._pending_balancedness
-        while pending:
-            step, copied, stats = pending[0]
-            if not copied.query():
-                break
-            pending.popleft()
-            for model_name, rearrangement_status, tokens in stats:
-                avg_tokens, max_tokens = tokens.tolist()
-                balancedness = avg_tokens / max_tokens if max_tokens > 0 else 0.0
-                logger.info(
-                    "EPLB step: %d for model %s: avg_tokens=%.2f, "
-                    "max_tokens=%d, balancedness=%.4f, %s",
-                    step,
-                    model_name,
-                    avg_tokens,
-                    max_tokens,
-                    balancedness,
-                    rearrangement_status,
-                )
-
     def _should_record_current_step(self, log_stats: bool = False) -> bool:
         """Return whether expert-load recording should be enabled this step.
 
@@ -932,11 +954,14 @@ class EplbState:
         should_record_for_log = steps_until_next_log <= self.expert_load_window_size
         return should_record_for_rearrange or should_record_for_log
 
-    def _update_layer_should_record(self, log_stats: bool = False) -> None:
+    def _update_layer_should_record(
+        self, log_stats: bool = False, stats_record: bool = False
+    ) -> None:
         """Update the shared `should_record_tensor` for all layers."""
         if self.should_record_tensor is None:
             return
         should_record = self._should_record_current_step(log_stats=log_stats)
+        should_record = should_record or stats_record
         # The value only flips at window edges; skip the per-step fill kernel.
         if should_record != self._should_record_value:
             self.should_record_tensor.fill_(should_record)
@@ -946,6 +971,12 @@ class EplbState:
         self,
         model: "MixtureOfExperts",  # type: ignore[name-defined]
         num_unpadded_tokens_tensors: list[torch.Tensor],
+        expert_load_window: torch.Tensor,
+        physical_slot_owners: tuple[int, ...] | None,
+        map_generations: list[int] | None,
+        map_snapshots: list[dict[int, tuple[int, ...]]] | None,
+        expert_load_window_buffer: torch.Tensor | None = None,
+        expert_load_state: ExpertLoadModelState | None = None,
     ) -> None:
         """Propagate shared tensors to every `EplbLayerState`.
 
@@ -973,6 +1004,16 @@ class EplbState:
             if ls is not None:
                 ls.should_record_tensor = self.should_record_tensor
                 ls.num_unpadded_tokens_tensors = num_unpadded_tokens_tensors
+                ls.expert_load_window = expert_load_window
+                ls.expert_load_window_buffer = (
+                    expert_load_window
+                    if expert_load_window_buffer is None
+                    else expert_load_window_buffer
+                )
+                ls.expert_load_state = expert_load_state
+                ls.physical_slot_owners = physical_slot_owners
+                ls.map_generations = map_generations
+                ls.map_snapshots = map_snapshots
 
     def rearrange(
         self,
@@ -1019,14 +1060,21 @@ class EplbState:
                 )
                 continue
             expert_load_window = eplb_model_state.expert_load_window
+            policy_load_window = (
+                expert_load_window
+                if self.expert_load_policy_eligibility is None
+                else _eplb_policy_load_window(
+                    expert_load_window, self.expert_load_policy_eligibility
+                )
+            )
             physical_to_logical = eplb_model_state.physical_to_logical_map
             invalid_idx = eplb_model_state.model.num_logical_experts
             logical_expert_load_window = torch.zeros(
-                self.expert_load_window_size,
+                self.expert_load_history_size,
                 eplb_model_state.model.num_moe_layers,
                 invalid_idx + 1,
-                dtype=eplb_model_state.expert_load_window.dtype,
-                device=eplb_model_state.expert_load_window.device,
+                dtype=policy_load_window.dtype,
+                device=policy_load_window.device,
             )
             logical_expert_load_window.scatter_add_(
                 dim=-1,
@@ -1034,9 +1082,9 @@ class EplbState:
                     physical_to_logical < 0, invalid_idx
                 )
                 .unsqueeze(0)
-                .expand_as(expert_load_window)
+                .expand_as(policy_load_window)
                 .long(),
-                src=expert_load_window,
+                src=policy_load_window,
             )
 
             global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
@@ -1319,7 +1367,25 @@ class EplbState:
         eplb_model_state.physical_to_logical_map_buffer.copy_(
             expanded_physical_to_logical
         )
-        eplb_model_state.expert_load_pass.zero_()
+        if (
+            eplb_model_state.map_generations is not None
+            and eplb_model_state.map_snapshots is not None
+        ):
+            for layer, row in enumerate(eplb_model_state.physical_to_logical_map):
+                generation = eplb_model_state.map_generations[layer] + 1
+                eplb_model_state.map_generations[layer] = generation
+                eplb_model_state.map_snapshots[layer][generation] = tuple(
+                    row.detach().cpu().tolist()
+                )
+                while (
+                    len(eplb_model_state.map_snapshots[layer])
+                    > eplb_model_state.map_snapshot_capacity
+                ):
+                    del eplb_model_state.map_snapshots[layer][
+                        min(eplb_model_state.map_snapshots[layer])
+                    ]
+        assert eplb_model_state.expert_load_state is not None
+        self.expert_load_state.clear_model_current(eplb_model_state.expert_load_state)
         physical_to_logical_map = eplb_model_state.physical_to_logical_map
 
         (logical_to_physical_map_cpu, logical_replica_count_cpu) = compute_logical_maps(
@@ -1352,22 +1418,46 @@ class EplbState:
         """
         model_state = self.model_states[hash_config_cached(model_config)]
         old_num_physical_experts = model_state.model.num_physical_experts
+        if not self.parallel_config.enable_elastic_ep:
+            assert num_physical_experts == old_num_physical_experts
         first_slot, last_slot = sorted((old_num_physical_experts, num_physical_experts))
         physical_to_logical_map_buffer = model_state.physical_to_logical_map_buffer
-        expert_load_pass_buffer = model_state.expert_load_pass_buffer
         assert last_slot <= physical_to_logical_map_buffer.shape[1]
         expert_slots = slice(first_slot, last_slot)
         physical_to_logical_map_buffer[:, expert_slots].fill_(-1)
-        expert_load_pass_buffer[:, expert_slots].zero_()
         model_state.physical_to_logical_map = physical_to_logical_map_buffer[
             :, :num_physical_experts
         ]
-        model_state.expert_load_pass = expert_load_pass_buffer[:, :num_physical_experts]
-
-        pad_size = num_physical_experts - model_state.expert_load_window.shape[-1]
-        model_state.expert_load_window = torch.nn.functional.pad(
-            model_state.expert_load_window, (0, pad_size)
+        assert model_state.expert_load_state is not None
+        self.expert_load_state.set_active_width(
+            model_state.expert_load_state, num_physical_experts
         )
+        model_state.expert_load_pass = model_state.expert_load_state.current
+        assert model_state.expert_load_state.history is not None
+        model_state.expert_load_window = model_state.expert_load_state.history
+        model_state.expert_load_window_buffer = (
+            model_state.expert_load_state.history_buffer
+        )
+        self.reset_load_history_for_topology(model_config)
+
+    def reset_load_history_for_topology(self, model_config: ModelConfig) -> None:
+        model_state = self.model_states[hash_config_cached(model_config)]
+        self.expert_load_state.reset()
+        if (
+            model_state.map_generations is not None
+            and model_state.map_snapshots is not None
+        ):
+            for layer, mapping in enumerate(model_state.physical_to_logical_map):
+                model_state.map_generations[layer] = 0
+                model_state.map_snapshots[layer].clear()
+                model_state.map_snapshots[layer][0] = tuple(mapping.cpu().tolist())
+        if model_state.physical_slot_owners is not None:
+            ep_size = get_ep_group().world_size
+            assert model_state.physical_to_logical_map.shape[1] % ep_size == 0
+            slots_per_rank = model_state.physical_to_logical_map.shape[1] // ep_size
+            model_state.physical_slot_owners = tuple(
+                rank for rank in range(ep_size) for _ in range(slots_per_rank)
+            )
 
     def create_communicator(
         self, model_config: ModelConfig, group_coordinator: GroupCoordinator
@@ -1394,8 +1484,16 @@ class EplbLayerState:
     """Runtime EPLB data stored in the MoE layer."""
 
     expert_load_view: torch.Tensor | None = None
+    expert_load_buffer: torch.Tensor | None = None
+    moe_layer_idx: int | None = None
     logical_to_physical_map: torch.Tensor | None = None
     logical_replica_count: torch.Tensor | None = None
+    expert_load_window: torch.Tensor | None = None
+    expert_load_window_buffer: torch.Tensor | None = None
+    expert_load_state: ExpertLoadModelState | None = None
+    physical_slot_owners: tuple[int, ...] | None = None
+    map_generations: list[int] | None = None
+    map_snapshots: list[dict[int, tuple[int, ...]]] | None = None
     should_record_tensor: torch.Tensor | None = None
     """
     Shared scalar bool tensor controlling whether to accumulate expert load
@@ -1420,6 +1518,8 @@ class EplbLayerState:
         logical_to_physical_map: torch.Tensor,
         logical_replica_count: torch.Tensor,
     ) -> None:
+        self.expert_load_buffer = expert_load_view
+        self.moe_layer_idx = moe_layer_idx
         self.expert_load_view = expert_load_view[moe_layer_idx]
         self.logical_to_physical_map = logical_to_physical_map[moe_layer_idx]
         self.logical_replica_count = logical_replica_count[moe_layer_idx]

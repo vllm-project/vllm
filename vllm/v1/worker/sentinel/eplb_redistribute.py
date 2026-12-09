@@ -281,8 +281,9 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
             # Wake an async worker waiting on consumed_event; the in-flight
             # layer result is discarded, not applied.
             result.consumed_event.record()
-        ms.expert_load_pass.zero_()
-        ms.expert_load_window.zero_()
 
+    eplb_state.expert_load_state.reset()
     eplb_state.expert_rearrangement_step = 0
-    eplb_state.expert_load_window_step = 0
+    model_runner.eplb.refresh_recording_gate()
+    if model_runner.expert_load_stats is not None:
+        model_runner.expert_load_stats.reset_trace_window()
