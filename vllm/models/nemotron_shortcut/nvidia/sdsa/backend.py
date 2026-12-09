@@ -87,32 +87,6 @@ def dcp_gather_page_bytes(kv_cache_dtype: str) -> int:
     return PAGE * 2 * SDSA_CORE_HEAD_SIZE * torch.bfloat16.itemsize  # [K | V] rows
 
 
-def in_place_draft_refresh_supported(vllm_config: VllmConfig) -> bool:
-    """Whether the SDSA builders may refresh draft decode metadata in place.
-
-    The refresh reuses the step's slot mapping for every draft decode step. A
-    block-outer KV cache layout maps slots to kernel slots once per build, so
-    under it the later draft steps would write the drafter's K/V and indexer
-    keys at the first step's slots. There the speculator rebuilds the metadata
-    per draft step instead. The layout is read from the cache config, as the
-    engine resolved it; an unresolved layout counts as block-outer, the only
-    layout the SDSA caches take (SDSA_KV_CACHE_LAYOUTS).
-    """
-    try:
-        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    except ValueError:
-        return False
-    if layout.is_block_outermost:
-        logger.info_once(
-            "SDSA: the %s KV cache layout is block-outer, so draft decode "
-            "metadata is rebuilt per draft step instead of refreshed in place.",
-            layout.name,
-            scope="global",
-        )
-        return False
-    return True
-
-
 def _compact_nvfp4(kv, scales, *args, **kwargs) -> None:
     """FlashInfer's compact_nvfp4_kv_cache, imported where it is used."""
     from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
@@ -186,12 +160,6 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # In place (MTP then records all draft decode steps in one CUDA graph)
-        # only under a layout that keeps the slots, which the block-outer SDSA
-        # caches do not.
-        self.supports_draft_decode_metadata_update = in_place_draft_refresh_supported(
-            vllm_config
-        )
         # The step's slots, which CUDA graphs read: persistent buffers.
         tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.slots = torch.full((tokens,), -1, dtype=torch.int64, device=device)
@@ -255,11 +223,6 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
             slot_mapping=self.kernel_page_slots(common_attn_metadata),
         )
 
-    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
-        # Nothing here changes between draft decode steps: the token count is
-        # the batch shape's, and the block table a persistent buffer.
-        pass
-
 
 @dataclass
 class DcpRound:
@@ -301,10 +264,6 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     fused_ends: torch.Tensor
     sample_offsets: torch.Tensor
     prefill: SdsaPrefillPlan | None
-    # The decode requests' lengths (a view of the batch's seq_lens) when they
-    # decode equal row counts, else None: draft decode steps refresh the
-    # lengths derived from them in place (update_draft_decode_metadata).
-    decode_lengths: torch.Tensor | None = None
     # Decode context parallelism (sdsa/dcp.py), else None. Decode groups take
     # the dense selector over this rank's keys: `dense_lens` holds each group's
     # local key count, `dcp_row_lens` each row's (its Top-K's), and
@@ -356,10 +315,6 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         self.mask = torch.zeros(
             max_tokens, columns // 32, dtype=torch.int32, device=device
         )
-        # In place only with the dense decode selector: the fused one draws its
-        # sample offsets on the host at every build.
-        if self.sdsa_config.fused("decode") is not False:
-            self.supports_draft_decode_metadata_update = False
         # Decode context parallelism (sdsa/dcp.py): see SdsaPagesMetadataBuilder.
         if self.dcp_world > 1:
             if self.sdsa_config.fused("decode") is not False:
@@ -422,7 +377,6 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         query_lens = torch.diff(common.query_start_loc_cpu)
         rows = int(query_lens[:num_decodes].max()) if num_decodes else 1
         lengths = common.seq_lens[:num_decodes]
-        decode_lengths: torch.Tensor | None = lengths
         table_rows = slice(None, num_decodes)
         if ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any():
             # Decodes of unequal lengths: each token a one-row decode of its own
@@ -434,7 +388,6 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             token = torch.arange(num_tokens, device=self.device)
             lengths = lengths[request] - starts[request + 1] + token + 1
             table_rows, num_decodes, rows = request, num_tokens, 1
-            decode_lengths = None
         rule = self.sdsa_config.fused("decode")
         fused = _fused(rule, lengths)
         dense_lens = fused_lens = None
@@ -489,7 +442,6 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             fused_ends=self.fused_ends.view(-1),
             sample_offsets=self.sample_offsets,
             prefill=prefill,
-            decode_lengths=decode_lengths,
         )
 
     def _dcp_row_lengths(self, lengths: torch.Tensor, rows: int) -> torch.Tensor:
@@ -549,13 +501,11 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         # stay groups of the batch's rows (lengths 0, no keys), so a padded
         # batch keeps the groups its graph was captured with.
         uniform = bool(((decode_lens == rows) | (decode_lens == 0)).all())
-        decode_lengths: torch.Tensor | None = None
         if num_decodes and rows <= MAX_ROWS and uniform:
             groups, count = num_decodes, num_decodes * rows
             row_lens = self._dcp_row_lengths(seq_lens, rows)
             group_requests = torch.arange(groups, device=self.device)
             token_requests = torch.arange(count, device=self.device) // rows
-            decode_lengths = seq_lens
         else:
             groups = count = num_decode_tokens
             starts = common.query_start_loc[: num_decodes + 1]
@@ -629,37 +579,10 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             fused_ends=self.fused_ends.view(-1),
             sample_offsets=self.sample_offsets,
             prefill=prefill,
-            decode_lengths=decode_lengths,
             dcp_row_lens=self.dcp_row_lens[:count],
             dcp_group_requests=self.dcp_group_requests[:groups],
             dcp_rounds=dcp_rounds,
         )
-
-    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
-        """Redo build()'s device writes for the batch's current lengths, with
-        capture-safe ops only (the dense decode selector's: its lengths and the
-        rows' requests). A draft decode step's lengths are a view of the
-        drafter's seq_lens, which each step advances on the device, so the
-        step's CUDA graph records this."""
-        # The metadata is the one this builder's build() returned.
-        assert isinstance(metadata, SdsaIndexerMetadata)
-        lengths, rows = metadata.decode_lengths, metadata.decode_rows
-        if lengths is None or metadata.prefill is not None:
-            raise RuntimeError(
-                "SDSA refreshes draft decode metadata in place only for "
-                "decode-only batches of equal-length requests"
-            )
-        assert metadata.dense_lens is not None
-        tokens = metadata.token_requests
-        torch.arange(len(tokens), out=tokens).floor_divide_(rows)
-        if metadata.dcp_row_lens is None:
-            metadata.dense_lens.copy_(lengths)
-            return
-        assert metadata.dcp_group_requests is not None
-        groups = metadata.dcp_group_requests
-        torch.arange(len(groups), out=groups)
-        metadata.dcp_row_lens.copy_(self._dcp_row_lengths(lengths, rows))
-        metadata.dense_lens.copy_(metadata.dcp_row_lens.view(-1, rows)[:, -1])
 
 
 class SdsaAttentionBackend(AttentionBackend):

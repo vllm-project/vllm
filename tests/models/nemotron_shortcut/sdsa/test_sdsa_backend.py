@@ -674,35 +674,6 @@ def test_decode_cudagraph_replays_changed_metadata(
     graph.clear_graphs()
 
 
-@pytest.mark.parametrize("rows", [1, 4])
-@torch.inference_mode()
-def test_draft_refresh_matches_a_build(rows, monkeypatch, workspace_init) -> None:
-    """A draft decode step's in-place refresh of a decode batch's metadata
-    (update_draft_decode_metadata, after the drafter advanced its lengths on
-    the device) writes what a build of the new lengths writes, also after
-    another step's build reused the builders' buffers. The refresh runs only
-    under a layout that keeps the slots (not the block-outer SDSA caches'), so
-    the test stands in for one."""
-    monkeypatch.setattr(backend, "in_place_draft_refresh_supported", lambda c: True)
-    config = SdsaConfig(indexer_dtype="nvfp4", decode_fused=False)
-    worker = worker_config(20, 20480, 3 * rows + 300, drafts=rows - 1)
-    fixture = SdsaFixture(worker, config, slack=rows - 1)
-    builder = fixture.builders[0]
-    assert builder.supports_draft_decode_metadata_update
-    assert fixture.builders[1].supports_draft_decode_metadata_update
-    fixture.step(BatchSpec([4097, 8193, 20000], [rows] * 3))
-    draft = fixture.metadata[fixture.names[0]]
-    fixture.step(BatchSpec([9000, 5000, 20000], [rows, 1, 300]))
-    lengths = torch.tensor([4098, 8194, 20001], dtype=torch.int32)
-    fixture.lengths[1, :3] = lengths  # the batch's seq_lens, where draft reads
-    builder.update_draft_decode_metadata(draft)
-    refreshed = [t.clone() for t in (draft.dense_lens, draft.token_requests)]
-    fixture.step(BatchSpec(lengths.tolist(), [rows] * 3))
-    built = fixture.metadata[fixture.names[0]]
-    assert all(map(torch.equal, refreshed, (built.dense_lens, built.token_requests)))
-    assert torch.equal(refreshed[0], lengths.cuda())
-
-
 @torch.inference_mode()
 def test_union_warm_up(monkeypatch, workspace_init) -> None:
     """The warm-up builds a union kernel per FlashInfer key bitmap size: powers
