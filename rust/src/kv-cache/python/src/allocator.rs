@@ -9,7 +9,7 @@
 use pyo3::exceptions::{PyAssertionError, PyKeyError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyList, PyString};
+use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::{BlockPool, CacheKey};
@@ -162,10 +162,19 @@ impl KVCacheEngine {
         py: Python<'_>,
         new_groups: Option<Vec<BlockTable>>,
     ) -> PyResult<Py<PyAny>> {
-        match new_groups {
-            Some(groups) => Ok(NativeBlockView::new(groups).into_pyobject(py)?.into_any().unbind()),
-            None => Ok(self.empty_kv_cache_blocks.clone_ref(py)),
+        const SMALL_ALLOC_LIST_LIMIT: usize = 32;
+        let Some(groups) = new_groups else {
+            return Ok(self.empty_kv_cache_blocks.clone_ref(py));
+        };
+        let total_blocks: usize = groups.iter().map(BlockTable::total_len).sum();
+        if total_blocks <= SMALL_ALLOC_LIST_LIMIT {
+            let lists = groups
+                .iter()
+                .map(|g| PyList::new(py, &g.blocks))
+                .collect::<PyResult<Vec<_>>>()?;
+            return Ok(PyTuple::new(py, lists)?.into_any().unbind());
         }
+        Ok(NativeBlockView::new(groups).into_pyobject(py)?.into_any().unbind())
     }
 
     fn needs_caching(

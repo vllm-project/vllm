@@ -134,7 +134,10 @@ def _select_groups(
     allow_none: bool,
 ) -> tuple[Any, ...] | None:
     selected = groups if group_ids is None else tuple(groups[gid] for gid in group_ids)
-    if allow_none and all(len(group) == 0 for group in selected):
+    if allow_none:
+        for group in selected:
+            if len(group):
+                return selected
         return None
     return selected
 
@@ -161,8 +164,23 @@ class KVCacheBlockIds(KVCacheBlocks):
             if all(isinstance(group, list) for group in self._worker_block_ids)
             else None
         )
+        self._is_empty = all(len(group) == 0 for group in self._worker_block_ids)
         self._blocks_view: tuple[Sequence[KVCacheBlock], ...] | None = None
         self._block_lookup = block_lookup
+
+    @classmethod
+    def _from_nonempty_lists(
+        cls,
+        groups: tuple[list[int], ...],
+        block_lookup: Sequence[KVCacheBlock] | None = None,
+    ) -> "KVCacheBlockIds":
+        inst = cls.__new__(cls)
+        inst._worker_block_ids = groups
+        inst._list_block_ids = groups
+        inst._is_empty = False
+        inst._blocks_view = None
+        inst._block_lookup = block_lookup
+        return inst
 
     @classmethod
     def from_packed_buffer(
@@ -181,6 +199,7 @@ class KVCacheBlockIds(KVCacheBlocks):
         inst = cls.__new__(cls)
         inst._worker_block_ids = tuple(groups)
         inst._list_block_ids = None
+        inst._is_empty = len(raw) == 0
         inst._blocks_view = None
         inst._block_lookup = block_lookup
         return inst
@@ -233,6 +252,16 @@ class KVCacheBlockIds(KVCacheBlocks):
         *,
         group_ids: Sequence[int] | None = None,
     ) -> tuple[Any, ...] | None:
+        if self._is_empty:
+            if allow_none:
+                return None
+            return (
+                self._worker_block_ids
+                if group_ids is None
+                else tuple(self._worker_block_ids[gid] for gid in group_ids)
+            )
+        if group_ids is None:
+            return self._worker_block_ids
         return _select_groups(self._worker_block_ids, group_ids, allow_none)
 
     @overload
@@ -257,11 +286,15 @@ class KVCacheBlockIds(KVCacheBlocks):
         *,
         group_ids: Sequence[int] | None = None,
     ) -> tuple[list[int], ...] | None:
+        if allow_none and self._is_empty:
+            return None
         if self._list_block_ids is None:
             self._list_block_ids = tuple(
                 group.tolist() if isinstance(group, np.ndarray) else group
                 for group in self._worker_block_ids
             )
+        if group_ids is None:
+            return self._list_block_ids
         return _select_groups(self._list_block_ids, group_ids, allow_none)
 
     def new_empty(self) -> KVCacheBlocks:
@@ -1201,6 +1234,8 @@ class RustKVCacheManager:
             self._flush_post_hooks()
         if result is None or result is self.empty_kv_cache_blocks:
             return result
+        if isinstance(result, tuple):
+            return KVCacheBlockIds._from_nonempty_lists(result, self.block_pool.blocks)
         return _NativeKVCacheBlocks(result, self.block_pool.blocks)
 
     def free(self, request: Request) -> None:
