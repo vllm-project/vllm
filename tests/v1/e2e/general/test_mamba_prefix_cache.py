@@ -10,7 +10,7 @@ import torch
 
 import vllm.envs as envs
 from tests.models.utils import check_logprobs_close
-from tests.utils import create_new_process_for_each_test
+from tests.utils import create_new_process_for_each_test, multi_gpu_test
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -63,7 +63,8 @@ cur_step_action: StepAction | None = None
 step_actions: list[StepAction] = []
 
 
-@create_new_process_for_each_test()
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA.")
+@multi_gpu_test(num_gpus=4)
 def test_mamba_decode_partial_attention_key(monkeypatch: pytest.MonkeyPatch):
     """A partial attention key reaches the latest retained Mamba decode state;
     replaying it produces the same greedy result as a cold prefill."""
