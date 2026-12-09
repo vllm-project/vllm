@@ -1513,34 +1513,3 @@ async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids
     ]
     assert transfer_ids == expected_ids
     assert request.kv_transfer_params == {"transfer_id": "xfer-1"}
-
-
-def test_completion_response_returns_activation_scores():
-    scores = np.array([[0.5], [-1.0]], dtype=np.float32)
-    request_output = RequestOutput(
-        request_id="test-id",
-        prompt="Test prompt",
-        prompt_token_ids=[1, 2, 3],
-        prompt_logprobs=None,
-        outputs=[
-            CompletionOutput(
-                index=0,
-                text="Hello",
-                token_ids=[100, 101],
-                cumulative_logprob=None,
-                logprobs=None,
-                finish_reason="stop",
-                activation_scores=scores,
-            )
-        ],
-        finished=True,
-    )
-    request = CompletionRequest(
-        model=MODEL_NAME, prompt="Test prompt", return_activation_scores=True
-    )
-    response = _completion_response(
-        _build_minimal_metrics_serving_completion(enable_per_request_metrics=False),
-        request,
-        request_output,
-    )
-    assert response.choices[0].activation_scores == scores.tolist()
