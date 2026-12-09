@@ -73,7 +73,7 @@ def block_fp8_moe_to_mxfp8_(
         E8M0 scales [E, N, K // 32].
 
     """
-    from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
+    from vllm.model_executor.kernels.linear.fp8.xpu import (
         block_fp8_to_mxfp8_,
     )
 

@@ -6,11 +6,9 @@
 import pytest
 import torch
 
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
-    XPUFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearLayerConfig
+from vllm.model_executor.kernels.linear.fp8.xpu import (
+    XPUFp8BlockLinearKernel,
     block_fp8_to_mxfp8_,
 )
 from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
@@ -68,9 +66,9 @@ def _block_fp8_layer(n: int, k: int, device: str) -> torch.nn.Module:
     return layer
 
 
-def _kernel(n: int, k: int) -> XPUFp8BlockScaledMMKernel:
-    return XPUFp8BlockScaledMMKernel(
-        FP8ScaledMMLinearLayerConfig(
+def _kernel(n: int, k: int) -> XPUFp8BlockLinearKernel:
+    return XPUFp8BlockLinearKernel(
+        Fp8LinearLayerConfig(
             weight_quant_key=kFp8Static128BlockSym,
             activation_quant_key=kFp8Dynamic128Sym,
             weight_shape=(n, k),

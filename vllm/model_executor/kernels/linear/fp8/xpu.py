@@ -271,7 +271,7 @@ class XPUFp8BlockLinearKernel(Fp8BlockLinearKernel):
             return False, "XPUFp8BlockLinearKernel only support on XPU"
         return True, None
 
-    def __init__(self, config: FP8ScaledMMLinearLayerConfig) -> None:
+    def __init__(self, config: Fp8LinearLayerConfig) -> None:
         super().__init__(config)
         # Set at load when VLLM_XPU_BLOCK_FP8_AS_MXFP8 converts the layer.
         self.mxfp8: XPUMxFp8LinearKernel | None = None
