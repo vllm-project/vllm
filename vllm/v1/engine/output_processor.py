@@ -556,6 +556,11 @@ class RequestState:
                 activation_scores.flags.writeable = False
                 self.activation_score_chunks = [activation_scores]
                 activation_scores = activation_scores.view()
+                # The detokenizer extends these in place; copy them so a kept
+                # output's tokens stay paired with its score rows.
+                token_ids = list(token_ids)
+                if logprobs is not None:
+                    logprobs = logprobs[:]
             else:
                 # A final-only output is made once, when the request finishes.
                 self.activation_score_chunks.clear()

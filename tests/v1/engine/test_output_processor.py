@@ -2106,6 +2106,7 @@ def test_cumulative_activation_scores_are_read_only_snapshots():
         ([11], np.array([[0.3, 0.4]], dtype=np.float32)),
     ]
     published = []
+    completions = []
     for token_ids, scores in steps:
         processed = output_processor.process_outputs(
             [
@@ -2121,6 +2122,7 @@ def test_cumulative_activation_scores_are_read_only_snapshots():
         completion = output.outputs[0]
         assert len(completion.activation_scores) == len(completion.token_ids)
         published.append(completion.activation_scores)
+        completions.append(completion)
         with pytest.raises(ValueError, match="read-only"):
             completion.activation_scores[0, 0] = 9.0
         with pytest.raises(ValueError):
@@ -2128,6 +2130,8 @@ def test_cumulative_activation_scores_are_read_only_snapshots():
 
     first, second = published
     np.testing.assert_array_equal(first, steps[0][1])
+    # A kept output keeps the tokens its rows were published with.
+    assert [c.token_ids for c in completions] == [[10], [10, 11]]
     np.testing.assert_array_equal(
         second, np.concatenate([scores for _, scores in steps])
     )
