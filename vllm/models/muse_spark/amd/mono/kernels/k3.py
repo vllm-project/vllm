@@ -795,6 +795,27 @@ def build(key: Build):
                 ((rb * KQ + kq) * 64 + RT + e2) * S + t,
                 v,
             )
+        # K part 0: the router partials of the KQ parts in order -> every rank's logits,
+        # one contiguous [e][t] run a group; ahead of its pooler MFMAs, so the remote
+        # stores drain under them instead of in front of the h_raw poll
+        if (tid < EG * S) & (kq == 0):
+            le2 = tid // S
+            lt = tid % S
+            lspecs = [
+                (
+                    scratch + fx.Int64(lay["px"][0]),
+                    ((rb * KQ + src) * 64 + RT + le2) * S + lt,
+                    1,
+                )
+                for src in range(KQ)
+            ]
+            lgot = mb_poll(tag, health, lspecs, REGION_IDS["px"])
+            lsum = lgot[0][0].bitcast(fx.Float32)
+            for src in range_constexpr(1, KQ):
+                lsum = lsum + lgot[src][0].bitcast(fx.Float32)
+            lidx = (par * E + rank * (E // W) + EG * rb + le2) * S + lt
+            for pb in pl:
+                mb_put_sys(tag, pb + fx.Int64(play["logit"][0]), lidx, lsum)
         accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(NT_A)]
         t = fx.min(lane % 16, S - 1)
         for nt in range_constexpr(NT_A):
@@ -853,26 +874,6 @@ def build(key: Build):
                         v[h2],
                     )
         gpu.barrier()
-        # K part 0: the router partials of the KQ parts in order -> every rank's logits,
-        # one contiguous [e][t] run a group
-        if (tid < EG * S) & (kq == 0):
-            le2 = tid // S
-            lt = tid % S
-            lspecs = [
-                (
-                    scratch + fx.Int64(lay["px"][0]),
-                    ((rb * KQ + src) * 64 + RT + le2) * S + lt,
-                    1,
-                )
-                for src in range(KQ)
-            ]
-            lgot = mb_poll(tag, health, lspecs, REGION_IDS["px"])
-            lsum = lgot[0][0].bitcast(fx.Float32)
-            for src in range_constexpr(1, KQ):
-                lsum = lsum + lgot[src][0].bitcast(fx.Float32)
-            lidx = (par * E + rank * (E // W) + EG * rb + le2) * S + lt
-            for pb in pl:
-                mb_put_sys(tag, pb + fx.Int64(play["logit"][0]), lidx, lsum)
         # K part 0: the KQ parts in order -> bf16 h_raw -> every rank's HRAW
         if (tid < (RT // 2) * S) & (kq == 0):
             specs = []
