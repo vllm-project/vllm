@@ -107,13 +107,9 @@ def load_builtin_endpoint_plugins(
             continue
 
         module_path, attr_name = target.split(":", 1)
-        try:
-            module = importlib.import_module(module_path)
-            factory = getattr(module, attr_name)
-            plugin = factory()
-        except Exception:
-            logger.exception("Failed to instantiate built-in endpoint plugin %s", name)
-            continue
+        module = importlib.import_module(module_path)
+        factory = getattr(module, attr_name)
+        plugin = factory()
 
         required_tasks = plugin.required_tasks
         if required_tasks is not None and (

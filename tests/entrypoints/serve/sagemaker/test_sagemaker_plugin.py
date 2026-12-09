@@ -16,6 +16,7 @@ from tests.utils import RemoteOpenAIServer
 from vllm import envs
 from vllm.entrypoints.serve.sagemaker.plugin import SageMakerEndpointPlugin
 from vllm.plugins.endpoint_plugins.interface import (
+    BUILTIN_ENDPOINT_PLUGINS,
     EndpointPlugin,
     load_builtin_endpoint_plugins,
 )
@@ -94,6 +95,18 @@ def test_load_builtin_endpoint_plugins_disable_matrix(
 def test_load_builtin_endpoint_plugins_rejects_unknown_name(disabled: list[str]):
     with pytest.raises(ValueError, match="unknown built-in endpoint plugin"):
         load_builtin_endpoint_plugins(("generate",), disabled_plugins=disabled)
+
+
+def test_load_builtin_endpoint_plugins_fails_loudly_on_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setitem(
+        BUILTIN_ENDPOINT_PLUGINS,
+        "sagemaker",
+        "vllm.entrypoints.serve.sagemaker._nonexistent_module:Plugin",
+    )
+    with pytest.raises(ModuleNotFoundError):
+        load_builtin_endpoint_plugins(("generate",))
 
 
 @pytest.mark.parametrize("disable_arg", ["sagemaker", "all"])
