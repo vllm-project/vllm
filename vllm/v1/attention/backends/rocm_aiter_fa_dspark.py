@@ -182,18 +182,16 @@ class AiterFlashAttentionDSparkMetadataBuilder(AiterFlashAttentionMetadataBuilde
         if self._window_block_table is None:
             return metadata
         assert self._window_seq_lens is not None
-        # The cache manager frees the draft pages between the sink and the
-        # window, so no row may read the full table. A draft step is N (or
-        # 1 + N for a speculators-format checkpoint) query tokens per request,
-        # at most `max_decode_query_len`, so every row is a decode.
-        assert metadata.num_prefills == 0 and metadata.num_extends == 0, (
-            "windowed DSpark draft got prefill/extend rows: "
-            f"prefills={metadata.num_prefills}, extends={metadata.num_extends}"
-        )
-        num_reqs = metadata.seq_lens.shape[0]
+        # CUDA graph capture builds metadata for every attention group,
+        # including this one, from dummy batches. A mixed graph's dummy batch
+        # is one prefill row plus short rows, all over zeroed block tables, so
+        # the non-decode rows read no real blocks. Window only the decode rows.
+        num_reqs = metadata.num_decodes
+        if num_reqs == 0:
+            return metadata
         block_table, seq_lens = build_draft_window_sink_tables(
             metadata.block_table[:num_reqs],
-            metadata.seq_lens,
+            metadata.seq_lens[:num_reqs],
             block_size=self.block_size,
             window=self.draft_window,
             sink=self.draft_sink,

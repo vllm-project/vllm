@@ -185,6 +185,7 @@ def test_full_context_impl_has_no_window():
 
 @dataclass
 class _BuiltMetadata:
+    num_decodes: int
     num_prefills: int
     num_extends: int
     block_table: torch.Tensor
@@ -215,9 +216,10 @@ def _window_builder(monkeypatch, metadata, max_num_reqs=4):
     return builder
 
 
-def _built(num_reqs, num_prefills=0, num_extends=0, seq_len=10_000):
+def _built(num_reqs, num_prefills=0, num_extends=0, seq_len=10_000, num_decodes=None):
     num_blocks = seq_len // _BLOCK + 1
     return _BuiltMetadata(
+        num_decodes=num_reqs if num_decodes is None else num_decodes,
         num_prefills=num_prefills,
         num_extends=num_extends,
         block_table=torch.arange(num_reqs * num_blocks, dtype=torch.int32).view(
@@ -250,15 +252,18 @@ def test_builder_packs_the_window_once_into_persistent_buffers(monkeypatch):
     assert first.block_table[:, 0].tolist() == metadata.block_table[:, 0].tolist()
 
 
-@pytest.mark.parametrize(("prefills", "extends"), [(1, 0), (0, 1), (2, 3)])
-def test_windowed_draft_refuses_prefill_and_extend_rows(monkeypatch, prefills, extends):
-    """The cache manager frees the draft pages between the sink and the
-    window, so a prefill or extend row would read freed blocks. The draft
-    layers never receive them (a stress run with chunked 32k prefills saw
-    only decode rows), so say so loudly."""
-    builder = _window_builder(monkeypatch, _built(2, prefills, extends))
-    with pytest.raises(AssertionError, match="prefill/extend rows"):
-        builder.build(0, None)
+def test_windowed_draft_windows_only_the_decode_rows(monkeypatch):
+    """CUDA graph capture builds metadata for every attention group from dummy
+    batches, and a mixed graph's dummy batch is one prefill row plus short
+    rows, all over zeroed block tables. The window gather covers the decode
+    rows; the rest of the table is left untouched."""
+    metadata = _built(4, num_prefills=2, num_decodes=2)
+    builder = _window_builder(monkeypatch, metadata)
+    built = builder.build(0, None)
+    # The two decode rows are windowed into the persistent buffer.
+    assert built.block_table.data_ptr() == builder._window_block_table.data_ptr()
+    assert built.block_table.shape[0] == 2
+    assert builder._window_block_table[2:].eq(-1).all()
 
 
 def _fp8_metadata():
