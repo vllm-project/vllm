@@ -769,14 +769,10 @@ class Attention(nn.Module, AttentionLayerBase):
                 ),
             )
             spec_config = vllm_config.speculative_config
-            sink_len = self.kv_sink_len
-            if uses_dflash_context_manager(
-                is_draft_layer=self.is_draft_layer,
-                projects_context_kv=(
-                    spec_config is not None
-                    and spec_config.speculator_config.projects_context_kv
-                ),
-                sink_len=sink_len,
+            if (
+                self.is_draft_layer
+                and spec_config is not None
+                and spec_config.speculator_config.projects_context_kv
             ):
                 # The DFlash context-KV writer skips null block-table entries.
                 return DFlashSlidingWindowManager.layer_config(
@@ -785,11 +781,13 @@ class Attention(nn.Module, AttentionLayerBase):
                     num_speculative_tokens=vllm_config.num_speculative_tokens,
                     max_in_flight_steps=vllm_config.max_concurrent_batches,
                     num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                    sink_len=self.kv_sink_len,
                 )
+            assert not self.kv_sink_len, (
+                "kv_sink_len is only supported on DFlash-style draft layers"
+            )
             return SlidingWindowManager.layer_config(
-                spec,
-                sliding_window=self.sliding_window,
-                sink_len=sink_len,
+                spec, sliding_window=self.sliding_window
             )
         else:
             spec = AttentionSpec(
@@ -801,18 +799,6 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_quant_mode=quant_mode,
             )
             return FullAttentionManager.layer_config(spec)
-
-
-def uses_dflash_context_manager(
-    *, is_draft_layer: bool, projects_context_kv: bool, sink_len: int
-) -> bool:
-    """Whether a draft layer takes the DFlash tail-only KV manager.
-
-    DSpark inherits `projects_context_kv` from DFlash, but the DFlash manager
-    has no attention sink. A windowed draft with a sink keeps the sink-aware
-    sliding-window manager.
-    """
-    return is_draft_layer and projects_context_kv and sink_len == 0
 
 
 def get_attention_context(

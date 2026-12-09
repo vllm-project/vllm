@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     TransferTopology,
     check_compressed_kernel_split,
+    clip_sliding_window_blocks,
     get_current_attn_backends,
     get_current_attn_backends_and_specs,
     sliding_window_transfer_blocks,
@@ -1543,6 +1544,9 @@ class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
     _layerwise = False
+    # Per transfer group, leading blocks a sliding-window group keeps readable
+    # below its window; empty when no group keeps any.
+    sink_blocks: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -1608,6 +1612,9 @@ class MooncakeConnectorScheduler:
         self.blocks_per_sw = [
             sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
+        self.sink_blocks = tuple(
+            g.num_sink_blocks for g in kv_cache_config.transfer_groups
+        )
         if self._layerwise:
             self._prefill_requests: dict[str, Request] = {}
             self._pending_layerwise_sends: set[str] = set()
@@ -1633,7 +1640,13 @@ class MooncakeConnectorScheduler:
         if len(selected) == 0 or not self._is_hma_required:
             return selected
         return [
-            blocks[-self.blocks_per_sw[i] :] if self.blocks_per_sw[i] > 0 else blocks
+            clip_sliding_window_blocks(
+                blocks,
+                self.blocks_per_sw[i],
+                self.sink_blocks[i] if self.sink_blocks else 0,
+            )
+            if self.blocks_per_sw[i] > 0
+            else blocks
             for i, blocks in enumerate(selected)
         ]
 

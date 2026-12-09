@@ -66,7 +66,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHostManager,
     HiSparseHotManager,
     MambaManager,
-    SlidingWindowManager,
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
@@ -2655,14 +2654,13 @@ def test_extend_cached_prefix():
     assert manager.extend_cached_prefix(req_64, 0) == 48
 
 
-def test_sink_draft_group_does_not_block_target_prefix_hits():
-    """A DSpark draft group with a pinned sink is not prefix cacheable. The
-    target group must still hit on a repeated prefix, and the draft group
-    gets no cached blocks."""
-    block_size = 16
-    window_blocks = 2
-    config = KVCacheConfig(
-        num_blocks=24,
+def test_sink_draft_hit_reads_the_cached_sink_and_window():
+    """A DSpark draft group with a sink is prefix cached like the target. A hit
+    hands the draft its cached sink block and window blocks, with null blocks
+    only in between, so the draft never reads an unwritten block."""
+    block_size = 4
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group(
@@ -2676,47 +2674,54 @@ def test_sink_draft_group_does_not_block_target_prefix_hits():
             ),
             new_kv_cache_group(
                 ["draft"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-                SlidingWindowManager.config(
-                    sliding_window=window_blocks * block_size,
-                    sink_len=block_size,
+                DFlashSlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                    sliding_window=8,
+                    num_speculative_tokens=2,
+                    sink_len=1,
                 ),
             ),
         ],
     )
-    target_group, draft_group = config.kv_cache_groups
-    assert target_group.prefix_cacheable
-    assert not draft_group.prefix_cacheable
-
+    target_group, draft_group = kv_cache_config.kv_cache_groups
+    assert target_group.prefix_cacheable and draft_group.prefix_cacheable
     manager = make_kv_cache_manager(
-        config,
+        kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
         hash_block_size=block_size,
     )
-    hash_fn = sha256
-    # Five full blocks, so the window has moved past the sink block.
-    common = [i for i in range(5) for _ in range(block_size)]
 
-    req0 = make_request("0", common + [9] * 7, block_size, hash_fn)
-    computed, num_computed, _ = manager.get_computed_blocks(req0)
-    assert num_computed == 0
-    assert manager.allocate_slots(req0, 87, 0, computed) is not None
+    req0 = make_request("0", list(range(40)), block_size, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(req0)
+    blocks = manager.allocate_slots(
+        req0, 40, 0, computed_blocks, full_sequence_must_fit=True
+    )
+    assert blocks is not None
+    _, draft_ids = blocks.get_block_ids()
+    # The sink block, then the 10-token tail from block 7.
+    assert draft_ids[0] != 0
+    assert draft_ids[1:7] == [0] * 6 and 0 not in draft_ids[7:]
     manager.free(req0)
 
-    req1 = make_request("1", common + [8] * 5, block_size, hash_fn)
-    computed, num_computed, _ = manager.get_computed_blocks(req1)
-    target_hit, draft_hit = computed.blocks
-    assert num_computed == 5 * block_size
-    assert len(target_hit) == 5
-    assert all(b != manager.block_pool.null_block for b in target_hit)
-    # The draft group takes no cached blocks. It is rebuilt for the new request.
-    assert all(b == manager.block_pool.null_block for b in draft_hit)
+    req1 = make_request("1", list(range(40)) + [100] * 4, block_size, sha256)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    assert num_computed_tokens == 40
+    _, draft_hit_ids = computed_blocks.get_block_ids()
+    # The first draft of the 44-token request reads tokens 37..43: block 9 on.
+    assert draft_hit_ids == [draft_ids[0]] + [0] * 8 + [draft_ids[9]]
+
+    blocks = manager.allocate_slots(
+        req1, 4, num_computed_tokens, computed_blocks, full_sequence_must_fit=True
+    )
+    assert blocks is not None
+    held = manager.coordinator.get_blocks("1")[1]
+    assert held[0].block_id == draft_ids[0]
 
 
 def test_prefill_hybrid_model():

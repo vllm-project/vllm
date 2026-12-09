@@ -716,15 +716,14 @@ class SpeculativeConfig:
 
     dspark_draft_window: int | None = Field(default=None, ge=0)
     """For Qwen3 DSpark drafting on an attention backend that gathers a KV sink
-    plus a recent window, the number of recent tokens the draft attends to. The
-    draft also keeps one whole KV page at the start of the sequence as a sink
-    (the draft's KV block: 784 tokens for Qwen3.8-27B beside an UltraQuant
-    target). When unset it is 2048 for an UltraQuant target, whose draft uses
-    such a backend by default, and the draft is not windowed otherwise. 0
-    turns the window off: the draft attends to the full context, its KV cache
-    grows linearly with the sequence, and beside an UltraQuant target that
-    takes pool blocks from the target. Target verification always sees the
-    full context."""
+    plus a recent window (`ROCM_AITER_FA_DSPARK`), the number of recent tokens
+    the draft attends to. The draft also reads its first KV page as a sink
+    (784 tokens for Qwen3.8-27B beside an UltraQuant target). When unset it is
+    2048 whenever the draft runs such a backend, which is the default for an
+    UltraQuant target with AITER MHA; other backends ignore it. 0 turns the
+    window off: the draft attends to the full context and its KV cache grows
+    linearly with the sequence. Target verification always sees the full
+    context."""
 
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C

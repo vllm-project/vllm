@@ -96,6 +96,11 @@ class SingleTypeKVCacheManager(ABC):
         return 0
 
     @classmethod
+    def num_sink_blocks(cls, config: ManagerConfig, block_size: int) -> int:
+        """Leading blocks kept readable however far the window has moved."""
+        return 0
+
+    @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
         """Whether layers with these layouts can share one block table, given
         they already share this manager's policy, block size and DCP sharding."""
@@ -1107,19 +1112,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         writes its KV in one launch and reads it in a later one. A state one
         launch both writes and reads across requests (Inkling's short-conv
         taps) cannot: such a request waits a step, as with Mamba."""
-        sink_len: int = 0
-        """Tokens at the start of the sequence that stay allocated after the
-        window slides. DSpark draft attention reads these plus the window."""
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        # A pinned sink leaves a hole in front of the window, which the
-        # sliding-window prefix hit does not describe.
-        return not (
-            params.bounded_replay or params.rebuilt_by_replay or params.sink_len > 0
-        )
+        return not (params.bounded_replay or params.rebuilt_by_replay)
 
     @classmethod
     def prefix_replay_tokens(cls, config: ManagerConfig) -> int:
@@ -1131,12 +1129,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        if params.sink_len > 0:
-            # The worker nulls every leading block before the window, which
-            # would also null the pinned sink. A sink group is read through a
-            # gathered sink-plus-window table, so it never touches the freed
-            # middle and needs no mask.
-            return 0
         return params.sliding_window - 1 + params.extra_retained_tokens
 
     @classmethod
@@ -1166,9 +1158,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # +1 because the sliding window may not start from the beginning of
         # the block. E.g. block size 4 and num_token 4 needs two blocks
         # [XXCD][EF] to store the 6-token window [CDEF].
-        # The sink block is extra once the window has moved past the start.
-        sink_blocks = cdiv(params.sink_len, block_size) if params.sink_len else 0
-        return cdiv(num_tokens, block_size) + 1 + sink_blocks
+        return cdiv(num_tokens, block_size) + 1
 
     @classmethod
     def max_allocated_blocks_per_request(
@@ -1190,13 +1180,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         super().__init__(kv_cache_group, **kwargs)
         params = self.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        # The worker masks by sliding_window_reach, which is 0 for a sink
-        # group, so the pinned sink stays readable. The cache-hit logic still
-        # skips tokens before the window, so it uses this window-based count.
-        self.num_retained_tokens = (
-            params.sliding_window - 1 + params.extra_retained_tokens
-        )
-        self.sink_len = params.sink_len
+        self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
         self.same_step_hits = params.same_step_hits
         self.cached_block_ids_this_step: set[int] = set()
 
@@ -1263,22 +1247,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
 
     def new_step_starts(self) -> None:
         self.cached_block_ids_this_step.clear()
-
-    def remove_skipped_blocks(
-        self,
-        request_id: str,
-        processed_computed_tokens: int,
-        num_prompt_tokens: int | None = None,
-    ) -> None:
-        """Free blocks outside the window, but keep the leading sink blocks."""
-        del num_prompt_tokens
-        num_skipped_tokens = self.get_num_skipped_tokens(processed_computed_tokens)
-        if num_skipped_tokens <= 0:
-            return
-        blocks = self.req_to_blocks[request_id]
-        num_skipped_blocks = min(num_skipped_tokens // self.block_size, len(blocks))
-        sink_blocks = cdiv(self.sink_len, self.block_size) if self.sink_len else 0
-        self._remove_blocks_in_range(request_id, sink_blocks, num_skipped_blocks)
 
     @classmethod
     def find_longest_cache_hit(
@@ -1490,6 +1458,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
     only past the last target token, and everything from `h` on is
     recomputed.
+
+    With `sink_len`, the drafter also reads the leading `cdiv(sink_len,
+    block_size)` blocks (DSpark's windowed draft). They are backed from the
+    first allocation, never freed, and a prefix hit also needs them cached.
     """
 
     @dataclass(frozen=True, slots=True)
@@ -1499,6 +1471,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         max_in_flight_steps: int = 1
         num_lookahead_tokens: int = 0
         """Slots each allocation backs past its target tokens for the drafts."""
+        sink_len: int = 0
+        """Leading tokens the drafter reads besides the window. Kept whole
+        blocks, so any positive value keeps at least the first block."""
 
         @property
         def tail_tokens(self) -> int:
@@ -1538,15 +1513,165 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             )
             + 1
         )
-        return min(window_blocks, (params.max_in_flight_steps + 1) * tail_blocks)
+        return min(
+            window_blocks, (params.max_in_flight_steps + 1) * tail_blocks
+        ) + cls.num_sink_blocks(config, block_size)
+
+    @classmethod
+    def num_sink_blocks(cls, config: ManagerConfig, block_size: int) -> int:
+        params = config.params
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        return cdiv(params.sink_len, block_size)
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
         params = self.manager_config.params
         assert isinstance(params, DFlashSlidingWindowManager.Params)
         self.tail_tokens = params.tail_tokens
-        # req_id -> length of the block-table prefix known to be all null.
+        self.sink_blocks = self.num_sink_blocks(self.manager_config, self.block_size)
+        # req_id -> end of the null run that starts after the sink blocks.
         self._num_null_prefix_blocks: dict[str, int] = {}
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        num_blocks = super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap,
+            prefill_end,
+        )
+        if not self.sink_blocks:
+            return num_blocks
+        # The base count treats blocks below the skipped or unbacked boundary
+        # as null. Sink blocks there are backed: from a hit (counted if it
+        # leaves the free queue) or by a new block.
+        req_blocks = self.req_to_blocks.get(request_id, ())
+        num_req_blocks = len(req_blocks)
+        num_local_blocks = num_req_blocks + len(new_computed_blocks)
+        num_skipped_blocks = 0
+        if request_id not in self.num_cached_block:
+            num_skipped_blocks = (
+                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+            )
+        boundary = max(
+            num_skipped_blocks, self._num_unbacked_leading_blocks(num_tokens_main_model)
+        )
+        num_sink_blocks = min(self.sink_blocks, cdiv(num_tokens, self.block_size))
+        for i in range(num_req_blocks, num_sink_blocks):
+            if i < num_local_blocks:
+                block = new_computed_blocks[i - num_req_blocks]
+                if block.is_null:
+                    num_blocks += 1
+                elif i < num_skipped_blocks:
+                    num_blocks += self._get_num_evictable_blocks([block])
+            elif i < boundary:
+                num_blocks += 1
+        return num_blocks
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if not self.sink_blocks:
+            return
+        # The base pads every skipped block with null; keep the hit's sink.
+        num_skipped_blocks = (
+            self.get_num_skipped_tokens(
+                num_local_computed_tokens + num_external_computed_tokens
+            )
+            // self.block_size
+        )
+        req_blocks = self.req_to_blocks[request_id]
+        num_sink_hits = min(
+            self.sink_blocks, num_skipped_blocks, len(new_computed_blocks)
+        )
+        sink_hits = [b for b in new_computed_blocks[:num_sink_hits] if not b.is_null]
+        if self.enable_caching:
+            self.block_pool.touch(sink_hits)
+        for i in range(num_sink_hits):
+            if not new_computed_blocks[i].is_null:
+                req_blocks[i] = new_computed_blocks[i]
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        if self.sink_blocks and num_external_computed_tokens > 0:
+            num_computed_blocks = cdiv(
+                num_local_computed_tokens + num_external_computed_tokens,
+                self.block_size,
+            )
+            self._back_sink_blocks(request_id, num_computed_blocks, record_for_zeroing)
+        super().allocate_external_computed_blocks(
+            request_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            record_for_zeroing,
+            num_tokens_main_model,
+        )
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        sink_blocks = self._back_sink_blocks(
+            request_id, cdiv(num_tokens, self.block_size)
+        )
+        return sink_blocks + super().allocate_new_blocks(
+            request_id, num_tokens, num_tokens_main_model
+        )
+
+    def _back_sink_blocks(
+        self, request_id: str, num_blocks: int, record_for_zeroing: bool = True
+    ) -> list[KVCacheBlock]:
+        """Back the sink blocks within `num_blocks`; return the appended ones.
+
+        A null sink entry is replaced only during the request's first
+        allocation (a KV-connector load past the window), before its block
+        table is sent to the worker.
+        """
+        req_blocks = self.req_to_blocks[request_id]
+        num_sink_blocks = min(self.sink_blocks, num_blocks)
+        new_blocks: list[KVCacheBlock] = []
+        appended: list[KVCacheBlock] = []
+        for i in range(num_sink_blocks):
+            if i < len(req_blocks) and not req_blocks[i].is_null:
+                continue
+            block = self.block_pool.get_new_blocks(1)[0]
+            new_blocks.append(block)
+            if i < len(req_blocks):
+                req_blocks[i] = block
+            else:
+                req_blocks.append(block)
+                appended.append(block)
+        if new_blocks and self._record_new_block_ids and record_for_zeroing:
+            self.new_block_ids.extend(b.block_id for b in new_blocks)
+        return appended
 
     def _remove_blocks_in_range(
         self,
@@ -1555,13 +1680,14 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         last_block: int,
     ) -> None:
         # Earlier chunks' tails sit above null runs, so unlike the base scan
-        # this one cannot stop at the first null block.
+        # this one cannot stop at the first null block. The sink is never freed.
         assert first_block == 0
+        first_block = self.sink_blocks
         blocks = self.req_to_blocks.get(request_id)
         if blocks is None:
             return
         last_block = min(last_block, len(blocks))
-        start = self._num_null_prefix_blocks.get(request_id, 0)
+        start = max(self._num_null_prefix_blocks.get(request_id, 0), first_block)
         freed: list[KVCacheBlock] = []
         for i in range(last_block - 1, start - 1, -1):
             if not blocks[i].is_null:
@@ -1583,8 +1709,11 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         # The request span bounds short prompts; in-flight tails bound long ones.
         assert self.max_admission_blocks_per_request is not None
         blocks = self.req_to_blocks.get(request_id, ())
-        start = self._num_null_prefix_blocks.get(request_id, 0)
-        num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
+        num_sink_blocks = min(self.sink_blocks, len(blocks))
+        start = max(self._num_null_prefix_blocks.get(request_id, 0), num_sink_blocks)
+        num_held_blocks = sum(not b.is_null for b in blocks[:num_sink_blocks]) + sum(
+            not blocks[i].is_null for i in range(start, len(blocks))
+        )
         num_required_blocks = min(
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
         )
@@ -1628,6 +1757,22 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )
         num_blocks = min(first_block, max_num_blocks)
+        num_sink_blocks = min(
+            cls.num_sink_blocks(manager_config, block_size), max_num_blocks
+        )
+        if num_blocks <= num_sink_blocks:
+            # The sink and the tail are one run from the start.
+            num_blocks = 0
+        else:
+            # The drafter reads the sink, so a hit without it is no hit.
+            for i in range(num_sink_blocks):
+                cached_block = block_pool.get_cached_block(
+                    block_hashes[i], kv_cache_group_ids
+                )
+                if not cached_block:
+                    return tuple([] for _ in kv_cache_group_ids), 0
+                for computed, cached in zip(computed_blocks, cached_block):
+                    computed[i] = cached
         while num_blocks < max_num_blocks and (
             cached_block := block_pool.get_cached_block(
                 block_hashes[num_blocks], kv_cache_group_ids
@@ -1669,6 +1814,11 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         # retention keeps just the boundary tails.
         num_retained_tokens = cls.sliding_window_reach(manager_config)
         mask = [False] * (end_block - start_block)
+        # Every hit also reads the sink.
+        for j in range(
+            start_block, min(end_block, cls.num_sink_blocks(manager_config, block_size))
+        ):
+            mask[j - start_block] = True
         for boundary_tokens in reachable_boundaries:
             hit_tokens = boundary_tokens // alignment_tokens * alignment_tokens
             first_read = max(boundary_tokens + 1 - num_retained_tokens, 0)

@@ -823,8 +823,8 @@ def _build_verify_decode(
     transpose; tile-groups are always strided.
 
     Four-wave schedule for `num_verify_tokens` 2..8. One read of each KV
-    tile scores that many query tokens. Q is rotated on the host. Query group
-    size is 6, 8 or 16.
+    tile scores that many query tokens. Q arrives rotated by a separate
+    prologue kernel. Query group size is 6, 8 or 16.
     """
     # QG=6 pads the MFMA rows past QG. The per-row keep mask drops them.
     assert query_group_size in (6, 8, 16), (

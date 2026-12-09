@@ -3,6 +3,7 @@
 
 import torch.nn as nn
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -57,8 +58,15 @@ def _resolve_dspark_attention_backend(
     # UltraQuant pages are LBNHC, which shipping AITER FA does not allocate.
     # The DSpark draft reads its first KV page plus the last
     # ``dspark_draft_window`` tokens (2048 by default) through that layout.
-    # This is the default for the pair, not an environment switch.
     if target_kv_cache_dtype == "ultraquant_4bit":
+        if not rocm_aiter_ops.is_mha_enabled():
+            logger.info_once(
+                "DSpark draft attention keeps the platform default: the target "
+                "KV cache is ultraquant_4bit, but AITER MHA is not enabled, so "
+                "ROCM_AITER_FA_DSPARK is not selected and the draft attends to "
+                "the full context."
+            )
+            return None
         logger.info_once(
             "DSpark draft attention is ROCM_AITER_FA_DSPARK because the "
             "target KV cache is ultraquant_4bit."

@@ -2,18 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """StreamingLLM page table for the DSpark draft.
 
-The draft attends to a sink plus the last `window` tokens. Pages are
-gathered whole, so the sink is one whole KV page, not a handful of tokens. That
-is the draft's KV block, which is derived from the target's page: 784 tokens
-for Qwen3.8-27B beside an UltraQuant target, so its first 784 tokens stay
-visible.
-The target verification backend is separate and still sees the
-full context. RoPE is already stored in K, so the dropped middle is not
-reapplied. The column count is fixed so a CUDA graph can capture the gather.
+The draft attends to a sink plus the last `window` tokens. Pages are gathered
+whole, so the sink is the first draft KV page, not a handful of tokens: 784
+tokens for Qwen3.8-27B beside an UltraQuant target, whose draft block is
+fitted to the hybrid page. The target verification backend is separate and
+still sees the full context. RoPE is already stored in K, so the dropped
+middle is not reapplied. The column count is fixed so a CUDA graph can
+capture the gather.
 
 The window is `SpeculativeConfig.dspark_draft_window`. Turning it off (0)
-keeps the full-context draft cache, which grows linearly with the sequence
-and, beside an UltraQuant target, takes pool blocks from the target's pages.
+keeps the full-context draft cache, which grows linearly with the sequence.
 """
 
 import math
@@ -28,34 +26,19 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# ``DSPARK_DRAFT_SINK`` counts tokens but the cache pins whole pages, so any
-# positive value keeps exactly the first KV page. It is not a 4-token sink.
+# Tokens, but the cache keeps whole pages, so any positive value keeps exactly
+# the first draft KV page.
 DSPARK_DRAFT_SINK = 4
-# The window used when the draft runs the windowed backend and
-# ``dspark_draft_window`` is unset. The cache keeps the same span: a full 262k
-# bf16 draft page would pad the UltraQuant pages up to that size.
+# The window used whenever the draft backend gathers a sink plus a window and
+# ``dspark_draft_window`` is unset.
 DSPARK_DRAFT_WINDOW = 2048
 
 
-_KERNEL_ALIGN = 16
-
-
-def dense_draft_block(
-    manager_block: int, draft_bytes_per_token: int, target_page_bytes: int
-) -> int | None:
-    """Largest 16-aligned divisor of `manager_block` whose draft page fits in
-    `target_page_bytes`, or None when none does.
-
-    The hybrid planner raises every attention block to `manager_block`. A
-    draft page that large is padded up to the target's page, or pads the
-    target's. This is the block that divides the manager block and still fits
-    under the target page, so neither side is padded.
-    """
-    best = None
-    for b in range(_KERNEL_ALIGN, manager_block + 1, _KERNEL_ALIGN):
-        if manager_block % b == 0 and b * draft_bytes_per_token <= target_page_bytes:
-            best = b
-    return best
+def draft_window_table_width(block_size: int, window: int, sink: int) -> int:
+    """Columns of the packed table: the sink pages, then the window's pages
+    plus one for a window that does not start on a page boundary."""
+    sink_blocks = math.ceil(sink / block_size) if sink > 0 else 0
+    return max(1, sink_blocks + math.ceil(max(1, window) / block_size) + 1)
 
 
 def resolve_draft_window(
@@ -65,10 +48,10 @@ def resolve_draft_window(
 ) -> int:
     """Recent-token window of the DSpark draft, or 0 for full context.
 
-    `dspark_draft_window` unset means the default window when the draft runs
-    the windowed backend, which is the default for an UltraQuant target. An
-    explicit 0 turns the window off. Other backends have no sink-plus-window
-    gather, so a positive request is ignored there.
+    `dspark_draft_window` unset means the default window whenever the draft
+    backend gathers a sink plus a window. An explicit 0 turns the window off.
+    Other backends have no sink-plus-window gather, so a positive request is
+    ignored there.
     """
     requested = (
         None
@@ -113,8 +96,7 @@ def build_draft_window_sink_tables(
 
     b = int(block_size)
     sink_blocks = math.ceil(int(sink) / b) if sink > 0 else 0
-    win_blocks = math.ceil(max(1, int(window)) / b) + 1
-    width = max(1, sink_blocks + win_blocks)
+    width = draft_window_table_width(b, int(window), int(sink))
     num_reqs = seq_lens.shape[0]
     max_blocks = block_table.shape[1]
     max_col = max(0, int(max_blocks) - 1)

@@ -912,9 +912,10 @@ def flydsl_ultraquant_decode_attention(
     _q_fp8 = pool_bufs["q_fp8"]
     _q_rot_out = pool_bufs["q_rot"]
 
-    # Verify (width > 1) rotates Q on the host. Its in-kernel WHT repeats in
-    # every partition and costs about 13% of verify time. The host output is
-    # bit-identical to the in-kernel rotation (checked on 6 x 4000 tokens).
+    # Verify (width > 1) rotates Q in a separate prologue kernel, once per
+    # step. The in-kernel WHT repeats in every partition and costs about 13%
+    # of verify time. The prologue output is bit-identical to the in-kernel
+    # rotation (checked on 6 x 4000 tokens).
     _inkernel_qrot = (
         _FUSE_QROT_INKERNEL
         and num_verify_tokens == 1

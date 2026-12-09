@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Draft selection when the DSpark target KV cache is UltraQuant.
 
-The default draft kernel is AITER FA on the UltraQuant layout, reading the
-first KV page as a sink plus the last `dspark_draft_window` tokens (2048 by
-default).
+With AITER MHA, the default draft kernel is AITER FA on the UltraQuant layout,
+reading the first KV page as a sink plus the last `dspark_draft_window` tokens
+(2048 by default).
 """
 
 from dataclasses import dataclass
@@ -17,17 +17,23 @@ from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkDecoderLayer
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
+from vllm.v1.attention.backends.rocm_aiter_fa import (
+    AiterFlashAttentionBackend,
+    AiterFlashAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.rocm_aiter_fa_dspark import (
     AiterFlashAttentionDSparkBackend,
     AiterFlashAttentionDSparkImpl,
-    _window_decode_metadata,
+    AiterFlashAttentionDSparkMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import split_decodes_prefills_and_extends
 from vllm.v1.attention.ops.dspark_draft_window import (
     DSPARK_DRAFT_SINK,
     DSPARK_DRAFT_WINDOW,
+    build_draft_window_sink_tables,
+    draft_window_table_width,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
     _resolve_draft_kv_cache_dtype,
@@ -41,14 +47,27 @@ def _draft(model_type: str) -> SimpleNamespace:
     return SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
 
 
-def test_qwen_ultraquant_target_selects_windowed_draft():
+@pytest.mark.parametrize(
+    ("mha_enabled", "expected"),
+    [
+        (True, AttentionBackendEnum.ROCM_AITER_FA_DSPARK),
+        # No AITER MHA (e.g. not gfx9): the platform default, full context.
+        (False, None),
+    ],
+)
+def test_qwen_ultraquant_target_selects_windowed_draft_with_aiter_mha(
+    monkeypatch, mha_enabled, expected
+):
+    monkeypatch.setattr(
+        dspark_utils.rocm_aiter_ops, "is_mha_enabled", lambda: mha_enabled
+    )
     backend = _resolve_dspark_attention_backend(
         _draft("qwen3"),
         None,
         AttentionBackendEnum.ULTRAQUANT,
         "ultraquant_4bit",
     )
-    assert backend is AttentionBackendEnum.ROCM_AITER_FA_DSPARK
+    assert backend is expected
 
 
 def test_explicit_draft_backend_is_kept():
@@ -164,37 +183,111 @@ def test_full_context_impl_has_no_window():
     assert impl.sliding_window == (-1, -1)
 
 
-def _metadata(num_decodes, num_prefills=0, num_extends=0):
-    return SimpleNamespace(
-        num_decodes=num_decodes,
+@dataclass
+class _BuiltMetadata:
+    num_prefills: int
+    num_extends: int
+    block_table: torch.Tensor
+    seq_lens: torch.Tensor
+
+
+_BLOCK = 784
+
+
+def _window_builder(monkeypatch, metadata, max_num_reqs=4):
+    """The DSpark builder over a stubbed parent build."""
+    builder = AiterFlashAttentionDSparkMetadataBuilder.__new__(
+        AiterFlashAttentionDSparkMetadataBuilder
+    )
+    builder.block_size = _BLOCK
+    builder.draft_window = DSPARK_DRAFT_WINDOW
+    builder.draft_sink = DSPARK_DRAFT_SINK
+    width = draft_window_table_width(_BLOCK, DSPARK_DRAFT_WINDOW, DSPARK_DRAFT_SINK)
+    builder._window_block_table = torch.full(
+        (max_num_reqs, width), -1, dtype=torch.int32
+    )
+    builder._window_seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32)
+    monkeypatch.setattr(
+        AiterFlashAttentionMetadataBuilder,
+        "build",
+        lambda self, *args, **kwargs: metadata,
+    )
+    return builder
+
+
+def _built(num_reqs, num_prefills=0, num_extends=0, seq_len=10_000):
+    num_blocks = seq_len // _BLOCK + 1
+    return _BuiltMetadata(
         num_prefills=num_prefills,
         num_extends=num_extends,
-        block_table=torch.zeros((num_decodes + num_prefills + num_extends, 4)),
-        seq_lens=torch.ones(num_decodes + num_prefills + num_extends),
+        block_table=torch.arange(num_reqs * num_blocks, dtype=torch.int32).view(
+            num_reqs, num_blocks
+        )
+        + 1,
+        seq_lens=torch.full((num_reqs,), seq_len, dtype=torch.int32),
+    )
+
+
+def test_builder_packs_the_window_once_into_persistent_buffers(monkeypatch):
+    """Every draft layer of the group reads the one table the builder packs."""
+    metadata = _built(num_reqs=3)
+    builder = _window_builder(monkeypatch, metadata)
+    first = builder.build(0, None)
+    second = builder.build(0, None)
+    expected_table, expected_lens = build_draft_window_sink_tables(
+        metadata.block_table,
+        metadata.seq_lens,
+        block_size=_BLOCK,
+        window=DSPARK_DRAFT_WINDOW,
+        sink=DSPARK_DRAFT_SINK,
+    )
+    assert torch.equal(first.block_table, expected_table)
+    assert torch.equal(first.seq_lens, expected_lens)
+    # Same storage every step, so a captured CUDA graph reads the new table.
+    assert first.block_table.data_ptr() == second.block_table.data_ptr()
+    assert first.block_table.data_ptr() == builder._window_block_table.data_ptr()
+    # The sink is the first page; the window starts past it.
+    assert first.block_table[:, 0].tolist() == metadata.block_table[:, 0].tolist()
+
+
+@pytest.mark.parametrize(("prefills", "extends"), [(1, 0), (0, 1), (2, 3)])
+def test_windowed_draft_refuses_prefill_and_extend_rows(monkeypatch, prefills, extends):
+    """The cache manager frees the draft pages between the sink and the
+    window, so a prefill or extend row would read freed blocks. The draft
+    layers never receive them (a stress run with chunked 32k prefills saw
+    only decode rows), so say so loudly."""
+    builder = _window_builder(monkeypatch, _built(2, prefills, extends))
+    with pytest.raises(AssertionError, match="prefill/extend rows"):
+        builder.build(0, None)
+
+
+def _fp8_metadata():
+    return SimpleNamespace(
+        causal=False,
+        num_decodes=2,
+        num_prefills=0,
+        num_extends=0,
+        decode_metadata=SimpleNamespace(max_query_len=8),
     )
 
 
 @pytest.mark.parametrize(
-    ("decodes", "prefills", "extends"),
-    [(2, 1, 0), (2, 0, 1), (2, 2, 3), (0, 1, 0), (0, 0, 2)],
+    ("sliding_window", "kv_sink_len"), [(None, 0), (2048, DSPARK_DRAFT_SINK)]
 )
-def test_windowed_draft_refuses_prefill_and_extend_rows(decodes, prefills, extends):
-    """The window gather rewrites only decode rows, and the cache manager frees
-    the middle of the draft's pages, so a prefill or extend row would read
-    freed blocks. The draft layers never receive them (a stress run with
-    chunked 32k prefills saw only decode rows), so say so loudly. That holds
-    for a batch with no decode rows too."""
-    impl = _impl(2048, DSPARK_DRAFT_SINK)
-    with pytest.raises(AssertionError, match="prefill/extend rows"):
-        impl.forward(
-            layer=None,
-            query=None,
-            key=None,
-            value=None,
-            kv_cache=None,
-            attn_metadata=_metadata(decodes, prefills, extends),
-            output=None,
-        )
+def test_fp8_draft_takes_the_noncausal_path_with_or_without_the_window(
+    sliding_window, kv_sink_len
+):
+    impl = AiterFlashAttentionDSparkImpl(
+        num_heads=48,
+        head_size=256,
+        scale=256**-0.5,
+        num_kv_heads=8,
+        alibi_slopes=None,
+        sliding_window=sliding_window,
+        kv_cache_dtype="fp8",
+        kv_sink_len=kv_sink_len,
+    )
+    assert impl._fp8_noncausal_decode(_fp8_metadata())
 
 
 def test_only_the_dspark_backend_declares_a_kv_sink_window():
@@ -255,23 +348,3 @@ def test_a_query_longer_than_the_threshold_is_an_extend():
         3 * (threshold + 1),
         0,
     )
-
-
-@dataclass
-class _RowMetadata:
-    block_table: torch.Tensor
-    seq_lens: torch.Tensor
-
-
-def test_window_metadata_refuses_seq_lens_on_another_device():
-    """The decode rows are pointed at the packed window. A seq_lens tensor on
-    another device (the CPU during capture) must raise, not return the
-    unwindowed metadata."""
-    metadata = _RowMetadata(
-        block_table=torch.zeros((3, 0), dtype=torch.int32),
-        seq_lens=torch.ones(3, dtype=torch.int32),
-    )
-    page_win = torch.empty((2, 4), dtype=torch.int32, device="meta")
-    seq_win = torch.empty(2, dtype=torch.int32, device="meta")
-    with pytest.raises(AssertionError, match="seq_lens is on"):
-        _window_decode_metadata(metadata, 2, page_win, seq_win)
