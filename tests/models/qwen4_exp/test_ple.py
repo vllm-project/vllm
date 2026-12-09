@@ -2680,7 +2680,7 @@ def test_fused_conv_correctness(
         inputs=inputs,
         residual=residual_kernel,
         outer_residual=outer_residual if fuse_residual else None,
-        metadata=metadata,
+        backend=metadata,
         conv_state=conv_state,
         conv_weights=weights,
     )
@@ -2791,7 +2791,7 @@ def test_prefill_exports_conv_window_at_checkpoint(
             inputs=inputs,
             residual=torch.zeros_like(inputs),
             outer_residual=None,
-            metadata=metadata,
+            backend=metadata,
             conv_state=state,
             conv_weights=weights,
         )
