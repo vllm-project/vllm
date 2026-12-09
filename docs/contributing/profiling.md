@@ -121,13 +121,24 @@ curl -X POST http://localhost:8000/start_profile \
 must be 1-128 ASCII characters, start with a letter or number, and contain only
 letters, numbers, `.`, `_`, or `-`. `delay_iterations` skips worker iterations
 before collection starts, and `max_iterations` limits the number of collected
-worker iterations (`0` means no limit). Both must be non-negative JSON integers;
+worker iterations (`0` means no limit). An omitted field takes its value from
+`--profiler-config`. Both must be non-negative JSON integers;
 values of the wrong type, such as `"5"` or `5.0`, are rejected rather than
 converted. Unknown fields are ignored. These iteration
 bounds do not apply to the AsyncLLM frontend CPU profiler, which records from
 `/start_profile` until `/stop_profile`. Always call `/stop_profile`, including
 after the worker reaches `max_iterations`; starting another session before
 stopping the current one returns HTTP 409.
+
+The Rust frontend's gRPC `Control` service (`--grpc-port`) runs the same
+sessions with `StartProfile` and `StopProfile`. `StartProfileRequest` has the
+same fields, with `profiler_kwargs` as a JSON object in `profiler_kwargs_json`;
+an unset `delay_iterations` or `max_iterations` also takes its value from
+`--profiler-config`. Without a configured profiler, both calls return
+`FAILED_PRECONDITION`, and an invalid `profile_prefix` or `profiler_kwargs_json`
+returns `INVALID_ARGUMENT`. Call `StopProfile` after every session, including
+after the worker reaches `max_iterations`; until then, `StartProfile` returns
+`FAILED_PRECONDITION`.
 
 ## Profile with Triton Proton
 
