@@ -107,10 +107,11 @@ class RequestState:
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
-    # Provenance of the request's hit keys: the lookup records promotions,
-    # and the commit trims this to exactly the keys the load reads.
+    # Provenance of secondary-tier promotions not yet adopted by commit_hits().
+    promoted_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
+    # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
-    # Commit pins held on readable chunks.
+    # Commit pins held on readable chunks of the committed plan.
     commit_pins: set[OffloadKey] = field(default_factory=set)
 
     # Promotion jobs submitted on account of this request.
@@ -718,6 +719,8 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
             for key in failed_keys:
+                if state.promoted_sources.get(key) == source:
+                    del state.promoted_sources[key]
                 if state.plan_sources.get(key) == source:
                     del state.plan_sources[key]
 
@@ -1016,9 +1019,12 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         self._maybe_process_finished_jobs()
-        keys = list(dict.fromkeys(keys))
         req_id = req_context.req_id
         state = self._req_state[req_id]
+        if not keys:
+            self._release_plan(req_id)
+            return None
+        keys = list(dict.fromkeys(keys))
 
         wanted = set(keys)
         for key in [k for k in state.plan_sources if k not in wanted]:
@@ -1035,24 +1041,21 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-            if (
-                result is LookupResult.HIT
-                and promotion_pending
-                and key in state.plan_sources
-            ):
+            if result is LookupResult.HIT and promotion_pending:
                 # The CPU copy became ready before the promotion finished.
+                state.promoted_sources.pop(key, None)
+                if key in state.plan_sources:
+                    state.plan_sources[key] = CacheHitSource.HOST
+
+        # Adopt fresh promotion provenance over prior plan sources; classify
+        # remaining new keys as host hits.
+        for key in keys:
+            source = state.promoted_sources.pop(key, None)
+            if source is not None:
+                state.plan_sources[key] = source
+            elif key not in state.plan_sources:
                 state.plan_sources[key] = CacheHitSource.HOST
-
-        # Only keys new to the plan need classifying.
-        new_keys = [key for key in keys if key not in state.plan_sources]
-        if not new_keys:
-            if not keys:
-                self._release_plan(req_id)
-                return None
-            self._pin_readable(state, keys)
-            return {key: state.plan_sources[key] for key in keys}
-
-        state.plan_sources.update(dict.fromkeys(new_keys, CacheHitSource.HOST))
+        state.promoted_sources.clear()
         self._pin_readable(state, keys)
         return {key: state.plan_sources[key] for key in keys}
 
@@ -1087,6 +1090,7 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+            state.promoted_sources.clear()
 
     def _promotion_allocation(
         self,
@@ -1151,8 +1155,8 @@ class TieringOffloadingManager(OffloadingManager):
         if not state.on_initiate_promotion(self.primary_tier):
             return False
 
-        # Record load_sources
-        state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
+        # Record promoted source until commit_hits() adopts it into the plan.
+        state.promoted_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
         # Defer submit_load to on_schedule_end(). Group by (tier, request) so
         # each request's chunks are submitted as one batched job per tier.
@@ -1297,11 +1301,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         spec = self.primary_tier.prepare_load(keys, req_context)
-        state = self._req_state.get(req_context.req_id)
-        if state is not None:
-            # The load now pins its own chunks; the plan's pins can go.
-            self._unpin(state, list(state.commit_pins))
-            state.plan_sources.clear()
+        # The load now pins its own chunks; the plan's pins can go.
+        self._release_plan(req_context.req_id)
         return spec
 
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
@@ -1834,6 +1835,7 @@ class TieringOffloadingManager(OffloadingManager):
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
         for state in self._req_state.values():
+            state.promoted_sources.clear()
             state.plan_sources.clear()
             state.commit_pins.clear()
         self._promotion_failed_requests.clear()
