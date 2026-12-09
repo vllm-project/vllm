@@ -3,7 +3,8 @@
 """Generated tiny Mistral Large 4 checkpoints for the XPU model tests.
 
 They extend the shared checkpoint of tests/models/mistral/ml4_checkpoint_utils.py
-with a vision encoder section and a BF16 variant with all-zero logits.
+with a vision encoder section, a BF16 variant with all-zero logits and a variant
+whose last two layers share the indexer and the KV cache of the first two.
 """
 
 import json
@@ -15,6 +16,7 @@ from safetensors.torch import save_file
 
 from tests.models.mistral.ml4_checkpoint_utils import (
     _FP8_BLOCK,
+    SHARED_LAYERS,
     _checkpoint_tensors,
     _params,
 )
@@ -97,4 +99,15 @@ def ml4_bf16_greedy_zero_checkpoint(tmp_path_factory) -> Path:
         tmp_path_factory.mktemp("ml4_bf16_greedy_zero"),
         params,
         _bf16_greedy_zero_tensors(),
+    )
+
+
+@pytest.fixture(scope="module")
+def ml4_shared_layers_checkpoint(tmp_path_factory) -> Path:
+    """Text-only compressed-tensors checkpoint with index groups and KV
+    sharing (`SHARED_LAYERS`)."""
+    return _write_checkpoint(
+        tmp_path_factory.mktemp("ml4_shared_layers"),
+        _params(SHARED_LAYERS),
+        _checkpoint_tensors(SHARED_LAYERS),
     )

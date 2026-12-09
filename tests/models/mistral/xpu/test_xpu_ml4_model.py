@@ -65,6 +65,39 @@ def test_language_model_only_loads_and_decodes(
     )
 
 
+def test_shared_layers_decode_matches_prefill(
+    vllm_runner, ml4_shared_layers_checkpoint
+):
+    """Layers 2 and 3 reuse the top-k indices (index groups) and the latent
+    KV cache of layers 0 and 1. Pure-decode batches convert the shared top-k
+    once per group, prefill converts it per layer: the logprobs of the
+    greedily decoded tokens must match the logprobs prefill assigns to the
+    same tokens. A shared layer that attends to the wrong keys moves its
+    output far beyond bfloat16 noise."""
+    prompt = [1 + i % (_VOCAB - 1) for i in range(_TOPK + 64)]
+    num_tokens = 8
+    with vllm_runner(str(ml4_shared_layers_checkpoint), **_ENGINE_KWARGS) as llm:
+        (decoded,) = llm.llm.generate(
+            [{"prompt_token_ids": prompt}], _greedy(num_tokens, logprobs=1)
+        )
+        tokens = list(decoded.outputs[0].token_ids)
+        rescored_params = _greedy(1)
+        rescored_params.prompt_logprobs = 1
+        (rescored,) = llm.llm.generate(
+            [{"prompt_token_ids": prompt + tokens}], rescored_params
+        )
+    decode_lp = [
+        step[token].logprob for token, step in zip(tokens, decoded.outputs[0].logprobs)
+    ]
+    prefill_lp = [
+        step[token].logprob
+        for token, step in zip(tokens, rescored.prompt_logprobs[len(prompt) :])
+    ]
+    assert len(decode_lp) == len(prefill_lp) == num_tokens
+    assert all(math.isfinite(lp) for lp in decode_lp + prefill_lp)
+    assert max(abs(a - b) for a, b in zip(decode_lp, prefill_lp)) < 0.05
+
+
 def test_dspark_accepts_drafts(vllm_runner, ml4_bf16_greedy_zero_checkpoint):
     """The BF16 DSpark draft loads from the target checkpoint (`mtp_dspark.*`)
     and its proposals are verified. Target and draft logits are all zero by
@@ -141,13 +174,13 @@ def test_fp8_draft_kv_cache_is_rejected(vllm_runner, ml4_bf16_greedy_zero_checkp
 def test_dspark_with_compressed_tensors_is_rejected(
     vllm_runner, ml4_multimodal_compressed_tensors_checkpoint
 ):
-    """compressed-tensors checkpoints quantize the DSpark draft, which Mistral
-    Large 4 builds in bfloat16."""
+    """compressed-tensors checkpoints quantize the DSpark draft; a draft
+    config without their quantization config would build it in bfloat16."""
     with (
         pytest.raises(
             ValueError,
-            match="Mistral Large 4 DSpark on XPU does not support "
-            "compressed-tensors checkpoints yet",
+            match="Mistral Large 4 DSpark on XPU does not support this "
+            "compressed-tensors checkpoint",
         ),
         vllm_runner(
             str(ml4_multimodal_compressed_tensors_checkpoint),

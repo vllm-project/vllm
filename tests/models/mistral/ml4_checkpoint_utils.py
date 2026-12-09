@@ -7,8 +7,12 @@ weights, laid out like RedHatAI/Mistral-Large-4-1T-A52B-MXFP4xFP8: block-FP8
 `wo` in the target and the DSpark draft, block-FP8 draft `joint_proj` and
 `target_projection`, BF16 elsewhere, and `"kv_cache_scheme": null`. Layer 0
 is a dense RoPE layer, layer 1 a MoE NoPE layer; both carry the sparse
-attention indexer.
+attention indexer. `SHARED_LAYERS` is a four-layer dense variant whose last
+two layers reuse the top-k indices and the latent KV cache of layers 0 and 1
+(index groups and KV sharing, as in the full checkpoint).
 """
+
+from typing import NamedTuple
 
 import torch
 
@@ -22,10 +26,29 @@ _MARKOV_RANK = 128
 _FP8_BLOCK = 128
 
 
-def _params() -> dict:
+class Layer(NamedTuple):
+    rope: bool
+    moe: bool
+    # Index group: "full" runs its own indexer, "shared" reuses the top-k.
+    sharing: str
+    kv_source: int
+
+
+LAYERS = (Layer(True, False, "full", 0), Layer(False, True, "full", 1))
+# Dense layers only: on random weights, MoE routing flips between decode and
+# prefill would hide an attention error.
+SHARED_LAYERS = (
+    Layer(True, False, "full", 0),
+    Layer(False, False, "full", 1),
+    Layer(True, False, "shared", 0),
+    Layer(False, False, "shared", 1),
+)
+
+
+def _params(layers: tuple[Layer, ...] = LAYERS) -> dict:
     return {
         "dim": _DIM,
-        "n_layers": 2,
+        "n_layers": len(layers),
         "head_dim": _NOPE + _ROPE,
         "hidden_dim": _DENSE_HIDDEN,
         "n_heads": _HEADS,
@@ -36,7 +59,7 @@ def _params() -> dict:
         "tied_embeddings": False,
         "max_position_embeddings": 4096,
         "ragged_attention": None,
-        "nope": "rope,nope",
+        "nope": ",".join("rope" if layer.rope else "nope" for layer in layers),
         "softmax_tanh_gating": 30.0,
         "llama_4_scaling": None,
         "q_lora_rank": None,
@@ -54,7 +77,7 @@ def _params() -> dict:
             "match_nope": True,
             "ssmax_scaling": True,
             "norm_eps": 1e-6,
-            "sharing": "full,full",
+            "sharing": ",".join(layer.sharing for layer in layers),
             "fp8_indexer": True,
             "fp8_kv_cache": True,
         },
@@ -65,10 +88,14 @@ def _params() -> dict:
             "beta": 32,
             "alpha": 1,
         },
-        "kv_sharing": {"source_layers_str": "0,1"},
+        "kv_sharing": {
+            "source_layers_str": ",".join(str(layer.kv_source) for layer in layers)
+        },
         "moe": {
             "route_every_n": 1,
-            "first_k_dense_replace": 1,
+            "first_k_dense_replace": next(
+                (i for i, layer in enumerate(layers) if layer.moe), len(layers)
+            ),
             "num_experts": _EXPERTS,
             "num_experts_per_tok": 2,
             "num_expert_groups": 1,
@@ -125,7 +152,7 @@ def _params() -> dict:
     }
 
 
-def _checkpoint_tensors() -> dict[str, torch.Tensor]:
+def _checkpoint_tensors(layers: tuple[Layer, ...] = LAYERS) -> dict[str, torch.Tensor]:
     """Checkpoint tensors in the Mistral layout, as in the RedHat checkpoint."""
     gen = torch.Generator().manual_seed(0)
     tensors: dict[str, torch.Tensor] = {}
@@ -154,16 +181,21 @@ def _checkpoint_tensors() -> dict[str, torch.Tensor]:
         tensors[f"{name}.s"] = torch.ones(heads, dtype=torch.bfloat16)
         tensors[f"{name}.b"] = torch.zeros(heads, dtype=torch.bfloat16)
 
-    def attention(prefix: str, rope: bool, indexer: bool) -> None:
-        # A NoPE layer has no RoPE key and a full-width NoPE head.
+    def attention(
+        prefix: str, rope: bool, indexer: bool, ssmax_heads: bool, own_kv: bool
+    ) -> None:
+        # A NoPE layer has no RoPE key and a full-width NoPE head; a layer that
+        # shares the KV cache of an earlier layer has no KV down-projection.
         dense(f"{prefix}.wq", _HEADS * (_NOPE + _ROPE), _DIM)
-        dense(f"{prefix}.wkv_a_with_mqa", _KV_LORA + (_ROPE if rope else 0), _DIM)
-        norm(f"{prefix}.kv_a_norm", _KV_LORA)
+        if own_kv:
+            dense(f"{prefix}.wkv_a_with_mqa", _KV_LORA + (_ROPE if rope else 0), _DIM)
+            norm(f"{prefix}.kv_a_norm", _KV_LORA)
         nope = _NOPE if rope else _NOPE + _ROPE
         dense(f"{prefix}.wkv_b", _HEADS * (nope + _V_DIM), _KV_LORA)
         fp8(f"{prefix}.wo", _DIM, _HEADS * _V_DIM)
-        if indexer:
+        if ssmax_heads:
             ssmax(f"{prefix}.ssmax_scaling", _HEADS)
+        if indexer:
             dense(f"{prefix}.indexer.wq_b", _INDEX_HEADS * _INDEX_DIM, _DIM)
             dense(f"{prefix}.indexer.wk", _INDEX_DIM, _DIM)
             dense(f"{prefix}.indexer.weights_proj", _INDEX_HEADS, _DIM)
@@ -180,12 +212,18 @@ def _checkpoint_tensors() -> dict[str, torch.Tensor]:
     dense("output", _VOCAB, _DIM)
     norm("norm", _DIM)
     tensors["lerope.alpha"] = torch.ones(_ROPE // 2, dtype=torch.bfloat16)
-    for layer in range(2):
-        prefix = f"layers.{layer}"
+    for idx, layer in enumerate(layers):
+        prefix = f"layers.{idx}"
         norm(f"{prefix}.attention_norm", _DIM)
         norm(f"{prefix}.ffn_norm", _DIM)
-        attention(f"{prefix}.attention", rope=layer == 0, indexer=True)
-        if layer == 0:
+        attention(
+            f"{prefix}.attention",
+            rope=layer.rope,
+            indexer=layer.sharing == "full",
+            ssmax_heads=True,
+            own_kv=layer.kv_source == idx,
+        )
+        if not layer.moe:
             mlp(f"{prefix}.feed_forward", _DENSE_HIDDEN)
         else:
             dense(f"{prefix}.gate", _EXPERTS, _DIM)
@@ -196,7 +234,13 @@ def _checkpoint_tensors() -> dict[str, torch.Tensor]:
     draft = "mtp_dspark.backbone"
     norm(f"{draft}.layers.0.attention_norm", _DIM)
     norm(f"{draft}.layers.0.ffn_norm", _DIM)
-    attention(f"{draft}.layers.0.attention", rope=True, indexer=False)
+    attention(
+        f"{draft}.layers.0.attention",
+        rope=True,
+        indexer=False,
+        ssmax_heads=False,
+        own_kv=True,
+    )
     mlp(f"{draft}.layers.0.feed_forward", _DENSE_HIDDEN)
     norm(f"{draft}.final_norm", _DIM)
     norm(f"{draft}.target_norm", _DIM)

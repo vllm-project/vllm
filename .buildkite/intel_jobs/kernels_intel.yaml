@@ -103,9 +103,12 @@ steps:
     - vllm/model_executor/models/qwen3_dspark.py
     - vllm/model_executor/kernels/linear/
     - vllm/model_executor/layers/fused_moe/
+    - vllm/model_executor/layers/attention/sparse_mla_attention.py
     - vllm/model_executor/layers/layernorm.py
+    - vllm/model_executor/layers/quantization/fp8.py
     - vllm/model_executor/layers/quantization/kv_cache.py
     - vllm/model_executor/layers/quantization/modelopt.py
+    - vllm/model_executor/layers/quantization/online/mxfp4.py
     - vllm/model_executor/layers/quantization/online/requantization.py
     - vllm/model_executor/layers/quantization/utils/fp8_utils.py
     - vllm/model_executor/layers/quantization/utils/quant_utils.py
