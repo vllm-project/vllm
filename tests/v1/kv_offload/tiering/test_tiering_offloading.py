@@ -15,7 +15,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -2086,6 +2086,49 @@ class TestTieringOffloadingManager:
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
 
+    def test_unscheduled_plan_releases_relanded_pin_with_nothing_pending(
+        self, manager_setup
+    ):
+        """A key of a waiting plan is evicted and lands again, which pins it
+        for the plan. With its other keys resident or gone and none in flight,
+        the unscheduled plan gives that pin back at the end of the step."""
+        relanded, gone, resident = to_keys([46, 47, 48])
+        filler = to_keys(range(49, 53))
+        self._start_request()
+
+        def write(keys: list[OffloadKey]) -> None:
+            assert self.primary_tier.prepare_write(keys, _CTX) is not None
+            self.primary_tier.complete_write(keys, _CTX, success=True)
+
+        write([relanded, gone, *filler[:2]])
+        write([resident])
+        assert self.manager.commit_hits([relanded, gone, resident], _CTX) is not None
+        state = self.manager._req_state[_CTX.req_id]
+        not_live = ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+        )
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == set()
+
+        write(filler[2:])
+        for key, result in (
+            (relanded, LookupResult.MISS),
+            (gone, LookupResult.MISS),
+            (resident, LookupResult.HIT),
+        ):
+            assert self.primary_tier.lookup(key, _CTX) is result
+
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        trigger = StoreTrigger.ON_COMPUTE
+        assert self.manager.prepare_store([relanded], writer, trigger=trigger)
+        self.manager.complete_store([relanded], writer, trigger=trigger)
+        assert state.commit_pins == {relanded}
+        assert self.primary_tier.lookup(resident, _CTX) is LookupResult.HIT
+
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == set()
+
     def test_claim_serves_residents_while_promotions_held(self, manager_setup):
         resident, secondary = to_keys([40, 41])
         self._start_request()
@@ -3855,7 +3898,7 @@ class TestTieringOffloadingManagerWithFsTier:
     @contextmanager
     def _gate_fs_load_materialization(
         fs_tier, monkeypatch
-    ) -> Iterator[tuple[threading.Event, threading.Event]]:
+    ) -> Generator[tuple[threading.Event, threading.Event]]:
         """Hold back every task of the fs tier's next load job: each task
         waits on the gate before running, so the job is in flight
         (wait_idle() blocks on it) while load_task has not reached
