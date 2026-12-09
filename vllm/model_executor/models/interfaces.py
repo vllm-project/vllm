@@ -1479,6 +1479,23 @@ class SupportsTranscription(Protocol):
             )
 
     @classmethod
+    def validate_transcript_mode(
+        cls, transcript_mode: str | None, model_config: "ModelConfig"
+    ) -> str | None:
+        """Validate the transcript style of a transcription request (e.g.
+        `"verbatim"` keeps fillers and repetitions, `"clean"` removes them)
+        and return the mode to use, filling in the model's default when the
+        request leaves it out. Models that support modes override this; the
+        others reject an explicit mode.
+        """
+        if transcript_mode is not None:
+            raise ValueError(
+                f"{cls.__name__} does not support transcript_mode "
+                f"(got {transcript_mode!r})."
+            )
+        return None
+
+    @classmethod
     def get_speech_to_text_config(
         cls, model_config: "ModelConfig", task_type: Literal["transcribe", "translate"]
     ) -> "SpeechToTextConfig":
