@@ -112,6 +112,12 @@ GLM_WARP_SPLITK_CASES = sorted(
     for num_tokens in _warp_splitk_probe_tokens(spec)
 )
 
+QWEN4_EXP_SM80_CASES = [
+    (n, k, num_tokens, config)
+    for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS.items()
+    for num_tokens, config in plans.items()
+]
+
 QWEN4_EXP_SM90_CASES = [
     (n, k, num_tokens, config)
     for (n, k), plans in qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS.items()
@@ -882,6 +888,21 @@ def test_qwen4_exp_hopper_plans_are_valid() -> None:
             assert config.static_k in (None, k)
 
 
+def test_qwen4_exp_ampere_plans_are_valid() -> None:
+    plans = qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS
+
+    assert len(plans) == 11
+    for (n, k), shape_plans in plans.items():
+        for num_tokens, config in shape_plans.items():
+            assert config.num_rows == num_tokens
+            assert config.block_size % 32 == 0
+            assert n % config.outputs_per_block == 0
+            assert k % (config.block_size * config.vector_width) == 0
+            assert config.static_k in (None, k)
+            if config.static_k is not None:
+                assert config.static_k >= 2 * config.block_size * config.vector_width
+
+
 @pytest.mark.parametrize(
     "capability,expected_plans",
     [
@@ -890,7 +911,8 @@ def test_qwen4_exp_hopper_plans_are_valid() -> None:
         ((9, 0), qwen4_exp_gemm.QWEN4_EXP_SM90_GEMM_PLANS),
         ((12, 1), qwen4_exp_gemm.QWEN4_EXP_SM121_GEMM_PLANS),
         ((12, 0), qwen4_exp_gemm.QWEN4_EXP_SM120_GEMM_PLANS),
-        ((8, 0), {}),
+        ((8, 0), qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS),
+        ((8, 9), {}),
     ],
 )
 def test_qwen4_exp_gemm_capability_routing(
@@ -1064,6 +1086,36 @@ def test_glm_cute_selected_shapes(
     assert output is not None
     reference = x.float() @ weight.float().t()
     torch.testing.assert_close(output.float(), reference, rtol=2e-2, atol=2e-1)
+
+
+@pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM80_CASES)
+def test_qwen4_exp_sm80_selected_shapes(
+    n: int,
+    k: int,
+    num_tokens: int,
+    config: SkinnyGemmConfig,
+) -> None:
+    """Verify SM80 Qwen4Exp skinny GEMM configs on any SM80+ CuTe-DSL GPU."""
+    if not current_platform.is_cuda() or not current_platform.has_device_capability(80):
+        pytest.skip("SM80+ CUDA is required")
+    if not qwen4_exp_gemm.shape_dynamic_skinny_gemm.is_available():
+        pytest.skip("CuTe DSL is not available")
+    torch.manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+
+    selected = qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY[(8, 0)][(n, k)][
+        num_tokens
+    ]
+    assert selected == config
+    assert qwen4_exp_gemm._runtime_ok(x, weight, config)
+    output = qwen4_exp_gemm.shape_dynamic_skinny_gemm(x, weight, config)
+
+    reference = torch.nn.functional.linear(x, weight)
+    cosine = torch.nn.functional.cosine_similarity(
+        output.float().flatten(), reference.float().flatten(), dim=0
+    ).item()
+    assert cosine > 0.999
 
 
 @pytest.mark.parametrize("n,k,num_tokens,config", QWEN4_EXP_SM90_CASES)
