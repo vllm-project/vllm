@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
-use llm_multimodal::{AudioClip, Modality, PreprocessedEncoderInputs};
+use llm_multimodal::{AudioClip, AudioSource, Modality, PreprocessedEncoderInputs};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
     AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+    RawMediaInput,
 };
 use crate::error::{Result, multimodal};
 
@@ -18,7 +19,8 @@ use crate::error::{Result, multimodal};
 pub(super) const AUDIO_PRIMARY_KEY: &str = "input_audio_features";
 
 impl MultimodalModelInfo {
-    /// Preprocess fetched audio clips as one batch and build per-item features.
+    /// Decode and preprocess fetched audio inputs as one batch, skipping
+    /// decode and preprocessing on SHM cache hits.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -27,8 +29,7 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_audios(
         &self,
-        clips: Vec<Arc<AudioClip>>,
-        uuids: Vec<Option<String>>,
+        sources: Vec<(RawMediaInput<AudioSource>, String)>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
         let support = self
@@ -36,14 +37,26 @@ impl MultimodalModelInfo {
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
 
-        let sources = super::keyed_sources(clips, uuids, |media| &media.hash);
         self.prepare_media(
             Modality::Audio,
             &support.placeholder,
             sources,
             mm_cache,
             async |misses| {
-                let (clips, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
+                    |(input, key)| async move {
+                        let (raw, ()) = input
+                            .resolve_bytes(Modality::Audio, |s| {
+                                self.media_connector.fetch_audio_bytes(s)
+                            })
+                            .await?;
+                        let clip = self.media_connector.decode_audio(raw.bytes, raw.source).await?;
+                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        Ok::<_, crate::error::Error>(clip)
+                    },
+                ))
+                .await?;
                 let preprocessed = self.preprocess_audios(support, &clips).await?;
                 support
                     .spec
@@ -54,7 +67,7 @@ impl MultimodalModelInfo {
     }
 
     /// Run CPU-heavy audio preprocessing in a blocking task.
-    async fn preprocess_audios(
+    pub(super) async fn preprocess_audios(
         &self,
         support: &AudioModalitySupport,
         clips: &[Arc<AudioClip>],
@@ -318,16 +331,18 @@ mod tests {
         let info = qwen3_asr_info();
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
         let fetched = info
-            .fetch_media(vec![MediaContentPart::AudioData {
-                data: wav,
-                mime_type: Some("audio/wav".to_string()),
-                uuid: Some("audio-1".to_string()),
-            }])
+            .fetch_raw_media(
+                vec![MediaContentPart::AudioData {
+                    data: wav,
+                    mime_type: Some("audio/wav".to_string()),
+                    uuid: Some("audio-1".to_string()),
+                }],
+                None,
+            )
             .await
             .unwrap();
 
-        let prepared =
-            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -360,16 +375,18 @@ mod tests {
         let info = inkling_info(serde_json::json!(1024));
         let wav = wav_i16_mono(16_000, &[0; 1_600]);
         let fetched = info
-            .fetch_media(vec![MediaContentPart::AudioData {
-                data: wav,
-                mime_type: Some("audio/wav".to_string()),
-                uuid: Some("audio-1".to_string()),
-            }])
+            .fetch_raw_media(
+                vec![MediaContentPart::AudioData {
+                    data: wav,
+                    mime_type: Some("audio/wav".to_string()),
+                    uuid: Some("audio-1".to_string()),
+                }],
+                None,
+            )
             .await
             .unwrap();
 
-        let prepared =
-            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
+        let prepared = info.prepare_audios(fetched.audios, None).await.unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         // Every replacement token is the soft placeholder; the typed
