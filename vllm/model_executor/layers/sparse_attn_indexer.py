@@ -507,7 +507,13 @@ def _varlen_decode_rows(
             )
         else:
             _apply_candidate_mask(
-                logits, None, row_ends, candidates, candidate_block_size, 1
+                logits,
+                None,
+                row_ends,
+                candidates,
+                candidate_block_size,
+                1,
+                mask_beyond_end=False,
             )
     selector(
         logits,
@@ -1284,6 +1290,7 @@ def sparse_attn_indexer(
                     decode_candidates,
                     candidate_block_size,
                     row_repeat,
+                    mask_beyond_end=False,
                 )
         topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 

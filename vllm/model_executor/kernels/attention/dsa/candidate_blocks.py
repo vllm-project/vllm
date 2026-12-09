@@ -104,13 +104,25 @@ def _candidate_flags_kernel(
     K: tl.constexpr,
     HAS_STARTS: tl.constexpr,
     ROW_REPEAT: tl.constexpr,
+    ends=None,
+    stride_end=0,
+    MASK_BEYOND_END: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
-    offsets = tl.arange(0, 1024)
-    for tile in range(tl.cdiv(nblocks + 1, 1024)):
-        slots = tile * 1024 + offsets
-        tl.store(flags + row * (nblocks + 1) + slots, 0, slots <= nblocks)
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
+    if MASK_BEYOND_END:
+        num_zero = nblocks + 1
+    else:
+        end = tl.load(ends + row // ROW_REPEAT * stride_end)
+        col_end = tl.minimum(end, width)
+        num_zero = tl.minimum(
+            tl.cdiv(tl.maximum(col_end - start, 0), BLOCK_SIZE), nblocks
+        )
+        tl.store(flags + row * (nblocks + 1) + nblocks, 0)
+    offsets = tl.arange(0, 1024)
+    for tile in range(tl.cdiv(num_zero, 1024)):
+        slots = tile * 1024 + offsets
+        tl.store(flags + row * (nblocks + 1) + slots, 0, slots < num_zero)
     cols = tl.arange(0, triton.next_power_of_2(K))
     block = tl.load(
         candidates + row * stride_row + cols * stride_col, cols < K, other=-1
@@ -137,20 +149,24 @@ def _mask_candidates_kernel(
     HAS_STARTS: tl.constexpr,
     ROW_REPEAT: tl.constexpr,
     TILE: tl.constexpr,
+    MASK_BEYOND_END: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
     start = tl.load(starts + row // ROW_REPEAT * stride_start) if HAS_STARTS else 0
     end = tl.load(ends + row // ROW_REPEAT * stride_end)
+    if not MASK_BEYOND_END and tl.program_id(1) * TILE >= end:
+        return
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
     valid = (cols >= start) & (cols < end) & (cols < width)
     block = (cols - start) // BLOCK_SIZE
     keep = tl.load(flags + row * (nblocks + 1) + block, valid, other=0)
     edge = tl.load(flags + row * (nblocks + 1) + nblocks)
     keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
+    col_limit = width if MASK_BEYOND_END else tl.minimum(end, width)
     tl.store(
         logits + row * stride_row + cols * stride_col,
         -float("inf"),
-        (cols < width) & ~(valid & keep),
+        (cols < col_limit) & ~(valid & keep),
     )
 
 
@@ -234,6 +250,7 @@ def apply_candidate_mask(
     candidate_blocks: torch.Tensor,
     block_size: int,
     row_repeat: int = 1,
+    mask_beyond_end: bool = True,
 ) -> None:
     """Mask packed logits outside causal bounds and request-local candidates."""
     assert logits.is_cuda
@@ -255,6 +272,9 @@ def apply_candidate_mask(
         candidate_blocks.shape[1],
         row_ks is not None,
         row_repeat,
+        row_ke,
+        row_ke.stride(0),
+        mask_beyond_end,
     )
     _mask_candidates_kernel[(rows, triton.cdiv(width, 1024))](
         logits,
@@ -270,4 +290,6 @@ def apply_candidate_mask(
         row_ks is not None,
         row_repeat,
         1024,
+        mask_beyond_end,
+        num_warps=4 if mask_beyond_end else 8,
     )
