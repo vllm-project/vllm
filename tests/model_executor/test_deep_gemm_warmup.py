@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
-    DeepGemmFp8BlockScaledMMKernel,
+from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+    DeepGemmFp8BlockLinearKernel,
 )
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
@@ -21,7 +21,7 @@ def _block_fp8_layer(n: int, k: int, scale_name: str = "weight_scale"):
     layer = SimpleNamespace(
         weight=torch.empty((n, k), dtype=torch.float8_e4m3fn),
         weight_block_size=[128, 128],
-        deep_gemm_warmup_provider=object.__new__(DeepGemmFp8BlockScaledMMKernel),
+        deep_gemm_warmup_provider=object.__new__(DeepGemmFp8BlockLinearKernel),
     )
     setattr(layer, scale_name, torch.empty((n // 128, k // 128), dtype=torch.float32))
     return layer
@@ -77,7 +77,7 @@ def test_unstamped_and_mismatched_block_layers_are_skipped(monkeypatch) -> None:
 @pytest.mark.parametrize("is_bmm", [False, True])
 def test_kernel_registers_itself_as_warmup_provider(is_bmm) -> None:
     """Bmm layers bypass the kernel at runtime, so they must not be warmed."""
-    kernel = object.__new__(DeepGemmFp8BlockScaledMMKernel)
+    kernel = object.__new__(DeepGemmFp8BlockLinearKernel)
     kernel.is_deep_gemm_supported = False
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(
@@ -97,16 +97,17 @@ def test_kernel_registers_itself_as_warmup_provider(is_bmm) -> None:
 
 def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> None:
     """Without the MegaMoE model modules loaded, nothing matches and nothing is
-    imported; with them loaded, only DeepSeek-V4, Kimi K3 and MiniMax M3 MegaMoE
-    layers match."""
+    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3 and
+    GLM-5.3-Flash MegaMoE layers match."""
     name = "vllm.models.deepseek_v4.nvidia.model"
     kimi_name = "vllm.models.kimi_k3.nvidia.model"
     minimax_name = "vllm.models.minimax_m3.nvidia.model"
-    for model_module in (name, kimi_name, minimax_name):
+    glm_name = "vllm.models.glm5next.common.model"
+    for model_module in (name, kimi_name, minimax_name, glm_name):
         monkeypatch.delitem(sys.modules, model_module, raising=False)
     other = SimpleNamespace(use_native_mega_moe=True, use_mega_moe=True)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
-    assert not {name, kimi_name, minimax_name} & set(sys.modules)
+    assert not {name, kimi_name, minimax_name, glm_name} & set(sys.modules)
 
     moe_cls = type("DeepseekV4MoE", (), {})
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(DeepseekV4MoE=moe_cls))
@@ -131,6 +132,13 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     minimax_mega.use_mega_moe, minimax_fused.use_mega_moe = True, False
     assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(minimax_mega)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(minimax_fused)
+
+    glm_cls = type("Glm5NextMoE", (), {})
+    monkeypatch.setitem(sys.modules, glm_name, SimpleNamespace(Glm5NextMoE=glm_cls))
+    glm_mega, glm_fused = glm_cls(), glm_cls()
+    glm_mega.use_mega_moe, glm_fused.use_mega_moe = True, False
+    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_mega)
+    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_fused)
 
 
 @pytest.mark.parametrize(
