@@ -11,6 +11,7 @@ import pytest_asyncio
 
 # downloading lora to test lora requests
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
+from vllm.platforms import current_platform
 
 # any model with a chat template should work here
 MODEL_NAME = "Qwen/Qwen3-0.6B"
@@ -172,6 +173,10 @@ def watermarked_server():
         "--watermark-config",
         '{"algorithm":"gumbel","key":42}',
     ] + ROCM_EXTRA_ARGS
+    if current_platform.is_xpu():
+        # The gumbel sampler's profiling peak scales with max_num_seqs and
+        # leaves no KV cache within 0.4 of a 24 GB XPU.
+        args += ["--max-num-seqs", "64"]
 
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
@@ -335,6 +340,36 @@ async def test_no_args_tool_call(
     else:
         # No tool called — just print model's direct reply
         assert message.content is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
+async def test_strict_tool_without_parameters(
+    client: openai.AsyncOpenAI, model_name: str
+):
+    # `parameters` is optional; a strict tool without it takes no arguments.
+    response = await client.chat.completions.create(
+        model=model_name,
+        messages=[{"role": "user", "content": "What time is it now?"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_current_time",
+                    "description": "Get the current date and time.",
+                    "strict": True,
+                },
+            }
+        ],
+        tool_choice="required",
+        temperature=0.0,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+
+    tool_calls = response.choices[0].message.tool_calls
+    assert tool_calls
+    assert tool_calls[0].function.name == "get_current_time"
+    json.loads(tool_calls[0].function.arguments)
 
 
 @pytest.mark.asyncio

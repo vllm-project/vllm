@@ -7,33 +7,31 @@ use std::sync::Arc;
 use expect_test::{ExpectFile, expect_file};
 use serde_json::json;
 use thiserror_ext::AsReport;
-use vllm_text::tokenizer::Tokenizer;
+use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
 use crate::EffortValue;
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
 
 use super::{
-    AUDIO_END, CONTENT_AUDIO_INPUT, CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT,
-    CONTENT_THINKING, CONTENT_XML, END_MESSAGE, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM,
-    MESSAGE_TOOL, MESSAGE_USER,
+    AUDIO_END, AUDIO_SOFT_PLACEHOLDER, CONTENT_AUDIO_INPUT, CONTENT_IMAGE,
+    CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML, END_MESSAGE,
+    IMAGE_SOFT_PLACEHOLDER, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL,
+    MESSAGE_USER,
 };
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::request::{ChatMessage, ChatRequest, GenerationPromptMode};
+use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
 use crate::{ChatRenderer, Error};
 
-struct FixtureTokenizer;
+pub(super) struct FixtureTokenizer;
 
 impl Tokenizer for FixtureTokenizer {
-    fn encode(
+    fn encode_with(
         &self,
         text: &str,
         _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
     ) -> vllm_text::tokenizer::Result<Vec<u32>> {
         Ok(text.bytes().map(u32::from).collect())
-    }
-
-    fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
-        self.encode(text, false)
     }
 
     fn decode(
@@ -62,6 +60,8 @@ impl Tokenizer for FixtureTokenizer {
             CONTENT_XML => Some(200024),
             "<|audio_end|>" => Some(200043),
             "<|content_invoke_tool_json|>" => Some(200049),
+            AUDIO_SOFT_PLACEHOLDER => Some(200053),
+            IMAGE_SOFT_PLACEHOLDER => Some(200054),
             _ => None,
         }
     }
@@ -81,6 +81,8 @@ impl Tokenizer for FixtureTokenizer {
             200024 => CONTENT_XML,
             200043 => "<|audio_end|>",
             200049 => "<|content_invoke_tool_json|>",
+            200053 => AUDIO_SOFT_PLACEHOLDER,
+            200054 => IMAGE_SOFT_PLACEHOLDER,
             _ => return None,
         };
         Some(token.to_string())
@@ -125,7 +127,7 @@ fn assert_fixture(input_name: &str, expected: ExpectFile) {
     expected.assert_eq(&rendered);
 }
 
-fn render_symbolic_tokens(token_ids: &[u32]) -> String {
+pub(super) fn render_symbolic_tokens(token_ids: &[u32]) -> String {
     let mut out = String::new();
     let mut text_bytes = Vec::new();
     for token_id in token_ids {
@@ -154,7 +156,7 @@ fn flush_text_bytes(out: &mut String, text_bytes: &mut Vec<u8>) {
     text_bytes.clear();
 }
 
-fn symbolic_tokens() -> [(&'static str, u32); 13] {
+fn symbolic_tokens() -> [(&'static str, u32); 15] {
     [
         (MESSAGE_USER, 200000),
         (MESSAGE_MODEL, 200001),
@@ -169,6 +171,8 @@ fn symbolic_tokens() -> [(&'static str, u32); 13] {
         (CONTENT_XML, 200024),
         (AUDIO_END, 200043),
         (CONTENT_INVOKE_TOOL_JSON, 200049),
+        (AUDIO_SOFT_PLACEHOLDER, 200053),
+        (IMAGE_SOFT_PLACEHOLDER, 200054),
     ]
 }
 
@@ -181,7 +185,7 @@ fn renders_text_and_image_as_inkling_tokens() {
 }
 
 #[test]
-fn renders_audio_marker_only_blocks() {
+fn renders_audio_blocks_with_soft_placeholder() {
     assert_fixture(
         "text_audio_input.json",
         expect_file!["fixtures/text_audio_output.txt"],
@@ -193,6 +197,31 @@ fn renders_reasoning_text_tool_call_and_tool_response() {
     assert_fixture(
         "tool_round_trip_input.json",
         expect_file!["fixtures/tool_round_trip_output.txt"],
+    );
+}
+
+#[test]
+fn renders_tool_response_media_and_coalesces_text_parts() {
+    assert_fixture(
+        "tool_media_input.json",
+        expect_file!["fixtures/tool_media_output.txt"],
+    );
+}
+
+#[test]
+fn rejects_tool_response_video() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::tool_response(
+            vec![ChatContentPart::video_url("data:video/mp4;base64,")],
+            "call_1",
+        )],
+        ..ChatRequest::for_test()
+    };
+    let error = renderer().render(&request).unwrap_err();
+    assert!(
+        matches!(error, Error::UnsupportedMultimodalContent("video_url")),
+        "{}",
+        error.as_report()
     );
 }
 
@@ -378,7 +407,16 @@ fn rejects_continue_final_message() {
     };
 
     let error = renderer().render(&request).unwrap_err();
-    assert!(matches!(error, Error::ChatTemplate(_)));
+    assert!(matches!(
+        error,
+        Error::UnsupportedContinueFinalMessage {
+            renderer: "Inkling"
+        }
+    ));
+    assert_eq!(
+        error.kind(),
+        crate::ErrorKind::invalid_param("continue_final_message")
+    );
     assert!(error.as_report().to_string().contains("continue_final_message"));
 }
 

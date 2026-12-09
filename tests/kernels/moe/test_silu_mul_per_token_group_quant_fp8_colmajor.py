@@ -221,3 +221,40 @@ def test_silu_mul_fp8_quant_deep_gemm_clamp(T: int, N: int, clamp_limit: float):
 
     torch.testing.assert_close(output.to(torch.float32), ref_output.to(torch.float32))
     torch.testing.assert_close(output_scales, ref_output_scales)
+
+
+def _relu2_mxfp8_reference(x: torch.Tensor, group_size: int):
+    """bf16 relu(x)², then FP8 with a UE8M0 scale = amax / 448 rounded up to a
+    power of two, per `group_size` columns."""
+    y = torch.relu(x.float()).square().to(torch.bfloat16).float()
+    blocks = y.view(y.shape[0], -1, group_size)
+    amax = blocks.abs().amax(-1).clamp(min=1e-10)
+    bits = (amax * (1.0 / 448.0)).view(torch.int32)
+    exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()
+    inv_scale = ((254 - exponent) << 23).view(torch.float32)
+    q = (blocks * inv_scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return q.view(y.shape), exponent.to(torch.uint8)
+
+
+def _unpack_ue8m0(packed: torch.Tensor, rows: int, groups: int) -> torch.Tensor:
+    """[rows, groups] scale bytes from the int32 MN-major packed layout."""
+    out = packed[:rows].contiguous().view(torch.uint8).view(rows, -1)
+    return out[:, :groups]
+
+
+@pytest.mark.parametrize("group_size", [32, 128])
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+def test_relu2_quant_matches_ue8m0_ceil(group_size: int):
+    """Non-gated ReLU²: bit-exact FP8 values and UE8M0 scales."""
+    set_random_seed(0)
+    M, N = 300, 4096
+    x = torch.randn(M, N, device=DEVICE, dtype=torch.bfloat16) * 3
+
+    q, s = silu_mul_quant_fp8_packed_triton(x, group_size=group_size, relu2=True)
+    ref_q, ref_s = _relu2_mxfp8_reference(x, group_size)
+
+    torch.testing.assert_close(
+        q.view(torch.uint8), ref_q.view(torch.uint8), atol=0, rtol=0
+    )
+    scales = _unpack_ue8m0(s, M, N // group_size)
+    torch.testing.assert_close(scales, ref_s, atol=0, rtol=0)
