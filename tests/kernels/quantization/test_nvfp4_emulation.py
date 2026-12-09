@@ -20,6 +20,9 @@ from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.kernels.linear.nvfp4.emulation import (
     EmulationNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.rdna3_flydsl import (
+    Rdna3FlydslNvFp4LinearKernel,
+)
 from vllm.model_executor.layers.fused_moe import override_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -994,6 +997,117 @@ def test_nvfp4_dense_emulation(
         torch.testing.assert_close(actual, saved, atol=0, rtol=0)
     assert torch.equal(layer.weight, original_weight)
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
+
+
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx1151 and FlyDSL",
+)
+@pytest.mark.parametrize(
+    ("checkpoint_format", "use_a16", "dtype", "n", "k", "rows"),
+    [
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            70,
+            160,
+            3,
+            id="compressed-tensors-w4a4",
+        ),
+        pytest.param(
+            "compressed-tensors", True, torch.float16, 96, 1280, 3, id="split-k-w4a16"
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            91,
+            2192,
+            513,
+            id="narrow-prefill-w4a16",
+        ),
+        pytest.param("quark", False, torch.bfloat16, 96, 1280, 3, id="quark-w4a4"),
+    ],
+)
+def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
+    checkpoint_format, use_a16, dtype, n, k, rows, dist_init
+):
+    """Exercise load-time preparation and changing inputs in separate HIP graphs."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 import (  # noqa: E501
+        CompressedTensorsW4A4Fp4,
+    )
+    from vllm.model_executor.layers.quantization.quark.schemes.quark_nvfp4 import (
+        QuarkNVFP4,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    set_random_seed(113)
+    key = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
+    weight = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    scales = (torch.randint(-10, 11, (n, k // 16), device="cuda").float() / 8).to(
+        torch.float8_e4m3fn
+    )
+
+    def load(backend):
+        config = VllmConfig(
+            kernel_config=KernelConfig(linear_backend_per_quant={key: backend})
+        )
+        with set_current_vllm_config(config), torch.device("cuda"):
+            layer = torch.nn.Module()
+            scheme: QuarkNVFP4 | CompressedTensorsW4A4Fp4
+            if checkpoint_format == "quark":
+                scheme = QuarkNVFP4(kNvfp4Dynamic)
+                scheme.create_weights(layer, [n], k, dtype, default_weight_loader)
+                default_weight_loader(layer.weight, weight)
+                default_weight_loader(layer.weight_scale_2, torch.tensor([0.125]))
+                default_weight_loader(layer.input_scale_2, torch.tensor([1.0 / 3.0]))
+            else:
+                scheme = CompressedTensorsW4A4Fp4(use_a16=use_a16)
+                scheme.create_weights(layer, [n], k, dtype, default_weight_loader)
+                default_weight_loader(layer.weight_packed, weight)
+                default_weight_loader(layer.weight_global_scale, torch.tensor([8.0]))
+                if not use_a16:
+                    default_weight_loader(layer.input_global_scale, torch.tensor([3.0]))
+            default_weight_loader(layer.weight_scale, scales)
+            scheme.process_weights_after_loading(layer)
+        return scheme, layer
+
+    scheme, layer = load("flydsl" if use_a16 else "auto")
+    reference, original = load("emulation")
+    assert isinstance(scheme.kernel, Rdna3FlydslNvFp4LinearKernel)
+    assert isinstance(reference.kernel, EmulationNvFp4LinearKernel)
+    bias = torch.randn(n, device="cuda", dtype=dtype) / 16
+    activations = (
+        torch.randn(k, rows, device="cuda", dtype=dtype).T / 8,
+        torch.randn(rows + 8, k, device="cuda", dtype=dtype) / 8,
+    )
+    if use_a16 and rows < 16:
+        # A one-row view can be contiguous with a different leading stride.
+        padded_row = torch.randn(1, k + 16, device="cuda", dtype=dtype) / 8
+        activations += (padded_row[:, :k],)
+    empty = activations[0][:0]
+    torch.testing.assert_close(
+        scheme.apply_weights(layer, empty, bias), empty.new_empty((0, n))
+    )
+    graphs = []
+    for x in activations:
+        expected = reference.apply_weights(original, x.contiguous(), bias)
+        torch.testing.assert_close(
+            scheme.apply_weights(layer, x, bias), expected, atol=0.008, rtol=0.012
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = scheme.apply_weights(layer, x, bias)
+        graphs.append((graph, output))
+
+    for _ in range(3):
+        for x, (graph, output) in zip(activations, graphs, strict=True):
+            x.mul_(-0.75)
+            graph.replay()
+            expected = reference.apply_weights(original, x.contiguous(), bias)
+            torch.testing.assert_close(output, expected, atol=0.008, rtol=0.012)
 
 
 @pytest.mark.skip_global_cleanup

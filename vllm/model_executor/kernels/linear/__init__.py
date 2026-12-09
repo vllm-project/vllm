@@ -263,6 +263,9 @@ from vllm.model_executor.kernels.linear.nvfp4.marlin import (
 from vllm.model_executor.kernels.linear.nvfp4.pytorch import (
     TorchNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.rdna3_flydsl import (
+    Rdna3FlydslNvFp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.requantization_source import (
     FakeFp8LinearKernel,
     FakeInt8LinearKernel,
@@ -406,6 +409,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
     },
+    "flydsl": {Rdna3FlydslNvFp4LinearKernel},
     "machete": {
         MacheteLinearKernel,
     },
@@ -662,6 +666,7 @@ _POSSIBLE_NVFP4_KERNELS: dict[PlatformEnum, list[type[NvFp4LinearKernel]]] = {
         HummingNvFp4LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        Rdna3FlydslNvFp4LinearKernel,
         EmulationNvFp4LinearKernel,
     ],
 }
@@ -1362,13 +1367,15 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    config = NvFp4LinearLayerConfig(act_dtype=act_dtype, use_a16=use_a16)
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
         MarlinNvFp4LinearKernel,
         HummingNvFp4LinearKernel,
     )
+    if current_platform.is_rocm():
+        a16_kernels += (Rdna3FlydslNvFp4LinearKernel, EmulationNvFp4LinearKernel)
 
     # VLLM_BATCH_INVARIANT forces deterministic execution: Humming for W4A16,
     # otherwise CUTLASS, or emulation where CUTLASS is unsupported. It
@@ -1398,7 +1405,7 @@ def init_nvfp4_linear_kernel(
                 linear_backend,
                 bi_backend,
             )
-    elif linear_backend == "auto" and use_a16:
+    elif linear_backend == "auto" and use_a16 and not current_platform.is_rocm():
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
         # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,
@@ -1594,6 +1601,7 @@ __all__ = [
     "EmulationMxfp8LinearKernel",
     "CutlassNvFp4LinearKernel",
     "EmulationNvFp4LinearKernel",
+    "Rdna3FlydslNvFp4LinearKernel",
     "FbgemmNvFp4LinearKernel",
     "FlashInferCuteDslNvFp4LinearKernel",
     "FlashInferCuteDslNvFp4W4A16LinearKernel",

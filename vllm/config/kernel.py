@@ -306,6 +306,7 @@ LinearBackend = Literal[
     "deep_gemm",
     "torch",
     "aiter",
+    "flydsl",
     "machete",
     "fbgemm",
     "conch",
@@ -470,6 +471,7 @@ class KernelConfig:
     - "humming": Use Humming Mixed Precision kernels
     - "triton_unfused": Use Triton unfused MoE kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
+    - "flydsl": Use AMD FlyDSL linear kernels (ROCm only)
     - "aiter_mega_moe": Use the AITER MegaMoE fused dispatch/GEMM/combine
       kernel (ROCm gfx950, requires DP+EP with a MoRI all2all backend;
       DeepSeek-V4 and V4.1 only)

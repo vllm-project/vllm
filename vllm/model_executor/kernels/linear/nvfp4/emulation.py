@@ -38,7 +38,9 @@ class EmulationNvFp4LinearKernel(NvFp4LinearKernel):
     ) -> torch.Tensor:
         out = run_nvfp4_emulations(
             x=x,
-            input_global_scale=layer.input_global_scale_inv,
+            input_global_scale=(
+                None if self.config.use_a16 else layer.input_global_scale_inv
+            ),
             weight=layer.weight,
             weight_scale_swizzled=layer.weight_scale,
             weight_global_scale=layer.weight_global_scale,

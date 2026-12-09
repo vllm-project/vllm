@@ -6,9 +6,10 @@ from collections.abc import Callable
 import torch
 
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
-from vllm.model_executor.kernels.linear.nvfp4.emulation import (
+from vllm.model_executor.kernels.linear import (
     EmulationNvFp4LinearKernel,
+    Rdna3FlydslNvFp4LinearKernel,
+    init_nvfp4_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.quark.schemes.quark_scheme import (
     QuarkScheme,
@@ -51,10 +52,11 @@ class QuarkNVFP4(QuarkScheme):
         self.kernel = init_nvfp4_linear_kernel()
         self.group_size = 16
 
-        if not isinstance(self.kernel, EmulationNvFp4LinearKernel):
+        if not isinstance(
+            self.kernel, (EmulationNvFp4LinearKernel, Rdna3FlydslNvFp4LinearKernel)
+        ):
             logger.warning_once(
-                "Only EmulationNvFp4LinearKernel NVFP4 dense implementation is "
-                "tested with QuarkNVFP4, got kernel=%s. Correctness is not validated.",
+                "Quark NVFP4 dense kernel %s has not been validated.",
                 type(self.kernel).__name__,
             )
 

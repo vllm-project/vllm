@@ -855,7 +855,7 @@ def nvfp4_per_token_quant_dequant(x: torch.Tensor) -> torch.Tensor:
 
 def run_nvfp4_emulations(
     x: torch.Tensor,
-    input_global_scale: torch.Tensor,
+    input_global_scale: torch.Tensor | None,
     weight: torch.Tensor,
     weight_scale_swizzled: torch.Tensor,
     weight_global_scale: torch.Tensor,
@@ -864,7 +864,8 @@ def run_nvfp4_emulations(
     output_dtype = x.dtype
     group_size = 16
 
-    x_dq = ref_nvfp4_quant_dequant(x, input_global_scale, block_size=group_size)
+    if input_global_scale is not None:
+        x = ref_nvfp4_quant_dequant(x, input_global_scale, block_size=group_size)
 
     # dequantize weight
     w_fp4 = weight.data.view(torch.uint8)
@@ -878,5 +879,5 @@ def run_nvfp4_emulations(
     )
 
     # matmul
-    out = torch.matmul(x_dq, w_dq.t())
+    out = torch.matmul(x, w_dq.t())
     return out
