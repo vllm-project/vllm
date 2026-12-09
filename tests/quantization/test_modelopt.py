@@ -378,8 +378,8 @@ def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config)
     """
     from vllm.config import KernelConfig
     from vllm.config.quantization import QuantSpec
-    from vllm.model_executor.kernels.linear.scaled_mm import (
-        CutlassFP8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.fp8 import (
+        CutlassFp8LinearKernel,
     )
     from vllm.model_executor.layers.quantization import modelopt as m
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -415,7 +415,7 @@ def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config)
         ctx=ctx,
     )
 
-    assert isinstance(method.kernel, CutlassFP8ScaledMMLinearKernel)
+    assert isinstance(method.kernel, CutlassFp8LinearKernel)
     assert method.supports_pre_processed_weights is True
     with weights_already_processed():
         method.process_weights_after_loading(layer)

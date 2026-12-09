@@ -452,7 +452,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         trust_remote_code=True,
     ),
     "MiniCPM5MoEForCausalLM": _HfExamplesInfo(
-        "openbmb/MiniCPM5-15B-A2.5B", is_available_online=False
+        "openbmb/MiniCPM5-15B-A2.5B", max_model_len=4096
     ),
     "MiniMaxM2ForCausalLM": _HfExamplesInfo("MiniMaxAI/MiniMax-M2"),
     "MiniMaxM3SparseForCausalLM": _HfExamplesInfo(
@@ -477,6 +477,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "ModernBertDecoderForCausalLM": _HfExamplesInfo("jhu-clsp/ettin-decoder-17m"),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
+    "NemotronForDecision": _HfExamplesInfo(
+        "",
+        min_transformers_version="5.23.0",
+        is_available_online=False,
+    ),
     "NemotronHForCausalLM": _HfExamplesInfo("nvidia/Nemotron-H-8B-Base-8K"),
     "NemotronHPuzzleForCausalLM": _HfExamplesInfo(
         "",
