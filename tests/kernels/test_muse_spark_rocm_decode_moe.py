@@ -649,17 +649,45 @@ def _prefill_moe_routing(
     + [(None, "uniform")],
     ids=lambda v: "no_ep" if v is None else str(v),
 )
-@pytest.mark.parametrize("num_tokens", [1, 37, 1000, 5000, 8192])
+@pytest.mark.parametrize("num_tokens", [1, 37, 1000, 5000, 8192, 16384])
+@pytest.mark.parametrize("sorted_rows", [False, True], ids=["stage1", "sorted_rows"])
 @torch.inference_mode()
 def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
-    rocm_aiter_moe, local_start: int | None, kind: str, num_tokens: int
+    rocm_aiter_moe,
+    monkeypatch,
+    local_start: int | None,
+    kind: str,
+    num_tokens: int,
+    sorted_rows: bool,
 ) -> None:
     """Muse-sized MoE rank (EP4 or no EP): the experts fed one pre-quantized MXFP4
     row per token (Ulysses) match the experts quantizing the same BF16 rows
-    themselves, after the finalize."""
+    themselves, after the finalize. `sorted_rows` (EP) runs stage 1 on AITER's
+    MXMOE gemm1 and stage 2 on its sorted rows, when AITER has them."""
+    import aiter.fused_moe as fused_moe
     from aiter.ops.quant import per_1x32_f4_quant_hip
 
+    from vllm.models.muse_spark.amd import decode_moe
     from vllm.models.muse_spark.amd.decode_moe import prequant_routes_experts
+
+    stage1_calls: list[str] = []
+    launcher = fused_moe._mxfp4_a4w4_stage1_fw
+
+    def counted(*args, **kwargs):
+        stage1_calls.append(kwargs.get("kernelName1"))
+        return launcher(*args, **kwargs)
+
+    if sorted_rows:
+        if local_start is None:
+            pytest.skip("without EP the experts expand the pre-quantized rows")
+        if decode_moe._sorted_rows_block_m() is None:
+            pytest.skip("AITER lacks stage 2 on sorted rows")
+        kernels = decode_moe._stage_kernels(num_tokens, 8, 64, 4096, 4096)
+        if kernels is None or kernels.block_m != 64:
+            pytest.skip("AITER sorts this shape in other blocks")
+    else:
+        monkeypatch.setattr(decode_moe, "_sorted_rows_block_m", lambda: None)
+    monkeypatch.setattr(fused_moe, "_mxfp4_a4w4_stage1_fw", counted)
 
     torch.manual_seed(num_tokens)
     num_experts, top_k, hidden_size = 256, 8, 4096
@@ -730,9 +758,12 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
 
     launch()
     reference = finalize()
+    stage1_calls.clear()
     usp.attach_prequant(rows, a1, a1_scale, local_index=expert_map)
     launch()
     prequant = finalize()
     assert usp.take_prequant(rows) is None, "the experts did not take the rows"
     assert torch.isfinite(prequant).all()
     _assert_close_to_per_route(prequant, reference)
+    # Non-vacuity: the sorted-rows case ran AITER's MXMOE gemm1.
+    assert bool(stage1_calls) == sorted_rows, stage1_calls
