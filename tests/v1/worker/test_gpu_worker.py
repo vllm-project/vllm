@@ -913,7 +913,9 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     )
     monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: False)
     monkeypatch.setattr(
-        extensible_kv_cache, "get_kv_connector", lambda config, kv_caches: None
+        extensible_kv_cache,
+        "get_kv_connector",
+        lambda config, kv_cache_config, kv_caches, output_copy_stream: None,
     )
     bound: dict[str, torch.Tensor] = {}
 
@@ -951,6 +953,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         attn_groups=[],
         speculator=None,
         device=torch.device("cpu"),
+        output_copy_stream=None,
         kv_caches_by_layer={
             "host": host,
             "host_reader": host,
