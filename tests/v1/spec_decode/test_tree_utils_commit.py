@@ -78,8 +78,15 @@ def cache_config(*groups: list[str]) -> SimpleNamespace:
 # holds the requests in other blocks.
 MAMBA_LAYERS = ["mamba.0", "mamba.1", "mamba.2"]
 MAMBA_CONFIG = cache_config(MAMBA_LAYERS[::2], MAMBA_LAYERS[1::2])
+# The attention layers are in the cache groups behind one of other layers, as
+# in a hybrid model: their groups are not the first rows of the slot mappings.
 ATTENTION_LAYERS = ["attention.0", "attention.1", "attention.2"]
-ATTENTION_CONFIG = cache_config(ATTENTION_LAYERS[::2], ATTENTION_LAYERS[1::2])
+ATTENTION_GROUPS = [1, 2, 1]
+ATTENTION_CONFIG = cache_config(
+    MAMBA_LAYERS, ATTENTION_LAYERS[::2], ATTENTION_LAYERS[1::2]
+)
+# The Mamba2 commit reads no slot mappings.
+NO_SLOT_MAPPINGS = torch.empty(0, dtype=torch.int64)
 
 # Draft trees as the parent of every node; node 0 is the root. The trees
 # with a name have 8 nodes. On the path 0-2-3-4-5-6-7 of this one the state
@@ -229,9 +236,9 @@ def expected_mamba_caches(
 
 def key_value_step(num_nodes: int):
     """The key/value caches of the layers after the write of a step of the
-    two requests, and the metadata of the step: per cache group the cache
-    slots of the `num_nodes` rows of each request, which continue its
-    context."""
+    two requests, and the slot mappings of the step, a row per cache group:
+    the cache slots of the `num_nodes` rows of each request, which continue
+    its context."""
     # The cache of an attention layer, `[pages, heads, tokens, row bytes]`,
     # from vLLM's shape function for the layer's cache spec.
     kv_cache_shape = compute_layer_kv_cache_shape_bytes(
@@ -267,20 +274,18 @@ def key_value_step(num_nodes: int):
                 block = request_blocks[position // BLOCK_TOKENS]
                 slots.append(block * BLOCK_TOKENS + position % BLOCK_TOKENS)
         group_slots.append(torch.tensor(slots, device=DEVICE))
-    attn_metadata = {
-        name: SimpleNamespace(slot_mapping=group_slots[i % 2])
-        for i, name in enumerate(ATTENTION_LAYERS)
-    }
-    return caches, attn_metadata
+    # The group of the other layers has no cache slots: padding.
+    slot_mappings = torch.stack([torch.full_like(group_slots[0], -1), *group_slots])
+    return caches, slot_mappings
 
 
-def expected_key_value_caches(after_step, attn_metadata, paths):
+def expected_key_value_caches(after_step, slot_mappings, paths):
     """The caches after the commit of `paths`, from the definition: per layer
     and request the rows of `path[k]`, which the step wrote at the slot of
     row `path[k]`, at the slot of row `k`. A negative slot is padding."""
     expected = snapshot(after_step)
-    for name, (step_cache,), (cache,) in zip(ATTENTION_LAYERS, after_step, expected):
-        slots = attn_metadata[name].slot_mapping.view(NUM_REQS, -1).tolist()
+    for group, (step_cache,), (cache,) in zip(ATTENTION_GROUPS, after_step, expected):
+        slots = slot_mappings[group].view(NUM_REQS, -1).tolist()
         for req, path in enumerate(paths):
             for k, node in enumerate(path):
                 src, dst = slots[req][node], slots[req][k]
@@ -323,7 +328,7 @@ def test_mamba_commit_moves_every_root_path(monkeypatch, parent, dim_first):
         accept(tree, paths)
         restore(caches, after_step)
 
-        mamba_commit.commit(attn_metadata)
+        mamba_commit.commit(attn_metadata, NO_SLOT_MAPPINGS)
 
         assert_committed(
             caches,
@@ -341,7 +346,7 @@ def test_key_value_commit_moves_every_root_path(parent):
     `P + num_accepted_drafts`."""
     num_nodes = len(parent)
     tree = prepared_tree([parent] * NUM_REQS, CONV_HISTORY)
-    caches, attn_metadata = key_value_step(num_nodes)
+    caches, slot_mappings = key_value_step(num_nodes)
     key_value_commit = bound_key_value_commit(tree, caches)
     after_step = snapshot(caches)
 
@@ -350,10 +355,10 @@ def test_key_value_commit_moves_every_root_path(parent):
         accept(tree, paths)
         restore(caches, after_step)
 
-        key_value_commit.commit(attn_metadata)
+        key_value_commit.commit({}, slot_mappings)
 
         assert_committed(
-            caches, expected_key_value_caches(after_step, attn_metadata, paths)
+            caches, expected_key_value_caches(after_step, slot_mappings, paths)
         )
 
 
@@ -374,15 +379,14 @@ def test_commit_moves_nothing_for_a_padded_request():
     for metadata in mamba_metadata.values():
         metadata.state_indices_tensor_d[0] = NULL_BLOCK_ID
         metadata.state_indices_tensor_d[1, 3] = NULL_BLOCK_ID
-    kv_caches, kv_metadata = key_value_step(num_nodes)
-    for metadata in kv_metadata.values():
-        metadata.slot_mapping[:num_nodes] = -1
+    kv_caches, kv_slot_mappings = key_value_step(num_nodes)
+    kv_slot_mappings[:, :num_nodes] = -1
     mamba_commit = bound_mamba_commit(tree, mamba_caches)
     key_value_commit = bound_key_value_commit(tree, kv_caches)
     mamba_step_caches, kv_step_caches = snapshot(mamba_caches), snapshot(kv_caches)
 
-    mamba_commit.commit(mamba_metadata)
-    key_value_commit.commit(kv_metadata)
+    mamba_commit.commit(mamba_metadata, NO_SLOT_MAPPINGS)
+    key_value_commit.commit({}, kv_slot_mappings)
 
     state_col = tree.state_col.tolist()
     assert_committed(
@@ -390,7 +394,7 @@ def test_commit_moves_nothing_for_a_padded_request():
         expected_mamba_caches(mamba_step_caches, mamba_metadata, state_col, paths),
     )
     assert_committed(
-        kv_caches, expected_key_value_caches(kv_step_caches, kv_metadata, paths)
+        kv_caches, expected_key_value_caches(kv_step_caches, kv_slot_mappings, paths)
     )
 
 
@@ -404,7 +408,7 @@ def test_mamba_commit_reads_the_state_slots_of_each_step():
     accept(tree, paths)
     caches, attn_metadata = mamba_step(len(SHIFTED_CHAIN))
     mamba_commit = bound_mamba_commit(tree, caches)
-    mamba_commit.commit(attn_metadata)
+    mamba_commit.commit(attn_metadata, NO_SLOT_MAPPINGS)
     # The two requests trade their blocks.
     next_metadata = {
         name: SimpleNamespace(
@@ -414,7 +418,7 @@ def test_mamba_commit_reads_the_state_slots_of_each_step():
     }
     step_caches = snapshot(caches)
 
-    mamba_commit.commit(next_metadata)
+    mamba_commit.commit(next_metadata, NO_SLOT_MAPPINGS)
 
     state_col = tree.state_col.tolist()
     assert_committed(

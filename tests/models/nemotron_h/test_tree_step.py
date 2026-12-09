@@ -269,7 +269,13 @@ class Step:
             MAMBA: self.mamba.metadata(num_nodes),
             ATTENTION: self.attention.metadata,
         }
-        self.state.record_step(batch, metadata)
+        # The slot mappings of the step, a row per cache group: the Mamba2
+        # layer has no cache slots.
+        slot_mappings = torch.full(
+            (len(groups), num_nodes), -1, dtype=torch.int64, device=DEVICE
+        )
+        slot_mappings[list(layers).index(ATTENTION)] = self.attention.slot_mapping
+        self.state.record_step(batch, metadata, slot_mappings)
         assert self.tree.active
 
 

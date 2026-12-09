@@ -412,7 +412,11 @@ def test_tree_step_is_the_uniform_decode_of_one_request(
     )
     input_batch = make_input_batch([0] * num_rows, 500, torch.device("cpu"), **batch)
 
-    tree_verify.record_step(input_batch, dict.fromkeys(layers_with_metadata))
+    # The slot mappings of the step, as for a cache group per layer.
+    slot_mappings = torch.zeros((len(LAYERS), num_rows), dtype=torch.int64)
+    tree_verify.record_step(
+        input_batch, dict.fromkeys(layers_with_metadata), slot_mappings
+    )
 
     assert tree.active == (prepared is not None)
     # A commit that an earlier step left pending is never carried over.

@@ -284,13 +284,15 @@ class VerifyStep:
             _k_scale_float=K_SCALE,
             _v_scale_float=V_SCALE,
         )
+        # The cache slots of the rows: the row of the layer's cache group in
+        # the slot mappings of a step.
+        self.slot_mapping = torch.zeros(num_nodes, dtype=torch.int64, device=DEVICE)
         self.tree = TreeState(1, DEVICE, num_nodes, CONV_HISTORY)
         self.impl = make_impl(vllm_config or tree_server_config(num_nodes))
         self.impl.bind_tree(self.tree)
         self.metadata = FlashInferMetadata(
             kv_cache_layout=KVCacheLayout.LBHNC,
             num_actual_tokens=num_nodes,
-            slot_mapping=torch.zeros(num_nodes, dtype=torch.int64, device=DEVICE),
             q_data_type_prefill=FP8,
             q_data_type_decode=FP8,
             num_decodes=1,
@@ -320,7 +322,7 @@ class VerifyStep:
         prepare_step(self.tree, [parent], self.seq_lens)
         self.positions = prefix_len + torch.arange(num_nodes, device=DEVICE)
         pages, offsets = self.slots(self.positions)
-        self.metadata.slot_mapping.copy_(pages * PAGE_TOKENS + offsets)
+        self.slot_mapping.copy_(pages * PAGE_TOKENS + offsets)
         query = random_fp8(tuple(self.query.shape), 2.0, seed=prefix_len)
         self.query.view(torch.uint8).copy_(query.view(torch.uint8))
         window = torch.arange(

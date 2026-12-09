@@ -114,7 +114,9 @@ class _StepTable:
         """Table for one per-step buffer of `dtype` per cache group of the layers."""
         group_ids = cache_group_ids(kv_cache_config, layer_names)
         groups = sorted(set(group_ids))
-        # One layer of every cache group, to look the group's buffer up by.
+        # The cache groups of the layers, as indices into the groups of the
+        # cache config, and one layer of each to look the group's buffer up by.
+        self.group_ids = groups
         self.layer_names = [
             layer_names[group_ids.index(group_id)] for group_id in groups
         ]
@@ -128,7 +130,8 @@ class _StepTable:
 
     def locate(self, buffers: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         """Per-layer int64 tables of the address and the first stride of the
-        `buffers` of the cache groups, given in the order of `layer_names`."""
+        `buffers` of the cache groups, given in the order of `group_ids`, which
+        is that of `layer_names`."""
         rows = [(buffer.data_ptr(), buffer.stride(0)) for buffer in buffers]
         if rows != self._rows:
             assert all(buffer.dtype == self._dtype for buffer in buffers)
@@ -433,8 +436,11 @@ class MambaCommit:
         self._num_state_programs = num_lines * _STATE_TILES
         self._grid = (self._num_state_programs + num_lines * self._num_conv_blocks,)
 
-    def commit(self, attn_metadata: dict[str, Any]) -> None:
-        """Move the accepted path of the verified step, given its `attn_metadata`."""
+    def commit(
+        self, attn_metadata: dict[str, Any], slot_mappings: torch.Tensor
+    ) -> None:
+        """Move the accepted path of the verified step: its state indices are
+        in `attn_metadata`; `slot_mappings` is not read."""
         tree = self.tree
         state_indices_addr, state_indices_stride = self._state_indices.locate(
             [
@@ -516,14 +522,15 @@ class KeyValueCommit:
         )
         self._grid = (len(layer_names), self._num_reqs * self._num_heads)
 
-    def commit(self, attn_metadata: dict[str, Any]) -> None:
-        """Move the accepted path of the verified step, given its `attn_metadata`."""
+    def commit(
+        self, attn_metadata: dict[str, Any], slot_mappings: torch.Tensor
+    ) -> None:
+        """Move the accepted path of the verified step: its cache slots are in
+        `slot_mappings`, `[num_kv_cache_groups, num_tokens]` with the row of
+        cache group `g` at index `g`; `attn_metadata` is not read."""
         tree = self.tree
         slot_mapping_addr, _ = self._slot_mapping.locate(
-            [
-                attn_metadata[layer_name].slot_mapping
-                for layer_name in self._slot_mapping.layer_names
-            ]
+            [slot_mappings[group_id] for group_id in self._slot_mapping.group_ids]
         )
         stride_page, stride_head, stride_token = self._byte_strides
         _key_value_commit_kernel[self._grid](

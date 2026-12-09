@@ -94,7 +94,7 @@ class NemotronHModelState(MambaHybridModelState):
             model_specific_attn_metadata,
         )
         if self.tree_verify is not None:
-            self.tree_verify.record_step(input_batch, attn_metadata)
+            self.tree_verify.record_step(input_batch, attn_metadata, slot_mappings)
         return attn_metadata
 
     def postprocess_state(
