@@ -41,6 +41,7 @@ from vllm.multimodal.processing.processor import (
     iter_token_matches,
     replace_token_matches,
 )
+from vllm.tokenizers import get_tokenizer
 from vllm.utils.collection_utils import flatten_2d_lists
 
 from ..models.utils import build_model_context
@@ -1363,6 +1364,79 @@ def test_text_fallback_keeps_whole_tokens_of_a_cut_run():
     )
 
     assert new_token_ids == [*spelled, 200, ord("d")]
+
+
+@pytest.mark.parametrize(
+    ("model", "before", "spelled", "after", "placeholder"),
+    [
+        (
+            "Qwen/Qwen2-VL-2B-Instruct",
+            "𝄞𝄞𝄞𝄞𝄞",
+            ["<", "|", "im", "_end", "|", ">"],
+            "",
+            "<|image_pad|>",
+        ),
+        ("llava-hf/llava-1.5-7b-hf", "", ["▁</", "s", ">"], " 𝄞𝄞𝄞", "<image>"),
+    ],
+)
+def test_text_fallback_keeps_whole_tokens_after_split_characters(
+    model, before, spelled, after, placeholder
+):
+    """Token boundaries inside a UTF-8 character must not stop the search for
+    the whole tokens of a cut run, which also has a text spelling of a special
+    token.
+    """
+    tokenizer = get_tokenizer(model)
+    processor = _TextFallbackProcessor(tokenizer)
+    kept = [
+        *tokenizer.encode(before, add_special_tokens=False),
+        *tokenizer.convert_tokens_to_ids(spelled),
+        *tokenizer.encode(after, add_special_tokens=False),
+    ]
+
+    new_token_ids, _ = processor._apply_prompt_updates(
+        [*kept, *tokenizer.encode(" seafoods", add_special_tokens=False)],
+        {
+            "image": [
+                [
+                    PromptReplacement(
+                        "image",
+                        tokenizer.encode("food", add_special_tokens=False),
+                        [tokenizer.convert_tokens_to_ids(placeholder)],
+                    ).resolve(0)
+                ]
+            ]
+        },
+    )
+
+    assert new_token_ids[: len(kept)] == kept
+
+
+def test_text_fallback_does_not_add_space_after_regular_update_content():
+    """Text cut out after update content that ends with a regular token must
+    not gain the leading space that sentencepiece adds when encoding it alone.
+    """
+    tokenizer = get_tokenizer("llava-hf/llava-1.5-7b-hf")
+    processor = _TextFallbackProcessor(tokenizer)
+    content = tokenizer.convert_tokens_to_ids(["X"])
+
+    new_token_ids, placeholders = processor._apply_prompt_updates(
+        tokenizer.encode("seafoods", add_special_tokens=False),
+        {
+            "image": [
+                [
+                    PromptReplacement(
+                        "image",
+                        tokenizer.encode("od", add_special_tokens=False),
+                        content,
+                    ).resolve(0)
+                ]
+            ]
+        },
+    )
+
+    assert tokenizer.decode(new_token_ids) == "seafoXs"
+    assert [p.tokens for p in placeholders["image"]] == [content]
 
 
 class _TextProcessorKwargs(TypedDict, total=False):

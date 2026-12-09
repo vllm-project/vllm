@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1984,23 +1984,51 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         def first_segment(start_idx: int) -> int:
             return max(bisect_left(seg_starts, start_idx) - 1, 0)
 
-        run_prefix_lens = defaultdict[int, dict[int, int]](lambda: {0: 0})
+        run_prefix_lens = dict[int, dict[int, int]]()
+
+        def encode(text: str, prev_ids: list[int]) -> list[int]:
+            """Encode `text` to follow the token `prev_ids`, if any, so that
+            sentencepiece does not add a leading space."""
+            prev_text = "".join(added_tokens.get(t) or decode_one(t) for t in prev_ids)
+            ids = tokenizer.encode(prev_text + text, add_special_tokens=False)
+            if prev_ids and ids and decode_one(ids[0]) == prev_text:
+                ids = ids[1:]
+            elif prev_ids:
+                ids = tokenizer.encode(text, add_special_tokens=False)
+            if any(t in added_tokens for t in ids):
+                raise mismatch_error
+            return ids
+
+        @cache
+        def context_at(seg_idx: int, n: int) -> tuple[list[int], str] | None:
+            """Return the shortest tail of the first `n` tokens of a regular run
+            that decodes on its own (e.g. all byte tokens of a character), or the
+            added token before the run if `n` is 0."""
+            if not n:
+                context = segments[seg_idx - 1][2] if seg_idx else []
+                return context, decode_one(context[0]) if context else ""
+            seg_ids = segments[seg_idx][2]
+            for k in range(1, min(n, 4) + 1):
+                if "\ufffd" not in (text := tokenizer.decode(seg_ids[n - k : n])):
+                    return seg_ids[n - k : n], text
+            return None
 
         def run_prefix_len(seg_idx: int, num_tokens: int) -> int | None:
             """Return the text length of the first `num_tokens` tokens of a
             regular run, or `None` if they end inside a character.
 
             Decodes from the closest known token boundary before it."""
-            seg_start, _, seg_ids = segments[seg_idx]
-            known = run_prefix_lens[seg_idx]
+            seg_start, seg_end, seg_ids = segments[seg_idx]
+            known = run_prefix_lens.setdefault(
+                seg_idx, {0: 0, len(seg_ids): seg_end - seg_start}
+            )
             if num_tokens in known:
                 return known[num_tokens]
-            anchor = max(n for n in known if n < num_tokens)
-            if anchor:
-                context = [seg_ids[anchor - 1]]
-            else:
-                context = segments[seg_idx - 1][2] if seg_idx else []
-            context_text = decode_one(context[0]) if context else ""
+            anchor, (context, context_text) = max(
+                (n, c)
+                for n in known
+                if n < num_tokens and (c := context_at(seg_idx, n))
+            )
             text = tokenizer.decode(context + seg_ids[anchor:num_tokens])
             piece = text[len(context_text) :]
             if not text.startswith(context_text) or not prompt_text.startswith(
@@ -2015,39 +2043,37 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         ) -> Generator[tuple[int, int, list[int]], None, None]:
             """Split the part `[start_idx, end_idx)` of a regular run into the
             whole tokens it contains and the text of the tokens it cuts."""
-            seg_start, seg_end, seg_ids = segments[seg_idx]
+            seg_start, _, seg_ids = segments[seg_idx]
 
-            def prefix_end(n: int) -> int:
-                length = run_prefix_len(seg_idx, n)
-                return -1 if length is None else seg_start + length
+            def boundary(n: int, step: int) -> tuple[int, int]:
+                """Return the closest token index from `n` in the direction of
+                `step` that does not split a character, and its text index."""
+                # A character spans at most 4 (byte) tokens
+                for k in range(n, n + 4 * step, step):
+                    if (length := run_prefix_len(seg_idx, k)) is not None:
+                        return k, seg_start + length
+                raise LookupError
 
-            # First token starting at or after `start_idx`
-            lo, hi = 0, len(seg_ids)
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if 0 <= prefix_end(mid) < start_idx:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            first, first_start = lo, prefix_end(lo)
-            # Last token ending at or before `end_idx`
-            lo, hi = first, len(seg_ids)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if 0 <= prefix_end(mid) <= end_idx:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            last, last_end = lo, prefix_end(lo)
+            bounds = range(len(seg_ids) + 1)
+            try:
+                first, first_start = boundary(
+                    bisect_left(bounds, start_idx, key=lambda n: boundary(n, 1)[1]), 1
+                )
+                num_before = bisect_right(
+                    bounds, end_idx, lo=first, key=lambda n: boundary(n, -1)[1]
+                )
+                last, last_end = boundary(max(num_before - 1, first), -1)
+            except LookupError:
+                first = last = 0
 
-            if first_start < start_idx or last_end < 0 or first >= last:
+            if first >= last:
                 yield start_idx, end_idx, []
                 return
             if last_end < end_idx:
                 # Encoders that add a leading space would split the cut word
                 tail = seg_ids[last - 1]
                 fragment = prompt_text[last_end:end_idx]
-                fragment_ids = tokenizer.encode(fragment, add_special_tokens=False)
+                fragment_ids = encode(fragment, [tail])
                 if tokenizer.decode([tail, *fragment_ids]) != (
                     decode_one(tail) + fragment
                 ):
@@ -2120,23 +2146,10 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         new_token_ids = list[int]()
 
-        def encode(text: str) -> list[int]:
-            if new_token_ids and (prev_id := new_token_ids[-1]) in added_tokens:
-                ids = tokenizer.encode(
-                    added_tokens[prev_id] + text, add_special_tokens=False
-                )
-                if ids[:1] != [prev_id]:
-                    raise mismatch_error
-                ids = ids[1:]
-            else:
-                ids = tokenizer.encode(text, add_special_tokens=False)
-            if any(t in added_tokens for t in ids):
-                raise mismatch_error
-            return ids
-
         def keep(start_idx: int, end_idx: int | None) -> None:
             for seg_start, seg_end, seg_ids in iter_segments(start_idx, end_idx):
-                new_token_ids.extend(seg_ids or encode(prompt_text[seg_start:seg_end]))
+                text = prompt_text[seg_start:seg_end]
+                new_token_ids.extend(seg_ids or encode(text, new_token_ids[-1:]))
 
         prev_end_idx = 0
         for matched_update in matched_updates:
