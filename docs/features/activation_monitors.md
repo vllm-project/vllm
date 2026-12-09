@@ -42,6 +42,12 @@ where at least one request asked for them. Set
 carries `activation_scores`, a `[num_tokens, num_outputs]` numpy array aligned
 with `token_ids`.
 
+With `RequestOutputKind.CUMULATIVE`, each output's array is a read-only
+snapshot of the rows so far; copy it to change it. In a streaming input
+session, the sampling params passed to `generate()` set the opt-in for the
+whole session, and a chunk whose own sampling params change
+`return_activation_scores` fails the session.
+
 The columns are the `outputs` listed in the probe's `config.json`, in order;
 each entry gives its column's name and score type.
 
