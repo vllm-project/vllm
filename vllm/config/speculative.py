@@ -1840,6 +1840,8 @@ class SpeculativeConfig:
                     "EPLB, remove eplb_config.draft_num_redundant_experts and "
                     "set speculative_config.draft_enable_eplb=false."
                 )
+            # Build the draft's MoE layers without EPLB.
+            self.draft_enable_eplb = False
             return
         draft_num_experts = config_cls.verify_draft_eplb(self)
         draft_parallel_config = target_parallel_config

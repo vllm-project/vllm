@@ -90,7 +90,7 @@ class HYV4MoEFused(nn.Module):
         config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
         reduce_results: bool = True,
         *,
         routed_hidden_size: int | None = None,

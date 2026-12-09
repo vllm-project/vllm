@@ -239,10 +239,12 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
+EPLB applies to every fused MoE layer, including in models that don't implement `MixtureOfExperts`. Models whose MoE layers don't support EPLB, for example because they load expert weights in their own layout, run without it and log a warning; with `--enable-elastic-ep`, startup fails instead.
+
 ### Multimodel EPLB with speculative decoding
 
-When speculative decoding uses a draft model that implements `MixtureOfExperts`
-(for example Qwen3-Next MTP, EAGLE, or DeepSeek DSpark), vLLM registers the
+When speculative decoding uses a MoE draft model whose method supports draft
+EPLB (for example Qwen3-Next MTP, EAGLE, or DeepSeek DSpark), vLLM registers the
 draft and target in the same `EplbState`. Each model keeps its own expert load
 windows, communicators, and rearrangement maps, but shares the same rearrangement
 step counter across EP ranks.

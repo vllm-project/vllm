@@ -7,6 +7,8 @@ import torch
 import vllm._custom_ops as ops
 from tests.kernels.quant_utils import per_block_cast_to_int8
 from tests.kernels.quantization.nvfp4_utils import FLOAT4_E2M1_MAX, FLOAT8_E4M3_MAX
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, MoERunner
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
@@ -96,6 +98,41 @@ def make_dummy_moe_config(
         routing_method=RoutingMethodType.TopK,
         max_num_tokens=max_num_tokens,
     )
+
+
+def make_eplb_vllm_config(num_redundant_experts: int = 0) -> VllmConfig:
+    """A default config with EPLB enabled, as `--enable-eplb` leaves it."""
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.enable_eplb = True
+    vllm_config.parallel_config.eplb_config.num_redundant_experts = (
+        num_redundant_experts
+    )
+    return vllm_config
+
+
+def make_moe_layer(
+    vllm_config: VllmConfig,
+    num_experts: int = 4,
+    intermediate_size: int = 256,
+    prefix: str = "model.layers.0.mlp.experts",
+    **kwargs,
+) -> MoERunner:
+    """A real unquantized MoE layer built the way a model builds it.
+
+    Needs parallel groups, e.g. `override_parallel_groups(SingleRankGroup())`.
+    """
+    with set_current_vllm_config(vllm_config):
+        return FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=2,
+            hidden_size=128,
+            intermediate_size=intermediate_size,
+            params_dtype=torch.float32,
+            dp_size=1,
+            pcp_size=1,
+            prefix=prefix,
+            **kwargs,
+        )
 
 
 def triton_moe(

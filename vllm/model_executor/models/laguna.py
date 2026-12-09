@@ -126,7 +126,7 @@ class LagunaMoE(nn.Module):
         config,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ):
         super().__init__()
         self.config = config
@@ -457,7 +457,7 @@ class LagunaDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
         layer_idx: int | None = None,
         attention_prefix: str | None = None,
     ) -> None:

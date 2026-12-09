@@ -121,8 +121,8 @@ def FusedMoEFactory(
     e_score_correction_bias: torch.Tensor | None = None,
     apply_router_weight_on_input: bool = False,
     activation: str = "silu",
-    enable_eplb: bool = False,
-    num_redundant_experts: int = 0,
+    enable_eplb: bool | None = None,
+    num_redundant_experts: int | None = None,
     has_bias: bool = False,
     is_sequence_parallel: bool = False,
     reduce_results: bool = True,
@@ -197,7 +197,9 @@ def FusedMoEFactory(
         apply_router_weight_on_input: Whether to apply router weights on input
         activation: Activation function name ("silu", "gelu", etc.)
         enable_eplb: Whether to enable expert parallelism load balancer
+            (None = from the parallel config, unless `router` is given)
         num_redundant_experts: Number of redundant experts for EPLB
+            (None = from the EPLB config when EPLB is enabled, else 0)
         has_bias: Whether expert layers have bias terms
         is_sequence_parallel: Whether sequence parallelism is enabled
         reduce_results: Whether to all-reduce the final output. Setting this
@@ -241,6 +243,15 @@ def FusedMoEFactory(
 
     """
     vllm_config = get_current_vllm_config()
+
+    if enable_eplb is None:
+        # A model-supplied router carries no EPLB state.
+        enable_eplb = vllm_config.parallel_config.enable_eplb and router is None
+    if num_redundant_experts is None:
+        eplb_config = vllm_config.parallel_config.eplb_config
+        num_redundant_experts = (
+            (eplb_config.num_redundant_experts or 0) if enable_eplb else 0
+        )
 
     layer_name = prefix
     is_lora_enabled = False

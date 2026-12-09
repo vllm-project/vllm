@@ -448,6 +448,8 @@ class InklingMoE(nn.Module):
             custom_routing_function=self._select_routed,
             router_logits_dtype=torch.float32,
             activation="silu",
+            # Loads experts itself and treats slots >= n_routed as padding.
+            enable_eplb=False,
         )
         # The decoder layer reduce-scatters the MoE delta into the sconv
         # stream itself (RS -> shard sconv -> AG); the runner must return the

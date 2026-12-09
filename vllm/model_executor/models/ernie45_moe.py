@@ -122,7 +122,7 @@ class Ernie4_5_MoeMoE(nn.Module):
         config: PreTrainedConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ):
         super().__init__()
 
@@ -309,7 +309,7 @@ class Ernie4_5_MoeDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size

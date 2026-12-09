@@ -1681,15 +1681,31 @@ class Gemma4ForCausalLM(
         ]
         self.num_moe_layers = len(self.moe_layers)
 
-        num_experts = config.num_experts if self.num_moe_layers else 0
+        moe_config = self.moe_layers[0].moe_config if self.moe_layers else None
+        num_experts = config.num_experts if moe_config is not None else 0
         self.num_logical_experts = num_experts
-        self.num_physical_experts = num_experts
-        self.num_local_physical_experts = num_experts
         self.num_routed_experts = num_experts
+        self.num_physical_experts = (
+            moe_config.num_experts if moe_config is not None else 0
+        )
+        self.num_local_physical_experts = (
+            moe_config.num_local_experts if moe_config is not None else 0
+        )
 
         self.num_expert_groups = 1
         self.num_shared_experts = 0
-        self.num_redundant_experts = 0
+        self.num_redundant_experts = self.num_physical_experts - num_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for layer in self.moe_layers:
+            layer.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
