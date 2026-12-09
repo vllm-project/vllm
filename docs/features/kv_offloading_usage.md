@@ -267,14 +267,14 @@ A manager adds a label with `config_info_keys()` of its spec and `config_info()`
 
 ## CPU chunk eviction metrics
 
-A chunk residency runs from the completion of a store or promotion to the capacity eviction of the chunk. Storing the key again starts a new residency.
+A chunk residency runs from the completion of a store or promotion to the capacity eviction or invalidation of the chunk. Storing the key again starts a new residency.
 
 A demand is a consumer asking for the chunk: a scheduled CPU-to-GPU load, a peer fetch, or a KVCR pin request. It counts when it is requested, whether or not the transfer later completes. Offering a chunk that is already cached, a cascade, a promotion, and a peer lookup with no fetch are not demands.
 
 | Prometheus metric | Observed | What it measures |
 | --- | --- | --- |
 | `vllm:kv_offload_cpu_chunk_evictions_total` | Capacity eviction | Evicted chunks, split by `ever_used`: whether the residency was demanded at least once. |
-| `vllm:kv_offload_cpu_chunk_lifetime_seconds` | Capacity eviction | Seconds the residency lasted. |
+| `vllm:kv_offload_cpu_chunk_lifetime_seconds` | Capacity eviction or invalidation | Seconds the residency lasted, split by `reason`: `eviction` or `invalidation`. |
 | `vllm:kv_offload_cpu_chunk_idle_before_evict_seconds` | Capacity eviction of a used chunk | Seconds since the last demand. For an unused chunk this equals the lifetime, so it is not observed. |
 | `vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds` | First demand of a residency | Seconds from readiness to the first demand. |
 
@@ -345,7 +345,7 @@ Most tiers only ever see the scheduler thread, which holds the lock for the leng
 Two consequences worth knowing:
 
 - Any tier can be reached from that thread indirectly, because serving a peer looks keys up through the tiering manager, which fans out to the other tiers. Tier state must therefore not assume a particular thread, only that the manager lock is held.
-- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Because only an engine step submits that promotion and collects its completion, a multi-tier setup that includes an opted-in tier (for example `p2p` alongside `fs`) keeps the engine stepping even when idle, so pause and graceful shutdown wait there too. A setup whose only secondary tier is the opted-in one still goes idle, since a peer's lookup cannot promote out of it. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
+- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Because only an engine step submits that promotion and collects its completion, a multi-tier setup that includes an opted-in tier (for example `p2p` alongside `fs`) keeps the engine stepping even when idle, so pause and graceful shutdown wait there too. A setup whose only secondary tier is the opted-in one still goes idle, since a peer's lookup cannot promote out of it. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. A promotion in flight still counts, since it emits KV events when it lands. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
 
 Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then get serviced once per engine step, as they were before it existed. With the thread disabled the engine keeps stepping for such a tier's lifetime, so an idle engine does not report itself idle and pause and graceful shutdown do not complete on their own. A round that keeps failing does not stop the thread: after 30 s of consecutive failures it backs off to a slower interval — the larger of 1 s and `tier_poll_interval_s` — and keeps retrying, so peers are still served while the engine is idle. Failing rounds log at most one message every 30 s: a full traceback for the first failure of a run, a one-line summary for the rest.
 
