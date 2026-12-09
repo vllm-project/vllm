@@ -53,6 +53,7 @@ async def test_non_streaming_cancel_aborts_engine_requests(
         no_space_languages=set(), supports_temperature_fallback=False
     )
     server.default_sampling_params = {}
+    server.override_max_tokens = None
     server.asr_config = SimpleNamespace(max_audio_clip_s=30)
     monkeypatch.setattr(server, "_check_model", AsyncMock(return_value=None))
     monkeypatch.setattr(server, "_maybe_get_adapters", Mock(return_value=None))
@@ -135,6 +136,7 @@ async def test_non_streaming_cancel_advances_all_chunk_generators(monkeypatch):
         no_space_languages=set(), supports_temperature_fallback=False
     )
     server.default_sampling_params = {}
+    server.override_max_tokens = None
     server.asr_config = SimpleNamespace(max_audio_clip_s=30)
     monkeypatch.setattr(server, "_check_model", AsyncMock(return_value=None))
     monkeypatch.setattr(server, "_maybe_get_adapters", Mock(return_value=None))
