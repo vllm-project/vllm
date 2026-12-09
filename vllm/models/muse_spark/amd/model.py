@@ -1038,6 +1038,19 @@ class MuseSparkAttention(nn.Module):
         if shard is not None:
             xq = usp.gather_bytes(xq, shard)
             xs = shard.gather(xs)
+        q, k, v, og = self.qkv_fp8(positions, xq, xs)
+        if self.fused_qk_norm_rope_kv_insert:
+            attn_output = self.attn(q, None, None)
+        else:
+            attn_output = self.attn(q, k, v)
+        return self.back(attn_output, og, shard, reduce)
+
+    def qkv_fp8(
+        self, positions: torch.Tensor, xq: torch.Tensor, xs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """`forward_fp8`'s qkv-gate GEMM (with the QK-norm / RoPE / KV-insert
+        epilogue where it serves the step), QK-norm, RoPE and KV insert:
+        `(q, k, v, og)`."""
         qkv = None
         if self.qkvg_epilogue:
             qkv = qkvg_gemm.qkvg_norm_rope_kv(
@@ -1060,11 +1073,7 @@ class MuseSparkAttention(nn.Module):
                 fp8_dense.fp8_input(xq, xs, self.o_proj.weight.dtype)
             )
             q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
-        if self.fused_qk_norm_rope_kv_insert:
-            attn_output = self.attn(q, None, None)
-        else:
-            attn_output = self.attn(q, k, v)
-        return self.back(attn_output, og, shard, reduce)
+        return q, k, v, og
 
     def build_ulysses_weights(self, output_only: bool = False) -> int:
         """Build the full FP8 weights `forward_ulysses` uses; returns the bytes they

@@ -1185,16 +1185,16 @@ class MuseSparkMono:
         first = layers[FIRST_LAYER]
         attn = first.self_attn
         if fp8_dense.takes_fp8_input(attn.qkv_proj):
-            # The stock FP8 layer's input: the norm quantizes it.
+            # The regular FP8 layer's prelude: the boundary norm straight to FP8,
+            # then the qkv-gate GEMM with its QK-norm / RoPE / KV insert.
             xq, xs, stream = first._pre_attention_fp8(y)
-            dtype = attn.o_proj.weight.dtype
-            qkv, _ = attn.qkv_proj(fp8_dense.fp8_input(xq, xs, dtype))
+            q, _, _, g = attn.qkv_fp8(positions, xq, xs)
         else:
             attn_input, stream = norm_residual_then_norm(
                 y, attn.pre_qkv_proj_norm, out_dtype=first.default_dtype
             )
             qkv, _ = attn.qkv_proj(attn_input)
-        q, _, _, g = attn._qk_norm_rope_kv_insert(qkv, positions)
+            q, _, _, g = attn._qk_norm_rope_kv_insert(qkv, positions)
         o = attn.attn(q, None, None)
         self._validate(o, g, stream)
         stream, q, g = bucket.run(
@@ -1202,8 +1202,12 @@ class MuseSparkMono:
         )
 
         last = layers[LAST_LAYER + 1]
+        # The regular layer's tail: the attention all-reduce fused with the
+        # boundary norms where it serves the step.
+        fused = last._fused_attention_boundary(stream, None)
         o = last.self_attn.attn(q, None, None)
-        y = last.after_attention(stream, last.self_attn.back(o, g))
+        attn_out = last.self_attn.back(o, g, None, reduce=fused is None)
+        y = last.after_attention(stream, attn_out, None, fused)
         if LAST_LAYER + 2 in aux_layers:
             aux_hidden_states.append(norm_then_gated_residual(y))
         return y
