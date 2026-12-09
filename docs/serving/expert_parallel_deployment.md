@@ -9,8 +9,7 @@ EP is typically coupled with Data Parallelism (DP). While DP can be used indepen
 Before using EP, you need to install the necessary dependencies. We are actively working on making this easier in the future:
 
 1. **Install DeepEP**: Set up host environment following vLLM's guide for EP kernels [here](../../tools/ep_kernels).
-2. **Install DeepGEMM library**: Follow the [official instructions](https://github.com/deepseek-ai/DeepGEMM#installation).
-3. **For disaggregated serving**: Install `gdrcopy` by running the [`install_gdrcopy.sh`](../../tools/install_gdrcopy.sh) script (e.g., `install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "12.8" "x64"`). You can find available OS versions [here](https://developer.download.nvidia.com/compute/redist/gdrcopy/CUDA%2012.8/).
+2. **For disaggregated serving**: Install `gdrcopy` by running the [`install_gdrcopy.sh`](../../tools/install_gdrcopy.sh) script (e.g., `install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "12.8" "x64"`). You can find available OS versions [here](https://developer.download.nvidia.com/compute/redist/gdrcopy/CUDA%2012.8/).
 
 !!! note "NCCL version (CUDA 13+)"
     The `deepep_v2` backend requires NCCL >= 2.30.4. PyTorch ships an older
@@ -36,13 +35,36 @@ vLLM provides multiple communication backends for EP. Use `--all2all-backend` to
 
 | Backend | Use Case | Features | Best For |
 | ------- | -------- | -------- | -------- |
-| `allgather_reducescatter` | Default backend | Standard all2all using allgather/reducescatter primitives | General purpose, works with any EP+DP configuration |
+| `auto` | Default | Picks `flashinfer_nvlink_one_sided` for EP without elastic EP, on any GB200/GB300/VR200 topology or on a single HGX B200/B300 node launched by vLLM (serving fits on that one node, any parallel layout), for BF16/FP16, ModelOpt NVFP4 or 128x128 block FP8 models without LoRA or a MoE-EP backend; `allgather_reducescatter` otherwise | Most deployments |
+| `allgather_reducescatter` | General purpose | Standard all2all using allgather/reducescatter primitives | Works with any EP+DP configuration |
 | `deepep_high_throughput` | Multi-node prefill | Grouped GEMM with continuous layout, optimized for prefill | Prefill-dominated workloads, high-throughput scenarios |
 | `deepep_low_latency` | Multi-node decode | CUDA graph support, masked layout, optimized for decode | Decode-dominated workloads, low-latency scenarios |
-| `flashinfer_nvlink_one_sided` | MNNVL systems | FlashInfer's one-sided A2A strategy for multi-node NVLink | High-throughput workloads |
+| `mooncake_ep` | CUDA decode | Mooncake EP low-latency kernels, elastic buffers, BF16 and blockwise FP8 dispatch | Decode workloads on NVLink or RDMA |
+| `flashinfer_nvlink_one_sided` | MNNVL systems, single-node NVSwitch | FlashInfer's one-sided A2A strategy over NVLink | High-throughput workloads |
 | `passthrough` | Any | Internal, not accepted on the CLI: bound automatically for MoE backends that dispatch and combine themselves, so no all-to-all runs in the framework | `--moe-backend flashinfer_moe_ep_*` (FlashInfer MoE-EP megakernels) |
 | `flashinfer_nvlink_two_sided` | MNNVL systems | FlashInfer's two-sided A2A strategy for multi-node NVLink | Systems with NVLink across nodes |
 | `mori` | ROCm | MoRI EP: EPv2 (dispatch/combine over a CCO symmetric-memory window) where supported, otherwise EPv1 | AMD Instinct; see [MoRI EP](#mori-ep-rocm) |
+
+### Mooncake EP
+
+Install a Mooncake package built with EP support, including the elastic legacy
+`Buffer.create_elastic()` API (Mooncake 0.3.14 or later). For CUDA 13:
+
+```bash
+uv pip install mooncake-transfer-engine-cuda13
+```
+
+Select `--all2all-backend mooncake_ep` with `--enable-expert-parallel` and
+`--data-parallel-size`. The backend uses elastic buffers for both fixed-size and
+elastic deployments, with native NVLink peer access within a node and IBGDA for
+RDMA peers. Dispatch supports BF16 and blockwise FP8 activations. The existing
+vLLM elastic EP lifecycle stages connections before activating new ranks and
+reserves capacity using `--elastic-ep-max-dp-size`.
+
+For elastic scaling, also set `--enable-elastic-ep`, `--enable-eplb`,
+`--data-parallel-backend ray`, and `--elastic-ep-max-dp-size` to the largest
+intended DP size. See [Elastic Expert Parallelism](online_serving/README.md#elastic-expert-parallelism-eep)
+for the scaling API.
 
 ## Single Node Deployment
 
@@ -136,6 +158,23 @@ EPv2 limitations:
 - Install a MoRI build that ships `mori.ops.dispatch_combine_v2`. On NICs that limit a registered memory region to 2 GiB, the window registration fails once the dispatch arena outgrows that limit (DeepSeek-V4-Pro at EP8 already does at the default 16k batched tokens).
 - Older MoRI builds leave a stale HIP error behind when the fabric-handle probe fails (e.g. on a single MI355X node), and the next PyTorch allocation raises `operation not supported`.
 
+### FlashInfer MegaMoE on SM107
+
+`--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on SM107 (compute capability 10.7, NVIDIA Rubin) GPUs for NVFP4 and MXFP4 expert checkpoints. MXFP4 weights are used as stored and run with MXFP8 activations, whatever activation scheme the checkpoint declares. ModelOpt NVFP4 and the MXFP4 experts of DeepSeek-V4.1 are validated; other checkpoints, for example compressed-tensors, have not yet been tested on SM107. It is never selected automatically.
+
+Requirements:
+
+- The `nvshmem4py-cu13` package (`uv pip install nvshmem4py-cu13`).
+- `CUTE_DSL_ARCH=sm_107a` exported before vLLM starts.
+- `NVSHMEM_SYMMETRIC_SIZE`: the backend needs about `(2 * top_k + 2) * hidden_size * max_num_batched_tokens` bytes for each distinct MoE layer shape and weight format, summed. With speculative decoding the draft model's MoE layers count separately. Set it only if the sum exceeds NVSHMEM's default heap size.
+
+Behavior:
+
+- For NVFP4 experts, the checkpoint's activation input scales (the layer maximum over the EP group) set the activation and FC1-output quantization. A non-finite scale, or a layer whose scales are all zero, fails at load. MXFP4 experts have no such scales.
+- For DeepSeek-V4 routing (DeepSeek-V4 and V4.1 checkpoints), vLLM sets `FLASHINFER_SM107_MEGA_CHECK_ROUTES=0` unless it is already set, because that router can return non-finite scores on valid routes and a failed check stops the worker. This disables all of FlashInfer's SM107 route checks in the process (non-finite scores, expert ids out of range, duplicate ids), so a router bug is not caught on the device. Export `FLASHINFER_SM107_MEGA_CHECK_ROUTES=1` to enable them. Other models keep FlashInfer's default.
+- Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
+- Not supported on SM107 with this backend: EPLB, and reloading weights (`reload_weights`). The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
+
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).
@@ -200,6 +239,45 @@ Enable EPLB with the `--enable-eplb` flag.
 
 When enabled, vLLM collects load statistics with every forward pass and periodically rebalances expert distribution.
 
+### Multimodel EPLB with speculative decoding
+
+When speculative decoding uses a draft model that implements `MixtureOfExperts`
+(for example Qwen3-Next MTP, EAGLE, or DeepSeek DSpark), vLLM registers the
+draft and target in the same `EplbState`. Each model keeps its own expert load
+windows, communicators, and rearrangement maps, but shares the same rearrangement
+step counter across EP ranks.
+
+Target and draft models may have different expert topologies. This is required
+for DeepSeek V4.1 DSpark, where draft layers use `dspark_n_routed_experts`
+while the target backbone uses the full routed-expert count. Each model is
+load-balanced independently.
+
+For supported MoE drafts, target EPLB also enables draft EPLB by default. Set
+`draft_enable_eplb` to `false` in the speculative config to disable EPLB for
+the draft while keeping it enabled for the target. In that case,
+`eplb_config.draft_num_redundant_experts` cannot be set.
+
+For every registered model, `(num_routed_experts + num_redundant_experts)` must
+be divisible by the EP world size.
+
+Set `draft_num_redundant_experts` in `--eplb-config` to select the redundant
+expert count for a speculative MoE draft. This setting is ignored unless a
+speculative MoE draft is configured. When unset, vLLM inherits the target's
+count if the target and draft have the same routed-expert counts and that count
+is valid for the draft. Otherwise, vLLM computes the minimum valid count from
+the draft's routed expert counts and the shared EP size. An explicit value is
+used as given and rejected if it is invalid; validation suggests the minimum
+valid count when one value works for all draft layers. This applies to Eagle,
+Eagle3, MTP, DFlash, and supported DSpark drafts. A single redundant-expert
+count must make every draft layer's total expert count divisible by the EP
+size; configuration fails when the draft's layers require different padding
+counts.
+For DSpark drafts, divisibility is checked against the target EP group. If EPLB
+is enabled and `draft_tensor_parallel_size` is `1`, prefill context parallelism
+or data parallelism must also be greater than `1`.
+Draft EPLB for DSpark is not supported with Elastic EP; set
+`speculative_config.draft_enable_eplb=false` to disable EPLB for the draft.
+
 ### EPLB Parameters
 
 Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. The available keys and their descriptions are:
@@ -209,10 +287,15 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `window_size` | Number of engine steps to track for rebalancing decisions | 1000 |
 | `step_interval` | Frequency of rebalancing (every N engine steps) | 3000 |
 | `log_balancedness` | Log balancedness metrics (avg tokens per expert ÷ max tokens per expert) | `false` |
-| `num_redundant_experts` | Additional global experts per EP rank beyond equal distribution | `0` |
-| `use_async` | Use non-blocking EPLB for reduced latency overhead | `true` |
+| `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
+| `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
+| `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
+| `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
+
+Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
 For example:
 
@@ -232,6 +315,63 @@ vllm serve Qwen/Qwen3-30B-A3B \
             --eplb-config.num_redundant_experts 2 \
             --eplb-config.log_balancedness true
     ```
+
+For speculative decoding with a MoE draft, configure both speculative decoding
+and the draft-specific EPLB count:
+
+```bash
+vllm serve <target-moe-model> \
+  --enable-eplb \
+  --eplb-config '{"num_redundant_experts":2,"draft_num_redundant_experts":2}' \
+  --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
+```
+
+### Static expert placement
+
+Instead of rebalancing at runtime, the experts can be placed once, from the
+expert load of a representative workload: `initial_placement` names a plan that
+gives every EP rank `S` slots per MoE layer, replicates the busiest experts into
+the extra slots and places the replicas so that each rank gets about the same
+load; `rebalance: false` keeps it for the whole run. The routers keep choosing
+logical experts; EPLB's mapping sends each route to one of the expert's
+replicas. The plan's extra slots, `EP size * S - number of experts`, set
+`num_redundant_experts` (an explicit value must match).
+
+DeepSeek-V4.1-Flash on 8 GPUs (DEP8, AITER MegaMoE experts) ships
+`expert_plan_S49.npz` (S = 49, so 8 redundant experts), fitted on the
+expert load of an agentic coding workload.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+    --data-parallel-size 8 --enable-expert-parallel --moe-backend aiter_mega_moe \
+    --enable-eplb \
+    --eplb-config '{"initial_placement":"expert_plan_S49.npz","rebalance":false}'
+```
+
+A plan fitted on your own traffic usually balances better. To make one:
+
+1. Serve with `VLLM_DSV41_EXPERT_COUNTS=<dir>` and run representative traffic.
+   Each DP rank counts the routed (token, expert) pairs per layer, separately for
+   decode-only steps and steps that carry prefill, and writes
+   `<dir>/expert_counts_dp<rank>.npz` every 60 s and at exit. Traffic before CUDA
+   graph capture (profiling, warm-up) is not counted.
+2. Run the planner (CPU only), which prints the rank load max/mean of the default
+   placement and of the plan:
+
+    ```bash
+    python -m vllm.models.deepseek_v41.amd.expert_placement_plan \
+        --counts <dir> --slots 49 --out my_plan.npz --sim-steps 100
+    ```
+
+3. Serve with `"initial_placement": "/abs/path/my_plan.npz"`.
+
+A plan file is an `.npz` (no pickled objects) with `phys2log [L, EP size * S]`,
+the logical expert of every physical slot (slot `p` on EP rank `p // S`),
+`layer_ids [L]`, and `world_size`. Other arrays are ignored; the planner also
+writes `draft_` arrays for the DSpark draft's layers, but a speculative draft
+model keeps its default placement (16 experts per rank for the DeepSeek-V4.1
+DSpark draft on EP8). With `rebalance: true` the plan is the starting placement
+of dynamic EPLB.
 
 ### Expert Distribution Formula
 
@@ -376,7 +516,7 @@ except Exception as e:
 
 - To simulate the decode deployment of disaggregated serving, pass `--kv-transfer-config '{"kv_connector":"DecodeBenchConnector","kv_role":"kv_both"}'` to the `vllm serve` invocation. The connector populates KV cache with random values so decode can be profiled in isolation. Add `"kv_connector_extra_config":{"startup_fill":true}` to fill the whole KV cache once at startup instead of in the decode steps that admit new requests (see the connector docstring for its limitations).
 
-- **CUDAGraph capture**: Use `--compilation_config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` to enable CUDA graph capture for decode only and save KV cache.
+- **CUDAGraph capture**: Use `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` to enable CUDA graph capture for decode only and save KV cache.
 
 ## Fault tolerance and scale-down recovery
 
@@ -401,6 +541,41 @@ logical experts on the surviving ranks. The original checkpoint must remain
 accessible to survivors so they can reload expert weights.
 The orchestrator selects the recovery mode when it sends the recovery request.
 
+The `FaultToleranceConfig.request_failure_policy` setting controls how faults
+affect unfinished requests. The default, `"fail"`, aborts them immediately.
+To keep them queued for resumption after successful retry or scale-down recovery,
+set `--fault-tolerance-config '{"request_failure_policy": "recompute"}'`.
+The engine recomputes their KV cache from the prompt and already generated
+tokens, then continues generation. Streams on surviving engines stall during
+recovery and continue afterward; requests on a dead engine cannot be resumed
+this way.
+To discard queued requests for a particular retry, include `"abort": true` in
+the retry request's `params`. This parameter must be a JSON boolean and defaults
+to `false`; resumption still requires `request_failure_policy="recompute"`.
+
+Two timeouts bound how quickly engines detect a dead rank and recover:
+
+**CPU group collectives** (`--cpu-distributed-timeout-seconds`): An engine
+blocked in a CPU collective with a dead rank reports the fault when this
+timeout expires. Set it explicitly, as it defaults to PyTorch's Gloo timeout
+(1,800 s).
+
+**`nixl_ep` all2all kernels** (`--all2all-timeout-seconds`): An engine waiting
+on a dead rank in the all2all kernel reports the fault—and completes `retry` or
+`scale_down` recovery—only after this timeout expires, since recovery must
+wait for the GPU first. Defaults to 30 s; configure it alongside other
+fault tolerance settings:
+
+```text
+--all2all-timeout-seconds 5
+```
+
+The flag also sets the GPU timeout of `deepep_v2` and
+`flashinfer_nvlink_one_sided`, which crash the process when it expires instead
+of masking the rank. Other backends, including `deepep_low_latency`, reject it.
+A value that is too short can treat a peer that is only slow, for example one
+compiling kernels on its first step, as failed.
+
 ### Coordinating recovery
 
 Send recovery instructions to `POST /v1/fault_tolerance/apply`, then poll
@@ -414,6 +589,16 @@ routing traffic to it and send `scale_down` to every surviving engine once they
 report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the
 removed rank hosted the DP store, also provide a reachable surviving
 `dp_master_ip` and a free `dp_store_port`.
+
+If the orchestrator detects a failure before idle engines do, send `pause` to
+every surviving engine first, then wait for all of them to report `unhealthy`
+before sending `retry` or `scale_down`. Pause stops request admission and enters
+recovery after the current step and outstanding device work finish. It does not
+interrupt an in-flight collective; a failed peer may still require the backend's
+fault timeout. Pause is accepted only while the engine is healthy; other states
+are rejected without changing the last recovery result.
+By default, pause aborts running requests. With `request_failure_policy="recompute"`,
+they resume after successful recovery.
 
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`

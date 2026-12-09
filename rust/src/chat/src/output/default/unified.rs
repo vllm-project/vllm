@@ -243,15 +243,19 @@ pub(crate) async fn unified_event_stream(
     pin_mut!(decoded_stream);
 
     let mut state = UnifiedParserState::new(parser);
+    let mut first_content_token_ts = None;
 
     while let Some(event) = decoded_stream.next().await.transpose()? {
         match event {
             DecodedTextEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
+                ..
             } => {
                 y.yield_ok(AssistantEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
@@ -260,12 +264,15 @@ pub(crate) async fn unified_event_stream(
                 decoded,
                 sampled:
                     SampledDelta {
+                        timestamp,
                         token_ids,
                         logprobs,
+                        ..
                     },
                 finished,
             } => {
                 for next in state.process_delta(decoded)? {
+                    next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
                 }
                 if logprobs.is_some() || !token_ids.is_empty() {
@@ -277,6 +284,7 @@ pub(crate) async fn unified_event_stream(
                 }
                 if let Some(finished) = finished {
                     for next in state.finish()? {
+                        next.record_first_content_token(timestamp, &mut first_content_token_ts);
                         y.yield_ok(next).await;
                     }
                     y.yield_ok(AssistantEvent::Done {
@@ -285,7 +293,8 @@ pub(crate) async fn unified_event_stream(
                             reasoning_tokens: state.reasoning_tokens,
                         },
                         timestamps: finished.timestamps,
-                        spec_decode_metrics: finished.spec_decode_metrics,
+                        first_content_token_ts,
+                        spec_decode_metrics: finished.spec_decode_metrics.map(Box::new),
                         finish_reason: finished.finish_reason,
                         kv_transfer_params: finished.kv_transfer_params,
                         ec_transfer_params: finished.ec_transfer_params,
@@ -309,7 +318,7 @@ mod tests {
     use vllm_parser::reasoning::ReasoningError;
     use vllm_parser::tool::{Tool, ToolCallDelta};
     use vllm_parser::unified::{Gemma4UnifiedParser, UnifiedParserError, UnifiedParserOutput};
-    use vllm_text::DecodedText;
+    use vllm_text::{DecodedText, DecodedTextEvent};
     use vllm_tokenizer::test_utils::TestTokenizer;
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
@@ -356,16 +365,6 @@ mod tests {
     }
 
     impl vllm_parser::unified::UnifiedParser for ScriptedParser {
-        fn create(
-            _tools: &[vllm_parser::tool::Tool],
-            _tokenizer: vllm_tokenizer::DynTokenizer,
-        ) -> vllm_parser::unified::Result<Box<dyn vllm_parser::unified::UnifiedParser>>
-        where
-            Self: Sized + 'static,
-        {
-            Ok(Box::new(Self::new([])))
-        }
-
         fn parse_into(
             &mut self,
             _delta: DecodedText,
@@ -429,10 +428,10 @@ mod tests {
                 finish_reason: crate::FinishReason::Stop(None),
                 kv_transfer_params: None,
                 ec_transfer_params: None,
-                sampling_mask: None,
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             })),
         }
@@ -520,10 +519,14 @@ mod tests {
 
     #[tokio::test]
     async fn unified_stream_parses_formatted_tool_call_without_latch() {
-        use vllm_parser::tool::{HermesToolParser, ToolParser as _};
+        use vllm_parser::tool::{HermesToolParser, ToolParserContext};
 
-        let hermes = HermesToolParser::create(&[], Arc::new(TestTokenizer::new())).unwrap();
-        let parser = vllm_parser::unified::CombinedParser::new(None, Some(hermes));
+        let hermes = HermesToolParser::create(ToolParserContext {
+            tools: &[],
+            tokenizer: Arc::new(TestTokenizer::new()),
+        })
+        .unwrap();
+        let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(hermes)));
 
         // Regression guard: a formatted call (space before the outer `}`) must not
         // trip the parse-error latch that turns it and every later call into text.
@@ -758,6 +761,7 @@ mod tests {
                 AssistantEvent::Done {
                     usage: done_usage(0),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -771,12 +775,18 @@ mod tests {
 
     #[tokio::test]
     async fn unified_stream_counts_reasoning_tokens_across_deltas() {
+        let mut deltas = vec![decoded_delta("a"), finished_delta("b")];
+        for (event, timestamp) in deltas.iter_mut().zip([1.0, 2.5]) {
+            if let DecodedTextEvent::TextDelta { sampled, .. } = event {
+                sampled.timestamp = timestamp;
+            }
+        }
         let events = collect(
             ScriptedParser::new([
                 ScriptedStep::Output(attributed_reasoning("think", 2)),
                 ScriptedStep::Output(combined(text("visible"), attributed_reasoning("more", 3))),
             ]),
-            vec![decoded_delta("a"), finished_delta("b")],
+            deltas,
         )
         .await;
 
@@ -802,6 +812,7 @@ mod tests {
                 AssistantEvent::Done {
                     usage: done_usage(5),
                     timestamps: Default::default(),
+                    first_content_token_ts: Some(2.5),
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -838,6 +849,7 @@ mod tests {
                 AssistantEvent::Done {
                     usage: done_usage(2),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -894,6 +906,7 @@ mod tests {
                 AssistantEvent::Done {
                     usage: done_usage(5),
                     timestamps: Default::default(),
+                    first_content_token_ts: None,
                     spec_decode_metrics: None,
                     finish_reason: crate::FinishReason::Stop(None),
                     kv_transfer_params: None,
@@ -944,6 +957,7 @@ mod tests {
             let done = AssistantEvent::Done {
                 usage: done_usage(0),
                 timestamps: Default::default(),
+                first_content_token_ts: None,
                 spec_decode_metrics: None,
                 finish_reason: crate::FinishReason::Stop(None),
                 kv_transfer_params: None,
@@ -964,13 +978,17 @@ mod tests {
     /// remains.
     #[tokio::test]
     async fn unified_stream_drops_incomplete_tool_parser_call_at_eos() {
-        use vllm_parser::tool::{Qwen3CoderToolParser, ToolParser as _};
+        use vllm_parser::tool::{Qwen3CoderToolParser, ToolParserContext};
 
         let chunks = ["Checking the weather. ", "<tool_call>", "\n", "<function"];
         let whole = chunks.concat();
         for deltas in [chunks.to_vec(), vec![whole.as_str()]] {
-            let qwen = Qwen3CoderToolParser::create(&[], Arc::new(TestTokenizer::new())).unwrap();
-            let parser = vllm_parser::unified::CombinedParser::new(None, Some(qwen));
+            let qwen = Qwen3CoderToolParser::create(ToolParserContext {
+                tools: &[],
+                tokenizer: Arc::new(TestTokenizer::new()),
+            })
+            .unwrap();
+            let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(qwen)));
             let (last, rest) = deltas.split_last().unwrap();
             let events: Vec<_> = rest
                 .iter()
