@@ -8,9 +8,11 @@ The traditional flow of text data for a Large Language Model goes from text to t
 
 ## Memory Usage
 
-Workers keep the prompt embeddings of requests in pinned host memory, which the GPU reads directly, so they take no GPU memory (on platforms without UVA they are copied to the GPU instead). Workers are sent only the embeddings of positions not computed yet, so prefix-cache hits and KV loaded by a KV connector take no memory, and they free a request's embeddings once its prompt is computed. With `kv_load_failure_policy="recompute"`, which can roll a running request back into its prompt, they keep all of a request's embeddings until it finishes.
+Workers keep the prompt embeddings of requests in pinned host memory, which the GPU reads directly, so they take no GPU memory. Workers are sent only the embeddings of positions not computed yet, so prefix-cache hits and KV loaded by a KV connector take no memory, and they free a request's embeddings once its prompt is computed. With `kv_load_failure_policy="recompute"`, which can roll a running request back into its prompt, they keep all of a request's embeddings until it finishes.
 
 With a single worker in the engine core process (`tensor_parallel_size=1`), embeddings are instead pinned as requests arrive and kept until each request finishes, so pinned memory also grows with the requests waiting to be scheduled. PyTorch keeps the pinned memory it frees for reuse, so the peak stays reserved while the server runs.
+
+Without unified virtual addressing (UVA), for example under NVIDIA Confidential Computing, embeddings are copied to GPU memory instead. This memory is not accounted for when sizing the KV cache, so many concurrent requests with long prompt embeddings can run the GPU out of memory. If this happens, lower `--gpu-memory-utilization` or `--max-num-seqs`.
 
 ## Offline Inference
 
