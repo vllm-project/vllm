@@ -202,7 +202,7 @@ class DualQueueThreadPool:
 
             if job_finished:
                 finished = FinishedJob(
-                    state.job_id, success, total_time, time.monotonic()
+                    state.job_id, success, total_time, start_time + transfer_time
                 )
                 with self._condition:
                     self._finished_q.append(finished)
