@@ -3179,6 +3179,87 @@ async fn render_rejects_max_tokens_above_max_model_len() {
     assert_eq!(status, StatusCode::OK, "{json}");
 }
 
+/// Like Python, render rejects beam search: the generate request it returns cannot carry it.
+#[tokio::test]
+async fn render_rejects_beam_search() {
+    let mut app = test_render_app();
+
+    let mut errors = Vec::new();
+    for (uri, body, expected_status) in [
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": true,
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "render-model",
+                "prompt": "hello",
+                "use_beam_search": true,
+                "n": 2,
+                "length_penalty": 0.7,
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "unknown-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": true,
+            }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "unknown-model",
+                "prompt": "hello",
+                "use_beam_search": true,
+            }),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, expected_status, "{uri}: {json}");
+        errors.push(json.to_string());
+    }
+    expect_test::expect![[r#"
+        {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
+        {"error":{"message":"Beam search is not supported by the render endpoint","type":"BadRequestError","param":"use_beam_search","code":400}}
+        {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}
+        {"error":{"message":"The model `unknown-model` does not exist. Valid aliases: render-model.","type":"NotFoundError","param":"model","code":404}}"#]].assert_eq(&errors.join("\n"));
+
+    for (uri, body) in [
+        (
+            "/v1/chat/completions/render",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "use_beam_search": false,
+                "length_penalty": 1.0,
+            }),
+        ),
+        (
+            "/v1/completions/render",
+            json!({
+                "model": "render-model",
+                "prompt": "hello",
+                "use_beam_search": false,
+                "length_penalty": 1.0,
+            }),
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+    }
+}
+
 /// Render classifies a renderer's errors like the chat route: a refusal of
 /// the request is 400 with its parameter, the model's template failing on
 /// this request is 400, and a renderer failure is 500.
@@ -8906,6 +8987,55 @@ async fn render_server_health_generate_is_ready_and_validates_its_query() {
         body.expect("json body")["error"]["param"],
         "query.timeout_s"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn render_server_metrics_count_render_requests_by_status() {
+    async fn scrape(app: &mut axum::Router) -> String {
+        let response = app
+            .call(Request::builder().uri("/metrics").body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        String::from_utf8(body.to_vec()).expect("utf8 body")
+    }
+
+    let mut app = test_render_app();
+    let uri = "/v1/chat/completions/render";
+    let before = scrape(&mut app).await;
+    let message = json!([{"role": "user", "content": "hello"}]);
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "render-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (status, json) = post_json(
+        &mut app,
+        uri,
+        json!({"model": "unknown-model", "messages": message}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+    let after = scrape(&mut app).await;
+
+    let delta = |metric: &str, labels: &str| metric_delta(&before, &after, metric, Some(labels));
+    for (status, expected) in [("2xx", 1.0), ("4xx", 1.0), ("5xx", 0.0)] {
+        let labels = format!("method=\"POST\",status=\"{status}\",handler=\"{uri}\"");
+        assert_eq!(delta("http_requests_total", &labels), expected, "{status}");
+    }
+    assert_eq!(
+        delta(
+            "http_request_duration_seconds_count",
+            &format!("method=\"POST\",handler=\"{uri}\"")
+        ),
+        2.0
+    );
+    // Like Python, scrapes are not counted.
+    assert_eq!(delta("http_requests_total", "handler=\"/metrics\""), 0.0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
