@@ -13,12 +13,16 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsTensors, SamplingMaskLists
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
-from vllm.v1.watermarking.watermarker import RandomSampler, Watermarker
+from vllm.v1.watermarking.watermarker import (
+    RandomSampler,
+    Watermarker,
+    resolve_watermark_context_starts,
+    warn_greedy_not_watermarked,
+)
 from vllm.v1.worker.cpu.gumbel import gumbel_sample
 from vllm.v1.worker.cpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.cpu.logits_processors import (
@@ -35,7 +39,6 @@ from vllm.v1.worker.cpu.states import CPURequestState
 if TYPE_CHECKING:
     from vllm.config.reasoning import ReasoningConfig
 
-logger = init_logger(__name__)
 
 _INT32_MAX = np.iinfo(np.int32).max
 _NP_INT64_MIN = np.iinfo(np.int64).min
@@ -861,16 +864,26 @@ class CPUWatermarkSampler(CPUSampler):
             device=self.req_states.device,
         )
         self.watermarking_np = self.watermarking.numpy()
+        # -1 marks "unset": the context start is the request prompt length.
+        self.watermark_context_start = torch.full(
+            (self.sampling_states.max_num_reqs,),
+            -1,
+            dtype=torch.int64,
+            device=self.req_states.device,
+        )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         super().add_request(req_idx, sampling_params)
         self.watermarking_np[req_idx] = sampling_params.watermarking
-        if sampling_params.watermarking and sampling_params.temperature == 0:
-            logger.warning_once(
-                "Watermarking is enabled, but greedy decoding "
-                "(temperature=0) cannot be watermarked. This request will use "
-                "ordinary greedy sampling."
-            )
+        context_start = sampling_params._watermark_context_start
+        if context_start is not None:
+            self.watermark_context_start[req_idx] = context_start
+        if (
+            sampling_params.watermarking
+            and sampling_params.temperature == 0
+            and not self.watermarker.supports_greedy
+        ):
+            warn_greedy_not_watermarked()
 
     def _sample_random(
         self,
@@ -882,6 +895,29 @@ class CPUWatermarkSampler(CPUSampler):
         top_p: torch.Tensor | None,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.watermarker.supports_greedy:
+            # Bias-based watermarkers (e.g. SBW): bias raw logits before
+            # top-k/top-p filtering, then let the base class sample. Matches
+            # the GPU path (GPUWatermarkSampler.sample).
+            watermarking = self.watermarking_np[idx_mapping_np]
+            if np.any(watermarking):
+                contexts = self._get_contexts(expanded_idx_mapping)
+                enabled = self.watermarking[expanded_idx_mapping]
+                processed_logits = self.watermarker.bias(
+                    processed_logits, contexts, enabled
+                )
+            return super()._sample_random(
+                processed_logits,
+                expanded_idx_mapping,
+                idx_mapping_np,
+                pos,
+                top_k,
+                top_p,
+                use_fused_sampler,
+            )
+
+        # Noise-based watermarkers (e.g. Gumbel): filter first, then the
+        # watermarker adds noise and samples.
         enabled = self.watermarking_np[idx_mapping_np] & (
             self.sampling_states.temperature_np[idx_mapping_np] != 0
         )
@@ -940,10 +976,13 @@ class CPUWatermarkSampler(CPUSampler):
         expanded_idx_mapping: torch.Tensor,
         contexts: torch.Tensor,
     ) -> torch.Tensor:
+        boundary_lens = resolve_watermark_context_starts(
+            self.watermark_context_start, self.req_states.prompt_len
+        )
         return _repeated_context_mask(
             self.req_states.all_token_ids,
             expanded_idx_mapping,
-            self.req_states.prompt_len,
+            boundary_lens,
             self.req_states.total_len,
             contexts,
             self.deduplicate_contexts_max_history,
@@ -958,13 +997,15 @@ class CPUWatermarkSampler(CPUSampler):
         safe_req_indices = req_indices.clamp_min(0)
         total_lens = self.req_states.total_len[safe_req_indices].to(torch.int64)
         prompt_lens = self.req_states.prompt_len[safe_req_indices].to(torch.int64)
+        context_starts = self.watermark_context_start[safe_req_indices]
+        context_starts = resolve_watermark_context_starts(context_starts, prompt_lens)
         offsets = torch.arange(
             -context_width, 0, dtype=torch.int64, device=req_indices.device
         )
         positions = total_lens.unsqueeze(-1) + offsets
         valid = (
             valid_reqs.unsqueeze(-1)
-            & (positions >= prompt_lens.unsqueeze(-1))
+            & (positions >= context_starts.unsqueeze(-1))
             & (positions < total_lens.unsqueeze(-1))
         )
         contexts = self.req_states.all_token_ids[
