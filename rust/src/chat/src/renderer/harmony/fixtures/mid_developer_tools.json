@@ -1,0 +1,35 @@
+[
+  {
+    "role": "user",
+    "content": "Hi"
+  },
+  {
+    "role": "assistant",
+    "content": "Hello!"
+  },
+  {
+    "role": "developer",
+    "content": "New tools are available.",
+    "tools": [
+      {
+        "function": {
+          "name": "lookup",
+          "description": "Lookup a record.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": ["id"]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "role": "user",
+    "content": "Find record abc."
+  }
+]
