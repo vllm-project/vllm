@@ -3572,9 +3572,11 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     update_bytes: list[int] = []
     real_update = detector.update
 
-    def recording_update(submit_time: float, num_bytes: int) -> None:
+    def recording_update(
+        submit_time: float, num_bytes: int, finished_at: float | None = None
+    ) -> None:
         update_bytes.append(num_bytes)
-        real_update(submit_time, num_bytes)
+        real_update(submit_time, num_bytes, finished_at)
 
     detector.update = recording_update  # type: ignore[method-assign]
     write_bytes: list[int] = []

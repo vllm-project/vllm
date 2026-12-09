@@ -274,6 +274,25 @@ def test_store_creates_file_and_lookup_succeeds(fs_tier):
     assert os.path.exists(dest), f"Expected file at {dest}"
 
 
+def test_store_result_reports_when_the_job_finished(fs_tier):
+    """Backpressure latency must end when the store finished, not when the
+    scheduler polled it."""
+    tier, _ = fs_tier
+    jobs = [
+        make_job(1, [key(1), key(2), key(3)], [0, 1, 2]),
+        make_job(2, [key(4), key(5), key(6)], [3, 4, 5]),
+    ]
+    for job in jobs:
+        tier.submit_store(job)
+    tier._pool.wait_idle()
+    polled_at = time.monotonic()
+    results = {r.job_id: r for r in tier.get_finished_jobs()}
+    for job in jobs:
+        finished_at = results[job.job_id].finished_at
+        assert finished_at is not None
+        assert job.submit_time <= finished_at <= polled_at
+
+
 def test_store_marks_a_cached_miss_present(fs_tier):
     tier, _ = fs_tier
     block_key = key(1)
@@ -800,6 +819,30 @@ def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
         gate.set()
         pool.shutdown(wait=True)
         waiter.join(timeout=5.0)
+
+
+def test_finished_at_is_each_jobs_last_task():
+    """Each job is stamped when its own last task finishes, not its first
+    task and not another job's."""
+    pool = DualQueueThreadPool(n_read_threads=0, n_write_threads=2)
+    gate = threading.Event()
+    pool.enqueue_store(job_id=1, n_tasks=2, tasks=[lambda: None, gate.wait])
+    pool.enqueue_store(job_id=2, n_tasks=1, tasks=[lambda: None])
+    finished = {}
+    try:
+        deadline = time.monotonic() + 5.0
+        while 2 not in finished and time.monotonic() < deadline:
+            finished.update((f.job_id, f) for f in pool.get_finished())
+            time.sleep(0.001)
+        assert set(finished) == {2}
+        gate_opened_at = time.monotonic()
+        gate.set()
+        pool.wait_idle()
+        finished.update((f.job_id, f) for f in pool.get_finished())
+    finally:
+        gate.set()
+        pool.shutdown(wait=True)
+    assert finished[2].finished_at < gate_opened_at < finished[1].finished_at
 
 
 def test_batch_lookup_c_extension(tmp_path):

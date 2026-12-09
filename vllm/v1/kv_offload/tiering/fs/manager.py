@@ -291,7 +291,7 @@ class FileSystemTierManager(SecondaryTierManager):
             # Raise allocation errors in scheduler thread.
             raise next(iter(self._job_errors.values()))
         results = []
-        for job_id, success, transfer_time in self._pool.get_finished():
+        for job_id, success, transfer_time, finished_at in self._pool.get_finished():
             block_count = self._job_block_counts.pop(job_id, None)
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
@@ -332,6 +332,7 @@ class FileSystemTierManager(SecondaryTierManager):
                         successful_keys=tuple(successful) if successful else None,
                         transfer_time=transfer_time,
                         transfer_bytes=transfer_bytes,
+                        finished_at=finished_at,
                     )
                 )
                 continue
@@ -341,6 +342,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     success=success,
                     transfer_time=transfer_time,
                     transfer_bytes=transfer_bytes,
+                    finished_at=finished_at,
                 )
             )
         return results

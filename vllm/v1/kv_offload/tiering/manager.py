@@ -878,7 +878,7 @@ class TieringOffloadingManager(OffloadingManager):
                 if completed_job.transfer_bytes is not None
                 else len(tj.keys) * tier.block_size_bytes
             )
-            detector.update(tj.submit_time, num_bytes)
+            detector.update(tj.submit_time, num_bytes, completed_job.finished_at)
         else:
             detector.on_store_failed()
         if detector.is_under_pressure() != was_under_pressure:

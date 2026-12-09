@@ -241,7 +241,7 @@ class ECFileIOExecutor:
             self._shutdown = True
 
     def _collect_completed(self) -> None:
-        for job_id, success, _ in self._pool.get_finished():
+        for job_id, success, *_ in self._pool.get_finished():
             job = self._pending.pop(job_id, None)
             if job is None:
                 continue

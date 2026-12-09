@@ -145,18 +145,23 @@ class BackpressureDetector(ABC):
     @abstractmethod
     def reset(self) -> None: ...
 
-    def update(self, submit_time: float, num_bytes: int) -> None:
+    def update(
+        self, submit_time: float, num_bytes: int, finished_at: float | None = None
+    ) -> None:
         """Update pressure state from a completed store job.
 
         Args:
             submit_time: `time.monotonic()` when the job was submitted.
             num_bytes: Total bytes written (num_blocks * block_size_bytes).
+            finished_at: `time.monotonic()` when the job finished, or None
+                to use the current time.
 
         """
         if num_bytes <= 0:
             return
-        elapsed = time.monotonic() - submit_time
-        self.on_store_completed(elapsed, num_bytes)
+        if finished_at is None:
+            finished_at = time.monotonic()
+        self.on_store_completed(finished_at - submit_time, num_bytes)
 
     def should_store(self, num_blocks: int) -> bool:
         """Check policy and record skip if rejected."""
