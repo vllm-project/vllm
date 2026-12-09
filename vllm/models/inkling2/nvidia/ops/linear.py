@@ -118,7 +118,8 @@ def _prefetch_k_group_tile(
     )
 
 
-@triton.jit
+# `M` (the batch's rows) only bounds the loads and stores.
+@triton.jit(do_not_specialize=["M"])
 def _k_group_kernel(
     X,
     W,

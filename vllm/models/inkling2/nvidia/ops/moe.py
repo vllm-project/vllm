@@ -966,6 +966,150 @@ def route_tokens(
     )
 
 
+def _scatter_warmup_inputs(
+    *,
+    vllm_config: VllmConfig,
+    num_local: int,
+    hidden: int,
+    topk: int,
+    nvfp4: bool,
+    shapes: tuple[tuple[int, int], tuple[int, int]],
+    single_warp: bool,
+) -> Iterator[dict[str, Any]]:
+    """The row scatters of the batches `route` runs at their exact size (the
+    expert tile varies with it): with `single_warp`, those of
+    `scatter_nvfp4_rows`."""
+    int32 = TritonWarmupTensor(torch.int32)
+    f32 = TritonWarmupTensor(torch.float32)
+    for tokens in eager_token_counts(vllm_config):
+        if tokens <= FUSED_ROUTING_MAX_TOKENS or single_warp != (
+            nvfp4 and tokens >= NVFP4_SCATTER_MIN_TOKENS
+        ):
+            continue
+        yield dict(
+            x=TritonWarmupTensor(torch.bfloat16, shape=(tokens, hidden)),
+            starts=int32,
+            ids=int32,
+            ranks=int32,
+            weights=f32,
+            src2dst=int32,
+            gammas=f32,
+            routed=int32,
+            values=TritonWarmupTensor(torch.uint8 if nvfp4 else torch.float8_e4m3fn),
+            scales=TritonWarmupTensor(torch.float8_e4m3fn if nvfp4 else torch.uint8),
+            row_scales=f32 if nvfp4 else None,
+            weight_amax=f32 if nvfp4 else None,
+            weight_denominator=f32 if nvfp4 else None,
+            num_local=num_local,
+            topk=topk,
+            tile=expert_plan(tokens, topk, num_local, nvfp4, shapes).tile,
+        )
+
+
+_SCATTER_POINTERS = (
+    "X",
+    "Starts",
+    "Ids",
+    "Ranks",
+    "Weights",
+    "Src2Dst",
+    "Gammas",
+    "Rows",
+    "QValues",
+    "QScales",
+    "QRowScales",
+    "WAmax",
+    "WDenominator",
+)
+
+
+def _scatter_args(
+    pointers: tuple[torch.Tensor | None, ...],
+    hidden: int,
+    num_local: int,
+    topk: int,
+    tile: int,
+) -> dict[str, Any]:
+    """The launch arguments both row scatters take."""
+    return dict(
+        zip(_SCATTER_POINTERS, pointers, strict=True),
+        H=hidden,
+        TOPK=topk,
+        LOCAL_POW2=triton.next_power_of_2(num_local),
+        TILE=tile,
+        enable_fp_fusion=False,
+        launch_pdl=True,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_scatter_kernel,
+    warmup_inputs=_scatter_warmup_inputs,
+)
+def scatter_rows(
+    x: torch.Tensor,
+    starts: torch.Tensor,
+    ids: torch.Tensor,
+    ranks: torch.Tensor,
+    weights: torch.Tensor,
+    src2dst: torch.Tensor,
+    gammas: torch.Tensor,
+    routed: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    row_scales: torch.Tensor | None,
+    weight_amax: torch.Tensor | None,
+    weight_denominator: torch.Tensor | None,
+    num_local: int,
+    topk: int,
+    tile: int,
+) -> DispatchSpec:
+    tokens, hidden = x.shape
+    nvfp4 = weight_amax is not None
+    # Rows are quantized in a power-of-two head and tail.
+    head = 1 << (hidden.bit_length() - 1)
+    pointers = (x, starts, ids, ranks, weights, src2dst, gammas, routed)
+    pointers += (values, scales, row_scales, weight_amax, weight_denominator)
+    args = _scatter_args(pointers, hidden, num_local, topk, tile)
+    return (tokens,), dict(
+        args,
+        NVFP4=nvfp4,
+        HEAD=head,
+        TAIL=hidden - head,
+        BROADCAST=tokens < (4096 if nvfp4 else 512),
+        LAUNCH_DEPENDENTS=tokens <= LAUNCH_DEPENDENTS_MAX_TOKENS,
+        num_warps=2,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_scatter_nvfp4_kernel,
+    warmup_inputs=_scatter_warmup_inputs,
+)
+def scatter_nvfp4_rows(
+    x: torch.Tensor,
+    starts: torch.Tensor,
+    ids: torch.Tensor,
+    ranks: torch.Tensor,
+    weights: torch.Tensor,
+    src2dst: torch.Tensor,
+    gammas: torch.Tensor,
+    routed: torch.Tensor,
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    row_scales: torch.Tensor | None,
+    weight_amax: torch.Tensor | None,
+    weight_denominator: torch.Tensor | None,
+    num_local: int,
+    topk: int,
+    tile: int,
+) -> DispatchSpec:
+    pointers = (x, starts, ids, ranks, weights, src2dst, gammas, routed)
+    pointers += (values, scales, row_scales, weight_amax, weight_denominator)
+    args = _scatter_args(pointers, x.shape[1], num_local, topk, tile)
+    return (x.shape[0],), dict(args, num_warps=1)
+
+
 def route(
     x: torch.Tensor,
     gate_weight: torch.Tensor,
@@ -1097,29 +1241,10 @@ def route(
         topk,
         plan,
     )
+    scatter = scatter_rows
     if nvfp4 and tokens >= NVFP4_SCATTER_MIN_TOKENS:
-        _scatter_nvfp4_kernel[(tokens,)](
-            x,
-            starts,
-            ids,
-            ranks,
-            weights,
-            src2dst,
-            gammas,
-            routed,
-            *quantized,
-            weight_amax,
-            weight_denominator,
-            H=hidden,
-            TOPK=topk,
-            LOCAL_POW2=local_pow2,
-            TILE=plan.tile,
-            num_warps=1,
-            enable_fp_fusion=False,
-            launch_pdl=True,
-        )
-        return outputs, quantized
-    _scatter_kernel[(tokens,)](
+        scatter = scatter_nvfp4_rows
+    scatter(
         x,
         starts,
         ids,
@@ -1131,18 +1256,9 @@ def route(
         *quantized,
         weight_amax,
         weight_denominator,
-        H=hidden,
-        TOPK=topk,
-        LOCAL_POW2=local_pow2,
-        TILE=plan.tile,
-        NVFP4=nvfp4,
-        HEAD=head,
-        TAIL=tail,
-        BROADCAST=tokens < (4096 if nvfp4 else 512),
-        LAUNCH_DEPENDENTS=tokens <= LAUNCH_DEPENDENTS_MAX_TOKENS,
-        num_warps=2,
-        enable_fp_fusion=False,
-        launch_pdl=True,
+        num_local,
+        topk,
+        plan.tile,
     )
     return outputs, quantized
 

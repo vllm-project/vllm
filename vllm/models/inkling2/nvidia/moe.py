@@ -28,7 +28,15 @@ from vllm.platforms import current_platform
 from .ops import use_sm100_kernels
 from .ops.activation import situ_quantize, swiglu_quantize
 from .ops.block_scales import shuffle_rows, swizzle_block_scales
-from .ops.moe import NUM_COUNTERS, combine, combine_push, route, route_tokens
+from .ops.moe import (
+    NUM_COUNTERS,
+    combine,
+    combine_push,
+    route,
+    route_tokens,
+    scatter_nvfp4_rows,
+    scatter_rows,
+)
 from .ops.moe_humming import HummingNVFP4Experts
 from .ops.moe_sm90 import HummingExperts, select_experts
 from .ops.moe_sm120 import bmm as bmm_sm120
@@ -180,6 +188,10 @@ class Inkling2Experts(nn.Module):
             )
             route_tokens.register_warmup(
                 num_experts=config.n_routed_experts, hidden=hidden, **plan_args
+            )
+            scatter_rows.register_warmup(hidden=hidden, single_warp=False, **plan_args)
+            scatter_nvfp4_rows.register_warmup(
+                hidden=hidden, single_warp=True, **plan_args
             )
             situ_quantize.register_warmup(
                 gate_cap=self.gate_cap, up_cap=self.up_cap, **plan_args
