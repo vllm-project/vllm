@@ -68,6 +68,9 @@ pub struct RenderConfig {
     /// Dtype multimodal tensors are produced in; must match the engine's.
     /// `None` follows the model config, like vLLM's `--dtype auto`.
     pub dtype: Option<ModelDtype>,
+    /// Whether image and video pixels are sent as raw `uint8` for the engine
+    /// to normalize on device; must match the engine's.
+    pub mm_device_do_normalize: bool,
     /// Maximum multimodal items per prompt for each modality.
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
@@ -251,6 +254,12 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     let max_model_len = config.max_model_len.unwrap_or(u32::MAX);
     let text = TextRequestProcessor::new(loaded.text_backend, max_model_len)
         .with_max_logprobs(config.max_logprobs);
+    if config.mm_device_do_normalize
+        && let Some(info) = loaded.chat_backend.multimodal_model_info()
+    {
+        info.validate_mm_device_do_normalize()?;
+        info.set_device_do_normalize(true);
+    }
     let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype, config.max_model_len)
         .with_tool_strict_level(config.tool_strict_level)
         .with_reasoning_effort_map(
@@ -374,6 +383,7 @@ mod tests {
             lora_modules: Vec::new(),
             language_model_only: false,
             dtype: None,
+            mm_device_do_normalize: false,
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
