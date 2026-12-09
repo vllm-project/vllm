@@ -292,6 +292,7 @@ mod tests {
                 &std::collections::HashMap::new(),
                 &Default::default(),
                 &crate::multimodal::models::test_helpers::builtin(),
+                &Default::default(),
             )
         };
 

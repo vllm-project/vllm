@@ -13,6 +13,7 @@ use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vllm_chat::multimodal::providers::ProviderSelection;
 use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
 use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
@@ -442,6 +443,8 @@ pub struct ServerConfig {
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
+    /// The multimodal processor the model uses.
+    pub mm_processor_provider: ProviderSelection,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the
