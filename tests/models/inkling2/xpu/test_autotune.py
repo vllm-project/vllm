@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Autotuning of the Inkling2 XPU kernels.
 
-Run without `VLLM_TRITON_FORCE_FIRST_CONFIG`: each tuned launch times its
-configs on a fresh key (no pick from memory or disk) and its pick passes the
-launch's reference test. The other files of this package can run with
-`VLLM_TRITON_FORCE_FIRST_CONFIG=1` (the fixed launch configs, no timing).
+Marked `autotuned` (see `tests/models/inkling2/conftest.py`): each tuned
+launch times its configs on a fresh key (no pick from memory or disk) and
+its pick passes the launch's reference test. The other tests run the first
+config of every tuned launch.
 """
 
 from collections.abc import Callable
@@ -23,12 +23,6 @@ from vllm.models.inkling2.xpu.ops import moe as moe_ops
 from vllm.models.inkling2.xpu.ops import nvfp4_moe
 from vllm.models.inkling2.xpu.ops import rel_attention as rel_ops
 from vllm.models.inkling2.xpu.ops import sconv as sconv_ops
-from vllm.triton_utils import force_first_config
-
-requires_tuning = pytest.mark.skipif(
-    force_first_config.is_installed(),
-    reason="VLLM_TRITON_FORCE_FIRST_CONFIG=1 replaces the autotuner",
-)
 
 
 def _nvfp4_tuner(split: bool):
@@ -100,7 +94,7 @@ TUNED_LAUNCHES: dict[str, tuple[Callable[[], Any], Callable[[], None]]] = {
 }
 
 
-@requires_tuning
+@pytest.mark.autotuned
 @pytest.mark.parametrize("launch", list(TUNED_LAUNCHES))
 def test_tuned_launch_times_configs_and_matches_reference(
     monkeypatch, tmp_path, launch

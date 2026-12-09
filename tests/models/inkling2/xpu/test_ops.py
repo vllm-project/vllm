@@ -13,7 +13,6 @@ from tests.models.inkling2.xpu.utils import (
     chunked_steps,
     conv_cache_and_table,
     pad_rows,
-    requires_first_config,
 )
 from vllm.models.inkling2.xpu import conv_state
 from vllm.models.inkling2.xpu.ops import linear as linear_ops
@@ -283,7 +282,6 @@ def _run_short_conv(steps, fused_residual, pad, seed=0, td_inputs=None):
     return outs_cat, (xs, adds, ress, weight), cache
 
 
-@requires_first_config
 @pytest.mark.parametrize("fused_residual", [False, True])
 def test_short_conv_descriptor_path_matches_pointer_path(kernel_env, fused_residual):
     """The tensor-descriptor row tiles of `short_conv` give the pointer

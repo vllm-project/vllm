@@ -14,7 +14,6 @@ from tests.models.inkling2.xpu.utils import (
     REL_EXTENT,
     device_graph,
     ref_attention,
-    requires_first_config,
     shear_rel_logits,
 )
 from vllm.models.inkling2.xpu.ops import attention as attention_ops
@@ -121,7 +120,6 @@ def test_rel_attention_matches_reference(
     torch.testing.assert_close(lse.t(), ref_lse, atol=1e-4, rtol=1e-5)
 
 
-@requires_first_config
 @pytest.mark.parametrize(
     "heads,query_len,splits,page",
     [(24, 300, 1, 64), (48, 300, 1, 64), (24, 300, 1, 128), (24, 1, 1, 128)]
@@ -605,7 +603,6 @@ def test_block_attention_anchored_window(page, is_local, num_splits):
     assert (out[len(context_lens) * block :] == 0).all()
 
 
-@requires_first_config
 @pytest.mark.parametrize("is_local", [True, False])
 @pytest.mark.parametrize("num_splits", [1, 3])
 @torch.inference_mode()

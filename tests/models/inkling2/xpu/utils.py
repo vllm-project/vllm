@@ -1,28 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Torch references, launch gates and tiny configs of the Inkling2 XPU-only
+"""Torch references and tiny configs of the Inkling2 XPU-only
 tests; the shared suites in `tests/models/inkling2/` run on XPU too."""
 
 import json
 from collections.abc import Iterator
 from typing import Any
 
-import pytest
 import torch
-
-from vllm.triton_utils import force_first_config
 
 DEVICE = "xpu"
 HEAD_DIM = 128
 REL_EXTENT = 1024
-
-# The descriptor and pointer paths of a tuned launch run the same tile only
-# when the tuned launches take their first config; tuning may pick a
-# different tile for each path.
-requires_first_config = pytest.mark.skipif(
-    not force_first_config.is_installed(),
-    reason="compares two paths at one tile: needs VLLM_TRITON_FORCE_FIRST_CONFIG=1",
-)
 
 
 def device_graph():

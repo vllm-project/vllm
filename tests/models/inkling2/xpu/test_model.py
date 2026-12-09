@@ -455,6 +455,7 @@ def _chunked_mixed_prompt_logprobs(vllm_runner, model, looped, enforce_eager):
     return logprobs
 
 
+@pytest.mark.autotuned
 @pytest.mark.parametrize(
     "config", [TINY_CONFIG, TINY_LOOP_CONFIG], ids=["text", "loop"]
 )

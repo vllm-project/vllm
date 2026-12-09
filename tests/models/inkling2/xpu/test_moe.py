@@ -13,7 +13,6 @@ from tests.models.inkling2.xpu.utils import (
     DEVICE,
     dequant_mxfp8,
     dequant_nvfp4,
-    requires_first_config,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
@@ -314,7 +313,6 @@ def test_nvfp4_kernel_every_tile(kernel_env, split):
         _check_nvfp4_rows(out, a, *weights, ids, TOPK, split)
 
 
-@requires_first_config
 @pytest.mark.parametrize("split", [True, False])
 @pytest.mark.parametrize("n,k,block_m,block_k,a_div", NVFP4_GEMMS[::2])
 def test_nvfp4_descriptor_path_matches_pointer_path_bitwise(

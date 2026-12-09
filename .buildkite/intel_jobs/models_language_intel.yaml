@@ -41,17 +41,7 @@ steps:
   - requirements/xpu.txt
   - tests/models/inkling2/
   commands:
-    # The tensor-descriptor tests compare two paths at one tile (first
-    # config); the tuned launches and graph replay need the tuner.
-    - >-
-      VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s
-      tests/models/inkling2
-      --ignore=tests/models/inkling2/xpu/test_autotune.py
-      --deselect=tests/models/inkling2/xpu/test_model.py::test_graphs_match_eager
-    - >-
-      VLLM_TRITON_FORCE_FIRST_CONFIG=0 pytest -v -s
-      tests/models/inkling2/xpu/test_autotune.py
-      tests/models/inkling2/xpu/test_model.py::test_graphs_match_eager
+    - pytest -v -s tests/models/inkling2
 
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid
