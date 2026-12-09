@@ -85,6 +85,31 @@ def parse_disabled_builtin_endpoint_plugins(
     return normalized
 
 
+def filter_and_validate_endpoint_plugin(
+    plugin: "EndpointPlugin",
+    name: str,
+    supported_tasks: tuple["SupportedTask", ...] | None,
+    *,
+    kind: str = "endpoint plugin",
+) -> bool:
+    """Gate an endpoint plugin by `required_tasks` and validate its hooks."""
+    required_tasks = plugin.required_tasks
+    if required_tasks is not None and (
+        supported_tasks is None or not set(required_tasks) & set(supported_tasks)
+    ):
+        logger.info(
+            "Skipping %s %s: requires one of tasks %s, server supports %s",
+            kind,
+            name,
+            required_tasks,
+            supported_tasks,
+        )
+        return False
+
+    validate_endpoint_plugin_hooks(plugin)
+    return True
+
+
 def load_builtin_endpoint_plugins(
     supported_tasks: tuple["SupportedTask", ...] | None = None,
     disabled_plugins: Iterable[str] | None = None,
@@ -111,20 +136,10 @@ def load_builtin_endpoint_plugins(
         factory = getattr(module, attr_name)
         plugin = factory()
 
-        required_tasks = plugin.required_tasks
-        if required_tasks is not None and (
-            supported_tasks is None or not set(required_tasks) & set(supported_tasks)
+        if not filter_and_validate_endpoint_plugin(
+            plugin, name, supported_tasks, kind="built-in endpoint plugin"
         ):
-            logger.info(
-                "Skipping built-in endpoint plugin %s: requires one of tasks %s, "
-                "server supports %s",
-                name,
-                required_tasks,
-                supported_tasks,
-            )
             continue
-
-        validate_endpoint_plugin_hooks(plugin)
         plugins.append(plugin)
 
     return plugins
