@@ -48,6 +48,28 @@ def test_activation_scores_slice_by_logits_row():
     assert scores.slice_request(1, 2) is None
 
 
+@pytest.mark.parametrize(
+    ("num_rows", "cu_num_logits", "req_idx"),
+    [
+        # The offsets promise a row that the scores array does not hold.
+        (0, [0, 1], 0),
+        (1, [0, 1, 2], 1),
+        # Offsets outside the array.
+        (2, [-1, 1], 0),
+        # A request the offsets do not cover.
+        (1, [0, 1], 1),
+    ],
+    ids=["no_rows", "truncated", "negative_offset", "missing_offsets"],
+)
+def test_activation_scores_reject_rows_the_step_lacks(num_rows, cu_num_logits, req_idx):
+    """The rows returned must exist, not just be promised by the offsets."""
+    scores = ActivationScores(
+        scores=np.zeros((num_rows, 2), dtype=np.float32),
+        cu_num_logits=np.array(cu_num_logits),
+    )
+    assert scores.slice_request(req_idx, 1) is None
+
+
 def test_runner_scores_logits_rows_of_opted_in_batches(tmp_path):
     """The runner hook scores each logits row, with offsets matching the
     batch, only on steps where a request in the batch opted in."""
