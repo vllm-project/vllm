@@ -73,7 +73,7 @@ class KVConnector:
         self,
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None" = None,
-        attn_metadata: dict[str, Any] | list[Any] | None = None,
+        attn_metadata: dict[str, Any] | None = None,
     ) -> None:
         pass
 
@@ -178,7 +178,7 @@ class ActiveKVConnector(KVConnector):
         self,
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None" = None,
-        attn_metadata: dict[str, Any] | list[Any] | None = None,
+        attn_metadata: dict[str, Any] | None = None,
     ) -> None:
         if self._disabled:
             return
@@ -206,7 +206,7 @@ class ActiveKVConnector(KVConnector):
     def _build_load_kwargs(
         scheduler_output: "SchedulerOutput",
         input_batch: "InputBatch | None",
-        attn_metadata: dict[str, Any] | list[Any] | None,
+        attn_metadata: dict[str, Any] | None,
     ) -> dict[str, Any]:
         """Keyword args for the connector's start_load_kv()."""
         if input_batch is None:

@@ -186,8 +186,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
 ):
     """Graph replay must restore host-mirror state cleared at step start.
 
-    A DBO step hands over one metadata per microbatch and must give the same
-    whole-step view.
+    A DBO step has no step-wide metadata and must give the same whole-step view.
     """
     runtime = SimpleNamespace(
         is_group_leader=True,
@@ -196,6 +195,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
     )
     handle = HiSparseCacheHandle(runtime)
     handle.mirror_slot_mapping = torch.tensor([4, 5])
+    handle.view = SimpleNamespace(cache=torch.empty(0))
     worker = object.__new__(HiSparseConnectorWorker)
     worker.cache_handles = [handle]
     worker._group_leaders = (("layer", handle),)
@@ -220,28 +220,20 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
         "_get_connector_metadata",
         MagicMock(return_value=HiSparseConnectorMetadata(None, (), (), {}, True, {})),
     )
-    req_id_per_token = torch.tensor([0, 1], dtype=torch.int32)
-
-    def metadata(num_tokens: int, num_reqs: int, max_query_len: int = 1):
-        return SimpleNamespace(
-            num_actual_tokens=num_tokens,
-            num_decode_tokens=num_tokens,
-            num_reqs=num_reqs,
-            max_query_len=max_query_len,
-            req_id_per_token=req_id_per_token[:num_tokens],
-        )
-
-    attn_metadata: dict | list = {"layer": metadata(2, 2)}
-    if microbatched:
-        # The second microbatch lies in the DP padding of a FULL graph: its
-        # request slice is clamped onto the last real request.
-        attn_metadata = [{"layer": metadata(1, 1)}, {"layer": metadata(1, 2, 0)}]
+    attn_metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        num_reqs=2,
+        max_query_len=1,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
+    )
 
     connector.start_load_kv(
         SimpleNamespace(),
         request_state_indices=None,
-        request_ids=[],
-        attn_metadata=attn_metadata,
+        request_ids=["a", "b"],
+        num_tokens=2,
+        attn_metadata=None if microbatched else {"layer": attn_metadata},
     )
 
     worker._enqueue_host_mirror()

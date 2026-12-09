@@ -157,27 +157,22 @@ def _select_written_row_mirrors(
     )
 
 
-def _merge_ubatch_metadata(parts: list[Any]) -> SimpleNamespace:
-    """One layer's metadata for a whole step, from its DBO microbatches.
+def _microbatched_step_metadata(
+    num_tokens: int, num_reqs: int, device: torch.device
+) -> SimpleNamespace:
+    """The whole-step view of a DBO step, which has no step-wide metadata.
 
-    Only uniform decode steps are microbatched, so every request of the step
-    holds the same number of rows. The microbatches' request counts cannot be
-    summed: one that falls inside the DP padding is clamped onto real requests.
+    HiSparse microbatches only uniform decode steps, so every request holds the
+    same number of rows.
     """
-    num_tokens = sum(part.num_actual_tokens for part in parts)
-    query_len = max(part.max_query_len for part in parts)
-    req_ids = parts[0].req_id_per_token
-    req_id_per_token = torch.arange(
-        num_tokens, dtype=req_ids.dtype, device=req_ids.device
-    )
-    if query_len > 1:
-        req_id_per_token //= query_len
+    query_len, remainder = divmod(num_tokens, num_reqs)
+    assert remainder == 0, "HiSparse microbatches only uniform decode steps."
     return SimpleNamespace(
         num_actual_tokens=num_tokens,
-        num_decode_tokens=sum(part.num_decode_tokens for part in parts),
+        num_decode_tokens=num_tokens,
         max_query_len=query_len,
-        num_reqs=num_tokens // max(query_len, 1),
-        req_id_per_token=req_id_per_token,
+        num_reqs=num_reqs,
+        req_id_per_token=torch.arange(num_tokens, device=device) // query_len,
     )
 
 
@@ -497,22 +492,18 @@ class HiSparseConnectorWorker:
             handle.clear_forward_state()
 
     def prepare_forward(
-        self, attn_metadata: Mapping[str, Any] | list[Mapping[str, Any]] | None
+        self, attn_metadata: Mapping[str, Any] | None, num_tokens: int, num_reqs: int
     ) -> None:
         if attn_metadata is None:
-            return
-        merged: dict[int, Any] = {}
+            # Only a microbatched step runs a forward without step-wide
+            # metadata; each microbatch prepares its own during the forward.
+            if num_tokens == 0:
+                return
+            device = self.cache_handles[0].view.cache.device
+            step = _microbatched_step_metadata(num_tokens, num_reqs, device)
+            attn_metadata = {name: step for name, _ in self._group_leaders}
         for layer_name, handle in self._group_leaders:
-            if isinstance(attn_metadata, list):
-                # A microbatched step: mirroring needs the whole step's view.
-                parts = [ubatch.get(layer_name) for ubatch in attn_metadata]
-                if None in parts:
-                    continue
-                metadata = merged.get(id(parts[0]))
-                if metadata is None:
-                    metadata = merged[id(parts[0])] = _merge_ubatch_metadata(parts)
-            else:
-                metadata = attn_metadata.get(layer_name)
+            metadata = attn_metadata.get(layer_name)
             if metadata is not None:
                 handle.prepare_group_for_batch(metadata)
 
