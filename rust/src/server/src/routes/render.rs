@@ -10,6 +10,7 @@ use axum::Router;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::from_fn;
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::Value;
@@ -42,6 +43,7 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
+        .route("/metrics", get(super::metrics::scrape))
         .route("/v1/models", get(list_models))
         .route(
             "/v1/chat/completions/render",
@@ -58,6 +60,7 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         )
         .with_state(state)
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
+        .layer(from_fn(crate::middleware::track_http_metrics))
 }
 
 async fn health() -> StatusCode {
