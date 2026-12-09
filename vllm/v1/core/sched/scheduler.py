@@ -584,12 +584,17 @@ class Scheduler(SchedulerInterface):
         # all be rejected, so count only the output tokens the request is sure
         # to have once this step finishes: the verified ones, plus one from each
         # step that samples. This step samples one.
-        min_num_output_tokens = request.num_output_tokens + 1
-        if request.num_output_placeholders > 0:
-            # Async scheduling: steps that sample are still in flight.
-            min_num_output_tokens += self._min_in_flight_output_tokens(request)
+        min_num_output_tokens = self._min_num_output_tokens(request) + 1
         # Reaching max_tokens finishes the request, so no step verifies the drafts.
         return min_num_output_tokens >= request.max_tokens
+
+    def _min_num_output_tokens(self, request: Request) -> int:
+        """Min output tokens confirmed or guaranteed by in-flight steps."""
+        min_output = request.num_output_tokens
+        if request.num_output_placeholders > 0:
+            # Async scheduling: steps that sample are still in flight.
+            min_output += self._min_in_flight_output_tokens(request)
+        return min_output
 
     def _min_in_flight_output_tokens(self, request: Request) -> int:
         """Min output tokens added by in-flight steps, even if all drafts are
@@ -2152,6 +2157,10 @@ class Scheduler(SchedulerInterface):
         new_block_ids: list[tuple[list[int], ...] | None] = []
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
+        spec = self.vllm_config.speculative_config
+        min_num_output_tokens: list[int] | None = (
+            [] if spec is not None and spec.enable_adaptive_verification else None
+        )
 
         for req in running_reqs:
             req_id = req.request_id
@@ -2180,6 +2189,8 @@ class Scheduler(SchedulerInterface):
             num_output_tokens.append(
                 req.num_output_tokens + req.num_output_placeholders
             )
+            if min_num_output_tokens is not None:
+                min_num_output_tokens.append(self._min_num_output_tokens(req))
             if iteration_details is not None and not is_prefill:
                 # Count decode requests here; all other scheduled reqs are prefills
                 iteration_details.num_decode_requests += 1
@@ -2191,6 +2202,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            min_num_output_tokens=min_num_output_tokens,
         )
 
     def _reject_on_encoder_cache_embed_mismatch(
