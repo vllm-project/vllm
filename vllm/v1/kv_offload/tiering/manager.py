@@ -1132,9 +1132,14 @@ class TieringOffloadingManager(OffloadingManager):
         Returns:
             True if promotion was scheduled or already in flight.
             False if the request's promotion demand this step exceeds primary
-            tier availability or if promotion already failed for the request.
+            tier availability, if promotion already failed for the request,
+            or if primary still holds an invalidated chunk of the key.
 
         """
+        # An invalidated chunk stays in primary until its transfers finish and drops
+        # what is written into it, so promoting the key, even in flight, cannot hit.
+        if self.primary_tier.is_invalidated(key):
+            return False
         if key in self._inflight_promotion_keys:
             return True
 
@@ -1179,12 +1184,18 @@ class TieringOffloadingManager(OffloadingManager):
     def _plan_has_pending_key(self, state: RequestState) -> bool:
         """Whether a committed key has not landed yet.
 
-        Every readable plan key is pinned: the commit pins what is readable,
-        and each landing pins the key for every plan holding it. So a plan
-        with fewer pins than keys still waits on one (or one is gone, which the
-        next commit refuses).
+        A plan whose keys are all pinned waits on nothing. Otherwise an
+        unpinned key may be in flight, or resident or gone once the plan's
+        pins were released, so check where each one is.
         """
-        return len(state.plan_sources) > len(state.commit_pins)
+        if len(state.plan_sources) == len(state.commit_pins):
+            return False
+        return any(
+            self._locate(key, state.req_context, promote=False)[0]
+            is LookupResult.HIT_PENDING
+            for key in state.plan_sources
+            if key not in state.commit_pins
+        )
 
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
@@ -1285,12 +1296,13 @@ class TieringOffloadingManager(OffloadingManager):
             LoadStoreSpec for reading from primary tier.
 
         """
+        spec = self.primary_tier.prepare_load(keys, req_context)
         state = self._req_state.get(req_context.req_id)
         if state is not None:
-            # The load pins its own chunks below; the plan's pins can go.
+            # The load now pins its own chunks; the plan's pins can go.
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
-        return self.primary_tier.prepare_load(keys, req_context)
+        return spec
 
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
         """Mark chunks as done loading from primary tier to GPU.
@@ -1466,7 +1478,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         # Step 1: Complete store in primary tier (makes chunks loadable)
-        self.primary_tier.complete_store(
+        dropped_keys = self.primary_tier.complete_store(
             keys, req_context, trigger=trigger, success=success
         )
         if success:
@@ -1474,7 +1486,11 @@ class TieringOffloadingManager(OffloadingManager):
 
         req_id = req_context.req_id
         state = self._req_state[req_id]
-        if success:
+        if success and dropped_keys:
+            # Invalidated keys were dropped instead of stored.
+            dropped = set(dropped_keys)
+            keys = [key for key in keys if key not in dropped]
+        if success and keys:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
             for tier_idx, tier in enumerate(self.secondary_tiers):
@@ -1738,8 +1754,9 @@ class TieringOffloadingManager(OffloadingManager):
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.
 
-        Work a live tier-poll thread finishes on its own is excluded, so an
-        engine that only serves peers can go idle.
+        Work a live tier-poll thread finishes on its own, other than
+        promotions, is excluded, so an engine that only serves peers can go
+        idle.
         """
         if self._polled_tiers:
             # Without a live thread, or with another tier a peer lookup can
@@ -1747,7 +1764,10 @@ class TieringOffloadingManager(OffloadingManager):
             thread = self._tier_poll_thread
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
-            return any(state.pending_cascade_keys for state in self._req_state.values())
+            # Promotions emit stored events; see StepResult.pending.
+            return any(
+                state.pending_cascade_keys for state in self._req_state.values()
+            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
         return (
             bool(self._jobs)
             or bool(self._deferred_releases)
