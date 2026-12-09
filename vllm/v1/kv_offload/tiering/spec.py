@@ -71,7 +71,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec, _shared_region_barrier
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     SecondaryTierManager,
@@ -403,9 +403,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             if merged or "backpressure" in tier_cfg:
                 tier_cfg["backpressure"] = merged
 
-        # Scheduler-side mmap (rank=None); kept for cleanup
-        self._scheduler_mmap: SharedOffloadRegion | None = None
-
         # Set by create_worker when canonical_layout is enabled: True when
         # every layer's canonical bytes are parallelism-agnostic (portable),
         # False when some layers use the opaque fallback (exact-topology only)
@@ -438,24 +435,22 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             primary_tier: CPUPrimaryTierOffloadingManager | None = None
             secondary_tiers = []
             try:
-                # Create scheduler-side SharedOffloadRegion (rank=None) so the
-                # primary tier can eagerly create a memoryview over _base.
-                scheduler_mmap = SharedOffloadRegion(
-                    engine_id=self._engine_id,
-                    num_chunks=self.num_chunks,
-                    rank=None,
-                    kv_bytes_per_chunk=self.kv_bytes_per_chunk,
-                    cpu_page_size=self.cpu_page_size_per_worker,
-                    barrier=(
-                        _shared_region_barrier
-                        if self.config.parallel.per_rank_engine
-                        else None
-                    ),
-                    unlink_owner=True,
-                    num_segments=REGION_SEGMENTS,
-                    populate=False,
-                )
-                self._scheduler_mmap = scheduler_mmap
+                if self._scheduler_maps_region:
+                    scheduler_mmap = SharedOffloadRegion(
+                        engine_id=self._engine_id,
+                        num_chunks=self.num_chunks,
+                        rank=None,
+                        kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+                        cpu_page_size=self.cpu_page_size_per_worker,
+                        barrier=(
+                            self._shared_region_barrier
+                            if self.config.parallel.per_rank_engine
+                            else None
+                        ),
+                        unlink_owner=True,
+                        num_segments=REGION_SEGMENTS,
+                        populate=False,
+                    )
 
                 # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
@@ -514,7 +509,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                             "Failed to abort scheduler mmap during "
                             "initialization cleanup"
                         )
-                self._scheduler_mmap = None
                 raise
 
             logger.info(
@@ -599,23 +593,25 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         if self.secondary_tier_configs and self.config.parallel.world_size > 1:
             _reject_workers_across_nodes()
-        rank = 0 if self.replicated_layout else self.worker_rank
-        worker_mmap: SharedOffloadRegion | None = None
-        world_size = self.config.parallel.world_size
+        worker_index = self.config.parallel.rank
+        engine_rank = worker_index % self._workers_per_engine
+        rank = (
+            0
+            if self.replicated_layout
+            else engine_rank // self.config.canonical_kv_replicas
+        )
+        worker_mmap = SharedOffloadRegion(
+            engine_id=self._engine_id,
+            num_chunks=self.num_chunks,
+            rank=rank,
+            kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+            cpu_page_size=self.cpu_page_size_per_worker,
+            barrier=self._shared_region_barrier,
+            unlink_owner=not self._scheduler_maps_region and self.worker_rank == 0,
+            num_segments=REGION_SEGMENTS,
+            populate_shard=self._replicated_prefault_shard,
+        )
         try:
-            worker_mmap = SharedOffloadRegion(
-                engine_id=self._engine_id,
-                num_chunks=self.num_chunks,
-                rank=rank,
-                kv_bytes_per_chunk=self.kv_bytes_per_chunk,
-                cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_shared_region_barrier,
-                unlink_owner=self._worker_owns_region(),
-                num_segments=REGION_SEGMENTS,
-                populate_shard=(
-                    (self.worker_rank, world_size) if self.replicated_layout else None
-                ),
-            )
             if self.config.canonical_layout:
                 self._validate_canonical_refs(kv_caches)
             return CPUOffloadingWorker(
@@ -626,16 +622,13 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 canonical_layout=self.config.canonical_layout,
             )
         except Exception:
-            if worker_mmap is not None:
-                worker_mmap.abort_startup_cleanup()
+            worker_mmap.abort_startup_cleanup()
             raise
 
-    def _worker_owns_region(self) -> bool:
-        parallel = self.config.parallel
-        if parallel.per_rank_engine or self.secondary_tier_configs:
-            return False
-        # The first worker on each headless MP node unlinks after the barrier.
-        return parallel.rank > 0 and parallel.rank % parallel.local_world_size == 0
+    @property
+    def _scheduler_maps_region(self) -> bool:
+        # Secondary tiers access KV bytes here. Per-rank schedulers rendezvous here.
+        return bool(self.secondary_tier_configs) or self.config.parallel.per_rank_engine
 
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
         """Require a mapping on every ref and record layer portability.

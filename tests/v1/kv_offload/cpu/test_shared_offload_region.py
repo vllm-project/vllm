@@ -51,6 +51,7 @@ def _make_region(
     barrier=None,
     unlink_owner: bool | None = None,
     populate_shard: tuple[int, int] | None = None,
+    num_segments: int = 1,
     populate: bool = True,
     mmap_path: str | None = None,
 ) -> SharedOffloadRegion:
@@ -66,6 +67,7 @@ def _make_region(
         barrier=barrier,
         unlink_owner=unlink_owner,
         populate_shard=populate_shard,
+        num_segments=num_segments,
         populate=populate,
         mmap_path=mmap_path,
     )
@@ -595,6 +597,27 @@ def test_mmap_path_places_every_segment_file(iid, region_dir, monkeypatch):
     assert not any(os.path.exists(p) for p, _, _ in segments)
 
 
+@pytest.mark.parametrize(
+    "custom_path", [False, True], ids=["engine-path", "custom-path"]
+)
+def test_restart_with_orphaned_segment(iid, tmp_path, monkeypatch, custom_path):
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = str(tmp_path / "caller.mmap") if custom_path else None
+    with _region(iid, mmap_path=path, num_segments=2, unlink_owner=False) as old:
+        old.mmap_obj[-1] = 42
+        os.unlink(old.mmap_path)  # Interrupted cleanup left the suffix linked.
+        if custom_path:
+            with pytest.raises(FileExistsError):
+                _make_region(iid, mmap_path=path, num_segments=2)
+            assert (tmp_path / "caller.mmap.1").read_bytes()[-1] == 42
+        else:
+            with _region(iid, num_segments=2) as fresh:
+                assert fresh.mmap_obj[-1] == 0
+                fresh.mmap_obj[-1] = 7
+            assert old.mmap_obj[-1] == 42
+
+
 @pytest.mark.parametrize("relative", [False, True])
 def test_mmap_path_checks_free_space_where_the_region_lives(
     iid, region_dir, monkeypatch, relative
@@ -992,40 +1015,26 @@ def test_single_chunk_segments_preserve_shared_canonical_views(
 # ---------------------------------------------------------------------------
 
 
-def test_multi_worker_race_constructs_one_shared_region(iid):
-    """Concurrent initialization must construct one usable shared region."""
+def test_multi_worker_race_shared_memory_visible(iid):
+    """After a concurrent construction race, MAP_SHARED is intact across all workers."""
     num_workers = 8
     regions, errors = _race_construct(iid, num_workers=num_workers)
     try:
         assert not errors, f"Workers raised: {errors}"
         assert len(regions) == num_workers, "Some workers failed to construct"
 
-        for r in regions:
-            assert r.mmap_obj is not None
-            assert not r.mmap_obj.closed
-            assert r.total_size_bytes == 4 * num_workers * PAGE_SIZE
-    finally:
-        for r in regions:
-            r.cleanup()
-        _cleanup_file(regions[0].mmap_path)
-
-
-def test_multi_worker_race_shared_memory_visible(iid):
-    """After a concurrent construction race, MAP_SHARED is intact across all workers."""
-    num_workers = 4
-    regions, errors = _race_construct(iid, num_workers=num_workers)
-    assert not errors
-    try:
         writer_mmap = regions[0].mmap_obj
         assert writer_mmap is not None
-        writer_mmap[0:1] = b"\xab"
-        for r in regions[1:]:
+        writer_mmap[0] = 0xAB
+        for r in regions:
+            assert r.total_size_bytes == 4 * num_workers * PAGE_SIZE
             assert r.mmap_obj is not None
-            assert memoryview(r.mmap_obj)[0:1] == b"\xab"
+            assert r.mmap_obj[0] == 0xAB
     finally:
         for r in regions:
             r.cleanup()
-        _cleanup_file(regions[0].mmap_path)
+        if regions:
+            _cleanup_file(regions[0].mmap_path)
 
 
 def test_multiprocess_race_construct_and_write(iid):
@@ -1095,8 +1104,9 @@ def test_multiprocess_race_construct_and_write(iid):
 
 def test_cleanup_creator_all_effects(iid):
     """cleanup() on the creator closes mmap, closes fd, and removes the file."""
-    r = _make_region(iid)
+    r = _make_region(iid, unlink_owner=False)
     path = r.mmap_path
+    assert os.path.exists(path)
     # captured before cleanup(), which clears both attributes on the region
     fd = r.fd
     mmap_obj = r.mmap_obj
@@ -1133,23 +1143,8 @@ def test_cleanup_non_creator_all_effects(iid):
         _cleanup_file(path)
 
 
-def test_joiner_owner_unlinks_without_barrier(iid):
-    """An owner without a barrier unlinks after mapping the shared file."""
-    initializer = _make_region(iid, unlink_owner=False)
-    owner = _make_region(iid, unlink_owner=True)
-    path = initializer.mmap_path
-    try:
-        initializer.cleanup()
-        assert not os.path.exists(path)
-        owner.cleanup()
-    finally:
-        initializer.cleanup()
-        owner.cleanup()
-        _cleanup_file(path)
-
-
 def test_no_barrier_unlink_owner_failure_removes_joined_path(iid, monkeypatch):
-    """A terminal joiner must remove the path when mapping fails."""
+    """A failed non-owner preserves the caller's file for the terminal owner."""
     initializer = _make_region(iid, unlink_owner=False)
     path = initializer.mmap_path
     monkeypatch.setattr(
@@ -1158,6 +1153,10 @@ def test_no_barrier_unlink_owner_failure_removes_joined_path(iid, monkeypatch):
         MagicMock(side_effect=OSError("scheduler mmap failed")),
     )
     try:
+        with pytest.raises(OSError, match="scheduler mmap failed"):
+            _make_region(iid, rank=None, mmap_path=path, unlink_owner=False)
+        assert os.path.exists(path)
+
         with pytest.raises(OSError, match="scheduler mmap failed"):
             _make_region(iid, rank=None, unlink_owner=True)
 
@@ -1257,9 +1256,9 @@ def test_pin_mmap_region_worker_slot_only_registers_own_slots(
         cpu_page_size=PAGE_SIZE + PAGE_SIZE // 2,
         unlink_owner=True,
     )
+    assert region._base is not None
     try:
         gpu_worker.pin_mmap_region(region, worker_slot_only=True)
-        assert region._base is not None
         base = region._base.data_ptr() + PAGE_SIZE
         assert register.call_args_list == [
             call(base + row * 4 * PAGE_SIZE, 2 * PAGE_SIZE) for row in range(3)
@@ -1761,19 +1760,16 @@ def test_barrier_failure_unlinks_local_owner_and_raises(iid, populate_shard):
     assert not os.path.exists(path)
 
 
-def test_ready_joiners_unlink_after_barrier(iid, monkeypatch):
-    """Local rank 0 must unlink a ready stale file without an initializer."""
-    initializer = _make_region(iid, unlink_owner=False)
-    path = initializer.mmap_path
-    initializer.cleanup()
-    assert os.path.exists(path)
+@pytest.mark.parametrize("barrier", [None, lambda: None], ids=["no-barrier", "barrier"])
+def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
+    """The designated owner must unlink even if the creator has already exited."""
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    path = tmp_path / f"vllm_offload_{iid}.mmap"
+    with path.open("xb") as stale:
+        stale.truncate(4 * PAGE_SIZE)
 
-    joiner = _make_region(iid, barrier=lambda: None, unlink_owner=True)
-    try:
-        assert not os.path.exists(path)
-    finally:
-        joiner.cleanup()
-        _cleanup_file(path)
+    with _region(iid, barrier=barrier, unlink_owner=True):
+        assert not path.exists()
 
 
 @pytest.mark.parametrize("replicated", [False, True])

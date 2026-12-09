@@ -226,6 +226,10 @@ class SharedOffloadRegion:
                 # for the file to reach expected size.
                 self.fd = os.open(self.mmap_path, os.O_RDWR)
                 _wait_for_file_size(self.fd, self._segments[0][2])
+                if not mmap_path or unlink_owner:
+                    for path, _, _ in self._segments:
+                        stat = os.stat(path)
+                        self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
                 logger.info("Opened existing mmap file %s", self.mmap_path)
             else:
                 # Creator path. We won O_EXCL, so we own the file: any
@@ -235,6 +239,12 @@ class SharedOffloadRegion:
                 created_path = True
                 stat = os.fstat(self.fd)
                 self._mmap_identities[self.mmap_path] = (stat.st_dev, stat.st_ino)
+                if not mmap_path:
+                    # Reclaim orphaned engine files before checking capacity.
+                    # Unlinking keeps any surviving workers' mappings intact.
+                    for path, _, _ in self._segments[1:]:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
                 if creator_memory_check is not None:
                     creator_memory_check(self.total_size_bytes)
                 region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
@@ -258,10 +268,6 @@ class SharedOffloadRegion:
                     self.mmap_path,
                     self.total_size_bytes / 1e9,
                 )
-
-            for path, _, _ in self._segments:
-                stat = os.stat(path)
-                self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
 
             single = len(self._segments) == 1
             if single:
@@ -324,6 +330,7 @@ class SharedOffloadRegion:
                 self._unlink_for_abort()
             raise
 
+        self._created_for_peers = created_path and not mmap_path and not unlink_owner
         try:
             self._mmap_view = memoryview(self.mmap_obj)
             self._base = torch.frombuffer(self._mmap_view, dtype=torch.int8)
@@ -606,6 +613,8 @@ class SharedOffloadRegion:
 
     def cleanup(self) -> None:
         """Release resources owned by this process during normal shutdown."""
+        if self._created_for_peers and self.fd is not None:
+            self._unlink_for_abort()
         self._cleanup_local_resources()
 
     def abort_startup_cleanup(self) -> None:

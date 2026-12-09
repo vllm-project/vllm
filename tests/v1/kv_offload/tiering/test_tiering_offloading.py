@@ -2334,9 +2334,14 @@ def test_spec_rejects_invalid_access_mode():
         )
 
 
-def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
-    """The scheduler maps the workers' segments without pre-faulting or pinning
-    them, and releasing its mapping leaves the workers' files in place."""
+@pytest.mark.parametrize(
+    "secondary_tiers", [[], [{"type": "example"}]], ids=["primary", "secondary"]
+)
+def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
+    monkeypatch, request, secondary_tiers
+):
+    """A secondary tier can still read the worker's bytes after unlink."""
+    monkeypatch.setattr(TieringOffloadingSpec, "_shared_region_barrier", MagicMock())
     page = region_module.mmap.PAGESIZE
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", page)
     populated: list[int] = []
@@ -2353,26 +2358,30 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
         engine_id=f"test-tiering-{uuid.uuid4()}",
         cpu_bytes_to_use=8 * 2 * page,
         worker_kv_bytes_per_block=page,
-        world_size=2,
+        extra_config={"secondary_tiers": secondary_tiers},
     )
     worker = cast(
         region_module.SharedOffloadRegion,
         TieringOffloadingSpec(config).create_worker(MagicMock()),
     )
-    spec = TieringOffloadingSpec(config)
-    try:
-        worker_populated = len(populated)
-        manager = spec.get_manager()
-        scheduler = spec._scheduler_mmap
-        assert scheduler is not None
-        assert worker_populated > 0 and len(populated) == worker_populated
-        assert len(scheduler._segments) > 1
-        assert scheduler._segments == worker._segments
-        assert not scheduler.is_pinned
-        manager.shutdown()
-        assert all(os.path.exists(path) for path, _, _ in worker._segments)
-    finally:
-        worker.cleanup()
+    request.addfinalizer(worker.abort_startup_cleanup)
+    paths = [path for path, _, _ in worker._segments]
+    assert len(paths) > 1
+    assert all(os.path.exists(path) == bool(secondary_tiers) for path in paths)
+    worker.base_tensor[-1] = 37
+    worker_populated = len(populated)
+
+    manager = TieringOffloadingSpec(config).get_manager()
+    request.addfinalizer(manager.shutdown)
+    assert isinstance(manager, TieringOffloadingManager)
+    assert worker_populated > 0 and len(populated) == worker_populated
+    assert not any(os.path.exists(path) for path in paths)
+    scheduler = manager.primary_tier._mmap_region
+    if secondary_tiers:
+        assert scheduler is not None and not scheduler.is_pinned
+        assert scheduler.base_tensor[-1].item() == 37
+    else:
+        assert scheduler is None
 
 
 def test_cascade_store_feeds_backpressure_only_written_bytes(tmp_path, monkeypatch):

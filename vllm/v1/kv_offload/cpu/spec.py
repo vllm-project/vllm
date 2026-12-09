@@ -4,6 +4,7 @@ from typing import Any
 
 from typing_extensions import override
 
+from vllm import envs
 from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -33,14 +34,21 @@ _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 
 
 def _all_workers_barrier() -> None:
-    """Block until every worker rank has reached this point (gloo cpu group).
-
-    A superset of the node-local mmap openers suffices: once the barrier
-    releases, every worker sharing the region file has mapped it."""
+    """Wait for the workers sharing an offload region during startup."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
+        get_pcp_group,
+        get_tp_group,
         get_world_group,
     )
+
+    if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+        # Serving replicas never enter this barrier. With PP=1, TP x PCP
+        # covers every worker in the joining replica.
+        for group in (get_tp_group(), get_pcp_group()):
+            if group.world_size > 1:
+                group.barrier()
+        return
 
     try:
         group = get_inner_dp_world_group()
@@ -49,13 +57,10 @@ def _all_workers_barrier() -> None:
     group.barrier()
 
 
-# Tiering worker startup uses the same cross-rank mmap coordination.
-_shared_region_barrier = _all_workers_barrier
-
-
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    _shared_region_barrier = staticmethod(_all_workers_barrier)
 
     @classmethod
     def build_metric_definitions(
@@ -282,22 +287,29 @@ class CPUOffloadingSpec(OffloadingSpec):
         ) or current_platform.is_xpu()
 
     @property
+    def _workers_per_engine(self) -> int:
+        parallel = self.config.parallel
+        return parallel.tp_size * parallel.pp_size * parallel.pcp_size
+
+    @property
     def worker_rank(self) -> int:
         """Return this worker's rank within its local engine topology."""
-        worker_world_size = self.config.parallel.world_size
-        if self.config.parallel.per_rank_engine:
-            worker_world_size = (
-                self.config.parallel.tp_size
-                * self.config.parallel.pp_size
-                * self.config.parallel.pcp_size
-            )
         from vllm.distributed.parallel_state import get_world_group
 
         try:
             local_rank = get_world_group().local_rank
         except AssertionError:
             local_rank = self.config.parallel.rank
-        return local_rank % worker_world_size
+        return local_rank % self._workers_per_engine
+
+    @property
+    def _replicated_prefault_shard(self) -> tuple[int, int] | None:
+        if not self.replicated_layout:
+            return None
+        local_size = min(
+            self.config.parallel.local_world_size, self._workers_per_engine
+        )
+        return self.worker_rank % local_size, local_size
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         mmap_region: SharedOffloadRegion | None = None
@@ -305,14 +317,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # num_chunks == 0 would size the region to zero bytes, which cannot be
         # mmap'd; fall back to the tensor path (empty tensors) as before.
         if self._uses_shared_region() and self.num_chunks > 0:
-            worker_rank = self.worker_rank
             engine_id = self.config.engine_id
             row_bytes = self.kv_bytes_per_chunk
-            world_size = self.config.parallel.world_size
-            if self.replicated_layout:
-                prefault_shard = (worker_rank, world_size)
-            else:
-                engine_id += f"_{worker_rank}"
+            prefault_shard = self._replicated_prefault_shard
+            if not self.replicated_layout:
+                engine_id += f"_{self.worker_rank}"
                 row_bytes = round_up(
                     self.cpu_page_size_per_worker, self.BLOCK_SIZE_ALIGNMENT
                 )
@@ -325,7 +334,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                         allocation_name="CPU KV offload regions in /dev/shm",
                     )
                 finally:
-                    _shared_region_barrier()
+                    self._shared_region_barrier()
 
             mmap_region = SharedOffloadRegion(
                 engine_id=engine_id,
@@ -333,10 +342,10 @@ class CPUOffloadingSpec(OffloadingSpec):
                 rank=0,
                 kv_bytes_per_chunk=row_bytes,
                 cpu_page_size=self.cpu_page_size_per_worker,
-                barrier=_shared_region_barrier if self.replicated_layout else None,
+                barrier=self._shared_region_barrier if self.replicated_layout else None,
                 num_segments=REGION_SEGMENTS,
                 private=not self.replicated_layout,
-                unlink_owner=(worker_rank == 0) if self.replicated_layout else True,
+                unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
             )
