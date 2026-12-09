@@ -1,0 +1,358 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Pure-CPU tests for MoRIIO WRITE with speculative decoding on a
+sliding-window model without Mamba (DeepSeek-V4.1 shape: compressed-KV
+full attention, sliding-window MLA, and the compressor's circular buffer).
+
+The WRITE engine pairs the prefill's save list with the decode's notify list
+front-aligned per transfer group, so both lists, each cut by
+`_clamp_to_prompt_blocks`, must describe the same token positions, hold no
+null block, and cover what the decoder reads next.
+"""
+
+import importlib
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    MLAAttentionSpec,
+)
+
+moriio_connector = importlib.import_module(
+    "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector"
+)
+moriio_layout = importlib.import_module(
+    "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout"
+)
+moriio_common = importlib.import_module(
+    "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common"
+)
+
+FA_BLOCK = 128  # --block-size of the compressed-KV groups
+SWA_BLOCK = 32  # DeepseekV4SWACache block_size
+SWA_WINDOW = 128
+RING_BLOCK = 8  # compressor ring: max(8, pow2 >= num_speculative_tokens + 2)
+NULL = 0  # BlockPool.null_block.block_id
+FA, SWA, RING = range(3)
+
+
+@pytest.fixture
+def restore_moriio_role():
+    role = moriio_common.get_role()
+    yield
+    moriio_common.set_role(role)
+
+
+def _v41_kv_cache_config(extra_retained_tokens: int = 0, fa_dcp_sharded=False):
+    compressed = MLAAttentionSpec(
+        block_size=FA_BLOCK,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        dcp_sharded=fa_dcp_sharded,
+    )
+    swa = MLAAttentionSpec(
+        block_size=SWA_BLOCK,
+        num_kv_heads=1,
+        head_size=512,
+        dtype=torch.uint8,
+        dcp_sharded=False,
+    )
+    ring = AttentionSpec(
+        block_size=RING_BLOCK,
+        num_kv_heads=1,
+        head_size=64,
+        head_size_v=0,
+        dtype=torch.float32,
+        dcp_sharded=False,
+    )
+    groups = [
+        KVCacheGroup.from_layers(
+            {"attn": FullAttentionManager.layer_config(compressed)}
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "swa": SlidingWindowManager.layer_config(
+                    swa,
+                    sliding_window=SWA_WINDOW,
+                    extra_retained_tokens=extra_retained_tokens,
+                    bounded_replay=True,
+                )
+            }
+        ),
+        KVCacheGroup.from_layers({"ring": CircularBufferManager.layer_config(ring)}),
+    ]
+    config = SimpleNamespace(kv_cache_groups=groups)
+    config.transfer_groups = tuple(groups)
+    config.select_transfer_block_ids = lambda blocks: tuple(blocks)
+    return config
+
+
+def _vllm_config(
+    *,
+    kv_role: str,
+    lookahead: int,
+    prefill_context_kv_only: bool,
+    backoff: bool,
+    dcp_size: int = 1,
+):
+    return SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={
+                "read_mode": False,
+                "host_ip": "127.0.0.1",
+                "handshake_port": 6001,
+                "notify_port": 6002,
+                "write_swa_backoff": backoff,
+            },
+            kv_role=kv_role,
+        ),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            use_dspark=lambda: True,
+            prefill_context_kv_only=prefill_context_kv_only,
+        ),
+        cache_config=SimpleNamespace(block_size=FA_BLOCK),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        num_lookahead_tokens=lookahead,
+        num_speculative_tokens=5,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
+            data_parallel_rank=0,
+            data_parallel_size_local=1,
+            data_parallel_size=1,
+        ),
+    )
+
+
+def _scheduler(
+    kv_role: str,
+    lookahead: int = 0,
+    prefill_context_kv_only=True,
+    backoff=True,
+    extra_retained_tokens: int = 0,
+    dcp_size: int = 1,
+    fa_dcp_sharded=False,
+):
+    return moriio_connector.MoRIIOConnectorScheduler(
+        _vllm_config(
+            kv_role=kv_role,
+            lookahead=lookahead,
+            prefill_context_kv_only=prefill_context_kv_only,
+            backoff=backoff,
+            dcp_size=dcp_size,
+        ),
+        "engine",
+        _v41_kv_cache_config(extra_retained_tokens, fa_dcp_sharded),
+    )
+
+
+def _block_id(side: int, group: int, pos: int) -> int:
+    """A distinct non-null id that encodes (side, group, block position)."""
+    return 1 + side * 1_000_000 + group * 100_000 + pos
+
+
+def _pos(block_id: int) -> int:
+    return (block_id - 1) % 100_000
+
+
+def _swa_skipped_blocks(num_computed_tokens: int, extra_retained_tokens: int) -> int:
+    # SlidingWindowManager: get_num_skipped_tokens(c) = c - sliding_window_reach
+    # with reach = (window - 1) + extra_retained_tokens, and
+    # remove_skipped_blocks / the first allocation pad that many whole
+    # leading blocks with the null block.
+    reach = SWA_WINDOW - 1 + extra_retained_tokens
+    return max(0, num_computed_tokens - reach) // SWA_BLOCK
+
+
+def _prefill_tables(
+    n: int, lookahead: int, computed_before_last_chunk: int, extra: int = 0
+):
+    """The prefill's per-group list at the final chunk, as build_connector_meta
+    accumulates it (`old + new`): positions freed by an earlier chunk keep
+    their stale ids, which another request may already reuse."""
+    side = 0
+    fa = [_block_id(side, FA, i) for i in range(cdiv(n + lookahead, FA_BLOCK))]
+    swa = [_block_id(side, SWA, i) for i in range(cdiv(n + lookahead, SWA_BLOCK))]
+    freed = set(swa[: _swa_skipped_blocks(computed_before_last_chunk, extra)])
+    ring = [_block_id(side, RING, 0)]
+    return [fa, swa, ring], freed
+
+
+def _decode_tables(n: int, extra: int = 0, fa_block_span: int = FA_BLOCK):
+    """The decode's lists after allocating an asynchronous load of `n` prompt
+    tokens (no lookahead slots: scheduler `limit_lookahead_tokens`)."""
+    side = 1
+    fa = [_block_id(side, FA, i) for i in range(cdiv(n, fa_block_span))]
+    num_null = _swa_skipped_blocks(n, extra)
+    swa = [NULL] * num_null + [
+        _block_id(side, SWA, i) for i in range(num_null, cdiv(n, SWA_BLOCK))
+    ]
+    ring = [_block_id(side, RING, 0)]
+    return [fa, swa, ring]
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+def test_write_spec_admits_sliding_window_mla_without_mamba():
+    # Before the fix both roles raised NotImplementedError at init.
+    consumer = _scheduler("kv_consumer", lookahead=6)
+    producer = _scheduler("kv_producer", lookahead=0)
+    assert consumer.blocks_per_sw[SWA] != 0
+    assert producer._group_window_reach == [0, SWA_WINDOW - 1, 0]
+    assert producer._group_block_sizes == [FA_BLOCK, SWA_BLOCK, RING_BLOCK]
+    assert consumer._write_load_backoff == producer._write_load_backoff == 1
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("kv_role", ["kv_producer", "kv_consumer"])
+def test_write_spec_swa_still_rejected_with_mamba(kv_role):
+    # The Mamba hybrid path keeps its own clamp, which the sliding-window
+    # prompt span does not cover: WRITE + spec + sliding-window still fails
+    # closed there.
+    config = _v41_kv_cache_config()
+    mamba = moriio_connector.MambaSpec(
+        block_size=16, shapes=((1, 1), (1, 1)), dtypes=(torch.float32,) * 2
+    )
+    groups = [
+        config.kv_cache_groups[FA],
+        config.kv_cache_groups[SWA],
+        KVCacheGroup.from_layers(
+            {
+                "mamba": MambaManager.layer_config(mamba, num_speculative_blocks=2)
+            }
+        ),
+    ]
+    config.kv_cache_groups = groups
+    config.transfer_groups = tuple(groups)
+    with pytest.raises(NotImplementedError, match="Mamba hybrid"):
+        moriio_connector.MoRIIOConnectorScheduler(
+            _vllm_config(
+                kv_role=kv_role,
+                lookahead=6,
+                prefill_context_kv_only=True,
+                backoff=True,
+            ),
+            "engine",
+            config,
+        )
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("backoff", [True, False])
+def test_write_swa_decode_loads_all_but_the_last_token(backoff):
+    consumer = _scheduler("kv_consumer", lookahead=6, backoff=backoff)
+    req = SimpleNamespace(
+        num_prompt_tokens=159, kv_transfer_params={"do_remote_prefill": True}
+    )
+    expected = 158 if backoff else 159
+    assert consumer.get_num_new_matched_tokens(req, 0) == (expected, True)
+    req.num_prompt_tokens = 1
+    assert consumer.get_num_new_matched_tokens(req, 0) == (
+        (0, False) if backoff else (1, True)
+    )
+
+
+# Lengths around the FA (128) / SWA (32) block and window (128) boundaries.
+_LENGTHS = [
+    1, 2, 31, 32, 33, 63, 64, 65, 126, 127, 128, 129, 130, 158, 159, 160,
+    161, 255, 256, 257, 1023, 1024, 1025, 4095, 4096, 4097, 21000,
+]  # fmt: skip
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("n", _LENGTHS)
+@pytest.mark.parametrize("lookahead", [0, 6, 40])
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("backoff", [True, False])
+@pytest.mark.parametrize("extra", [0, 3])
+def test_write_spec_swa_prefill_and_decode_lists_pair_by_position(
+    n, lookahead, chunked, backoff, extra
+):
+    # `extra` is the sliding-window cache manager's extra_retained_tokens
+    # (num_reprefillable_tokens: 0 for DSpark, > 0 for multi-token drafters).
+    producer = _scheduler(
+        "kv_producer", lookahead=lookahead, backoff=backoff, extra_retained_tokens=extra
+    )
+    consumer = _scheduler(
+        "kv_consumer", lookahead=6, backoff=backoff, extra_retained_tokens=extra
+    )
+    req = SimpleNamespace(
+        num_prompt_tokens=n, kv_transfer_params={"do_remote_prefill": True}
+    )
+    num_loaded, _ = consumer.get_num_new_matched_tokens(req, 0)
+    if num_loaded == 0:
+        # Nothing to load: the decode releases the prefill's blocks instead
+        # of sending a notify (update_state_after_alloc).
+        assert backoff and n == 1
+        return
+    computed_before = max(0, n - 64) if chunked else 0
+    p_tables, freed = _prefill_tables(n, lookahead, computed_before, extra)
+
+    save = producer._clamp_to_prompt_blocks(req, p_tables)
+    notify = consumer._clamp_to_prompt_blocks(req, _decode_tables(num_loaded, extra))
+
+    assert len(save) == len(notify) == 3
+    for group, (local, remote) in enumerate(zip(save, notify)):
+        # moriio_engine._prepare_transfer_plan pairs local[skip:] with
+        # remote[skip:] (skip == 0 under HMA) and validates the lengths.
+        assert len(local) == len(remote), group
+        moriio_layout.validate_transfer_block_ids(local, remote, 1 << 31, 1 << 31)
+        assert NULL not in local and NULL not in remote, group
+        assert not freed.intersection(local), group
+        assert [_pos(b) for b in local] == [_pos(b) for b in remote], group
+
+    # Full attention: every loaded prompt block, no lookahead block.
+    assert [_pos(b) for b in save[FA]] == list(range(cdiv(num_loaded, FA_BLOCK)))
+    # Sliding window: contiguous, up to the last loaded block, from the
+    # decoder's first retained block (so its extra retained blocks are filled
+    # too), and from the block holding the first token the decoder's first
+    # computed token attends to: token N - 1 with the backoff (positions from
+    # N - window), else the first sampled token N (from N - (window - 1)).
+    swa_pos = [_pos(b) for b in save[SWA]]
+    assert swa_pos == list(range(swa_pos[0], swa_pos[-1] + 1))
+    assert swa_pos[-1] == cdiv(num_loaded, SWA_BLOCK) - 1
+    assert swa_pos[0] == _swa_skipped_blocks(num_loaded, extra)
+    first_attended = max(0, n - SWA_WINDOW) if backoff else max(0, n - SWA_WINDOW + 1)
+    assert swa_pos[0] <= first_attended // SWA_BLOCK
+    # The ring's single block.
+    assert save[RING] == [_block_id(0, RING, 0)]
+
+
+@pytest.mark.usefixtures("restore_moriio_role")
+@pytest.mark.parametrize("n", [129, 255, 256, 257, 4097])
+def test_write_dcp_decode_clamps_sharded_groups_by_their_token_span(n):
+    # A decode with DCP 2 holds a DCP-sharded group's prompt in blocks of
+    # dcp_size * block_size tokens; the prefill (DCP 1) writes them in runs
+    # (moriio_engine.dcp_write_runs). Sliding-window groups cannot be
+    # DCP-sharded (SlidingWindowManager.max_allocated_blocks_per_request), so
+    # their span is the same on both peers.
+    producer = _scheduler("kv_producer", lookahead=6)
+    consumer = _scheduler("kv_consumer", dcp_size=2, fa_dcp_sharded=True)
+    assert consumer._group_block_sizes == [2 * FA_BLOCK, SWA_BLOCK, RING_BLOCK]
+    req = SimpleNamespace(
+        num_prompt_tokens=n, kv_transfer_params={"do_remote_prefill": True}
+    )
+    num_loaded, _ = consumer.get_num_new_matched_tokens(req, 0)
+    d_tables = _decode_tables(num_loaded, fa_block_span=2 * FA_BLOCK)
+    # One trailing block past the prompt span is dropped.
+    d_tables[FA] = d_tables[FA] + [_block_id(1, FA, len(d_tables[FA]))]
+    p_tables, _ = _prefill_tables(n, 6, 0)
+    save = producer._clamp_to_prompt_blocks(req, p_tables)
+    notify = consumer._clamp_to_prompt_blocks(req, d_tables)
+    assert len(notify[FA]) == cdiv(num_loaded, 2 * FA_BLOCK)
+    assert len(save[FA]) == cdiv(num_loaded, FA_BLOCK)
+    assert cdiv(len(save[FA]), 2) == len(notify[FA])
+    assert [_pos(b) for b in save[SWA]] == [_pos(b) for b in notify[SWA]]
