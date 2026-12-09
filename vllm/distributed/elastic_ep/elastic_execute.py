@@ -167,8 +167,7 @@ class ElasticEPScalingExecutor:
             envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
             and worker.vllm_config.parallel_config.elastic_ep_load_weights_from_disk
         ):
-            model_config = worker.vllm_config.model_config
-            disk_load.start_prefetch(model_config.model, model_config.revision)
+            disk_load.start_prefetch(worker.vllm_config)
 
     @property
     def worker(self):
