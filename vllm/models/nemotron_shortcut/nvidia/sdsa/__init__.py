@@ -8,9 +8,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import (
     allocate_sdsa_buffers,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import check_requirements
-from vllm.models.nemotron_shortcut.nvidia.sdsa.kv_cache_grouping import (
-    SdsaKVCacheGrouping,
-)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     INDEXER_FORMATS,
     SdsaConfig,
@@ -22,7 +19,6 @@ __all__ = [
     "SdsaAttention",
     "SdsaBuffers",
     "SdsaConfig",
-    "SdsaKVCacheGrouping",
     "allocate_sdsa_buffers",
     "check_requirements",
     "get_sdsa_config",
