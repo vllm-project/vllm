@@ -19,8 +19,6 @@ from vllm.v1.kv_offload.cpu.policies.base import (
 class _RunningT1Keys:
     """T1 chunks used by a request that has not finished, by position."""
 
-    owner: object
-    cache_generation: int
     # Ascending (token position, key) of the request's chunks still in T1.
     entries: list[tuple[int, OffloadKey]] = field(default_factory=list)
 
@@ -71,28 +69,44 @@ class ARCCachePolicy(CachePolicy):
         # key -> None (only care about presence)
         self.b1: OrderedDict[OffloadKey, None] = OrderedDict()
         self.b2: OrderedDict[OffloadKey, None] = OrderedDict()
-        # T1 chunk of an unfinished request -> (its request, token position).
-        self._running: dict[OffloadKey, tuple[_RunningT1Keys, int]] = {}
-        self._cache_generation = 0
+        # T1 chunk of unfinished requests -> {req_id: token position}.
+        self._running: dict[OffloadKey, dict[str, int]] = {}
+        # Unfinished requests' T1 chunks, by req_id.
+        self._running_by_request: dict[str, _RunningT1Keys] = {}
 
     def _release_running(self, key: OffloadKey) -> None:
-        """Forget that a chunk belongs to a running request."""
-        owner = self._running.pop(key, None)
-        if owner is None:
+        """Forget that a chunk belongs to any running request."""
+        owners = self._running.pop(key, None)
+        if owners is None:
             return
-        state, position = owner
-        del state.entries[bisect.bisect_left(state.entries, (position, key))]
+        for req_id, position in owners.items():
+            state = self._running_by_request[req_id]
+            del state.entries[bisect.bisect_left(state.entries, (position, key))]
 
     def _get_running_keys(self, req_context: ReqContext) -> _RunningT1Keys:
-        state = req_context.get_state(_RunningT1Keys)
-        if (
-            state is None
-            or state.owner is not self
-            or state.cache_generation != self._cache_generation
-        ):
-            state = _RunningT1Keys(self, self._cache_generation)
-            req_context.set_state(state)
+        state = self._running_by_request.get(req_context.req_id)
+        if state is None:
+            state = _RunningT1Keys()
+            self._running_by_request[req_context.req_id] = state
         return state
+
+    def _track_running(self, key: OffloadKey, req_context: ReqContext) -> None:
+        position = req_context.get_offload_key_position(key)
+        if position is None:
+            return
+        owners = self._running.get(key)
+        if owners is not None and req_context.req_id in owners:
+            return
+        state = self._get_running_keys(req_context)
+        entry = (position, key)
+        if state.entries and entry < state.entries[-1]:
+            bisect.insort(state.entries, entry)
+        else:
+            state.entries.append(entry)
+        if owners is None:
+            self._running[key] = {req_context.req_id: position}
+        else:
+            owners[req_context.req_id] = position
 
     @override
     def get(self, key: OffloadKey) -> ChunkStatus | None:
@@ -105,36 +119,19 @@ class ARCCachePolicy(CachePolicy):
         self.t1[key] = chunk
         self.b1.pop(key, None)
         self.b2.pop(key, None)
-        position = req_context.get_offload_key_position(key)
-        if position is None:
-            return
-        state = self._get_running_keys(req_context)
-        entry = (position, key)
-        if state.entries and entry < state.entries[-1]:
-            bisect.insort(state.entries, entry)
-        else:
-            state.entries.append(entry)
-        self._running[key] = (state, position)
+        self._track_running(key, req_context)
 
     @override
     def on_request_access(
         self, keys: Iterable[OffloadKey], req_context: ReqContext
     ) -> None:
         for key in keys:
-            if key not in self.t1 or key in self._running:
+            if key not in self.t1:
                 continue
-            position = req_context.get_offload_key_position(key)
-            if position is None:
-                continue
-            # Reused T1 prefixes must age with newly inserted suffixes too.
+            # Reused T1 prefixes must age with newly inserted suffixes too,
+            # including when shared with another unfinished request.
             # Frequency promotion still happens only at request finish.
-            state = self._get_running_keys(req_context)
-            entry = (position, key)
-            if state.entries and entry < state.entries[-1]:
-                bisect.insort(state.entries, entry)
-            else:
-                state.entries.append(entry)
-            self._running[key] = (state, position)
+            self._track_running(key, req_context)
 
     @override
     def remove(self, key: OffloadKey) -> None:
@@ -170,15 +167,13 @@ class ARCCachePolicy(CachePolicy):
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
-        state = req_context.get_state(_RunningT1Keys)
-        if (
-            state is not None
-            and state.owner is self
-            and state.cache_generation == self._cache_generation
-        ):
+        state = self._running_by_request.pop(req_context.req_id, None)
+        if state is not None:
             for _, key in state.entries:
-                del self._running[key]
-            state.entries.clear()
+                owners = self._running[key]
+                del owners[req_context.req_id]
+                if not owners:
+                    del self._running[key]
 
         for key in reversed(order_request_keys(key_groups, req_context)):
             if key in insertion_only_keys:
@@ -206,7 +201,7 @@ class ARCCachePolicy(CachePolicy):
         self.b2.clear()
         self.target_t1_size = 0.0
         self._running.clear()
-        self._cache_generation += 1
+        self._running_by_request.clear()
 
     @override
     def evict(
@@ -226,10 +221,16 @@ class ARCCachePolicy(CachePolicy):
         t1_iter = iter(self.t1.items())
         t2_iter = iter(self.t2.items())
         selected: set[OffloadKey] = set()
-        # Running request being evicted, and per running request the index
-        # below which its entries have not been visited.
-        draining: _RunningT1Keys | None = None
+        # Stack of (request state, stop_pos) being drained tail-first, active
+        # state ids to guard against synthetic cross-request position cycles,
+        # per-state cursor index below which entries are unvisited, per-entry
+        # resume iterators over a suspended shared key's owners, and shared
+        # keys whose owners have already been fully scanned on this pass.
+        draining: list[tuple[_RunningT1Keys, int | None]] = []
+        active_states: set[int] = set()
         cursors: dict[int, int] = {}
+        owner_iters: dict[tuple[int, int], Iterator[tuple[str, int]]] = {}
+        owners_scanned: set[OffloadKey] = set()
 
         def next_candidate(
             entries: Iterator[tuple[OffloadKey, ChunkStatus]], retained: bool
@@ -244,46 +245,87 @@ class ARCCachePolicy(CachePolicy):
                     return key, chunk
             return None
 
-        def take_tail(
-            state: _RunningT1Keys, retained: bool
-        ) -> tuple[OffloadKey, ChunkStatus] | None:
-            idx = cursors.get(id(state), len(state.entries))
-            while idx > 0:
-                idx -= 1
-                key = state.entries[idx][1]
-                if key in selected:
-                    continue
-                chunk = self.t1[key]
-                if (
-                    chunk.ref_cnt == 0
-                    and key not in protected
-                    and chunk.retained == retained
-                ):
-                    cursors[id(state)] = idx
-                    selected.add(key)
-                    return key, chunk
-            cursors[id(state)] = 0
+        def push_draining(state: _RunningT1Keys, stop_pos: int | None) -> bool:
+            state_id = id(state)
+            if state_id in active_states:
+                return False
+            idx = cursors.get(state_id, len(state.entries))
+            if idx == 0 or (
+                stop_pos is not None and state.entries[idx - 1][0] <= stop_pos
+            ):
+                return False
+            draining.append((state, stop_pos))
+            active_states.add(state_id)
+            return True
+
+        def take_tail(retained: bool) -> tuple[OffloadKey, ChunkStatus] | None:
+            while draining:
+                state, stop_pos = draining[-1]
+                state_id = id(state)
+                idx = cursors.get(state_id, len(state.entries))
+                pushed = False
+                while idx > 0:
+                    next_idx = idx - 1
+                    entry_pos, key = state.entries[next_idx]
+                    if stop_pos is not None and entry_pos <= stop_pos:
+                        break
+                    if key in selected:
+                        idx = next_idx
+                        continue
+                    if key not in owners_scanned:
+                        owners = self._running.get(key)
+                        if owners is not None and len(owners) > 1:
+                            entry_key = (state_id, next_idx)
+                            owner_iter = owner_iters.get(entry_key)
+                            if owner_iter is None:
+                                owner_iter = iter(owners.items())
+                            for req_id, owner_pos in owner_iter:
+                                owner_state = self._running_by_request[req_id]
+                                if owner_state is not state and push_draining(
+                                    owner_state, owner_pos
+                                ):
+                                    owner_iters[entry_key] = owner_iter
+                                    pushed = True
+                                    break
+                            if pushed:
+                                cursors[state_id] = idx
+                                break
+                            owner_iters.pop(entry_key, None)
+                            owners_scanned.add(key)
+                    chunk = self.t1[key]
+                    if (
+                        chunk.ref_cnt == 0
+                        and key not in protected
+                        and chunk.retained == retained
+                    ):
+                        cursors[state_id] = next_idx
+                        selected.add(key)
+                        return key, chunk
+                    idx = next_idx
+                if not pushed:
+                    cursors[state_id] = idx
+                    draining.pop()
+                    active_states.remove(state_id)
             return None
 
         def next_t1_candidate(retained: bool) -> tuple[OffloadKey, ChunkStatus] | None:
-            nonlocal draining
-            if draining is not None:
-                entry = take_tail(draining, retained)
+            if draining:
+                entry = take_tail(retained)
                 if entry is not None:
                     return entry
-                draining = None
             entry = next_candidate(t1_iter, retained)
             if entry is None:
                 return None
-            owner = self._running.get(entry[0])
-            if owner is None:
+            owners = self._running.get(entry[0])
+            if owners is None:
                 return entry
-            state = owner[0]
+            first_state = self._running_by_request[next(iter(owners))]
             # The scan reached the oldest T1 chunk of a running request: the
             # request ages as that chunk but gives up its chunks tail first,
-            # since evicting its head would strand the rest of its prefix.
-            draining = state
-            entry = take_tail(state, retained)
+            # draining any sharing requests' suffixes before a shared prefix.
+            pushed = push_draining(first_state, None)
+            assert pushed
+            entry = take_tail(retained)
             assert entry is not None
             return entry
 
@@ -292,8 +334,11 @@ class ARCCachePolicy(CachePolicy):
                 # Revisit the retained chunks skipped on the first pass.
                 t1_iter = iter(self.t1.items())
                 t2_iter = iter(self.t2.items())
-                draining = None
+                draining.clear()
+                active_states.clear()
                 cursors.clear()
+                owner_iters.clear()
+                owners_scanned.clear()
 
             while len(candidates) < n:
                 entry = None

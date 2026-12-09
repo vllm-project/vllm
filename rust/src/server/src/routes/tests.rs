@@ -494,6 +494,45 @@ fn fake_chat_tokenizer() -> TestTokenizer {
         .with_regular_token("<｜fim▁end｜>", 128802)
 }
 
+async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "chat_template": chat_template
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    Arc::new(
+        vllm_chat::HfChatBackend::from_resolved_model_files(
+            files,
+            "test-model".into(),
+            vllm_chat::LoadModelBackendsOptions {
+                language_model_only: true,
+                ..Default::default()
+            },
+            Arc::new(fake_chat_tokenizer()),
+            &crate::builtin_registry(),
+        )
+        .unwrap(),
+    )
+}
+
+const REASONING_TEMPLATE: &str = concat!(
+    "{{ prompt_prefix | default('') }}",
+    "{{ reasoning_effort | default('unset') }}|",
+    "{% if enable_thinking is defined %}{{ enable_thinking | tojson }}{% else %}unset{% endif %}|",
+    "{% for message in messages %}{{ message.role }}:{{ message.reasoning or '' }}:{{ message.content }};",
+    "{% for call in message.tool_calls %}{{ call.function.name }}({{ call.id }});{% endfor %}",
+    "{% if message.tool_call_id %}{{ message.tool_call_id }};{% endif %}{% endfor %}",
+);
+
 impl FakeChatBackend {
     fn new() -> Self {
         Self::with_model_id("test-model")
@@ -520,6 +559,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
+            &crate::builtin_registry(),
         )
         .unwrap();
         Self {
@@ -543,6 +583,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &tool_call_parser,
             &reasoning_parser,
+            &crate::builtin_registry(),
         )
         .unwrap();
         self
@@ -680,18 +721,27 @@ fn render_fake_content(content: &ChatContent, placeholder: &str) -> vllm_chat::R
 }
 
 fn qwen_multimodal_model_info() -> vllm_chat::multimodal::MultimodalModelInfo {
-    qwen_multimodal_model_info_with_options(Default::default(), Default::default())
+    qwen_multimodal_model_info_with_options(
+        Default::default(),
+        Default::default(),
+        &Default::default(),
+    )
 }
 
 fn qwen_multimodal_model_info_with_limits(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
-    qwen_multimodal_model_info_with_options(limit_mm_per_prompt, Default::default())
+    qwen_multimodal_model_info_with_options(
+        limit_mm_per_prompt,
+        Default::default(),
+        &Default::default(),
+    )
 }
 
 fn qwen_multimodal_model_info_with_options(
     limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
     mm_processor_kwargs: std::collections::HashMap<String, serde_json::Value>,
+    media_access: &vllm_chat::multimodal::MediaAccess,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
     let config_path = std::env::temp_dir().join(format!(
         "vllm-server-qwen-config-{}.json",
@@ -712,6 +762,8 @@ fn qwen_multimodal_model_info_with_options(
         Arc::new(fake_chat_tokenizer()),
         limit_mm_per_prompt,
         &mm_processor_kwargs,
+        media_access,
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -769,6 +821,8 @@ fn step5_vl_multimodal_model_info_with_limits(
         Arc::new(step5_vl_chat_tokenizer()),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
+        &Default::default(),
+        &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("step5_vl multimodal info is registered");
@@ -1023,6 +1077,58 @@ async fn chat_and_responses_reject_non_object_tool_parameters() {
         /v1/chat/completions true: "body.tools.0.function.parameters"
         /v1/responses true: "body.tools.0""#]]
     .assert_eq(&errors.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_routes_strip_billing_headers_only_from_system_messages() {
+    let header = "x-anthropic-billing-header: cch=123";
+    let system_text = format!("{header}\nInstructions");
+    let system_parts = json!([
+        {"type": "text", "text": system_text},
+        {"type": "text", "text": header},
+    ]);
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_text},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [
+                {"role": "system", "content": system_parts},
+                {"role": "user", "content": header},
+            ]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "instructions": system_text, "input": header}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": model, "input": [
+                {"type": "message", "role": "system", "content": system_text},
+                {"type": "message", "role": "user", "content": header},
+            ]}),
+        ),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| {
+                let prompt =
+                    token_ids(&format!("system: Instructions\nuser: {header}\nassistant:"));
+                assert_eq!(decode_prompt_token_ids(request).unwrap(), prompt, "{route}");
+            },
+        )
+        .await;
+        let (status, response) = post_json(&mut app, route, body).await;
+        assert_eq!(status, StatusCode::OK, "{route}: {response}");
+        engine_task.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1713,12 +1819,7 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
-        "/v1/messages/render",
-        "/v1/responses/render",
-        "/v1/chat/completions/derender",
-        "/v1/completions/derender",
-    ];
+    const ROUTES: [&str; 2] = ["/v1/chat/completions/derender", "/v1/completions/derender"];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
         default_stream_output_specs(),
@@ -2016,9 +2117,9 @@ fn add_lora_script(
     }
 }
 
-/// With scale-out enabled, the engine-backed server renders chat and
-/// completions with its own processors, so the engine's context window bounds
-/// the output budget; with scale-out disabled both routes answer 403.
+/// With scale-out enabled, the engine-backed server renders chat, completions,
+/// Messages and Responses with its own processors, so the engine's context window
+/// bounds the output budget; with scale-out disabled the routes answer 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn scale_out_render_routes_follow_scale_out_gate() {
@@ -2073,8 +2174,51 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "max_tokens");
 
+    let messages = json!({"model": "model", "messages": [{"role": "user", "content": "hello"}]});
+    let mut body = messages.clone();
+    body["max_tokens"] = json!(8);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["request_id"].as_str().unwrap().starts_with("chatcmpl-"),
+        "{json}"
+    );
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let mut body = messages;
+    body["max_tokens"] = json!(DEFAULT_MOCK_MAX_MODEL_LEN + 1);
+    let (status, json) = post_json(&mut enabled, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_tokens");
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"request_id": "responses", "input": "hello", "max_output_tokens": 8}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["request_id"], "resp_responses");
+    assert_eq!(json["model"], "model");
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"input": "hello", "max_output_tokens": DEFAULT_MOCK_MAX_MODEL_LEN + 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "max_output_tokens");
+
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/messages/render",
+        "/v1/responses/render",
+    ] {
         let response = disabled
             .clone()
             .call(
@@ -3190,11 +3334,12 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             files,
             "glm-test".into(),
             vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Glm5Next,
+                renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
                 language_model_only: true,
                 ..Default::default()
             },
             Arc::new(tokenizer.clone()),
+            &crate::builtin_registry(),
         )
         .unwrap(),
     );
@@ -3357,6 +3502,118 @@ async fn render_chat_response_can_be_submitted_to_generate_unchanged() {
     // the prompt as the chat route would.
     assert_eq!(generate_json["prompt_token_ids"], expected_prompt_token_ids);
     engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_preserves_decode_options_and_stops_on_generate() {
+    let mut render_app = test_render_app();
+
+    let (status, mut chat_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "request_id": "decode-opts-chat",
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 12,
+            "stop": ["END"],
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": false
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{chat_rendered}");
+    assert_eq!(chat_rendered["sampling_params"]["stop"], json!(["END"]));
+    assert_eq!(
+        chat_rendered["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        chat_rendered["sampling_params"]["skip_special_tokens"],
+        json!(false)
+    );
+
+    // Submitting the rendered body to `/inference/v1/generate` enforces the
+    // stop string, keeps it in the decoded text, and preserves special tokens.
+    chat_rendered["output_mode"] = json!("text");
+    let mut first_chunk = vec![FAKE_BOS_TOKEN_ID];
+    first_chunk.extend(bytes_to_token_ids(b"say "));
+    let output_specs = vec![
+        (first_chunk, None),
+        (
+            bytes_to_token_ids(b"ENDmore"),
+            Some(EngineCoreFinishReason::Length),
+        ),
+    ];
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-render-decode-options",
+        move |request_id| engine_outputs_for_request(request_id, output_specs.clone()),
+        |_request| {},
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut generate_app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["render-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let (status, generate_json) =
+        post_json(&mut generate_app, "/inference/v1/generate", chat_rendered).await;
+    assert_eq!(status, StatusCode::OK, "{generate_json}");
+    assert_eq!(generate_json["choices"][0]["text"], "<bos>say END");
+    assert_eq!(generate_json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(generate_json["choices"][0]["stop_reason"], "END");
+    engine_task.finish().await;
+
+    let (status, completion_rendered) = post_json(
+        &mut render_app,
+        "/v1/completions/render",
+        json!({
+            "request_id": "decode-opts-cmpl",
+            "model": "render-model",
+            "prompt": "hello",
+            "max_tokens": 8,
+            "stop": "END",
+            "include_stop_str_in_output": true,
+            "skip_special_tokens": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completion_rendered}");
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["stop"],
+        json!(["END"])
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["include_stop_str_in_output"],
+        json!(true)
+    );
+    assert_eq!(
+        completion_rendered[0]["sampling_params"]["skip_special_tokens"],
+        json!(true)
+    );
+
+    let (status, empty_stop_rendered) = post_json(
+        &mut render_app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 8,
+            "stop": []
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_stop_rendered}");
+    let sampling_params = empty_stop_rendered["sampling_params"]
+        .as_object()
+        .expect("sampling_params object");
+    assert!(!sampling_params.contains_key("stop"));
+    assert!(!sampling_params.contains_key("include_stop_str_in_output"));
+    assert!(!sampling_params.contains_key("skip_special_tokens"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6336,8 +6593,18 @@ async fn non_stream_chat_image_url_reaches_engine_mm_features() {
 const TINY_PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 fn multimodal_render_app() -> axum::Router {
+    multimodal_render_app_with_media_access(&Default::default())
+}
+
+fn multimodal_render_app_with_media_access(
+    media_access: &vllm_chat::multimodal::MediaAccess,
+) -> axum::Router {
     let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
-        qwen_multimodal_model_info(),
+        qwen_multimodal_model_info_with_options(
+            Default::default(),
+            Default::default(),
+            media_access,
+        ),
     ));
     build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
@@ -6358,7 +6625,11 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
         }))
         .unwrap();
         let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info_with_options(Default::default(), kwargs),
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                kwargs,
+                &Default::default(),
+            ),
         ));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), u32::MAX),
@@ -6386,6 +6657,134 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
     "#]]
     .assert_debug_eq(&lengths);
     assert_ne!(features[0]["kwargs_data"], features[1]["kwargs_data"]);
+}
+
+/// A chat render request for one image at `url`.
+fn render_image_request(url: &str) -> serde_json::Value {
+    json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": [{
+            "type": "image_url", "image_url": {"url": url}, "uuid": "image",
+        }]}],
+    })
+}
+
+/// A media URL whose host is off `--allowed-media-domains` is refused with
+/// Python's 400 before its host is resolved or connected.
+#[tokio::test]
+async fn render_refuses_media_host_off_allowed_domains() {
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["media.example".to_string()]),
+        ..Default::default()
+    });
+    let (status, result) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        render_image_request("http://blocked.invalid/a.png"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    expect_test::expect!["media domain 'blocked.invalid' is not in the allow list"]
+        .assert_eq(result["error"]["message"].as_str().unwrap());
+}
+
+/// A loopback media host is fetched only when `--allowed-media-domains`
+/// lists it: without a list only public addresses are fetched.
+#[tokio::test]
+async fn render_fetches_loopback_media_host_only_when_listed() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                png.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&png).await;
+        }
+    });
+    let render = async |app: &mut axum::Router, url: &str| {
+        post_json(
+            app,
+            "/v1/chat/completions/render",
+            render_image_request(url),
+        )
+        .await
+    };
+
+    let (status, result) = render(&mut multimodal_render_app(), &url).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+        ..Default::default()
+    });
+    let (status, inline) = render(&mut app, TINY_PNG_DATA_URI).await;
+    assert_eq!(status, StatusCode::OK, "{inline}");
+    let (status, fetched) = render(&mut app, &url).await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["features"], inline["features"]);
+}
+
+/// `file:` URLs are read only under `--allowed-local-media-path`: a file under
+/// it renders as the same image sent inline, and one outside it is refused
+/// with Python's 400.
+#[tokio::test]
+async fn render_reads_file_urls_only_under_allowed_local_media_path() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("media");
+    fs::create_dir(&root).unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1)
+        .unwrap();
+    fs::write(root.join("a.png"), &png).unwrap();
+    fs::write(base.join("outside.png"), &png).unwrap();
+    let mut app = multimodal_render_app_with_media_access(&vllm_chat::multimodal::MediaAccess {
+        allowed_local_media_path: Some(root.clone()),
+        ..Default::default()
+    });
+    let mut render = async |url: &str| {
+        post_json(
+            &mut app,
+            "/v1/chat/completions/render",
+            render_image_request(url),
+        )
+        .await
+    };
+
+    let (status, inline) = render(TINY_PNG_DATA_URI).await;
+    assert_eq!(status, StatusCode::OK, "{inline}");
+    let local_url = format!("file://{}", root.join("a.png").display());
+    let (status, local) = render(&local_url).await;
+    assert_eq!(status, StatusCode::OK, "{local}");
+    assert_eq!(local["features"], inline["features"]);
+
+    let outside = format!("file://{}", base.join("outside.png").display());
+    let (status, result) = render(&outside).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    expect_test::expect!["local media path is not allowed: <dir>/outside.png"]
+        .assert_eq(&message.replace(&base.display().to_string(), "<dir>"));
+
+    // Without the flag no local file is read.
+    let (status, result) = post_json(
+        &mut multimodal_render_app(),
+        "/v1/chat/completions/render",
+        render_image_request(&local_url),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
 }
 
 async fn render_image_chat(mm_payload: Option<&str>, uuid: Option<&str>) -> axum::body::Bytes {
@@ -6579,6 +6978,63 @@ async fn generate_expands_content_parts_after_features() {
     engine_task.finish().await;
 }
 
+/// With the SHM processor cache, an image prepared from raw media carries a
+/// cache address instead of `pixel_values`. It still reaches an engine that
+/// is no EC or KV consumer: only inline features face the encoder-input gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() {
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(None, Some("image-1")).await)
+            .expect("decode render response");
+    let placeholder = &rendered["features"]["mm_placeholders"]["image"][0];
+    let offset = placeholder["offset"].as_u64().unwrap() as usize;
+    let length = placeholder["length"].as_u64().unwrap() as usize;
+    let mut token_ids: Vec<u32> =
+        serde_json::from_value(rendered["token_ids"].clone()).expect("decode token IDs");
+    token_ids.splice(offset..offset + length, [151655]);
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            // Room for the image's 4.8 MB of `pixel_values`.
+            data_buffer_size: 1 << 24,
+            max_object_size: 1 << 23,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-generate-shm-content-parts",
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            let data = features[0].data.as_ref().expect("feature data");
+            assert!(data.contains_key("address"), "{:?}", data.keys());
+            assert!(!features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat.with_mm_processor_cache(Some(cache))),
+        "/inference/v1/generate",
+        json!({
+            "token_ids": token_ids,
+            "content_parts": [{"type": "image_url", "url": TINY_PNG_DATA_URI, "uuid": "image-1"}],
+            "sampling_params": {},
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
 /// A `content_parts` placeholder before the last `features` range is left
 /// unexpanded, so its image finds no placeholder: a 400, as in Python.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6713,6 +7169,10 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
     let rendered: serde_json::Value =
         serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
             .expect("decode render response");
+    // The same CPU-only item sent as `kwargs_data` has no encoder input either.
+    let mut as_kwargs = rendered.clone();
+    let features = &mut as_kwargs["features"];
+    features["kwargs_data"] = features["mm_metadata"].take();
     let mut ready = default_ready_response();
     ready.allow_missing_mm_embeddings = true;
     let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
@@ -6728,11 +7188,14 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
     let mut app = multimodal_generate_app(chat);
 
     // Like Python, only a JSON `true` requests remote prefill.
-    for kv_transfer_params in [
-        None,
-        Some(json!({"do_remote_prefill": false})),
-        Some(json!({"do_remote_prefill": "true"})),
-    ] {
+    for (rendered, kv_transfer_params) in [&rendered, &as_kwargs].into_iter().flat_map(|rendered| {
+        [
+            None,
+            Some(json!({"do_remote_prefill": false})),
+            Some(json!({"do_remote_prefill": "true"})),
+        ]
+        .map(|params| (rendered, params))
+    }) {
         let mut request = rendered.clone();
         if let Some(kv_transfer_params) = kv_transfer_params {
             request["kv_transfer_params"] = kv_transfer_params;
@@ -6857,9 +7320,13 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
     let ec_transfer_params = json!({"do_remote_encode": false});
     rendered["ec_transfer_params"] = ec_transfer_params.clone();
     let placeholder = rendered["features"]["mm_placeholders"]["image"][0].clone();
+    // An EC consumer reports that it accepts features without encoder inputs.
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
 
-    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
         b"engine-generate-metadata-only-with-ec",
+        ready,
         |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
         move |request| {
             let features = request.mm_features.as_ref().expect("multimodal features");
@@ -6982,14 +7449,16 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
 }
 
-/// Render on the engine-backed server returns tensors even with the shm
-/// processor cache: its handles are only readable by the engine's workers,
-/// and nothing would consume them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn render_chat_bypasses_shm_processor_cache() {
-    use base64::Engine as _;
-
+async fn test_shm_chat_app<F>(
+    script: F,
+) -> (
+    axum::Router,
+    Arc<vllm_chat::multimodal::MmProcessorCache>,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let cache = Arc::new(
         MmProcessorShmCache::create(MmCacheConfig {
             shm_name: MmCacheConfig::unique_shm_name(),
@@ -7009,16 +7478,28 @@ async fn render_chat_bypasses_shm_processor_cache() {
             state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
             state
         },
-        |_, _| boxed_test_future(async {}),
+        script,
     )
     .await;
-    let mut app = build_router_with_gates(
+    let app = build_router_with_gates(
         state,
         RouteGates {
             scale_out: true,
             ..RouteGates::default()
         },
     );
+    (app, cache, engine_task)
+}
+
+/// Render on the engine-backed server returns tensors even with the shm
+/// processor cache: its handles are only readable by the engine's workers,
+/// and nothing would consume them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_bypasses_shm_processor_cache() {
+    use base64::Engine as _;
+
+    let (mut app, cache, engine_task) = test_shm_chat_app(|_, _| boxed_test_future(async {})).await;
 
     let (status, rendered) = post_json(
         &mut app,
@@ -7047,6 +7528,83 @@ async fn render_chat_bypasses_shm_processor_cache() {
         0,
         "render must not put into the shm cache"
     );
+    engine_task.await.expect("mock engine task");
+}
+
+/// With the SHM processor cache enabled, a warm UUID-only `/v1/chat/completions`
+/// request reuses the cached SHM address without fetching/decoding, while an
+/// uncached UUID-only reference returns 400 without reaching the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_shm_cache_uuid_hit_reuses_address_and_miss_returns_400() {
+    let (mut app, cache, engine_task) = test_shm_chat_app(|dealer, push| {
+        boxed_test_future(async move {
+            let mut first_data = None;
+            for _ in 0..2 {
+                let add = recv_engine_message(dealer).await;
+                let req = decode_add_request(&add);
+                let [feature] = req.mm_features.as_deref().expect("mm_features") else {
+                    panic!("expected one mm feature");
+                };
+                assert_eq!(feature.mm_hash.as_deref(), Some("uuid:image-1"));
+                let data = feature.data.as_ref().expect("feature data");
+                match &first_data {
+                    None => {
+                        assert!(data.contains_key("address"));
+                        assert!(data.contains_key("monotonic_id"));
+                        assert!(data.contains_key("signature"));
+                        first_data = Some(data.clone());
+                    }
+                    Some(prev) => assert_eq!(data, prev, "UUID-only hit must reuse SHM address"),
+                }
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&req.request_id, default_stream_output_specs()),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    let chat_req = |url: &str, uuid: &str| {
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": false,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": url}, "uuid": uuid}
+            ]}]
+        })
+    };
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req(TINY_PNG_DATA_URI, "image-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(cache.is_cached("uuid:image-1"));
+
+    let (status, body) = post_json(&mut app, "/v1/chat/completions", chat_req("", "image-1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        chat_req("", "missing-uuid"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Cache miss for image at index 0 but data is not provided."),
+        "{body}"
+    );
+
     engine_task.await.expect("mock engine task");
 }
 
@@ -7170,7 +7728,7 @@ async fn non_stream_chat_rejects_invalid_media_as_bad_request() {
     expect_test::expect![[r#"
         400 BadRequestError: base64 decode error: Invalid symbol 32, offset 3.
         400 BadRequestError: image decode error: The image format could not be determined
-        400 BadRequestError: unsupported media scheme: file"#]]
+        400 BadRequestError: local media path is not allowed: /etc/hosts"#]]
     .assert_eq(&rendered.join("\n"));
 }
 
@@ -12205,11 +12763,16 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
         2,
     ));
     let cached_replacement = Arc::downgrade(&replacement);
-    let (stored, _) = cache.put_or_inline(
-        "mm-hash-0",
-        (item, replacement),
-        std::num::NonZeroUsize::MIN,
-    );
+    let stored = cache
+        .put_or_inline(
+            "mm-hash-0",
+            vllm_chat::multimodal::MmCacheItem {
+                data: item,
+                replacement,
+            },
+            std::num::NonZeroUsize::MIN,
+        )
+        .data;
     assert!(
         stored.contains_key("address"),
         "item should be stored in shm"
@@ -15035,6 +15598,63 @@ async fn tokenize_chat_continue_final_vs_new_assistant_differs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn tokenize_chat_replays_assistant_refusal_as_its_text() {
+    let (mut app, _engine_task) = test_app().await;
+    let mut tokenize = async |assistant: serde_json::Value| {
+        post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [
+                    {"role": "user", "content": "Can you share private details?"},
+                    assistant,
+                    {"role": "user", "content": "What alternative did you suggest?"},
+                ],
+            }),
+        )
+        .await
+    };
+    let refusal = "I cannot provide private details, but can suggest public sources.";
+    let (status, as_text) = tokenize(json!({"role": "assistant", "content": refusal})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, without_refusal) = tokenize(json!({"role": "assistant", "content": null})).await;
+
+    for (assistant, expected) in [
+        (json!({"role": "assistant", "refusal": refusal}), &as_text),
+        (
+            json!({"role": "assistant", "content": null, "refusal": refusal}),
+            &as_text,
+        ),
+        (
+            json!({"role": "assistant", "content": [], "refusal": refusal}),
+            &as_text,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "refusal": ""}),
+            &without_refusal,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "refusal": null}),
+            &without_refusal,
+        ),
+    ] {
+        let (status, body) = tokenize(assistant.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{assistant}");
+        assert_eq!(&body, expected, "{assistant}");
+    }
+
+    // A non-string refusal is a 400 even beside non-empty content, which Python
+    // accepts and ignores: the field's type is a string.
+    for content in [json!(null), json!("answer")] {
+        let (status, _) =
+            tokenize(json!({"role": "assistant", "content": content, "refusal": 1})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "content: {content}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn world_size_endpoint_is_dev_mode_only() {
     let (mut app, _engine_task) = test_app().await;
     let response = app
@@ -17009,6 +17629,30 @@ async fn request_validation_reports_canonical_param_across_routes() {
             ),
             Some("stop"),
         ),
+        (
+            "/v1/chat/completions",
+            with_patch(
+                chat_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/v1/completions",
+            with_patch(
+                completion_base.clone(),
+                json!({"repetition_detection": {"max_pattern_size": 4}}),
+            ),
+            Some("repetition_detection"),
+        ),
+        (
+            "/inference/v1/generate",
+            with_patch(
+                generate_base.clone(),
+                json!({"sampling_params": {"repetition_detection": {"max_pattern_size": 4}}}),
+            ),
+            Some("repetition_detection"),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body} -> {json}");
@@ -17021,6 +17665,13 @@ async fn request_validation_reports_canonical_param_across_routes() {
             Some(&expected_value),
             "{uri} {body} -> {json}"
         );
+        if expected_param == Some("repetition_detection") {
+            let message = json["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains("`min_count` must be at least 2"),
+                "{uri} {body} -> {json}"
+            );
+        }
     }
 
     // Valid values previously rejected by `validator`'s artificial bounds are
@@ -17041,4 +17692,974 @@ async fn request_validation_reports_canonical_param_across_routes() {
     );
     let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+}
+
+/// Like Python, omitted `repetition_detection` fields default to 0, so these
+/// disabled forms are accepted and never reach the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_accept_disabled_repetition_detection() {
+    for repetition_detection in [
+        json!({}),
+        json!({"max_pattern_size": 0}),
+        json!({"min_count": 3}),
+    ] {
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            |request| {
+                let sampling_params = request.sampling_params.as_ref().expect("sampling params");
+                assert_eq!(sampling_params.repetition_detection, None);
+            },
+        )
+        .await;
+        let body = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "repetition_detection": repetition_detection,
+        });
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+        engine_task.await.expect("mock engine task");
+    }
+}
+
+mod beam_search {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::{Notify, Semaphore, mpsc};
+
+    use super::*;
+
+    /// A visible byte, so a leaked EOS shows up in the text.
+    const EOS: u32 = b'.' as u32;
+
+    /// The engine's answer to one single-token beam-search step.
+    enum Step {
+        /// Candidates `(token, logprob)`, the sampled token first.
+        Candidates(&'static [(u8, f32)]),
+        Error,
+        /// Never answer.
+        Hang,
+    }
+
+    enum EngineEvent {
+        Add(Box<EngineCoreRequest>),
+        Abort(Vec<String>),
+    }
+
+    /// Answers the first step, then never the second.
+    fn hang_after_first_step(generated: &str) -> Step {
+        match generated {
+            "" => two_step_script(generated),
+            _ => Step::Hang,
+        }
+    }
+
+    /// Greedy decoding takes "a" then "x"; beam search keeps "b".
+    fn two_step_script(generated: &str) -> Step {
+        match generated {
+            "" => Step::Candidates(&[(b'a', -0.4), (b'a', -0.4), (b'b', -0.6), (b'c', -3.0)]),
+            "a" => Step::Candidates(&[(b'x', -1.5), (b'x', -1.5), (b'y', -1.6), (b'.', -2.0)]),
+            "b" => Step::Candidates(&[(b'z', -0.1), (b'z', -0.1), (b'.', -0.2), (b'w', -2.5)]),
+            _ => unreachable!("unexpected beam {generated:?}"),
+        }
+    }
+
+    fn step_logprobs(candidates: &[(u8, f32)]) -> Logprobs {
+        Logprobs {
+            positions: vec![PositionLogprobs {
+                entries: (0..)
+                    .zip(candidates)
+                    .map(|(index, &(token, logprob))| TokenLogprob {
+                        token_id: token.into(),
+                        logprob,
+                        rank: u32::max(index, 1),
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    /// Serve requests from an engine that answers each step with `script`.
+    async fn beam_test_app(
+        script: fn(&str) -> Step,
+    ) -> (
+        axum::Router,
+        MockEngineTask,
+        mpsc::UnboundedReceiver<EngineEvent>,
+    ) {
+        beam_test_app_with_backend(FakeChatBackend::new(), None, script, |llm| llm).await
+    }
+
+    async fn beam_test_app_with_backend<L: Llm>(
+        mut backend: FakeChatBackend,
+        mm_processor_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
+        script: fn(&str) -> Step,
+        wrap_llm: impl FnOnce(EngineCoreLlm) -> L,
+    ) -> (
+        axum::Router,
+        MockEngineTask,
+        mpsc::UnboundedReceiver<EngineEvent>,
+    ) {
+        let ipc = IpcNamespace::new().expect("create ipc namespace");
+        let handshake_address = ipc.handshake_endpoint();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+
+        let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+            handshake_address.clone(),
+            b"engine-openai-beam-search".to_vec(),
+            move |dealer, push| {
+                boxed_test_future(async move {
+                    // The first step extends the bare prompt.
+                    let mut prompt_len = None;
+                    loop {
+                        let message = recv_engine_message(dealer).await;
+                        if message[0].as_ref() == [0x01] {
+                            let ids = rmp_serde::from_slice(&message[1]).expect("decode abort");
+                            let _ = events_tx.send(EngineEvent::Abort(ids));
+                            continue;
+                        }
+                        // Media tensors travel in auxiliary frames.
+                        let request = decode_add_request(&message);
+                        let prompt = decode_prompt_token_ids(&request).expect("prompt token ids");
+                        let prompt_len = *prompt_len.get_or_insert(prompt.len());
+                        let generated = String::from_utf8(
+                            prompt[prompt_len..].iter().map(|&id| id as u8).collect(),
+                        )
+                        .expect("ascii beam");
+                        let request_id = request.request_id.clone();
+                        let _ = events_tx.send(EngineEvent::Add(Box::new(request)));
+                        let output = match script(&generated) {
+                            Step::Candidates(candidates) => request_output_with_logprobs(
+                                &request_id,
+                                vec![candidates[0].0.into()],
+                                Some(EngineCoreFinishReason::Length),
+                                None,
+                                Some(step_logprobs(candidates)),
+                                None,
+                            ),
+                            Step::Error => request_output(
+                                &request_id,
+                                vec![],
+                                Some(EngineCoreFinishReason::Error),
+                            ),
+                            Step::Hang => continue,
+                        };
+                        let outputs = RequestBatchOutputs {
+                            outputs: vec![output],
+                            ..Default::default()
+                        };
+                        send_outputs(push, outputs.into()).await;
+                    }
+                })
+            },
+        ));
+
+        let client = EngineCoreClient::connect(
+            EngineCoreClientConfig::new_single(handshake_address)
+                .with_model_name("test-model")
+                .with_local_input_output_addresses(
+                    Some(ipc.input_endpoint()),
+                    Some(ipc.output_endpoint()),
+                ),
+        )
+        .await
+        .expect("connect client");
+        backend.sampling_hints.primary_eos_token_id = Some(EOS);
+        let chat = ChatLlm::from_shared_backend(wrap_llm(test_llm(client)), Arc::new(backend))
+            .with_mm_processor_cache(mm_processor_cache);
+        // Scale-out serves `/inference/v1/abort_requests`.
+        let app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+        (app, engine_task, events_rx)
+    }
+
+    /// The step requests the engine received, as `(prompt suffix, max_tokens,
+    /// logprobs, beam index in the internal request ID)`, by step and then by
+    /// suffix, since the requests of a step race to the engine.
+    fn step_requests(
+        events: &mut mpsc::UnboundedReceiver<EngineEvent>,
+        prompt_len: usize,
+    ) -> Vec<(String, u32, Option<i32>, String)> {
+        let mut requests: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                EngineEvent::Add(request) => Some(request),
+                EngineEvent::Abort(_) => None,
+            })
+            .map(|request| {
+                let prompt = decode_prompt_token_ids(&request).expect("prompt token ids");
+                let params = request.sampling_params.expect("sampling params");
+                (
+                    prompt[prompt_len..].iter().map(|&id| id as u8 as char).collect::<String>(),
+                    params.max_tokens,
+                    params.logprobs,
+                    (request.request_id.rsplit_once("-beam-").expect("beam request ID").1)
+                        .to_string(),
+                )
+            })
+            .collect();
+        requests.sort_by(|a, b| (a.0.len(), &a.0).cmp(&(b.0.len(), &b.0)));
+        requests
+    }
+
+    /// Beams come back best first: length-capped "bz", then "b" stopped at EOS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn completions_beam_search_returns_beams_in_score_order() {
+        let (mut app, engine_task, mut events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                "temperature": 0, "add_special_tokens": false}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        expect_test::expect![[r#"
+            [
+                Object {
+                    "index": Number(0),
+                    "text": String("bz"),
+                    "logprobs": Null,
+                    "finish_reason": String("length"),
+                    "stop_reason": Null,
+                    "prompt_logprobs": Null,
+                    "token_ids": Null,
+                    "prompt_token_ids": Null,
+                    "routed_experts": Null,
+                    "weight_versions": Null,
+                },
+                Object {
+                    "index": Number(1),
+                    "text": String("b"),
+                    "logprobs": Null,
+                    "finish_reason": String("stop"),
+                    "stop_reason": Number(46),
+                    "prompt_logprobs": Null,
+                    "token_ids": Null,
+                    "prompt_token_ids": Null,
+                    "routed_experts": Null,
+                    "weight_versions": Null,
+                },
+            ]
+        "#]]
+        .assert_debug_eq(body["choices"].as_array().unwrap());
+        // The prompt counts once.
+        expect_test::expect![[r#"{"prompt_tokens":2,"total_tokens":5,"completion_tokens":3,"completion_tokens_details":null}"#]]
+            .assert_eq(&body["usage"].to_string());
+
+        // One request for the first step, then one per live beam.
+        expect_test::expect![[r#"
+            [
+                (
+                    "",
+                    1,
+                    Some(
+                        4,
+                    ),
+                    "0",
+                ),
+                (
+                    "a",
+                    1,
+                    Some(
+                        4,
+                    ),
+                    "0",
+                ),
+                (
+                    "b",
+                    1,
+                    Some(
+                        4,
+                    ),
+                    "1",
+                ),
+            ]
+        "#]]
+        .assert_debug_eq(&step_requests(&mut events, 2));
+        engine_task.abort_and_join().await;
+    }
+
+    /// Like Python, each prompt of a batch runs its own search: its beams take
+    /// the next choice indices and its prompt counts once in usage.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn completions_beam_search_searches_each_batched_prompt() {
+        let (mut app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": ["hi", "yo"], "max_tokens": 2, "n": 2, "use_beam_search": true,
+                "echo": true, "add_special_tokens": false}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let choices = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| json!([choice["index"], choice["text"], choice["finish_reason"]]))
+            .collect::<Vec<_>>();
+        expect_test::expect![[
+            r#"[[0,"hibz","length"],[1,"hib","stop"],[2,"yobz","length"],[3,"yob","stop"]]"#
+        ]]
+        .assert_eq(&json!(choices).to_string());
+        expect_test::expect![[r#"{"prompt_tokens":4,"total_tokens":10,"completion_tokens":6,"completion_tokens_details":null}"#]].assert_eq(&body["usage"].to_string());
+        engine_task.abort_and_join().await;
+    }
+
+    /// Logprobs lead with the token each beam took.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_returns_one_message_per_beam() {
+        let (mut app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "n": 2,
+                "use_beam_search": true, "logprobs": true, "top_logprobs": 1}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let choices = body["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| {
+                let tokens = choice["logprobs"]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|content| {
+                        let top = content["top_logprobs"].as_array().unwrap();
+                        format!("{}{:?}", content["token"], top.len())
+                    })
+                    .collect::<Vec<_>>();
+                json!([
+                    choice["index"],
+                    choice["message"]["content"],
+                    choice["finish_reason"],
+                    tokens
+                ])
+            })
+            .collect::<Vec<_>>();
+        expect_test::expect![[
+            r#"[[0,"bz","length",["\"b\"1","\"z\"1"]],[1,"b","stop",["\"b\"1"]]]"#
+        ]]
+        .assert_eq(&json!(choices).to_string());
+        engine_task.abort_and_join().await;
+    }
+
+    /// A chat search rejects unsupported values before it fetches or
+    /// processes the media.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_rejects_before_preparing_media() {
+        let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
+        let (mut app, engine_task, mut events) =
+            beam_test_app_with_backend(backend, None, two_step_script, |llm| llm).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}],
+                "n": 2, "use_beam_search": true, "top_p": 0.5}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "top_p", "{body}");
+        assert!(events.try_recv().is_err(), "no step reached the engine");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Every step resubmits the prompt's media, which one shm handle cannot
+    /// cover, so a search sends the image's tensors and leaves the cache alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_bypasses_shm_processor_cache() {
+        let cache = Arc::new(
+            MmProcessorShmCache::create(MmCacheConfig {
+                shm_name: MmCacheConfig::unique_shm_name(),
+                data_buffer_size: 64 << 20,
+                max_object_size: 16 << 20,
+            })
+            .expect("create shm cache"),
+        );
+        cache.set_n_readers(1);
+        let backend = FakeChatBackend::with_multimodal_model_info(qwen_multimodal_model_info());
+        let (mut app, engine_task, mut events) =
+            beam_test_app_with_backend(backend, Some(cache.clone()), two_step_script, |llm| llm)
+                .await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "describe "},
+                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}}
+                ]}],
+                "max_tokens": 2, "n": 2, "use_beam_search": true}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let steps = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                EngineEvent::Add(request) => Some(request),
+                EngineEvent::Abort(_) => None,
+            })
+            .map(|request| {
+                let features = request.mm_features.expect("multimodal features");
+                assert_eq!(features.len(), 1);
+                let data = features[0].data.as_ref().expect("feature data");
+                assert!(data.contains_key("pixel_values"), "{:?}", data.keys());
+            })
+            .count();
+        assert_eq!(steps, 3, "one first step, then one step per beam");
+        assert_eq!(
+            cache.cached_len(),
+            0,
+            "beam search must not use the shm cache"
+        );
+        engine_task.abort_and_join().await;
+    }
+
+    /// Like Python, a streamed search sends each beam whole once it finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_streams_each_beam_whole() {
+        let (app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                            "n": 2, "use_beam_search": true, "stream": true,
+                            "stream_options": {"include_usage": true}})
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(sse_data_payloads(text).last(), Some(&"[DONE]"));
+
+        let mut choices = std::collections::BTreeMap::<u64, (String, String)>::new();
+        let mut usage = serde_json::Value::Null;
+        for chunk in sse_json_payloads(text) {
+            for choice in chunk["choices"].as_array().unwrap() {
+                let entry = choices.entry(choice["index"].as_u64().unwrap()).or_default();
+                entry.0 += choice["delta"]["content"].as_str().unwrap_or_default();
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    entry.1 = reason.to_string();
+                }
+            }
+            if !chunk["usage"].is_null() {
+                usage = chunk["usage"].clone();
+                assert!(chunk.get("metrics").is_none_or(serde_json::Value::is_null));
+            }
+        }
+        expect_test::expect![[r#"{"0":["bz","length"],"1":["b","stop"]}"#]]
+            .assert_eq(&json!(choices).to_string());
+        assert_eq!(usage["completion_tokens"], 3, "{usage}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Like Python, echo prepends the final assistant message to every beam
+    /// without asking for prompt logprobs, which beam search does not compute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_echoes_the_final_message() {
+        let (mut app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok "}],
+                "add_generation_prompt": false, "continue_final_message": true,
+                "echo": true, "max_tokens": 2, "n": 2, "use_beam_search": true,
+                "response_format": {"type": "text"}}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let contents = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["message"]["content"].clone())
+            .collect::<Vec<_>>();
+        expect_test::expect![[r#"["ok bz","ok b"]"#]].assert_eq(&json!(contents).to_string());
+        assert!(body["prompt_logprobs"].is_null(), "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Steps ask for the requested logprobs when more than the `2 * n` that rank
+    /// candidates, so every position reports as many as a non-beam request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_steps_request_the_larger_logprobs() {
+        let mut results = Vec::new();
+        for logprobs in [1, 5] {
+            let (mut app, engine_task, mut events) = beam_test_app(two_step_script).await;
+            let (status, body) = post_json(
+                &mut app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 1, "n": 1, "use_beam_search": true,
+                    "logprobs": logprobs, "add_special_tokens": false}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let steps = step_requests(&mut events, 2);
+            results.push(format!(
+                "logprobs={logprobs}: step logprobs {:?}",
+                steps[0].2
+            ));
+            engine_task.abort_and_join().await;
+        }
+        expect_test::expect![[r#"
+            logprobs=1: step logprobs Some(2)
+            logprobs=5: step logprobs Some(5)"#]]
+        .assert_eq(&results.join("\n"));
+    }
+
+    /// A beam that stops at EOS on its first token reports empty logprobs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_eos_only_beam_has_empty_logprobs() {
+        fn script(generated: &str) -> Step {
+            match generated {
+                "" => Step::Candidates(&[(b'.', -0.1), (b'.', -0.1), (b'a', -2.0)]),
+                "a" => Step::Candidates(&[(b'x', -1.0), (b'x', -1.0), (b'y', -2.0)]),
+                _ => unreachable!("unexpected beam {generated:?}"),
+            }
+        }
+        let beam = json!({"max_tokens": 2, "n": 1, "use_beam_search": true});
+        let mut chat = json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": true});
+        let mut completion = json!({"prompt": "hi", "logprobs": 1});
+        for request in [&mut chat, &mut completion] {
+            request.as_object_mut().unwrap().extend(beam.as_object().unwrap().clone());
+        }
+
+        let mut results = Vec::new();
+        for (path, request) in [
+            ("/v1/chat/completions", chat),
+            ("/v1/completions", completion),
+        ] {
+            // The scripted engine reads beams relative to its first prompt.
+            let (mut app, engine_task, _events) = beam_test_app(script).await;
+            let (status, body) = post_json(&mut app, path, request).await;
+            let choice = &body["choices"][0];
+            results.push(format!(
+                "{path}: {status} {} {}",
+                choice["finish_reason"], choice["logprobs"]
+            ));
+            engine_task.abort_and_join().await;
+        }
+        expect_test::expect![[r#"
+            /v1/chat/completions: 200 OK "stop" {"content":[]}
+            /v1/completions: 200 OK "stop" {"tokens":[],"token_logprobs":[],"top_logprobs":[],"text_offset":[]}"#]].assert_eq(&results.join("\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_step_error_fails_the_request() {
+        fn script(generated: &str) -> Step {
+            match generated {
+                "a" => Step::Error,
+                generated => two_step_script(generated),
+            }
+        }
+        let (mut app, engine_task, _events) = beam_test_app(script).await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// A client that goes away mid-search aborts the step requests in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn dropped_beam_search_aborts_in_flight_steps() {
+        let (app, engine_task, mut events) = beam_test_app(hang_after_first_step).await;
+        // The router outlives the request, as in a server.
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true}),
+            )
+            .await
+        });
+
+        let mut in_flight = BTreeSet::new();
+        while in_flight.len() < 3 {
+            match events.recv().await.expect("engine event") {
+                EngineEvent::Add(request) => in_flight.insert(request.request_id),
+                EngineEvent::Abort(_) => panic!("aborted before the client went away"),
+            };
+        }
+        request.abort();
+        let mut aborted = BTreeSet::new();
+        while aborted.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("abort timeout")
+                .expect("engine event")
+            {
+                EngineEvent::Abort(ids) => aborted.extend(ids),
+                EngineEvent::Add(request) => panic!("unexpected step {}", request.request_id),
+            }
+        }
+        // The first step finished; both second-step requests are aborted.
+        assert!(aborted.iter().all(|id| id.ends_with("-beam-0") || id.ends_with("-beam-1")));
+        assert!(
+            aborted.is_subset(&in_flight),
+            "{aborted:?} not in {in_flight:?}"
+        );
+        engine_task.abort_and_join().await;
+    }
+
+    /// `/inference/v1/abort_requests` by the request ID cancels the search,
+    /// which aborts each in-flight step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn abort_by_request_id_cancels_in_flight_beam_steps() {
+        let (app, engine_task, mut events) = beam_test_app(hang_after_first_step).await;
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                    "request_id": "beam-1"}),
+            )
+            .await
+        });
+
+        let mut in_flight = BTreeSet::new();
+        while in_flight.len() < 3 {
+            match events.recv().await.expect("engine event") {
+                EngineEvent::Add(request) => in_flight.insert(request.request_id),
+                EngineEvent::Abort(_) => panic!("aborted before the abort request"),
+            };
+        }
+        let request_id = "cmpl-beam-1";
+        let (status, body) = post_json(
+            &mut app.clone(),
+            "/inference/v1/abort_requests",
+            json!({"request_ids": [request_id]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut aborted = BTreeSet::new();
+        while aborted.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("abort timeout")
+                .expect("engine event")
+            {
+                EngineEvent::Abort(ids) => aborted.extend(ids),
+                EngineEvent::Add(request) => panic!("unexpected step {}", request.request_id),
+            }
+        }
+        // The first step finished; both second-step requests are aborted.
+        assert!(
+            aborted.is_subset(&in_flight),
+            "{aborted:?} not in {in_flight:?}"
+        );
+        assert!(aborted.iter().all(|id| id.starts_with(&format!("{request_id}-"))));
+        let (status, body) = request.await.expect("request task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let finish_reasons = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["finish_reason"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    /// Holds the requests after the first, the second step's, before they
+    /// submit, when no step request is in flight.
+    struct SecondStepGate {
+        llm: EngineCoreLlm,
+        requests: AtomicUsize,
+        entered: Arc<Notify>,
+        release: Arc<Semaphore>,
+        /// Fail every engine abort.
+        fail_abort: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Llm for SecondStepGate {
+        fn info(&self) -> &LlmInfo {
+            Llm::info(&self.llm)
+        }
+
+        fn subscribe_health(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.llm.subscribe_health()
+        }
+
+        fn subscribe_readiness(&self) -> tokio::sync::watch::Receiver<bool> {
+            self.llm.subscribe_readiness()
+        }
+
+        async fn check_health_generate(&self, timeout: Duration) -> Result<(), vllm_llm::NotReady> {
+            self.llm.check_health_generate(timeout).await
+        }
+
+        async fn generate_n(
+            &self,
+            request: GenerateRequest,
+            n: NonZeroU32,
+        ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
+            if self.requests.fetch_add(1, Ordering::SeqCst) >= 1 {
+                self.entered.notify_one();
+                // Passed on to the next held request when dropped.
+                let _permit = self.release.acquire().await;
+            }
+            Llm::generate_n(&self.llm, request, n).await
+        }
+
+        async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+            if self.fail_abort {
+                return Err(vllm_llm::Error::Unavailable {
+                    message: "engine abort failed".to_string(),
+                });
+            }
+            self.llm.abort(external_ids).await
+        }
+
+        async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
+            self.llm.shutdown().await
+        }
+    }
+
+    /// An abort by the request ID that arrives between two steps, when no step
+    /// request is in flight, still ends the search, even when the engine abort
+    /// fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn abort_by_request_id_between_beam_steps_ends_the_search() {
+        for fail_abort in [false, true] {
+            abort_between_beam_steps(fail_abort).await;
+        }
+    }
+
+    async fn abort_between_beam_steps(fail_abort: bool) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Semaphore::new(0));
+        let gate = |llm| SecondStepGate {
+            llm,
+            requests: AtomicUsize::new(0),
+            entered: entered.clone(),
+            release: release.clone(),
+            fail_abort,
+        };
+        let (app, engine_task, mut events) =
+            beam_test_app_with_backend(FakeChatBackend::new(), None, two_step_script, gate).await;
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                    "request_id": "beam-1"}),
+            )
+            .await
+        });
+
+        entered.notified().await;
+        let (status, body) = post_json(
+            &mut app.clone(),
+            "/inference/v1/abort_requests",
+            json!({"request_ids": ["cmpl-beam-1"]}),
+        )
+        .await;
+        assert_eq!(status.is_success(), !fail_abort, "{body}");
+        release.add_permits(1);
+
+        let (status, body) = request.await.expect("request task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let finish_reasons = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["finish_reason"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
+        // Only the first step reached the engine.
+        let mut steps = 0;
+        while let Ok(event) = events.try_recv() {
+            steps += matches!(event, EngineEvent::Add(_)) as usize;
+        }
+        assert_eq!(steps, 1);
+        engine_task.abort_and_join().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_rejects_unsupported_requests() {
+        let (mut app, engine_task) = test_app_with_engine_handle().await;
+        let completion = json!({"prompt": "hi", "use_beam_search": true});
+        let chat = json!({"messages": [{"role": "user", "content": "hi"}],
+            "use_beam_search": true});
+        let mut errors = Vec::new();
+        for (path, base, extra) in [
+            ("/v1/completions", &completion, json!({"stream": true})),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"echo": true, "logprobs": 1}),
+            ),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"echo": true, "max_tokens": 0}),
+            ),
+            ("/v1/completions", &completion, json!({"n": 0})),
+            ("/v1/completions", &completion, json!({"top_p": 0.5})),
+            ("/v1/completions", &completion, json!({"stop": ["x"]})),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"allowed_token_ids": [1]}),
+            ),
+            ("/v1/completions", &completion, json!({"n": 100})),
+            ("/v1/completions", &completion, json!({"logprobs": 21})),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"logprobs": 1, "logprob_token_ids": [1]}),
+            ),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"kv_transfer_params": {"do_remote_decode": true}}),
+            ),
+            (
+                "/v1/chat/completions",
+                &chat,
+                json!({"ec_transfer_params": {"do_remote_encode": true}}),
+            ),
+            ("/v1/chat/completions", &chat, json!({"seed": 1})),
+            (
+                "/v1/chat/completions",
+                &chat,
+                json!({"response_format": {"type": "json_object"}}),
+            ),
+            (
+                "/v1/completions",
+                &completion,
+                json!({"response_format": {"type": "json_object"}}),
+            ),
+            (
+                "/v1/completions",
+                &json!({"prompt": "hi"}),
+                json!({"length_penalty": 2.0}),
+            ),
+        ] {
+            let mut body = base.clone();
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (status, error) = post_json(&mut app, path, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+            errors.push(format!(
+                "{extra} -> {} {}",
+                error["error"]["param"], error["error"]["message"]
+            ));
+        }
+        expect_test::expect![[r#"
+            {"stream":true} -> null "Streaming is not currently supported with beam search"
+            {"echo":true,"logprobs":1} -> "echo" "`echo` with `logprobs` is not supported with beam search because beam search does not compute prompt logprobs."
+            {"echo":true,"max_tokens":0} -> "max_tokens" "max_tokens=0 is not supported with beam search."
+            {"n":0} -> "n" "n must be at least 1, got 0."
+            {"top_p":0.5} -> "top_p" "`top_p` is not supported with beam search."
+            {"stop":["x"]} -> "stop" "`stop` is not supported with beam search."
+            {"allowed_token_ids":[1]} -> "allowed_token_ids" "`allowed_token_ids` is not supported with beam search."
+            {"n":100} -> "logprobs" "requested logprobs of 200, which is greater than max allowed: 20"
+            {"logprobs":21} -> "logprobs" "requested logprobs of 21, which is greater than max allowed: 20"
+            {"logprobs":1,"logprob_token_ids":[1]} -> "logprob_token_ids" "`logprob_token_ids` is not supported with beam search."
+            {"kv_transfer_params":{"do_remote_decode":true}} -> "kv_transfer_params" "`kv_transfer_params` is not supported with beam search."
+            {"ec_transfer_params":{"do_remote_encode":true}} -> "ec_transfer_params" "`ec_transfer_params` is not supported with beam search."
+            {"seed":1} -> "seed" "`seed` is not supported with beam search."
+            {"response_format":{"type":"json_object"}} -> "response_format" "`response_format` is not supported with beam search."
+            {"response_format":{"type":"json_object"}} -> "response_format" "`response_format` is not supported with beam search."
+            {"length_penalty":2.0} -> "length_penalty" "length_penalty is only supported with use_beam_search.""#]].assert_eq(&errors.join("\n"));
+        engine_task.abort_and_join().await;
+    }
+
+    /// Tools work unless `tool_choice` or a strict tool implies a grammar.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_accepts_tools_without_a_grammar() {
+        let mut statuses = Vec::new();
+        for (tool_choice, strict) in [
+            ("auto", false),
+            ("none", false),
+            ("required", false),
+            ("auto", true),
+        ] {
+            let tools = json!([{"type": "function", "function": {"name": "search",
+                "strict": strict, "parameters": {"type": "object", "properties": {}}}}]);
+            let (mut app, engine_task, _events) = beam_test_app_with_backend(
+                FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+                None,
+                two_step_script,
+                |llm| llm,
+            )
+            .await;
+            let (status, body) = post_json(
+                &mut app,
+                "/v1/chat/completions",
+                json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                    "n": 2, "use_beam_search": true, "tools": tools,
+                    "tool_choice": tool_choice}),
+            )
+            .await;
+            statuses.push(format!(
+                "{tool_choice}, strict={strict}: {status} {} {}",
+                body["error"]["param"], body["error"]["message"]
+            ));
+            engine_task.abort_and_join().await;
+        }
+        expect_test::expect![[r#"
+            auto, strict=false: 200 OK null null
+            none, strict=false: 200 OK null null
+            required, strict=false: 400 Bad Request "tool_choice" "Tool calling that constrains output is not supported with beam search: `tool_choice` `required` or a named function, strict tools or `--tool-strict-level`, or a tool parser that always constrains output."
+            auto, strict=true: 400 Bad Request "tools" "Tool calling that constrains output is not supported with beam search: `tool_choice` `required` or a named function, strict tools or `--tool-strict-level`, or a tool parser that always constrains output.""#]]
+        .assert_eq(&statuses.join("\n"));
+    }
+
+    /// Like Python, default beam fields are accepted without beam search.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn default_beam_fields_are_accepted_without_beam_search() {
+        let (mut app, engine_task) = test_app_with_engine_handle().await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": "hi", "n": 1, "length_penalty": 1.0, "use_beam_search": false}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["choices"].as_array().unwrap().len(), 1);
+        engine_task.abort_and_join().await;
+    }
 }
