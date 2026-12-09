@@ -6804,11 +6804,8 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
 
 @pytest.mark.parametrize("lookahead", [0, 1])
 @pytest.mark.parametrize("fa_block_size,dcp", [(16, 1), (16, 8), (128, 1)])
-def test_mamba_decode_retains_only_latest_common_boundary(
-    fa_block_size, dcp, lookahead
-):
-    """A replay reaches the last full attention boundary after newer, unusable
-    Mamba boundaries were crossed, without holding their intermediate states."""
+def test_mamba_decode_retains_reusable_checkpoints(fa_block_size, dcp, lookahead):
+    """A replay reaches the native DCP checkpoint or the last common boundary."""
     mamba_block_size, hash_block_size = 16, 4
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     _replace_group(config, 0, block_size=fa_block_size)
@@ -6850,7 +6847,8 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         held = manager.get_blocks(req0.request_id).blocks[1]
         peak = max(peak, sum(not block.is_null for block in held))
         assert peak <= 3 + lookahead
-    resume = req0.num_computed_tokens // alignment * alignment
+    resume_alignment = mamba_block_size if dcp > 1 else alignment
+    resume = req0.num_computed_tokens // resume_alignment * resume_alignment
     manager.free(req0)
 
     req1 = make_request(
@@ -6862,7 +6860,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     )
     assert manager.get_computed_blocks(req1)[1] == resume
     assert peak == (2 if alignment == mamba_block_size else 3) + lookahead
-    assert req0.num_computed_tokens - resume < alignment
+    assert req0.num_computed_tokens - resume < resume_alignment
     assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
 
     changed = list(req0.all_token_ids)
@@ -6877,11 +6875,47 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     assert manager.get_computed_blocks(divergent)[1] == 48
 
 
+@pytest.mark.parametrize("prompt_len,edit_at,fallback", [(20, 72, 64), (84, 95, 80)])
+def test_mamba_dcp_decode_tail_keeps_earlier_hits(prompt_len, edit_at, fallback):
+    """Index the latest native Mamba state and preserve shorter prefix hits."""
+    config = _make_hybrid_kv_cache_config(16, 200, ["mamba", "full"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=16,
+        scheduler_block_size=64,
+        dcp_world_size=4,
+        retention_interval=0,
+    )
+    req = make_request("decode", list(range(prompt_len)), 16, sha256)
+    for end in (*range(16, prompt_len, 16), prompt_len):
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, end - req.num_computed_tokens) is not None
+        req.num_computed_tokens = end
+    for token in range(prompt_len, 115):
+        manager.new_step_starts()
+        req.append_output_token_ids(token)
+        assert manager.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+    manager.free(req)
+
+    tokens = list(req.all_token_ids) + [200, 201]
+    replay = make_request("replay", tokens, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 112
+    isolated = make_request("isolated", tokens, 16, sha256, cache_salt="other")
+    assert manager.get_computed_blocks(isolated)[1] == 0
+    tokens[edit_at] = 300
+    edited = make_request("edited", tokens, 16, sha256)
+    assert manager.get_computed_blocks(edited)[1] == fallback
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
+
+
 @pytest.mark.parametrize(
     "attn_block_size,dcp,retention_interval,expected_blocks",
     [
         (16, 1, 0, 2),
-        (16, 8, 0, 3),
+        (16, 8, 0, 4),
         (128, 1, 0, 3),
         (16, 8, None, 2),
         (128, 1, None, 2),
@@ -6890,7 +6924,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
 def test_mamba_decode_common_boundary_capacity_reservation(
     attn_block_size, dcp, retention_interval, expected_blocks
 ):
-    """Only mismatched-grid sparse retention reserves the third Mamba state."""
+    """Reserve common and native checkpoints for sparse retention under DCP."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(

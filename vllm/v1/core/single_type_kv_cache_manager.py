@@ -873,6 +873,20 @@ class SingleTypeKVCacheManager(ABC):
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    def cache_decode_boundary(self, request: Request, boundary: int) -> None:
+        """Make existing attention KV reachable at a recurrent checkpoint."""
+        block_idx, partial_tokens = divmod(boundary, self.block_size)
+        blocks = self.req_to_blocks.get(request.request_id, ())
+        if partial_tokens and block_idx < len(blocks):
+            self.block_pool.cache_partial_block(
+                request=request,
+                block=blocks[block_idx],
+                num_tokens=boundary,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_size=self.block_size,
+                keep_shorter_hashes=True,
+            )
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1909,6 +1923,8 @@ class MambaManager(SingleTypeKVCacheManager):
             return (
                 2
                 + decode_hold
+                # A compatible DCP layout can also pin the native checkpoint.
+                + int(decode_hold and dcp_size > 1)
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
             )
@@ -1957,6 +1973,7 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval == 0
         )
+        self.decode_tail_alignment = 0
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
@@ -1965,6 +1982,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self.last_state_block_idx: dict[str, int] = {}
             self._num_retired_blocks: dict[str, int] = {}
             self._decode_resume_blocks: dict[str, int] = {}
+            self._decode_tail_blocks: dict[str, int] = {}
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
             # Block indices left holding a mid-block input state when a prefill
@@ -2133,20 +2151,26 @@ class MambaManager(SingleTypeKVCacheManager):
         if first_block >= last_block:
             return
         freed: list[KVCacheBlock] = []
-        resume_idx = self._decode_resume_blocks.get(request_id)
+        pinned = (
+            self._decode_resume_blocks.get(request_id),
+            self._decode_tail_blocks.get(request_id),
+        )
         # Mamba prefill leaves null gaps between states awaiting retirement.
         for i in range(last_block - 1, first_block - 1, -1):
-            if i == resume_idx or blocks[i].is_null:
+            if i in pinned or blocks[i].is_null:
                 continue
             freed.append(blocks[i])
             blocks[i] = self._null_block
         if freed:
             self.block_pool.free_blocks(freed)
-        # Keep a held pin inside the range so it is retired once superseded.
-        self._num_retired_blocks[request_id] = (
-            resume_idx
-            if resume_idx is not None and first_block <= resume_idx < last_block
-            else last_block
+        # Revisit held checkpoints so they can retire when superseded.
+        self._num_retired_blocks[request_id] = min(
+            (
+                idx
+                for idx in pinned
+                if idx is not None and first_block <= idx < last_block
+            ),
+            default=last_block,
         )
 
     def remove_skipped_blocks(
@@ -2156,18 +2180,22 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None = None,
     ) -> None:
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
+            boundary = round_down(processed_computed_tokens, self.scheduler_block_size)
             resume_idx = self._decode_resume_block_idx(
-                request_id, processed_computed_tokens, num_prompt_tokens
+                request_id, boundary, num_prompt_tokens
             )
-            blocks = self.req_to_blocks.get(request_id, [])
-            if (
-                resume_idx is not None
-                and resume_idx < len(blocks)
-                and not blocks[resume_idx].is_null
-            ):
-                # Hold one common-boundary state; `_remove_blocks_in_range`
-                # retires the previous one and the states in between.
+            if resume_idx is not None:
                 self._decode_resume_blocks[request_id] = resume_idx
+            if self.decode_tail_alignment:
+                tail = round_down(processed_computed_tokens, self.decode_tail_alignment)
+                if tail == boundary:
+                    self._decode_tail_blocks.pop(request_id, None)
+                elif (
+                    tail_idx := self._decode_resume_block_idx(
+                        request_id, tail, num_prompt_tokens
+                    )
+                ) is not None:
+                    self._decode_tail_blocks[request_id] = tail_idx
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
         )
@@ -2182,7 +2210,11 @@ class MambaManager(SingleTypeKVCacheManager):
             # with a null block.
             if (
                 last_state_block_idx is not None
-                and last_state_block_idx != self._decode_resume_blocks.get(request_id)
+                and last_state_block_idx
+                not in (
+                    self._decode_resume_blocks.get(request_id),
+                    self._decode_tail_blocks.get(request_id),
+                )
                 and last_state_block_idx
                 < cdiv(processed_computed_tokens, self.block_size) - 1
             ):
@@ -2578,6 +2610,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
             self._decode_resume_blocks.pop(request_id, None)
+            self._decode_tail_blocks.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
@@ -2652,50 +2685,58 @@ class MambaManager(SingleTypeKVCacheManager):
                     self.cached_blocks_this_step.add(block.block_hash)
 
     def _decode_resume_block_idx(
-        self, request_id: str, processed_tokens: int, num_prompt_tokens: int
+        self, request_id: str, boundary: int, num_prompt_tokens: int
     ) -> int | None:
-        """Index of the state block at the latest common boundary past the
-        prompt, or `None` if there is none."""
-        boundary = round_down(processed_tokens, self.scheduler_block_size)
+        """Find a materialized state at the decode boundary."""
         idx = boundary // self.block_size - 1
         if idx < num_prompt_tokens // self.block_size:
             return None
         blocks = self.req_to_blocks.get(request_id, ())
-        if idx < len(blocks) and blocks[idx].is_null:
+        if idx >= len(blocks) or blocks[idx].is_null:
             return None
         if self.prefix_caching and idx in self._mid_block_states.get(request_id, ()):
             return None
         return idx
 
+    def cache_decode_checkpoint(self, request: Request, boundary: int) -> bool:
+        """Publish an exact decode checkpoint and report whether its key exists."""
+        idx = self._decode_resume_block_idx(
+            request.request_id, boundary, request.num_prompt_tokens
+        )
+        if idx is None:
+            return False
+        blocks = self.req_to_blocks[request.request_id]
+        block = blocks[idx]
+        if block.block_hash is not None:
+            hash_idx = boundary // self.block_pool.hash_block_size - 1
+            return (
+                block.block_hash_num_tokens == boundary
+                and get_block_hash(block.block_hash) == request.block_hashes[hash_idx]
+            )
+        self.block_pool.cache_full_blocks(
+            request=request,
+            blocks=blocks,
+            num_cached_blocks=idx,
+            num_full_blocks=idx + 1,
+            block_size=self.block_size,
+            kv_cache_group_id=self.kv_cache_group_id,
+        )
+        self._record_tip(request.request_id, block)
+        return True
+
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state and deprioritize
         superseded states."""
         if self.keep_decode_resume_state:
-            blocks = self.req_to_blocks.get(request.request_id, [])
-            idx = self._decode_resume_block_idx(
-                request.request_id,
-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                request.num_prompt_tokens,
+            boundary = round_down(
+                request.num_computed_tokens - request.num_in_flight_tokens,
+                self.scheduler_block_size,
             )
             num_hashed_tokens = (
                 len(request.block_hashes) * self.block_pool.hash_block_size
             )
-            if (
-                idx is not None
-                and idx < len(blocks)
-                and not blocks[idx].is_null
-                and blocks[idx].block_hash is None
-                and num_hashed_tokens >= (idx + 1) * self.block_size
-            ):
-                self.block_pool.cache_full_blocks(
-                    request=request,
-                    blocks=blocks,
-                    num_cached_blocks=idx,
-                    num_full_blocks=idx + 1,
-                    block_size=self.block_size,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                )
-                self._record_tip(request.request_id, blocks[idx])
+            if boundary <= num_hashed_tokens:
+                self.cache_decode_checkpoint(request, boundary)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 

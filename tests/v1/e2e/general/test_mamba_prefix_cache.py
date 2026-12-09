@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import lcm
 from typing import Any
 
 import pytest
 import torch
 
 import vllm.envs as envs
+from tests.models.utils import check_logprobs_close
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.distributed import cleanup_dist_env_and_memory
@@ -19,6 +21,8 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
@@ -57,6 +61,95 @@ NUM_HIDDEN_LAYERS = 1
 cur_step_action_idx = 0
 cur_step_action: StepAction | None = None
 step_actions: list[StepAction] = []
+
+
+@create_new_process_for_each_test()
+def test_mamba_decode_partial_attention_key(monkeypatch: pytest.MonkeyPatch):
+    """A partial attention key reaches the latest retained Mamba decode state;
+    replaying it produces the same greedy result as a cold prefill."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    engine = LLM(
+        model="Qwen/Qwen3.5-0.8B",
+        revision="2fc06364715b967f1860aea9cf38778875588b17",
+        tensor_parallel_size=4,
+        decode_context_parallel_size=2,
+        attention_config={"backend": "FLASH_ATTN"},
+        dtype="bfloat16",
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        prefix_match_unit=64,
+        block_size=128,
+        enforce_eager=True,
+        kv_cache_memory_bytes=512 << 20,
+        enable_flashinfer_autotune=False,
+        gdn_prefill_backend="triton",
+        async_scheduling=False,
+        max_model_len=8192,
+        max_num_batched_tokens=2048,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        seed=42,
+    )
+    try:
+        assert isinstance(engine.llm_engine.engine_core, InprocClient)
+        scheduler = engine.llm_engine.engine_core.engine_core.scheduler
+        assert isinstance(scheduler, Scheduler)
+        managers = scheduler.kv_cache_manager.coordinator.single_type_managers
+        sizes = [m.block_size for m in managers if m.prefix_cacheable(m.manager_config)]
+        mamba_sizes = {m.block_size for m in managers if isinstance(m, MambaManager)}
+        assert len(mamba_sizes) == 1, mamba_sizes
+        mamba_block = next(iter(mamba_sizes))
+        alignment = lcm(*sizes)
+        assert alignment > mamba_block, (sizes, mamba_block)
+        prompt_len = alignment + mamba_block // 4
+        processed = 3 * alignment + mamba_block + mamba_block // 4
+        generation_len = processed - prompt_len + 1
+        assert processed + 64 < engine.llm_engine.model_config.max_model_len
+        expected_hit = processed // mamba_block * mamba_block
+        assert expected_hit > processed // alignment * alignment
+        print(f"{sizes=}, {mamba_block=}, {alignment=}, {processed=}, {expected_hit=}")
+
+        seed = engine.get_tokenizer().encode(
+            "A careful engineer checks the measurements before drawing a conclusion. "
+        )
+        prompt = (seed * ((prompt_len + len(seed) - 1) // len(seed)))[:prompt_len]
+        first = engine.generate(
+            [TokensPrompt(prompt_token_ids=prompt)],
+            SamplingParams(temperature=0.0, max_tokens=generation_len, ignore_eos=True),
+        )[0]
+        answer = list(first.outputs[0].token_ids)
+        assert first.num_cached_tokens == 0
+        assert len(answer) == generation_len
+
+        replay = TokensPrompt(prompt_token_ids=prompt + answer + seed[:32])
+        params = SamplingParams(
+            temperature=0.0, max_tokens=16, logprobs=5, ignore_eos=True
+        )
+        hit = engine.generate([replay], params)[0]
+        assert hit.num_cached_tokens == expected_hit, (
+            hit.num_cached_tokens,
+            expected_hit,
+        )
+        assert scheduler.reset_prefix_cache()
+        cold = engine.generate([replay], params)[0]
+        assert cold.num_cached_tokens == 0
+        hit_output, cold_output = hit.outputs[0], cold.outputs[0]
+        assert hit_output.logprobs is not None and cold_output.logprobs is not None
+        check_logprobs_close(
+            outputs_0_lst=[
+                (list(hit_output.token_ids), hit_output.text, hit_output.logprobs)
+            ],
+            outputs_1_lst=[
+                (list(cold_output.token_ids), cold_output.text, cold_output.logprobs)
+            ],
+            name_0="partial-decode hit",
+            name_1="cold prefill",
+            always_check_logprobs=True,
+        )
+    finally:
+        del engine
+        cleanup_dist_env_and_memory()
 
 
 def get_fake_step_action_fn(original_step_action_fn: Callable):
