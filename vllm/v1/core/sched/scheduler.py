@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import itertools
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -48,6 +47,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.ordering import KeyChanges, OrderingContext, OrderingFactory
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -58,11 +58,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
-from vllm.v1.core.sched.request_queue import (
-    RequestQueue,
-    SchedulingPolicy,
-    create_request_queue,
-)
+from vllm.v1.core.sched.request_queue import RequestQueue, TalliedRequestQueue
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -245,27 +241,10 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
-        # Scheduling policy
-        try:
-            self.policy = SchedulingPolicy(self.scheduler_config.policy)
-        except ValueError as e:
-            raise ValueError(
-                f"Unknown scheduling policy: {self.scheduler_config.policy}"
-            ) from e
         # Running summary of the waiting requests, read by make_stats().
         self.queued_workload_tally: QueuedWorkloadTally | None = None
         if collect_stats and self.observability_config.enable_logging_iteration_details:
             self.queued_workload_tally = QueuedWorkloadTally()
-        tally = self.queued_workload_tally
-        # Priority queues for requests.
-        self.waiting = create_request_queue(self.policy, tally)
-        # Waiting requests that hold KV blocks are always drained before
-        # self.waiting: a block-holder must never sit behind a request whose
-        # failed allocation would stop the scheduling scan.
-        self.kv_holding_waiting = create_request_queue(self.policy, tally)
-        # With either async-load limit, keep requests that may load KV async
-        # separate so throttling their loads doesn't block local requests.
-        self.async_kv_waiting = create_request_queue(self.policy, tally)
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
@@ -439,23 +418,29 @@ class Scheduler(SchedulerInterface):
         self.prefill_estimator = WaitingPrefillEstimator(
             self.kv_cache_manager, self.prefix_replay_tokens
         )
+        # The scheduling policy: which request is admitted, or preempted, first.
+        self.ordering = OrderingFactory.create_ordering(
+            OrderingContext(
+                scheduler_config=self.scheduler_config,
+                kv_cache_manager=self.kv_cache_manager,
+                enable_prefix_caching=self.cache_config.enable_prefix_caching,
+            )
+        )
+        # Queues of waiting requests, in the order of the scheduling policy.
+        self.waiting = self._create_waiting_queue()
+        # Waiting requests that hold KV blocks are always drained before
+        # self.waiting: a block-holder must never sit behind a request whose
+        # failed allocation would stop the scheduling scan.
+        self.kv_holding_waiting = self._create_waiting_queue()
+        # With either async-load limit, keep requests that may load KV async
+        # separate so throttling their loads doesn't block local requests.
+        self.async_kv_waiting = self._create_waiting_queue()
         # Cross-DP prefill hold; replaces `throttle_prefills` when set.
         self.prefill_hold = (
             PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
         )
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
-        )
-        # Cache-aware admission needs a prefix cache to consult, and reorders by
-        # position, which only a FCFS queue has.
-        self.cache_aware_window = (
-            self.scheduler_config.cache_aware_admission_window
-            if self.policy == SchedulingPolicy.FCFS
-            and self.cache_config.enable_prefix_caching
-            else 0
-        )
-        self.cache_aware_threshold = (
-            self.scheduler_config.cache_aware_admission_threshold
         )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
@@ -944,20 +929,14 @@ class Scheduler(SchedulerInterface):
                         break
 
                     # The request cannot be scheduled.
-                    # Preempt the lowest-priority request.
-                    if self.policy == SchedulingPolicy.PRIORITY:
-                        preempted_req = max(
-                            self.running,
-                            key=lambda r: (r.priority, r.arrival_time),
-                        )
-                    else:
-                        preempted_req = self.running[-1]
+                    # Preempt the request the scheduling policy picks.
+                    preempted_req = self.ordering.pick_victim(self.running)
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
 
-                    if self.policy == SchedulingPolicy.PRIORITY:
+                    if preempted_req is not self.running[-1]:
                         preempted_encoder_inputs = scheduled_encoder_inputs.get(
                             preempted_req.request_id
                         )
@@ -1005,7 +984,9 @@ class Scheduler(SchedulerInterface):
                                         preempted_encoder_inputs
                                     )
                     else:
-                        preempted_req = self.running.pop()
+                        # The last running request is not scheduled before
+                        # this one: nothing of this step to roll back.
+                        self.running.pop()
 
                     self._preempt_request(
                         preempted_req,
@@ -1018,15 +999,13 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
-                if (
-                    self.policy == SchedulingPolicy.PRIORITY
-                    and request.status == RequestStatus.PREEMPTED
+                if request.status == RequestStatus.PREEMPTED and req_index < len(
+                    self.running
                 ):
-                    # The request was the lowest-priority running request and
-                    # preempted itself. The requests after it have higher
-                    # priority and may still fit (it just freed its blocks);
-                    # it was removed from `self.running`, so `req_index`
-                    # already points at the next one.
+                    # The request preempted itself ahead of other running
+                    # requests, which may still fit (it just freed its
+                    # blocks); it was removed from `self.running`, so
+                    # `req_index` already points at the next one.
                     continue
                 # Cannot schedule this request.
                 break
@@ -1083,7 +1062,7 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                     evictions,
                 )
-                if self.policy == SchedulingPolicy.PRIORITY and evictions:
+                if evictions:
                     running_encoder_evictions[request_id] = evictions
 
         # Record the LoRAs of all running requests, including those not
@@ -1100,8 +1079,16 @@ class Scheduler(SchedulerInterface):
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if self.cache_aware_window and not defer_prefills:
-                self._reorder_waiting_by_cached_prefix()
+            if (
+                self.ordering.refreshes_queues
+                and not defer_prefills
+                and token_budget > 0
+                and len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
+            ):
+                self.ordering.refresh_queues(
+                    self.waiting, self.async_kv_waiting, self.kv_holding_waiting
+                )
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
@@ -3094,45 +3081,17 @@ class Scheduler(SchedulerInterface):
         else:
             self.waiting.add_request(request)
 
-    def _reorder_waiting_by_cached_prefix(self) -> None:
-        """Move waiting requests with a cached prefix to the front of the window.
+    def _create_waiting_queue(self) -> RequestQueue:
+        queue = self.ordering.create_queue()
+        tally = self.queued_workload_tally
+        return queue if tally is None else TalliedRequestQueue(queue, tally)
 
-        Reordering is confined to the slots held by plain waiting requests, so a
-        request in a blocked status or one already partially computed keeps its
-        exact position and nothing is moved past it. That keeps this a
-        reordering among peers rather than a change in priority, and leaves the
-        queue beyond the window untouched.
-        """
-        if len(self.waiting) < 2:
-            return
-        if self.kv_cache_manager.usage < self.cache_aware_threshold:
-            return
-
-        head = list(itertools.islice(self.waiting, self.cache_aware_window))
-        slots = [
-            i
-            for i, request in enumerate(head)
-            if request.status == RequestStatus.WAITING
-            and not request.num_computed_tokens
-        ]
-        if len(slots) < 2:
-            return
-
-        # Deepest cached prefix first, arrival order breaking ties.
-        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        cached = {i: get_num_cached(head[i]) for i in slots}
-        order = sorted(slots, key=lambda i: (-cached[i], i))
-        if order == slots:
-            return
-
-        reordered = list(head)
-        for slot, source in zip(slots, order):
-            reordered[slot] = head[source]
-        # One pass to drop the whole window, then re-insert in the new order;
-        # removing each request individually would be quadratic.
-        self.waiting.remove_requests(head)
-        for request in reversed(reordered):
-            self.waiting.prepend_request(request)
+    def _rekey_waiting(self, request: Request) -> None:
+        """Re-sort a waiting request whose ordering key may have changed."""
+        if self.ordering.key_changes is not KeyChanges.NEVER:
+            self.waiting.rekey(request)
+            self.kv_holding_waiting.rekey(request)
+            self.async_kv_waiting.rekey(request)
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
@@ -3141,10 +3100,9 @@ class Scheduler(SchedulerInterface):
             return self.waiting
         if not self.waiting:
             return async_kv
+        key = self.ordering.key
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
-        if self.policy == SchedulingPolicy.PRIORITY:
-            return async_kv if async_head < head else self.waiting
-        return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
+        return async_kv if key(async_head) < key(head) else self.waiting
 
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""
@@ -3375,6 +3333,7 @@ class Scheduler(SchedulerInterface):
             elif update is not None:
                 # Commence next input chunk.
                 self._update_request_as_session(existing, update)
+                self._rekey_waiting(existing)
             else:
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)

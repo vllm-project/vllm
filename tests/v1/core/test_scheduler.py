@@ -73,6 +73,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.request_queue import KeyedRequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -1660,7 +1661,9 @@ def test_cache_aware_admission_keeps_blocked_and_started_requests_in_place():
     before = [r.request_id for r in scheduler.waiting]
     assert before == ["cold", "blocked", "started", "warm", "tail"]
 
-    scheduler._reorder_waiting_by_cached_prefix()
+    scheduler.ordering.refresh_queues(
+        scheduler.waiting, scheduler.async_kv_waiting, scheduler.kv_holding_waiting
+    )
     after = [r.request_id for r in scheduler.waiting]
 
     # Only `cold` and `warm` are plain waiting peers inside the 4-slot window,
@@ -1714,7 +1717,7 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
             enable_prefix_caching=True,
         ),
     )
-    assert scheduler.cache_aware_window == 4
+    assert scheduler.ordering.refreshes_queues
 
     requests = create_requests(num_requests=3, num_tokens=48, req_ids=["a", "b", "c"])
     for request in requests:
@@ -1724,7 +1727,9 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
     assert all(
         scheduler.kv_cache_manager.get_num_cached_tokens(r) == 0 for r in requests
     )
-    scheduler._reorder_waiting_by_cached_prefix()
+    scheduler.ordering.refresh_queues(
+        scheduler.waiting, scheduler.async_kv_waiting, scheduler.kv_holding_waiting
+    )
     assert [r.request_id for r in scheduler.waiting] == ["a", "b", "c"]
 
 
@@ -1739,7 +1744,7 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
 )
 def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     scheduler = create_scheduler(cache_aware_admission_window=4, **kwargs)
-    assert scheduler.cache_aware_window == 0
+    assert not scheduler.ordering.refreshes_queues
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
@@ -5363,6 +5368,31 @@ def test_priority_scheduling_waiting_queue_order():
     # Should be ordered by priority: req_1 (1), req_2 (2), req_0 (3)
     assert waiting_req_ids == ["1", "2", "0"]
     assert waiting_priorities == [1, 2, 3]
+
+
+def test_keyed_request_queue_follows_rekeyed_and_removed_requests():
+    """Requests leave in key order, ties in queueing order; a request whose
+    key changed moves once re-keyed, and a removed one does not come back."""
+    requests = create_requests_with_priority(
+        num_requests=5, priorities=[1, 0, 1, 2, 0], arrival_times=[0.0] * 5
+    )
+    queue = KeyedRequestQueue(lambda r: r.priority)
+    for request in requests:
+        queue.add_request(request)
+    assert [r.request_id for r in queue] == ["1", "4", "0", "2", "3"]
+
+    requests[3].priority = -1
+    queue.rekey(requests[3])
+    queue.remove_request(requests[1])
+    assert queue.peek_request() is requests[3]
+    assert [r.request_id for r in queue] == ["3", "4", "0", "2"]
+    assert [queue.pop_request().request_id for _ in range(len(queue))] == [
+        "3",
+        "4",
+        "0",
+        "2",
+    ]
+    assert not queue
 
 
 def test_priority_scheduling_fcfs_fallback():
