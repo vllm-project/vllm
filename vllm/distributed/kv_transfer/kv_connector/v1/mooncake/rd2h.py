@@ -19,6 +19,9 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
+    MemoryRegion,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_offloading_group_ids,
@@ -28,7 +31,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
-    CanonicalKVCacheRefInfo,
     build_canonical_kv_caches,
 )
 from vllm.logger import init_logger
@@ -158,6 +160,11 @@ def build_rd2h_config(
             f"pcp={parallel_config.prefill_context_parallel_size})."
         )
 
+    if extra_config.get("transfer_mode") == "layerwise":
+        raise ValueError("Mooncake RD2H does not support transfer_mode='layerwise'.")
+    if extra_config.get("canonical_layout") is True:
+        raise ValueError("Mooncake RD2H does not support canonical_layout=True.")
+
     # RD2H fails before a request reaches WAITING_FOR_REMOTE_KVS, so it cannot
     # report a load failure through the scheduler's error path.
     if kv_transfer_config.kv_load_failure_policy != "recompute":
@@ -212,6 +219,7 @@ def build_rd2h_spec(
                 "store_threshold": 0,
                 "blocks_per_chunk": 1,
                 "sync_load_budget_bytes": config.sync_load_budget_bytes,
+                "async_init": False,
             },
             cache=replace(base.cache, blocks_per_chunk=1),
             canonical_layout=False,
@@ -245,6 +253,13 @@ class RD2HH2DLoadJob:
     sync: bool
 
 
+def _merge_job_result(
+    dst: dict[int, tuple[int, bool]], job_id: int, count: int, ok: bool
+) -> None:
+    prev_count, prev_ok = dst.get(job_id, (0, True))
+    dst[job_id] = (prev_count + count, prev_ok and ok)
+
+
 @dataclass(slots=True)
 class MooncakeRD2HMetadata:
     """Scheduler -> worker RD2H work for one engine step."""
@@ -252,6 +267,9 @@ class MooncakeRD2HMetadata:
     pulls: dict[str, dict[str, RD2HPullMeta]] = field(default_factory=dict)
     h2d_jobs: dict[int, RD2HH2DLoadJob] = field(default_factory=dict)
     failed_load_reqs: set[str] = field(default_factory=set)
+
+    def is_empty(self) -> bool:
+        return not (self.pulls or self.h2d_jobs or self.failed_load_reqs)
 
 
 @dataclass(slots=True)
@@ -278,8 +296,7 @@ class MooncakeRD2HWorkerMetadata(KVConnectorWorkerMetadata):
         ) -> dict[int, tuple[int, bool]]:
             merged = dict(left)
             for job_id, (count, ok) in right.items():
-                prev_count, prev_ok = merged.get(job_id, (0, True))
-                merged[job_id] = (prev_count + count, prev_ok and ok)
+                _merge_job_result(merged, job_id, count, ok)
             return merged
 
         return MooncakeRD2HWorkerMetadata(
@@ -298,7 +315,6 @@ class _JobState:
     req_context: ReqContext
     pending_workers: int
     all_ok: bool = True
-    aborted: bool = False
 
 
 @dataclass(slots=True)
@@ -319,6 +335,15 @@ class _RD2HRequestState:
     finished: bool = False
     defer_start: float | None = None
     deferred_gen: int | None = None
+
+    def clear_plan(self) -> None:
+        self.planned_keys = ()
+        self.planned_group_counts = ()
+        self.planned_hit_tokens = 0
+
+    def clear_defer(self) -> None:
+        self.defer_start = None
+        self.deferred_gen = None
 
 
 class MooncakeRD2HScheduler:
@@ -395,7 +420,7 @@ class MooncakeRD2HScheduler:
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool] | None:
+    ) -> tuple[int | None, bool] | None:
         """Return None to let the D2D path handle this request."""
         state = self._state_for(request)
         if state is None or state.fallback_d2d:
@@ -414,18 +439,21 @@ class MooncakeRD2HScheduler:
         # Re-entering lookup (initial admission or post-preemption) starts a
         # fresh planning pass; a preempted request can reload from host cache.
         state.alloc_done = False
-        state.planned_keys = ()
-        state.planned_group_counts = ()
-        state.planned_hit_tokens = 0
+        state.clear_plan()
         with self.manager.lock:
             return self._plan(state, num_computed_tokens)
 
     def _plan(
         self, state: _RD2HRequestState, num_computed_tokens: int
-    ) -> tuple[int, bool] | None:
+    ) -> tuple[int | None, bool] | None:
         request = state.req
         params = request.kv_transfer_params or {}
         do_remote_prefill = bool(params.get("do_remote_prefill"))
+        if getattr(request, "skip_reading_external_kv", False):
+            state.clear_defer()
+            if do_remote_prefill:
+                self._release_remote(state)
+            return 0, False
         if state.rd2h_failed:
             return 0, False
 
@@ -442,8 +470,12 @@ class MooncakeRD2HScheduler:
         if do_remote_prefill:
             remote_tokens = self._parent.get_remote_prefill_token_count(request)
             remote_full_tokens = min(
-                (remote_tokens // gc.tokens_per_chunk) * gc.tokens_per_chunk
-                for gc in groups
+                min(
+                    remote_tokens // gc.tokens_per_chunk,
+                    len(state.offload_state.group_states[pos].offload_keys),
+                )
+                * gc.tokens_per_chunk
+                for pos, gc in enumerate(groups)
             )
 
         hit_keys_by_group: list[list[OffloadKey]] = []
@@ -475,9 +507,6 @@ class MooncakeRD2HScheduler:
                 break
             hit_keys_by_group.append(group_hits)
             miss_start = start + len(group_hits)
-            window = group_config.load_window_size_in_chunks(request.num_tokens)
-            if window is not None:
-                miss_start = max(miss_start, remote_end - window)
             if do_remote_prefill and miss_start < remote_end:
                 missing_by_group.append(
                     [
@@ -516,7 +545,7 @@ class MooncakeRD2HScheduler:
         state: _RD2HRequestState,
         missing_by_group: list[list[OffloadKey]],
         src_indices_by_group: list[list[int]],
-    ) -> tuple[int, bool] | None:
+    ) -> tuple[int | None, bool] | None:
         params = state.req.kv_transfer_params or {}
         if not all(
             params.get(p)
@@ -549,8 +578,7 @@ class MooncakeRD2HScheduler:
                 )
             return self._defer(state, True)
 
-        state.defer_start = None
-        state.deferred_gen = None
+        state.clear_defer()
         chunk_ids = [int(chunk_id) for chunk_id in prep.store_spec.block_ids]
         host_block_ids: list[list[int]] = []
         offset = 0
@@ -588,8 +616,7 @@ class MooncakeRD2HScheduler:
         hit_keys: list[OffloadKey],
         hit_counts: list[int],
     ) -> tuple[int, bool]:
-        state.defer_start = None
-        state.deferred_gen = None
+        state.clear_defer()
         if hit_tokens == 0:
             return 0, False
         sync = (
@@ -607,22 +634,20 @@ class MooncakeRD2HScheduler:
 
     def _defer(
         self, state: _RD2HRequestState, do_remote_prefill: bool
-    ) -> tuple[int, bool] | None:
+    ) -> tuple[int | None, bool] | None:
         now = time.monotonic()
         if state.defer_start is None:
             state.defer_start = now
         if now - state.defer_start < self.config.defer_timeout_s:
             state.deferred_gen = self._cache_gen
             return None, False
-        state.defer_start = None
-        state.deferred_gen = None
+        state.clear_defer()
         return self._decline(state, do_remote_prefill, "the defer timeout expired")
 
     def _decline(
         self, state: _RD2HRequestState, do_remote_prefill: bool, reason: str
-    ) -> tuple[int, bool] | None:
-        state.defer_start = None
-        state.deferred_gen = None
+    ) -> tuple[int | None, bool] | None:
+        state.clear_defer()
         if not do_remote_prefill:
             return 0, False
         logger.warning(
@@ -655,15 +680,35 @@ class MooncakeRD2HScheduler:
             return True
         state.alloc_done = True
         if not state.planned_keys or num_external_tokens <= 0:
-            state.planned_keys = ()
-            state.planned_group_counts = ()
-            state.planned_hit_tokens = 0
+            state.clear_plan()
             return True
 
         groups = self.offload_config.kv_group_configs
         planned_keys = list(state.planned_keys)
         planned_counts = list(state.planned_group_counts)
+
+        def fail_alloc(reason: str) -> bool:
+            state.clear_plan()
+            if state.planned_sync:
+                raise RuntimeError(
+                    f"Mooncake RD2H synchronous H2D allocation failed for request "
+                    f"{request.request_id}: {reason}."
+                )
+            logger.warning(
+                "Mooncake RD2H allocation failed for request %s (%s); "
+                "falling back to local recompute.",
+                request.request_id,
+                reason,
+            )
+            self._pending_failed_loads.add(request.request_id)
+            return True
+
         if num_external_tokens < state.planned_hit_tokens:
+            if any(num_external_tokens % gc.tokens_per_chunk != 0 for gc in groups):
+                return fail_alloc(
+                    f"trimmed num_external_tokens={num_external_tokens} is not "
+                    "aligned to offload chunks"
+                )
             trimmed_keys: list[OffloadKey] = []
             trimmed_counts: list[int] = []
             offset = 0
@@ -678,28 +723,14 @@ class MooncakeRD2HScheduler:
             planned_keys = trimmed_keys
             planned_counts = trimmed_counts
             if not planned_keys:
-                return True
+                return fail_alloc("no complete offload chunks remain after trimming")
 
         with self.manager.lock:
             if any(
                 self.manager.lookup(key, state.req_context) is not LookupResult.HIT
                 for key in planned_keys
             ):
-                state.planned_keys = ()
-                state.planned_group_counts = ()
-                state.planned_hit_tokens = 0
-                if state.planned_sync:
-                    raise RuntimeError(
-                        f"Mooncake RD2H chunk for request {request.request_id} "
-                        "was evicted before synchronous H2D allocation."
-                    )
-                logger.warning(
-                    "Mooncake RD2H chunk for request %s was evicted before "
-                    "allocation; falling back to local recompute.",
-                    request.request_id,
-                )
-                self._pending_failed_loads.add(request.request_id)
-                return True
+                return fail_alloc("chunk was evicted before allocation")
             src_spec = self.manager.prepare_load(planned_keys, state.req_context)
 
         group_block_ids = blocks.get_block_ids(
@@ -743,13 +774,11 @@ class MooncakeRD2HScheduler:
             self._finalize(state)
             return False
         params = request.kv_transfer_params or {}
-        if state.rd2h_job is not None:
-            # Host chunks stay pinned until every worker reports; the pull
-            # itself already frees the prefiller's blocks.
-            state.rd2h_job.aborted = True
-        elif state.h2d_job is not None:
-            state.h2d_job.aborted = True
-        elif params.get("do_remote_prefill"):
+        if (
+            state.rd2h_job is None
+            and state.h2d_job is None
+            and params.get("do_remote_prefill")
+        ):
             self._release_remote(state)
         state.finished = True
         self._finalize(state)
@@ -812,12 +841,12 @@ class MooncakeRD2HScheduler:
             # The prefiller has finished (or failed) serving this transfer;
             # stop sending lease heartbeats regardless of outcome.
             self._parent.drop_kv_lease(job.req_id)
-            if not job.all_ok:
-                # The prefiller has already freed its blocks, so the only
-                # correct recovery is a local recompute.
-                state.rd2h_failed = True
         else:
             state.h2d_job = None
+        if not job.all_ok:
+            # Force local recompute on retry so a failed RD2H pull or H2D load
+            # cannot re-trigger in a loop.
+            state.rd2h_failed = True
         self._finalize(state)
 
     def build_metadata(self, meta: MooncakeRD2HMetadata) -> None:
@@ -837,6 +866,9 @@ class MooncakeRD2HScheduler:
                     live_plan_req_ids=(),
                 )
             )
+            # Drain per-step stats buffers so manager histograms do not grow
+            # unboundedly when RD2H runs outside OffloadingConnector.
+            self.manager.get_stats()
 
     def has_pending_push_work(self) -> bool:
         return bool(
@@ -881,14 +913,7 @@ class MooncakeRD2HWorker:
         self._async_h2d_reqs: dict[int, str] = {}
         self._finished_h2d_reqs: set[str] = set()
         self._failed_h2d_reqs: set[str] = set()
-        self.host_base_addrs: list[int] = []
-        self.host_block_lens: list[int] = []
-        self.host_kv_block_lens: list[int] = []
-        self.host_layer_names: list[str] = []
-        self.host_layer_indices: list[int] = []
-        self.host_group_indices: list[int] = []
-        self.host_shared_group_ids: list[list[int]] = []
-        self.host_row_offsets: list[int] = []
+        self._host_layout: dict[str, list[Any]] = {}
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]) -> None:
         worker = self._worker
@@ -902,26 +927,31 @@ class MooncakeRD2HWorker:
 
         rows = offload_worker.cpu_tensor_rows()
         transfer_group_ids = tuple(worker.kv_cache_config.transfer_group_ids)
-        self.host_base_addrs.clear()
-        self.host_block_lens.clear()
-        self.host_kv_block_lens.clear()
-        self.host_layer_names.clear()
-        self.host_layer_indices.clear()
-        self.host_group_indices.clear()
-        self.host_shared_group_ids.clear()
-        self.host_row_offsets.clear()
-        for info in ref_infos:
-            row = rows[info.tensor_idx]
-            self.host_base_addrs.append(row.base)
-            self.host_block_lens.append(row.stride)
-            self.host_kv_block_lens.append(row.size)
-            self.host_layer_names.append(info.layer_name)
-            self.host_layer_indices.append(extract_layer_index(info.layer_name))
-            self.host_group_indices.append(transfer_group_ids.index(info.group_id))
-            self.host_shared_group_ids.append([])
-            # Never promotable: a host row is addressed whole, so a promoted
-            # run could read past the chunk's own bytes.
-            self.host_row_offsets.append(-1)
+        expected_layers = sum(
+            len(worker.kv_cache_config.kv_cache_groups[gid].layer_names)
+            for gid in transfer_group_ids
+        )
+        if len(ref_infos) < expected_layers:
+            raise ValueError(
+                "Mooncake RD2H does not support packed KV layouts that collapse "
+                "multiple layers into a single offload region."
+            )
+        # row_offsets are -1 (never promotable): a host row is addressed whole,
+        # so a promoted run could read past the chunk's own bytes.
+        self._host_layout = {
+            "kv_caches_base_addr": [rows[i.tensor_idx].base for i in ref_infos],
+            "block_lens": [rows[i.tensor_idx].stride for i in ref_infos],
+            "kv_block_lens": [rows[i.tensor_idx].size for i in ref_infos],
+            "registered_layer_names": [i.layer_name for i in ref_infos],
+            "registered_layer_indices": [
+                extract_layer_index(i.layer_name) for i in ref_infos
+            ],
+            "registered_group_indices": [
+                transfer_group_ids.index(i.group_id) for i in ref_infos
+            ],
+            "registered_shared_group_ids": [[] for _ in ref_infos],
+            "registered_row_offsets": [-1 for _ in ref_infos],
+        }
 
         parallel = self.spec.config.parallel
         self._is_host_writer = not (
@@ -943,11 +973,6 @@ class MooncakeRD2HWorker:
         return self._host_kv_layout_id
 
     def _register_host_memory(self) -> None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer import (  # noqa: E501
-            backend,
-        )
-
-        MemoryRegion = backend.MemoryRegion
         assert self._offload_worker is not None
         regions = []
         chunk_bytes = self.config.host_mr_chunk_bytes
@@ -964,16 +989,7 @@ class MooncakeRD2HWorker:
 
     def host_layout_fields(self) -> dict[str, Any]:
         """`MooncakeXferMetadata` layout kwargs for a pull into host memory."""
-        return {
-            "kv_caches_base_addr": self.host_base_addrs,
-            "block_lens": self.host_block_lens,
-            "kv_block_lens": self.host_kv_block_lens,
-            "registered_layer_names": self.host_layer_names,
-            "registered_layer_indices": self.host_layer_indices,
-            "registered_group_indices": self.host_group_indices,
-            "registered_shared_group_ids": self.host_shared_group_ids,
-            "registered_row_offsets": self.host_row_offsets,
-        }
+        return self._host_layout
 
     def to_pull_req_meta(self, pull: RD2HPullMeta) -> "PullReqMeta":
         from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (  # noqa: E501
@@ -1004,10 +1020,10 @@ class MooncakeRD2HWorker:
     def on_pull_task_settled(self, pull_meta: "PullReqMeta") -> None:
         job_id = pull_meta.rd2h_job_id
         assert job_id is not None
-        ok = not pull_meta.failed
         with self._meta_lock:
-            prev_count, prev_ok = self._meta.completed_rd2h_jobs.get(job_id, (0, True))
-            self._meta.completed_rd2h_jobs[job_id] = (prev_count + 1, prev_ok and ok)
+            _merge_job_result(
+                self._meta.completed_rd2h_jobs, job_id, 1, not pull_meta.failed
+            )
 
     def start_load_kv(self, meta: MooncakeRD2HMetadata) -> None:
         if meta.failed_load_reqs:
@@ -1055,32 +1071,23 @@ class MooncakeRD2HWorker:
     def _poll_h2d(self) -> set[int]:
         if self._offload_worker is None:
             return set()
+        results = self._offload_worker.get_finished()
+        if not results:
+            return set()
         failed_job_ids: set[int] = set()
-        completed_h2d: dict[int, tuple[int, bool]] = {}
-        for result in self._offload_worker.get_finished():
-            prev_count, prev_ok = completed_h2d.get(result.job_id, (0, True))
-            completed_h2d[result.job_id] = (
-                prev_count + 1,
-                prev_ok and result.success,
-            )
-            if not result.success:
-                failed_job_ids.add(result.job_id)
-            req_id = self._async_h2d_reqs.pop(result.job_id, None)
-            if req_id is None:
-                continue
-            self._finished_h2d_reqs.add(req_id)
-            if not result.success:
-                self._failed_h2d_reqs.add(req_id)
-        if completed_h2d:
-            with self._meta_lock:
-                for job_id, (count, ok) in completed_h2d.items():
-                    prev_count, prev_ok = self._meta.completed_h2d_jobs.get(
-                        job_id, (0, True)
-                    )
-                    self._meta.completed_h2d_jobs[job_id] = (
-                        prev_count + count,
-                        prev_ok and ok,
-                    )
+        with self._meta_lock:
+            for result in results:
+                _merge_job_result(
+                    self._meta.completed_h2d_jobs, result.job_id, 1, result.success
+                )
+                if not result.success:
+                    failed_job_ids.add(result.job_id)
+                req_id = self._async_h2d_reqs.pop(result.job_id, None)
+                if req_id is None:
+                    continue
+                self._finished_h2d_reqs.add(req_id)
+                if not result.success:
+                    self._failed_h2d_reqs.add(req_id)
         return failed_job_ids
 
     def take_h2d_results(self) -> tuple[set[str], set[str]]:
@@ -1110,7 +1117,6 @@ class MooncakeRD2HWorker:
 
 
 __all__ = [
-    "CanonicalKVCacheRefInfo",
     "MooncakeRD2HMetadata",
     "MooncakeRD2HScheduler",
     "MooncakeRD2HWorker",

@@ -295,6 +295,7 @@ Key options under `rd2h_config`:
   RDMA memory registrations.
 
 Current constraints: RD2H requires `blocks_per_chunk=1`,
+`transfer_mode="request"` (not `"layerwise"`),
 `kv_load_failure_policy="recompute"`, matching producer/consumer `block_size`,
 no decode/prefill context parallelism (`dcp=1`, `pcp=1`), and models whose KV
 transfer groups are all full-retention prefix-cacheable (no sliding-window,

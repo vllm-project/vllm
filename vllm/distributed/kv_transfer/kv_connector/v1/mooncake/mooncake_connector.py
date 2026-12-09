@@ -2419,10 +2419,6 @@ class MooncakeConnectorWorker:
     def kv_layout_id(self) -> int:
         return self._kv_layout_id
 
-    @property
-    def remote_agents(self) -> dict[EngineId, dict[int, dict[int, str]]]:
-        return self._remote_agents
-
     def _sync_block_size_with_kernel(self) -> None:
         # When speculative decoding (e.g. Eagle) is enabled, the main model
         # and draft model may use different attention backends with different
@@ -2514,9 +2510,6 @@ class MooncakeConnectorWorker:
         bootstrap = getattr(self, "bootstrap_server", None)
         if bootstrap is not None:
             bootstrap.shutdown()
-        rd2h = getattr(self, "_rd2h", None)
-        if rd2h is not None:
-            rd2h.shutdown()
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
 
@@ -3226,6 +3219,10 @@ class MooncakeConnectorWorker:
         groups_match = _groups_match(local_regions, remote_regions)
         src_block_indices = agent_meta.req_src_block_indices.get(d_req_id)
         if src_block_indices is not None:
+            if not groups_match:
+                raise ValueError(
+                    "RD2H requires matching producer and consumer KV groups"
+                )
             # RD2H: the consumer names the exact source blocks, so no tail
             # slicing against the producer's longer block list takes place.
             local_block_ids_by_group, remote_block_ids_by_group = (
@@ -4461,7 +4458,7 @@ class MooncakeConnectorWorker:
             asyncio.create_task(self._send_lease_heartbeat(remote_engine_id, heartbeat))
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
-        if self._rd2h is not None and (metadata.rd2h.pulls or metadata.rd2h.h2d_jobs):
+        if self._rd2h is not None and not metadata.rd2h.is_empty():
             self._rd2h.start_load_kv(metadata.rd2h)
 
         if not self.is_kv_producer and metadata.reqs_to_recv:
