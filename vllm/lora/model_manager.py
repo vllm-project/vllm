@@ -690,7 +690,9 @@ class LoRAModelManager:
     ) -> LoRAModel:
         """Create zero-initialized LoRAModel for warmup."""
         model = LoRAModel(lora_id, rank, {})
-        for module_name, module in self.model.named_modules():
+        # Not named_modules(): the lm_head wrapper is registered as `lm_head`
+        # but mounted at `logits_processor`.
+        for module_name, module in self.modules.items():
             if (
                 not is_supported_lora_module(
                     module_name,

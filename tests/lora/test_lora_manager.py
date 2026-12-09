@@ -418,6 +418,48 @@ def test_lm_head_exempt_from_dedup(default_vllm_config, dist_init, dummy_model):
     assert "lm_head" in manager.modules
 
 
+@pytest.mark.parametrize("target_modules", [["lm_head"], ["dense1", "lm_head"], None])
+def test_dummy_lora_covers_lm_head(
+    default_vllm_config, dist_init, dummy_model, target_modules
+):
+    """The warmup dummy LoRA must include lm_head. Its LoRA wrapper is
+    registered as `lm_head` but mounted at `logits_processor`, so it is not
+    found by walking the module tree. With an lm_head-only target the dummy
+    LoRA was empty and adding it raised StopIteration.
+    """
+    from vllm.lora.layers import LogitsProcessorWithLoRA
+
+    rank = 8
+    manager = LoRAModelManager(
+        dummy_model,
+        1,
+        1,
+        1,
+        LoRAConfig(
+            max_lora_rank=rank,
+            max_cpu_loras=8,
+            max_loras=8,
+            lora_dtype=DEFAULT_DTYPE,
+            target_modules=target_modules,
+            enable_embedding_modules=target_modules is None,
+        ),
+        torch.device(DEVICES[0]),
+        default_vllm_config,
+    )
+    lm_head = manager.modules["lm_head"]
+    assert isinstance(lm_head, LogitsProcessorWithLoRA)
+
+    dummy = manager.create_dummy_lora(1, rank, EMBEDDING_MODULES)
+
+    assert set(dummy.loras) == set(manager.modules)
+    lm_head_lora = dummy.loras["lm_head"]
+    assert lm_head_lora.lora_a.shape == (rank, lm_head.lora_a_stacked[0].shape[-1])
+    assert lm_head_lora.lora_b.shape == (lm_head.lora_b_stacked[0].shape[-2], rank)
+
+    assert manager.add_adapter(dummy)
+    assert manager.activate_adapter(1)
+
+
 def test_skip_unsupported_matched_modules(default_vllm_config, dist_init, dummy_model):
     class UnsupportedContainer(nn.Module):
         def __init__(self):
@@ -586,8 +628,7 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
             self.w13_lora_a_stacked = (torch.zeros(1, local, rank, 8),)
             self.global_num_experts = global_experts
 
-    manager = _bare_manager()
-    manager.model = nn.ModuleDict({"experts": FusedMoE3DWithLoRA()})
+    manager = _bare_manager(modules={"experts": FusedMoE3DWithLoRA()})
     manager.supported_lora_modules = ["experts"]
     manager._match_target_modules = lambda name: True
     manager._get_punica_wrapper = lambda name: object()
