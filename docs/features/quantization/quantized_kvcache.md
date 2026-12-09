@@ -39,6 +39,7 @@ You can configure how the quantization scales are computed in vLLM using three d
 - `kv_cache_dtype="auto"`: Use the model's default data type
 - `kv_cache_dtype="fp8_e4m3"`: Supported on CUDA 11.8+ and ROCm (AMD GPUs)
 - `kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+
+- `kv_cache_dtype="ultraquant_4bit"`: 4-bit cache, see [UltraQuant 4-Bit KV Cache](#ultraquant-4-bit-kv-cache)
 
 ### Skipping Specific Layers from KV-Cache Quantization
 
@@ -67,6 +68,26 @@ llm = LLM(
     kv_cache_dtype_skip_layers=["sliding_window"],
 )
 ```
+
+---
+
+## UltraQuant 4-Bit KV Cache
+
+`ultraquant_4bit` stores keys and values as FP4 (E2M1) codes with a UE8M0 scale per group of 32 channels, and rotates keys by a Hadamard transform before quantizing them. At a head size of 128 a slot is 136 B per token per KV head, against 256 B for fp8, so a given `--kv-cache-dtype` budget holds substantially more tokens.
+
+```bash
+vllm serve <model> --kv-cache-dtype ultraquant_4bit
+```
+
+No calibration is required, and no scales are read from the checkpoint.
+
+This dtype trades accuracy for capacity and is never selected automatically. On GSM8K 5-shot with Phi-4-mini-instruct-w4a16 it scores about 2 points below fp8. Choose it for workloads bounded by how many requests fit in the KV cache rather than by per-request quality. To limit the loss, the first and last two attention layers are kept at the model's native dtype; because those layers are the larger ones per token, the capacity actually gained is below the ratio of the slot sizes.
+
+Both the CUDA and CPU backends require a bfloat16 model and causal, decoder-only attention, and neither supports sliding-window attention. A model that declares a sliding window must be run with `--disable-sliding-window`.
+
+### Running UltraQuant on CPU
+
+CPU support requires an x86 host with AVX-512-BF16; vLLM rejects the dtype at startup otherwise. The CPU backend additionally requires a head size of 32, 64, 128 or 256, and refuses ALiBi and logit soft-capping.
 
 ---
 
