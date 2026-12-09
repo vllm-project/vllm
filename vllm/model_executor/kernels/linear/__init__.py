@@ -52,6 +52,7 @@ from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferFp8DeepGemmDynamicBlockLinearKernel,
     FlashInferFp8LinearKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.humming import (
     HummingFp8LinearKernel,
@@ -64,6 +65,7 @@ from vllm.model_executor.kernels.linear.fp8.pytorch import (
     ChannelWiseTorchFp8LinearKernel,
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
+    TorchW8A16Fp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.rocm import (
     ROCmFp8LinearKernel,
@@ -349,6 +351,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         FlashInferCutedslMxfp8LinearKernel,
     },
     "flashinfer_trtllm": {
+        FlashInferTrtllmFp8BlockLinearKernel,
         FlashInferTrtllmMxfp8LinearKernel,
         FlashInferTrtllmNvFp4LinearKernel,
     },
@@ -388,6 +391,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         ChannelWiseTorchFp8LinearKernel,
         RowWiseTorchFp8LinearKernel,
         BlockWiseTorchFp8LinearKernel,
+        TorchW8A16Fp8LinearKernel,
         TorchMxFp4LinearKernel,
         TorchMxFp8LinearKernel,
         TorchNvFp4LinearKernel,
@@ -539,6 +543,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
     PlatformEnum.CUDA: [
         FlashInferFp8DeepGemmDynamicBlockLinearKernel,
         DeepGemmFp8BlockLinearKernel,
+        FlashInferTrtllmFp8BlockLinearKernel,
         CutlassFp8BlockLinearKernel,
         B12xFp8BlockLinearKernel,
         MarlinFp8LinearKernel,
@@ -568,11 +573,12 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         MarlinFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
-        # To be added
+        TorchW8A16Fp8LinearKernel,
     ],
     PlatformEnum.CPU: [
         CPUFp8W8A16BlockLinearKernel,
         CPUFp8ChannelWiseLinearKernel,
+        TorchW8A16Fp8LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW8A16Fp8LinearKernel,
@@ -1538,6 +1544,7 @@ __all__ = [
     "CutlassInt8LinearKernel",
     "FlashInferFp8LinearKernel",
     "ChannelWiseTorchFp8LinearKernel",
+    "TorchW8A16Fp8LinearKernel",
     "PerTensorTorchFp8LinearKernel",
     "RowWiseTorchFp8LinearKernel",
     "ROCmFp8LinearKernel",
@@ -1599,6 +1606,7 @@ __all__ = [
     "_KernelT",
     "DeepGemmFp8BlockLinearKernel",
     "FlashInferFp8DeepGemmDynamicBlockLinearKernel",
+    "FlashInferTrtllmFp8BlockLinearKernel",
     "B12xFp8BlockLinearKernel",
     "B12xTensorFp8LinearKernel",
 ]
