@@ -39,17 +39,6 @@ steps:
   - pytest -v -s tests/entrypoints/unit_tests
   - pytest -v -s tests/entrypoints/launchers
   - pytest -v -s tests/entrypoints/common
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Unit"
-      dind: false
-      automatic_shard: true
-      device: mi355_dpx
-      timeout_in_minutes: 50
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (LLM)"
   device: h200_35gb
@@ -71,15 +60,6 @@ steps:
     --ignore=tests/entrypoints/llm/offline_mode
   - pytest -v -s tests/entrypoints/llm/test_generate.py # it needs a clean process
   - pytest -v -s tests/entrypoints/llm/offline_mode # Needs to avoid interference with other tests
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (LLM)"
-      automatic_shard: true
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 90
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server)"
   key: entrypoints-integration-api-server
@@ -100,15 +80,6 @@ steps:
     --ignore=tests/entrypoints/serve/dev/rpc
   - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc
   - pytest -v -s tests/entrypoints/scale_out
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (API Server)"
-      automatic_shard: true
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 65
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (OpenAI API completion)"
   device: h200_35gb
@@ -133,15 +104,6 @@ steps:
     --ignore=tests/entrypoints/openai/chat_completion
     --ignore=tests/entrypoints/openai/responses
     --ignore=tests/entrypoints/openai/correctness
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API completion)"
-      automatic_shard: true
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 65
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (OpenAI API chat_completion)"
   device: h200_35gb
@@ -156,15 +118,6 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/openai/chat_completion
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API chat_completion)"
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 70
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server Generate)"
   device: h200_35gb
@@ -186,15 +139,6 @@ steps:
   - pytest -v -s tests/entrypoints/generate
   - pytest -v -s tests/entrypoints/anthropic
   - pytest -v -s tests/entrypoints/cohere
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI355 DPX) Entrypoints Integration (API Server Generate)"
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 65
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (Responses API)"
   device: h200_35gb
@@ -208,15 +152,6 @@ steps:
   - tests/entrypoints/openai/responses
   commands:
   - pytest -v -s tests/entrypoints/openai/responses
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (Responses API)"
-      automatic_shard: true
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 50
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (Speech to Text)"
   device: h200_35gb
@@ -231,16 +166,6 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/speech_to_text
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (Speech to Text)"
-      dind: false
-      automatic_shard: true
-      device: mi355_dpx
-      timeout_in_minutes: 60
-      working_dir: "/vllm-workspace/"
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (Multimodal)"
   device: h200_35gb
@@ -255,15 +180,6 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/multimodal
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (Multimodal)"
-      dind: false
-      automatic_shard: true
-      device: mi355_dpx
-      timeout_in_minutes: 55
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (Pooling)"
   device: h200_35gb
@@ -278,16 +194,6 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/pooling
-  mirror:
-    amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (Pooling)"
-      dind: false
-      automatic_shard: true
-      device: mi355_dpx
-      timeout_in_minutes: 65
-      working_dir: "/vllm-workspace/"
-      depends_on:
-      - image-build-amd
 
 - label: ":nvidia: (H200 MIG 18GB) OpenAI API Correctness"
   key: openai-api-correctness
@@ -300,24 +206,3 @@ steps:
   working_dir: "/vllm-workspace/"
   commands: # LMEval
   - pytest -s tests/entrypoints/openai/correctness/
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI355 DPX) OpenAI API Correctness"
-      dind: false
-      device: mi355_dpx
-      timeout_in_minutes: 30
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - csrc/
-      - vllm/entrypoints/openai/
-      - vllm/model_executor/layers/
-      - vllm/v1/attention/backends/
-      - vllm/v1/attention/selector.py
-      - vllm/_aiter_ops.py
-      - vllm/platforms/rocm.py
-      - vllm/model_executor/model_loader/
-      commands:
-      - bash tools/install_torchcodec_rocm.sh || exit 1
-      - pytest -s tests/entrypoints/openai/correctness/

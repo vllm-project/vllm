@@ -3,8 +3,7 @@
 
 import gc
 import sys
-import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
@@ -201,7 +200,7 @@ class _WarmupBlockIds:
 
 
 @contextmanager
-def _fixed_draft_counts(model_runner: GPUModelRunner) -> Iterator[None]:
+def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
     """Verify fixed draft counts: adaptive costs are calibrated during
     capture, after the warmups."""
     adaptive_verification = model_runner.adaptive_verification
@@ -531,7 +530,7 @@ def run_context_prefill_warmup(
 
 
 @contextmanager
-def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
+def _measure_sizing_step(model_runner: GPUModelRunner) -> Generator[None]:
     """Record how far a sizing step grows torch's reservation from an emptied
     cache, as serving starts once the cache is sized. Unlike the allocated
     peak, this includes fragmentation, e.g. a large per-layer workspace that
@@ -773,8 +772,6 @@ def _warmup_kernels(
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
-    # DO NOT MERGE: trace the warmup steps as the CPU queues them.
-    logger.warning("warmup step prefill num_reqs=%d t=%.3f", num_reqs, time.monotonic())
     worker_execute_model(prefill_output)
 
     if not model_runner.is_pooling_model:
@@ -795,7 +792,6 @@ def _warmup_kernels(
                 structured_output_request_ids=req_ids, grammar_bitmask=grammar_bitmask
             )
 
-        logger.warning("warmup step sample grammar t=%.3f", time.monotonic())
         worker_sample_tokens(grammar_output)
 
         # Per-request state carried across the decode steps.
@@ -838,9 +834,6 @@ def _warmup_kernels(
                 step_num_scheduled_tokens.values()
             )
 
-            logger.warning(
-                "warmup step decode num_reqs=%d t=%.3f", len(indices), time.monotonic()
-            )
             worker_execute_model(decode_output)
             worker_sample_tokens(None)
 
@@ -877,7 +870,6 @@ def _warmup_kernels(
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
-    logger.warning("warmup step cleanup t=%.3f", time.monotonic())
     worker_execute_model(cleanup_output)
     if model_runner.speculator is not None:
         # Reset state for drafters that learn across requests.
@@ -886,4 +878,3 @@ def _warmup_kernels(
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.zero_block_ids([0])
     torch.accelerator.synchronize()
-    model_runner.dbg_dump_attn_checks()

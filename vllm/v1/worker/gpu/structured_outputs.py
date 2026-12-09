@@ -3,13 +3,10 @@
 import numpy as np
 import torch
 
-from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.input_batch import InputBatch
-
-logger = init_logger(__name__)
 
 
 class StructuredOutputsWorker:
@@ -43,35 +40,6 @@ class StructuredOutputsWorker:
         assert num_masks == len(mapping)
         logits_indices = self.logits_indices.copy_to_uva(mapping)
         bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
-        # DO NOT MERGE: compare with the address in a GPU memory access fault.
-        logger.warning_once(
-            "grammar bitmask: logits=%#x+%d logits_indices=%#x+%d bitmask=%#x+%d "
-            "cu_num_logits=%#x num_masks=%d logits_shape=%s",
-            logits.data_ptr(),
-            logits.numel() * logits.element_size(),
-            logits_indices.data_ptr(),
-            logits_indices.numel() * logits_indices.element_size(),
-            bitmask.data_ptr(),
-            bitmask.numel() * bitmask.element_size(),
-            input_batch.cu_num_logits.data_ptr(),
-            num_masks,
-            tuple(logits.shape),
-        )
-        # DO NOT MERGE: torch allocator segments, read on the CPU, to find
-        # which allocation a faulting address belongs to.
-        if not getattr(self, "_segments_logged", False):
-            self._segments_logged = True
-            for seg in torch.cuda.memory_snapshot():
-                logger.warning(
-                    "torch segment: start=%#x size=%d allocated=%d active=%d "
-                    "type=%s stream=%s",
-                    seg["address"],
-                    seg["total_size"],
-                    seg["allocated_size"],
-                    seg["active_size"],
-                    seg.get("segment_type"),
-                    seg.get("stream"),
-                )
 
         vocab_size = logits.shape[-1]
         grid = lambda meta: (num_masks, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))

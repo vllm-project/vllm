@@ -33,7 +33,11 @@ from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
 from vllm.utils.extensible_tensor import ExtensibleTensor
 from vllm.utils.math_utils import round_up
-from vllm.utils.mem_utils import device_memory_info, format_gib
+from vllm.utils.mem_utils import (
+    active_peak_tracker,
+    device_memory_info,
+    format_gib,
+)
 from vllm.utils.vmm_driver import (
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
@@ -69,7 +73,7 @@ logger = init_logger(__name__)
 # the allocator could serve it, and adversarial workloads reached up to 45%.
 # ROCr also maps kernel scratch outside the allocator when a kernel first needs
 # it, so ROCm keeps a larger floor.
-KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
+KV_CACHE_MARGIN_FLOOR_BYTES = (2 if current_platform.is_rocm() else 1) << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
@@ -199,15 +203,7 @@ class ExtensibleKVCache:
         """Allocator hook for allocate_kv_cache; commits the minimum."""
         assert size == self.size, f"Expected {self.size} bytes, got {size}."
         self.commit(self.min_committed_blocks)
-        view = self.buffer.full_view()
-        # DO NOT MERGE: compare with the address in a GPU memory access fault.
-        logger.warning(
-            "extensible KV cache: base=%#x size=%d bytes_per_block=%d",
-            view.data_ptr(),
-            self.size,
-            self.bytes_per_block,
-        )
-        return view
+        return self.buffer.full_view()
 
     def commit(
         self, num_blocks: int, defragment: bool = False, shrink: bool = False
@@ -230,14 +226,6 @@ class ExtensibleKVCache:
         if num_blocks <= self.num_committed_blocks:
             return
         self.buffer.resize_segments_(sizes, zero_new=True)
-        # DO NOT MERGE: which blocks have physical memory behind them.
-        logger.warning(
-            "extensible KV cache commit: %d -> %d of %d blocks (%d bytes physical)",
-            self.num_committed_blocks,
-            num_blocks,
-            self.capacity_blocks,
-            self.physical_bytes_for(num_blocks),
-        )
         self.num_committed_blocks = num_blocks
         logger.debug(
             "Committed %d of %d KV cache blocks (%.2f GiB physical).",
@@ -295,10 +283,13 @@ class ExtensibleKVCache:
         into reserved_headroom_bytes; returns the allocator stats."""
         torch.accelerator.synchronize()
         stats = torch.accelerator.memory_stats(self.buffer.device)
+        peak = stats.get("allocated_bytes.all.peak", 0)
+        if (tracker := active_peak_tracker.get()) is not None:
+            # A compile excluded from the window reset the allocator peak.
+            peak = max(peak, tracker.take_excluded_floor())
         self.reserved_headroom_bytes = max(
             self.reserved_headroom_bytes,
-            stats.get("allocated_bytes.all.peak", 0)
-            - stats.get("allocated_bytes.all.current", 0),
+            peak - stats.get("allocated_bytes.all.current", 0),
         )
         return stats
 
@@ -392,11 +383,6 @@ class ExtensibleKVCache:
     def release_physical(self) -> None:
         """Drop physical pages and lift the allocator cap; addresses and views
         stay valid."""
-        # DO NOT MERGE: physical pages go away here.
-        logger.warning(
-            "extensible KV cache release_physical: %d committed blocks",
-            self.num_committed_blocks,
-        )
         self.buffer.release_physical()
         if self.torch_memory_limit is not None:
             self._released_torch_memory_limit = self.torch_memory_limit

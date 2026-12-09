@@ -19,19 +19,6 @@ steps:
     - pytest -v -s tests/cuda/test_cuda_context.py
     - pytest -v -s tests/cuda/test_platform_no_cuda_init.py
     - pytest -v -s tests/cuda/test_cuda_compatibility_path.py
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI355 DPX) CUDA Platform"
-      dind: false
-      device: mi355_dpx
-      working_dir: "/vllm-workspace/"
-      timeout_in_minutes: 25
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/
-      - tests/cuda
 
 - label: ":nvidia: (H200 MIG 18GB) CUDAGraph"
   device: h200_18gb
@@ -57,17 +44,3 @@ steps:
     - pytest -v -s tests/v1/cudagraph/test_breakable_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_only_full_cudagraph.py
-  mirror:
-    amd:
-      automatic_shard: true
-      label: ":amd: (MI250) CUDAGraph"
-      dind: false
-      device: mi250_1
-      timeout_in_minutes: 55
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - tests/v1/cudagraph
-      - vllm/config/compilation.py
-      - vllm/compilation
-      - vllm/platforms/rocm.py

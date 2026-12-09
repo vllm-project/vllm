@@ -19,7 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -511,11 +511,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.req_states, self.is_pooling_model, config_processors
         )
         if self.is_last_pp_rank and not self.is_pooling_model:
-            # Speculative verification uses native top-k/top-p masking even
-            # when target-only sampling can use FlashInfer's fused sampler.
-            if current_platform.is_rocm() or (
-                current_platform.is_cuda() and self.speculative_config is not None
-            ):
+            # Speculative verification and seeded sampling use native top-k/top-p
+            # masking even when target-only sampling uses FlashInfer's fused sampler.
+            if current_platform.is_rocm() or current_platform.is_cuda():
                 from vllm.v1.sample.ops.topk_topp_sampler import (
                     register_top_k_top_p_warmups,
                 )
@@ -622,7 +620,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return speculator.model
 
     @contextmanager
-    def draft_context(self) -> Iterator[None]:
+    def draft_context(self) -> Generator[None]:
         """Build and run the draft model in its own workspace lane and as the
         only pipeline stage: it runs whole on the last PP rank."""
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
@@ -659,7 +657,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @functools.cached_property
     def main_stream(self) -> torch.cuda.Stream:
-        # Cache the default CUDA stream to avoid lookup overhead.
+        # Cache the current CUDA stream to avoid lookup overhead.
         return torch.cuda.current_stream(self.device)
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
@@ -1715,58 +1713,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
         )
-        self._dbg_check_attn_indices(input_batch, block_tables, slot_mappings)
         return block_tables, slot_mappings
-
-    def _dbg_check_attn_indices(self, input_batch, block_tables, slot_mappings) -> None:
-        # DO NOT MERGE: count, on the GPU and without syncing, block ids and
-        # slots past the committed KV blocks, clamp them so the process
-        # survives, and log the counts after the warmup synchronizes.
-        kv = self.extensible_kv_cache
-        if not hasattr(self, "_dbg_stats"):
-            self._dbg_stats = torch.zeros(512, 8, dtype=torch.int64, device=self.device)
-            self._dbg_rows: list[str] = []
-        row = len(self._dbg_rows)
-        if row >= self._dbg_stats.shape[0]:
-            return
-        limit = (
-            kv.num_committed_blocks
-            if kv is not None
-            else self.kv_cache_config.num_blocks
-        )
-        self._dbg_rows.append(
-            f"row={row} reqs={input_batch.num_reqs} tokens={input_batch.num_tokens} "
-            f"committed={limit}"
-        )
-        stats = [input_batch.positions[: input_batch.num_tokens].max()]
-        for g, bs in enumerate(self.block_tables.block_sizes):
-            sm = slot_mappings[g]
-            bad_sm = (sm >= limit * bs) | (sm < -1)
-            stats += [bad_sm.sum(), sm.max()]
-            sm.masked_fill_(bad_sm, -1)
-        for bt in block_tables:
-            bad_bt = (bt >= limit) | (bt < -1)
-            ff80 = ((bt & 0xFFFF) == 0xFF80) | (((bt >> 16) & 0xFFFF) == 0xFF80)
-            stats += [bad_bt.sum(), bt.max(), ff80.sum()]
-            bt.masked_fill_(bad_bt, 0)
-        stats = torch.stack([s.to(torch.int64) for s in stats[:8]])
-        self._dbg_stats[row, : stats.numel()] = stats
-
-    def dbg_dump_attn_checks(self) -> None:
-        # DO NOT MERGE: called after a synchronize at the end of warmup.
-        if not hasattr(self, "_dbg_stats"):
-            return
-        values = self._dbg_stats[: len(self._dbg_rows)].tolist()
-        for desc, v in zip(self._dbg_rows, values):
-            logger.warning(
-                "attn index check %s max_pos=%d bad_slots=%d max_slot=%d "
-                "bad_block_ids=%d max_block_id=%d ff80_block_ids=%d extra=%s",
-                desc,
-                *v[:6],
-                v[6:],
-            )
-        self._dbg_rows = []
-        self._dbg_stats.zero_()
 
     def prepare_dummy_attn(
         self, input_batch: InputBatch, valid_state_slots: bool = False

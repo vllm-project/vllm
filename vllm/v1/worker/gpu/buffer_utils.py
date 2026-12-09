@@ -109,32 +109,10 @@ class UvaBufferPool:
         self._uva_bufs = [self._buffer_cls(size, dtype) for _ in range(max_concurrency)]
         # Current buffer index
         self._curr = 0
-        # DO NOT MERGE: per slot, an event recorded when the pool moved off it.
-        self._slot_events: list[Any] = [None] * max_concurrency
-        self._late_reuses = 0
 
     def _next_buf(self, n: int) -> UvaBuffer | NonUvaBuffer:
-        # DO NOT MERGE: flag a slot rewritten before the GPU work queued while
-        # it was current has finished. Event query does not block.
-        if torch.cuda.is_available():
-            event = torch.cuda.Event()
-            event.record()
-            self._slot_events[self._curr] = event
         # Round robin to the next buffer.
         self._curr = (self._curr + 1) % self.max_concurrency
-        prev = self._slot_events[self._curr]
-        if prev is not None and not prev.query():
-            self._late_reuses += 1
-            if self._late_reuses <= 5 or self._late_reuses % 100 == 0:
-                logger.warning(
-                    "UVA pool slot reused before the GPU finished: size=%s "
-                    "dtype=%s slot=%d n=%d count=%d",
-                    self.size,
-                    self.dtype,
-                    self._curr,
-                    n,
-                    self._late_reuses,
-                )
         buf = self._uva_bufs[self._curr]
         if n > buf.cpu.shape[0]:
             capacity = 1 << (n - 1).bit_length()
