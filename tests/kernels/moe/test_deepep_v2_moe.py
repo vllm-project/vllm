@@ -22,6 +22,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
+    mxfp4_w4a8_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 from vllm.platforms import current_platform
@@ -170,11 +171,9 @@ def _make_experts(
             deep_gemm.__name__ + ".utils.math"
         ).per_token_cast_to_fp4
 
-        from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantDesc
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
             DeepGemmFP4Experts,
         )
-        from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 
         def quantize(weights):
             packed, scales, references = [], [], []
@@ -205,12 +204,11 @@ def _make_experts(
             test_tensors.topk_weights,
             test_tensors.topk,
         )
-        shape = GroupShape(128, 128)
-        quant = FusedMoEQuantConfig(
-            _a1=FusedMoEQuantDesc(torch.float8_e4m3fn, shape),
-            _a2=FusedMoEQuantDesc(torch.float8_e4m3fn, shape),
-            _w1=FusedMoEQuantDesc("mxfp4", scale=w1_scale[e_start:e_end]),
-            _w2=FusedMoEQuantDesc("mxfp4", scale=w2_scale[e_start:e_end]),
+        quant = mxfp4_w4a8_moe_quant_config(
+            w1_scale=w1_scale[e_start:e_end],
+            w2_scale=w2_scale[e_start:e_end],
+            activation_dtype=torch.float8_e4m3fn,
+            block_shape=[128, 128],
         )
         return (
             DeepGemmFP4Experts(moe_config=moe_config, quant_config=quant),
