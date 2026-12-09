@@ -745,6 +745,19 @@ impl<'de> Deserialize<'de> for ChatMessage {
 }
 
 impl ChatMessage {
+    /// The message's `role` tag.
+    pub fn role(&self) -> &str {
+        match self {
+            Self::System { .. } => "system",
+            Self::User { .. } => "user",
+            Self::Assistant { .. } => "assistant",
+            Self::Tool { .. } => "tool",
+            Self::Function { .. } => "function",
+            Self::Developer { .. } => "developer",
+            Self::Custom { role, .. } => role,
+        }
+    }
+
     /// The message's content parts; empty for string or absent content.
     pub fn content_parts(&self) -> &[ContentPart] {
         let content = match self {

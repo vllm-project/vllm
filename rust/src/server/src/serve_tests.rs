@@ -144,6 +144,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
             ..ApiServerOptions::default()
         },
         fingerprint_mode: Default::default(),
+        response_role: "assistant".to_string(),
         cors: CorsConfig::default(),
         access_log: AccessLogConfig::default(),
         tls: None,

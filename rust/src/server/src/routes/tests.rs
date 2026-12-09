@@ -5557,6 +5557,118 @@ async fn system_fingerprint_is_reported_on_the_last_message_like_python() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn chat_response_role_and_echo_follow_python() {
+    let cases = [
+        (
+            "add_generation_prompt omitted takes --response-role",
+            json!({"messages": [{"role": "user", "content": "hello"}]}),
+        ),
+        (
+            "add_generation_prompt=false keeps and echoes the user role",
+            json!({"messages": [{"role": "user", "content": [
+                       {"type": "text", "text": "hello"}, {"type": "text", "text": "there"}]}],
+                   "add_generation_prompt": false, "echo": true}),
+        ),
+        (
+            "add_generation_prompt=false keeps and echoes the tool role",
+            json!({"messages": [
+                       {"role": "user", "content": "hello"},
+                       {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function",
+                           "function": {"name": "get_weather", "arguments": "{}"}}]},
+                       {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}],
+                   "add_generation_prompt": false, "echo": true}),
+        ),
+        (
+            "continue_final_message alone takes --response-role",
+            json!({"messages": [{"role": "user", "content": "hello"},
+                                {"role": "assistant", "content": "Sure: "}],
+                   "continue_final_message": true, "echo": true}),
+        ),
+        (
+            "continue_final_message with add_generation_prompt=false",
+            json!({"messages": [{"role": "user", "content": "hello"},
+                                {"role": "assistant", "content": "Sure: "}],
+                   "continue_final_message": true, "add_generation_prompt": false,
+                   "echo": true}),
+        ),
+        (
+            "echo skips a role other than --response-role",
+            json!({"messages": [{"role": "user", "content": "hello"},
+                                {"role": "assistant", "content": "Sure: "}],
+                   "echo": true}),
+        ),
+        (
+            "echo repeats a message in --response-role",
+            json!({"messages": [{"role": "user", "content": "hello"},
+                                {"role": "bot", "content": "Sure: "}],
+                   "echo": true}),
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (name, body) in cases {
+        for stream in [false, true] {
+            let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+                b"engine-openai-response-role",
+                default_stream_output_specs(),
+                Arc::new(FakeChatBackend::new()),
+            )
+            .await;
+            let mut app = build_router(Arc::new(
+                AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                    .with_response_role("bot".to_string()),
+            ));
+            let mut body = body.clone();
+            body["stream"] = json!(stream);
+            let response = app
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            engine_task.await.expect("mock engine task");
+
+            let messages = if stream {
+                let chunks = sse_json_payloads(std::str::from_utf8(&body).expect("utf8 body"));
+                chunks.into_iter().map(|chunk| chunk["choices"][0]["delta"].clone()).collect()
+            } else {
+                let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+                vec![json["choices"][0]["message"].clone()]
+            };
+            let roles = messages.iter().filter_map(|message| message["role"].as_str());
+            let content = messages.iter().filter_map(|message| message["content"].as_str());
+            lines.push(format!(
+                "{name}, stream={stream}: role={} content={:?}",
+                roles.collect::<Vec<_>>().join(","),
+                content.collect::<String>(),
+            ));
+        }
+    }
+    expect_test::expect![[r#"
+        add_generation_prompt omitted takes --response-role, stream=false: role=bot content="hi"
+        add_generation_prompt omitted takes --response-role, stream=true: role=bot content="hi"
+        add_generation_prompt=false keeps and echoes the user role, stream=false: role=user content="hello\ntherehi"
+        add_generation_prompt=false keeps and echoes the user role, stream=true: role=user content="hello\ntherehi"
+        add_generation_prompt=false keeps and echoes the tool role, stream=false: role=tool content="sunnyhi"
+        add_generation_prompt=false keeps and echoes the tool role, stream=true: role=tool content="sunnyhi"
+        continue_final_message alone takes --response-role, stream=false: role=bot content="hi"
+        continue_final_message alone takes --response-role, stream=true: role=bot content="hi"
+        continue_final_message with add_generation_prompt=false, stream=false: role=assistant content="Sure: hi"
+        continue_final_message with add_generation_prompt=false, stream=true: role=assistant content="Sure: hi"
+        echo skips a role other than --response-role, stream=false: role=bot content="hi"
+        echo skips a role other than --response-role, stream=true: role=bot content="hi"
+        echo repeats a message in --response-role, stream=false: role=bot content="Sure: hi"
+        echo repeats a message in --response-role, stream=true: role=bot content="Sure: hi""#]].assert_eq(&lines.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn chat_return_prompt_text_reports_the_rendered_prompt() {
     for stream in [false, true] {
         let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(

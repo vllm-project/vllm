@@ -27,7 +27,7 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::DecodedLogprobs;
 
-use self::convert::{ResponseOptions, prepare_chat_request};
+use self::convert::{EchoedMessage, ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
 use crate::error::{
@@ -35,7 +35,7 @@ use crate::error::{
 };
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
-    AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
+    ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
     ChatCompletionStreamChoice, ChatCompletionStreamPrompt, ChatCompletionStreamResponse,
     ChatMessageDelta,
 };
@@ -141,6 +141,7 @@ pub async fn chat_completions(
                     prepared.response_model.clone(),
                     created,
                     state.system_fingerprint.clone(),
+                    state.response_role.clone(),
                     api_server_options,
                     count_reasoning_tokens,
                     prepared.options.clone(),
@@ -162,6 +163,7 @@ pub async fn chat_completions(
                 prepared.response_model.clone(),
                 created,
                 state.system_fingerprint.clone(),
+                state.response_role.clone(),
                 api_server_options,
                 count_reasoning_tokens,
                 prepared.options.clone(),
@@ -216,6 +218,7 @@ async fn collect_chat_completion(
     response_model: String,
     created: u64,
     system_fingerprint: Option<String>,
+    response_role: String,
     ApiServerOptions {
         enable_log_requests,
         log_outputs,
@@ -234,6 +237,7 @@ async fn collect_chat_completion(
         output_top_logprobs,
         include_prompt_logprobs,
         include_reasoning,
+        continued_role,
         echo,
         return_token_ids,
         return_tokens_as_token_ids,
@@ -333,6 +337,7 @@ async fn collect_chat_completion(
         );
     }
 
+    let (role, echo) = resolve_role_and_echo(response_role, continued_role, echo);
     let content = match &echo {
         Some(prefix) => Some(format!("{prefix}{}", message.text())),
         None => Some(message.text()).filter(|t| !t.is_empty()),
@@ -365,7 +370,7 @@ async fn collect_chat_completion(
         choices: vec![ChatCompletionChoice {
             index: 0,
             message: ChatCompletionMessage {
-                role: AssistantRole,
+                role,
                 content,
                 refusal: None,
                 annotations: None,
@@ -393,6 +398,20 @@ async fn collect_chat_completion(
     })
 }
 
+/// The response message's role and the text `echo` prepends to its content,
+/// like Python's `get_chat_response_role` and `get_echo_content`: a new message
+/// takes `--response-role`, a continued one keeps the last message's role, and
+/// `echo` repeats the last message only when its role is the response's.
+fn resolve_role_and_echo(
+    response_role: String,
+    continued_role: Option<String>,
+    echo: Option<EchoedMessage>,
+) -> (String, Option<String>) {
+    let role = continued_role.unwrap_or(response_role);
+    let echo = echo.filter(|message| message.role == role).map(|message| message.text);
+    (role, echo)
+}
+
 /// Convert one internal chat event stream into OpenAI chat-completion chunks.
 #[try_stream]
 async fn chat_completion_chunk_stream(
@@ -402,6 +421,7 @@ async fn chat_completion_chunk_stream(
     response_model: String,
     created: u64,
     system_fingerprint: Option<String>,
+    response_role: String,
     ApiServerOptions {
         enable_log_requests,
         log_outputs,
@@ -420,6 +440,7 @@ async fn chat_completion_chunk_stream(
         // Ignored: chat streaming prompt logprobs are rejected for Python parity.
         include_prompt_logprobs: _,
         include_reasoning,
+        continued_role,
         echo,
         return_token_ids,
         return_tokens_as_token_ids,
@@ -430,6 +451,7 @@ async fn chat_completion_chunk_stream(
 ) -> Result<(), ApiError> {
     let return_tokens_as_token_ids =
         return_tokens_as_token_ids.unwrap_or(default_return_tokens_as_token_ids);
+    let (role, echo) = resolve_role_and_echo(response_role, continued_role, echo);
     let include_usage = include_usage || force_include_usage;
     let include_continuous_usage = include_continuous_usage || force_include_usage;
     let envelope = Arc::new(StreamResponseEnvelope::new(
@@ -472,13 +494,13 @@ async fn chat_completion_chunk_stream(
                 prompt_token_ids, ..
             }) => {
                 continuous_usage.set_prompt_tokens(prompt_token_ids.len());
-                let mut chunk = start_chunk(&envelope);
+                let mut chunk = start_chunk(&envelope, role.clone());
                 chunk.prompt = Some(ChatCompletionStreamPrompt {
                     prompt_token_ids: return_token_ids.then(|| prompt_token_ids.to_vec()),
                     prompt_text: prompt_text.take(),
                 });
                 yield_chunk!(chunk);
-                // When echo=true, emit the last assistant message content as a delta chunk.
+                // When echo=true, emit the echoed message content as a delta chunk.
                 if let Some(echo_text) = &echo {
                     yield_chunk!(block_delta_chunk(
                         &envelope,
@@ -833,13 +855,15 @@ fn append_delta_text(slot: &mut Option<String>, delta: String) {
     }
 }
 
-/// Build the initial assistant-role SSE chunk required by the OpenAI streaming
-/// protocol.
-fn start_chunk(envelope: &Arc<StreamResponseEnvelope>) -> ChatCompletionStreamResponse {
+/// Build the initial role SSE chunk required by the OpenAI streaming protocol.
+fn start_chunk(
+    envelope: &Arc<StreamResponseEnvelope>,
+    role: String,
+) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
     chunk.choices.push(ChatCompletionStreamChoice {
         delta: ChatMessageDelta {
-            role: Some(AssistantRole),
+            role: Some(role),
             ..Default::default()
         },
         ..Default::default()
@@ -1181,6 +1205,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions {
                 enable_prompt_tokens_details: true,
                 enable_per_request_metrics: true,
@@ -1283,6 +1308,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             false,
             ResponseOptions {
@@ -1340,6 +1366,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             false,
             ResponseOptions {
@@ -1410,6 +1437,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             false,
             ResponseOptions::default(),
@@ -1499,6 +1527,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             false,
             ResponseOptions {
@@ -1640,6 +1669,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             false,
             ResponseOptions {
@@ -1727,6 +1757,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             false,
             ResponseOptions {
@@ -1797,6 +1828,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             false,
             ResponseOptions {
@@ -1885,6 +1917,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             true,
             ResponseOptions {
@@ -1965,6 +1998,7 @@ mod tests {
             "model".to_string(),
             1,
             None,
+            "assistant".to_string(),
             ApiServerOptions::default(),
             true,
             ResponseOptions {
@@ -2034,6 +2068,7 @@ mod tests {
                 "model".to_string(),
                 1,
                 None,
+                "assistant".to_string(),
                 ApiServerOptions::default(),
                 count_reasoning_tokens,
                 ResponseOptions {
