@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
-use vllm_llm::WeightVersionSpan;
+use vllm_llm::{RequestTrace, WeightVersionSpan};
 use vllm_text::{Prompt, TruncationSide};
 
 use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestMetrics};
@@ -266,6 +266,8 @@ pub(super) struct CompletionResponse {
     pub service_tier: Option<String>,
     pub usage: Option<Usage>,
     pub metrics: Option<PerRequestMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<RequestTrace>,
     pub system_fingerprint: Option<String>,
     pub kv_transfer_params: Option<Value>,
     pub ec_transfer_params: Option<Value>,
@@ -298,6 +300,7 @@ pub(super) struct CompletionStreamResponse {
     pub choices: Vec<CompletionStreamChoice>,
     pub usage: Option<Usage>,
     pub metrics: Option<StreamPerRequestMetrics>,
+    pub trace: Option<RequestTrace>,
     /// Set only on the last chunk.
     pub system_fingerprint: Option<String>,
     /// Set only on the chunk carrying the finish reason.
@@ -312,6 +315,7 @@ impl CompletionStreamResponse {
             choices: Vec::new(),
             usage: None,
             metrics: None,
+            trace: None,
             system_fingerprint: None,
             kv_transfer_params: None,
         }

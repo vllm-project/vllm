@@ -27,6 +27,7 @@ mod log_stats;
 mod output;
 mod request;
 mod request_metrics;
+mod trace;
 mod weight_versions;
 
 pub use admission::AdmissionLimits;
@@ -39,6 +40,9 @@ pub use output::{
 };
 pub use request::{GenerateRequest, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
+pub use trace::{
+    DecodeTrace, LatencyMs, PrefillTrace, RequestTrace, TraceSlot, with_request_trace,
+};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
 pub use weight_versions::{WeightVersionSpan, WeightVersions};

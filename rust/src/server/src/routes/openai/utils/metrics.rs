@@ -1,9 +1,76 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::sync::Arc;
+
+use axum::http::HeaderMap;
 use serde::Serialize;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
-use vllm_llm::RequestTimestamps;
+use vllm_llm::{RequestTimestamps, TraceSlot};
+
+use crate::config::ApiServerOptions;
+
+/// HTTP request header that opts a request into inline tracing when the server
+/// enables `--enable-per-request-metrics`.
+pub const TRACE_HEADER: &str = "x-vllm-trace";
+/// Standard W3C Trace Context header used only to correlate `trace_id`.
+pub const TRACEPARENT_HEADER: &str = "traceparent";
+
+/// Start a [`TraceSlot`] when the server enables `--enable-per-request-metrics`
+/// and the request explicitly sends `X-Vllm-Trace: 1` or `true`.
+///
+/// An optional W3C `traceparent` header is used solely to populate `trace_id`;
+/// it never enables tracing on its own. Cache-hit fields are gated on
+/// `--enable-prompt-tokens-details`.
+pub fn start_request_trace(
+    headers: &HeaderMap,
+    options: ApiServerOptions,
+) -> Option<Arc<TraceSlot>> {
+    if !options.enable_per_request_metrics {
+        return None;
+    }
+    let enabled = headers
+        .get(TRACE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    if !enabled {
+        return None;
+    }
+    let trace_id = headers
+        .get(TRACEPARENT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_traceparent_id)
+        .map(str::to_owned);
+    Some(TraceSlot::start(
+        trace_id,
+        options.enable_prompt_tokens_details,
+    ))
+}
+
+/// Extract and validate `trace_id` from a W3C `traceparent` header
+/// (`{version}-{trace_id}-{parent_id}-{flags}`).
+fn parse_traceparent_id(raw: &str) -> Option<&str> {
+    let mut parts = raw.trim().split('-');
+    let (version, trace_id, parent_id, flags) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if (version == "00" && parts.next().is_some())
+        || !is_lower_hex(version, 2)
+        || version == "ff"
+        || !is_lower_hex(trace_id, 32)
+        || trace_id.bytes().all(|b| b == b'0')
+        || !is_lower_hex(parent_id, 16)
+        || parent_id.bytes().all(|b| b == b'0')
+        || !is_lower_hex(flags, 2)
+    {
+        return None;
+    }
+    Some(trace_id)
+}
+
+fn is_lower_hex(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// Per-request response timing fields matching Python's `PerRequestMetrics`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -247,5 +314,54 @@ mod tests {
         assert!(metrics.contains_key("queue_time_ms"));
         assert!(metrics.contains_key("tokens_per_second"));
         assert!(!metrics.contains_key("mean_itl_ms"));
+    }
+
+    #[test]
+    fn start_request_trace_requires_server_flag_and_explicit_header() {
+        let sampled_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let disabled = ApiServerOptions::default();
+        let enabled = ApiServerOptions {
+            enable_per_request_metrics: true,
+            ..ApiServerOptions::default()
+        };
+
+        // Server flag off: always ignored, even with explicit header + sampled traceparent.
+        let mut headers = HeaderMap::new();
+        headers.insert(TRACE_HEADER, "1".parse().unwrap());
+        headers.insert(TRACEPARENT_HEADER, sampled_tp.parse().unwrap());
+        assert!(start_request_trace(&headers, disabled).is_none());
+
+        // Server flag on: only explicit X-Vllm-Trace: 1/true activates; traceparent alone never does.
+        assert!(start_request_trace(&HeaderMap::new(), enabled).is_none());
+        let mut tp_only = HeaderMap::new();
+        tp_only.insert(TRACEPARENT_HEADER, sampled_tp.parse().unwrap());
+        assert!(start_request_trace(&tp_only, enabled).is_none());
+
+        for truthy in ["1", "true", "TRUE", " True "] {
+            let mut h = HeaderMap::new();
+            h.insert(TRACE_HEADER, truthy.parse().unwrap());
+            assert!(start_request_trace(&h, enabled).is_some(), "{truthy:?}");
+        }
+        for falsy in ["0", "false", "", "yes"] {
+            let mut h = HeaderMap::new();
+            h.insert(TRACE_HEADER, falsy.parse().unwrap());
+            assert!(start_request_trace(&h, enabled).is_none(), "{falsy:?}");
+        }
+
+        // Strict W3C traceparent validation for trace_id correlation.
+        assert_eq!(
+            parse_traceparent_id(" 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00 "),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+        for bad in [
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+            "not-a-traceparent",
+        ] {
+            assert!(parse_traceparent_id(bad).is_none(), "should reject {bad:?}");
+        }
     }
 }

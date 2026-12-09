@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use futures::{StreamExt as _, future};
+use futures::{StreamExt as _, TryStreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{debug, error, info};
@@ -24,7 +24,7 @@ use vllm_chat::{
     ChatRequest, CollectedAssistantMessage, FinishReason,
 };
 use vllm_engine_core_client::protocol::output::StopReason;
-use vllm_llm::WeightVersionSpan;
+use vllm_llm::{WeightVersionSpan, with_request_trace};
 use vllm_text::DecodedLogprobs;
 
 use self::convert::{ResponseOptions, prepare_chat_request};
@@ -43,7 +43,7 @@ use crate::routes::openai::utils::choices::{
 use crate::routes::openai::utils::logprobs::{
     decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
 };
-use crate::routes::openai::utils::metrics::PerRequestMetrics;
+use crate::routes::openai::utils::metrics::{PerRequestMetrics, start_request_trace};
 use crate::routes::openai::utils::types::{
     ChatLogProbs, FunctionCallDelta, FunctionCallResponse, StreamResponseEnvelope, ToolCall,
     ToolCallDelta, Usage,
@@ -75,6 +75,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let trace_slot = start_request_trace(&headers, state.api_server_options);
     let Json(body) = body?;
     let stream = body.stream;
     let request_context =
@@ -102,6 +103,7 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
+    let trace_slot = trace_slot.filter(|_| prepared.beam_search.is_none() && prepared.n.get() == 1);
     let chat_streams = match prepared.beam_search {
         // The search finishes before the response starts, so a stream sends
         // each beam whole, as Python's does.
@@ -109,15 +111,21 @@ pub async fn chat_completions(
             .instrument(request_span.clone())
             .await
             .map_err(|error| chat_request_error("failed to run beam search", error))?,
-        None => state
-            .chat
-            .chat_n(prepared.chat_request, prepared.n)
-            .instrument(request_span.clone())
-            .await
-            .map_err(|error| chat_request_error("failed to submit chat request", error))?,
+        None => with_request_trace(
+            trace_slot.as_ref(),
+            state
+                .chat
+                .chat_n(prepared.chat_request, prepared.n)
+                .instrument(request_span.clone()),
+        )
+        .await
+        .map_err(|error| chat_request_error("failed to submit chat request", error))?,
     };
 
     if stream {
+        let expect_usage_chunk =
+            prepared.options.include_usage || api_server_options.force_include_usage;
+        let mut trace_slot = trace_slot;
         let chunk_streams = chat_streams
             .into_iter()
             .map(|mut chat_stream| {
@@ -135,8 +143,18 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream =
-            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
+        let merged = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+            let is_terminal = if expect_usage_chunk {
+                chunk.choices.is_empty() && chunk.usage.is_some()
+            } else {
+                chunk.choices.first().is_some_and(|choice| choice.finish_reason.is_some())
+            };
+            if is_terminal && let Some(slot) = trace_slot.take() {
+                chunk.trace = slot.finish();
+            }
+            chunk
+        });
+        let sse_stream = openai_sse_stream(merged).instrument(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -157,7 +175,9 @@ pub async fn chat_completions(
         }))
         .instrument(request_span.clone())
         .await?;
-        Ok(Json(merge_choice_responses(responses)).into_response())
+        let mut response = merge_choice_responses(responses);
+        response.trace = trace_slot.and_then(|slot| slot.finish());
+        Ok(Json(response).into_response())
     }
 }
 
@@ -372,6 +392,7 @@ async fn collect_chat_completion(
         service_tier: None,
         usage: Some(usage),
         metrics,
+        trace: None,
         system_fingerprint,
         prompt_logprobs,
         prompt_token_ids: return_token_ids.then(|| prompt_token_ids.to_vec()),

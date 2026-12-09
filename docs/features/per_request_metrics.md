@@ -180,3 +180,54 @@ returned via `--per-request-spec-decode-metrics`. They share this `metrics`
 object as `metrics.speculative_decoding`, and — like the timing fields — are
 reported only for single-sequence (`n == 1`) requests. See
 [Per-Request Acceptance Metrics](speculative_decoding/acceptance_metrics.md).
+
+## Per-Request Trace (Rust Frontend)
+
+When the server is started with `--enable-per-request-metrics`, the Rust
+frontend also supports opt-in per-request tracing on `/v1/chat/completions` and
+`/v1/completions` via `X-Vllm-Trace: 1` (or `true`). An optional W3C
+`traceparent` header correlates `trace_id` in the response but never enables
+tracing on its own.
+
+Requests that do not send `X-Vllm-Trace: 1`/`true` (or when the server flag is
+disabled) omit `trace` completely. Like `metrics`, `trace` is emitted only for
+single-sequence (`n == 1`, single-prompt) requests. In streaming responses,
+`trace` is attached to the final chunk (the usage chunk when `include_usage` is
+enabled, or the finish-reason chunk otherwise).
+
+```json
+{
+  "trace": {
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "engine": 0,
+    "latency_ms": {
+      "frontend": 3.24,
+      "queue": 0.02,
+      "prefill": 74.22,
+      "decode": 302.39,
+      "ttft": 78.14,
+      "e2e": 380.66
+    },
+    "prefill": {
+      "prompt_tokens": 15,
+      "computed_tokens": 15,
+      "prefix_hit_tokens": 0,
+      "cache_write_tokens": 0
+    },
+    "decode": {
+      "output_tokens": 16,
+      "itl_avg_ms": 20.16,
+      "itl_p95_ms": 21.17,
+      "itl_max_ms": 21.17
+    },
+    "preemptions": 0
+  }
+}
+```
+
+`trace_id` is included only when a valid W3C `traceparent` header is supplied.
+Prefill cache-breakdown fields (`computed_tokens`, `prefix_hit_tokens`,
+`external_hit_tokens`, `cache_write_tokens`) require
+`--enable-prompt-tokens-details`; otherwise `prefill` reports only
+`prompt_tokens`. `external_hit_tokens` is omitted when zero, and `decode.itl_*`
+fields are omitted for single-token outputs.
