@@ -38,11 +38,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import Request
 
 from .config import MIN_GAIN_BLOCKS, PeerL1Config
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
-from .decode import DecodeCacheOrder
+from .decode import DecodeRole
 from .lookup import ExternalKVCacheLookup
 from .native import (
     CREDENTIAL_BYTES,
@@ -78,12 +78,8 @@ BUSY_TIMEOUT_S = 1.0
 RDMA_COOLDOWN_S = 1.0
 RDMA_COOLDOWN_MAX_S = 30.0
 RDMA_QUARANTINE_FRACTION = 1 / 16
-ORDER_SCAN_BLOCKS = 256
 
 
-# Keep one percent of the pool free before admitting decode readers.
-_DECODE_FREE_DIVISOR = 100
-_MAX_DECODE_MIN_FREE = 256
 _MAX_BACKOFF_EXPONENT = 30
 
 
@@ -548,21 +544,32 @@ class PeerScheduler:
             if peer_config is not None
             else PeerL1Config.from_options(transfer.kv_connector_extra_config)
         )
-        self.decode_only = self.peer_config.role == "decode"
         self.rank = vllm_config.parallel_config.data_parallel_rank
         self.pin_window = pin_window
         self.pin_cap = pin_cap
         if min(pin_window, pin_cap) <= 0:
             raise ValueError("pin_window and pin_cap must be positive.")
         self._stats = PeerL1Stats()
-        self._sliding_window_groups, max_num_prefix_blocks = self._sliding_windows()
-        self.protected_cap, self.decode_min_free, self._quarantine_limit = (
-            self._pool_limits(max_num_prefix_blocks)
+        self._sliding_window_groups = self._sliding_windows()
+        self.decode = DecodeRole(
+            self.peer_config,
+            vllm_config,
+            kv_cache_config,
+            supported_group_ids,
+            pin_cap,
+            self._stats,
         )
         self.owner = PeerOwner(
-            kv_cache_config, supported_group_ids, pin_window, pin_cap, self._stats
+            kv_cache_config,
+            supported_group_ids,
+            pin_window,
+            pin_cap,
+            self._stats,
+            self.decode,
         )
-        self._decode_requests: dict[str, Request] = {}
+        self._quarantine_limit = int(
+            max(0, kv_cache_config.num_blocks - 1) * RDMA_QUARANTINE_FRACTION
+        )
         self._quarantined: dict[str, tuple[KVCacheBlock, ...]] = {}
         self._num_quarantined_blocks = 0
         self._rdma_disabled = False
@@ -599,39 +606,16 @@ class PeerScheduler:
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
 
-    def _sliding_windows(self) -> tuple[dict[int, tuple[int, int]], int]:
+    def _sliding_windows(self) -> dict[int, tuple[int, int]]:
         sliding_windows: dict[int, tuple[int, int]] = {}
-        max_num_prefix_blocks = 0
         for group_id in self.supported_group_ids:
             group = self.kv_cache_config.kv_cache_groups[group_id]
             params = group.manager_config.params
-            width = None
             if isinstance(params, SlidingWindowManager.Params):
                 width = cdiv(params.sliding_window - 1, group.block_size)
                 if group.prefix_cacheable:
                     sliding_windows[group_id] = group.block_size, max(1, width)
-            if self.decode_only:
-                num_group_blocks = cdiv(
-                    self.vllm_config.model_config.max_model_len, group.block_size
-                )
-                if width is not None:
-                    num_group_blocks = min(num_group_blocks, 2 * width)
-                max_num_prefix_blocks += num_group_blocks
-        return sliding_windows, max_num_prefix_blocks
-
-    def _pool_limits(self, max_num_prefix_blocks: int) -> tuple[int | None, int, int]:
-        num_blocks = self.kv_cache_config.num_blocks
-        protected_cap = None
-        if self.decode_only:
-            protected_cap = self.peer_config.protected_cap_blocks
-            if protected_cap is None:
-                protected_cap = min(self.pin_cap, max(1, 2 * max_num_prefix_blocks))
-        decode_min_free = max(
-            1,
-            min(_MAX_DECODE_MIN_FREE, num_blocks // _DECODE_FREE_DIVISOR),
-        )
-        quarantine_limit = int(max(0, num_blocks - 1) * RDMA_QUARANTINE_FRACTION)
-        return protected_cap, decode_min_free, quarantine_limit
+        return sliding_windows
 
     def _match_tables(
         self,
@@ -655,37 +639,10 @@ class PeerScheduler:
 
     def bind(self, manager: KVCacheManager) -> None:
         pool = manager.block_pool
-        self.owner.bind(pool)
-        if self.decode_only:
-            self.owner.decode_order = DecodeCacheOrder(
-                pool, self._prefill_copies, self._stats, ORDER_SCAN_BLOCKS
-            )
-            pool.eviction_order_policy = self.owner.decode_order
+        self.owner.bind(pool, self._prefill_copies)
 
     def new_request(self, request: Request) -> None:
-        if self.decode_only:
-            self._decode_requests[request.request_id] = request
-            self._update_decode_gate()
-
-    def _update_decode_gate(self) -> None:
-        if not self.decode_only or self.owner.native is None:
-            return
-        assert self.owner.pool is not None
-        running = sum(
-            r.status == RequestStatus.RUNNING for r in self._decode_requests.values()
-        )
-        waiting = sum(
-            r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
-            and not (r.kv_transfer_params or {}).get("do_remote_prefill")
-            for r in self._decode_requests.values()
-        )
-        gate_open = (
-            self.owner.pool.get_num_free_blocks() >= self.decode_min_free
-            and running <= self.vllm_config.scheduler_config.max_num_seqs
-            and waiting == 0
-        )
-        self.owner.native.set_gate(gate_open)
-        self._stats.gauge("decode_gate_open", int(gate_open))
+        self.decode.new_request(request, self.owner.native)
 
     def _prefill_copies(self, peer_keys: list[bytes]) -> np.ndarray | None:
         if self._replica is None:
@@ -705,12 +662,11 @@ class PeerScheduler:
         self.peer_config = replace(self.peer_config, credential=credential)
         self._cleanup = CleanupQueue(RPC_TIMEOUT_MS, credential=credential)
         local = next(member for member in metadata.members if member.rank == self.rank)
-        native = self.owner.handshake(local, self.peer_config, self.protected_cap)
+        native = self.owner.handshake(local, self.peer_config)
         peers = [
             member
             for member in metadata.members
-            if member.rank != self.rank
-            and (not self.decode_only or member.role == "full")
+            if member.rank != self.rank and self.decode.accepts_peer(member)
         ]
         self._ranks = [member.rank for member in peers]
         self._local_count = len(peers)
@@ -1050,7 +1006,7 @@ class PeerScheduler:
     def _prepare_match(
         self, request: Request, local_tokens: int
     ) -> _PeerMatch | tuple[int | None, bool]:
-        if self.decode_only or request.skip_reading_external_kv:
+        if self.decode.decode_only or request.skip_reading_external_kv:
             return 0, False
         self._adopt_remotes()
         self._stats.inc("reader_lookups")
@@ -1162,13 +1118,8 @@ class PeerScheduler:
                 jobs.append(read.job)
         self._reads.clear()
         self._adopt_remotes()
-        if self.owner.native is not None:
-            self._update_decode_gate()
-            self.owner.apply_owner_actions(self.owner.native, self.decode_only)
-        if self.owner.decode_order is not None:
-            self.owner.decode_order.finish_step()
-            self._update_decode_gate()
-            self.owner.decode_maintenance = False
+        self.owner.apply_owner_actions()
+        self.decode.finish_step(self.owner.native)
         self.owner.step += 1
         return PeerMetadata(self.owner.step, tuple(jobs))
 
@@ -1242,11 +1193,7 @@ class PeerScheduler:
         self._stats.gauge("reader_rdma_quarantine_disabled", int(self._rdma_disabled))
 
     def finished(self, request_id: str) -> None:
-        self._decode_requests.pop(request_id, None)
-        if self.decode_only and not self.owner.decode_maintenance:
-            self.owner.decode_maintenance = True
-            if self.owner.engine_wakeup is not None:
-                self.owner.engine_wakeup()
+        self.decode.finished(request_id, self.owner.engine_wakeup)
         self._rdma_failed.pop(request_id, None)
         waiting = self._waiting.pop(request_id, None)
         self._cancel_queued(waiting)
@@ -1266,4 +1213,4 @@ class PeerScheduler:
             if self._cleanup is not None:
                 self._cleanup.close(drain=True)
         finally:
-            self.owner.close(self.decode_only)
+            self.owner.close()

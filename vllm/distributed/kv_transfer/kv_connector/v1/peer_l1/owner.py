@@ -6,13 +6,15 @@ import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 
+import numpy as np
+
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock, get_group_id
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from .config import PeerL1Config
 from .data import PeerMemory
-from .decode import DecodeCacheOrder
+from .decode import DecodeRole
 from .native import (
     RETIRE_ADOPT_REFERENCE,
     RETIRE_TAKE_REFERENCE,
@@ -40,6 +42,7 @@ class PeerOwner:
         pin_window: int,
         pin_cap: int,
         stats: PeerL1Stats,
+        decode: DecodeRole,
     ):
         self.kv_cache_config = kv_cache_config
         self.supported_group_ids = supported_group_ids
@@ -49,9 +52,9 @@ class PeerOwner:
         self.step = 0
         self.pool: BlockPool | None = None
         self.native: NativeOwner | None = None
-        self.decode_maintenance = False
+        self.decode = decode
         self.engine_wakeup: Callable[[], None] | None = None
-        self.decode_order: DecodeCacheOrder | None = None
+        self._forget: Callable[[KVCacheBlock], None] | None = None
         self._reserve = 0
         # Insertion order lets update stop at the first unfinished staging step.
         # Blocks with multiple hashes also track the staging step of each hash.
@@ -59,22 +62,24 @@ class PeerOwner:
         self._wake_stop = threading.Event()
         self._wake_thread: threading.Thread | None = None
 
-    def bind(self, pool: BlockPool) -> None:
+    def bind(
+        self, pool: BlockPool, query: Callable[[list[bytes]], np.ndarray | None]
+    ) -> None:
         if pool.lease_guard is not None:
             raise ValueError(
                 "PeerL1Connector requires exclusive ownership of the block lease guard."
             )
         self.pool = pool
         pool.lease_guard = self
+        self._forget = self.decode.bind(pool, query)
 
-    def handshake(
-        self, local: PeerMemory, peer_config: PeerL1Config, protected_cap: int | None
-    ) -> NativeOwner:
+    def handshake(self, local: PeerMemory, peer_config: PeerL1Config) -> NativeOwner:
         assert self.pool is not None
         self._reserve = min(
             self.pin_window,
             self.pool.free_block_queue.num_free_blocks // _RESERVE_DIVISOR,
         )
+        protected_cap = self.decode.protected_cap
         if protected_cap is not None:
             self._reserve = min(self._reserve, protected_cap // 2)
         self.native = NativeOwner(
@@ -117,8 +122,8 @@ class PeerOwner:
         *,
         num_tokens: int | None,
     ) -> None:
-        if self.decode_order is not None:
-            self.decode_order.forget(block)
+        if self._forget is not None:
+            self._forget(block)
         group = get_group_id(block_hash)
         if (
             group not in self.supported_group_ids
@@ -138,8 +143,8 @@ class PeerOwner:
             block_hashes[block_hash] = step
 
     def on_uncached(self, block: KVCacheBlock) -> bool:
-        if self.decode_order is not None:
-            self.decode_order.forget(block)
+        if self._forget is not None:
+            self._forget(block)
         self._pending.pop(block.block_id, None)
         # Only this scheduler changes publication flags, so the unlocked zero
         # check is safe. Nonzero blocks still require locked retirement for RPC pins.
@@ -162,11 +167,11 @@ class PeerOwner:
     def on_uncached_batch(self, blocks: list[KVCacheBlock]) -> set[int]:
         if len(blocks) < _MIN_BATCH_RETIRE:
             return {b.block_id for b in blocks if self.on_uncached(b)}
-        order = self.decode_order
-        if order is not None or self._pending:
+        forget = self._forget
+        if forget is not None or self._pending:
             for block in blocks:
-                if order is not None:
-                    order.forget(block)
+                if forget is not None:
+                    forget(block)
                 self._pending.pop(block.block_id, None)
         owner = self.native
         if owner is None:
@@ -204,19 +209,23 @@ class PeerOwner:
             assert self.pool is not None
             clear = ready and not len(self.pool.cached_block_hash_to_block)
             self.native.thaw(clear=clear)
-            if clear and self.decode_order is not None:
-                self.decode_order.reset()
+            if clear:
+                self.decode.reset()
 
     def pending(self) -> bool:
         return bool(
-            self.decode_maintenance
+            self.decode.maintenance
             or self._pending
             or (self.native and self.native.pending())
         )
 
-    def apply_owner_actions(self, owner: NativeOwner, decode_only: bool) -> None:
+    def apply_owner_actions(self) -> None:
+        owner = self.native
+        if owner is None:
+            return
         pool = self.pool
         assert pool is not None
+        self.decode.update_gate(owner)
         touch, free, withheld, served = owner.absorb(
             num_free_blocks=pool.free_block_queue.num_free_blocks,
             in_use_block_ids=[
@@ -236,7 +245,7 @@ class PeerOwner:
         num_free_blocks = pool.free_block_queue.num_free_blocks
         owner_stats = owner.absorb_stats()
         if (
-            decode_only
+            self.decode.protected_cap is not None
             or min(self.pin_window, num_free_blocks // _RESERVE_DIVISOR)
             > owner_stats["owner_effective_pin_window"]
         ):
@@ -286,10 +295,9 @@ class PeerOwner:
         if self._wake_thread is not None:
             self._wake_thread.join()
 
-    def close(self, decode_only: bool) -> None:
+    def close(self) -> None:
         if self.native is not None:
             self.native.close()
         if self.pool is not None:
             self.pool.lease_guard = None
-            if decode_only:
-                self.pool.eviction_order_policy = None
+            self.decode.close(self.pool)

@@ -763,8 +763,8 @@ def test_default_decode_capacity_covers_a_long_multigroup_prefix(peer_config):
     try:
         peer_keys = cached_prefix_keys(cache, config, 99840)
         assert len(peer_keys) > 400
-        assert peer.protected_cap is not None
-        assert peer.protected_cap >= 2 * len(peer_keys)
+        assert peer.decode.protected_cap is not None
+        assert peer.decode.protected_cap >= 2 * len(peer_keys)
     finally:
         peer.close()
 
