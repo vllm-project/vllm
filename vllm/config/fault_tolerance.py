@@ -15,10 +15,17 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Kernel timeouts of the FT all2all backends; vLLM cannot change them.
-# DeepEP: NUM_TIMEOUT_CYCLES (200e9 cycles) at ~1.6 GHz. NIXL EP: Buffer
-# timeout_ms.
-_FT_KERNEL_TIMEOUT_SEC = {"deepep_low_latency": 130, "nixl_ep": 30}
+# Default kernel timeouts of the FT all2all backends. nixl_ep, deepep_v2 and
+# flashinfer_nvlink_one_sided accept --all2all-timeout-seconds;
+# deepep_low_latency has a fixed timeout (NUM_TIMEOUT_CYCLES, 200e9 cycles at
+# ~1.6 GHz).
+_FT_KERNEL_TIMEOUT_SEC = {
+    "deepep_low_latency": 130,
+    "deepep_v2": 100,
+    "nixl_ep": 30,
+    "flashinfer_nvlink_one_sided": 300,
+}
+_FT_FIXED_KERNEL_TIMEOUT_BACKENDS = frozenset({"deepep_low_latency"})
 
 
 @config
@@ -70,9 +77,16 @@ def warn_ft_config_conflicts(parallel_config: "ParallelConfig") -> None:
         return
 
     in_step: dict[str, int] = {}
-    if parallel_config.all2all_backend in _FT_KERNEL_TIMEOUT_SEC:
-        name = f"{parallel_config.all2all_backend} kernel timeout"
-        in_step[name] = _FT_KERNEL_TIMEOUT_SEC[parallel_config.all2all_backend]
+    backend = parallel_config.all2all_backend
+    if backend in _FT_KERNEL_TIMEOUT_SEC:
+        name = f"{backend} kernel timeout"
+        timeout = _FT_KERNEL_TIMEOUT_SEC[backend]
+        if (
+            backend not in _FT_FIXED_KERNEL_TIMEOUT_BACKENDS
+            and parallel_config.all2all_timeout_seconds is not None
+        ):
+            timeout = parallel_config.all2all_timeout_seconds
+        in_step[name] = timeout
     if parallel_config.world_size > 1 or parallel_config.data_parallel_size > 1:
         cpu = parallel_config.cpu_distributed_timeout_seconds
         if cpu is None:

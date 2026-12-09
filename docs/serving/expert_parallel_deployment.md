@@ -295,6 +295,8 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
+| `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
@@ -564,12 +566,35 @@ To discard queued requests for a particular retry, include `"abort": true` in
 the retry request's `params`. This parameter must be a JSON boolean and defaults
 to `false`; resumption still requires `request_failure_policy="recompute"`.
 
+Two timeouts bound how quickly engines detect a dead rank and recover:
+
+**CPU group collectives** (`--cpu-distributed-timeout-seconds`): An engine
+blocked in a CPU collective with a dead rank reports the fault when this
+timeout expires. Set it explicitly, as it defaults to PyTorch's Gloo timeout
+(1,800 s).
+
+**`nixl_ep` all2all kernels** (`--all2all-timeout-seconds`): An engine waiting
+on a dead rank in the all2all kernel reports the fault—and completes `retry` or
+`scale_down` recovery—only after this timeout expires, since recovery must
+wait for the GPU first. Defaults to 30 s; configure it alongside other
+fault tolerance settings:
+
+```text
+--all2all-timeout-seconds 5
+```
+
+The flag also sets the GPU timeout of `deepep_v2` and
+`flashinfer_nvlink_one_sided`, which crash the process when it expires instead
+of masking the rank. Other backends, including `deepep_low_latency`, reject it.
+A value that is too short can treat a peer that is only slow, for example one
+compiling kernels on its first step, as failed.
+
 With fault tolerance enabled, vLLM warns at startup when a timeout that reports
 a peer fault (the all2all kernel timeout, `--cpu-distributed-timeout-seconds`,
 `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`) is not shorter than
 `engine_recovery_timeout_sec`, or when a kernel or CPU timeout is not shorter
-than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. Set
-`--cpu-distributed-timeout-seconds` explicitly; the gloo default is 1800 s.
+than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. The all2all timeout is
+`--all2all-timeout-seconds` when set, otherwise the backend default.
 With a non-elastic group, the `torch_nccl` EPLB communicator uses a torch NCCL
 process group; the NCCL watchdog aborts the process on a failed collective, so
 it cannot be used with fault tolerance. Use `nixl` or, with a non-elastic group,
@@ -590,6 +615,16 @@ routing traffic to it and send `scale_down` to every surviving engine once they
 report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the
 removed rank hosted the DP store, also provide a reachable surviving
 `dp_master_ip` and a free `dp_store_port`.
+
+If the orchestrator detects a failure before idle engines do, send `pause` to
+every surviving engine first, then wait for all of them to report `unhealthy`
+before sending `retry` or `scale_down`. Pause stops request admission and enters
+recovery after the current step and outstanding device work finish. It does not
+interrupt an in-flight collective; a failed peer may still require the backend's
+fault timeout. Pause is accepted only while the engine is healthy; other states
+are rejected without changing the last recovery result.
+By default, pause aborts running requests. With `request_failure_policy="recompute"`,
+they resume after successful recovery.
 
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
