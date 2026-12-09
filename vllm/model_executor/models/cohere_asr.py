@@ -139,15 +139,7 @@ def _finite_features(features: torch.Tensor) -> torch.Tensor:
 def get_asr_arch_version(hf_config: PreTrainedConfig) -> int:
     """2 for Cohere ASR v2 checkpoints, which use the Transformers config
     (`model_type: cohere_asr_v2`), else 1."""
-    if getattr(hf_config, "model_type", None) == "cohere_asr_v2":
-        return 2
-    if getattr(hf_config, "asr_arch_version", 1) != 1:
-        raise ValueError(
-            "This Cohere ASR checkpoint uses the old version-2 config layout "
-            "(asr_arch_version 2), which is no longer supported. Use its "
-            "Transformers export (model_type cohere_asr_v2)."
-        )
-    return 1
+    return 2 if getattr(hf_config, "model_type", None) == "cohere_asr_v2" else 1
 
 
 def _encoder_config(hf_config: PreTrainedConfig) -> Mapping[str, Any]:
