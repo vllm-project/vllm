@@ -1384,9 +1384,8 @@ class VllmConfig:
             self.kv_transfer_config is not None
             and self.cache_config.kv_offloading_size is None
         ):
-            # A prefill instance samples the first token, so the decode
-            # instance would have no score row for it. Local KV offloading
-            # (--kv-offloading-size) samples every token here and is fine.
+            # Not validated across prefill and decode instances yet. Local KV
+            # offloading (--kv-offloading-size) samples every token here.
             raise NotImplementedError(
                 "Activation monitors do not support KV transfer "
                 "(disaggregated prefill) yet"
