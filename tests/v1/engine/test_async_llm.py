@@ -1031,8 +1031,6 @@ async def test_header_dp_rank_argument():
             model_config=engine.model_config,
             renderer=engine.renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
         # Create serving chat instance
@@ -1041,8 +1039,6 @@ async def test_header_dp_rank_argument():
             models=models,
             response_role="assistant",
             online_renderer=online_renderer,
-            chat_template=None,
-            chat_template_content_format="auto",
             request_logger=None,
         )
         # Create a chat completion request

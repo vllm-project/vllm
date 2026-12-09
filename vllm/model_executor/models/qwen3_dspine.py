@@ -375,6 +375,3 @@ class DSpineQwen3ForCausalLM(DFlashQwen3ForCausalLM):
             anchor_token_ids,
             len(self.model.layers) - 1,
         )
-
-
-EntryClass = DSpineQwen3ForCausalLM

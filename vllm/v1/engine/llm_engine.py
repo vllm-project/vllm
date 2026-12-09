@@ -65,6 +65,15 @@ class LLMEngine:
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         multiprocess_mode: bool = False,
     ) -> None:
+        if (
+            not multiprocess_mode
+            and vllm_config.model_config.checkpoint_prepare_on_startup
+        ):
+            # Only an engine core in its own process prepares at startup.
+            raise ValueError(
+                "checkpoint_prepare_on_startup requires "
+                "VLLM_ENABLE_V1_MULTIPROCESSING=1"
+            )
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -139,7 +148,7 @@ class LLMEngine:
 
         if not multiprocess_mode:
             # for v0 compatibility
-            self.model_executor = self.engine_core.engine_core.model_executor  # type: ignore
+            self.model_executor = self.engine_core.engine_core.model_executor
 
             # Capture the model while reachable so the finalizer can drop the
             # bytecode hooks pinning it (frees GPU memory on engine deletion).
@@ -360,6 +369,7 @@ class LLMEngine:
                 engine_core_timestamp=outputs.timestamp,
                 iteration_stats=iteration_stats,
                 weight_version=outputs.weight_version,
+                packed_logprobs=outputs.packed_logprobs,
             )
 
             mm_processor_cache = self.renderer.mm_processor_cache
