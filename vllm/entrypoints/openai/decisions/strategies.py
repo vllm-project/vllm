@@ -2277,6 +2277,10 @@ class KananaVDecideStrategy(ReadStrategy):
             getattr(hf_config, "truncate_question_candidates", False)
         )
         self.show_criteria = hf_config.show_criteria
+        # --hf-overrides.decision_max_options raises it for a server.
+        self.max_options = int(
+            getattr(hf_config, "decision_max_options", self.MAX_OPTIONS)
+        )
         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
         if model_config.supports_multimodal_inputs:
             self.modalities = frozenset({"image"})
@@ -2289,7 +2293,7 @@ class KananaVDecideStrategy(ReadStrategy):
     def limits(self) -> DecisionLimits:
         return DecisionLimits(
             max_questions=self.MAX_QUESTIONS,
-            max_options=self.MAX_OPTIONS,
+            max_options=self.max_options,
             labeled=False,
         )
 

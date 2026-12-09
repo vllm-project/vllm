@@ -65,7 +65,12 @@ def question(type_name: str, instructions: Any, criteria: Any):
 
 
 def make_strategy(
-    tokenizer, encode=None, renderer=None, image_limit=999, truncate_candidate=True
+    tokenizer,
+    encode=None,
+    renderer=None,
+    image_limit=999,
+    truncate_candidate=True,
+    **hf_overrides,
 ) -> KananaVDecideStrategy:
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(
@@ -73,6 +78,7 @@ def make_strategy(
             max_length=20480,
             truncate_inputs=True,
             truncate_question_candidates=truncate_candidate,
+            **hf_overrides,
             show_criteria=True,
         ),
         max_model_len=20480,
@@ -349,6 +355,12 @@ def test_long_candidate_loses_its_end(tokenizer):
     text = tokenizer.decode(ids)
     assert text.startswith(f"{DOC_HEAD}begin") and text.endswith(TAIL)
     assert text.removesuffix(TAIL).endswith("word")
+
+
+def test_max_options_follows_the_config(tokenizer):
+    assert make_strategy(tokenizer).limits().max_options == 1024
+    strategy = make_strategy(tokenizer, decision_max_options=4096)
+    assert strategy.limits().max_options == 4096
 
 
 def test_long_choices_are_not_listed(tokenizer):

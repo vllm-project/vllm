@@ -416,7 +416,8 @@ vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code
   instead, with the whole state, as the reference's
   `truncate_question_candidates` does. Any other such question, or one that
   is still too long, returns 400.
-- A choice can have up to 1024 options; one with more than 255 is scored
+- A choice can have up to 1024 options, or as many as
+  `--hf-overrides.decision_max_options` sets; one with more than 255 is scored
   without listing them in the prompt.
 - `instructions` returns 400, since the prompt is fixed.
   `chat_template_kwargs` has no effect.
