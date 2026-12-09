@@ -1028,9 +1028,9 @@ class NemotronH_Nano_VL_V2(
     # scale files) unchanged, so these prefixes start with a dot.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
-            re.compile(r"^vision_model\.radio_model\.model\.blocks\.(\d+)\.attn\."): (
-                r".encoder.layer.\1.attention."
-            ),
+            re.compile(
+                r"^vision_model\.radio_model\.model\.blocks\.([^.]+)\.attn(?=\.|$)"
+            ): r".encoder.layer.\1.attention",
             re.compile(r"^vision_model\.radio_model\.model\.blocks\."): (
                 ".encoder.layer."
             ),
@@ -1858,7 +1858,7 @@ class NemotronH_Nano_VL_V2(
             )
 
     def get_vit_model_from_radio_config(
-        self, hf_config, quant_config: QuantizationConfig | None
+        self, hf_config, quant_config: QuantizationConfig | None = None
     ):
         hf_config_vision = hf_config.vision_config
         preferred_resolution = getattr(hf_config_vision, "preferred_resolution", None)

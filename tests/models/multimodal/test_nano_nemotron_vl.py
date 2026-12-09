@@ -1172,6 +1172,28 @@ _RADIO_BLOCK = "vision_model.radio_model.model.blocks.0"
 
 @pytest.mark.core_model
 @pytest.mark.parametrize(
+    ("checkpoint_name", "layer_name"),
+    [
+        (f"{_RADIO_BLOCK}.attn.qkv", ".encoder.layer.0.attention.qkv"),
+        (f"{_RADIO_BLOCK}.attn", ".encoder.layer.0.attention"),
+        (f"{_RADIO_BLOCK}.mlp.fc1", ".encoder.layer.0.mlp.fc1"),
+        # A ModelOpt `blocks.*.attn*` exclude, as `apply_vllm_mapper` expands it.
+        ("vision_model.radio_model.model.blocks.*.attn", ".encoder.layer.*.attention"),
+        (
+            "vision_model.radio_model.model.blocks.*.attn.*",
+            ".encoder.layer.*.attention.*",
+        ),
+    ],
+)
+def test_quant_config_names_map_to_radio_layer_names(checkpoint_name, layer_name):
+    """Recipe and exclude names in checkpoint (legacy RADIO) form, including
+    wildcards and the bare `attn` module, map onto the tower's layer names."""
+    mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
+    assert mapper.apply_list([checkpoint_name]) == [layer_name]
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
     ("quant_config", "multimodal_config", "applies"),
     [
         (_fp8_recipe([f"{_RADIO_BLOCK}.attn.qkv"]), _ImageOnlyMultiModalConfig(), True),
