@@ -143,6 +143,10 @@ def draft_layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
         window = getattr(getattr(attn.attn, "impl", None), "sliding_window", None)
         if window != SLIDING_WINDOW:
             bad.append(f"draft layer {i}: sliding window {window}")
+        for name in ("_k_scale", "_v_scale"):
+            scale = getattr(attn.attn, name, None)
+            if scale is None or scale.dtype != torch.float32 or scale.numel() != 1:
+                bad.append(f"draft layer {i}: {name}")
         rope = attn.rotary_emb
         if (
             rope is None
@@ -197,9 +201,12 @@ class _DraftBuild:
         device: torch.device,
         group: Any,
         health: torch.Tensor,
+        kv_fp8: bool = False,
     ) -> None:
         self.S = S
-        self.launch = kernel.build(kernel.build_vllm(S=S, W=dims.world_size))
+        self.launch = kernel.build(
+            kernel.build_vllm(S=S, W=dims.world_size, kv_fp8=kv_fp8)
+        )
         self.peers = PeerBuffer(kernel.peer_layout(S)[1] + 256, group)
         self.scratch = torch.zeros(
             kernel.scratch_layout(S)[1] // 4 + 64, dtype=torch.int32, device=device
@@ -234,8 +241,10 @@ class DSparkDrafter:
         group: Any,
         device: torch.device,
         dims: MonoDims,
+        kv_fp8: bool = False,
     ) -> None:
         self.rank = rank
+        self.kv_fp8 = kv_fp8
         self.dims = dims
         self.kernel, attn_frag = kernels["draft"], kernels["attn_frag"]
         self.layer_names = [layer.self_attn.attn.layer_name for layer in model.layers]
@@ -263,6 +272,7 @@ class DSparkDrafter:
                 device,
                 group,
                 self.health.rows[S],
+                kv_fp8,
             )
             for S in sizes
         }
@@ -357,7 +367,9 @@ class DSparkDrafter:
             if md is None:
                 return "attn-metadata"
             _, _, kv_cache, slots = get_attention_context(name)
-            reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads, kv_fp8=False)
+            reason = kv_cache_refusal(
+                kv_cache, self.dims.local_kv_heads, kv_fp8=self.kv_fp8
+            )
             if reason is not None:
                 return reason
             # uniform causal decodes of QUERY_ROWS rows (host counts of the metadata)
@@ -479,8 +491,8 @@ def static_refusals(lm: nn.Module, tp_size: int) -> list[str]:
     if not getattr(lm.config, "sample_from_anchor", True):
         reasons.append("DSpark without sample_from_anchor (1 + N query rows)")
     cache = lm.vllm_config.cache_config
-    if cache.cache_dtype not in ("auto", "bfloat16"):
-        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16)")
+    if cache.cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
+        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16 / fp8 e4m3)")
     if cache.block_size != 16:
         reasons.append(f"kv_cache_block_size={cache.block_size} (kernel: 16)")
     reasons += draft_config_refusals(lm.config)
@@ -529,6 +541,7 @@ def maybe_attach_drafter(lm: nn.Module) -> None:
         group=group.cpu_group,
         device=torch.device("cuda", torch.accelerator.current_device_index()),
         dims=draft_dims(lm.config, group.world_size),
+        kv_fp8=lm.vllm_config.cache_config.cache_dtype.startswith("fp8"),
     )
     register_health_check(id(lm), lm.mono.health.poll)
     logger.info(
