@@ -61,7 +61,7 @@ from vllm.utils.import_utils import LazyLoader
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedConfig
+    from transformers import GenerationConfig, PreTrainedConfig
 
     import vllm.model_executor.layers.quantization as me_quant
     import vllm.model_executor.models as me_models
@@ -2104,8 +2104,27 @@ class ModelConfig:
             A dictionary containing the non-default generation config.
 
         """
+        config, _ = self.load_generation_config()
+        if config is None:
+            return {}
+
+        return config.to_diff_dict()
+
+    def generation_defaults(self) -> dict[str, Any]:
+        """The default sampling parameters, and where they come from."""
+        if self.generation_config == "vllm":
+            source = "vLLM defaults"
+        else:
+            source = self.load_generation_config()[1]
+        return {
+            "generation_config_source": source,
+            "default_sampling_params": self.get_diff_sampling_param(),
+        }
+
+    def load_generation_config(self) -> tuple["GenerationConfig | None", str]:
+        """The generation config and where it came from."""
         if self.generation_config in {"auto", "vllm"}:
-            config = try_get_generation_config(
+            return try_get_generation_config(
                 self.hf_config_path or self.model,
                 trust_remote_code=self.trust_remote_code,
                 revision=self._hf_config_revision or self.revision,
@@ -2113,19 +2132,13 @@ class ModelConfig:
                 config_format=self.config_format,
                 hf_token=self.hf_token,
             )
-        else:
-            config = try_get_generation_config(
-                self.generation_config,
-                trust_remote_code=self.trust_remote_code,
-                code_revision=self.code_revision,
-                config_format=self.config_format,
-                hf_token=self.hf_token,
-            )
-
-        if config is None:
-            return {}
-
-        return config.to_diff_dict()
+        return try_get_generation_config(
+            self.generation_config,
+            trust_remote_code=self.trust_remote_code,
+            code_revision=self.code_revision,
+            config_format=self.config_format,
+            hf_token=self.hf_token,
+        )
 
     def get_diff_sampling_param(self) -> dict[str, Any]:
         """This method returns a dictionary containing the non-default sampling

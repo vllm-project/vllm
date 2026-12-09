@@ -3,6 +3,7 @@
 
 import copy
 import getpass
+import math
 import os
 import tempfile
 import threading
@@ -3186,41 +3187,78 @@ class VllmConfig:
         return path
 
     def __str__(self):
-        return (
-            f"model={self.model_config.model!r}, "
-            f"speculative_config={self.speculative_config!r}, "
-            f"tokenizer={self.model_config.tokenizer!r}, "
-            f"skip_tokenizer_init={self.model_config.skip_tokenizer_init}, "
-            f"tokenizer_mode={self.model_config.tokenizer_mode}, "
-            f"revision={self.model_config.revision}, "
-            f"tokenizer_revision={self.model_config.tokenizer_revision}, "
-            f"trust_remote_code={self.model_config.trust_remote_code}, "
-            f"dtype={self.model_config.dtype}, "
-            f"max_seq_len={self.model_config.max_model_len}, "
-            f"download_dir={self.load_config.download_dir!r}, "
-            f"load_format={self.load_config.load_format}, "
-            f"tensor_parallel_size={self.parallel_config.tensor_parallel_size}, "  # noqa
-            f"pipeline_parallel_size={self.parallel_config.pipeline_parallel_size}, "  # noqa
-            f"data_parallel_size={self.parallel_config.data_parallel_size}, "  # noqa
-            f"decode_context_parallel_size={self.parallel_config.decode_context_parallel_size}, "  # noqa
-            f"dcp_comm_backend={self.parallel_config.dcp_comm_backend}, "  # noqa
-            f"disable_custom_all_reduce={self.parallel_config.disable_custom_all_reduce}, "  # noqa
-            f"quantization={self.model_config.quantization}, "
-            f"quantization_config={self.model_config.quantization_config}, "  # noqa
-            f"enforce_eager={self.model_config.enforce_eager}, "
-            f"aux_output_config={self.aux_output_config!r}, "
-            f"kv_cache_dtype={self.cache_config.cache_dtype}, "
-            f"device_config={self.device_config.device}, "
-            f"structured_outputs_config={self.structured_outputs_config!r}, "
-            f"observability_config={self.observability_config!r}, "
-            f"seed={self.model_config.seed}, "
-            f"served_model_name={self.model_config.served_model_name}, "
-            f"enable_prefix_caching={self.cache_config.enable_prefix_caching}, "
-            f"enable_chunked_prefill={self.scheduler_config.enable_chunked_prefill}, "  # noqa
-            f"pooler_config={self.model_config.pooler_config!r}, "
-            f"compilation_config={self.compilation_config!r}, "
-            f"kernel_config={self.kernel_config!r}"
+        return ", ".join(f"{k}={v!r}" for k, v in self.resolved_dict_summary().items())
+
+    def resolved_dict_summary(self) -> dict[str, Any]:
+        """The settings that vLLM logs. Only these are logged, so that no other
+        value (e.g. a secret in a nested config) can reach the log."""
+        model = self.model_config
+        parallel = self.parallel_config
+        cache = self.cache_config
+        return {
+            "model": model.model,
+            "runner_type": model.runner_type,
+            "speculative_config": self.speculative_config,
+            "tokenizer": model.tokenizer,
+            "skip_tokenizer_init": model.skip_tokenizer_init,
+            "tokenizer_mode": model.tokenizer_mode,
+            "revision": model.revision,
+            "tokenizer_revision": model.tokenizer_revision,
+            "trust_remote_code": model.trust_remote_code,
+            "dtype": model.dtype,
+            "max_seq_len": model.max_model_len,
+            "download_dir": self.load_config.download_dir,
+            "load_format": self.load_config.load_format,
+            "tensor_parallel_size": parallel.tensor_parallel_size,
+            "pipeline_parallel_size": parallel.pipeline_parallel_size,
+            "data_parallel_size": parallel.data_parallel_size,
+            "decode_context_parallel_size": parallel.decode_context_parallel_size,
+            "dcp_comm_backend": parallel.dcp_comm_backend,
+            "enable_expert_parallel": parallel.enable_expert_parallel,
+            "all2all_backend": parallel.all2all_backend,
+            "disable_custom_all_reduce": parallel.disable_custom_all_reduce,
+            "quantization": model.quantization,
+            "quantization_config": model.quantization_config,
+            "enforce_eager": model.enforce_eager,
+            "aux_output_config": self.aux_output_config,
+            "kv_cache_dtype": cache.cache_dtype,
+            "num_gpu_blocks": cache.num_gpu_blocks,
+            "block_size": cache.block_size,
+            "device_config": self.device_config.device,
+            "structured_outputs_config": self.structured_outputs_config,
+            "observability_config": self.observability_config,
+            "seed": model.seed,
+            "served_model_name": model.served_model_name,
+            "enable_prefix_caching": cache.enable_prefix_caching,
+            "enable_chunked_prefill": self.scheduler_config.enable_chunked_prefill,
+            "pooler_config": model.pooler_config,
+            "compilation_config": self.compilation_config,
+            "kernel_config": self.kernel_config,
+            "hf_config": _checkpoint_config(model),
+            "draft": self._draft_summary(),
+        }
+
+    def _draft_summary(self) -> dict[str, Any] | None:
+        """The settings of the draft model, if the speculator has one."""
+        from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+            DraftModelSpeculatorConfig,
         )
+
+        spec = self.speculative_config
+        if spec is None:
+            return None
+        if not isinstance(spec.speculator_config, DraftModelSpeculatorConfig):
+            return None
+        draft = spec.draft_model_config
+        return {
+            "model": draft.model,
+            "revision": draft.revision,
+            "dtype": draft.dtype,
+            "max_seq_len": draft.max_model_len,
+            "quantization": draft.quantization,
+            "tensor_parallel_size": spec.draft_parallel_config.tensor_parallel_size,
+            "hf_config": _checkpoint_config(draft),
+        }
 
     def _resolve_mm_embedding_inputs(self) -> None:
         """Accept embedding inputs, tensor optional, on disaggregated consumers.
@@ -4122,3 +4160,20 @@ def get_layers_from_vllm_config(
         for layer_name in layer_names
         if isinstance(layer := forward_context.get(layer_name), layer_type)
     }
+
+
+def _checkpoint_config(model_config: ModelConfig) -> dict[str, Any]:
+    """With non-finite floats as strings (e.g. a Mamba `time_step_limit`),
+    since `json.dumps()` would write them as bare `Infinity`, which is not
+    valid JSON."""
+    return _finite_floats(model_config.hf_config.to_dict())
+
+
+def _finite_floats(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _finite_floats(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_floats(v) for v in value]
+    return value

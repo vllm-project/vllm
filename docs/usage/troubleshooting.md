@@ -74,6 +74,14 @@ If loading the weights fails, the table is logged before the error with the sele
 
 For the full module tree instead, set `VLLM_LOG_MODEL_INSPECTION=1` or call `LLM.get_model_inspection()`.
 
+## Check the resolved configuration
+
+After loading a model, vLLM logs the main settings it runs with as one JSON line at INFO, which can differ from the arguments you passed. It includes the model and the draft model with their checkpoint configs (after overrides), the default sampling parameters and the source they were loaded from. Only a fixed list of settings is logged, so no secrets. The backends are in the [table above](#check-which-backends-a-model-runs-on). Query it e.g. with `jq`:
+
+```bash
+grep -o 'Resolved config after model load: .*' server.log | sed 's/^[^{]*//' | jq 'keys'
+```
+
 ## Enable more logging
 
 If other strategies don't solve the problem, it's likely that the vLLM instance is stuck somewhere. You can use the following environment variables to help debug the issue:

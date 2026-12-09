@@ -1395,26 +1395,34 @@ def try_get_generation_config(
     code_revision: str | None = None,
     config_format: str | ConfigFormat = "auto",
     hf_token: bool | str | None = None,
-) -> GenerationConfig | None:
+) -> tuple[GenerationConfig | None, str]:
+    """The generation config and where it came from. The source names why
+    `generation_config.json` was not used, since the fallbacks are silent."""
     try:
-        return GenerationConfig.from_pretrained(
+        config = GenerationConfig.from_pretrained(
             model,
             revision=revision,
             token=hf_token,
         )
+        source = f"generation_config.json of {model}"
+        return config, source
+    except OSError as e:  # Not found or not loadable
+        first_line = str(e).partition("\n")[0]
+        reason = f"generation_config.json not loaded: {first_line}"
+    try:
+        config = get_config(
+            model,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+            code_revision=code_revision,
+            config_format=config_format,
+            token=hf_token,
+        )
+        source = f"model config ({reason})"
+        return GenerationConfig.from_model_config(config), source
     except OSError:  # Not found
-        try:
-            config = get_config(
-                model,
-                trust_remote_code=trust_remote_code,
-                revision=revision,
-                code_revision=code_revision,
-                config_format=config_format,
-                token=hf_token,
-            )
-            return GenerationConfig.from_model_config(config)
-        except OSError:  # Not found
-            return None
+        source = f"none ({reason})"
+        return None, source
 
 
 def try_get_safetensors_metadata(
