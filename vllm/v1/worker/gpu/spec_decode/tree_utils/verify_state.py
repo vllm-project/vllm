@@ -39,8 +39,9 @@ class TreeVerifyState:
 
     The hosting model state forwards `custom_sampler`, `initialize_kv_cache`
     (after its own), `prepare_attn` to `record_step` (with the metadata it
-    built) and `postprocess_state` to `commit_step` (before its own, which
-    reads the state slot of the accepted position).
+    built and the slot mappings it got) and `postprocess_state` to
+    `commit_step` (before its own, which reads the state slot of the accepted
+    position).
 
     The FULL CUDA graph of one request with N rows, one per tree node, holds
     the tree kernels and a replay runs no Python of the layers: `tree.active`
@@ -102,8 +103,9 @@ class TreeVerifyState:
             (MambaCommit(self.tree), mamba_layers),
         )
         self._commits = [(commit, names) for commit, names in commits if names]
-        # Metadata of the tree step whose commit is pending.
+        # Metadata and slot mappings of the tree step whose commit is pending.
         self._attn_metadata: dict[str, Any] = {}
+        self._slot_mappings: torch.Tensor | None = None
 
     def custom_sampler(self, sampler: Sampler) -> tuple[Sampler, TreeAcceptor]:
         """Replace the rejection sampler by the tree acceptor; `sampler` stays
@@ -135,10 +137,14 @@ class TreeVerifyState:
             commit.bind_kv_caches(kv_cache_config, layer_names, kv_caches)
 
     def record_step(
-        self, input_batch: InputBatch, attn_metadata: dict[str, Any]
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: torch.Tensor,
     ) -> None:
         """Decide whether this step is a tree step and build the tables of
-        its tree.
+        its tree. `slot_mappings` is the tensor `prepare_attn` got,
+        `[num_kv_cache_groups, num_tokens]`.
 
         A tree step is one request whose N rows run as a uniform decode and
         whose tree layers got metadata. Without a draft tree (a prompt tail
@@ -162,6 +168,7 @@ class TreeVerifyState:
         if not tree.active:
             return
         self._attn_metadata = attn_metadata
+        self._slot_mappings = slot_mappings
         if input_batch.has_prefill or input_batch.num_draft_tokens == 0:
             tree.set_chain()
         tree.prepare_step(input_batch.seq_lens)
@@ -172,7 +179,12 @@ class TreeVerifyState:
         tree = self.tree
         if not tree.commit_pending:
             return
+        # The acceptor sets `commit_pending` in a tree step only, which
+        # `record_step` recorded.
+        slot_mappings = self._slot_mappings
+        assert slot_mappings is not None
         for commit, _ in self._commits:
-            commit.commit(self._attn_metadata)
+            commit.commit(self._attn_metadata, slot_mappings)
         tree.commit_pending = False
         self._attn_metadata = {}
+        self._slot_mappings = None
