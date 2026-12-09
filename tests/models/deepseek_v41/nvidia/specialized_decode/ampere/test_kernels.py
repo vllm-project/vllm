@@ -605,3 +605,43 @@ def test_sparse_mla_v4_records(tokens, heads, splits, empty, window_only):
     sparse_mla.sparse_mla(*args, got, splits=splits, v4_records=True)
     assert not got.isnan().any()
     assert (got.float() - want.float()).abs().max() < 2e-2 * want.float().abs().max()
+
+
+def test_compressed_record_rope_rounding_boundary():
+    """Deterministic E2M1 midpoint regression: separate `mul.rn.f32` produces
+    exact 0.75 (byte 130), whereas contracting either RoPE multiply into FMA
+    produces 0.7499999403953552 (byte 129). Also checks sentinel preservation."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import quantize
+
+    block_size, blocks, sentinel = 32, 2, 0xA5
+    page = block_size * 288
+    stride = page + (-page % 512)
+    raw = torch.full((blocks, stride), sentinel, dtype=torch.uint8, device=DEVICE)
+    got = raw[:, :page].view(blocks, block_size, 288)
+
+    # Pair at dims (460, 461) maps to compressed byte 230 (nibble pair 0/1 of
+    # byte 230 in the 256-byte packed payload). Putting 6.0 at dim 448 sets
+    # the tile scale to exactly 1.0 (amax * 1/6 = 1.0).
+    latent = torch.zeros((2, 512), dtype=torch.bfloat16, device=DEVICE)
+    latent[1, 448] = 6.0
+    latent[1, 460] = 0.75390625
+    latent[1, 461] = 1.140625
+
+    cos_sin = torch.zeros((4, 64), dtype=torch.float32, device=DEVICE)
+    cos_sin[:, :32] = 1.0
+    pair_idx = (460 - 448) // 2  # pair 6 -> dims (460, 461) -> byte 230
+    cos_sin[0, pair_idx] = 0.17755502462387085
+    cos_sin[0, 32 + pair_idx] = -0.5401776432991028
+
+    positions = torch.tensor([0, 1], dtype=torch.int64, device=DEVICE)
+    slots = torch.tensor([5, 37], dtype=torch.int64, device=DEVICE)
+
+    want_raw = raw.clone()
+    want = want_raw[:, :page].view(blocks, block_size, 288)
+    expected = reference.nvfp4_kv_record(latent[1:2], positions[1:2], cos_sin, 2)
+    assert int(expected[0, 230]) == 130
+    want[37 // block_size, 37 % block_size] = expected
+
+    quantize.store_compressed_records(latent, positions, slots, cos_sin, 2, got)
+    assert int(got[37 // block_size, 37 % block_size, 230]) == 130
+    torch.testing.assert_close(raw, want_raw, rtol=0, atol=0)
