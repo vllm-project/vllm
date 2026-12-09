@@ -269,15 +269,20 @@ def test_forward_core_split_matches_unified(
     [(2, [13] * 48), (0, [300, 8192])],
 )
 @torch.inference_mode()
-def test_flashinfer_prefill_matches_triton(
+def test_flashinfer_prefill_correctness(
     dist_init, state_dtype, num_decodes, prefill_lens
 ):
     """FlashInfer reads and writes the prefill states in place in the cache,
-    Triton/FLA gathers and scatters them. Every other prefill is fresh: it
-    starts from the zero state, not from the stale state in its slot. The
-    slots outside the batch, such as the null slot, keep their contents."""
-    torch.manual_seed(0)
+    Triton/FLA, the reference, gathers and scatters them. Every other prefill
+    is fresh: it starts from the zero state, not from the stale state in its
+    slot. The slots outside the batch, such as the null slot, keep their
+    contents."""
     device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(0)
+
+    def randn(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, device=device, generator=gen).to(dtype)
+
     batch = BatchSpec(
         seq_lens=[64] * num_decodes
         + [length + 37 * (i % 2) for i, length in enumerate(prefill_lens)],
@@ -297,16 +302,16 @@ def test_flashinfer_prefill_matches_triton(
         1, h, hv, k, v, 4, 0
     )
     num_tokens = batch.compute_num_tokens()
-    conv_state = torch.randn(pool_size, *conv_shape, device=device).bfloat16() * 0.05
-    ssm_state = torch.randn(pool_size, *ssm_shape, device=device).to(state_dtype)
+    conv_state = randn(pool_size, *conv_shape) * 0.05
+    ssm_state = randn(pool_size, *ssm_shape, dtype=state_dtype)
     ssm_state[0] = 0
     # Slow decay, so that a stale state read by a fresh prefill shows.
-    a_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.1 - 8
-    dt_bias = torch.randn_like(a_log) * 0.1
-    conv_weight = torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device) * 0.1
-    mixed_qkv = torch.randn(num_tokens, conv_dim, device=device).bfloat16() * 0.1
-    a = torch.randn(num_tokens, hv, dtype=torch.bfloat16, device=device) * 0.1
-    b = torch.randn_like(a) * 0.1
+    a_log = randn(hv, dtype=torch.float32) * 0.1 - 8
+    dt_bias = randn(hv, dtype=torch.float32) * 0.1
+    conv_weight = randn(conv_dim, 1, 4) * 0.1
+    mixed_qkv = randn(num_tokens, conv_dim) * 0.1
+    a = randn(num_tokens, hv) * 0.1
+    b = randn(num_tokens, hv) * 0.1
 
     results = []
     for backend in ("triton", "flashinfer"):
