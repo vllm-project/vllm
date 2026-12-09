@@ -2953,6 +2953,50 @@ async fn completions_reject_missing_prompt() {
     engine_task.abort_and_join().await;
 }
 
+/// A non-`text` `response_format` together with `structured_outputs` names two
+/// constraints and is a 400 on chat and completions, also when both are of the
+/// same kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_and_completions_reject_response_format_with_structured_outputs() {
+    let response_format = json!({
+        "type": "json_schema",
+        "json_schema": {"name": "answer", "schema": {"type": "integer"}},
+    });
+    let structured_outputs = json!({"json": {"type": "string"}});
+    let mut results = Vec::new();
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "prompt": "hi",
+                "response_format": response_format,
+                "structured_outputs": structured_outputs,
+            }),
+        ),
+    ] {
+        // A fresh app per route: the mock engine answers one request, so an
+        // accepted pair would leave a second request on the same app hanging.
+        let (mut app, engine_task) = test_app().await;
+        let (status, json) = post_json(&mut app, route, body).await;
+        results.push(format!("{route} -> {status} {json}"));
+        engine_task.abort_and_join().await;
+    }
+    expect_test::expect![[r#"
+        /v1/chat/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}
+        /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
+}
+
 /// A request over a queue limit gets a retryable 503 before it reaches the
 /// engine, on both the text and the chat path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10653,7 +10697,7 @@ async fn chat_completions_reject_request_body_above_configured_limit() {
         .await
         .expect("call app");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("length limit exceeded"), "{body}");
@@ -10701,6 +10745,126 @@ async fn chat_completions_accept_request_body_above_default_limit_when_unlimited
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     engine_task.await.expect("mock engine task");
+}
+
+/// Compress `body` with the `Content-Encoding` coding `encoding`.
+async fn encode_request_body(encoding: &str, body: &[u8]) -> Vec<u8> {
+    use async_compression::tokio::bufread::{BrotliEncoder, GzipEncoder, ZlibEncoder, ZstdEncoder};
+    use tokio::io::AsyncReadExt as _;
+
+    let mut encoded = Vec::new();
+    let read = match encoding {
+        "gzip" => GzipEncoder::new(body).read_to_end(&mut encoded).await,
+        // HTTP `deflate` is the zlib format (RFC 9110).
+        "deflate" => ZlibEncoder::new(body).read_to_end(&mut encoded).await,
+        "br" => BrotliEncoder::new(body).read_to_end(&mut encoded).await,
+        "zstd" => ZstdEncoder::new(body).read_to_end(&mut encoded).await,
+        _ => panic!("unknown encoding {encoding}"),
+    };
+    read.expect("encode request body");
+    encoded
+}
+
+async fn post_encoded(
+    app: &mut axum::Router,
+    uri: &str,
+    encoding: &str,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("content-encoding", encoding)
+                .body(Body::from(body))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, headers, json)
+}
+
+/// A compressed body reaches the handler as the same JSON as a plain one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_decodes_compressed_request_bodies() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "Hello world" });
+    let (status, plain) = post_json(&mut app, "/tokenize", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+
+    for encoding in ["gzip", "deflate", "br", "zstd", "identity"] {
+        let body = request.to_string().into_bytes();
+        let body = match encoding {
+            "identity" => body,
+            _ => encode_request_body(encoding, &body).await,
+        };
+        let (status, _, decoded) = post_encoded(&mut app, "/tokenize", encoding, body).await;
+        assert_eq!((status, &decoded), (StatusCode::OK, &plain), "{encoding}");
+    }
+}
+
+/// The request body limit caps both the decoded body and the encoded bytes,
+/// including encoded bytes that decode to nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_limit_caps_encoded_and_decoded_bytes() {
+    const LIMIT: usize = 1024;
+    let (chat, _engine_task) = test_chat_with_engine_outputs(
+        b"engine-openai-encoded-body-limit",
+        default_stream_output_specs(),
+    )
+    .await;
+    let mut app = build_router(Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                request_body_limit_bytes: Some(LIMIT),
+                ..Default::default()
+            },
+        ),
+    ));
+    let tokenize = |prompt: String| {
+        json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt })
+            .to_string()
+            .into_bytes()
+    };
+
+    let small = encode_request_body("zstd", &tokenize("hello".to_string())).await;
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", small.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let decoded_over = encode_request_body("zstd", &tokenize("a".repeat(LIMIT))).await;
+    assert!(decoded_over.len() < LIMIT);
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", decoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+
+    // A zstd skippable frame (magic 0x184D2A5?, little-endian length, payload)
+    // decodes to no output, so only the encoded cap rejects it.
+    let mut encoded_over = small;
+    encoded_over.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
+    encoded_over.extend_from_slice(&(LIMIT as u32).to_le_bytes());
+    encoded_over.extend(std::iter::repeat_n(0, LIMIT));
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", encoded_over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}"#]].assert_eq(&body.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_with_malformed_encoding_is_rejected() {
+    let (mut app, _engine_task) = test_app().await;
+    let request = json!({ "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hi" }).to_string();
+
+    let (status, _, body) = post_encoded(&mut app, "/tokenize", "gzip", request.into_bytes()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: Invalid gzip header","type":"Bad Request","param":null,"code":400}}"#]].assert_eq(&body.to_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17882,7 +18046,7 @@ async fn chat_completions_accept_disabled_repetition_detection() {
 mod beam_search {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::{Notify, Semaphore, mpsc};
+    use tokio::sync::{Notify, mpsc};
 
     use super::*;
 
@@ -18556,13 +18720,17 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 
-    /// Holds the requests after the first, the second step's, before they
-    /// submit, when no step request is in flight.
+    /// Holds the requests after the first, the second step's, for good before
+    /// they submit, when no step request is in flight, so only the abort can
+    /// end the search.
+    ///
+    /// The gate signals from inside the search's poll, which may still be
+    /// running on a request runtime worker when the test aborts; a release
+    /// after the abort could let that same poll submit the held step.
     struct SecondStepGate {
         llm: EngineCoreLlm,
         requests: AtomicUsize,
         entered: Arc<Notify>,
-        release: Arc<Semaphore>,
         /// Fail every engine abort.
         fail_abort: bool,
     }
@@ -18592,8 +18760,7 @@ mod beam_search {
         ) -> vllm_llm::Result<Vec<BoxGenerateOutputStream>> {
             if self.requests.fetch_add(1, Ordering::SeqCst) >= 1 {
                 self.entered.notify_one();
-                // Passed on to the next held request when dropped.
-                let _permit = self.release.acquire().await;
+                std::future::pending::<()>().await;
             }
             Llm::generate_n(&self.llm, request, n).await
         }
@@ -18625,15 +18792,13 @@ mod beam_search {
 
     async fn abort_between_beam_steps(fail_abort: bool) {
         let entered = Arc::new(Notify::new());
-        let release = Arc::new(Semaphore::new(0));
         let gate = |llm| SecondStepGate {
             llm,
             requests: AtomicUsize::new(0),
             entered: entered.clone(),
-            release: release.clone(),
             fail_abort,
         };
-        let (app, engine_task, mut events) =
+        let (app, engine_task, _events) =
             beam_test_app_with_backend(FakeChatBackend::new(), None, two_step_script, gate).await;
         let mut request_app = app.clone();
         let request = tokio::spawn(async move {
@@ -18654,7 +18819,6 @@ mod beam_search {
         )
         .await;
         assert_eq!(status.is_success(), !fail_abort, "{body}");
-        release.add_permits(1);
 
         let (status, body) = request.await.expect("request task");
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -18662,12 +18826,6 @@ mod beam_search {
             .map(|choice| choice["finish_reason"].clone())
             .collect::<Vec<_>>();
         assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
-        // Only the first step reached the engine.
-        let mut steps = 0;
-        while let Ok(event) = events.try_recv() {
-            steps += matches!(event, EngineEvent::Add(_)) as usize;
-        }
-        assert_eq!(steps, 1);
         engine_task.abort_and_join().await;
     }
 
