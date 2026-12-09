@@ -63,8 +63,8 @@ footprint. Host-pool metrics are listed in
 | Write-back | Copying a device page to its host page. Happens eagerly, not only under memory pressure. |
 | Page transfer | One tracked write-back or restore of a page, identified by its transfer ID. |
 | Mirror | Copying each step's newly written KV rows to their host pages, rather than waiting to write back whole pages. |
-| Host-backed | A page whose write-back (or import) has completed, so its device block can be released. |
-| Publish | Registering host-backed pages in the prefix cache so later requests can hit them. |
+| Durable | A page whose write-back (or import) has completed, so its device block can be released. |
+| Publish | Registering durable host pages in the prefix cache so later requests can hit them. |
 | Resolve residency | Mapping attention's top-k positions to physical rows: device pages directly, hot rows on a hit, and host rows copied into the hot buffer on a miss (`resolve_residency`). |
 | Prefill staging | Gathering a prefill's selected rows from device pages and host pages into a contiguous buffer before attention (`HiSparsePrefillStagingPlan`). |
 | Group prefetch | The indexer layer resolving top-k once for every layer sharing it and queuing their host misses ahead of their attention. |
@@ -75,8 +75,8 @@ footprint. Host-pool metrics are listed in
 | Pin / release | Holding or dropping a device page's allocation reference. Releasing (`BlockPool.unpin_blocks` in core) keeps the block readable until the pool evicts it. |
 | Lease / free | An extra block reference a page transfer or pending publication holds (`BlockPool.touch`) so the block outlives the copy, and dropping it (`BlockPool.free_blocks`). |
 | Active tail | The last `ACTIVE_TAIL_PAGES` pages of a request, which stay pinned because an in-flight step may still write them. |
-| Read-from-host watermark | The free device-pool block count below which requests ask for a hot buffer, so they can read from host and release their host-backed pages (`read_from_host_watermark`). |
-| GPU copy | A host-backed device page whose reference was released but whose contents stay readable until the pool evicts its block. |
+| Read-from-host watermark | The free device-pool block count below which requests ask for a hot buffer, so they can read from host and release their durable pages (`read_from_host_watermark`). |
+| GPU copy | A durable device page whose reference was released but whose contents stay readable until the pool evicts its block. |
 | Revive | A host-prefix hit taking back a released GPU copy the pool has not yet evicted, re-pinning it instead of reading the page from host. |
 | Evict | The pool handing a released block to another allocation, which destroys any GPU copy it held. |
 | Residency update | The scheduler telling the worker which GPU block, if any, each of a request's pages is read from (`take_residency_updates`). The block table stays append-only. |
@@ -159,7 +159,7 @@ The command travels in `kv_connector_metadata`; transfer updates return in
 `KVConnectorOutput.kv_connector_worker_meta`. The model runner does not
 interpret page transfers. Enqueue acknowledgements let the scheduler free
 device leases in stream order; completion acknowledgements make the copied
-pages host-backed and publish them.
+pages durable and publish them.
 
 ## Device pages
 
@@ -245,7 +245,7 @@ HiSparseCoordinator                            HiSparseConnectorWorker
           │ free device leases                  │
           │                                     │ copy reaches its event
           │◄── completed transfer ID ───────────│
-          │ mark page host-backed               │
+          │ mark page durable                   │
           │ release it if the request can       │
           │   read from host                    │
           │ free host lease; publish            │
@@ -253,9 +253,9 @@ HiSparseCoordinator                            HiSparseConnectorWorker
 
 “Enqueued” means the copy has entered the worker stream. Stream ordering makes
 it safe to free the device leases, since later GPU work cannot overtake the
-copy, but the page is not yet host-backed. “Completed” means the worker has
+copy, but the page is not yet durable. “Completed” means the worker has
 observed the copy's event; only then does the coordinator mark the page
-host-backed, release its device block once the request can read from host,
+durable, release its device block once the request can read from host,
 publish the host page for prefix reuse and free its host lease. A host-write
 event separately protects direct CPU readers from writes already queued on the
 accelerator.
@@ -282,7 +282,7 @@ This prefetch eligibility is separate from single-token device-write and host
 mirror policy. Current verification tokens remain in device pages, are excluded
 from the historical host-row swap plan, and are written by each layer before
 its attention runs. Prefetching does not publish rejected draft tokens as
-host-backed KV. The benefit depends on host misses, shared-index group size,
+durable host KV. The benefit depends on host misses, shared-index group size,
 and how much copy work can overlap computation.
 
 The CUDA compact gather uses at most 64 thread blocks per launch. Workers loop
@@ -336,7 +336,7 @@ leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 | --- | --- | --- |
 | `HiSparseCoordinator` | plain scheduler component | host allocation, host prefixes, device leases, and page-transfer state machine |
 | `HiSparseConnector` | `KVConnectorBase_V1`, `SupportsHMA` | scheduler/worker metadata and lifecycle boundary |
-| `HiSparseHostManager` | `FullAttentionManager` | host-group allocation from the private host pool and prefix publication once host-backed |
+| `HiSparseHostManager` | `FullAttentionManager` | host-group allocation from the private host pool and prefix publication once durable |
 | `HiSparseDeviceManager` | `SingleTypeKVCacheManager` | normal block-pool bookkeeping with host-backed holes |
 | `HiSparseHotManager` | `SingleTypeKVCacheManager` | allocates a request's hot buffer once it must read from host |
 | `PagedCacheView` | immutable data object | shared device/hot HMA tensor binding |

@@ -784,7 +784,7 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     )
     coordinator.update_transfers({}, {restore.transfer_id: 1})
     assert device_blocks[-1].ref_cnt == 1
-    assert coordinator.request_states[request.request_id].host_backed_pages == set(
+    assert coordinator.request_states[request.request_id].durable_pages == set(
         range(num_tokens // HISPARSE_BLOCK_SIZE)
     )
     if num_tokens % HISPARSE_BLOCK_SIZE:
@@ -856,10 +856,10 @@ def test_hisparse_import_promotes_host_pages_when_pool_has_room(has_room):
     gpu_blocks = [pool.blocks[block_id] for block_id in row]
     counts = {t.transfer_id: 1 for t in transfers}
     coordinator.update_transfers(counts, counts)
-    # Promoted pages are host-backed GPU copies of host pages, so the residency
-    # policy treats them like any other host-backed page: readable, but releasable.
+    # Promoted pages are durable GPU copies of host pages, so the residency
+    # policy treats them like any other durable page: readable, but releasable.
     state = coordinator.request_states[request.request_id]
-    assert state.pinned_host_backed_pages | state.released_pages == set(promoted)
+    assert state.pinned_durable_pages | state.released_pages == set(promoted)
 
     manager.free(request)
     assert all(block.ref_cnt == 0 for block in gpu_blocks if not block.is_null)
@@ -956,7 +956,7 @@ def test_hisparse_keeps_device_pages_until_hot_buffer_is_allocated(enable_cachin
     assert all(not m.has_hot_buffer("first") for m in coordinator.hot_managers)
 
     # Once another allocation finishes, A can acquire its hot buffer and
-    # safely release its host-backed pages for other requests to reuse.
+    # safely release its durable pages for other requests to reuse.
     pool.free_blocks(held)
     assert _allocate_scheduled(manager, first, num_new_tokens=1) is not None
     assert all(m.has_hot_buffer("first") for m in coordinator.hot_managers)
@@ -1015,7 +1015,7 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
     )
     assert not coordinator.request_states[
         request.request_id
-    ].pinned_host_backed_pages & set(range(4))
+    ].pinned_durable_pages & set(range(4))
     assert all(
         hot.has_hot_buffer(request.request_id) for hot in coordinator.hot_managers
     )
@@ -1023,9 +1023,7 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
         len(blocks.blocks[hot.kv_cache_group_id]) == 2
         for hot in coordinator.hot_managers
     )
-    assert {4, 5} <= coordinator.request_states[
-        request.request_id
-    ].pinned_host_backed_pages
+    assert {4, 5} <= coordinator.request_states[request.request_id].pinned_durable_pages
 
 
 @pytest.mark.parametrize("shared_pages,admitted", [((), True), ((0,), False)])
@@ -1095,7 +1093,7 @@ def test_hisparse_full_pool_keeps_pages_pinned_until_preemption():
 def test_hisparse_writes_back_prefix_without_allocating_hot_blocks(
     num_device_groups,
 ):
-    """A host prefix becomes visible only when every page is host-backed.
+    """A host prefix becomes visible only when every page is durable.
 
     Completing a later page first must not expose a prefix with a hole.
     """
@@ -1634,9 +1632,9 @@ def test_host_receive_completion_without_transfer_metadata(failed, cancelled):
     )
     state = get_hisparse_coordinator(manager).request_states.get(request.request_id)
     if failed:
-        assert state is None or not state.host_backed_pages
+        assert state is None or not state.durable_pages
     else:
-        assert state is not None and state.host_backed_pages == {0, 1}
+        assert state is not None and state.durable_pages == {0, 1}
     coordinator = get_hisparse_coordinator(manager)
     command = coordinator.build_transfer_command()
     assert command is not None
@@ -1662,7 +1660,7 @@ def test_hisparse_recomputation_does_not_complete_failed_host_import():
     manager.cache_blocks(request, 16)
     assert _allocate_scheduled(manager, request, 16) is not None
     state = get_hisparse_coordinator(manager).request_states.get(request.request_id)
-    assert state is None or 1 not in state.host_backed_pages
+    assert state is None or 1 not in state.durable_pages
 
 
 def test_hisparse_host_import_ignores_unsealed_tail():
@@ -1674,8 +1672,8 @@ def test_hisparse_host_import_ignores_unsealed_tail():
     coordinator.finish_host_import("partial", failed=False)
 
     state = coordinator.request_states["partial"]
-    assert state.host_backed_pages == {0}
-    assert state.num_host_backed_prefix_pages == 1
+    assert state.durable_pages == {0}
+    assert state.num_durable_prefix_pages == 1
 
 
 def test_hisparse_device_request_can_grow_without_hot_capacity():
@@ -1950,7 +1948,7 @@ def test_hisparse_host_backed_request_accepts_local_prefix_hit():
     )
 
 
-def test_hisparse_host_backed_pages_release_in_write_completion_order():
+def test_hisparse_durable_pages_release_in_write_completion_order():
     """The pool reuses unpinned pages in the order their host writes completed."""
     manager = make_hisparse_kv_cache_manager(
         64, 32, enable_caching=True, num_device_groups=2
@@ -2147,11 +2145,11 @@ def test_hisparse_prefill_reads_host_once_it_fills_admission_window(
     assert (request.request_id in hot_manager.hot_buffer_requests) == reads_host
 
 
-def test_hisparse_preempted_prefill_resumes_from_host_backed_prefix():
+def test_hisparse_preempted_prefill_resumes_from_durable_prefix():
     """A prefill preempted mid-way must resume from the pages already on host.
 
     Host writes trail a chunked prefill by a chunk, and host pages were only
-    published once the whole computed prefix was host-backed. Each chunk moved
+    published once the whole computed prefix was durable. Each chunk moved
     that target past the finished writes, so nothing was published before the
     prefill ended: a prefill preempted each time it outgrew the GPU pool
     recomputed from the start forever.

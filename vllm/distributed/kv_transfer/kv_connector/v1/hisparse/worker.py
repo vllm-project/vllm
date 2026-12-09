@@ -966,7 +966,7 @@ class HiSparseConnectorWorker:
 
         Runs before this step's work, so after the previous step's drafter.
         Post-forward transfers are ordered behind the draft mirror, so a page is
-        never reported host-backed, and its device block never released, before
+        never reported durable, and its device block never released, before
         its draft-layer rows reach the host. Both land in the previous step's
         host write event, which this step waits on before its forward and its
         host copies, since the pool may already have evicted the
