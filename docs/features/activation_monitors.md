@@ -110,7 +110,8 @@ A loaded monitor still costs memory and time when no request asks for scores:
 the decoder returns each tapped layer's residual for every scheduled token on
 every step. Each tap adds activation memory, which grows with
 `max_num_batched_tokens` and leaves less KV cache, and the monitor lowers
-throughput slightly.
+throughput slightly. Memory profiling at startup also scores a full batch, so
+the KV cache leaves room for scoring every request at once.
 
 If a step's scores for a request are missing or malformed, the request ends
 with an error and that step's tokens are not returned.

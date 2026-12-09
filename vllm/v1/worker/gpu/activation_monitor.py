@@ -51,6 +51,13 @@ class ActivationMonitorRunner:
                 f"model returned {returned}"
             )
 
+    def profile(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> None:
+        """Score every logits row of the profile run, so that memory profiling
+        covers a batch in which every request opted in."""
+        self._score_rows(aux_hidden_states, input_batch)
+
     def score(
         self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
     ) -> tuple[torch.Tensor, np.ndarray] | None:
@@ -60,10 +67,13 @@ class ActivationMonitorRunner:
             req_id in self.scored_req_ids for req_id in input_batch.req_ids
         ):
             return None
-        scores = self.monitor(
-            [h[input_batch.logits_indices] for h in aux_hidden_states]
-        )
+        scores = self._score_rows(aux_hidden_states, input_batch)
         return scores, input_batch.cu_num_logits_np
+
+    def _score_rows(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> torch.Tensor:
+        return self.monitor([h[input_batch.logits_indices] for h in aux_hidden_states])
 
 
 def init_activation_monitor(

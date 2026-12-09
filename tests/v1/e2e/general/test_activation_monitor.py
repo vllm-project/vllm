@@ -10,10 +10,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM, Qwen3Config
 
 from tests.utils import multi_gpu_marks
-from vllm import SamplingParams
+from vllm import SamplingParams, TokensPrompt
 from vllm.platforms import current_platform
 
 MODEL = "Qwen/Qwen3-0.6B"
@@ -238,3 +238,81 @@ def test_monitor_leaves_speculative_decoding_unchanged(
     assert accepted > 0
     scores = monitored[0].activation_scores
     assert scores.shape == (len(monitored[0].token_ids), NUM_OUTPUTS)
+
+
+def _reset_peak_memory(worker) -> int:
+    torch.accelerator.synchronize()
+    torch.accelerator.reset_peak_memory_stats()
+    return torch.accelerator.memory_allocated()
+
+
+def _peak_memory_and_budget(worker) -> tuple[int, int]:
+    torch.accelerator.synchronize()
+    return torch.accelerator.max_memory_allocated(), worker.peak_activation_memory
+
+
+def test_profiled_memory_covers_a_fully_scored_batch(
+    vllm_runner, monkeypatch, tmp_path
+):
+    """Scoring gathers every tap's row for each logits row. The memory profile
+    must leave room for that when every request of a full batch is scored,
+    even when the probe is wide relative to the rest of the step."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    hidden, num_layers, num_seqs = 2048, 8, 1024
+    model = tmp_path / "model"
+    Qwen3Config(
+        hidden_size=hidden,
+        intermediate_size=hidden,
+        num_hidden_layers=num_layers,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        vocab_size=1024,
+        architectures=["Qwen3ForCausalLM"],
+    ).save_pretrained(model)
+    # A tap at every layer input and the final residual.
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    save_file(
+        {f"layers.{n}.weight": torch.randn(1, hidden) for n in range(num_layers + 1)},
+        str(probe / "probe.safetensors"),
+    )
+    (probe / "config.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "architecture": "linear",
+                "weights": "probe.safetensors",
+                "tap_ids": [f"layer.{n}.input" for n in range(num_layers)]
+                + ["model.final_residual"],
+                "outputs": [{"name": "signal", "score_type": "logit"}],
+            }
+        )
+    )
+    with vllm_runner(
+        str(model),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        activation_monitor_config={"model": str(probe)},
+        # One step schedules every request, as the profile run does.
+        max_num_seqs=num_seqs,
+        max_num_batched_tokens=num_seqs,
+        max_model_len=64,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.3,
+    ) as runner:
+        [base] = runner.collective_rpc(_reset_peak_memory)
+        outputs = runner.llm.generate(
+            [TokensPrompt(prompt_token_ids=[i % 1000 + 1]) for i in range(num_seqs)],
+            SamplingParams(
+                max_tokens=2, ignore_eos=True, return_activation_scores=True
+            ),
+            use_tqdm=False,
+        )
+        [(peak, budget)] = runner.collective_rpc(_peak_memory_and_budget)
+
+    for output in outputs:
+        assert output.outputs[0].activation_scores.shape == (2, 1)
+    assert peak - base <= budget
