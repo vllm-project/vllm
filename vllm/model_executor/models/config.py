@@ -238,8 +238,16 @@ class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
 class Gemma3TextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        import transformers
+        from packaging.version import Version
+
         hf_config = model_config.hf_config
         hf_config.is_causal = not hf_config.use_bidirectional_attention
+        # Transformers 5.27+ stores the inclusive radius, vLLM uses an exclusive bound
+        if hf_config.use_bidirectional_attention and Version(
+            transformers.__version__
+        ).release >= (5, 27):
+            hf_config.sliding_window += 1
 
 
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
@@ -1390,6 +1398,70 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
             )
 
 
+class NemotronDecisionConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from .nemotron_packed_layout import check_read_keys
+
+        config = model_config.hf_config
+        config.is_causal = False
+        # A read key with a wrong value or spelling stops the server.
+        check_read_keys(config)
+        # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
+        rope = config.rope_parameters
+        if (beta := rope.get("llama_4_scaling_beta")) is not None:
+            config.llama_4_scaling = {
+                "beta": beta,
+                "original_max_position_embeddings": rope[
+                    "original_max_position_embeddings"
+                ],
+            }
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from .nemotron_packed_layout import (
+            ATTENTION_LAYOUT,
+            NO_QUESTIONS,
+            OWN_QUESTION,
+            NemotronPackedReadValidator,
+            NemotronPlainReadValidator,
+            attention_layout,
+            cannot_pack,
+        )
+
+        model_config = vllm_config.model_config
+        # Every prompt token can attend to the final question and mask.
+        vllm_config.cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.enable_chunked_prefill = False
+        layout = attention_layout(model_config.hf_config)
+        reason = cannot_pack(vllm_config)
+        if reason is None:
+            logger.info(
+                "NemotronForDecision runs packed reads and reads a request "
+                "without a layout as %s %s.",
+                ATTENTION_LAYOUT,
+                layout,
+            )
+        elif layout == NO_QUESTIONS:
+            raise ValueError(
+                f"NemotronForDecision cannot run packed reads: {reason}. "
+                f"--hf-overrides.{ATTENTION_LAYOUT} {OWN_QUESTION} serves "
+                "without them."
+            )
+        else:
+            logger.info("NemotronForDecision does not run packed reads: %s.", reason)
+        # A request's segment lengths are checked when it is admitted.
+        validator = (
+            NemotronPackedReadValidator
+            if reason is None
+            else NemotronPlainReadValidator
+        )
+        name = f"{validator.__module__}:{validator.__name__}"
+        processors = list(model_config.logits_processors or ())
+        if name not in processors:
+            model_config.logits_processors = [*processors, name]
+
+
 class NemotronShortcutConfig(VerifyAndUpdateConfig):
     """Default Nemotron Shortcut EP to `allgather_reducescatter`."""
 
@@ -1707,6 +1779,29 @@ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
         is_causal = declarations[0] == "causal"
         for config in configs.values():
             config.is_causal = is_causal
+
+
+class OmniEVIEConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        mm_config = model_config.get_multimodal_config()
+        if mm_config.mm_encoder_attn_backend not in (
+            None,
+            AttentionBackendEnum.TORCH_SDPA,
+        ):
+            raise ValueError("OmniEVIE requires mm_encoder_attn_backend=TORCH_SDPA.")
+        if mm_config.mm_encoder_attn_dtype is not None:
+            raise ValueError("OmniEVIE does not support mm_encoder_attn_dtype.")
+        mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
+
+        hf_config = model_config.hf_config
+        # Only the full-attention layers are bidirectional.
+        hf_config.is_causal = False
+        model_config.hf_text_config.is_causal = False
+        hf_config.matryoshka_dimensions = hf_config.head_dims
+        hf_config.embedding_size = max(hf_config.head_dims)
 
 
 class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
@@ -2042,6 +2137,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
+    "NemotronForDecision": NemotronDecisionConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
@@ -2054,6 +2150,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "NemotronLabsDiffusionForCausalLM": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NemotronLabsDiffusionModel": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NomicBertModel": NomicBertModelConfig,
+    "OmniEVIEBackbone": OmniEVIEConfig,
     "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
