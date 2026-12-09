@@ -93,6 +93,22 @@ def plan_flashinfer_checkpoints(
     )
 
 
+def dense_flashinfer_checkpoint_rows(
+    offsets: list[int], every_n_tokens: int, cu_starts: list[int]
+) -> list[int]:
+    """Each checkpoint row's buffer row when every emitted state is written.
+
+    Writing every state needs no `slots`, which keeps FlashInfer's CP route
+    open. Arguments are those of `plan_flashinfer_checkpoints` and its result.
+    """
+    first = len(offsets) - (len(cu_starts) - 1)
+    rows = [0] * len(offsets)
+    for i, offset in enumerate(offsets[first:]):
+        if offset:
+            rows[first + i] = cu_starts[i] + offset // every_n_tokens - 1
+    return rows
+
+
 @dataclass(slots=True)
 class GDNFlashInferCheckpointPlan:
     every_n_tokens: int
@@ -265,6 +281,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             and checkpoint_alignment is not None
             and checkpoint_alignment % FLASHINFER_GDN_CHECKPOINT_ALIGNMENT == 0
         )
+        # FlashInfer's parallel work per sequence: the SSM state's heads on this
+        # rank, `(v_heads, head_v_dim, head_k_dim)`. 0 (unknown) keeps slots.
+        shapes = kv_cache_spec.shapes
+        self._flashinfer_heads_per_rank = shapes[1][0] if len(shapes) > 1 else 0
+        self._flashinfer_cp_cache: dict[int, bool] = {}
 
         if self.speculative_config:
             assert self.speculative_config.num_speculative_tokens is not None
@@ -428,6 +449,38 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 device=device,
             ),
         )
+
+    def _flashinfer_takes_cp(self, num_prefills: int) -> bool:
+        """Whether FlashInfer's `use_cp="auto"` would take its CP route.
+
+        Checkpoint slots force the non-CP route. Where FlashInfer picks CP
+        (little parallel work, e.g. one long prefill at TP >= 2), writing
+        every emitted state is cheaper than giving up CP.
+        """
+        takes_cp = self._flashinfer_cp_cache.get(num_prefills)
+        if takes_cp is not None:
+            return takes_cp
+        takes_cp = False
+        if self.device.type == "cuda" and self._flashinfer_heads_per_rank > 0:
+            try:
+                from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+                    should_use_cp_host,
+                )
+
+                props = torch.cuda.get_device_properties(self.device)
+                takes_cp = props.major in (9, 10, 12) and bool(
+                    should_use_cp_host(
+                        num_prefills * self._flashinfer_heads_per_rank,
+                        props.multi_processor_count,
+                        props.name,
+                        device_capability=(props.major, props.minor),
+                    )
+                )
+            except Exception:
+                # A private FlashInfer helper: if it moves, keep slots (#69401).
+                takes_cp = False
+        self._flashinfer_cp_cache[num_prefills] = takes_cp
+        return takes_cp
 
     def build(  # type: ignore[override]
         self,
@@ -741,13 +794,24 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             every_n_tokens, cu_starts, rows, slots = plan_flashinfer_checkpoints(
                 checkpoint.offsets, checkpoint.query_lens[-num_prefill_rows:]
             )
+            if slots is not None and self._flashinfer_takes_cp(num_prefill_rows):
+                # Slots force FlashInfer's non-CP route, so write every state.
+                rows = dense_flashinfer_checkpoint_rows(
+                    checkpoint.offsets, every_n_tokens, cu_starts
+                )
+                slots = None
             plan = async_tensor_h2d(
                 cu_starts + rows + (slots or []), query_start_loc.device, torch.int64
             )
             slots_start = len(cu_starts) + len(rows)
             flashinfer_checkpoint_plan = GDNFlashInferCheckpointPlan(
                 every_n_tokens=every_n_tokens,
-                num_checkpoints=sum(1 for offset in checkpoint.offsets if offset),
+                # Without slots every emitted state is written.
+                num_checkpoints=(
+                    cu_starts[-1]
+                    if slots is None
+                    else sum(1 for offset in checkpoint.offsets if offset)
+                ),
                 cu_starts=plan[: len(cu_starts)],
                 rows=plan[len(cu_starts) : slots_start],
                 slots=None if slots is None else plan[slots_start:],
