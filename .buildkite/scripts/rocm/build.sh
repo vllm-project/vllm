@@ -21,7 +21,7 @@
 # Stack: rocm (TheRock ROCm 10). Force a stack rebuild: bump ARG REFRESH
 #        in docker/Dockerfile.rocm_base
 # ROCm tip-of-tree (ROCM_TOT=1, an untrusted scheduled build of main): base builds the stack from
-#   TheRock's newest complete nightly (select_rocm_nightly.py; ROCM_TOT_DATE=YYYYMMDD pins one).
+#   TheRock's newest nightly (select_rocm_nightly.py; ROCM_TOT_DATE=YYYYMMDD pins one).
 #
 # Trust: ROCM_CI_REPO is set by ci-infra (CI) or release-pipeline.yaml (release).
 #   Trusted main builds: rocm/vllm-ci
@@ -240,17 +240,12 @@ read -r Ks Kr <<<"$keys"
 # ROCm tip-of-tree: the nightly's build args, and keys that are never main's, so the build neither
 # reuses nor waits for main's images (MAIN_TAGS keeps main's keys).
 export ROCM_STACK_ARGS='{}'
-if [[ ${ROCM_TOT:-0} == 1 && ( $MODE == base || $MODE == keys ) ]]; then
-  tot_note=$(mktemp)
-  ROCM_STACK_ARGS=$(python3 -I .buildkite/scripts/rocm/select_rocm_nightly.py \
-    --annotation-file "$tot_note" ${ROCM_TOT_DATE:+--date "$ROCM_TOT_DATE"}) \
-    || { rc=$?; rm -f "$tot_note"; exit $rc; }
+if [[ ${ROCM_TOT:-0} == 1 && $MODE == base ]]; then
+  ROCM_STACK_ARGS=$(python3 -I .buildkite/scripts/rocm/select_rocm_nightly.py ${ROCM_TOT_DATE:+--date "$ROCM_TOT_DATE"})
   [[ $ROCM_STACK_ARGS =~ \"ROCM_SDK_VERSION\":\ \"[0-9.]+a([0-9]{8})\" ]] \
-    || { echo "no nightly ROCM_SDK_VERSION in '$ROCM_STACK_ARGS'" >&2; rm -f "$tot_note"; exit 1; }
+    || { echo "no nightly ROCM_SDK_VERSION in '$ROCM_STACK_ARGS'" >&2; exit 1; }
   Ks+=-tot${BASH_REMATCH[1]} Kr+=-tot${BASH_REMATCH[1]}
-  [[ $MODE != base ]] \
-    || buildkite-agent annotate --style info --context rocm-tot <"$tot_note" || true
-  rm -f "$tot_note"
+  buildkite-agent annotate --style info --context rocm-tot ":test_tube: ROCm tip-of-tree: \`$ROCM_STACK_ARGS\`" || true
 fi
 
 # An untrusted base build whose keys are those of its merge base with main shares main's images.
@@ -426,10 +421,8 @@ case $MODE in
 
   keys)
     # Print current content keys and registry status (useful for on-call triage).
-    at=$TRUSTED:
-    [[ ${ROCM_TOT:-0} != 1 ]] || at=$REPO:$PFX
     for t in "stack-$STACK-$Ks" "runtime-$STACK-$Kr" "test-deps-$STACK-$Kr"; do
-      d=$(digest "$at$t") || { (($? == 1)) || exit 75; d=MISSING; }
+      d=$(digest "$TRUSTED:$t") || { (($? == 1)) || exit 75; d=MISSING; }
       echo "$t  $d"
     done
     ;;
