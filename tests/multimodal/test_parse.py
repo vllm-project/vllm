@@ -427,3 +427,13 @@ def test_audio_resampling_preserves_equivalent_channel_layouts(
     assert items.get_count() == 2
     assert items.get_audio_length(0) == items.get_audio_length(1) == 1600
     np.testing.assert_array_equal(items.get(0), items.get(1))
+
+
+def test_parse_audio_accepts_list_with_sampling_rate():
+    """A `(list, sr)` item still parses when channels are normalized."""
+    waveform = [0.0, 0.5, -0.5, 1.0]
+    items = MultiModalDataParser(target_sr=16000).parse_mm_data(
+        {"audio": [(waveform, 16000)]}
+    )["audio"]
+
+    np.testing.assert_array_equal(items.get(0), waveform)

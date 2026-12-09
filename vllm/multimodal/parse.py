@@ -717,7 +717,8 @@ class MultiModalDataParser:
         audio: AudioItem,
     ) -> tuple[np.ndarray, float | None]:
         if isinstance(audio, tuple):
-            return audio
+            data, sr = audio
+            return (np.array(data) if isinstance(data, list) else data), sr
         if isinstance(audio, list):
             return np.array(audio), None
         if isinstance(audio, np.ndarray):
