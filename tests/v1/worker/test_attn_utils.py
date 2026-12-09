@@ -38,9 +38,9 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
-    HiSparseSourceManager,
 )
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend
 from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
@@ -163,7 +163,7 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
 
 
 def test_resolve_hisparse_specs_before_kv_cache_layout():
-    """Workers derive HiSparse's resident/hot specs before the engine core
+    """Workers derive HiSparse's device/hot specs before the engine core
     resolves the KV cache layout, even when the other layers have mixed page
     sizes, and derive the specs the engine core lays out."""
     specs: dict[str, KVCacheLayerConfig] = {}
@@ -730,7 +730,7 @@ def test_profiling_cleanup_keeps_host_pool_for_real_kv_cache():
     layer = torch.nn.Module()
     layer.hisparse_cache = cache
     try:
-        runtime.bind_source_cache(
+        runtime.bind_host_cache(
             backing.view(torch.float32).view(-1, 64, 8),
             registered_host_pool=pool.registered,
         )
@@ -1116,7 +1116,7 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
     """Host tensors get their own backing; view-less specs keep the raw one."""
     spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float32)
     page = spec.page_size_bytes
-    resident = HiSparseResidentManager.layer_config(
+    device = HiSparseDeviceManager.layer_config(
         HiSparsePageSpec(block_size=2, page_size=page)
     )
     device_size = 4 * page
@@ -1139,17 +1139,17 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
             ),
             KVCacheTensor(
                 size=device_size,
-                layers=["resident"],
+                layers=["device"],
                 layer_stride=device_size,
                 block_stride=page,
             ),
         ],
         kv_cache_groups=[
             new_kv_cache_group(
-                ["source"], HiSparseSourceManager.layer_config(spec), host_resident=True
+                ["source"], HiSparseHostManager.layer_config(spec), host_resident=True
             ),
             new_kv_cache_group(["indexer"], spec),
-            new_kv_cache_group(["resident"], resident),
+            new_kv_cache_group(["device"], device),
         ],
     )
     host_buffers: list[torch.Tensor] = []
@@ -1174,7 +1174,7 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
         == host_buffers[0].untyped_storage().data_ptr()
     )
     assert caches["indexer"].shape[0] == 4
-    backing = caches["resident"]
+    backing = caches["device"]
     assert backing.dtype == torch.int8 and backing.numel() >= device_size
     assert (
         backing.untyped_storage().data_ptr()
@@ -1193,9 +1193,9 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
         cache_role=SparseCacheRole.SPARSE,
         is_index_group_leader=True,
     )
-    pages = [("layer", spec, HiSparseSourceManager.config(), True)]
+    pages = [("layer", spec, HiSparseHostManager.config(), True)]
     for suffix, page_spec_cls, manager_config in (
-        ("resident", HiSparsePageSpec, HiSparseResidentManager.config()),
+        ("device", HiSparsePageSpec, HiSparseDeviceManager.config()),
         ("hot", HiSparseHotPageSpec, HiSparseHotManager.config(blocks_per_request=2)),
     ):
         page_spec = page_spec_cls(block_size=2, page_size=32)
