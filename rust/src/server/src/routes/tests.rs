@@ -518,7 +518,7 @@ async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
                 ..Default::default()
             },
             Arc::new(fake_chat_tokenizer()),
-            &crate::builtin_registry(),
+            &crate::test_registry(),
         )
         .unwrap(),
     )
@@ -559,7 +559,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &ParserSelection::Auto,
             &ParserSelection::Auto,
-            &crate::builtin_registry(),
+            &crate::test_registry(),
         )
         .unwrap();
         Self {
@@ -583,7 +583,7 @@ impl FakeChatBackend {
             Arc::new(fake_chat_tokenizer()),
             &tool_call_parser,
             &reasoning_parser,
-            &crate::builtin_registry(),
+            &crate::test_registry(),
         )
         .unwrap();
         self
@@ -763,71 +763,11 @@ fn qwen_multimodal_model_info_with_options(
         limit_mm_per_prompt,
         &mm_processor_kwargs,
         media_access,
-        &crate::builtin_registry().multimodal,
+        &crate::test_registry().multimodal,
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
     let _ = fs::remove_file(config_path);
-    info
-}
-
-/// Step5-VL reuses Step3-VL's six multimodal special tokens.
-const STEP3_IM_PATCH_ID: u32 = 151680;
-const STEP3_IM_START_ID: u32 = 151681;
-const STEP3_IM_END_ID: u32 = 151682;
-const STEP3_PATCH_START_ID: u32 = 151683;
-const STEP3_PATCH_END_ID: u32 = 151684;
-const STEP3_PATCH_NEWLINE_ID: u32 = 151685;
-
-fn step5_vl_chat_tokenizer() -> TestTokenizer {
-    fake_chat_tokenizer()
-        .with_regular_token("<im_patch>", STEP3_IM_PATCH_ID)
-        .with_regular_token("<im_start>", STEP3_IM_START_ID)
-        .with_regular_token("<im_end>", STEP3_IM_END_ID)
-        .with_regular_token("<patch_start>", STEP3_PATCH_START_ID)
-        .with_regular_token("<patch_end>", STEP3_PATCH_END_ID)
-        .with_regular_token("<patch_newline>", STEP3_PATCH_NEWLINE_ID)
-}
-
-fn step5_vl_multimodal_model_info() -> vllm_chat::multimodal::MultimodalModelInfo {
-    step5_vl_multimodal_model_info_with_limits(std::collections::HashMap::new())
-}
-
-fn step5_vl_multimodal_model_info_with_limits(
-    limit_mm_per_prompt: vllm_chat::multimodal::MmLimitPerPrompt,
-) -> vllm_chat::multimodal::MultimodalModelInfo {
-    let config_path = std::env::temp_dir().join(format!(
-        "vllm-server-step5-vl-config-{}.json",
-        uuid::Uuid::new_v4()
-    ));
-    let preprocessor_config_path = std::env::temp_dir().join(format!(
-        "vllm-server-step5-vl-preprocessor-config-{}.json",
-        uuid::Uuid::new_v4()
-    ));
-    fs::write(&config_path, r#"{"model_type":"step5_vl"}"#).expect("write step5_vl test config");
-    fs::write(
-        &preprocessor_config_path,
-        r#"{"image_size":728,"patch_size":504}"#,
-    )
-    .expect("write step5_vl test preprocessor config");
-    let info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
-        "step5-vl-test".to_string(),
-        Some("step5_vl".to_string()),
-        vllm_chat::multimodal::MultimodalConfigFiles {
-            config: Some(&config_path),
-            preprocessor_config: Some(&preprocessor_config_path),
-            ..Default::default()
-        },
-        Arc::new(step5_vl_chat_tokenizer()),
-        limit_mm_per_prompt,
-        &std::collections::HashMap::new(),
-        &Default::default(),
-        &crate::builtin_registry().multimodal,
-    )
-    .expect("load multimodal info")
-    .expect("step5_vl multimodal info is registered");
-    let _ = fs::remove_file(config_path);
-    let _ = fs::remove_file(preprocessor_config_path);
     info
 }
 
@@ -3040,6 +2980,21 @@ async fn completions_render_checks_prompt_presence() {
         {"model":"render-model","prompt":"hello","prompt_embeds":[]} -> 200 OK [256,104,101,108,108,111]"#]].assert_eq(&results.join("\n"));
 }
 
+/// A renderer with DeepSeek V4's fill-in-the-middle completion format.
+struct FimChatRenderer;
+
+impl ChatRenderer for FimChatRenderer {
+    fn render(&self, _request: &ChatRequest) -> vllm_chat::Result<vllm_chat::RenderedPrompt> {
+        unreachable!("the completions suffix tests render no chat request")
+    }
+
+    fn render_completion_suffix(&self, prompt: &str, suffix: &str) -> Option<String> {
+        Some(format!(
+            "<｜fim▁begin｜>{prompt}<｜fim▁hole｜>{suffix}<｜fim▁end｜>"
+        ))
+    }
+}
+
 fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router {
     let backend = Arc::new(FakeChatBackend::with_chat_renderer(chat_renderer));
     build_render_router(Arc::new(RenderState {
@@ -3057,30 +3012,24 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
 /// empty prompt is an empty prefix.
 #[tokio::test]
 async fn completions_render_suffix_as_fill_in_the_middle_prompt() {
-    let renderers: [DynChatRenderer; 2] = [
-        Arc::new(vllm_chat::DeepSeekV4ChatRenderer::default()),
-        Arc::new(vllm_chat::DeepSeekV41ChatRenderer::default()),
-    ];
-    for chat_renderer in renderers {
-        let mut app = completion_suffix_render_app(chat_renderer);
-        let mut results = Vec::new();
-        for body in [
-            json!({"model": "render-model", "prompt": "a", "suffix": "z"}),
-            json!({"model": "render-model", "prompt": ["a", ""], "suffix": "z", "add_special_tokens": false}),
-        ] {
-            let (status, json) = post_json(&mut app, "/v1/completions/render", body.clone()).await;
-            assert_eq!(status, StatusCode::OK, "{body} -> {json}");
-            let token_ids = (json.as_array().unwrap().iter())
-                .map(|request| request["token_ids"].to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            results.push(format!("{body} -> {token_ids}"));
-        }
-        expect_test::expect![[r#"
-            {"model":"render-model","prompt":"a","suffix":"z"} -> [256,128801,97,128800,122,128802]
-            {"model":"render-model","prompt":["a",""],"suffix":"z","add_special_tokens":false} -> [128801,97,128800,122,128802] [128801,128800,122,128802]"#]]
-        .assert_eq(&results.join("\n"));
+    let mut app = completion_suffix_render_app(Arc::new(FimChatRenderer));
+    let mut results = Vec::new();
+    for body in [
+        json!({"model": "render-model", "prompt": "a", "suffix": "z"}),
+        json!({"model": "render-model", "prompt": ["a", ""], "suffix": "z", "add_special_tokens": false}),
+    ] {
+        let (status, json) = post_json(&mut app, "/v1/completions/render", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body} -> {json}");
+        let token_ids = (json.as_array().unwrap().iter())
+            .map(|request| request["token_ids"].to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        results.push(format!("{body} -> {token_ids}"));
     }
+    expect_test::expect![[r#"
+        {"model":"render-model","prompt":"a","suffix":"z"} -> [256,128801,97,128800,122,128802]
+        {"model":"render-model","prompt":["a",""],"suffix":"z","add_special_tokens":false} -> [128801,97,128800,122,128802] [128801,128800,122,128802]"#]]
+    .assert_eq(&results.join("\n"));
 }
 
 /// Like Python, a `suffix` is rejected with `echo`, prompt truncation, which
@@ -3088,8 +3037,7 @@ async fn completions_render_suffix_as_fill_in_the_middle_prompt() {
 /// without a fill-in-the-middle format.
 #[tokio::test]
 async fn completions_render_suffix_rejects_unsupported_inputs() {
-    let mut fim_app =
-        completion_suffix_render_app(Arc::new(vllm_chat::DeepSeekV4ChatRenderer::default()));
+    let mut fim_app = completion_suffix_render_app(Arc::new(FimChatRenderer));
     let mut results = Vec::new();
     for body in [
         json!({"model": "render-model", "prompt": "a", "suffix": "z", "echo": true}),
@@ -3121,7 +3069,7 @@ async fn completions_render_suffix_rejects_unsupported_inputs() {
 async fn completions_suffix_submits_fill_in_the_middle_prompt() {
     let (app, engine_task) = test_app_with_backend_and_engine_request_check(
         Arc::new(FakeChatBackend::with_chat_renderer(Arc::new(
-            vllm_chat::DeepSeekV4ChatRenderer::default(),
+            FimChatRenderer,
         ))),
         |request| {
             assert_eq!(
@@ -3308,45 +3256,39 @@ async fn render_chat_accepts_assistant_turn_without_content() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
+async fn render_tools_for_none_follow_server_exclusion_setting() {
     let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
     fs::write(
-        dir.path().join("config.json"),
-        r#"{"model_type":"glm_moe_dsa"}"#,
+        dir.path().join("tokenizer_config.json"),
+        json!({
+            "chat_template": "{% for tool in tools or [] %}{{ tool.function.name }} {% endfor %}{{ messages[0].content }}"
+        })
+        .to_string(),
     )
     .unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
     let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
         .await
         .unwrap();
-    let mut tokenizer = TestTokenizer::new();
-    for (index, token) in "[gMASK] <sop> <|system|> <|user|> <|assistant|> <|observation|> \
-        <think> </think> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> \
-        <tool_response> </tool_response> <|begin_of_image|> <|image|> <|end_of_image|> \
-        <|begin_of_video|> <|video|> <|end_of_video|> <|begin_of_audio|> <|end_of_audio|>"
-        .split_whitespace()
-        .enumerate()
-    {
-        tokenizer = tokenizer.with_regular_token(token, 256 + index as u32);
-    }
+    let tokenizer = TestTokenizer::new();
     let backend = Arc::new(
         vllm_chat::HfChatBackend::from_resolved_model_files(
             files,
-            "glm-test".into(),
+            "test-model".into(),
             vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
                 language_model_only: true,
                 ..Default::default()
             },
             Arc::new(tokenizer.clone()),
-            &crate::builtin_registry(),
+            &crate::test_registry(),
         )
         .unwrap(),
     );
     for exclude in [false, true] {
         let mut app = build_render_router(Arc::new(RenderState {
-            model: "glm-test".into(),
-            served_model_names: ServedModelNames::new(vec!["glm-test".into()]),
+            model: "test-model".into(),
+            served_model_names: ServedModelNames::new(vec!["test-model".into()]),
             max_model_len: Some(4096),
             text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), 4096),
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
@@ -3357,7 +3299,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             &mut app,
             "/v1/chat/completions/render",
             json!({
-                "model": "glm-test",
+                "model": "test-model",
                 "messages": [{"role": "user", "content": "hello"}],
                 "tools": [{"type": "function", "function": {
                     "name": "get_weather", "parameters": {"type": "object"},
@@ -7857,125 +7799,6 @@ async fn selected_logprobs_invalid_requests_return_client_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_image_url_reaches_engine_step5_vl_mm_features() {
-    let (app, engine_task) = test_app_with_backend_and_engine_request_check(
-        Arc::new(FakeChatBackend::with_multimodal_model_info(
-            step5_vl_multimodal_model_info(),
-        )),
-        |request| {
-            let prompt_token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
-            // The 1x1 input image yields no sliding-window patches, so the
-            // `<im_patch>` marker expands to the global-view span only:
-            // `<im_start>` + 169 `<im_patch>` embed tokens + `<im_end>`.
-            assert!(prompt_token_ids.contains(&STEP3_IM_PATCH_ID));
-            assert!(prompt_token_ids.contains(&STEP3_IM_START_ID));
-            assert!(prompt_token_ids.contains(&STEP3_IM_END_ID));
-            assert!(!prompt_token_ids.contains(&STEP3_PATCH_START_ID));
-            assert!(!prompt_token_ids.contains(&STEP3_PATCH_END_ID));
-            assert!(!prompt_token_ids.contains(&STEP3_PATCH_NEWLINE_ID));
-            assert_eq!(
-                prompt_token_ids.iter().filter(|&&id| id == STEP3_IM_PATCH_ID).count(),
-                169
-            );
-
-            let features = request.mm_features.as_ref().expect("multimodal features");
-            assert_eq!(features.len(), 1);
-            assert_eq!(features[0].modality, MmModality::Image);
-            assert_eq!(features[0].identifier, "uuid:image-1");
-            assert_eq!(features[0].mm_position.length, 169 + 2);
-
-            let is_embed = features[0].mm_position.is_embed.as_ref().expect("is_embed mask");
-            assert_eq!(is_embed.dtype, TensorDtype::Bool);
-            assert_eq!(is_embed.shape, vec![169 + 2]);
-            let mask = is_embed.data.as_raw_view().expect("inline is_embed mask");
-            assert_eq!(mask.first(), Some(&0));
-            assert_eq!(mask.last(), Some(&0));
-            assert_eq!(mask.iter().filter(|&&bit| bit != 0).count(), 169);
-
-            let data = features[0].data.as_ref().expect("feature data");
-            let tensor = |key: &str| match &data
-                .get(key)
-                .unwrap_or_else(|| panic!("missing `{key}` kwarg"))
-                .data
-            {
-                Some(MmKwargValue::Tensor(tensor)) => tensor,
-                other => panic!("`{key}` should be a tensor, got {other:?}"),
-            };
-
-            // Global view, resized to the configured 728x728 image size.
-            let pixel_values = tensor("pixel_values");
-            assert_eq!(pixel_values.dtype, TensorDtype::F32);
-            assert_eq!(pixel_values.shape, vec![3, 728, 728]);
-            assert!(matches!(data["pixel_values"].field, MmField::Batched(_)));
-
-            // No patches for a 1x1 image: the flat patch tensors are empty
-            // but still carry the step3_vl patch_size layout.
-            let patch_pixel_values = tensor("patch_pixel_values");
-            assert_eq!(patch_pixel_values.dtype, TensorDtype::F32);
-            assert_eq!(patch_pixel_values.shape, vec![0, 3, 504, 504]);
-            assert!(matches!(data["patch_pixel_values"].field, MmField::Flat(_)));
-
-            let patch_newline_mask = tensor("patch_newline_mask");
-            assert_eq!(patch_newline_mask.dtype, TensorDtype::U32);
-            assert_eq!(patch_newline_mask.shape, vec![0]);
-            assert!(matches!(data["patch_newline_mask"].field, MmField::Flat(_)));
-
-            // Batched fields drop the batch axis, leaving the scalar count.
-            let num_patches = tensor("num_patches");
-            assert_eq!(num_patches.dtype, TensorDtype::I64);
-            assert!(num_patches.shape.is_empty());
-            assert_eq!(
-                num_patches.data.as_raw_view().expect("inline num_patches").as_ref(),
-                0_i64.to_ne_bytes()
-            );
-            assert!(matches!(data["num_patches"].field, MmField::Batched(_)));
-        },
-    )
-    .await;
-
-    let response = app
-        .clone()
-        .call(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "Qwen/Qwen1.5-0.5B-Chat",
-                        "stream": false,
-                        "messages": [{
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": "describe "},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-                                    },
-                                    "uuid": "image-1"
-                                }
-                            ]
-                        }]
-                    })
-                    .to_string(),
-                ))
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    engine_task.await.expect("mock engine task");
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-
-    assert_eq!(json["object"], "chat.completion");
-    assert_eq!(json["choices"][0]["message"]["content"], "hi");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn selected_logprobs_reach_engine_and_both_openai_response_modes() {
     for chat_route in [true, false] {
         for stream in [true, false] {
@@ -8105,14 +7928,14 @@ async fn selected_logprobs_reach_engine_and_both_openai_response_modes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_step5_vl_rejects_when_image_limit_is_zero() {
+async fn non_stream_chat_rejects_when_image_limit_is_zero() {
     // The request is rejected by `--limit-mm-per-prompt` validation before
     // ever reaching the engine, so the mock engine task is never awaited.
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
-        b"engine-openai-mm-limit-step5-vl",
+        b"engine-openai-mm-limit-zero",
         default_stream_output_specs(),
         Arc::new(FakeChatBackend::with_multimodal_model_info(
-            step5_vl_multimodal_model_info_with_limits(std::collections::HashMap::from([(
+            qwen_multimodal_model_info_with_limits(std::collections::HashMap::from([(
                 vllm_chat::multimodal::MmModality::Image,
                 vllm_chat::multimodal::MmLimitSpec::Count(0),
             )])),

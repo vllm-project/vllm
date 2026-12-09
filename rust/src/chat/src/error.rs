@@ -8,7 +8,7 @@ pub use vllm_text::ErrorKind;
 pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Error, Construct, Macro)]
-#[thiserror_ext(macro(path = "crate::error"))]
+#[thiserror_ext(macro(path = "crate"))]
 pub enum Error {
     #[error("chat request must contain at least one message")]
     EmptyMessages,

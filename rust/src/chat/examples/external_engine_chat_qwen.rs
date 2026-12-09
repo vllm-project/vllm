@@ -9,10 +9,12 @@ use futures::StreamExt as _;
 use tracing_subscriber::EnvFilter;
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatLlm, ChatMessage, ChatRequest,
-    ChatRole, ModelRegistry, SamplingParams, load_model_backends, register_builtin_models,
+    ChatRole, ModelRegistry, SamplingParams, load_model_backends,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
 use vllm_llm::EngineCoreLlm;
+use vllm_parser::reasoning::Qwen3ReasoningParser;
+use vllm_parser::tool::Qwen3JsonToolParser;
 use vllm_text::TextLlm;
 
 #[derive(Debug, Parser)]
@@ -49,8 +51,17 @@ fn init_tracing() {
 async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
+    // Model families live in `vllm-models`; this example registers only the
+    // Qwen3 parsers the default model selects.
     let mut registry = ModelRegistry::new();
-    registry.register(register_builtin_models);
+    registry
+        .tool_parsers
+        .register("qwen3_json", Qwen3JsonToolParser::create)
+        .auto_by_model_id("qwen3", "qwen3_json");
+    registry
+        .reasoning_parsers
+        .register("qwen3", Qwen3ReasoningParser::create)
+        .auto_by_model_id("qwen3", "qwen3");
     let loaded = load_model_backends(&args.model, Default::default(), &registry)
         .await
         .with_context(|| format!("failed to load backends for {}", args.model))?;

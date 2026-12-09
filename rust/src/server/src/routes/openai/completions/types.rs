@@ -347,7 +347,6 @@ pub(super) enum CompletionSseChunk {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-
     use vllm_text::Prompt;
 
     use super::CompletionRequest;

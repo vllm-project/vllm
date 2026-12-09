@@ -52,8 +52,9 @@ use crate::routes::openai::utils::usage::ContinuousUsage;
 use crate::routes::openai::utils::validate_n_limit;
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
-use crate::utils::npy_base64;
-use crate::utils::{openai_sse_stream, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    npy_base64, openai_sse_stream, resolve_request_context, sse_response, unix_timestamp,
+};
 
 /// Validate one token-in/token-out request and proxy it into the shared
 /// `vllm-text` stack.
@@ -681,7 +682,6 @@ fn format_token_id(token_id: u32) -> String {
 mod tests {
     use std::sync::Arc;
 
-    use super::types::{MultiModalHashes, MultiModalPlaceholders};
     use futures::{TryStreamExt as _, stream};
     use vllm_engine_core_client::protocol::dtype::TensorDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmModality, PlaceholderRange};
@@ -696,6 +696,7 @@ mod tests {
     use vllm_text::tokenizer::UnavailableTokenizer;
     use vllm_text::{DecodedTokenLogprob, TextDecodeOptions};
 
+    use super::types::{MultiModalHashes, MultiModalPlaceholders};
     use super::*;
 
     fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {

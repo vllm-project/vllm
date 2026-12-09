@@ -54,9 +54,8 @@ use crate::routes::output_log::{
     LoggedOutput, StreamDeltaLog, assistant_output_text, chat_output_text,
 };
 use crate::state::AppState;
-use crate::utils::npy_base64;
 use crate::utils::{
-    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
+    ResolvedRequestContext, npy_base64, openai_sse_stream, resolve_request_context, sse_response,
     unix_timestamp,
 };
 

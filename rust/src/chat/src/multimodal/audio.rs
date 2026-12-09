@@ -81,7 +81,7 @@ impl MultimodalModelInfo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -140,7 +140,7 @@ mod tests {
         .expect("Inkling multimodal support")
     }
 
-    fn qwen3_asr_info() -> MultimodalModelInfo {
+    pub(in crate::multimodal) fn qwen3_asr_info() -> MultimodalModelInfo {
         let context = MultimodalModelContext {
             model_id: "Qwen/Qwen3-ASR-1.7B".to_string(),
             model_type: Some("qwen3_asr".to_string()),

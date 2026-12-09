@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry};
 
 use super::MmModality;
+use crate::registry::RegistryKey;
 
 /// Model-specific multimodal facts: processor specs consulted before the
 /// `llm-multimodal` registry, model type aliases, and default item limits.
@@ -20,6 +21,9 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Every repeated model type alias or default item limit, in registration
+    /// order; [`crate::ModelRegistry::validate`] reports them.
+    duplicates: Vec<RegistryKey>,
 }
 
 impl MultimodalRegistry {
@@ -35,7 +39,10 @@ impl MultimodalRegistry {
     /// `model_type` as if it were `target`, for a model that reuses another
     /// family's spec unchanged. The spec still sees this model's own metadata.
     pub fn alias_model_type(&mut self, model_type: &str, target: &str) -> &mut Self {
-        self.model_type_aliases.insert(model_type.to_string(), target.to_string());
+        let previous = self.model_type_aliases.insert(model_type.to_string(), target.to_string());
+        if previous.is_some() {
+            self.duplicates.push(RegistryKey::Alias(model_type.to_string()));
+        }
         self
     }
 
@@ -50,9 +57,39 @@ impl MultimodalRegistry {
         modality: MmModality,
         limit: usize,
     ) -> &mut Self {
-        (self.default_item_limits.entry(model_type.to_string()).or_default())
-            .insert(modality, limit);
+        let limits = self.default_item_limits.entry(model_type.to_string()).or_default();
+        if limits.insert(modality, limit).is_some() {
+            self.duplicates.push(RegistryKey::ItemLimit {
+                model_type: model_type.to_string(),
+                modality,
+            });
+        }
         self
+    }
+
+    /// The registered specs, in the order they are consulted.
+    pub fn specs(&self) -> impl Iterator<Item = &'static dyn ModelProcessorSpec> {
+        self.specs.iter().copied()
+    }
+
+    /// The model type aliases and the model types whose specs they reuse, in
+    /// no particular order.
+    pub fn model_type_aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.model_type_aliases.iter())
+            .map(|(model_type, target)| (model_type.as_str(), target.as_str()))
+    }
+
+    /// The default item limits by model type and modality, in no particular
+    /// order.
+    pub fn default_item_limits(&self) -> impl Iterator<Item = (&str, MmModality, usize)> {
+        self.default_item_limits.iter().flat_map(|(model_type, limits)| {
+            (limits.iter()).map(|(&modality, &limit)| (model_type.as_str(), modality, limit))
+        })
+    }
+
+    /// Every repeated model type alias or default item limit.
+    pub(crate) fn duplicates(&self) -> impl Iterator<Item = &RegistryKey> {
+        self.duplicates.iter()
     }
 
     /// Resolve the model processor spec for one loaded model: a registered
@@ -117,7 +154,7 @@ mod tests {
 
     use super::MultimodalRegistry;
     use crate::multimodal::MmModality;
-    use crate::multimodal::models::test_helpers::TestTokenizer;
+    use crate::multimodal::test_util::TestTokenizer;
 
     /// A spec that matches one config `model_type` and serves nothing.
     struct TestSpec {

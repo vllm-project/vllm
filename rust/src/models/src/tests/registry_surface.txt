@@ -1,0 +1,173 @@
+## renderers (--tokenizer-mode)
+name        deepseek_v32
+name        deepseek_v4
+name        deepseek_v41
+name        ergo
+name        glm5_next
+name        harmony
+name        inkling
+name        kimi_k3
+name        qwen4
+model type  deepseek_v32 -> deepseek_v32
+model type  deepseek_v4 -> deepseek_v4
+model type  deepseek_v41 -> deepseek_v41
+model type  ergo -> ergo
+model type  glm5_next -> glm5_next
+model type  gpt_oss -> harmony
+model type  inkling2 -> inkling
+model type  inkling2_loop -> inkling
+model type  inkling_mm_model -> inkling
+model type  kimi_k3 -> kimi_k3
+model type  kimi_k31 -> kimi_k3
+model type  qwen4_moe -> qwen4
+
+## tool parsers (--tool-call-parser)
+name        deepseek_v3
+name        deepseek_v31
+name        deepseek_v32
+name        deepseek_v4
+name        deepseek_v41
+name        glm45
+name        glm47
+name        granite4
+name        hermes
+name        internlm
+name        kimi_k2
+name        llama3_json
+name        llama4_json
+name        mimo
+name        minimax_m2
+name        minimax_m3
+name        mistral
+name        qwen3_coder
+name        qwen3_json
+name        qwen3_xml
+name        qwen4
+name        seed_oss
+name        step5
+model ID    "mistral-" -> mistral
+model ID    "mixtral-" -> mistral
+model ID    "mimo-v2" -> mimo
+model ID    "deepseek-r1" -> deepseek_v3
+model ID    "deepseek-v4.1" -> deepseek_v41
+model ID    "deepseek-v4" -> deepseek_v4
+model ID    "deepseek_v4" -> deepseek_v4
+model ID    "deepseek-v3.2" -> deepseek_v32
+model ID    "deepseek-v3.1" -> deepseek_v31
+model ID    "deepseek-v3" -> deepseek_v3
+model ID    "qwen4" -> qwen4
+model ID    "qwen3-coder" -> qwen3_coder
+model ID    "qwen3.5" -> qwen3_coder
+model ID    "qwq" -> qwen3_json
+model ID    "qwen2.5" -> qwen3_json
+model ID    "qwen3" -> qwen3_json
+model ID    "hermes" -> hermes
+model ID    "internlm2" -> internlm
+model ID    "llama-4" -> llama4_json
+model ID    "llama-3.2" -> llama3_json
+model ID    "llama-3.1" -> llama3_json
+model ID    "glm-5" -> glm47
+model ID    "glm-4.7" -> glm47
+model ID    "glm-4.6" -> glm45
+model ID    "glm-4.5" -> glm45
+model ID    "granite-4" -> granite4
+model ID    "kimi-k2" -> kimi_k2
+model ID    "minimax-m3" -> minimax_m3
+model ID    "mm-m3" -> minimax_m3
+model ID    "minimax" -> minimax_m2
+model ID    "mm-m2" -> minimax_m2
+model ID    "step-5" -> step5
+model ID    "step5" -> step5
+model ID    "seed-oss" -> seed_oss
+model ID    "seedoss" -> seed_oss
+
+## reasoning parsers (--reasoning-parser)
+name        cohere_cmd
+name        deepseek_r1
+name        deepseek_v3
+name        deepseek_v4
+name        deepseek_v41
+name        glm45
+name        glm47
+name        kimi
+name        kimi_k2
+name        mimo
+name        minimax_m2
+name        minimax_m3
+name        mistral
+name        nemotron_v3
+name        qwen3
+name        qwen4
+name        seed_oss
+name        step3
+name        step3p5
+name        step5
+model ID    "mimo-v2" -> mimo
+model ID    "deepseek-r1" -> deepseek_r1
+model ID    "deepseek-v4.1" -> deepseek_v41
+model ID    "deepseek-v4" -> deepseek_v4
+model ID    "deepseek_v4" -> deepseek_v4
+model ID    "deepseek-v3" -> deepseek_v3
+model ID    "qwq" -> deepseek_r1
+model ID    "qwen4" -> qwen4
+model ID    "qwen3" -> qwen3
+model ID    "glm-5" -> glm47
+model ID    "glm-4.7" -> glm47
+model ID    "glm-4.6" -> glm45
+model ID    "glm-4.5" -> glm45
+model ID    "kimi-k2" -> kimi_k2
+model ID    "kimi" -> kimi
+model ID    "minimax-m3" -> minimax_m3
+model ID    "mm-m3" -> minimax_m3
+model ID    "minimax" -> minimax_m2
+model ID    "mm-m2" -> minimax_m2
+model ID    "step-3p5" -> step3p5
+model ID    "step3p5" -> step3p5
+model ID    "step-3.5" -> step3p5
+model ID    "step3" -> step3
+model ID    "step-5" -> step5
+model ID    "step5" -> step5
+model ID    "seed-oss" -> seed_oss
+model ID    "seedoss" -> seed_oss
+model ID    "cohere" -> cohere_cmd
+model ID    "command" -> cohere_cmd
+model ID    "nano" -> nemotron_v3
+model ID    "nemotron" -> nemotron_v3
+
+## unified parsers (--tool-call-parser and --reasoning-parser)
+name        beam
+name        ergo
+name        gemma4
+name        hf
+name        hy_v3
+name        hy_v4
+name        inkling
+name        kimi_k3
+name        muse
+name        openai_gptoss
+alias       musespark -> muse
+alias       openai -> openai_gptoss
+model ID    "kimi-k3" -> kimi_k3
+model ID    "kimi_k3" -> kimi_k3
+model ID    "amazon-fmr/ergo" -> ergo
+model ID    "gemma-4" -> gemma4
+model ID    "gemma4" -> gemma4
+model ID    "hy3" -> hy_v3
+model ID    "hy4" -> hy_v4
+model ID    "inkling" -> inkling
+model ID    "muse-spark" -> muse
+model ID    "gpt-oss" -> openai_gptoss
+
+## multimodal
+spec        step3_vl
+spec        hy_v4_vl
+spec        inkling2
+spec        muse_spark
+model type  kimi_k31 -> kimi_k3
+model type  qwen4_moe -> qwen4_exp
+item limit  qwen3_5 Video 32
+item limit  qwen3_5_moe Video 32
+item limit  qwen3_vl Video 32
+item limit  qwen3_vl_moe Video 32
+item limit  qwen4_exp Video 32
+item limit  qwen4_moe Video 32

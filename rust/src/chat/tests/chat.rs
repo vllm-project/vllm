@@ -14,7 +14,7 @@ use vllm_chat::{
     ChatTextBackend, ChatTool, ChatToolChoice, DefaultChatOutputProcessor, DynChatOutputProcessor,
     DynChatRenderer, FinishReason, GenerationPromptMode, ModelRegistry,
     NewChatOutputProcessorOptions, ParserSelection, RenderedPrompt, ResolvedParsers,
-    ResolvedToolContext, SamplingParams, register_builtin_models,
+    ResolvedToolContext, SamplingParams,
 };
 use vllm_engine_core_client::protocol::logprobs::{
     Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
@@ -28,6 +28,8 @@ use vllm_engine_core_client::test_utils::{
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
 use vllm_llm::EngineCoreLlm;
+use vllm_parser::reasoning::Qwen3ReasoningParser;
+use vllm_parser::tool::Qwen3JsonToolParser;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob, Prompt,
@@ -41,10 +43,18 @@ use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 const SPECIAL_STOP_TOKEN_ID: u32 = 256;
 const UNKNOWN_DECODE_TOKEN_ID: u32 = 10_000;
 
-/// The registry with the model families built into `vllm-chat`.
-fn builtin_registry() -> ModelRegistry {
+/// The generic registry plus Qwen3's parsers, which the `Qwen/Qwen3-0.6B`
+/// cases select by model ID.
+fn test_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
-    registry.register(register_builtin_models);
+    registry
+        .tool_parsers
+        .register("qwen3_json", Qwen3JsonToolParser::create)
+        .auto_by_model_id("qwen3", "qwen3_json");
+    registry
+        .reasoning_parsers
+        .register("qwen3", Qwen3ReasoningParser::create)
+        .auto_by_model_id("qwen3", "qwen3");
     registry
 }
 
@@ -255,7 +265,7 @@ fn resolve_parsers(
         Arc::clone(tokenizer),
         &tool_call_parser,
         &reasoning_parser,
-        &builtin_registry(),
+        &test_registry(),
     )
     .unwrap()
 }

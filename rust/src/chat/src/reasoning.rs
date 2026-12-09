@@ -94,7 +94,7 @@ impl EffortValue {
 
 /// Reasoning intent for one source, or the result of falling back across sources.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ReasoningControl {
+pub enum ReasoningControl {
     /// This source leaves the mode and effort to a lower-priority source.
     Default,
     /// Reasoning is explicitly disabled; lower-priority defaults preserve this mode.
@@ -113,12 +113,12 @@ impl ReasoningControl {
     }
 
     /// Parse a deployment source, whose controls all come from template kwargs.
-    pub(crate) fn from_template_kwargs(kwargs: &HashMap<String, Value>) -> Result<Self> {
+    pub fn from_template_kwargs(kwargs: &HashMap<String, Value>) -> Result<Self> {
         Self::from_kwargs(kwargs, None)
     }
 
     /// Select controls within one source, then derive its mode and optional effort.
-    pub(crate) fn from_kwargs(
+    pub fn from_kwargs(
         kwargs: &HashMap<String, Value>,
         typed_effort: Option<&EffortValue>,
     ) -> Result<Self> {
@@ -175,10 +175,7 @@ impl ReasoningControl {
     ///
     /// Each source validates its selected input types. Model adapters subsequently
     /// apply their model default and validate/map the resulting effective effort.
-    pub(crate) fn resolve(
-        request: &ChatRequest,
-        defaults: &HashMap<String, Value>,
-    ) -> Result<Self> {
+    pub fn resolve(request: &ChatRequest, defaults: &HashMap<String, Value>) -> Result<Self> {
         Ok(Self::from_request(request)?.fallback(Self::from_template_kwargs(defaults)?))
     }
 
@@ -187,7 +184,7 @@ impl ReasoningControl {
     /// `Default` inherits the whole lower-priority state. `Enabled { effort: None }`
     /// inherits effort only from enabled defaults and retains its enabled mode.
     /// Explicit disabling and concrete effort are final at this priority level.
-    pub(crate) fn fallback(self, defaults: Self) -> Self {
+    pub fn fallback(self, defaults: Self) -> Self {
         match (self, defaults) {
             (Self::Default, defaults) => defaults,
             (Self::Enabled { effort: None }, Self::Enabled { effort }) => Self::Enabled { effort },
@@ -196,19 +193,19 @@ impl ReasoningControl {
     }
 
     /// Construct an enabled model default or a model-lowered concrete effort.
-    pub(crate) fn enabled(effort: impl Into<EffortValue>) -> Self {
+    pub fn enabled(effort: impl Into<EffortValue>) -> Self {
         Self::Enabled {
             effort: Some(effort.into()),
         }
     }
 
     /// Report the resolved mode; callers apply model defaults before rendering.
-    pub(crate) fn is_enabled(&self) -> bool {
+    pub fn is_enabled(&self) -> bool {
         matches!(self, Self::Enabled { .. })
     }
 
     /// Return the active effort, which may still be missing before model fallback.
-    pub(crate) fn effort(&self) -> Option<&EffortValue> {
+    pub fn effort(&self) -> Option<&EffortValue> {
         match self {
             Self::Enabled { effort } => effort.as_ref(),
             Self::Default | Self::Disabled => None,
@@ -220,7 +217,7 @@ impl ReasoningControl {
     /// Preserve request extras and write both toggle aliases plus the effective
     /// effort. Disabled mode emits `"none"`; enabled mode with no effective effort
     /// clears the original effort key. `Default` preserves request kwargs.
-    pub(crate) fn template_kwargs(&self, request: &ChatRequest) -> HashMap<String, Value> {
+    pub fn template_kwargs(&self, request: &ChatRequest) -> HashMap<String, Value> {
         let mut kwargs = request.chat_options.template_kwargs.clone();
         if matches!(self, Self::Default) {
             return kwargs;

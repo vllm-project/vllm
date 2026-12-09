@@ -9,11 +9,11 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use vllm_engine_core_client::EngineCoreClient;
 
 use crate::error::{ApiError, invalid_request};
 use crate::state::AppState;
 use crate::utils::utility_call_error;
-use vllm_engine_core_client::EngineCoreClient;
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]

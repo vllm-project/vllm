@@ -520,7 +520,6 @@ fn convert_tool_choice(tool_choice: &ToolChoice) -> Result<ChatToolChoice, ApiEr
 mod tests {
     use std::collections::HashMap;
     use std::num::NonZeroU32;
-    use std::sync::Arc;
 
     use axum::http::{HeaderMap, StatusCode};
     use expect_test::expect;
@@ -528,14 +527,12 @@ mod tests {
     use thiserror_ext::AsReport as _;
     use vllm_chat::{
         AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContentPart,
-        ChatMessage as VllmChatMessage, ChatRenderer, ChatTool as VllmChatTool, ChatToolChoice,
-        GenerationPromptMode, InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant,
-        SamplingParams as VllmSamplingParams,
+        ChatMessage as VllmChatMessage, ChatTool as VllmChatTool, ChatToolChoice,
+        GenerationPromptMode, InputAudioFormat, SamplingParams as VllmSamplingParams,
     };
     use vllm_text::{
-        Prompt, PromptTruncation, PromptTruncationLimit, TruncationSide, output::TextDecodeOptions,
+        PromptTruncation, PromptTruncationLimit, TruncationSide, output::TextDecodeOptions,
     };
-    use vllm_tokenizer::{Tokenizer, test_utils::TestTokenizer};
 
     use super::prepare_chat_request;
     use crate::lora::LoraModelResolution;
@@ -1003,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_chat_request_passes_response_format_to_kimi_k3_renderer() {
+    fn prepare_chat_request_passes_response_format_to_chat_request() {
         let mut request = base_request();
         request.model = Some("moonshotai/Kimi-K3".to_string());
         let response_format = ResponseFormat::JsonSchema {
@@ -1042,19 +1039,6 @@ mod tests {
             prepared.chat_request.chat_options.template_kwargs.get("response_format"),
             Some(&template_response_format)
         );
-
-        let tokenizer = Arc::new(TestTokenizer::new());
-        let prompt =
-            KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K3)
-                .render(&prepared.chat_request)
-                .expect("Kimi K3 rendering succeeds")
-                .prompt;
-        let Prompt::TokenIds(prompt_token_ids) = prompt else {
-            panic!("Kimi K3 renders token IDs");
-        };
-        let prompt = tokenizer.decode(&prompt_token_ids, false).expect("Kimi K3 prompt decodes");
-        assert!(prompt.contains("response_format=json_schema"));
-        assert!(prompt.contains(r#""answer":{"type":"string"}"#));
     }
 
     #[test]

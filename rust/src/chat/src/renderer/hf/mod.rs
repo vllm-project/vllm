@@ -394,8 +394,9 @@ struct TemplateToolFunction {
     arguments: JsonValue,
 }
 
+/// One request tool in the JSON shape chat templates read.
 #[derive(Debug, Serialize)]
-pub(super) struct TemplateTool {
+pub struct TemplateTool {
     #[serde(rename = "type")]
     tool_type: &'static str,
     function: TemplateToolDefinition,
@@ -705,7 +706,8 @@ fn truncate_prompt_at_continue_final_message_tag(
     Ok(rendered)
 }
 
-pub(super) fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
+/// Convert request tools into the JSON shape chat templates read.
+pub fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
     tools
         .iter()
         .map(|tool| TemplateTool {

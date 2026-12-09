@@ -5,15 +5,22 @@
 //! model load.
 
 use std::collections::HashMap;
+use std::fmt;
 
-use crate::multimodal::{self, MultimodalRegistry};
-use crate::parser::reasoning::{self, ReasoningParserRegistry};
-use crate::parser::tool::{self, ToolParserRegistry};
+use itertools::Itertools as _;
+
+use crate::multimodal::{MmModality, MultimodalRegistry};
+use crate::parser::reasoning::ReasoningParserRegistry;
+use crate::parser::tool::ToolParserRegistry;
 use crate::parser::unified::{self, UnifiedParserRegistry};
-use crate::renderer::{self, RendererRegistry};
+use crate::renderer::RendererRegistry;
 
 /// Named implementations of one kind and the identity keys `auto` resolves
 /// through.
+///
+/// Each name, alias, and model-type rule is registered once. Registering one
+/// again replaces the earlier entry, so the repeat is recorded and
+/// [`ModelRegistry::validate`] reports it.
 #[derive(Clone)]
 pub struct Registry<C> {
     creators: HashMap<String, C>,
@@ -24,6 +31,8 @@ pub struct Registry<C> {
     /// Case-insensitive model-ID substring → name, first match in registration
     /// order.
     model_ids: Vec<(String, String)>,
+    /// Every repeated registration of a key, in registration order.
+    duplicates: Vec<RegistryKey>,
 }
 
 impl<C> Default for Registry<C> {
@@ -33,6 +42,7 @@ impl<C> Default for Registry<C> {
             aliases: HashMap::new(),
             model_types: HashMap::new(),
             model_ids: Vec::new(),
+            duplicates: Vec::new(),
         }
     }
 }
@@ -41,21 +51,27 @@ impl<C> Registry<C> {
     /// Add a creator under an exact name. Each kind wraps this in its typed
     /// `register`.
     pub(crate) fn insert(&mut self, name: &str, creator: C) -> &mut Self {
-        self.creators.insert(name.to_string(), creator);
+        if self.creators.insert(name.to_string(), creator).is_some() {
+            self.duplicates.push(RegistryKey::Name(name.to_string()));
+        }
         self
     }
 
     /// Treat `alias` as another name for the implementation registered as
     /// `name`.
     pub fn alias(&mut self, alias: &str, name: &str) -> &mut Self {
-        self.aliases.insert(alias.to_string(), name.to_string());
+        if self.aliases.insert(alias.to_string(), name.to_string()).is_some() {
+            self.duplicates.push(RegistryKey::Alias(alias.to_string()));
+        }
         self
     }
 
     /// Resolve `auto` to `name` for a model whose config `model_type` is
     /// exactly `model_type`.
     pub fn auto_by_model_type(&mut self, model_type: &str, name: &str) -> &mut Self {
-        self.model_types.insert(model_type.to_string(), name.to_string());
+        if self.model_types.insert(model_type.to_string(), name.to_string()).is_some() {
+            self.duplicates.push(RegistryKey::ModelType(model_type.to_string()));
+        }
         self
     }
 
@@ -97,6 +113,27 @@ impl<C> Registry<C> {
         names
     }
 
+    /// The registered names, in no particular order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.creators.keys().map(String::as_str)
+    }
+
+    /// The aliases and the names they stand for, in no particular order.
+    pub fn aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.aliases.iter()).map(|(alias, name)| (alias.as_str(), name.as_str()))
+    }
+
+    /// The `auto` rules by config `model_type`, in no particular order.
+    pub fn model_type_rules(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.model_types.iter()).map(|(model_type, name)| (model_type.as_str(), name.as_str()))
+    }
+
+    /// The `auto` rules by lowercased model-ID substring, in the order they
+    /// are tried.
+    pub fn model_id_rules(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.model_ids.iter()).map(|(substring, name)| (substring.as_str(), name.as_str()))
+    }
+
     /// Get the creator registered as `name` or the name it aliases.
     pub fn get(&self, name: &str) -> Option<&C> {
         self.creators.get(self.canonical_name(name))
@@ -107,6 +144,51 @@ impl<C> Registry<C> {
         self.creators
             .get_key_value(self.canonical_name(name))
             .map(|(name, creator)| (name.as_str(), creator))
+    }
+
+    /// Append every key registered more than once, every alias or `auto` rule
+    /// naming an unregistered implementation, and every alias hiding a name
+    /// to `problems`, naming this registry `kind`.
+    fn check(&self, kind: &'static str, problems: &mut Vec<RegistryProblem>) {
+        problems.extend(
+            (self.duplicates.iter().unique().cloned())
+                .map(|key| RegistryProblem::DuplicateKey { kind, key }),
+        );
+        for (alias, name) in self.aliases.iter().sorted() {
+            if self.creators.contains_key(alias) {
+                problems.push(RegistryProblem::AliasShadowsName {
+                    kind,
+                    alias: alias.clone(),
+                });
+            }
+            // `canonical_name` follows one alias, so the target must be a
+            // registered name, not another alias.
+            if !self.creators.contains_key(name) {
+                problems.push(RegistryProblem::UnregisteredTarget {
+                    kind,
+                    rule: RegistryRule::Alias(alias.clone()),
+                    name: name.clone(),
+                });
+            }
+        }
+        for (model_type, name) in self.model_types.iter().sorted() {
+            if !self.contains(name) {
+                problems.push(RegistryProblem::UnregisteredTarget {
+                    kind,
+                    rule: RegistryRule::ModelType(model_type.clone()),
+                    name: name.clone(),
+                });
+            }
+        }
+        for (substring, name) in &self.model_ids {
+            if !self.contains(name) {
+                problems.push(RegistryProblem::UnregisteredTarget {
+                    kind,
+                    rule: RegistryRule::ModelId(substring.clone()),
+                    name: name.clone(),
+                });
+            }
+        }
     }
 }
 
@@ -150,23 +232,143 @@ impl ModelRegistry {
         register(self);
         self
     }
+
+    /// Check the registrations: no key of any registry is registered twice,
+    /// which would silently replace the earlier entry; each alias and `auto`
+    /// rule names a registered implementation, no alias hides a registered
+    /// name, and no tool or reasoning parser shares its name with a unified
+    /// parser, which would take its selections. Call it once every
+    /// registration function has run, since one family may name another
+    /// family's implementation.
+    pub fn validate(&self) -> Result<(), InvalidModelRegistry> {
+        let mut problems = Vec::new();
+        self.renderers.check("renderer", &mut problems);
+        self.tool_parsers.check("tool parser", &mut problems);
+        self.reasoning_parsers.check("reasoning parser", &mut problems);
+        self.unified_parsers.check("unified parser", &mut problems);
+        for (kind, names) in [
+            ("tool parser", self.tool_parsers.list()),
+            ("reasoning parser", self.reasoning_parsers.list()),
+        ] {
+            problems.extend(
+                names
+                    .into_iter()
+                    .filter(|name| self.unified_parsers.contains(name))
+                    .map(|name| RegistryProblem::ShadowedByUnifiedParser { kind, name }),
+            );
+        }
+        for key in self.multimodal.duplicates().unique() {
+            problems.push(RegistryProblem::DuplicateKey {
+                kind: "multimodal",
+                key: key.clone(),
+            });
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(InvalidModelRegistry { problems })
+        }
+    }
 }
 
-/// Register every model family built into `vllm-chat`.
-pub fn register_builtin_models(registry: &mut ModelRegistry) {
-    renderer::register_builtin(&mut registry.renderers);
-    tool::register_builtin(&mut registry.tool_parsers);
-    reasoning::register_builtin(&mut registry.reasoning_parsers);
-    unified::register_builtin(&mut registry.unified_parsers);
-    multimodal::register_builtin(&mut registry.multimodal);
+/// One alias or `auto` rule of a [`Registry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryRule {
+    Alias(String),
+    /// An exact config `model_type`.
+    ModelType(String),
+    /// A model-ID substring.
+    ModelId(String),
 }
 
-/// The registry with the built-in model families, for tests.
+impl fmt::Display for RegistryRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Alias(alias) => write!(f, "alias `{alias}`"),
+            Self::ModelType(model_type) => write!(f, "model-type rule `{model_type}`"),
+            Self::ModelId(substring) => write!(f, "model-ID rule `{substring}`"),
+        }
+    }
+}
+
+/// A key a registry holds one entry for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RegistryKey {
+    /// A registered name.
+    Name(String),
+    Alias(String),
+    /// The exact config `model_type` of an `auto` rule.
+    ModelType(String),
+    /// A default item limit's config `model_type` and modality.
+    ItemLimit {
+        model_type: String,
+        modality: MmModality,
+    },
+}
+
+impl fmt::Display for RegistryKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(name) => write!(f, "`{name}`"),
+            Self::Alias(alias) => write!(f, "alias `{alias}`"),
+            Self::ModelType(model_type) => write!(f, "model-type rule `{model_type}`"),
+            Self::ItemLimit {
+                model_type,
+                modality,
+            } => write!(
+                f,
+                "default `{}` item limit for model type `{model_type}`",
+                modality.as_str()
+            ),
+        }
+    }
+}
+
+/// A registration that cannot take effect, found by
+/// [`ModelRegistry::validate`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryProblem {
+    #[error("{kind} {key} is registered more than once")]
+    DuplicateKey {
+        kind: &'static str,
+        key: RegistryKey,
+    },
+    #[error("{kind} {rule} names `{name}`, which is not registered")]
+    UnregisteredTarget {
+        kind: &'static str,
+        rule: RegistryRule,
+        name: String,
+    },
+    #[error("{kind} alias `{alias}` hides the {kind} registered under that name")]
+    AliasShadowsName { kind: &'static str, alias: String },
+    #[error("{kind} `{name}` is unreachable: a unified parser is registered under that name")]
+    ShadowedByUnifiedParser { kind: &'static str, name: String },
+}
+
+/// Every problem [`ModelRegistry::validate`] found.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid model registry: {}", problems.iter().join("; "))]
+pub struct InvalidModelRegistry {
+    pub problems: Vec<RegistryProblem>,
+}
+
+/// A registered renderer that renders every request as an empty prompt, for
+/// tests that only need a renderer name.
 #[cfg(test)]
-pub(crate) fn builtin() -> ModelRegistry {
-    let mut registry = ModelRegistry::new();
-    registry.register(register_builtin_models);
-    registry
+struct TestChatRenderer;
+
+#[cfg(test)]
+impl crate::renderer::ChatRenderer for TestChatRenderer {
+    fn render(
+        &self,
+        _request: &crate::request::ChatRequest,
+    ) -> crate::Result<crate::renderer::RenderedPrompt> {
+        Ok(crate::renderer::RenderedPrompt {
+            prompt: vllm_text::Prompt::Text(String::new()),
+            media_order: None,
+            effective_template_kwargs: HashMap::new(),
+        })
+    }
 }
 
 /// A registry with one renderer and one parser of each kind under names no
@@ -176,24 +378,88 @@ pub(crate) fn test_registry() -> ModelRegistry {
     let mut registry = ModelRegistry::new();
     registry
         .renderers
-        .register("test_renderer", renderer::Qwen4ChatRenderer::create)
+        .register("test_renderer", |_| {
+            Ok(std::sync::Arc::new(TestChatRenderer))
+        })
         .auto_by_model_type("test_model_type", "test_renderer");
     registry
         .tool_parsers
-        .register("test_tool", tool::HermesToolParser::create)
+        .register("test_tool", vllm_parser::tool::HermesToolParser::create)
         .alias("test_tool_alias", "test_tool");
-    registry
-        .reasoning_parsers
-        .register("test_reasoning", reasoning::Qwen3ReasoningParser::create);
-    registry
-        .unified_parsers
-        .register("test_unified", unified::Gemma4UnifiedParser::create);
+    registry.reasoning_parsers.register(
+        "test_reasoning",
+        vllm_parser::reasoning::Qwen3ReasoningParser::create,
+    );
+    registry.unified_parsers.register(
+        "test_unified",
+        vllm_parser::unified::Gemma4UnifiedParser::create,
+    );
     registry
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Registry;
+    use expect_test::expect;
+    use itertools::Itertools as _;
+
+    use super::{ModelRegistry, Registry, TestChatRenderer, test_registry};
+    use crate::multimodal::MmModality;
+
+    #[test]
+    fn validate_accepts_consistent_registries() {
+        ModelRegistry::new().validate().unwrap();
+        test_registry().validate().unwrap();
+    }
+
+    #[test]
+    fn validate_reports_every_registration_that_cannot_take_effect() {
+        let mut registry = test_registry();
+        registry
+            .renderers
+            .auto_by_model_type("other_model_type", "missing_renderer")
+            // Repeats of a name and a model-type rule, reported once each.
+            .register("test_renderer", |_| {
+                Ok(std::sync::Arc::new(TestChatRenderer))
+            })
+            .register("test_renderer", |_| {
+                Ok(std::sync::Arc::new(TestChatRenderer))
+            })
+            .auto_by_model_type("test_model_type", "test_renderer")
+            // An alias registered before the name it hides.
+            .alias("test_renderer_v2", "test_renderer")
+            .register("test_renderer_v2", |_| {
+                Ok(std::sync::Arc::new(TestChatRenderer))
+            });
+        registry
+            .tool_parsers
+            .register("test_tool_v2", vllm_parser::tool::HermesToolParser::create)
+            .alias("test_tool_v2", "test_tool")
+            .alias("test_tool_chained", "test_tool_alias")
+            .alias("test_tool_alias", "test_tool")
+            .auto_by_model_id("other", "missing_tool");
+        registry.reasoning_parsers.alias("test_unified", "test_reasoning");
+        registry
+            .multimodal
+            .alias_model_type("test_model_type", "qwen3_vl")
+            .alias_model_type("test_model_type", "qwen3_vl")
+            .set_default_item_limit("test_model_type", MmModality::Video, 1)
+            .set_default_item_limit("test_model_type", MmModality::Image, 1)
+            .set_default_item_limit("test_model_type", MmModality::Video, 2);
+
+        let error = registry.validate().unwrap_err();
+        expect![[r#"
+            renderer `test_renderer` is registered more than once
+            renderer model-type rule `test_model_type` is registered more than once
+            renderer alias `test_renderer_v2` hides the renderer registered under that name
+            renderer model-type rule `other_model_type` names `missing_renderer`, which is not registered
+            tool parser alias `test_tool_alias` is registered more than once
+            tool parser alias `test_tool_chained` names `test_tool_alias`, which is not registered
+            tool parser alias `test_tool_v2` hides the tool parser registered under that name
+            tool parser model-ID rule `other` names `missing_tool`, which is not registered
+            reasoning parser `test_unified` is unreachable: a unified parser is registered under that name
+            multimodal alias `test_model_type` is registered more than once
+            multimodal default `video` item limit for model type `test_model_type` is registered more than once"#]].assert_eq(&error.problems.iter().join("\n"));
+    }
 
     #[test]
     fn auto_prefers_model_type_over_model_id() {

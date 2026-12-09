@@ -3,7 +3,7 @@
 """Native Inkling chat renderer for the Python frontend.
 
 Mirrors the Rust frontend's native Inkling renderer
-(`rust/src/chat/src/renderer/inkling/mod.rs`): chat messages are rendered
+(`rust/src/models/src/inkling/renderer/mod.rs`): chat messages are rendered
 directly to token ids — Inkling has no Jinja chat template and no faithful
 text form.
 

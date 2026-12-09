@@ -62,16 +62,18 @@ impl TokenTable {
 
 /// [`PromptWriter::control`] for formatted template text, written in place
 /// like `write!`: `control!(out, "<|{role}|>")`.
-macro_rules! control {
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __prompt_writer_control {
     ($out:expr, $($arg:tt)*) => {
         $out.control_fmt(format_args!($($arg)*))
     };
 }
-pub(super) use control;
+pub use crate::__prompt_writer_control as control;
 
 /// Tokenizer with the added-vocabulary IDs of the special tokens a renderer
 /// writes.
-pub(super) struct SpecialTokenizer {
+pub struct SpecialTokenizer {
     tokenizer: DynTokenizer,
     control: TokenTable,
     assistant: TokenTable,
@@ -90,7 +92,7 @@ impl SpecialTokenizer {
     /// `control_tokens` are recognized in template text
     /// ([`PromptWriter::control`]), `assistant_tokens` in replayed assistant
     /// text ([`PromptWriter::assistant`]).
-    pub(super) fn new(
+    pub fn new(
         tokenizer: DynTokenizer,
         control_tokens: &[&'static str],
         assistant_tokens: &[&'static str],
@@ -107,14 +109,14 @@ impl SpecialTokenizer {
 /// special-token range encodes as its added-vocabulary ID and the text between
 /// two ranges is encoded once with the base vocabulary, so special-token
 /// spellings in client text stay plain text.
-pub(super) struct PromptWriter<'a> {
+pub struct PromptWriter<'a> {
     text: String,
     tokenizer: Option<&'a SpecialTokenizer>,
     special_ranges: Vec<(Range<usize>, u32)>,
 }
 
 impl<'a> PromptWriter<'a> {
-    pub(super) fn new(tokenizer: Option<&'a SpecialTokenizer>) -> Self {
+    pub fn new(tokenizer: Option<&'a SpecialTokenizer>) -> Self {
         Self {
             text: String::new(),
             tokenizer,
@@ -122,12 +124,12 @@ impl<'a> PromptWriter<'a> {
         }
     }
 
-    pub(super) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         &self.text
     }
 
     /// Write template text, recognizing the control tokens it contains.
-    pub(super) fn control(&mut self, text: &str) {
+    pub fn control(&mut self, text: &str) {
         let start = self.text.len();
         self.text.push_str(text);
         if let Some(tokenizer) = self.tokenizer {
@@ -137,7 +139,7 @@ impl<'a> PromptWriter<'a> {
 
     /// [`Self::control`] for formatted template text, written in place; call
     /// it through [`control!`].
-    pub(super) fn control_fmt(&mut self, args: fmt::Arguments<'_>) {
+    pub fn control_fmt(&mut self, args: fmt::Arguments<'_>) {
         let start = self.text.len();
         self.text.write_fmt(args).expect("writing to a String cannot fail");
         if let Some(tokenizer) = self.tokenizer {
@@ -147,7 +149,7 @@ impl<'a> PromptWriter<'a> {
 
     /// Write replayed assistant text, recognizing the assistant tokens it
     /// contains.
-    pub(super) fn assistant(&mut self, text: &str) {
+    pub fn assistant(&mut self, text: &str) {
         let start = self.text.len();
         self.text.push_str(text);
         if let Some(tokenizer) = self.tokenizer {
@@ -156,7 +158,7 @@ impl<'a> PromptWriter<'a> {
     }
 
     /// Write literal text; special-token spellings in it stay plain text.
-    pub(super) fn ordinary(&mut self, text: &str) {
+    pub fn ordinary(&mut self, text: &str) {
         self.text.push_str(text);
     }
 
@@ -178,7 +180,7 @@ impl<'a> PromptWriter<'a> {
         }
     }
 
-    pub(super) fn finish(self) -> Result<Prompt> {
+    pub fn finish(self) -> Result<Prompt> {
         let Some(tokenizer) = self.tokenizer else {
             return Ok(Prompt::Text(self.text));
         };

@@ -5215,6 +5215,7 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-managed-engine",
+ "vllm-models",
  "vllm-text",
  "vllm-tracing",
 ]
@@ -5244,20 +5245,17 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "ndarray",
- "paste",
  "reqwest 0.13.4",
  "rmp-serde",
  "serde",
  "serde-json-fmt",
  "serde_json",
  "serde_with",
- "serial_test",
  "strum",
  "subenum",
  "tempfile",
  "thiserror 2.0.18",
  "thiserror-ext",
- "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5306,6 +5304,7 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-managed-engine",
  "vllm-mm-cache",
+ "vllm-models",
  "vllm-remote-llm",
  "vllm-server",
  "vllm-text",
@@ -5444,6 +5443,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-models"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "expect-test",
+ "futures",
+ "half",
+ "image",
+ "itertools 0.14.0",
+ "llm-multimodal",
+ "ndarray",
+ "paste",
+ "serde",
+ "serde-json-fmt",
+ "serde_json",
+ "serde_with",
+ "serial_test",
+ "tempfile",
+ "thiserror-ext",
+ "time",
+ "tokio",
+ "vllm-chat",
+ "vllm-engine-core-client",
+ "vllm-llm",
+ "vllm-parser",
+ "vllm-text",
+ "vllm-tokenizer",
+ "xgrammar-structural-tag",
+]
+
+[[package]]
 name = "vllm-parser"
 version = "0.1.0"
 dependencies = [
@@ -5558,6 +5589,7 @@ dependencies = [
  "vllm-llm",
  "vllm-metrics",
  "vllm-mm-cache",
+ "vllm-parser",
  "vllm-proto",
  "vllm-remote-llm",
  "vllm-text",

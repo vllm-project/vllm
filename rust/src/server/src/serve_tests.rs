@@ -191,7 +191,7 @@ async fn provided_llm_is_served_and_shut_down() {
     let (llm, shut_down) = TestLlm::tracked();
     let shutdown = CancellationToken::new();
     let server = tokio::spawn(
-        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+        Server::new(config, LlmSource::Provided(llm), crate::test_registry())
             .serve(shutdown.clone()),
     );
 

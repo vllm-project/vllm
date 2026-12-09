@@ -79,6 +79,7 @@ impl RenderConfig {
     /// Validate configuration before initializing renderer/tokenizer backends
     /// or binding a listener, resolving names against `registry`.
     pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
+        registry.validate()?;
         registry.validate_renderer_selection(&self.renderer)?;
         registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if self.max_logprobs.is_some_and(|value| value < -1) {
@@ -368,7 +369,7 @@ mod tests {
                 reasoning_parser: ParserSelection::Explicit("typo".to_string()),
                 ..render_config("test-model")
             },
-            crate::builtin_registry(),
+            crate::test_registry(),
             shutdown,
         )
         .await
@@ -407,7 +408,7 @@ mod tests {
         let model = dir.path().to_str().unwrap();
 
         // `auto` builds no parser for this model.
-        let registry = crate::builtin_registry();
+        let registry = crate::test_registry();
         build_state(&render_config(model), &registry).await.unwrap();
         let error = build_state(
             &RenderConfig {
