@@ -28,6 +28,8 @@ from vllm.v1.worker.gpu.activation_monitor import (
     init_activation_monitor,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode import speculator_config as speculator_config_module
+from vllm.v1.worker.gpu.spec_decode.eagle.config import Eagle3SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
@@ -46,29 +48,38 @@ _TINY_QWEN3 = dict(
 _DYNAMIC_DRAFTS = [[1, 4, 3], [5, 64, 1]]
 
 
-def _speculative_config(tmp_path, method, eagle3_layers=(3, 1), **kwargs):
+def _speculative_config(
+    tmp_path,
+    method,
+    eagle3_layers=(3, 1),
+    draft_kind=None,
+    dflash_architecture="DFlashDraftModel",
+    **kwargs,
+):
     """A real speculative config over a tiny Qwen3 target, built offline.
-    The DFlash and EAGLE-3 drafters both read aux layers 1 and 3."""
+    The DFlash and EAGLE-3 drafters both read aux layers 1 and 3. `draft_kind`
+    is the kind of draft checkpoint, by default the method's."""
     target_path = tmp_path / "target"
     if not target_path.exists():
         Qwen3Config(architectures=["Qwen3ForCausalLM"], **_TINY_QWEN3).save_pretrained(
             target_path
         )
-    if method == "dflash":
-        draft = Qwen3Config(architectures=["DFlashDraftModel"], **_TINY_QWEN3)
+    draft_kind = draft_kind or method
+    if draft_kind == "dflash":
+        draft = Qwen3Config(architectures=[dflash_architecture], **_TINY_QWEN3)
         # The outputs of target layers 0 and 2.
         draft.dflash_config = {"target_layer_ids": [0, 2], "block_size": 4}
-    elif method == "eagle3":
+    elif draft_kind == "eagle3":
         draft = Qwen3Config(architectures=["LlamaForCausalLMEagle3"], **_TINY_QWEN3)
         if eagle3_layers is not None:
             # Out of forward order, as some EAGLE-3 checkpoints list them.
             draft.eagle_aux_hidden_state_layer_ids = list(eagle3_layers)
-    elif method == "dspark":
+    elif draft_kind == "dspark":
         draft = Qwen3Config(architectures=["DSparkDraftModel"], **_TINY_QWEN3)
         draft.target_layer_ids = [0, 2]
         draft.block_size = 4
-    if method in ("dflash", "eagle3", "dspark"):
-        draft_path = tmp_path / f"{method}-draft"
+    if draft_kind in ("dflash", "eagle3", "dspark"):
+        draft_path = tmp_path / f"{draft_kind}-draft"
         draft.save_pretrained(draft_path)
         kwargs["model"] = str(draft_path)
     return SpeculativeConfig(
@@ -78,6 +89,10 @@ def _speculative_config(tmp_path, method, eagle3_layers=(3, 1), **kwargs):
         target_parallel_config=ParallelConfig(),
         **kwargs,
     )
+
+
+class _CustomEagle3SpeculatorConfig(Eagle3SpeculatorConfig):
+    speculator_class = Eagle3SpeculatorConfig.speculator_class
 
 
 def _monitor_config(tmp_path):
@@ -105,16 +120,55 @@ def test_monitor_accepts_aux_sharing_speculators(tmp_path, method, kwargs):
     _monitor_config(tmp_path).verify_with_speculative_config(spec_config)
 
 
+def _extends_dflash(architecture, config_name):
+    return pytest.param(
+        "dflash",
+        {"dflash_architecture": architecture},
+        f"not {config_name} ",
+        id=config_name,
+    )
+
+
 @pytest.mark.parametrize(
     ("method", "kwargs", "match"),
     [
-        ("dflash", {"enable_adaptive_verification": True}, "adaptive verification"),
-        ("eagle3", {"enable_adaptive_verification": True}, "adaptive verification"),
+        pytest.param(
+            "dflash",
+            {"enable_adaptive_verification": True},
+            "adaptive verification",
+            id="dflash-adaptive-verification",
+        ),
+        pytest.param(
+            "eagle3",
+            {"enable_adaptive_verification": True},
+            "adaptive verification",
+            id="eagle3-adaptive-verification",
+        ),
         # Reads aux hidden states like DFlash, but is not validated.
-        ("dspark", {}, "support only DFlash and EAGLE-3"),
+        pytest.param("dspark", {}, "support only DFlash and EAGLE-3", id="dspark"),
+        # Speculators that extend DFlash run with method "dflash", but read
+        # and use the aux hidden states in their own ways.
+        _extends_dflash("DFlash2DraftModel", "DFlash2SpeculatorConfig"),
+        _extends_dflash("DSpineDraftModel", "DSpineSpeculatorConfig"),
+        _extends_dflash("LiLiCorrDraftModel", "LiLiCorrSpeculatorConfig"),
+        _extends_dflash("DFlashQwen3XPressModel", "XPressSpeculatorConfig"),
+        # A custom speculator, even one that extends EAGLE-3.
+        pytest.param(
+            "custom_eagle3",
+            {"draft_kind": "eagle3"},
+            "method 'custom_eagle3'",
+            id="custom-eagle3",
+        ),
     ],
 )
-def test_monitor_rejects_unsupported_speculation(tmp_path, method, kwargs, match):
+def test_monitor_rejects_unsupported_speculation(
+    tmp_path, monkeypatch, method, kwargs, match
+):
+    monkeypatch.setattr(
+        speculator_config_module,
+        "_CUSTOM_CONFIGS",
+        {"custom_eagle3": _CustomEagle3SpeculatorConfig},
+    )
     spec_config = _speculative_config(tmp_path, method, **kwargs)
     config = _monitor_config(tmp_path)
     with pytest.raises(NotImplementedError, match=match):

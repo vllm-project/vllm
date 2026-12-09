@@ -171,7 +171,10 @@ with an error and that step's tokens are not returned.
 Startup fails for:
 
 - pipeline parallelism
-- speculative methods other than DFlash and EAGLE-3 that use aux hidden states
+- speculators other than DFlash and EAGLE-3 that use aux hidden states: DSpark,
+  hidden state extraction, speculators that extend DFlash (DFlash2, DSpine,
+  LiLiCorr and XPress, which run with `method: "dflash"`), and custom
+  speculative methods, even ones that extend DFlash or EAGLE-3
 - adaptive verification (`enable_adaptive_verification`)
 - KV transfer (disaggregated prefill), which is not validated with a monitor
   yet. The prefill instance samples one token, which vLLM's example proxies
@@ -186,5 +189,12 @@ Requests fail for `return_activation_scores` when the engine has no
 activation monitor, and on the token-in/token-out generate API.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
-speculative decoding with DFlash, EAGLE-3 or a method without aux hidden states
-(such as MTP and n-gram) are supported.
+speculative methods without aux hidden states (such as MTP and n-gram) are
+supported. Of the speculators that read aux hidden states, two are validated
+and supported, with fixed or per-batch-size draft lengths:
+
+- DFlash (`method: "dflash"`) with a `DFlashDraftModel` draft, such as
+  `z-lab/Qwen3-4B-DFlash-b16`
+- EAGLE-3 (`method: "eagle3"`), such as `AngelSlim/Qwen3-1.7B_eagle3`, whether
+  the draft lists its layers in `eagle_aux_hidden_state_layer_ids` or reads
+  the target model's default layers
