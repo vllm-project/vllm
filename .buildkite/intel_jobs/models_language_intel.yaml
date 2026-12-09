@@ -49,8 +49,14 @@ steps:
   - vllm/env_override.py
   - requirements/xpu.txt
   - tests/models/inkling2/
+  - tests/models/test_initialization.py
+  - tests/models/registry.py
   commands:
     - pytest -v -s tests/models/inkling2
+    - >-
+      pytest -v -s
+      'tests/models/test_initialization.py::test_can_initialize_large_subset[Inkling2ForConditionalGeneration]'
+      'tests/models/test_initialization.py::test_can_initialize_large_subset[Inkling2DSparkModel]'
 
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid

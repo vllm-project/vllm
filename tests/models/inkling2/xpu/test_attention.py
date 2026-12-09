@@ -30,6 +30,7 @@ from vllm.models.inkling2.xpu.ops.rel_attention import (
     rel_attention,
 )
 from vllm.triton_utils import triton
+from vllm.utils.platform_utils import num_compute_units
 
 
 def _paged_kv(num_blocks, block_size, num_kv_heads):
@@ -556,6 +557,7 @@ def test_block_attention_graph_replays_new_lengths(is_local):
 def test_plan_decode_attention_full_layers_never_fall_back_to_prefill(max_query_len):
     """Decode/verify batches on full layers keep the split decode kernel past
     6 programs per compute unit: the plan is at least one split, never 0."""
+    assert 6 * num_compute_units() < 2048 * 8  # the range reaches that regime
     for num_reqs in range(1, 2049):
         splits = plan_decode_attention(False, num_reqs, max_query_len, 24, 8, 0)
         assert splits >= 1, (num_reqs, splits)
