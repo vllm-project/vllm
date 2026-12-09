@@ -480,6 +480,7 @@ steps:
           tests/kernels/test_muse_spark_router_bf16x3.py
           tests/kernels/test_onednn.py
           tests/kernels/test_relu2_fp8_quant.py
+          tests/kernels/ultraquant
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
       - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
@@ -718,10 +719,10 @@ steps:
     - pytest -v -s tests/kernels/moe --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
   mirror:
     amd:
-      label: ":amd: (MI300 DPX) MoE Kernels"
+      label: ":amd: (MI300) MoE Kernels"
       automatic_shard: true
       dind: false
-      device: mi300_dpx
+      device: mi300_1
       timeout_in_minutes: 55
       source_file_dependencies:
       - csrc/quantization/w8a8/cutlass/moe/
@@ -1013,7 +1014,7 @@ steps:
   mirror:
     amd:
       automatic_shard: true
-      label: ":amd: (MI355) NVFP4 Dense Emulation"
+      label: ":amd: (MI355) NVFP4 Emulation"
       dind: false
       device: mi355_1
       num_devices: 1
@@ -1026,17 +1027,24 @@ steps:
       - tests/kernels/quantization/nvfp4_utils.py
       - tests/conftest.py
       - vllm/model_executor/kernels/linear/
+      - vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+      - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+      - vllm/model_executor/layers/fused_moe/utils.py
+      - vllm/model_executor/layers/quantization/modelopt.py
       - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
       - vllm/config/kernel.py
       - vllm/platforms/
       - vllm/envs.py
       - vllm/utils/torch_utils.py
       - requirements/test/rocm.txt
-      # W4A4 format numerics and replay via emulation. TODO: native packed
-      # activation/KV-cache layouts and CUDA-only kernels need AMD backends.
       commands:
       - amd-smi
-      - pytest -v -s tests/kernels/quantization/test_nvfp4_emulation.py -k test_nvfp4_dense_emulation
+      - >-
+        pytest -v -s
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_dense_emulation
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_moe_correctness
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_per_token_quant_dequant
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_modelopt_per_token_nvfp4_backend
 
 - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
   key: kernels-gate-linear-cutedsl-b200
