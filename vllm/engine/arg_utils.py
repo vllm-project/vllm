@@ -705,6 +705,7 @@ class EngineArgs:
     ignore_patterns: str | list[str] = get_field(LoadConfig, "ignore_patterns")
 
     enable_chunked_prefill: bool | None = None
+    num_layer_groups: int = SchedulerConfig.num_layer_groups
     disable_chunked_mm_input: bool = SchedulerConfig.disable_chunked_mm_input
     encoder_cache_size: int | None = None
 
@@ -1872,6 +1873,9 @@ class EngineArgs:
             "--async-scheduling-depth", **scheduler_kwargs["async_scheduling_depth"]
         )
         scheduler_group.add_argument(
+            "--num-layer-groups", **scheduler_kwargs["num_layer_groups"]
+        )
+        scheduler_group.add_argument(
             "--stream-interval", **scheduler_kwargs["stream_interval"]
         )
 
@@ -2741,6 +2745,7 @@ class EngineArgs:
             max_num_queued_tokens=self.max_num_queued_tokens,
             max_model_len=model_config.max_model_len,
             enable_chunked_prefill=self.enable_chunked_prefill,
+            num_layer_groups=self.num_layer_groups,
             disable_chunked_mm_input=self.disable_chunked_mm_input,
             encoder_cache_size=self.encoder_cache_size,
             is_multimodal_model=model_config.is_multimodal_model,

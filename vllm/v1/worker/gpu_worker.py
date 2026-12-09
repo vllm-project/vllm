@@ -125,6 +125,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
+from vllm.v1.worker.gpu.layered_prefill import LayeredPrefillRunner
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -253,6 +254,8 @@ class Worker(WorkerBase):
 
         # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP.
         self._pp_transport: PPTransport | None = None
+        # Layered prefill owns local group execution and the PP handoff.
+        self._layered_prefill_runner: LayeredPrefillRunner | None = None
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
@@ -823,6 +826,20 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate
         )
+        scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
+        if scheduler_config is not None and scheduler_config.num_layer_groups > 1:
+            # Retained hidden states and residuals outlive a group forward.
+            # A group's inputs and outputs coexist; downstream PP ranks also
+            # hold the next batch received while finishing the current one.
+            num_batches = 2 if get_pp_group().is_first_rank else 3
+            activation_bytes = (
+                2
+                * num_batches
+                * scheduler_config.max_num_batched_tokens
+                * self.model_config.get_hidden_size()
+                * torch.empty((), dtype=self.model_config.dtype).element_size()
+            )
+            self.available_kv_cache_memory_bytes -= activation_bytes
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
@@ -1505,15 +1522,39 @@ class Worker(WorkerBase):
         if self._pp_transport is not None:
             self._pp_transport.wait_sends()
 
+        if scheduler_output.layered_prefill_outputs is not None:
+            if self._layered_prefill_runner is None:
+                from vllm.v1.worker.gpu.model_runner import GPUModelRunner as V2Runner
+
+                assert isinstance(self.model_runner, V2Runner)
+                self._layered_prefill_runner = LayeredPrefillRunner(
+                    self.model_runner,
+                    self.vllm_config.scheduler_config.num_layer_groups,
+                    lambda decode: self._execute_model(decode, advance_pp=False),
+                    max_concurrent_batches=self.vllm_config.max_concurrent_batches,
+                    pp_transport=self._pp_transport,
+                )
+            with self.annotate_profile(scheduler_output):
+                return self._layered_prefill_runner.execute_model(scheduler_output)
+
+        if self._layered_prefill_runner is not None:
+            self._layered_prefill_runner.remove_requests(scheduler_output)
+        with self.annotate_profile(scheduler_output):
+            return self._execute_model(scheduler_output)
+
+    def _execute_model(
+        self, scheduler_output: "SchedulerOutput", advance_pp: bool = True
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
             assert self._pp_transport is not None
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
 
+        kwargs = {} if advance_pp else {"advance_pp": False}
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
-                scheduler_output, intermediate_tensors
+                scheduler_output, intermediate_tensors, **kwargs
             )
             if self.model_runner.is_pooling_model and output is None:
                 output = self.model_runner.pool()

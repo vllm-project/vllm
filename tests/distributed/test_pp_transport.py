@@ -75,6 +75,7 @@ def _config(tp_size: int = 1) -> SimpleNamespace:
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size, prefill_context_parallel_size=1
         ),
+        scheduler_config=SimpleNamespace(num_layer_groups=1),
     )
 
 

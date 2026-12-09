@@ -214,9 +214,9 @@ def create_pp_transport(
     persistent: IntermediateTensors | None,
     pp_handler: "PPHandler | None" = None,
 ) -> PPTransport | None:
-    """Collective over the PP group. Returns None without PP, and NCCL under
-    "nccl", under "auto" on ROCm, or under "auto" when copy engines are not
-    usable on some rank; every rank makes the same choice.
+    """Collective over the PP group. Use NCCL for layered prefill, explicit
+    "nccl", or "auto" when copy engines are unavailable or opt-in. Every rank
+    makes the same choice. With no PP, return None.
 
     Args:
         vllm_config: The engine config.
@@ -236,6 +236,11 @@ def create_pp_transport(
     specs = intermediate_tensor_specs(
         persistent, getattr(pp_handler, "sequence_parallel", frozenset())
     )
+    if vllm_config.scheduler_config.num_layer_groups > 1:
+        # Layered prefill receives group activations while the current batch
+        # still uses the persistent inputs owned by the copy-engine transport.
+        logger.info_once("PP transport: NCCL (layered prefill)")
+        return NcclTransport(pp_group, specs)
     mode = envs.VLLM_PP_TRANSPORT
     if mode == "nccl":
         return NcclTransport(pp_group, specs)
