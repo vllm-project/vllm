@@ -29,6 +29,7 @@ from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from .attention import HYV4FlashAttention
 from .moe import HYV4FlashFeedForward, HYV4FlashMoE
@@ -49,6 +50,8 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         ihc_sequence_parallel: bool = False,
+        # Unused: every Flash layer computes its own top-k.
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         nn.Module.__init__(self)
         self.config = config
