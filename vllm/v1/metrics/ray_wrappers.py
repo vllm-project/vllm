@@ -5,6 +5,7 @@ import time
 from typing import Self
 
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorProm
+from vllm.lora.metrics import LoRAProm
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.perf import PerfMetricsProm
 from vllm.v1.spec_decode.metrics import SpecDecodingProm
@@ -199,6 +200,35 @@ class RayPerfMetricsProm(PerfMetricsProm):
     _counter_cls = RayCounterWrapper
 
 
+class RayPresenceGauge:
+    """Presence gauge backed by a Ray gauge. Ray metrics cannot drop a series,
+    so a label set that leaves the snapshot is set to 0."""
+
+    def __init__(self, name: str, documentation: str, labelnames: list[str]) -> None:
+        self._gauge = RayGaugeWrapper(
+            name=name,
+            documentation=documentation,
+            labelnames=labelnames,
+        )
+        self._series: dict[int, set[tuple[str, ...]]] = {}
+
+    def set_series(self, engine_idx: int, series: set[tuple[str, ...]]) -> None:
+        for labels in self._series.get(engine_idx, set()) - series:
+            self._gauge.labels(*labels).set(0)
+        for labels in series:
+            self._gauge.labels(*labels).set(1)
+        self._series[engine_idx] = series
+
+
+class RayLoRAProm(LoRAProm):
+    """RayLoRAProm is used by RayMetrics to log LoRA metrics using Ray's
+    util.metrics library."""
+
+    _gauge_cls = RayGaugeWrapper
+    _histogram_cls = RayHistogramWrapper
+    _presence_gauge_cls = RayPresenceGauge
+
+
 class RayPrometheusStatLogger(PrometheusStatLogger):
     """RayPrometheusStatLogger uses Ray metrics instead."""
 
@@ -208,3 +238,4 @@ class RayPrometheusStatLogger(PrometheusStatLogger):
     _spec_decoding_cls = RaySpecDecodingProm
     _kv_connector_cls = RayKVConnectorProm
     _perf_metrics_cls = RayPerfMetricsProm
+    _lora_cls = RayLoRAProm
