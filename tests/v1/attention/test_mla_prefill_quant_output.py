@@ -150,14 +150,14 @@ def test_flash_attn_prefill_backend_signature_accepts_fused_kwargs():
     assert "output_scale" in base_params
 
 
-def test_mla_impl_forward_mha_accepts_output_scale():
-    """The abstract MLA impl forward_mha must carry output_scale so every
+def test_mla_backend_forward_mha_accepts_output_scale():
+    """The MLA backend forward_mha must carry output_scale so every
     override (and the unconditional forward_impl call) stays compatible."""
     import inspect
 
-    from vllm.v1.attention.backend import MLAAttentionImpl
+    from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
 
-    params = inspect.signature(MLAAttentionImpl.forward_mha).parameters
+    params = inspect.signature(MLACommonBackend.forward_mha).parameters
     assert "output_scale" in params
     assert params["output_scale"].default is None
 
