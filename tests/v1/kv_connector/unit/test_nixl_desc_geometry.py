@@ -3234,6 +3234,35 @@ def test_pull_by_token_layout_into_hisparse_decoder_of_mla_kda_hybrid(
 
 
 @pytest.mark.cpu_test
+def test_zero_unread_layout_tokens_within_page_and_past_last_block():
+    """When the shared run is smaller than D's page, D zeroes each segment of
+    the unread tokens of a partly read page, the later pages and the later
+    blocks of the request, and nothing it read or does not own."""
+    # 16-token blocks of two 8-token pages: 2 value bytes, then 1 scale byte,
+    # per token.
+    layout = bw._TokenLayout(16, 8, 24, (2, 1))
+    blocks = torch.full((8, 48), 0xEE, dtype=torch.uint8)
+    pair = bw._LayoutPair(
+        kind="tokens",
+        local_group=0,
+        remote_group=0,
+        local_starts=np.zeros(0),
+        remote_starts=np.zeros(0),
+        run=4,
+        local_layout=layout,
+        local_blocks=blocks,
+    )
+    NixlPullConnectorWorker._zero_unread_layout_tokens([pair], ([2, 5],), 3)
+
+    expected = torch.full_like(blocks, 0xEE)
+    expected[2, 8:16] = 0  # values of tokens 4-7
+    expected[2, 20:24] = 0  # scales of tokens 4-7
+    expected[2, 24:] = 0  # the second page
+    expected[5] = 0
+    assert torch.equal(blocks, expected)
+
+
+@pytest.mark.cpu_test
 def test_pull_by_token_layout_full_local_hit_only_notifies_prefiller():
     """When D's prefix cache holds the whole prompt, D reads nothing and only
     tells P to free its blocks."""
