@@ -238,7 +238,9 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype, with_lo
     captured = {
         key: entry.capture for key, entry in manager.breakable_cg_runner.entries.items()
     }
-    assert {desc.num_active_loras for desc in captured} == {0, lora_case}
+    assert captured.keys() == {
+        BatchDescriptor(num_tokens=4, num_active_loras=case) for case in {0, lora_case}
+    }
     states = [buf.new_ones((12, *buf.shape[1:])) for buf in manager.input_buffers]
     assert states[2].dtype == ids_dtype
     states[1] = torch.arange(12, device=DEVICE)
