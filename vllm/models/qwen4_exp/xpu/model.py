@@ -795,6 +795,8 @@ class Qwen4ExpForCausalLM(
     IsHybrid,
     SupportsReplaySSM,
 ):
+    # Maps PEFT lm_head LoRA targets onto vLLM embedding wrappers.
+    embedding_modules = {"lm_head": "output_embeddings"}
     # The QSA indexer is not listed: quant configs read this mapping before the
     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
     # into `qkv_proj` only when it is quantized like q/k/v.
