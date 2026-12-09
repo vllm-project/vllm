@@ -319,6 +319,11 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     "nvfp4_weight_only": QuantizationConfigArgs(
         linear=QuantSpec(weight=kNvfp4Static),
     ),
+    # NVFP4 linear with per-token dynamic NVFP4 activations (W4A4) on the native
+    # FP4 GEMM (Blackwell SM100/SM120); MoE stays unquantized (no `moe` field).
+    "nvfp4_w4a4": QuantizationConfigArgs(
+        linear=QuantSpec(weight=kNvfp4Static, activation=kNvfp4DynamicToken),
+    ),
     # LUT-B routed experts with MXFP8 activations; native on Rubin (SM107),
     # emulated elsewhere. Dense layers stay unquantized.
     "lut_b_moe": QuantizationConfigArgs(

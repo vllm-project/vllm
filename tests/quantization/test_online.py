@@ -134,8 +134,8 @@ from vllm.model_executor.layers.quantization.online.mxfp8 import (
     Mxfp8OnlineMoEMethod,
 )
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
+    Nvfp4OnlineLinearMethod,
     Nvfp4OnlineMoEMethod,
-    Nvfp4WeightOnlyOnlineLinearMethod,
     _quantize_moe_weight_to_nvfp4,
     _quantize_nvfp4,
 )
@@ -163,6 +163,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     dequantize_to_dtype,
+    nvfp4_per_token_quant_dequant,
     ref_nvfp4_quant,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
@@ -263,7 +264,7 @@ class _TestRoutedExperts(RoutedExperts):
         (Fp8PtpcOnlineLinearMethod, kFp8StaticChannelSym, kFp8DynamicTokenSym),
         (Mxfp8OnlineLinearMethod, kMxfp8Static, None),
         (Mxfp4OnlineLinearMethod, kMxfp4Static, kMxfp4Dynamic),
-        (Nvfp4WeightOnlyOnlineLinearMethod, kNvfp4Static, None),
+        (Nvfp4OnlineLinearMethod, kNvfp4Static, None),
     ],
 )
 def test_online_linear_methods_resolve_activation_quant_key(
@@ -321,7 +322,7 @@ def test_activation_override_config_distinguishes_omitted_and_bf16(targets, spec
         ("linear", _TestLinear, kFp8Static128BlockSym, (), "activation override"),
         ("linear", _TestLinear, kMxfp8Static, (), "activation override"),
         ("linear", _TestLinear, kMxfp4Static, None, None),
-        ("linear", _TestLinear, kNvfp4Static, (), "activation override"),
+        ("linear", _TestLinear, kNvfp4Static, (None,), "online NVFP4 linear"),
         ("moe", _TestRoutedExperts, kFp8StaticTensorSym, (), "activation override"),
         ("moe", _TestRoutedExperts, kFp8Static128BlockSym, (), "activation override"),
         ("moe", _TestRoutedExperts, kFp8StaticChannelSym, (), "activation override"),
@@ -406,8 +407,59 @@ def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
 
     resolved = config.resolve_quant_method_cls(_TestLinear, "linear")
     assert resolved is not None
-    assert resolved[4] is Nvfp4WeightOnlyOnlineLinearMethod
+    assert resolved[4] is Nvfp4OnlineLinearMethod
     assert config.resolve_quant_method_cls(_TestRoutedExperts, "moe") is None
+
+
+def test_online_nvfp4_w4a4_shorthand_quantizes_linear_activations_per_token() -> None:
+    """`nvfp4_w4a4` quantizes linear activations per token and leaves MoE
+    unquantized."""
+    args = resolve_quantization_config("nvfp4_w4a4", None)
+    assert args is not None
+    config = OnlineQuantizationConfig(args)
+
+    resolved = config.resolve_quant_method_cls(_TestLinear, "linear")
+    assert resolved is not None
+    assert resolved[4] is Nvfp4OnlineLinearMethod
+    assert resolved[3].activation == kNvfp4DynamicToken
+    assert config.resolve_quant_method_cls(_TestRoutedExperts, "moe") is None
+
+
+@pytest.mark.skipif(not cutlass_fp4_supported(), reason="No native FP4 GEMM.")
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_nvfp4_w4a4_linear_matches_reference(default_vllm_config) -> None:
+    """The W4A4 GEMM computes `q(x) @ dequant(W).T`, with `q` the per-token
+    NVFP4 reference quantizer, so each row is independent of the others (a
+    large row must not change the scale of the rest, as CUDA-graph padding
+    would with a per-tensor scale)."""
+    default_vllm_config.model_config = SimpleNamespace(
+        quantization_config=None, dtype=torch.bfloat16
+    )
+    config = OnlineQuantizationConfig(quant_config_args(linear="nvfp4_w4a4"))
+    torch.manual_seed(0)
+    weight = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(8, 512, device="cuda", dtype=torch.bfloat16)
+    x[0] *= 1000
+    with torch.device("cuda"):
+        layer = ReplicatedLinear(
+            512,
+            256,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=config,
+            prefix="linear",
+        )
+    layer.weight.weight_loader(layer.weight, weight)
+
+    packed, scales, global_scale = _quantize_nvfp4(weight, weight_amax(weight))
+    dequantized = dequantize_to_dtype(
+        packed, scales, global_scale, torch.bfloat16, swizzle=False
+    )
+    ref = nvfp4_per_token_quant_dequant(x).float() @ dequantized.float().T
+    out = layer(x)[0].float()
+    rel_err = (out - ref).norm(dim=-1) / ref.norm(dim=-1)
+    assert rel_err.max().item() < 1e-2, rel_err
 
 
 @pytest.mark.skipif(
