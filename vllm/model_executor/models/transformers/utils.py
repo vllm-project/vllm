@@ -36,6 +36,7 @@ from typing import (
 import torch
 from torch import nn
 from transformers import AutoModel
+from transformers.models.auto import modeling_auto
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.conv import Conv2dLayer, Conv3dLayer
@@ -51,7 +52,6 @@ from vllm.transformers_utils.config import iter_rope_parameters
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
-    from transformers.models.auto.auto_factory import _BaseAutoModelClass
 
     from vllm.compilation.decorators import DynamicArgDims
     from vllm.config import ModelConfig, VllmConfig
@@ -62,17 +62,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def map_extended_config(
-    auto_cls: type["_BaseAutoModelClass"], config: "PreTrainedConfig"
-) -> None:
-    """Map a remote config that only extends a Transformers config, and has no model
-    for `auto_cls` of its own, to that config's model."""
-    mapping = auto_cls._model_mapping
+def map_extended_config(config: "PreTrainedConfig") -> None:
+    """Map a remote config that only extends a Transformers config to that config's
+    model, in every Auto class the remote code has no model of its own for."""
     config_cls = type(config)
-    if auto_cls.__name__ in getattr(config, "auto_map", {}) or config_cls in mapping:
-        return
-    if parent := next((cls for cls in config_cls.__mro__ if cls in mapping), None):
-        mapping.register(config_cls, mapping[parent], exist_ok=True)
+    auto_map = getattr(config, "auto_map", None) or {}
+    auto_classes = [v for v in vars(modeling_auto).values() if isinstance(v, type)]
+    for auto_cls in auto_classes:
+        mapping = getattr(auto_cls, "_model_mapping", None)
+        if mapping is None or auto_cls.__name__ in auto_map:
+            continue
+        parent = next((cls for cls in config_cls.__mro__ if cls in mapping), None)
+        if parent not in (None, config_cls):
+            mapping.register(config_cls, mapping[parent], exist_ok=True)
 
 
 # Copied from `accelerate`

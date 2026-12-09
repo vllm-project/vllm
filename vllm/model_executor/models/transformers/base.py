@@ -322,14 +322,14 @@ class Base(
         uses the config dtype when creating the model
         - Points a sub-config of a remote model (e.g. a VLM's text config) at the
         model's repo, where its remote code lives
-        - Maps a remote config that only extends a Transformers config, and has no
-        `AutoModel` of its own, to that config's model
+        - Maps a remote config that only extends a Transformers config to that
+        config's models
         """
         self.text_config._attn_implementation = VLLM_ATTN_IMPL
         self.config.dtype = torch.get_default_dtype()
         if not self.config._name_or_path:
             self.config._name_or_path = self.model_config.model
-        map_extended_config(AutoModel, self.config)
+        map_extended_config(self.config)
 
     @contextmanager
     def _mark_model_components(self, vllm_config: "VllmConfig"):
