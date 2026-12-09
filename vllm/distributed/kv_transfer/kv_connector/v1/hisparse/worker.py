@@ -33,6 +33,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparseSlotInvalidator,
     drop_hisparse_host_pool,
     get_hisparse_host_leader_rank,
+    int64_address,
     release_pinned_state,
     update_hisparse_residency,
 )
@@ -698,12 +699,12 @@ class HiSparseConnectorWorker:
                 raise RuntimeError("HiSparse row DMA index is out of range.")
             descriptor_slice = slice(descriptor_offset, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
-                source.data_ptr()
+                int64_address(source)
                 + source_blocks * source.stride(0) * source.element_size()
                 + source_row_offsets * row_bytes
             )
             descriptors.dst_np[descriptor_slice] = (
-                destination.data_ptr() + destination_starts * row_bytes
+                int64_address(destination) + destination_starts * row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = row_counts * row_bytes
 
@@ -799,10 +800,10 @@ class HiSparseConnectorWorker:
             row_bytes = destination.shape[-1] * destination.element_size()
             descriptor_slice = slice(layer_index, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
-                source.data_ptr() + host_rows * row_bytes
+                int64_address(source) + host_rows * row_bytes
             )
             descriptors.dst_np[descriptor_slice] = (
-                destination.data_ptr()
+                int64_address(destination)
                 + resident_blocks * destination.stride(0) * destination.element_size()
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
@@ -857,11 +858,11 @@ class HiSparseConnectorWorker:
             row_bytes = source.shape[-1] * source.element_size()
             descriptor_slice = slice(layer_index, descriptor_count, num_layers)
             descriptors.src_np[descriptor_slice] = (
-                source.data_ptr()
+                int64_address(source)
                 + source_blocks * source.stride(0) * source.element_size()
             )
             descriptors.dst_np[descriptor_slice] = (
-                destination.data_ptr() + destination_rows * row_bytes
+                int64_address(destination) + destination_rows * row_bytes
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
         self._submit_dma_descriptors(
