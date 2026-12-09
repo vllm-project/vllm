@@ -10,7 +10,7 @@
 # ]
 # ///
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 
 import msgpack
@@ -602,8 +602,11 @@ class EngineCoreReadyResponse:
     supports_prompt_logprobs: bool = True
     allow_missing_mm_embeddings: bool = False
     is_kv_consumer: bool = False
+    writes_aux_objects: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -657,8 +660,11 @@ ready_response = EngineCoreReadyResponse(
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
+    writes_aux_objects=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
+    kv_connectors=["NixlConnector", "OffloadingConnector"],
+    kv_cache_metrics=True,
 )
 
 nixl_stats = {
