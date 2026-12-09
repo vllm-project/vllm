@@ -104,6 +104,7 @@ pub async fn generative_scoring(
                 request_id: format!("{request_id}-{index}"),
                 prompt: Prompt::TokenIds(prompt_token_ids),
                 mm_features: None,
+                mm_raw: None,
                 sampling_params: sampling_params.clone(),
                 // The sampled token is never read, so it is not decoded either,
                 // and token ID inputs need no tokenizer.

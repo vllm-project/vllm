@@ -14072,6 +14072,7 @@ fn test_llm_info() -> LlmInfo {
     LlmInfo {
         max_model_len: 4096,
         model_dtype: None,
+        prefers_pre_expanded_raw_media: false,
         supports_lora: true,
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,

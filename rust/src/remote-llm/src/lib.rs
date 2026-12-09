@@ -49,6 +49,10 @@ pub struct GrpcLlm {
     /// Whether the worker matches stop strings, which needs a tokenizer. Read
     /// from its `ModelInfo` whenever it turns serving; `false` while unknown.
     worker_matches_stop_strings: Arc<AtomicBool>,
+    /// Whether the worker accepts pre-expanded `MediaItem.placeholder` spans.
+    /// Read from `ModelInfo` whenever it turns serving; fails closed (`false`)
+    /// when unknown so older workers never silently double-expand `token_ids`.
+    worker_supports_pre_expanded_media: Arc<AtomicBool>,
 }
 
 impl GrpcLlm {
@@ -68,6 +72,7 @@ impl GrpcLlm {
         let info = LlmInfo {
             max_model_len: max_model_len.get(),
             model_dtype: None,
+            prefers_pre_expanded_raw_media: true,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
@@ -77,6 +82,8 @@ impl GrpcLlm {
         let (ready, readiness) = watch::channel(false);
         let worker_matches_stop_strings = Arc::new(AtomicBool::new(false));
         let matches_stop_strings = Arc::clone(&worker_matches_stop_strings);
+        let worker_supports_pre_expanded_media = Arc::new(AtomicBool::new(false));
+        let supports_pre_expanded_media = Arc::clone(&worker_supports_pre_expanded_media);
         let mut health = HealthClient::new(channel.clone());
         let mut control = ControlClient::new(channel.clone());
         let readiness_task = tokio::spawn(async move {
@@ -97,13 +104,18 @@ impl GrpcLlm {
                                 control.get_model_info(pb::GetModelInfoRequest {}),
                             )
                             .await
-                            .unwrap_or_else(|_| Err(Status::deadline_exceeded("no ModelInfo")));
+                            .unwrap_or_else(|_| Err(Status::deadline_exceeded("no ModelInfo")))
+                            .map(tonic::Response::into_inner);
+                            // Pre-expanded media is strictly fail-closed: an older
+                            // worker would ignore field 8 and silently re-expand
+                            // already-expanded `token_ids`.
+                            let pre_expanded_media =
+                                info.as_ref().is_ok_and(|model| model.supports_pre_expanded_media);
+                            supports_pre_expanded_media
+                                .store(pre_expanded_media, Ordering::Relaxed);
                             // Readiness follows the worker's health alone; without
                             // `ModelInfo`, the text layer matches stop strings itself.
-                            let has_tokenizer = tokenizer_from_model_info(
-                                info.map(tonic::Response::into_inner),
-                            )
-                            .unwrap_or_else(|status| {
+                            let has_tokenizer = tokenizer_from_model_info(info).unwrap_or_else(|status| {
                                 tracing::warn!(
                                     error = %status.as_report(),
                                     "cannot read the remote worker's ModelInfo; until it turns \
@@ -128,6 +140,7 @@ impl GrpcLlm {
             info,
             health: watch::channel(true).0,
             worker_matches_stop_strings,
+            worker_supports_pre_expanded_media,
         }
     }
 }
@@ -144,6 +157,10 @@ impl Llm for GrpcLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.readiness.clone()
+    }
+
+    fn supports_pre_expanded_raw_media(&self) -> bool {
+        self.worker_supports_pre_expanded_media.load(Ordering::Relaxed)
     }
 
     async fn check_health_generate(&self, _timeout: Duration) -> std::result::Result<(), NotReady> {
@@ -164,6 +181,13 @@ impl Llm for GrpcLlm {
             return Err(Error::Unsupported { field: "n > 1" });
         }
         reject_unsupported_fields(&request)?;
+        if request.mm_raw.is_some()
+            && !self.worker_supports_pre_expanded_media.load(Ordering::Relaxed)
+        {
+            return Err(Error::Unsupported {
+                field: "pre-expanded multimodal inputs (remote worker does not advertise support)",
+            });
+        }
         if !self.worker_matches_stop_strings.load(Ordering::Relaxed) {
             // A worker without a tokenizer would reject them, and one not known
             // to have it may. The text layer above matches them instead and
@@ -516,6 +540,24 @@ mod tests {
         .expect("the worker turns ready")
         .unwrap();
         assert!(!llm.worker_matches_stop_strings.load(Ordering::Relaxed));
+        assert!(!llm.worker_supports_pre_expanded_media.load(Ordering::Relaxed));
+        drop(server);
+    }
+
+    /// Without `vllm.Control`, pre-expanded media stays disabled (fail-closed)
+    /// so an older worker never silently re-expands already-expanded tokens.
+    #[tokio::test]
+    async fn missing_control_keeps_pre_expanded_media_disabled() {
+        let (llm, _reporter, server) = serving_remote(false).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            llm.subscribe_readiness().wait_for(|ready| *ready),
+        )
+        .await
+        .expect("the worker turns ready")
+        .unwrap();
+        assert!(llm.worker_matches_stop_strings.load(Ordering::Relaxed));
+        assert!(!llm.worker_supports_pre_expanded_media.load(Ordering::Relaxed));
         drop(server);
     }
 

@@ -172,6 +172,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
             ..EngineCoreSamplingParams::for_test()
         },
         mm_features: None,
+        mm_raw: None,
         arrival_time: Some(42.5),
         cache_salt: None,
         trace_headers: None,

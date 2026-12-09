@@ -76,7 +76,7 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_llm::Llm;
+use vllm_llm::{Llm, PreExpandedMediaItem};
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
@@ -84,8 +84,12 @@ use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 pub struct ChatRequestProcessor {
     backend: DynChatBackend,
     /// Effective model dtype that media tensors are encoded in; multimodal
-    /// requests are rejected without one.
+    /// requests are rejected without one unless pre-expanded raw media mode is
+    /// enabled.
     model_dtype: Option<ModelDtype>,
+    /// Whether multimodal requests without `model_dtype` use lightweight
+    /// header-only pre-expansion and forward raw media bytes to a remote `Llm`.
+    prefers_pre_expanded_raw_media: bool,
     /// Effective runtime context length. Absent for render-only frontends
     /// without a configured `--max-model-len`.
     max_model_len: Option<usize>,
@@ -117,6 +121,7 @@ impl ChatRequestProcessor {
         Self {
             backend,
             model_dtype,
+            prefers_pre_expanded_raw_media: false,
             max_model_len: max_model_len.map(|len| len as usize),
             tool_strict_level: None,
             reasoning_effort_map: HashMap::new(),
@@ -157,19 +162,31 @@ impl ChatRequestProcessor {
         self
     }
 
+    /// Enable lightweight header-only multimodal pre-expansion for remote
+    /// `Llm` implementations that forward raw bytes instead of pixel tensors.
+    pub fn with_prefers_pre_expanded_raw_media(mut self, enabled: bool) -> Self {
+        self.prefers_pre_expanded_raw_media = enabled;
+        self
+    }
+
     async fn finalize_rendered_prompt(
         &self,
         request: &ChatRequest,
         rendered: RenderedPrompt,
         mm_cache: Option<&multimodal::MmProcessorCache>,
-    ) -> Result<(Prompt, Option<MmFeatures>)> {
+        allow_pre_expanded_raw: bool,
+    ) -> Result<(
+        Prompt,
+        Option<MmFeatures>,
+        Option<Vec<PreExpandedMediaItem>>,
+    )> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
             None => !request.has_multimodal(),
         };
         match self.model_dtype {
             Some(model_dtype) => {
-                multimodal::finalize_rendered_prompt(
+                let (prompt, features) = multimodal::finalize_rendered_prompt(
                     request,
                     rendered,
                     self.backend.multimodal_model_info(),
@@ -177,9 +194,19 @@ impl ChatRequestProcessor {
                     self.max_model_len,
                     mm_cache,
                 )
-                .await
+                .await?;
+                Ok((prompt, features, None))
             }
-            None if media_is_empty => Ok((rendered.prompt, None)),
+            None if media_is_empty => Ok((rendered.prompt, None, None)),
+            None if allow_pre_expanded_raw => {
+                let (prompt, raw_items) = multimodal::finalize_rendered_prompt_pre_expanded_raw(
+                    request,
+                    rendered,
+                    self.backend.multimodal_model_info(),
+                )
+                .await?;
+                Ok((prompt, None, raw_items))
+            }
             None => Err(Error::UnsupportedMultimodalRenderer),
         }
     }
@@ -243,6 +270,7 @@ impl ChatRequestProcessor {
         &self,
         mut request: ChatRequest,
         mm_cache: Option<&multimodal::MmProcessorCache>,
+        allow_pre_expanded_raw: bool,
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
@@ -263,12 +291,14 @@ impl ChatRequestProcessor {
         // Taken before media placeholders are expanded, like Python.
         let prompt_text =
             request.return_prompt_text.then(|| rendered.prompt.as_text().cloned()).flatten();
-        let (prompt, mm_features) =
-            self.finalize_rendered_prompt(&request, rendered, mm_cache).await?;
+        let (prompt, mm_features, mm_raw) = self
+            .finalize_rendered_prompt(&request, rendered, mm_cache, allow_pre_expanded_raw)
+            .await?;
         let text_request = TextRequest {
             request_id: request.request_id,
             prompt,
             mm_features,
+            mm_raw,
             sampling_params: request.sampling_params,
             decode_options: request.decode_options,
             intermediate: request.intermediate,
@@ -311,7 +341,9 @@ impl ChatRequestProcessor {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
         request.chat_options.normalize_template_kwargs()?;
-        let (text_request, _) = self.prepare_text_request(request, None).await?;
+        let (text_request, _) = self
+            .prepare_text_request(request, None, self.prefers_pre_expanded_raw_media)
+            .await?;
         Ok(text_request)
     }
 
@@ -337,6 +369,7 @@ impl ChatRequestProcessor {
             n,
             text_processor,
             self.mm_processor_cache.as_deref(),
+            self.prefers_pre_expanded_raw_media,
         )
         .await
     }
@@ -352,7 +385,7 @@ impl ChatRequestProcessor {
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
     ) -> Result<PreparedChatRequest> {
-        self.prepare_with_mm_cache(request, n, text_processor, None).await
+        self.prepare_with_mm_cache(request, n, text_processor, None, false).await
     }
 
     async fn prepare_with_mm_cache(
@@ -361,6 +394,7 @@ impl ChatRequestProcessor {
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
         mm_cache: Option<&multimodal::MmProcessorCache>,
+        allow_pre_expanded_raw: bool,
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
@@ -376,7 +410,8 @@ impl ChatRequestProcessor {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
+        let (mut text_request, prompt_text) =
+            self.prepare_text_request(request, mm_cache, allow_pre_expanded_raw).await?;
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of
@@ -438,7 +473,8 @@ impl ChatLlm {
     pub fn new(text: TextLlm, backend: DynChatBackend) -> Self {
         let info = text.llm().info();
         let processor =
-            ChatRequestProcessor::new(backend, info.model_dtype, Some(info.max_model_len));
+            ChatRequestProcessor::new(backend, info.model_dtype, Some(info.max_model_len))
+                .with_prefers_pre_expanded_raw_media(info.prefers_pre_expanded_raw_media);
 
         Self { text, processor }
     }
@@ -601,6 +637,21 @@ impl ChatLlm {
         Ok(streams.pop().expect("one event stream per sample"))
     }
 
+    /// Fail fast before rendering or fetching media when targeting a remote
+    /// `Llm` whose worker does not currently accept pre-expanded raw media.
+    pub(crate) fn check_remote_multimodal_support(&self, request: &ChatRequest) -> Result<()> {
+        if self.processor.model_dtype.is_none()
+            && self.processor.prefers_pre_expanded_raw_media
+            && request.has_multimodal()
+            && !self.text.llm().supports_pre_expanded_raw_media()
+        {
+            return Err(Error::UnsupportedMultimodalContent(
+                "remote worker does not support pre-expanded multimodal media",
+            ));
+        }
+        Ok(())
+    }
+
     /// Render and tokenize one chat request once, submit it as `n` parallel
     /// samples, and return one event stream per sample, in index order.
     pub async fn chat_n(
@@ -608,6 +659,7 @@ impl ChatLlm {
         request: ChatRequest,
         n: NonZeroU32,
     ) -> Result<Vec<ChatEventStream>> {
+        self.check_remote_multimodal_support(&request)?;
         // Like Python's `render_chat`, record successful renders: templating,
         // multimodal preprocessing, and tokenization.
         let render_start = Instant::now();

@@ -105,6 +105,7 @@ pub(super) fn prepare_generate_request(
         request_id: ctx.request_id.clone(),
         prompt: Prompt::TokenIds(request.token_ids),
         mm_features,
+        mm_raw: None,
         sampling_params,
         decode_options,
         intermediate: stream,

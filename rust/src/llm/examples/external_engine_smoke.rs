@@ -54,6 +54,7 @@ fn build_request(request_id: String, max_tokens: u32) -> GenerateRequest {
             ..EngineCoreSamplingParams::for_test()
         },
         mm_features: None,
+        mm_raw: None,
         arrival_time: None,
         cache_salt: None,
         trace_headers: None,

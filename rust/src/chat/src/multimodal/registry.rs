@@ -102,6 +102,25 @@ impl MultimodalRegistry {
         let model_type = metadata.config_model_type()?;
         self.default_item_limits.get(model_type)?.get(&modality).copied()
     }
+
+    /// Names of every multimodal spec reachable through this registry (both
+    /// in-repo overrides and `llm-multimodal`'s `Reference` registry), in
+    /// deduplicated lookup order.
+    #[cfg(test)]
+    pub(crate) fn all_spec_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        for name in self
+            .specs
+            .iter()
+            .map(|spec| spec.name())
+            .chain(ModelRegistry::for_format(EncoderInputFormat::Reference).spec_names())
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
 }
 
 #[cfg(test)]

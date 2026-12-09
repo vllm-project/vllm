@@ -7,8 +7,14 @@ use std::num::NonZeroU32;
 
 use serde_json::Value;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::dtype::TensorDtype;
+use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
-use vllm_llm::{Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob};
+use vllm_engine_core_client::protocol::tensor::WireArrayData;
+use vllm_llm::{
+    Error as LlmError, GenerateRequest, Logprobs, PositionLogprobs, PreExpandedMediaItem,
+    TokenLogprob,
+};
 use vllm_proto as pb;
 
 /// Encode an already lowered token request for a remote generation RPC.
@@ -33,11 +39,18 @@ pub(crate) fn to_grpc_request(
             )
         });
     let logprob_token_ids = sampling_params.logprob_token_ids.filter(|ids| !ids.is_empty());
+    let media = request
+        .mm_raw
+        .unwrap_or_default()
+        .into_iter()
+        .map(pre_expanded_media_to_proto)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(pb::GenerateRequest {
         request_id: rpc_request_id.to_string(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
             ids: request.prompt_token_ids,
         })),
+        media,
         temperature: Some(sampling_params.temperature),
         sampling: Some(pb::RandomSampling {
             num_sequences: 1,
@@ -180,6 +193,48 @@ pub(crate) fn logprobs_from_proto(
     Ok(Some(Logprobs { positions }))
 }
 
+fn pre_expanded_media_to_proto(item: PreExpandedMediaItem) -> Result<pb::MediaItem, LlmError> {
+    let modality = match item.modality {
+        MmModality::Image => pb::Modality::Image,
+        MmModality::Video => pb::Modality::Video,
+        MmModality::Audio => pb::Modality::Audio,
+    } as i32;
+    let is_embed = match &item.placeholder.is_embed {
+        None => Vec::new(),
+        Some(mask) => {
+            if mask.dtype != TensorDtype::Bool || mask.shape != [item.placeholder.length] {
+                return Err(LlmError::InvalidMultimodalInput {
+                    message: "placeholder is_embed must be a boolean tensor of shape [length]"
+                        .to_owned(),
+                });
+            }
+            let WireArrayData::RawView(bytes) = &mask.data else {
+                return Err(LlmError::InvalidMultimodalInput {
+                    message: "placeholder is_embed must be stored inline".to_owned(),
+                });
+            };
+            // Empty `is_embed` on the wire means every token receives an embedding.
+            if bytes.iter().all(|&byte| byte != 0) {
+                Vec::new()
+            } else {
+                bytes.iter().map(|&byte| byte != 0).collect()
+            }
+        }
+    };
+    Ok(pb::MediaItem {
+        modality,
+        source: Some(pb::media_item::Source::RawBytes(item.bytes.to_vec())),
+        mime_type: item.mime_type.unwrap_or_default(),
+        uuid: item.uuid.unwrap_or_default(),
+        placeholder: Some(pb::MediaPlaceholder {
+            offset: item.placeholder.offset as u64,
+            length: item.placeholder.length as u64,
+            is_embed,
+        }),
+        mm_hash: Some(item.mm_hash),
+    })
+}
+
 /// Convert a structured-output constraint to its proto form. Constraint options
 /// are not carried: the engine reads them from its own config.
 fn structured_output_to_proto(constraint: StructuredOutputConstraint) -> pb::StructuredOutput {
@@ -216,6 +271,7 @@ mod tests {
             prompt_token_ids: vec![1],
             sampling_params: Default::default(),
             mm_features: None,
+            mm_raw: None,
             arrival_time: None,
             cache_salt: None,
             trace_headers: None,
@@ -311,5 +367,70 @@ mod tests {
             panic!("expected chat_template_kwargs_json");
         };
         assert_eq!(json, json!({"kwargs": kwargs}).to_string());
+    }
+
+    #[test]
+    fn pre_expanded_media_encodes_raw_bytes_placeholder_and_content_hash() {
+        use vllm_engine_core_client::protocol::multimodal::PlaceholderRange;
+        use vllm_engine_core_client::protocol::tensor::WireTensor;
+
+        let request = GenerateRequest {
+            mm_raw: Some(vec![
+                PreExpandedMediaItem {
+                    modality: MmModality::Image,
+                    bytes: vec![0x89, 0x50, 0x4e, 0x47].into(),
+                    mime_type: Some("image/png".to_owned()),
+                    uuid: None,
+                    mm_hash: "content:abc123".to_owned(),
+                    placeholder: PlaceholderRange {
+                        offset: 2,
+                        length: 4,
+                        is_embed: Some(WireTensor::from_bool(vec![4], vec![true; 4]).unwrap()),
+                    },
+                },
+                PreExpandedMediaItem {
+                    modality: MmModality::Image,
+                    bytes: vec![0xff, 0xd8].into(),
+                    mime_type: None,
+                    uuid: Some("caller-id".to_owned()),
+                    mm_hash: "content:def456".to_owned(),
+                    placeholder: PlaceholderRange {
+                        offset: 8,
+                        length: 3,
+                        is_embed: Some(
+                            WireTensor::from_bool(vec![3], vec![false, true, false]).unwrap(),
+                        ),
+                    },
+                },
+            ]),
+            ..base_request()
+        };
+
+        let grpc = to_grpc_request(Uuid::nil(), request).expect("encode request");
+        assert_eq!(grpc.media.len(), 2);
+
+        let first = &grpc.media[0];
+        assert_eq!(first.modality(), pb::Modality::Image);
+        assert_eq!(
+            first.source,
+            Some(pb::media_item::Source::RawBytes(vec![
+                0x89, 0x50, 0x4e, 0x47
+            ]))
+        );
+        assert_eq!(first.mime_type, "image/png");
+        // Content hash must never be placed in `uuid`.
+        assert!(first.uuid.is_empty());
+        assert_eq!(first.mm_hash.as_deref(), Some("content:abc123"));
+        let p0 = first.placeholder.as_ref().expect("placeholder");
+        assert_eq!((p0.offset, p0.length), (2, 4));
+        // All-true masks are omitted on the wire.
+        assert!(p0.is_embed.is_empty());
+
+        let second = &grpc.media[1];
+        assert_eq!(second.uuid, "caller-id");
+        assert_eq!(second.mm_hash.as_deref(), Some("content:def456"));
+        let p1 = second.placeholder.as_ref().expect("placeholder");
+        assert_eq!((p1.offset, p1.length), (8, 3));
+        assert_eq!(p1.is_embed, vec![false, true, false]);
     }
 }

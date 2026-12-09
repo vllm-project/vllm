@@ -23,6 +23,7 @@ impl ChatLlm {
         // Checked again when the search is prepared; checking first skips
         // rendering and media fetches for a rejected request.
         vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
+        self.check_remote_multimodal_support(&request)?;
         let grammar_param = match request.tool_context.tool_choice {
             ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),
             _ if !request.tool_context.effective_tools.is_empty() => Some("tools"),
@@ -43,6 +44,7 @@ impl ChatLlm {
                 params.beam_width,
                 self.text.request_processor(),
                 None,
+                self.processor.prefers_pre_expanded_raw_media,
             )
             .await?;
         METRICS.renderer.observe_request_render_duration(
