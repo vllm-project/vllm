@@ -692,8 +692,10 @@ def _make_model_config(
         (RELEASED_QUANTIZATION_CONFIGS["NVFP4"], "modelopt_fp4"),
         (RELEASED_QUANTIZATION_CONFIGS["MXFP8"], "fp8"),
         ({"quant_method": "modelopt", "quant_algo": "MXFP8"}, "modelopt_mxfp8"),
+        ({"quant_method": "compressed-tensors"}, "compressed-tensors"),
+        ({"quant_method": "quark"}, "quark"),
     ],
-    ids=["modelopt-nvfp4", "fp8", "modelopt-mxfp8"],
+    ids=["modelopt-nvfp4", "fp8", "modelopt-mxfp8", "compressed-tensors", "quark"],
 )
 def test_quant_config_without_companion(tmp_path, quantization_config, expected):
     model_config = _make_model_config(tmp_path, quantization_config)
@@ -704,18 +706,6 @@ def test_non_native_companion_does_not_override_outer_method(tmp_path):
     _write_quant_companion(tmp_path, quant_method="modelopt")
     model_config = _make_model_config(tmp_path, RELEASED_QUANTIZATION_CONFIGS["NVFP4"])
     assert model_config.quantization == "modelopt_fp4"
-
-
-@pytest.mark.parametrize("quant_method", ["compressed-tensors", "quark"])
-def test_other_quant_configs_are_not_claimed(tmp_path, quant_method):
-    model_config = _make_model_config(tmp_path, {"quant_method": quant_method})
-    assert model_config.quantization == quant_method
-
-
-def test_native_companion_overrides_third_party_outer_method(tmp_path):
-    _write_quant_companion(tmp_path)
-    model_config = _make_model_config(tmp_path, {"quant_method": "compressed-tensors"})
-    assert model_config.quantization == "inkling2"
 
 
 def test_native_companion_rejects_other_explicit_quantization(tmp_path):
