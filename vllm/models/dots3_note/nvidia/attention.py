@@ -31,7 +31,6 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.flashattn_mla_sparse import (
     FlashAttnMLASparseBackend,
     FlashAttnMLASparseImpl,
-    FlashAttnMLASparseMetadata,
 )
 from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
 from vllm.v1.attention.backends.mla.prefill.flash_attn import (
@@ -703,6 +702,103 @@ class Dots3NotePaddedSparseBackend(FlashAttnMLASparseBackend):
     def get_impl_cls() -> type["Dots3NotePaddedSparseImpl"]:
         return Dots3NotePaddedSparseImpl
 
+    def forward_mha(
+        self,
+        layer: MLAAttention,
+        impl: "Dots3NotePaddedSparseImpl",
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        super().forward_mha(
+            layer,
+            impl,
+            q,
+            kv_c_normed,
+            k_pe,
+            impl._logical_cache(kv_c_and_k_pe_cache),
+            k_scale,
+            output,
+            output_scale,
+        )
+
+    def forward_mqa(
+        self,
+        layer: AttentionLayer,
+        impl: "Dots3NotePaddedSparseImpl",
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if not isinstance(q, tuple):
+            raise NotImplementedError(
+                "Dots3NotePaddedSparseImpl expects split (q_nope, q_rope) input."
+            )
+        q_nope, q_rope = q
+        num_actual_toks = q_rope.shape[0]
+
+        assert impl.topk_indices_buffer is not None
+        topk_indices = impl.topk_indices_buffer[:num_actual_toks]
+        topk_indices, valid_counts = triton_convert_req_index_to_global_index(
+            self.req_id_per_token[:num_actual_toks],
+            self.block_table,
+            topk_indices,
+            BLOCK_SIZE=self.block_size,
+            NUM_TOPK_TOKENS=topk_indices.shape[1],
+            return_valid_counts=True,
+        )
+        physical_head_size = kv_c_and_k_pe_cache.shape[-1]
+        block_stride, token_stride, head_stride = kv_c_and_k_pe_cache.stride()
+        if (
+            token_stride != physical_head_size
+            or head_stride != 1
+            or block_stride % physical_head_size != 0
+        ):
+            raise RuntimeError(
+                "Dots3 NOTE padded DSA cache must contain contiguous token rows; "
+                f"got shape={tuple(kv_c_and_k_pe_cache.shape)} and "
+                f"stride={kv_c_and_k_pe_cache.stride()}"
+            )
+        block_row_stride = block_stride // physical_head_size
+        block_indices = torch.div(
+            topk_indices,
+            self.block_size,
+            rounding_mode="floor",
+        )
+        block_indices.clamp_min_(0).mul_(block_row_stride - self.block_size)
+        topk_indices.add_(block_indices)
+
+        num_cache_rows = (
+            kv_c_and_k_pe_cache.shape[0] - 1
+        ) * block_row_stride + self.block_size
+        kv_cache = kv_c_and_k_pe_cache.as_strided(
+            (num_cache_rows, physical_head_size),
+            (physical_head_size, 1),
+        )
+        cu_seqlens_q = torch.arange(
+            num_actual_toks + 1,
+            dtype=torch.int32,
+            device=q_rope.device,
+        )
+        output = flash_attn_varlen_func(
+            q=q_rope,
+            k=kv_cache[:, impl.kv_lora_rank : impl.head_size].unsqueeze(1).unsqueeze(1),
+            v=kv_cache[:, : impl.kv_lora_rank].unsqueeze(1).unsqueeze(1),
+            q_v=q_nope,
+            max_seqlen_q=1,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_k=topk_indices.shape[1],
+            seqused_k=valid_counts,
+            block_table=topk_indices,
+            softmax_scale=impl.scale,
+            causal=True,
+            fa_version=3,
+        )
+        return output, None
+
 
 class Dots3NotePaddedSparseImpl(FlashAttnMLASparseImpl):
     """Read top-k KV directly from uniformly padded cache rows."""
@@ -730,98 +826,3 @@ class Dots3NotePaddedSparseImpl(FlashAttnMLASparseImpl):
             k_scale,
             skip_scale=skip_scale,
         )
-
-    def forward_mha(  # type: ignore[override]
-        self,
-        q: torch.Tensor,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: FlashAttnMLASparseMetadata,
-        k_scale: torch.Tensor,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-    ) -> None:
-        super().forward_mha(
-            q,
-            kv_c_normed,
-            k_pe,
-            self._logical_cache(kv_c_and_k_pe_cache),
-            attn_metadata,
-            k_scale,
-            output,
-            output_scale,
-        )
-
-    def forward_mqa(
-        self,
-        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: FlashAttnMLASparseMetadata,
-        layer: AttentionLayer,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not isinstance(q, tuple):
-            raise NotImplementedError(
-                "Dots3NotePaddedSparseImpl expects split (q_nope, q_rope) input."
-            )
-        q_nope, q_rope = q
-        num_actual_toks = q_rope.shape[0]
-
-        assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[:num_actual_toks]
-        topk_indices, valid_counts = triton_convert_req_index_to_global_index(
-            attn_metadata.req_id_per_token[:num_actual_toks],
-            attn_metadata.block_table,
-            topk_indices,
-            BLOCK_SIZE=attn_metadata.block_size,
-            NUM_TOPK_TOKENS=topk_indices.shape[1],
-            return_valid_counts=True,
-        )
-        physical_head_size = kv_c_and_k_pe_cache.shape[-1]
-        block_stride, token_stride, head_stride = kv_c_and_k_pe_cache.stride()
-        if (
-            token_stride != physical_head_size
-            or head_stride != 1
-            or block_stride % physical_head_size != 0
-        ):
-            raise RuntimeError(
-                "Dots3 NOTE padded DSA cache must contain contiguous token rows; "
-                f"got shape={tuple(kv_c_and_k_pe_cache.shape)} and "
-                f"stride={kv_c_and_k_pe_cache.stride()}"
-            )
-        block_row_stride = block_stride // physical_head_size
-        block_indices = torch.div(
-            topk_indices,
-            attn_metadata.block_size,
-            rounding_mode="floor",
-        )
-        block_indices.clamp_min_(0).mul_(block_row_stride - attn_metadata.block_size)
-        topk_indices.add_(block_indices)
-
-        num_cache_rows = (
-            kv_c_and_k_pe_cache.shape[0] - 1
-        ) * block_row_stride + attn_metadata.block_size
-        kv_cache = kv_c_and_k_pe_cache.as_strided(
-            (num_cache_rows, physical_head_size),
-            (physical_head_size, 1),
-        )
-        cu_seqlens_q = torch.arange(
-            num_actual_toks + 1,
-            dtype=torch.int32,
-            device=q_rope.device,
-        )
-        output = flash_attn_varlen_func(
-            q=q_rope,
-            k=kv_cache[:, self.kv_lora_rank : self.head_size].unsqueeze(1).unsqueeze(1),
-            v=kv_cache[:, : self.kv_lora_rank].unsqueeze(1).unsqueeze(1),
-            q_v=q_nope,
-            max_seqlen_q=1,
-            cu_seqlens_q=cu_seqlens_q,
-            max_seqlen_k=topk_indices.shape[1],
-            seqused_k=valid_counts,
-            block_table=topk_indices,
-            softmax_scale=self.scale,
-            causal=True,
-            fa_version=3,
-        )
-        return output, None
