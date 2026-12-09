@@ -528,7 +528,7 @@ def maybe_attach_drafter(lm: nn.Module) -> None:
     verdict = torch.tensor([0 if reasons else 1], dtype=torch.int32)
     dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=group.cpu_group)
     if int(verdict.item()) == 0:
-        logger.info(
+        logger.warning(
             "Muse Spark DSpark drafter off (stock draft layers): %s",
             "; ".join(reasons) or "a peer rank refused the deployment",
         )
