@@ -591,7 +591,8 @@ __device__ __forceinline__ uint32_t smem_u32(void const* p) {
 
 __device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(bar),
-               "r"(count));
+               "r"(count)
+               : "memory");
 }
 
 __device__ __forceinline__ void mbar_expect_tx(uint32_t bar, uint32_t bytes) {
@@ -1004,10 +1005,12 @@ __launch_bounds__(kSmallBlock, 1) __global__ void ihc_small_kernel(
 
   uint32_t const bar = smem_addr(&s_bar);
   if (tid == 0) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bar));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(bar)
+                 : "memory");
     asm volatile(
         "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar),
-        "r"(kCluster * kStats * 4));
+        "r"(kCluster * kStats * 4)
+        : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   // Peers push only after every CTA's mbarrier is initialized (waited on
