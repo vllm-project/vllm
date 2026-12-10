@@ -1167,29 +1167,29 @@ def _estimate_max_model_len_from_groups(
 def _auto_fit_max_model_len(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
-    projected_groups_per_worker: list[list[KVCacheGroup]],
+    groups_per_stage: list[list[KVCacheGroup]],
     available_memory: list[int],
     after_warmup: bool = False,
 ) -> None:
     """When max_model_len is set to -1, this function estimates the largest
     context length that can be supported with the available GPU memory.
     It uses binary search to find the maximum length that fits across all
-    workers.
+    pipeline stages.
 
     Args:
         builder: The builder whose hooks drive block accounting.
         vllm_config: The global VllmConfig (will be modified in-place)
-        projected_groups_per_worker: KV cache groups projected to each worker.
+        groups_per_stage: KV cache groups projected onto each pipeline stage.
         available_memory: Memory available for KV cache in bytes for each
-            worker.
+            pipeline stage.
         after_warmup: Whether this re-fits a length fitted before CUDA graph
             capture and warmup to the memory measured after them.
 
     """
     original_max = vllm_config.model_config.max_model_len
 
-    if all(not groups for groups in projected_groups_per_worker):
-        # All workers have empty specs (attention-free model)
+    if all(not groups for groups in groups_per_stage):
+        # All stages have empty specs (attention-free model)
         logger.info_once(
             "Auto-fit max_model_len: attention-free model, "
             "using derived max_model_len=%d",
@@ -1197,18 +1197,18 @@ def _auto_fit_max_model_len(
         )
         return
 
-    # Find the max_model_len that fits across all workers.
+    # Find the max_model_len that fits across all stages.
     auto_fit_max = original_max
-    limiting_worker_mem = available_memory[0]
-    for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+    limiting_stage_mem = available_memory[0]
+    for groups, avail_mem in zip(groups_per_stage, available_memory):
         if not groups:
             continue
-        worker_max = _estimate_max_model_len_from_groups(
+        stage_max = _estimate_max_model_len_from_groups(
             builder, vllm_config, groups, avail_mem
         )
-        if worker_max < auto_fit_max:
-            auto_fit_max = worker_max
-            limiting_worker_mem = avail_mem
+        if stage_max < auto_fit_max:
+            auto_fit_max = stage_max
+            limiting_stage_mem = avail_mem
 
     if auto_fit_max <= 0:
         hint = (
@@ -1225,7 +1225,7 @@ def _auto_fit_max_model_len(
         )
 
     kv_cache_memory = (
-        f"{format_gib(limiting_worker_mem)} GiB {_kv_cache_device_name(vllm_config)}"
+        f"{format_gib(limiting_stage_mem)} GiB {_kv_cache_device_name(vllm_config)}"
     )
     if vllm_config.attention_config.hisparse_config is not None:
         host_pool_gib = format_gib(get_hisparse_host_pool_bytes(vllm_config))
