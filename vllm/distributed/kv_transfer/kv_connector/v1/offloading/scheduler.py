@@ -1177,14 +1177,14 @@ class OffloadingConnectorScheduler:
             # no external hits; nor does an engine still waiting for its workers
             # (async_init).
             num_hit_tokens = 0
-            self._release_commit(req_status)
+            self._release_plan(req_status)
         else:
             lookup_start = time.monotonic()
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
             if num_hit_tokens:
                 num_hit_tokens = self._commit_load(req_status, num_hit_tokens, probe)
             elif num_hit_tokens == 0:
-                self._release_commit(req_status)
+                self._release_plan(req_status)
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -1201,7 +1201,7 @@ class OffloadingConnectorScheduler:
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
 
-    def _release_commit(self, req_status: RequestOffloadState) -> None:
+    def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
         if req_status.load_sources:
             self.manager.commit_hits((), req_status.req_context)
@@ -1223,7 +1223,7 @@ class OffloadingConnectorScheduler:
         keys = self._keys_to_commit(req_status, num_cached_tokens)
         if not keys:
             # Nothing to read from offloaded memory; prefill instead.
-            self._release_commit(req_status)
+            self._release_plan(req_status)
             return 0
 
         # Commit to the keys this load reads; None means they cannot all be served.
