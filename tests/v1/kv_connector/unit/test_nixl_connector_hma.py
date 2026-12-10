@@ -100,6 +100,7 @@ def region_pull_worker():
     worker._engine_heartbeat_interval = 0.0
     worker._next_engine_heartbeat = 0.0
     worker._engine_clock_offset = {}
+    worker._worker_lock = threading.RLock()
     worker._handshake_lock = threading.RLock()
     worker._handshake_futures = {}
     worker._bidirectional_kv_xfer_enabled = False

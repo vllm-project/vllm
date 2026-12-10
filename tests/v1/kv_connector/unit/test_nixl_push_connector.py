@@ -447,6 +447,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._failed_remote_engines = set()
         w._disconnected_remote_engines = set()
         w._invalid_remote_engines = set()
+        w._worker_lock = threading.RLock()
         w._handshake_lock = threading.RLock()
         w._physical_blocks_per_logical_kv_block = 1
         w.region_group_ids = [0]

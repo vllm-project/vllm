@@ -960,6 +960,9 @@ class NixlBaseConnectorWorker:
             if self._engine_heartbeat_interval > 0
             else 0.0
         )
+        self._worker_lock = threading.RLock()
+        self._heartbeat_stop = threading.Event()
+        self._heartbeat_thread: threading.Thread | None = None
 
         self.model_config = vllm_config.model_config
 
@@ -1767,38 +1770,43 @@ class NixlBaseConnectorWorker:
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
+        self._start_heartbeat_thread()
 
     def unregister_kv_caches(self) -> None:
-        if self._kv_unregistered or not self._registered_descs:
-            return
-        self._release_local_xfer_handles()
-        # Remote engines hold local handles too; they handshake again on demand.
-        for engine_id in list(self._remote_agents):
-            self._cleanup_remote_engine(engine_id, log_eviction=False)
-        for descs in self._registered_descs:
-            self.nixl_wrapper.deregister_memory(descs)
-        self._kv_unregistered = True
+        self._stop_heartbeat_thread()
+        with self._worker_lock:
+            if self._kv_unregistered or not self._registered_descs:
+                return
+            self._release_local_xfer_handles()
+            # Remote engines hold local handles too; they handshake again on demand.
+            for engine_id in list(self._remote_agents):
+                self._cleanup_remote_engine(engine_id, log_eviction=False)
+            for descs in self._registered_descs:
+                self.nixl_wrapper.deregister_memory(descs)
+            self._kv_unregistered = True
 
     def restore_kv_caches(self) -> None:
-        if self.xfer_handshake_metadata is None:
-            # First registration of an agent created at checkpoint restore.
-            self._register_with_nixl()
-            return
-        if not self._kv_unregistered:
-            return
-        for descs in self._registered_descs:
-            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
-        # Peers load the new registration from the agent metadata.
-        payload = self.xfer_handshake_metadata
-        assert payload is not None
-        agent_metadata = msgspec.msgpack.decode(
-            payload.agent_metadata_bytes, type=NixlAgentMetadata
-        )
-        agent_metadata.agent_metadata = self.nixl_wrapper.get_agent_metadata()
-        # A checkpoint restore gives the engine a new id.
-        agent_metadata.engine_id = self.engine_id
-        payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
-        self._kv_unregistered = False
+        with self._worker_lock:
+            if self.xfer_handshake_metadata is None:
+                # First registration of an agent created at checkpoint restore.
+                self._register_with_nixl()
+                return
+            if not self._kv_unregistered:
+                return
+            for descs in self._registered_descs:
+                self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+            # Peers load the new registration from the agent metadata.
+            payload = self.xfer_handshake_metadata
+            assert payload is not None
+            agent_metadata = msgspec.msgpack.decode(
+                payload.agent_metadata_bytes, type=NixlAgentMetadata
+            )
+            agent_metadata.agent_metadata = self.nixl_wrapper.get_agent_metadata()
+            # A checkpoint restore gives the engine a new id.
+            agent_metadata.engine_id = self.engine_id
+            payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
+            self._kv_unregistered = False
+        self._start_heartbeat_thread()
 
     @staticmethod
     def _block_strided_descs(
@@ -2482,6 +2490,10 @@ class NixlBaseConnectorWorker:
         The scheduler process (via the MultiprocExecutor) will use this output
         to track which workers are done.
         """
+        with self._worker_lock:
+            return self._get_transfer_results_locked()
+
+    def _get_transfer_results_locked(self) -> KVConnectorTransferResults:
         assert self.transfer_topo is not None
         done_sending = self._get_new_notifs()
         done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
@@ -3108,10 +3120,11 @@ class NixlBaseConnectorWorker:
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """Get the KV transfer stats for the connector."""
-        # Clear stats for next iteration
-        if not self.xfer_stats.is_empty():
-            return self.xfer_stats.clone_and_reset()
-        return None
+        with self._worker_lock:
+            # Clear stats for next iteration
+            if not self.xfer_stats.is_empty():
+                return self.xfer_stats.clone_and_reset()
+            return None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Return and clear the set of block IDs that failed to load.
@@ -3205,6 +3218,65 @@ class NixlBaseConnectorWorker:
             return
         self._failed_remote_engines.add(engine_id)
         self._disconnected_remote_engines.add(engine_id)
+
+    def _start_heartbeat_thread(self) -> None:
+        if (
+            self._TRANSFER_MODE != "pull"
+            or self._engine_heartbeat_interval <= 0
+            or self._heartbeat_thread is not None
+        ):
+            return
+        self._heartbeat_stop.clear()
+        self._heartbeat_thread = threading.Thread(
+            target=self._idle_heartbeat_loop,
+            daemon=True,
+            name="nixl-heartbeat",
+        )
+        self._heartbeat_thread.start()
+
+    def _stop_heartbeat_thread(self) -> None:
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread is not None:
+            self._heartbeat_thread.join(timeout=2)
+            self._heartbeat_thread = None
+
+    def _poll_idle_heartbeats(self) -> bool:
+        """Probe and release dead pull peers when no model steps are running."""
+        if not self._worker_lock.acquire(blocking=False):
+            return False
+        try:
+            if (
+                not self._has_agent
+                or self._kv_unregistered
+                or self.transfer_topo is None
+                or self._recving_transfers
+            ):
+                return False
+            with self._handshake_lock:
+                if self._handshake_futures or not self._remote_agents:
+                    return False
+            self._heartbeat_remote_engines()
+            self._cleanup_remote_engines()
+            return True
+        finally:
+            self._worker_lock.release()
+
+    def _idle_heartbeat_loop(self) -> None:
+        if self.device_type != "cpu" and not self.use_host_buffer:
+            current_platform.set_device(self.device_id)
+        delay = self._engine_heartbeat_interval
+        while not self._heartbeat_stop.wait(delay):
+            try:
+                if self._poll_idle_heartbeats():
+                    delay = min(
+                        max(0.05, self._next_engine_heartbeat - time.perf_counter()),
+                        self._engine_heartbeat_interval,
+                    )
+                else:
+                    delay = self._engine_heartbeat_interval
+            except Exception:
+                logger.debug("Idle NIXL heartbeat poll failed", exc_info=True)
+                delay = self._engine_heartbeat_interval
 
     def _heartbeat_remote_engines(self) -> None:
         """Send an empty heartbeat to idle pull peers so UCX keepalive failures
@@ -3444,34 +3516,38 @@ class NixlBaseConnectorWorker:
 
     def checkpoint_restore(self) -> None:
         """Create a new agent under the restored engine id."""
-        if self._has_agent:
-            # Let pending handshakes finish, then drop the old agent's peers.
-            self._handshake_initiation_executor.submit(lambda: None).result()
-            self._release_local_xfer_handles()
-            for peer in list(self._remote_agents):
-                self._cleanup_remote_engine(peer, log_eviction=False)
-        self.nixl_wrapper = self._create_nixl_wrapper()
-        self._has_agent = True
-        engine_id = self.kv_transfer_config.engine_id
-        assert engine_id is not None
-        local_state: tuple[dict[EngineId, Any], ...] = (
-            self.kv_caches_base_addr,
-            self.dst_num_blocks,
-        )
-        for state in local_state:
-            state[engine_id] = state.pop(self.engine_id)
-        if self.transfer_topo is not None:
-            self.transfer_topo.engine_id = engine_id
-        self.engine_id = engine_id
+        self._stop_heartbeat_thread()
+        with self._worker_lock:
+            if self._has_agent:
+                # Let pending handshakes finish, then drop the old agent's peers.
+                self._handshake_initiation_executor.submit(lambda: None).result()
+                self._release_local_xfer_handles()
+                for peer in list(self._remote_agents):
+                    self._cleanup_remote_engine(peer, log_eviction=False)
+            self.nixl_wrapper = self._create_nixl_wrapper()
+            self._has_agent = True
+            engine_id = self.kv_transfer_config.engine_id
+            assert engine_id is not None
+            self.kv_caches_base_addr[engine_id] = self.kv_caches_base_addr.pop(
+                self.engine_id
+            )
+            self.dst_num_blocks[engine_id] = self.dst_num_blocks.pop(self.engine_id)
+            if self.transfer_topo is not None:
+                self.transfer_topo.engine_id = engine_id
+            self.engine_id = engine_id
+        if not self._kv_unregistered and self.xfer_handshake_metadata is not None:
+            self._start_heartbeat_thread()
 
     def shutdown(self) -> None:
         """Shutdown the connector worker."""
         if not hasattr(self, "_handshake_initiation_executor"):
             # error happens during init, no need to shutdown
             return
-        self._handshake_initiation_executor.shutdown(wait=False)
-        for handles in self._recving_transfers.values():
-            for handle in handles:
-                self.nixl_wrapper.release_xfer_handle(handle)
-        self._recving_transfers.clear()
-        self._finish_shutdown()
+        self._stop_heartbeat_thread()
+        with self._worker_lock:
+            self._handshake_initiation_executor.shutdown(wait=False)
+            for handles in self._recving_transfers.values():
+                for handle in handles:
+                    self.nixl_wrapper.release_xfer_handle(handle)
+            self._recving_transfers.clear()
+            self._finish_shutdown()

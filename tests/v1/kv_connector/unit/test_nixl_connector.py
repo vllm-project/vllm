@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2587,6 +2587,7 @@ def recv_worker():
     worker._recving_transfers = defaultdict(list)
     worker._failed_recv_reqs = queue.Queue()
     worker._recv_failures = set()
+    worker._worker_lock = threading.RLock()
     worker._handshake_lock = threading.RLock()
     worker._handshake_futures = {}
     worker._remote_agents = {}
@@ -3265,6 +3266,81 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
     assert agent.agent_metadata == b"re-registered"
     connector.shutdown()
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_heartbeat_thread_evicts_dead_peer_while_idle(dist_init, monkeypatch):
+    """Background heartbeat thread starts with KV registration, evicts a
+    disconnected peer with zero model steps, and follows unregister/restore/shutdown."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+    class RemoteDisconnectError(RuntimeError):
+        pass
+
+    monkeypatch.setattr(bw, "nixlRemoteDisconnectError", RemoteDisconnectError)
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config={"engine_heartbeat_interval": 0.02},
+        block_size=block_size,
+    )
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    _kv_transfer_config(vllm_config).kv_buffer_device = "cpu"
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+
+    evicted = threading.Event()
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        worker = connector.connector_worker
+        assert worker is not None
+        assert worker._heartbeat_thread is None
+
+        real_nixl = worker.nixl_wrapper
+        nixl = worker.nixl_wrapper = MagicMock(wraps=real_nixl)
+        nixl.send_notif.side_effect = RemoteDisconnectError("disconnected")
+
+        def on_remove(agent_name: str) -> None:
+            real_nixl.remove_remote_agent(agent_name)
+            evicted.set()
+
+        nixl.remove_remote_agent.side_effect = on_remove
+        connector.register_kv_caches({"layer0": cache})
+
+    first_thread = worker._heartbeat_thread
+    assert first_thread is not None and first_thread.is_alive()
+
+    with worker._handshake_lock:
+        worker._remote_agents["remote"] = {(0, 0): "agent"}
+
+    assert evicted.wait(timeout=2)
+    with worker._worker_lock:
+        assert not worker._remote_agents
+    nixl.send_notif.assert_called_once_with("agent", notif_msg=b"HB:")
+    nixl.remove_remote_agent.assert_called_once_with("agent")
+
+    connector.unregister_kv_caches()
+    assert not first_thread.is_alive() and worker._heartbeat_thread is None
+
+    connector.restore_kv_caches()
+    restored_thread = worker._heartbeat_thread
+    assert restored_thread is not None and restored_thread.is_alive()
+
+    connector.shutdown()
+    assert not restored_thread.is_alive() and worker._heartbeat_thread is None
 
 
 @pytest.mark.cpu_test
@@ -4193,6 +4269,22 @@ class TestPeerReplacement:
         assert not self.worker._remote_leases
         self._results()
         self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    def test_idle_heartbeat_poll_skips_active_worker(self):
+        with self.worker._worker_lock, ThreadPoolExecutor(max_workers=1) as pool:
+            assert not pool.submit(self.worker._poll_idle_heartbeats).result(timeout=1)
+
+        self.transport.check_xfer_state.return_value = "PROC"
+        self.worker.start_load_kv(self._request("old"))
+        assert not self.worker._poll_idle_heartbeats()
+
+        self.worker._ensure_handshake("other", "other-host", 1234, 1)
+        self.transport.check_xfer_state.return_value = "DONE"
+        assert self._results().finished_recving == {"old-req"}
+        assert not self.worker._poll_idle_heartbeats()
+
+        self._connect("other", host="other-host")
+        assert self.worker._poll_idle_heartbeats()
 
 
 def test_transfer_topology_unregister():
