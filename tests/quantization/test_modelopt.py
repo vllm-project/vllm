@@ -1982,9 +1982,10 @@ _ALIGNED_SPLIT_HINT = "a tensor-parallel size that keeps"
             RowParallelLinear,
             4,
             4304,
-            "visual.blocks.0.mlp.linear_fc2",
+            # MiniCPM-V-style name: the hint must not depend on "visual".
+            "vpm.blocks.0.mlp.fc2",
             (
-                "visual.blocks.0.mlp.linear_fc2 has 1076 (4304 split across 4 "
+                "vpm.blocks.0.mlp.fc2 has 1076 (4304 split across 4 "
                 "tensor-parallel ranks)."
             ),
             True,
@@ -2033,6 +2034,7 @@ def test_modelopt_nvfp4_misaligned_input_error(
     assert expected in message
     assert (_ALIGNED_SPLIT_HINT in message) is hint
     assert ("--mm-encoder-tp-mode data" in message) is hint
+    assert ("multimodal encoder that supports it" in message) is hint
 
 
 def _iq2_xs_moe_config(tp_size=1, tp_rank=0):
