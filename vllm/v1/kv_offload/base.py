@@ -114,7 +114,7 @@ class ReqContext:
     num_tokens: int | None = None
     # End-token position for each key in this request, so managers can recover
     # prefix order even when store calls arrive out of order (for example, SWA
-    # backfills). The vLLM connector's subclass reads them from its key index.
+    # backfills).
     _offload_key_positions: dict[OffloadKey, int] = field(
         default_factory=dict, repr=False, compare=False, kw_only=True
     )

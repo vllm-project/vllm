@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple, overload
+from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -19,11 +19,14 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, ManagerConfig
 from vllm.v1.kv_offload.base import (
+    Locality,
+    Medium,
     OffloadingSpec,
     OffloadKey,
     ReqContext,
     RequestOffloadingContext,
     TierFilter,
+    TierMatcher,
     get_offload_block_hash,
     get_offload_group_idx,
     make_offload_key,
@@ -32,6 +35,10 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+KV_LOAD_TIERS_KEY = "kv_load_tiers"
+MATCHER_MEDIUM_KEY = "medium"
+MATCHER_LOCALITY_KEY = "locality"
 
 
 class GroupOffloadConfig(NamedTuple):
@@ -410,11 +417,56 @@ class RequestGroupState:
     lookup_hit_end_chunk_idx: int = 0
 
 
-class _RequestTokens(NamedTuple):
-    num_computed_tokens: int
-    num_in_flight_tokens: int
-    num_prompt_tokens: int
-    num_tokens: int
+def _parse_tier_filter(raw: Any) -> TierFilter:
+    """Parse raw kv_transfer_params tier matchers into a TierFilter."""
+    if not isinstance(raw, list):
+        logger.warning(
+            "_parse_tier_filter: expected list, got %s; ignoring",
+            type(raw).__name__,
+        )
+        return TierFilter.ALL
+    matchers: list[TierMatcher] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            logger.warning("_parse_tier_filter: entry is not a dict; skipping")
+            continue
+        medium: Medium | None = None
+        locality: Locality | None = None
+        raw_medium = entry.get(MATCHER_MEDIUM_KEY)
+        if raw_medium is not None:
+            try:
+                medium = Medium(raw_medium.upper())
+            except (ValueError, AttributeError):
+                logger.warning(
+                    "_parse_tier_filter: unknown medium %r; skipping entry",
+                    raw_medium,
+                )
+                continue
+        raw_locality = entry.get(MATCHER_LOCALITY_KEY)
+        if raw_locality is not None:
+            try:
+                locality = Locality(raw_locality.upper())
+            except (ValueError, AttributeError):
+                logger.warning(
+                    "_parse_tier_filter: unknown locality %r; skipping entry",
+                    raw_locality,
+                )
+                continue
+        matchers.append(TierMatcher(medium=medium, locality=locality))
+    if not matchers:
+        if not raw:  # input was [] — user explicitly wants nothing
+            return TierFilter(matchers=())
+        # all entries were invalid — fall back to ALL
+        return TierFilter.ALL
+    return TierFilter(matchers=tuple(matchers))
+
+
+def _parse_load_tier_filter(params: dict[str, Any] | None) -> TierFilter:
+    if params:
+        raw = params.get(KV_LOAD_TIERS_KEY)
+        if raw is not None:
+            return _parse_tier_filter(raw)
+    return TierFilter.ALL
 
 
 @dataclass(slots=True)
@@ -422,7 +474,7 @@ class RequestOffloadState:
     config: SchedulerOffloadConfig
     req: Request
     offloading_context: RequestOffloadingContext
-    load_tier_filter: TierFilter = TierFilter.ALL
+    load_tier_filter: TierFilter = field(init=False)
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap
     max_load_tokens: int | None = None
@@ -453,8 +505,8 @@ class RequestOffloadState:
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
-    # Frozen counts captured at request_finished() for post-finish calls.
-    frozen_tokens: _RequestTokens | None = None
+    # Context captured at request_finished() and reused by post-finish calls.
+    finished_context: ReqContext | None = None
     key_index: _RequestKeyIndex = field(init=False)
 
     def __post_init__(self) -> None:
@@ -477,6 +529,7 @@ class RequestOffloadState:
             for group in self.config.kv_group_configs
         )
         params = self.req.kv_transfer_params
+        self.load_tier_filter = _parse_load_tier_filter(params)
 
         # NOTE: This field is experimental and subject to change in the future.
         raw = params.get("max_load_tokens") if params else None
@@ -503,27 +556,21 @@ class RequestOffloadState:
             )
 
     def freeze_tokens(self) -> None:
-        self.frozen_tokens = _RequestTokens(
-            self.req.num_computed_tokens,
-            self.req.num_in_flight_tokens,
-            self.req.num_prompt_tokens,
-            self.req.num_tokens,
-        )
+        self.finished_context = self.make_req_context()
 
     def make_req_context(self) -> ReqContext:
-        tokens: Request | _RequestTokens = (
-            self.frozen_tokens if self.frozen_tokens is not None else self.req
-        )
+        if self.finished_context is not None:
+            return self.finished_context
         return _VllmReqContext(
             req_id=self.req.request_id,
             kv_transfer_params=self.req.kv_transfer_params,
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,
             load_tier_filter=self.load_tier_filter,
-            num_computed_tokens=tokens.num_computed_tokens,
-            num_in_flight_tokens=tokens.num_in_flight_tokens,
-            num_prompt_tokens=tokens.num_prompt_tokens,
-            num_tokens=tokens.num_tokens,
+            num_computed_tokens=self.req.num_computed_tokens,
+            num_in_flight_tokens=self.req.num_in_flight_tokens,
+            num_prompt_tokens=self.req.num_prompt_tokens,
+            num_tokens=self.req.num_tokens,
             _key_index=self.key_index,
         )
 

@@ -930,7 +930,7 @@ class TieringOffloadingManager(OffloadingManager):
         # so chunks freed by cascade or promotion completions are evictable
         # in time for a promotion this lookup may initiate.
         self._maybe_process_finished_jobs()
-        state = self._find_req_state(req_context)
+        state = self._record_req_context(req_context)
 
         start_time = time.monotonic()
         primary_hit = self.primary_tier.lookup(key, req_context)
@@ -1085,7 +1085,7 @@ class TieringOffloadingManager(OffloadingManager):
         state.req_context = req_context
         return state
 
-    def _find_req_state(self, req_context: ReqContext) -> RequestState | None:
+    def _record_req_context(self, req_context: ReqContext) -> RequestState | None:
         """Like `_get_req_state`, for calls that may name an unknown request."""
         state = self._req_state.get(req_context.req_id)
         if state is not None:
@@ -1309,7 +1309,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         spec = self.primary_tier.prepare_load(keys, req_context)
-        self._find_req_state(req_context)
+        self._record_req_context(req_context)
         # The load now pins its own chunks; the plan's pins can go.
         self._release_plan(req_context.req_id)
         return spec
@@ -1326,7 +1326,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         self.primary_tier.complete_load(keys, req_context)
-        self._find_req_state(req_context)
+        self._record_req_context(req_context)
 
     @override
     def prepare_store(
