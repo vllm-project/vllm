@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import errno
 import os
+import resource
 import signal
 import socket
 import subprocess
@@ -2589,6 +2590,72 @@ async def test_pull_fails_fast_when_prefill_worker_is_lost(loss):
         # Later requests for P query its bootstrap server again.
         assert list(worker._remote_agents) == ["other-engine"]
         worker.shutdown()
+
+
+# Far above the 341 pulls that fit in libzmq's default 1023 sockets per
+# context: each pull holds a DEALER socket and a lost-peer monitor pair.
+_NUM_CONCURRENT_PULLS = 600
+
+
+@pytest.mark.asyncio
+async def test_many_concurrent_pulls_do_not_exhaust_zmq_sockets():
+    """D must not fail pulls just because many of them wait on P at once."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = 8 * _NUM_CONCURRENT_PULLS
+    if hard != resource.RLIM_INFINITY and hard < needed:
+        pytest.skip(f"RLIMIT_NOFILE hard limit {hard} < {needed}")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, needed), hard))
+    # P takes every pull and answers none, as while its prefills are queued.
+    prefill_ctx = zmq.asyncio.Context()
+    router = prefill_ctx.socket(zmq.ROUTER)
+    addr = f"tcp://127.0.0.1:{router.bind_to_random_port('tcp://127.0.0.1')}"
+    vllm_config = _make_worker_vllm_config("kv_consumer")
+    pulls: list[asyncio.Task] = []
+    try:
+        with (
+            set_current_vllm_config(vllm_config),
+            patch_worker_dependencies(),
+            patch.object(mooncake_connector, "make_zmq_socket", make_zmq_socket),
+        ):
+            worker = MooncakeConnector(
+                vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            ).connector_worker
+            assert worker is not None
+            for i in range(_NUM_CONCURRENT_PULLS):
+                metas = {
+                    f"d-req-{i}": PullReqMeta(
+                        d_req_id=f"d-req-{i}",
+                        transfer_id=f"xfer-{i}",
+                        local_block_ids=[[i + 1]],
+                        remote_engine_id="p-engine",
+                        remote_bootstrap_addr="http://bootstrap:33333",
+                        pull_tasks_count=1,
+                    )
+                }
+                pulls.append(
+                    asyncio.create_task(
+                        worker.receive_kv_from_single_worker(addr, metas)
+                    )
+                )
+
+            async def recv_all_pulls():
+                for _ in range(_NUM_CONCURRENT_PULLS):
+                    await router.recv_multipart()
+
+            # A pull that failed to open its socket never reaches P.
+            await asyncio.wait_for(recv_all_pulls(), timeout=60)
+            assert not any(pull.done() for pull in pulls)
+            assert worker.get_block_ids_with_load_errors() == set()
+            for pull in pulls:
+                pull.cancel()
+            await asyncio.gather(*pulls, return_exceptions=True)
+            worker.shutdown()
+    finally:
+        for pull in pulls:
+            pull.cancel()
+        router.close(linger=0)
+        prefill_ctx.term()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_worker_publishes_and_clears_shared_engine():

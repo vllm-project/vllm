@@ -7,8 +7,8 @@ import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
 from vllm.model_executor.kernels.linear import (
-    CutlassInt8ScaledMMLinearKernel,
-    TritonInt8ScaledMMLinearKernel,
+    CutlassInt8LinearKernel,
+    TritonInt8LinearKernel,
     init_int8_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
@@ -45,7 +45,7 @@ class CompressedTensorsW8A8Int8(CompressedTensorsScheme):
             and self.input_symmetric
             and isinstance(
                 kernel,
-                (CutlassInt8ScaledMMLinearKernel, TritonInt8ScaledMMLinearKernel),
+                (CutlassInt8LinearKernel, TritonInt8LinearKernel),
             )
         )
 
