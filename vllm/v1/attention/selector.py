@@ -42,12 +42,6 @@ class AttentionSelectorConfig(NamedTuple):
     use_dcp: bool = False
     use_rswa: bool = False
     use_hisparse: bool = False
-    # Run-wide properties no backend rejects on. Platforms read them to rank
-    # backends, so they belong in the selection cache key.
-    use_spec_decode: bool = False
-    is_hybrid: bool = False
-    model_has_sliding_window: bool = False
-    has_padded_kv_blocks: bool = False
 
     def __repr__(self):
         return (
@@ -69,11 +63,7 @@ class AttentionSelectorConfig(NamedTuple):
             f"use_pcp={self.use_pcp}, "
             f"use_dcp={self.use_dcp}, "
             f"use_rswa={self.use_rswa}, "
-            f"use_hisparse={self.use_hisparse}, "
-            f"use_spec_decode={self.use_spec_decode}, "
-            f"is_hybrid={self.is_hybrid}, "
-            f"model_has_sliding_window={self.model_has_sliding_window}, "
-            f"has_padded_kv_blocks={self.has_padded_kv_blocks})"
+            f"use_hisparse={self.use_hisparse})"
         )
 
 
@@ -166,23 +156,6 @@ def get_attn_backend(
         # the trimmed, device-decided query lengths.
         use_adaptive_verification = model_tag != "dspark_head"
 
-    # Run-wide properties the platform may rank backends by. Every layer
-    # shares one KV cache layout, so these describe the model, not the layer.
-    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-
-    model_config = vllm_config.model_config
-    is_hybrid = bool(getattr(model_config, "is_hybrid", False))
-    model_has_sliding_window = (
-        getattr(getattr(model_config, "hf_text_config", None), "sliding_window", None)
-        is not None
-    )
-    # Layers skipped from KV cache quantization pad every page to one size.
-    has_padded_kv_blocks = (
-        cache_config is not None
-        and bool(cache_config.kv_cache_dtype_skip_layers)
-        and is_quantized_kv_cache(str(cache_config.cache_dtype))
-    )
-
     attn_type = attn_type or AttentionType.DECODER
     attn_selector_config = AttentionSelectorConfig(
         head_size=head_size,
@@ -209,10 +182,6 @@ def get_attn_backend(
         use_hisparse=(
             use_sparse and vllm_config.attention_config.hisparse_config is not None
         ),
-        use_spec_decode=speculative_config is not None,
-        is_hybrid=is_hybrid,
-        model_has_sliding_window=model_has_sliding_window,
-        has_padded_kv_blocks=has_padded_kv_blocks,
     )
 
     # A per-KV-group override (keyed by KVCacheSpecKind) takes precedence over
@@ -236,6 +205,19 @@ def get_attn_backend(
         _run_kv_cache_dtype=(
             cache_config.cache_dtype if cache_config is not None else None
         ),
+        _use_spec_decode=speculative_config is not None,
+        _run_is_hybrid=bool(getattr(vllm_config.model_config, "is_hybrid", False)),
+        _run_has_sliding_window=getattr(
+            getattr(vllm_config.model_config, "hf_text_config", None),
+            "sliding_window",
+            None,
+        )
+        is not None,
+        _run_kv_cache_dtype_skip_layers=(
+            tuple(cache_config.kv_cache_dtype_skip_layers)
+            if cache_config is not None
+            else ()
+        ),
     )
 
 
@@ -246,9 +228,14 @@ def _cached_get_attn_backend(
     num_heads: int | None = None,
     *,
     _run_kv_cache_dtype: CacheDType | None = None,
+    _use_spec_decode: bool = False,
+    _run_is_hybrid: bool = False,
+    _run_has_sliding_window: bool = False,
+    _run_kv_cache_dtype_skip_layers: tuple[str, ...] = (),
 ) -> type[AttentionBackend]:
-    # Some platform selectors inspect the run-wide cache dtype. Keep it in the
-    # cache key even though they read the value from the current config.
+    # Some platform selectors inspect run-wide config (e.g. cache dtype or
+    # speculative decoding). Keep it in the cache key even though they read the
+    # values from the current config.
     from vllm.platforms import current_platform
 
     attention_cls = current_platform.get_attn_backend_cls(
