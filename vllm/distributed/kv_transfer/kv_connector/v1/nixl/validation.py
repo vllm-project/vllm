@@ -168,6 +168,16 @@ def validate_remote_agent_handshake(
             f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
             f"transfer_mode={worker._TRANSFER_MODE}."
         )
+    if worker.dcp_size != remote_dcp_size and (
+        (worker.dcp_size > 1 and not worker._is_dcp_block_aligned())
+        or (remote_dcp_size > 1 and not nixl_agent_meta.dcp_block_aligned)
+    ):
+        raise NotImplementedError(
+            "Heterogeneous NIXL DCP requires block-aligned KV cache interleave "
+            "on each DCP-sharded endpoint. Set cp_kv_cache_interleave_size to "
+            "the logical attention block size on that endpoint. "
+            f"Local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}."
+        )
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
     groups_match = worker._groups_match(remote_engine_id)

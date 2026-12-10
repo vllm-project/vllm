@@ -156,7 +156,9 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 ### Decode context parallelism
 
-NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
+NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. With matching DCP sizes, explicit interleave sizes must divide the cache block size. For a block size of 16, interleave sizes of 1, 8, and 16 are valid.
+
+When prefill and decode use different DCP sizes, NIXL pull requires each DCP-sharded endpoint to use an interleave size equal to its logical attention block size. For hybrid MLA+Mamba, one endpoint must use `DCP=1` in this configuration. Leave `--cp-kv-cache-interleave-size` unset to use automatic block alignment.
 
 ## Environment Variables
 

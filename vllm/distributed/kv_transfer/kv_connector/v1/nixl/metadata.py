@@ -102,6 +102,8 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Older peers cannot establish block alignment for heterogeneous DCP.
+    dcp_block_aligned: bool = False
 
 
 @dataclass(slots=True)

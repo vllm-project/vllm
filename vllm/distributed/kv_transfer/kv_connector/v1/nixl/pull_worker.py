@@ -244,11 +244,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 for g in range(num_groups)
             ]
 
-        if (
-            local_block_ids
-            and different_block_sizes
-            and meta.remote.num_tokens is None
-        ):
+        if local_block_ids and different_block_sizes and meta.remote.num_tokens is None:
             # P's block size is only known after the handshake, so this is the
             # earliest point to reject a pull the blocks can't be paired for.
             logger.error_once(
@@ -307,7 +303,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # receive post-process zeroes them.
             num_tokens = meta.remote.num_tokens if different_block_sizes else None
 
-            def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
+            def blocks_read_from(
+                rank: int, group: int
+            ) -> tuple[list[int], list[int]] | None:
                 """Our blocks of a cache group and the remote rank's blocks
                 they are read from."""
                 remote_group = remote_group_ids[group]
@@ -349,6 +347,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     num_tokens=num_tokens,
                 )
                 if counts_from_first_token:
+                    # Zeroing uses the summed coverage only after clipping both
+                    # sides to the valid tokens. Equal sizes can leave local
+                    # padding blocks unmatched.
+                    if different_block_sizes and rank_covered.start:
+                        return None
                     dcp_covered_counts[group] += len(rank_covered)
                 else:
                     covered[group] = rank_covered
@@ -361,9 +364,28 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 return local, remote
 
             for rank in all_source_ranks:
-                blocks = [blocks_read_from(rank, group) for group in range(num_groups)]
-                local_ids: BlockIds = [local for local, _ in blocks]
-                remote_ids: BlockIds = [remote for _, remote in blocks]
+                local_ids: BlockIds = []
+                remote_ids: BlockIds = []
+                for group in range(num_groups):
+                    pair = blocks_read_from(rank, group)
+                    if pair is None:
+                        logger.error_once(
+                            "Declining remote reads from engine %s: rank %d "
+                            "does not cover the requested KV blocks for group %d.",
+                            engine_id,
+                            rank,
+                            group,
+                        )
+                        self._handle_failed_transfer(
+                            req_id,
+                            None,
+                            self._recv_failures,
+                            record_failed_transfer=False,
+                        )
+                        return
+                    local, remote = pair
+                    local_ids.append(local)
+                    remote_ids.append(remote)
                 if not dcp_active or self._has_mamba:
                     # Attention blocks are paired already; this pairs the state
                     # blocks.

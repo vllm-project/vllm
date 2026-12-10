@@ -689,6 +689,7 @@ def _make_mla_hybrid_worker(
     tp_size=1,
     tp_rank=0,
     dcp_size=1,
+    cp_interleave=None,
 ):
     """Build a real worker (pull by default) with a hybrid MLA + 2xKDA HMA
     layout.
@@ -754,6 +755,9 @@ def _make_mla_hybrid_worker(
     vllm_config.cache_config.enable_prefix_caching = False
     vllm_config.parallel_config.tensor_parallel_size = tp_size
     vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = (
+        local_block_size if cp_interleave is None else cp_interleave
+    )
     # kv_buffer_device defaults to the *real* platform's device type, which on
     # a CPU-only test host would make this a host-buffer worker: host xfer
     # buffers are per-layer, so the HMA shared-tensor regions this test builds
@@ -1374,6 +1378,7 @@ def _make_remote_meta(
         region_group_ids=region_group_ids,
         layer_group_ids=layer_group_ids,
         dcp_size=dcp_size,
+        dcp_block_aligned=dcp_size > 1,
     )
 
 
@@ -1972,6 +1977,32 @@ def test_mamba_both_sides_dcp_rejects_mismatched_dcp_sizes():
         )
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(("prefill_dcp", "decode_dcp"), [(2, 1), (1, 2), (2, 2)])
+def test_nixl_subblock_interleave_requires_matching_dcp_sizes(prefill_dcp, decode_dcp):
+    # Even with equal logical block sizes, differently sharded peers cannot
+    # exchange whole blocks when the DCP side interleaves individual tokens.
+    prefill = _make_mla_hybrid_worker(
+        12, 4, 8, tp_size=prefill_dcp, dcp_size=prefill_dcp, cp_interleave=1
+    ).worker
+    decode = _make_mla_hybrid_worker(
+        12, 4, 8, tp_size=decode_dcp, dcp_size=decode_dcp, cp_interleave=1
+    ).worker
+    payload = prefill.xfer_handshake_metadata
+    assert payload is not None
+    remote = msgspec.msgpack.decode(
+        payload.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    remote.engine_id = "remote-engine"
+
+    if prefill_dcp != decode_dcp:
+        with pytest.raises(NotImplementedError, match="block-aligned.*interleave"):
+            _register_remote_agents(decode, remote, prefill_dcp, prefill_dcp)
+    else:
+        _register_remote_agents(decode, remote, prefill_dcp, prefill_dcp)
+        assert decode.source_ranks[remote.engine_id][0] == (0,)
+
+
 def _run_hetero_dcp_case(
     local_block,
     kernel,
@@ -2118,11 +2149,11 @@ def _run_hetero_dcp_case(
                 l_blk, l_off = divmod(ltok, local_block)
                 r_blk, r_off = divmod(rtok, remote_block)
                 global_ltok = (
-                    (l_blk * local_dcp_size + local_dcp_rank) * local_block + l_off
-                )
+                    l_blk * local_dcp_size + local_dcp_rank
+                ) * local_block + l_off
                 global_rtok = (
-                    (r_blk * remote_dcp_size + remote_dcp_rank) * remote_block + r_off
-                )
+                    r_blk * remote_dcp_size + remote_dcp_rank
+                ) * remote_block + r_off
                 assert global_ltok == global_rtok, (
                     f"DCP TOKEN MISALIGNMENT (remote_rank={remote_rank}): "
                     f"local tok {global_ltok} vs remote tok {global_rtok} "
@@ -2227,9 +2258,7 @@ def test_mla_hybrid_dcp8_to_tp1_large_ppl_geometry(num_tokens):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("extra_decode_ssm_slot", [False, True])
 @pytest.mark.parametrize("num_tokens", [2, 8, 9, 12, 13, 17, 24, 25, 33, 48, 49])
-def test_mla_hybrid_dcp4_to_tp1_and_ssm_slot_pairing(
-    num_tokens, extra_decode_ssm_slot
-):
+def test_mla_hybrid_dcp4_to_tp1_and_ssm_slot_pairing(num_tokens, extra_decode_ssm_slot):
     """P(TP4, DCP4, block=8) -> D(TP1, DCP1, block=12) including decode +1
     extra SSM state slot pairing under dcp_active=True."""
     _run_hetero_dcp_case(
@@ -2281,18 +2310,20 @@ def test_mla_hybrid_tp1_to_dcp2_local_dcp(local_tp_rank, num_tokens):
 
 
 @pytest.mark.cpu_test
-def test_hetero_dcp_pull_without_remote_num_tokens_fails():
-    """Hetero block sizes under DCP must also require remote_num_tokens."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
-        NixlConnectorMetadata,
-    )
-
+@pytest.mark.parametrize(
+    ("remote_block_size", "remote_num_tokens", "must_fail"),
+    [(8, None, True), (8, 24, True), (12, 24, False)],
+    ids=["no-count", "missing-block", "equal-block-sizes-with-padding"],
+)
+def test_dcp_pull_requires_coverage_of_valid_tokens(
+    remote_block_size, remote_num_tokens, must_fail
+):
     worker = _make_mla_hybrid_worker(
         local_block_size=12, kernel_block_size=4, num_logical_blocks=8
     ).worker
     meta_r = _make_remote_meta(
         worker,
-        remote_block_size=8,
+        remote_block_size=remote_block_size,
         remote_kernel_block_size=4,
         remote_num_logical=12,
         dcp_size=2,
@@ -2301,26 +2332,29 @@ def test_hetero_dcp_pull_without_remote_num_tokens_fails():
 
     metadata = NixlConnectorMetadata()
     metadata.add_new_req_to_recv(
-        request_id="req-dcp-missing-tokens",
-        local_block_ids=([2, 5], [1], [7]),
+        request_id="req-dcp",
+        local_block_ids=([2, 5, 6], [1], [7]),
         kv_transfer_params={
-            "remote_block_ids": [[1, 4], [5], [2]],
+            # One block per rank covers 24 valid tokens only with equal sizes.
+            "remote_block_ids": [[1], [5], [2]],
             "remote_engine_id": "remote-engine",
             "remote_request_id": "prefill-req-dcp",
             "remote_host": "remote-host",
             "remote_port": 1234,
             "tp_size": 2,
             "dcp_size": 2,
+            "remote_num_tokens": remote_num_tokens,
         },
     )
-    meta = metadata.reqs_to_recv["req-dcp-missing-tokens"]
-    worker._recving_metadata["req-dcp-missing-tokens"] = meta
-
     assert isinstance(worker, NixlPullConnectorWorker)
-    worker._read_blocks_for_req("req-dcp-missing-tokens", meta)
+    worker.start_load_kv(metadata)
 
-    assert not worker.nixl_wrapper.xfers
-    assert worker.get_transfer_results().failed_recving == {"req-dcp-missing-tokens"}
+    if must_fail:
+        assert not worker.nixl_wrapper.xfers
+        assert worker.get_transfer_results().failed_recving == {"req-dcp"}
+    else:
+        assert len(worker.nixl_wrapper.xfers) == 2
+        assert worker.get_transfer_results().finished_recving == {"req-dcp"}
 
 
 def _make_csa_linear_ple_worker(
