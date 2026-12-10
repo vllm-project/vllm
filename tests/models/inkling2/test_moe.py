@@ -656,12 +656,58 @@ def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int):
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
 
 
+@pytest.mark.skipif(
+    _is_rocm or current_platform.is_device_capability_family(120),
+    reason="Hopper Humming experts",
+)
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_humming_experts_reload_in_place(dist_init, monkeypatch, fmt: str):
+    """A direct reload of the Humming experts keeps every tensor they read at
+    its address and matches a fresh load of the new weights."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        record_checkpoint_layout,
+    )
+
+    monkeypatch.setattr(moe_module, "use_sm100_kernels", lambda: False)
+    weights_a = _random_moe_weights(fmt)
+    # Roll the bytes along experts: roll has no fp8 kernel.
+    weights_b = {
+        n: w.view(torch.uint8).roll(1, 0).view(w.dtype)
+        if w.element_size() == 1
+        else w.roll(1, 0)
+        for n, w in weights_a.items()
+    }
+    with torch.device("cuda"):
+        moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+    for name, param in moe.named_parameters():
+        param.weight_loader(param, weights_a[name])
+    record_checkpoint_layout(moe)
+    moe.experts.process_weights_after_loading()
+
+    def kernel_tensors(experts):
+        tensors = [t for ts in experts.humming.tensors.values() for t in ts.values()]
+        return [*tensors, experts.humming.locks]
+
+    before = [t.data_ptr() for t in kernel_tensors(moe.experts)]
+    begin_direct_reload(moe)
+    for name, param in moe.named_parameters():
+        param.weight_loader(param, weights_b[name])
+    moe.experts.process_weights_after_loading()
+    assert [t.data_ptr() for t in kernel_tensors(moe.experts)] == before
+    fresh = _build_moe(fmt, weights_b)
+    for reloaded, expected in zip(
+        kernel_tensors(moe.experts), kernel_tensors(fresh.experts), strict=True
+    ):
+        torch.testing.assert_close(reloaded, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "tokens",
     [1, 8, 33, 1024] if current_platform.is_device_capability_family(120) else [],
 )
 def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
-    """Repacked W4A4 experts release checkpoint storage and preserve graph output."""
+    """Repacked W4A4 experts reuse checkpoint storage and preserve graph output."""
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
     from vllm.models.inkling2.configs import Inkling2ModelConfig
 
@@ -677,8 +723,10 @@ def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
             model.experts.process_weights_after_loading()
         models.append(model)
     control, candidate = models
-    assert candidate.experts.w13_weight.numel() == 0
-    assert candidate.experts.w2_weight.numel() == 0
+    for name in ("w13", "w2"):
+        humming_weight = candidate.experts.humming.tensors[name]["weight"]
+        param = getattr(candidate.experts, f"{name}_weight")
+        assert humming_weight.data_ptr() == param.data_ptr()
     x = torch.randn(tokens + 3, config.hidden_size, device="cuda").bfloat16()
     padding = torch.arange(x.shape[0], device="cuda") >= tokens
 
