@@ -720,6 +720,34 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_connector_prefix_cache_hits, per_engine_labelvalues
         )
 
+        self.kv_load_failure_metrics_enabled = kv_transfer_config is not None
+        if self.kv_load_failure_metrics_enabled:
+            counter_kv_load_failed_tokens = self._counter_cls(
+                name="vllm:kv_load_failed_tokens",
+                documentation=(
+                    "Computed tokens whose KV load from a KV connector failed; "
+                    "they are recomputed or their requests fail, per "
+                    "kv_load_failure_policy."
+                ),
+                labelnames=labelnames,
+            )
+            self.counter_kv_load_failed_tokens = create_metric_per_engine(
+                counter_kv_load_failed_tokens, per_engine_labelvalues
+            )
+            counter_kv_load_failed_requests = self._counter_cls(
+                name="vllm:kv_load_failed_requests",
+                documentation=(
+                    "Requests affected by a failed external KV cache load, "
+                    "including requests that share an invalid prefix block. "
+                    "Under kv_load_failure_policy=recompute they are "
+                    "rescheduled; under fail they finish with an error."
+                ),
+                labelnames=labelnames,
+            )
+            self.counter_kv_load_failed_requests = create_metric_per_engine(
+                counter_kv_load_failed_requests, per_engine_labelvalues
+            )
+
         #
         # Multi-modal cache
         #
@@ -1205,6 +1233,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     self.counter_prompt_tokens_cached_by_source.labels(
                         *labelvalues, tier.value
                     ).inc(num_tokens)
+
+            if self.kv_load_failure_metrics_enabled:
+                self.counter_kv_load_failed_tokens[engine_idx].inc(
+                    scheduler_stats.num_kv_load_failed_tokens
+                )
+                self.counter_kv_load_failed_requests[engine_idx].inc(
+                    scheduler_stats.num_kv_load_failed_reqs
+                )
 
             if scheduler_stats.spec_decoding_stats is not None:
                 self.spec_decoding_prom.observe(
