@@ -3796,6 +3796,63 @@ class TestDisconnect:
         assert result.retained == {}
         assert result.failed_stores == [1]
 
+    def test_close_flushes_pending_store_results(self):
+        """close() must return uncollected entries in `_pending_store_results`."""
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        transport._peer_faults["peer:8000"] = "NIXL_ERR_REMOTE_DISCONNECT"
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        # peer_fault already faulted the session; replaying a store finalizes
+        # it into _pending_store_results instead of keeping it in _store_jobs.
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=7)
+
+        result = session.close()
+
+        assert result.failed_stores == [7]
+
+    def test_drain_pending_aborts_returns_pending_store_results(self, monkeypatch):
+        """poll() must surface StoreResults queued by drain_pending_aborts()."""
+        # Advance monotonic clock by retry interval on drain_pending_aborts so
+        # collect_results() skips cancel and drain_pending_aborts() completes it.
+        times = iter([100.0, 100.0, 100.0 + 10.0])
+        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", 1.0)
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+        session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
+        _fetch(conn, "req-1", [b"k1"], [5])
+        session.poll()
+        (tid,) = transport._transfers
+        transport._cancel_still_inflight.add(tid)
+
+        conn.enqueue(
+            {
+                TYPE_KEY: AbortFetchMsg.TYPE,
+                AbortFetchMsg.ROUND_SEQ: 0,
+                AbortFetchMsg.KV_REQUEST_ID: "req-1",
+            }
+        )
+        session.poll()
+
+        transport._cancel_still_inflight.discard(tid)
+        # Force last_cancel_at to 99.5 so collect_results(now=100.0) skips
+        # _cancel_due (elapsed=0.5 < 1.0), then drain_pending_aborts(now=110.0) fires.
+        rnd = _srv_outbound(session, "req-1")
+        assert rnd is not None
+        rnd.last_cancel_at = 99.5
+        orig_monotonic = time.monotonic
+
+        def fake_monotonic():
+            try:
+                return next(times)
+            except StopIteration:
+                return orig_monotonic()
+
+        with patch.object(server_mod.time, "monotonic", side_effect=fake_monotonic):
+            stores = session.poll().stores
+
+        assert StoreResult(job_id=1, success=False) in stores
+
     def test_send_failure_marks_connection_dead(self):
         """A raising send must mark the connection dead, not silently drop
         the message — otherwise the session lingers alive, is never reaped,

@@ -381,7 +381,7 @@ class P2PSession:
 
         loads = self._client.collect_results()
         stores = self._server.collect_results()
-        self._server.drain_pending_aborts()
+        stores.extend(self._server.drain_pending_aborts())
         self._escalate_peer_fault()
         self._escalate_abort_ack_timeout()
 

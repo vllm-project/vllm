@@ -916,10 +916,17 @@ class ServerRole:
         """
         return self._timeout_pending_store_jobs()
 
-    def drain_pending_aborts(self) -> None:
-        """Re-attempt every parked abort once per poll tick."""
+    def drain_pending_aborts(self) -> list[StoreResult]:
+        """Re-attempt every parked abort once per poll tick and drain any
+        store results finalized by those aborts.
+        """
         for kv_request_id, round_seq in list(self._pending_aborts):
             self._drain_abort(kv_request_id, round_seq)
+        if not self._pending_store_results:
+            return []
+        results = self._pending_store_results
+        self._pending_store_results = []
+        return results
 
     def close(
         self,
@@ -941,7 +948,11 @@ class ServerRole:
             still = self._transport.cancel(list(self._inflight.keys()), mode="wait")
             retained = {tid: frozenset(self._inflight[tid].job_ids) for tid in still}
         held = set().union(*retained.values())
-        failed_stores = [jid for jid in self._store_jobs if jid not in held]
+        # Results never collected still owe their job an outcome.
+        failed_stores = [
+            r.job_id for r in self._pending_store_results if r.job_id not in held
+        ]
+        failed_stores.extend(jid for jid in self._store_jobs if jid not in held)
         self._store_jobs.clear()
         self._inflight.clear()
         self._pending_store_results.clear()
