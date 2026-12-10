@@ -1393,7 +1393,8 @@ def _window_tables(entries, hkv, dev, dtype=torch.float16):
 
 
 @pytest.mark.skipif(
-    ARCH not in ("rdna3", "rdna4"), reason="sparse decode needs RDNA3 or RDNA4"
+    ARCH not in ("rdna3", "rdna4", "cdna3"),
+    reason="sparse decode needs RDNA3, RDNA4 or CDNA (portable tier)",
 )
 @pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
 @pytest.mark.parametrize(
