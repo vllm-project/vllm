@@ -430,4 +430,41 @@ def test_block_level_load_failure_fails_closed_with_multiple_groups():
     assert len(scheduler.kv_cache_config.kv_cache_groups) == 2
 
     with pytest.raises(RuntimeError, match="failed_recving"):
-        scheduler._handle_invalid_blocks({1}, {})
+        scheduler._handle_invalid_blocks({1})
+
+
+def test_sync_load_failure_shared_with_a_request_scheduled_next():
+    """A request scheduled while a sync load is in flight can hit the loaded
+    blocks as its prefix. When the load fails, the tokens it computed from them
+    are recomputed rather than kept without output."""
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    loader = create_request(num_tokens=64, common_prefix_len=48)
+    reader = create_request(num_tokens=80, common_prefix_len=48, max_tokens=2)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens({loader.request_id: 48}, async_load=False)
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler.add_request(loader)
+    first = scheduler.schedule()
+    invalid_block = first.scheduled_new_reqs[0].block_ids[0][1]
+    scheduler.add_request(reader)
+    output = scheduler.schedule()
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 48
+    scheduler.update_from_output(
+        first, create_model_runner_output([loader], invalid_block_ids={invalid_block})
+    )
+    assert reader.num_computed_tokens == 48
+
+    for token_id in range(100, 110):
+        reqs = [scheduler.requests[r] for r in output.num_scheduled_tokens]
+        scheduler.update_from_output(
+            output, create_model_runner_output(reqs, token_id=token_id)
+        )
+        output = scheduler.schedule()
+    # The token of the step that read the failed block is dropped.
+    assert reader.is_finished() and 100 not in reader.output_token_ids
