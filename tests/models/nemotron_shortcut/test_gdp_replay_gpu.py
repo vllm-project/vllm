@@ -548,7 +548,12 @@ def test_commit_step_kernel_matches_the_reference(
         )
         if after_sampling:
             sampled = torch.cat([accepteds[step_index + 1], torch.full((2,), 7)])
-            kernel.commit_sampled(sampled.to(torch.int32).cuda(), batch + 2)
+            # Every other step from a view one element in: the kernel is
+            # compiled once and must not assume an aligned `num_sampled`.
+            offset = step_index % 2
+            buffer = torch.zeros(batch + 2 + offset, dtype=torch.int32, device="cuda")
+            buffer[offset:] = sampled.to(torch.int32)
+            kernel.commit_sampled(buffer[offset:], batch + 2)
         base, hist_len, bank = reference.commit(
             slots[0], accepted, valid.to(torch.int32)
         )
@@ -583,6 +588,8 @@ def test_commit_step_kernel_matches_the_reference(
                 torch.testing.assert_close(
                     getattr(kernel, name).cpu(), getattr(reference, name)
                 )
+        if after_sampling:
+            assert kernel._commit_compiled, "the commit took Triton's JIT launch"
         drawn = kernel.seeds[:, 0].cpu().tolist()
         assert all(0 <= s < 2**32 for s in drawn)
         assert len(set(drawn)) == num_layers and not set(drawn) & seen_seeds

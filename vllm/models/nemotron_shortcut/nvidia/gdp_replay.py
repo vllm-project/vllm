@@ -32,6 +32,7 @@ the bookkeeping stays inside a captured CUDA graph.
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -48,6 +49,9 @@ FLUSH_MIN = 9
 # run, and the step's plan for the group.
 _CLAIMED = "_gdp_replay_claimed"
 _STEP = "_gdp_replay_step"
+
+# Rows per program of the after-sampling commit.
+_COMMIT_BLOCK = 128
 
 # KV-cache groups one launch plans; more take a launch per chunk.
 _GROUPS_PER_LAUNCH = 8
@@ -207,7 +211,15 @@ def _commit_step_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["num_rows"])
+# Launched every step on the host's critical path after sampling: compiled
+# once (`GdpReplayTrackers._commit_launcher`) and launched without Triton's JIT
+# dispatch, so no argument may specialize the compiled code.
+@triton.jit(
+    do_not_specialize=[
+        "step_slots_ptr", "step_batch_ptr", "num_sampled_ptr", "base_ptr",
+        "hist_ptr", "bank_ptr", "prev_ptr", "num_rows", "modulus",
+    ]
+)  # fmt: skip
 def _commit_sampled_kernel(
     step_slots_ptr,
     step_batch_ptr,
@@ -275,6 +287,8 @@ class GdpReplayTrackers:
         """The last plan's slot per row (first group), for `commit_sampled`."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
         """The last plan's live rows."""
+        self._commit_compiled: Any = None
+        """`_commit_sampled_kernel` compiled once; False if unavailable."""
 
     def register(self, layer: str) -> int:
         """Add a GDP layer; returns its index into the step's seeds. Every
@@ -543,8 +557,7 @@ class GdpReplayTrackers:
         if not self.commit_after_sampling or self.base.numel() == 0 or num_rows == 0:
             return
         if self.base.device.type == "cuda":
-            block = 128
-            _commit_sampled_kernel[(triton.cdiv(num_rows, block),)](
+            args = (
                 self.step_slots,
                 self.step_batch,
                 num_sampled,
@@ -554,9 +567,15 @@ class GdpReplayTrackers:
                 self.prev_query_len,
                 num_rows,
                 self.base_modulus,
-                FLUSH_MIN=FLUSH_MIN,
-                BLOCK=block,
             )
+            grid = (triton.cdiv(num_rows, _COMMIT_BLOCK), 1, 1)
+            launch = self._commit_launcher(args, grid, num_sampled.dtype)
+            if launch is None:
+                _commit_sampled_kernel[grid](
+                    *args, FLUSH_MIN=FLUSH_MIN, BLOCK=_COMMIT_BLOCK
+                )
+            else:
+                launch[grid](*args)
             return
         batch = min(num_rows, int(self.step_batch[0]))
         index = self.step_slots[:batch].long()
@@ -571,6 +590,22 @@ class GdpReplayTrackers:
         self.ring_bank[index] = self.ring_bank[index] ^ flush.to(torch.int32)
         self.hist_len[index] = torch.where(flush, 0, hist_len) + accepted
         self.prev_query_len[index] = 0
+
+    def _commit_launcher(self, args, grid, dtype) -> Any:
+        """`_commit_sampled_kernel` compiled once, launched directly: about 6
+        us of host time per step instead of about 10 through Triton's JIT
+        dispatch. None (use the JIT launch) for other `num_sampled` dtypes,
+        or if this Triton cannot hand out its compiled kernel."""
+        if dtype != torch.int32:
+            return None
+        if self._commit_compiled is None:
+            try:
+                self._commit_compiled = _commit_sampled_kernel.warmup(
+                    *args, grid=grid, FLUSH_MIN=FLUSH_MIN, BLOCK=_COMMIT_BLOCK
+                )
+            except Exception:  # noqa: BLE001 (any Triton without warmup)
+                self._commit_compiled = False
+        return self._commit_compiled or None
 
     @staticmethod
     def step_of(metadata: object) -> GdpReplayStep | None:
