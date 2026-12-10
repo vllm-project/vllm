@@ -77,7 +77,7 @@ use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
-use vllm_metrics::{METRICS, RenderRequestType};
+use vllm_metrics::METRICS;
 use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
@@ -588,6 +588,7 @@ impl ChatLlm {
         // Like Python's `render_chat`, record successful renders: templating,
         // multimodal preprocessing, tokenization, and the prompt length check.
         let render_start = Instant::now();
+        let render_request_type = request.render_request_type;
         let PreparedChatRequest {
             text_request,
             output_processors,
@@ -597,7 +598,7 @@ impl ChatLlm {
         let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(
             self.served_model_name(),
-            RenderRequestType::Chat,
+            render_request_type,
             render_start.elapsed(),
         );
         let sampling = prepared.effective_sampling();

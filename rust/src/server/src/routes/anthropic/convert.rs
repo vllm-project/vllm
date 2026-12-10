@@ -9,6 +9,7 @@ use vllm_chat::{
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_metrics::RenderRequestType;
 
 use super::types::{
     AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage, MessagesInput,
@@ -143,6 +144,7 @@ pub(super) fn prepare_chat_request(
         session_id: request_context.session_id,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
+        render_request_type: RenderRequestType::Chat,
     })
 }
 
