@@ -761,9 +761,9 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     assert plan.slots.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
 
-    # Where FlashInfer would take its CP route, the GDN plan keeps it open.
-    # The KDA plan always passes slots.
-    builder._flashinfer_cp_cache[3] = True
+    # Where the layer would take FlashInfer's CP route, the GDN plan keeps it
+    # open. The KDA plan always passes slots.
+    builder._flashinfer_takes_cp = lambda *args: True
     plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
 
     assert plan is not None
@@ -789,6 +789,40 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert cu_starts == [0, 3, 3, 7]
     assert slots == [-1, 0, -1, -1, -1, 1, -1]
     assert rows == [0, 0, 0, 1]
+
+
+@pytest.mark.parametrize(
+    ("num_prefill_tokens", "num_prefills", "takes_cp"),
+    [
+        (8192, 1, True),
+        (8191, 1, False),  # below the CP route's fixed-cost threshold
+        (8450, 2, True),
+        (65536, 3, False),  # 3 x 64 heads is not fewer than 170 SMs
+    ],
+)
+def test_builder_and_layer_share_the_cp_predicate(
+    monkeypatch, num_prefill_tokens, num_prefills, takes_cp
+):
+    """The builder drops slots only where the layer takes the CP route."""
+    from vllm.v1.attention.backends import gdn_attn
+
+    monkeypatch.setattr(
+        gdn_attn.current_platform, "num_compute_units", lambda device_id=None: 170
+    )
+    device = torch.device("cuda", 0)
+    assert (
+        gdn_attn.flashinfer_gdn_prefill_takes_cp(
+            num_prefill_tokens, num_prefills, 64, device
+        )
+        is takes_cp
+    )
+
+    builder = object.__new__(GDNAttentionMetadataBuilder)
+    builder.device = device
+    builder._flashinfer_heads_per_rank = 64
+    assert builder._flashinfer_takes_cp(num_prefill_tokens, num_prefills) is takes_cp
+    builder._flashinfer_heads_per_rank = 0  # unknown head count keeps slots
+    assert not builder._flashinfer_takes_cp(num_prefill_tokens, num_prefills)
 
 
 def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():

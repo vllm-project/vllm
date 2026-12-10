@@ -94,6 +94,30 @@ def plan_flashinfer_checkpoints(
     )
 
 
+# FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
+# Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
+FLASHINFER_GDN_PREFILL_CP_MIN_TOKENS = 8192
+
+
+def flashinfer_gdn_prefill_takes_cp(
+    num_prefill_tokens: int,
+    num_prefills: int,
+    num_heads: int,
+    device: torch.device,
+) -> bool:
+    """Whether the GDN layer runs FlashInfer's CP prefill route for a batch
+    without checkpoint slots.
+
+    It pays off only for a few long sequences: FlashInfer takes it with fewer
+    (sequence, head) tiles than SMs on every GPU. The metadata builder drops
+    slots, which force the other route, only when this holds.
+    """
+    return (
+        num_prefill_tokens >= FLASHINFER_GDN_PREFILL_CP_MIN_TOKENS
+        and num_prefills * num_heads < current_platform.num_compute_units(device.index)
+    )
+
+
 def dense_flashinfer_checkpoint_rows(
     offsets: list[int], every_n_tokens: int, cu_starts: list[int]
 ) -> list[int]:
@@ -289,7 +313,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # rank, `(v_heads, head_v_dim, head_k_dim)`. 0 (unknown) keeps slots.
         shapes = kv_cache_spec.shapes
         self._flashinfer_heads_per_rank = shapes[1][0] if len(shapes) > 1 else 0
-        self._flashinfer_cp_cache: dict[int, bool] = {}
 
         if self.speculative_config:
             assert self.speculative_config.num_speculative_tokens is not None
@@ -454,37 +477,22 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             ),
         )
 
-    def _flashinfer_takes_cp(self, num_prefills: int) -> bool:
-        """Whether FlashInfer's `use_cp="auto"` would take its CP route.
+    def _flashinfer_takes_cp(self, num_prefill_tokens: int, num_prefills: int) -> bool:
+        """Whether the layer would take FlashInfer's CP route without slots.
 
-        Checkpoint slots force the non-CP route. Where FlashInfer picks CP
-        (little parallel work, e.g. one long prefill at TP >= 2), writing
-        every emitted state is cheaper than giving up CP.
+        Checkpoint slots force the non-CP route. Where the layer would take CP,
+        writing every emitted state is cheaper than giving it up.
         """
-        takes_cp = self._flashinfer_cp_cache.get(num_prefills)
-        if takes_cp is not None:
-            return takes_cp
-        takes_cp = False
-        if self.device.type == "cuda" and self._flashinfer_heads_per_rank > 0:
-            try:
-                from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
-                    should_use_cp_host,
-                )
-
-                props = torch.cuda.get_device_properties(self.device)
-                takes_cp = props.major in (9, 10, 12) and bool(
-                    should_use_cp_host(
-                        num_prefills * self._flashinfer_heads_per_rank,
-                        props.multi_processor_count,
-                        props.name,
-                        device_capability=(props.major, props.minor),
-                    )
-                )
-            except Exception:
-                # A private FlashInfer helper: if it moves, keep slots (#69401).
-                takes_cp = False
-        self._flashinfer_cp_cache[num_prefills] = takes_cp
-        return takes_cp
+        return (
+            self.device.type == "cuda"
+            and self._flashinfer_heads_per_rank > 0
+            and flashinfer_gdn_prefill_takes_cp(
+                num_prefill_tokens,
+                num_prefills,
+                self._flashinfer_heads_per_rank,
+                self.device,
+            )
+        )
 
     def build(  # type: ignore[override]
         self,
@@ -806,7 +814,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             every_n_tokens, cu_starts, rows, slots = plan_flashinfer_checkpoints(
                 checkpoint.offsets, checkpoint.query_lens[-num_prefill_rows:]
             )
-            if slots is not None and self._flashinfer_takes_cp(num_prefill_rows):
+            if slots is not None and self._flashinfer_takes_cp(
+                num_prefill_tokens, num_prefills
+            ):
                 # Slots force FlashInfer's non-CP route, so write every state.
                 rows = dense_flashinfer_checkpoint_rows(
                     checkpoint.offsets, every_n_tokens, cu_starts
