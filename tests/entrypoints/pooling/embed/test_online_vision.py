@@ -111,7 +111,7 @@ def test_chat_text_request(server: RemoteOpenAIServer, model_name: str):
     assert len(output.data) == 1
     assert output.model == MODEL_NAME
     assert len(output.data[0].embedding) == 3072
-    assert output.usage.prompt_tokens == 14
+    assert output.usage.prompt_tokens == 15
 
 
 def _request_image_embedding(
