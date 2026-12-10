@@ -119,7 +119,7 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
         return 0
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "AiterHipbW4A16LinearKernel only targets ROCm"
         if not rocm_aiter_ops.is_linear_hipb_w4a16_enabled():
@@ -135,29 +135,29 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
         # for a query that can only say no.
         if not _on_gfx115x():
             return False, "hipBLASLt has W4A16 kernels for gfx1150/gfx1151 only"
-        if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
+        if config.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
                 False,
                 (
-                    f"Quant type {c.weight_type} not supported; "
+                    f"Quant type {config.weight_type} not supported; "
                     f"supported: {cls.SUPPORTED_QUANT_TYPES}"
                 ),
             )
-        if c.act_type not in (torch.float16, torch.bfloat16):
+        if config.act_type not in (torch.float16, torch.bfloat16):
             return False, "requires float16 or bfloat16 activations"
-        if c.out_type is not None and c.out_type != c.act_type:
+        if config.out_type is not None and config.out_type != config.act_type:
             return False, "requires the output dtype to match the activations"
-        if c.group_size not in cls.SUPPORTED_GROUP_SIZES:
+        if config.group_size not in cls.SUPPORTED_GROUP_SIZES:
             return (
                 False,
                 (
-                    f"Group size {c.group_size} not supported; "
+                    f"Group size {config.group_size} not supported; "
                     f"supported: {cls.SUPPORTED_GROUP_SIZES}"
                 ),
             )
-        K, N = c.partition_weight_shape
-        if K % c.group_size != 0:
-            return False, f"K={K} must be divisible by group_size={c.group_size}"
+        K, N = config.partition_weight_shape
+        if K % config.group_size != 0:
+            return False, f"K={K} must be divisible by group_size={config.group_size}"
         # A dense prefill copy beats this kernel for prefill (and
         # wvSplitK_int4_g for decode), so it keeps the layer on RDNAHybrid.
         vllm_config = get_current_vllm_config_or_none()
@@ -176,11 +176,11 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
             return False, f"AITER's W4A16 support query failed: {cls._probe_error}"
         try:
             supported = rocm_aiter_ops.hipb_w4a16_is_supported(
-                c.act_type,
+                config.act_type,
                 N,
                 K,
-                c.group_size,
-                c.zero_points,
+                config.group_size,
+                config.zero_points,
                 2 * weight_row_bytes(K),
                 _batch_buckets(),
             )
@@ -198,8 +198,8 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
                 False,
                 (
                     f"AITER has no W4A16 kernel on this GPU for N={N} K={K} "
-                    f"group_size={c.group_size} zero_points={c.zero_points} "
-                    f"{c.act_type}"
+                    f"group_size={config.group_size} zero_points={config.zero_points} "
+                    f"{config.act_type}"
                 ),
             )
         return True, None

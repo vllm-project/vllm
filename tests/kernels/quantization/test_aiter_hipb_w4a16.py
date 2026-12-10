@@ -132,7 +132,7 @@ def test_aiter_hipb_w4a16_matches_reference(
 
 @pytest.mark.skipif(not _on_gfx115x(), reason="the weight row pad is gfx115x only")
 @pytest.mark.parametrize("has_zp", [False, True])
-def test_process_weights_layout(has_zp, dist_init):
+def test_process_weights_layout(has_zp, aiter_hipb_w4a16_enabled, dist_init):
     """Weight rows are padded to an odd multiple of 128 B and scales stay
     dense; with zero-points the scale parameter is the GEMM's combined buffer,
     the scales at its head. The scale row here (256 groups x 2 B = 512 B) is
@@ -151,7 +151,8 @@ def test_process_weights_layout(has_zp, dist_init):
         assert layer.weight_scale.stride() == (num_groups, 1)
 
 
-def test_zero_points_retired_and_reprocessed(dist_init):
+@pytest.mark.skipif(not _on_gfx115x(), reason="the kernel runs on gfx115x only")
+def test_zero_points_retired_and_reprocessed(aiter_hipb_w4a16_enabled, dist_init):
     """Once folded into the scale buffer the zero-point parameter is retired,
     and a reload (checkpoint data written back, processing rerun) rebuilds the
     same buffer from it."""

@@ -230,6 +230,8 @@ _build/
 *.hip
 !csrc/attention/octave_rdna4/*.hip
 *_hip*
+!vllm/model_executor/kernels/linear/mixed_precision/aiter_hipb_w4a16.py
+!tests/kernels/quantization/test_aiter_hipb_w4a16.py
 hip_compat.h
 
 # Benchmark dataset
