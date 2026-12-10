@@ -160,6 +160,7 @@ class EngineCoreClient(ABC):
         client_count: int = 1,
         client_index: int = 0,
         renderer: BaseRenderer | None = None,
+        enable_engine_snapshot: bool = False,
     ) -> "AsyncMPClient":
         parallel_config = vllm_config.parallel_config
         client_args = (
@@ -185,6 +186,7 @@ class EngineCoreClient(ABC):
         return AsyncMPClient(
             *client_args,
             renderer=renderer,
+            enable_engine_snapshot=enable_engine_snapshot,
         )
 
     @abstractmethod
@@ -660,6 +662,7 @@ class MPClient(EngineCoreClient):
         collect_stats: bool,
         client_addresses: dict[str, Any] | None = None,
         renderer: BaseRenderer | None = None,
+        enable_engine_snapshot: bool = False,
     ):
         self.vllm_config = vllm_config
         self._renderer: BaseRenderer | None = renderer
@@ -681,10 +684,12 @@ class MPClient(EngineCoreClient):
             # State used for data parallel.
             self.engines_running = False
             parallel_config = vllm_config.parallel_config
-            # Elastic EP can remove a rank and later add it back with the same
-            # identity. The client input ROUTER needs handover to allow the new
-            # engine to replace the dead connection.
-            enable_input_socket_handover = parallel_config.enable_elastic_ep
+            # Elastic EP and level-3 engine snapshots can reconnect an engine
+            # with the same identity, so the client input ROUTER needs handover
+            # to replace the dead connection.
+            enable_input_socket_handover = (
+                parallel_config.enable_elastic_ep or enable_engine_snapshot
+            )
 
             self.stats_update_address: str | None = None
             self.coordinator_input_address: str | None = None
@@ -743,7 +748,11 @@ class MPClient(EngineCoreClient):
                 )
 
                 with launch_core_engines(
-                    vllm_config, executor_class, collect_stats, addresses
+                    vllm_config,
+                    executor_class,
+                    collect_stats,
+                    addresses,
+                    enable_engine_snapshot=enable_engine_snapshot,
                 ) as engine_launch:
                     self.resources.coordinator = engine_launch.coordinator
                     self.resources.engine_manager = engine_launch.engine_manager
@@ -991,8 +1000,15 @@ def _process_utility_output(
     output: UtilityOutput, utility_results: dict[int, AnyFuture]
 ):
     """Set the result from a utility method in the waiting future."""
-    future = utility_results.pop(output.call_id)
+    future = utility_results.pop(output.call_id, None)
     failure_message = output.failure_message
+    if future is None:
+        if failure_message is not None:
+            logger.error(
+                "Cancelled call to utility method failed with error: %s",
+                failure_message,
+            )
+        return
     try:
         if failure_message is not None:
             future.set_exception(Exception(failure_message))
@@ -1218,6 +1234,7 @@ class AsyncMPClient(MPClient):
         client_count: int = 1,
         client_index: int = 0,
         renderer: BaseRenderer | None = None,
+        enable_engine_snapshot: bool = False,
     ):
         super().__init__(
             asyncio_mode=True,
@@ -1226,6 +1243,7 @@ class AsyncMPClient(MPClient):
             collect_stats=collect_stats,
             client_addresses=client_addresses,
             renderer=renderer,
+            enable_engine_snapshot=enable_engine_snapshot,
         )
 
         self.client_count = client_count
@@ -1384,13 +1402,16 @@ class AsyncMPClient(MPClient):
         call_id = uuid.uuid1().int >> 64
         future = asyncio.get_running_loop().create_future()
         self.utility_results[call_id] = future
-        message = (
-            EngineCoreRequestType.UTILITY.value,
-            *self.encoder.encode((self.client_index, call_id, method, args)),
-        )
-        await self._send_input_message(message, engine)
-        self._ensure_output_queue_task()
-        return await future
+        try:
+            message = (
+                EngineCoreRequestType.UTILITY.value,
+                *self.encoder.encode((self.client_index, call_id, method, args)),
+            )
+            await self._send_input_message(message, engine)
+            self._ensure_output_queue_task()
+            return await future
+        finally:
+            self.utility_results.pop(call_id, None)
 
     async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         return await self.call_utility_async("get_supported_tasks")

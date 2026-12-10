@@ -32,14 +32,17 @@ steps:
   source_file_dependencies:
   - vllm/entrypoints
   - vllm/snapshot/
+  - vllm/v1/engine/snapshot_io.py
   - vllm/utils/flashinfer.py
   - tests/entrypoints/unit_tests
   - tests/entrypoints/launchers
   - tests/entrypoints/common
+  - tests/snapshot
   commands:
   - pytest -v -s tests/entrypoints/unit_tests
   - pytest -v -s tests/entrypoints/launchers
   - pytest -v -s tests/entrypoints/common
+  - pytest -v -s tests/snapshot
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Unit"

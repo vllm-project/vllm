@@ -20,6 +20,12 @@ def engine_client(request: Request) -> EngineClient:
 @router.get("/health", response_class=Response)
 async def health(raw_request: Request) -> Response:
     """Health check."""
+    if (
+        controller := getattr(raw_request.app.state, "engine_snapshot_controller", None)
+    ) is not None and (
+        snapshot_response := await controller.check_health()
+    ) is not None:
+        return snapshot_response
     client = engine_client(raw_request)
     if client is None:
         # Render-only servers have no engine; they are always healthy.

@@ -9,7 +9,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
@@ -1380,6 +1380,7 @@ class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
+    ENGINE_CORE_IO_DETACH = b"ENGINE_CORE_IO_DETACH"
     addresses: EngineZmqAddresses
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
@@ -1394,6 +1395,7 @@ class EngineCoreProc(EngineCore):
         collect_stats: bool,
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
+        enable_engine_snapshot: bool = False,
         *,
         engine_index: int = 0,
     ):
@@ -1412,6 +1414,11 @@ class EngineCoreProc(EngineCore):
         self.engines_running = False
         self.shutdown_state = EngineShutdownState.RUNNING
         self.reject_new_requests = False
+        self._snapshot_io = None
+        if enable_engine_snapshot:
+            from vllm.v1.engine.snapshot_io import EngineSnapshotIO
+
+            self._snapshot_io = EngineSnapshotIO(self)
         # Restores suffix this id, which already has the DP rank.
         kv_transfer_config = vllm_config.kv_transfer_config
         self._startup_kv_engine_id = (
@@ -1479,37 +1486,9 @@ class EngineCoreProc(EngineCore):
             # and to overlap some serialization/deserialization with the
             # model forward pass.
             # Threads handle Socket <-> Queues and core_busy_loop uses Queue.
-            ready_event = threading.Event()
-            input_thread = threading.Thread(
-                target=self.process_input_sockets,
-                args=(
-                    addresses.inputs,
-                    addresses.coordinator_input,
-                    identity,
-                    ready_event,
-                ),
-                daemon=True,
-            )
-            input_thread.start()
-
-            self.output_thread = threading.Thread(
-                target=self.process_output_sockets,
-                args=(
-                    addresses.outputs,
-                    addresses.coordinator_output,
-                    self.engine_index,
-                ),
-                daemon=True,
-            )
-            self.output_thread.start()
-
-            # Don't complete handshake until DP coordinator ready message is
-            # received.
-            while not ready_event.wait(timeout=10):
-                if not input_thread.is_alive():
-                    raise RuntimeError("Input socket thread died during startup")
-                assert addresses.coordinator_input is not None
-                logger.info("Waiting for READY message from DP Coordinator...")
+            self._start_io_threads()
+            if self._snapshot_io is not None:
+                self._snapshot_io.start_control_thread()
 
             # Send initial scheduler stats so that the scheduler-state gauges
             # are exported before the first request.
@@ -1554,37 +1533,42 @@ class EngineCoreProc(EngineCore):
         server is not scaled out), OR the launcher process running the
         run_multi_api_server() function in serve.py.
         """
-        input_ctx = zmq.Context()
-        is_local = local_client and client_handshake_address is None
-        headless = not local_client
-        handshake = self._perform_handshake(
-            input_ctx,
-            handshake_address,
-            identity,
-            is_local,
-            headless,
-            vllm_config,
-            vllm_config.parallel_config,
-        )
-        if client_handshake_address is None:
-            # We only need to handshake with one party.
-            with handshake as addresses:
-                yield addresses
-        else:
-            # We need to handshake with rank 0 front-end and our colocated frontend.
-            assert local_client
-            local_handshake = self._perform_handshake(
-                input_ctx, client_handshake_address, identity, True, False, vllm_config
+        with zmq.Context() as input_ctx:
+            is_local = local_client and client_handshake_address is None
+            headless = not local_client
+            handshake = self._perform_handshake(
+                input_ctx,
+                handshake_address,
+                identity,
+                is_local,
+                headless,
+                vllm_config,
+                vllm_config.parallel_config,
             )
-            with handshake as addresses, local_handshake as client_addresses:
-                # 1. Obtain DP Coordinator zmq address and DP process group address
-                #    (addresses).
-                # 2. Add front-end input/output addresses from colocated front-end
-                #    (client_addresses).
-                addresses.inputs = client_addresses.inputs
-                addresses.outputs = client_addresses.outputs
-                addresses.kv_events = client_addresses.kv_events
-                yield addresses
+            if client_handshake_address is None:
+                # We only need to handshake with one party.
+                with handshake as addresses:
+                    yield addresses
+            else:
+                # We need to handshake with rank 0 front-end and our colocated frontend.
+                assert local_client
+                local_handshake = self._perform_handshake(
+                    input_ctx,
+                    client_handshake_address,
+                    identity,
+                    True,
+                    False,
+                    vllm_config,
+                )
+                with handshake as addresses, local_handshake as client_addresses:
+                    # 1. Obtain DP Coordinator zmq address and DP process group address
+                    #    (addresses).
+                    # 2. Add front-end input/output addresses from colocated front-end
+                    #    (client_addresses).
+                    addresses.inputs = client_addresses.inputs
+                    addresses.outputs = client_addresses.outputs
+                    addresses.kv_events = client_addresses.kv_events
+                    yield addresses
 
         # Update config which may have changed from the handshake
         vllm_config.__post_init__()
@@ -1705,6 +1689,11 @@ class EngineCoreProc(EngineCore):
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)
+
+        if kwargs.get("enable_engine_snapshot", False):
+            from vllm.v1.engine.snapshot_io import prepare_snapshot_engine_process
+
+            prepare_snapshot_engine_process()
 
         # Ensure we can serialize transformer config after spawning
         maybe_register_config_serialize_by_value()
@@ -2096,6 +2085,8 @@ class EngineCoreProc(EngineCore):
                 (client_idx, EngineCoreOutputs(utility_output=out))
             )
             self._invoke_utility_method(method_name, get_result, output, enqueue_output)
+            if self._snapshot_io is not None:
+                self._snapshot_io.begin_detach_if_pending()
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
             raise RuntimeError("Executor failed.")
         elif request_type == EngineCoreRequestType.FT_PAUSE:
@@ -2307,6 +2298,49 @@ class EngineCoreProc(EngineCore):
             kv_cache_groups=self._kv_cache_group_metadata(),
         )
 
+    def snapshot_detach_io(self, ticket: dict[str, Any]) -> None:
+        if self._snapshot_io is None:
+            raise RuntimeError("EngineCore snapshots are not enabled")
+        self._snapshot_io.detach(ticket)
+
+    def _start_io_threads(self) -> None:
+        identity = self.engine_index.to_bytes(length=2, byteorder="little")
+        with (
+            self._snapshot_io.attaching()
+            if self._snapshot_io is not None
+            else nullcontext()
+        ):
+            ready_event = threading.Event()
+            self.input_thread = threading.Thread(
+                target=self.process_input_sockets,
+                args=(
+                    self.addresses.inputs,
+                    self.addresses.coordinator_input,
+                    identity,
+                    ready_event,
+                ),
+                daemon=True,
+                name="engine-input",
+            )
+            self.output_thread = threading.Thread(
+                target=self.process_output_sockets,
+                args=(
+                    self.addresses.outputs,
+                    self.addresses.coordinator_output,
+                    self.engine_index,
+                ),
+                daemon=True,
+                name="engine-output",
+            )
+            self.input_thread.start()
+            self.output_thread.start()
+            while not ready_event.wait(timeout=10):
+                if not self.input_thread.is_alive():
+                    raise RuntimeError("Input socket thread died during startup")
+                if self.addresses.coordinator_input is None:
+                    raise RuntimeError("Input socket thread did not become ready")
+                logger.info("Waiting for READY message from DP Coordinator...")
+
     def process_input_sockets(
         self,
         input_addresses: list[str],
@@ -2321,11 +2355,17 @@ class EngineCoreProc(EngineCore):
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 
-        with ExitStack() as stack, zmq.Context() as ctx:
+        with zmq.Context() as ctx, ExitStack() as stack:
+            linger = 1000 if self._snapshot_io is not None else None
             input_sockets = [
                 stack.enter_context(
                     make_zmq_socket(
-                        ctx, input_address, zmq.DEALER, identity=identity, bind=False
+                        ctx,
+                        input_address,
+                        zmq.DEALER,
+                        identity=identity,
+                        bind=False,
+                        linger=linger,
                     )
                 )
                 for input_address in input_addresses
@@ -2352,8 +2392,13 @@ class EngineCoreProc(EngineCore):
                 assert coord_socket.recv() == b"READY"
                 poller.register(coord_socket, zmq.POLLIN)
 
-            ready_response = self._make_ready_response()
-            ready_payload = msgspec.msgpack.encode(ready_response)
+            ready_payload = (
+                self._snapshot_io.reattach_payload()
+                if self._snapshot_io is not None
+                else None
+            )
+            if ready_payload is None:
+                ready_payload = msgspec.msgpack.encode(self._make_ready_response())
             for input_socket in input_sockets:
                 # Send initial message to each input socket - this is required
                 # before the front-end ROUTER socket can send input messages
@@ -2363,8 +2408,23 @@ class EngineCoreProc(EngineCore):
 
             ready_event.set()
             del ready_event
-            while True:
-                for input_socket, _ in poller.poll():
+            io_stop = (
+                self._snapshot_io.io_stop if self._snapshot_io is not None else None
+            )
+            wake_fd = (
+                self._snapshot_io.wake_fd if self._snapshot_io is not None else None
+            )
+            if wake_fd is not None:
+                poller.register(wake_fd, zmq.POLLIN)
+            while io_stop is None or not io_stop.is_set():
+                events = poller.poll()
+                if io_stop is not None and io_stop.is_set():
+                    break
+                for input_socket, _ in events:
+                    if wake_fd is not None and input_socket == wake_fd:
+                        with suppress(OSError):
+                            os.read(wake_fd, 64)
+                        continue
                     # (RequestType, RequestData)
                     type_frame, *data_frames = input_socket.recv_multipart(copy=False)
                     # NOTE(yongji): ignore READY message sent by DP coordinator
@@ -2430,7 +2490,7 @@ class EngineCoreProc(EngineCore):
 
         # We must set linger to ensure the ENGINE_CORE_DEAD
         # message is sent prior to closing the socket.
-        with ExitStack() as stack, zmq.Context() as ctx:
+        with zmq.Context() as ctx, ExitStack() as stack:
             sockets = [
                 stack.enter_context(
                     make_zmq_socket(ctx, output_path, zmq.PUSH, linger=4000)
@@ -2453,6 +2513,8 @@ class EngineCoreProc(EngineCore):
                 if output == EngineCoreProc.ENGINE_CORE_DEAD:
                     for socket in sockets:
                         socket.send(output)
+                    break
+                if output == EngineCoreProc.ENGINE_CORE_IO_DETACH:
                     break
                 assert not isinstance(output, bytes)
                 client_index, outputs = output
