@@ -360,7 +360,7 @@ class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         return self.output.get_kv_connector_output()
 
-    def get_cudagraph_stats(self) -> CUDAGraphStat | None:
+    def get_cudagraph_stats(self) -> "CUDAGraphStat | None":
         if isinstance(self.output, AsyncModelRunnerOutput):
             return self.output.get_cudagraph_stats()
         return self.output.cudagraph_stats
