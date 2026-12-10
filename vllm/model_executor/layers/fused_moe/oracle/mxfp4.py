@@ -710,11 +710,19 @@ def _aiter_deferred_activation_key(
     return None
 
 
-def _humming_lacks_mxfp4_activations(activation_key: QuantKey | None) -> bool:
+def _humming_lacks_activation(
+    activation_key: QuantKey | None, activation_override_is_set: bool
+) -> bool:
+    """MXFP4 activations need SM100. Hopper's WGMMA kernels need FP32 input
+    scales, so they run only a checkpoint's MXFP8, as block FP8."""
+    if envs.VLLM_HUMMING_INPUT_QUANT_CONFIG:
+        return False
+    if activation_key == kMxfp4Dynamic:
+        return not current_platform.has_device_capability(100)
     return (
-        activation_key == kMxfp4Dynamic
-        and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
-        and not current_platform.has_device_capability(100)
+        activation_key == kMxfp8Dynamic
+        and activation_override_is_set
+        and current_platform.is_device_capability_family(90)
     )
 
 
@@ -724,9 +732,12 @@ def _resolve_humming_activation_key(
     activation_override_is_set: bool,
 ) -> QuantKey | None:
     """Resolve Humming's default activation format before weight conversion."""
-    if _humming_lacks_mxfp4_activations(activation_key):
+    if _humming_lacks_activation(activation_key, activation_override_is_set):
         if activation_override_is_set or envs.VLLM_STRICT_QUANT_SCHEME:
-            raise ValueError("Humming requires SM100 or newer for MXFP4 activations.")
+            raise ValueError(
+                f"moe_backend='humming' does not support activation={activation_key} "
+                f"on {current_platform.device_name}."
+            )
         _log_bf16_fallback(Mxfp4MoeBackend.HUMMING, kMxfp4Dynamic)
         return None
     if (
@@ -859,10 +870,11 @@ def _filter_by_activation(
     (`activation: null`) and rules out quantized-only backends; without a
     request the model's default AITER policy comes first (mixed BF16/MXFP8 for
     gpt-oss, MXFP8 otherwise)."""
+    override_is_set = _user_moe_activation_override_is_set()
     if (
         Mxfp4MoeBackend.HUMMING in backends
-        and _humming_lacks_mxfp4_activations(requested_activation_key)
-        and (envs.VLLM_STRICT_QUANT_SCHEME or _user_moe_activation_override_is_set())
+        and (envs.VLLM_STRICT_QUANT_SCHEME or override_is_set)
+        and _humming_lacks_activation(requested_activation_key, override_is_set)
     ):
         backends = [b for b in backends if b != Mxfp4MoeBackend.HUMMING]
     if (
@@ -873,7 +885,7 @@ def _filter_by_activation(
             # chooses between them.
             or all(b in backends for b in AITER_FLYDSL_MXFP4_BACKENDS)
         )
-        and not _user_moe_activation_override_is_set()
+        and not override_is_set
     ):
         from vllm._aiter_ops import rocm_aiter_ops
 
@@ -889,7 +901,7 @@ def _filter_by_activation(
             requested_activation_key == kMxfp4Dynamic
             and config.activation
             in (MoEActivation.SWIGLUOAI, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
-            and not _user_moe_activation_override_is_set()
+            and not override_is_set
         )
         matching = [
             b
