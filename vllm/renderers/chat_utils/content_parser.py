@@ -13,7 +13,6 @@ from typing_extensions import override
 
 from vllm import envs
 from vllm.config import ModelConfig
-from vllm.connections import MediaFetchDeadlineExceededError
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
 from vllm.multimodal.utils import get_load_audio_from_video
@@ -316,8 +315,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
             try:
                 audio = self._connector.fetch_audio(audio_url)
             except VLLMUnprocessableEntityError as exc:
-                if isinstance(exc.__cause__, MediaFetchDeadlineExceededError):
-                    exc.parameter = "video_url"
+                exc.parameter = "video_url"
                 raise
             audio_placeholder = self._tracker.add("audio", (audio, uuid))
             self._add_placeholder("audio", audio_placeholder)
@@ -539,6 +537,13 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
         )
         return video, uuid
 
+    async def _soundtrack_with_uuid_async(self, video_url: str, uuid: str | None):
+        try:
+            return await self._audio_with_uuid_async(video_url, uuid)
+        except VLLMUnprocessableEntityError as exc:
+            exc.parameter = "video_url"
+            raise
+
     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
         placeholder = self._tracker.add(
             "video", partial(self._video_with_uuid_async, video_url, uuid)
@@ -550,7 +555,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
             self._tracker.model_config, self._mm_processor_kwargs
         ):
             audio_placeholder = self._tracker.add(
-                "audio", partial(self._audio_with_uuid_async, video_url, uuid)
+                "audio", partial(self._soundtrack_with_uuid_async, video_url, uuid)
             )
             self._add_placeholder("audio", audio_placeholder)
 
