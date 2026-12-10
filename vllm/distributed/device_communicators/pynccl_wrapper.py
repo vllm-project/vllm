@@ -24,7 +24,11 @@
 
 import ctypes
 import functools
+import math
+import os
 import platform
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +56,77 @@ class ncclUniqueId(ctypes.Structure):
 
 
 NCCL_UNIQUE_ID_BYTES = ctypes.sizeof(ncclUniqueId)
+_NCCL_IN_PROGRESS = 7  # ncclInProgress, the same value in NCCL and RCCL
+# Yield briefly before backing off to a millisecond poll interval.
+_NCCL_POLL_SPIN_LIMIT = 100
+_NCCL_POLL_INTERVAL_S = 0.001
+_NCCL_NONBLOCKING_TIMEOUT_S = 30 * 60.0  # PyTorch's default
+
+
+@functools.cache
+def _nccl_nonblocking_timeout_s() -> float:
+    value = os.environ.get("TORCH_NCCL_NONBLOCKING_TIMEOUT")
+    if value is None:
+        return _NCCL_NONBLOCKING_TIMEOUT_S
+    try:
+        timeout = float(value)
+    except ValueError:
+        return _NCCL_NONBLOCKING_TIMEOUT_S
+    if not math.isfinite(timeout) or timeout <= 0:
+        return _NCCL_NONBLOCKING_TIMEOUT_S
+    return timeout
+
+
+def _wait_for_async_completion(
+    comm: ncclComm_t,
+    result: int,
+    get_async_error: Callable[[ncclComm_t], int],
+    *,
+    timeout_s: float | None = None,
+    operation: str = "NCCL operation",
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    if result != _NCCL_IN_PROGRESS:
+        return result
+    timeout_s = _nccl_nonblocking_timeout_s() if timeout_s is None else timeout_s
+    deadline = clock() + timeout_s
+    spins = 0
+    while result == _NCCL_IN_PROGRESS:
+        if clock() >= deadline:
+            raise RuntimeError(f"{operation} did not complete within {timeout_s:g}s")
+        result = get_async_error(comm)
+        if result == _NCCL_IN_PROGRESS:
+            sleep(0 if spins < _NCCL_POLL_SPIN_LIMIT else _NCCL_POLL_INTERVAL_S)
+            spins += 1
+    return result
+
+
+def _wait_for_init_completion(
+    comm: ncclComm_t,
+    result: int,
+    get_async_error: Callable[[ncclComm_t], int] | None,
+) -> int:
+    if comm.value is None:
+        if result == 0:
+            raise RuntimeError("NCCL communicator initialization returned no handle")
+        return result
+    if get_async_error is None:
+        if result == _NCCL_IN_PROGRESS:
+            raise RuntimeError(
+                "NCCL returned ncclInProgress, but this library does not export "
+                "ncclCommGetAsyncError"
+            )
+        return result
+    # RCCL's legacy init returns success while it continues in the background.
+    if result == 0:
+        result = get_async_error(comm)
+    return _wait_for_async_completion(
+        comm,
+        result,
+        get_async_error,
+        operation="NCCL communicator initialization",
+    )
 
 
 # Mirror of NCCL's versioned ncclCommProperties_t (nccl_device/core.h,
@@ -342,6 +417,13 @@ class NCCLLibrary:
         Function("ncclGroupStart", ncclResult_t, []),
         # ncclResult_t ncclGroupEnd();
         Function("ncclGroupEnd", ncclResult_t, []),
+        # ncclResult_t ncclCommGetAsyncError(ncclComm_t comm,
+        #                                    ncclResult_t* asyncError);
+        Function(
+            "ncclCommGetAsyncError",
+            ncclResult_t,
+            [ncclComm_t, ctypes.POINTER(ncclResult_t)],
+        ),
         # ncclResult_t ncclCommWindowRegister(
         #   ncclComm_t comm, void* buff, size_t size,
         #   ncclWindow_t* win, int winFlags);
@@ -429,6 +511,9 @@ class NCCLLibrary:
                     elif func.name == "ncclGetLastError":
                         # Only used to enrich error messages.
                         continue
+                    elif func.name == "ncclCommGetAsyncError":
+                        # Only needed for nonblocking NCCL; reject if actually used.
+                        continue
                     elif func.name in ("ncclCommSuspend", "ncclCommResume"):
                         # RCCL doesn't export these; NCCL >= 2.29.7 does, and
                         # vLLM's CUDA path already requires that version.
@@ -455,9 +540,9 @@ class NCCLLibrary:
         message = self._funcs["ncclGetLastError"](None)
         return message.decode("utf-8", errors="replace") if message else None
 
-    def NCCL_CHECK(self, result: ncclResult_t) -> None:
+    def NCCL_CHECK(self, result: int) -> None:
         if result != 0:
-            error_str = self.ncclGetErrorString(result)
+            error_str = self.ncclGetErrorString(ncclResult_t(result))
             last_error = self.ncclGetLastError()
             if last_error:
                 error_str += f"\nLast error:\n{last_error}"
@@ -495,12 +580,21 @@ class NCCLLibrary:
         self, world_size: int, unique_id: ncclUniqueId, rank: int
     ) -> ncclComm_t:
         comm = ncclComm_t()
-        self.NCCL_CHECK(
-            self._funcs["ncclCommInitRank"](
-                ctypes.byref(comm), world_size, unique_id, rank
-            )
+        result = self._funcs["ncclCommInitRank"](
+            ctypes.byref(comm), world_size, unique_id, rank
         )
+        get_async_error = (
+            self.ncclCommGetAsyncError
+            if self.has_symbol("ncclCommGetAsyncError")
+            else None
+        )
+        self.NCCL_CHECK(_wait_for_init_completion(comm, result, get_async_error))
         return comm
+
+    def _nccl_check(self, comm: ncclComm_t, result: int) -> None:
+        self.NCCL_CHECK(
+            _wait_for_async_completion(comm, result, self.ncclCommGetAsyncError)
+        )
 
     def ncclAllReduce(
         self,
@@ -517,10 +611,11 @@ class NCCLLibrary:
         # both are aliases of `ctypes.c_int`
         # when we pass int to a function, it will be converted to `ctypes.c_int`
         # by ctypes automatically
-        self.NCCL_CHECK(
+        self._nccl_check(
+            comm,
             self._funcs["ncclAllReduce"](
                 sendbuff, recvbuff, count, datatype, op, comm, stream
-            )
+            ),
         )
 
     def ncclReduce(
@@ -539,10 +634,11 @@ class NCCLLibrary:
         # both are aliases of `ctypes.c_int`
         # when we pass int to a function, it will be converted to `ctypes.c_int`
         # by ctypes automatically
-        self.NCCL_CHECK(
+        self._nccl_check(
+            comm,
             self._funcs["ncclReduce"](
                 sendbuff, recvbuff, count, datatype, op, root, comm, stream
-            )
+            ),
         )
 
     def ncclReduceScatter(
@@ -560,10 +656,11 @@ class NCCLLibrary:
         # both are aliases of `ctypes.c_int`
         # when we pass int to a function, it will be converted to `ctypes.c_int`
         # by ctypes automatically
-        self.NCCL_CHECK(
+        self._nccl_check(
+            comm,
             self._funcs["ncclReduceScatter"](
                 sendbuff, recvbuff, count, datatype, op, comm, stream
-            )
+            ),
         )
 
     def ncclAllGather(
@@ -579,10 +676,11 @@ class NCCLLibrary:
         # which is an aliases of `ctypes.c_int`
         # when we pass int to a function, it will be converted to `ctypes.c_int`
         # by ctypes automatically
-        self.NCCL_CHECK(
+        self._nccl_check(
+            comm,
             self._funcs["ncclAllGather"](
                 sendbuff, recvbuff, count, datatype, comm, stream
-            )
+            ),
         )
 
     def ncclSend(
@@ -594,8 +692,9 @@ class NCCLLibrary:
         comm: ncclComm_t,
         stream: cudaStream_t,
     ) -> None:
-        self.NCCL_CHECK(
-            self._funcs["ncclSend"](sendbuff, count, datatype, dest, comm, stream)
+        self._nccl_check(
+            comm,
+            self._funcs["ncclSend"](sendbuff, count, datatype, dest, comm, stream),
         )
 
     def ncclRecv(
@@ -607,8 +706,9 @@ class NCCLLibrary:
         comm: ncclComm_t,
         stream: cudaStream_t,
     ) -> None:
-        self.NCCL_CHECK(
-            self._funcs["ncclRecv"](recvbuff, count, datatype, src, comm, stream)
+        self._nccl_check(
+            comm,
+            self._funcs["ncclRecv"](recvbuff, count, datatype, src, comm, stream),
         )
 
     def ncclBroadcast(
@@ -621,43 +721,64 @@ class NCCLLibrary:
         comm: ncclComm_t,
         stream: cudaStream_t,
     ) -> None:
-        self.NCCL_CHECK(
+        self._nccl_check(
+            comm,
             self._funcs["ncclBroadcast"](
                 sendbuff, recvbuff, count, datatype, root, comm, stream
-            )
+            ),
         )
 
     def ncclCommDestroy(self, comm: ncclComm_t) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommDestroy"](comm))
+        self._nccl_check(comm, self._funcs["ncclCommDestroy"](comm))
 
     def ncclCommAbort(self, comm: ncclComm_t) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommAbort"](comm))
+        self._nccl_check(comm, self._funcs["ncclCommAbort"](comm))
 
     def ncclCommSuspend(self, comm: ncclComm_t, flags: int) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommSuspend"](comm, flags))
+        self._nccl_check(comm, self._funcs["ncclCommSuspend"](comm, flags))
 
     def ncclCommResume(self, comm: ncclComm_t) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommResume"](comm))
+        self._nccl_check(comm, self._funcs["ncclCommResume"](comm))
 
     def ncclGroupStart(self) -> None:
         self.NCCL_CHECK(self._funcs["ncclGroupStart"]())
 
-    def ncclGroupEnd(self) -> None:
-        self.NCCL_CHECK(self._funcs["ncclGroupEnd"]())
+    def ncclCommGetAsyncError(self, comm: ncclComm_t) -> int:
+        if not self.has_symbol("ncclCommGetAsyncError"):
+            raise RuntimeError(
+                "NCCL returned ncclInProgress, but this library does not export "
+                "ncclCommGetAsyncError"
+            )
+        error = ncclResult_t()
+        self.NCCL_CHECK(self._funcs["ncclCommGetAsyncError"](comm, ctypes.byref(error)))
+        return error.value
+
+    def ncclGroupEnd(self, comm: ncclComm_t | None = None) -> None:
+        # A nonblocking group's work starts here, so it can report ncclInProgress.
+        result = self._funcs["ncclGroupEnd"]()
+        if result == _NCCL_IN_PROGRESS:
+            if comm is None:
+                raise RuntimeError(
+                    "NCCL returned ncclInProgress from ncclGroupEnd without "
+                    "a communicator to poll"
+                )
+            result = _wait_for_async_completion(
+                comm, result, self.ncclCommGetAsyncError
+            )
+        self.NCCL_CHECK(result)
 
     def ncclCommWindowRegister(
         self, comm: ncclComm_t, buff: buffer_type, size: int, win_flags: int
     ) -> ncclWindow_t:
         window = ncclWindow_t()
-        self.NCCL_CHECK(
-            self._funcs["ncclCommWindowRegister"](
-                comm, buff, size, ctypes.byref(window), win_flags
-            )
+        result = self._funcs["ncclCommWindowRegister"](
+            comm, buff, size, ctypes.byref(window), win_flags
         )
+        self._nccl_check(comm, result)
         return window
 
     def ncclCommWindowDeregister(self, comm: ncclComm_t, window: ncclWindow_t) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
+        self._nccl_check(comm, self._funcs["ncclCommWindowDeregister"](comm, window))
 
 
 __all__ = [
