@@ -175,6 +175,35 @@ def test_attention_sink_deepseek_hy_loading_uses_parameter_loader(
         assert torch.isneginf(sink[4:]).all()
 
 
+@pytest.mark.parametrize(
+    "module_name,class_name",
+    [
+        ("vllm.model_executor.models.deepseek_v2", "DeepseekV2Model"),
+        ("vllm.model_executor.models.glm4_moe_lite", "Glm4MoeLiteModel"),
+        ("vllm.models.deepseek_v32.amd.model", "DeepseekV32Model"),
+    ],
+)
+def test_deepseek_loading_skips_other_ep_ranks_experts(module_name, class_name):
+    """Experts another EP rank owns are not reported as loaded."""
+    cls = getattr(import_module(module_name), class_name)
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(n_routed_experts=2, n_shared_experts=0)
+    model.use_mha = False
+    model.fused_shared_expert_layers = set()
+    model.num_redundant_experts = 0
+    experts = torch.nn.Module()
+    w13 = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+    w13.weight_loader = lambda *args, expert_id, **kwargs: expert_id == 0
+    experts.register_parameter("w13_weight", w13)
+    model.mlp = torch.nn.Module()
+    model.mlp.experts = torch.nn.Module()
+    model.mlp.experts.routed_experts = experts
+    weights = [(f"mlp.experts.{e}.gate_proj.weight", torch.ones(1)) for e in (0, 1)]
+
+    assert model.load_weights(weights) == {"mlp.experts.routed_experts.w13_weight"}
+
+
 def _gpt_oss_container(monkeypatch, quant_method=None):
     """A minimal GptOssModel whose loading paths can be driven directly."""
     from vllm.model_executor.models import gpt_oss
