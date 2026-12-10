@@ -792,6 +792,32 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert rows == [0, 0, 0, 1]
 
 
+_LOADED = object()
+
+
+def _cp_builder(monkeypatch, props, heads, cp_kernel=_LOADED):
+    """A builder on a faked device whose FlashInfer CP kernels are `cp_kernel`
+    (None: failed to load)."""
+    pytest.importorskip("flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper")
+    gdn_prefill = pytest.importorskip("flashinfer.gdn_prefill")
+    from vllm.v1.attention.backends import gdn_attn
+
+    monkeypatch.setattr(
+        gdn_attn.current_platform,
+        "num_compute_units",
+        lambda device_id=None: props.multi_processor_count,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    for arch in ("sm90", "sm100", "sm120"):
+        monkeypatch.setattr(gdn_prefill, f"cp_delta_rule_dsl_{arch}", cp_kernel)
+    builder = object.__new__(GDNAttentionMetadataBuilder)
+    builder.device = torch.device("cuda", 0)
+    builder._flashinfer_heads_per_rank = heads
+    builder._flashinfer_auto_cp_cache = {}
+    return builder
+
+
 _B300 = SimpleNamespace(
     major=10, minor=3, multi_processor_count=148, name="NVIDIA B300 SXM6 AC"
 )
@@ -821,23 +847,19 @@ _RTX_5090 = SimpleNamespace(
 def test_builder_drops_slots_only_where_cp_runs(
     monkeypatch, props, tokens, prefills, rows, heads, takes_cp
 ):
-    pytest.importorskip("flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper")
-    from vllm.v1.attention.backends import gdn_attn
-
-    monkeypatch.setattr(
-        gdn_attn.current_platform,
-        "num_compute_units",
-        lambda device_id=None: props.multi_processor_count,
-    )
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
-    builder = object.__new__(GDNAttentionMetadataBuilder)
-    builder.device = torch.device("cuda", 0)
-    builder._flashinfer_heads_per_rank = heads
-    builder._flashinfer_auto_cp_cache = {}
+    builder = _cp_builder(monkeypatch, props, heads)
 
     assert builder._flashinfer_takes_cp(tokens, prefills, rows) is takes_cp
     builder._flashinfer_heads_per_rank = 0  # unknown head count keeps slots
     assert not builder._flashinfer_takes_cp(tokens, prefills, rows)
+
+
+def test_builder_keeps_slots_when_cp_kernel_is_unavailable(monkeypatch):
+    """FlashInfer's heuristic picks CP here, but without the arch's CP kernel
+    it falls back to the non-CP route, which needs the slots."""
+    builder = _cp_builder(monkeypatch, _RTX_5090, 16, cp_kernel=None)
+    assert not builder._flashinfer_takes_cp(8192, 1, 1)
+    assert builder._flashinfer_auto_cp_cache == {1: False}
 
 
 def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():

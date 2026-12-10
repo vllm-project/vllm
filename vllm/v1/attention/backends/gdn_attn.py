@@ -105,8 +105,8 @@ def flashinfer_gdn_prefill_takes_cp(
     num_heads: int,
     device: torch.device,
 ) -> bool:
-    """Whether the GDN layer runs FlashInfer's CP prefill route for a batch
-    without checkpoint slots.
+    """Whether the GDN layer allows FlashInfer to try its CP prefill route for
+    a batch without checkpoint slots.
 
     It pays off only for a few long sequences: FlashInfer takes it with fewer
     (sequence, head) tiles than SMs on every GPU. The metadata builder drops
@@ -120,19 +120,34 @@ def flashinfer_gdn_prefill_takes_cp(
 
 def flashinfer_gdn_auto_takes_cp(num_rows: int, num_heads: int, device) -> bool:
     """Whether FlashInfer's `use_cp="auto"` picks CP for `num_rows` prefill rows
-    (zero-length rows included, as in `cu_seqlens`) of `num_heads` heads.
+    (zero-length rows included, as in `cu_seqlens`) of `num_heads` heads, and
+    can dispatch it.
 
     Its threshold is per device, e.g. `4 * work < SMs` on SM100/103 and
-    `3 * work < SMs` on GDDR cards. On any error, e.g. if this private
-    FlashInfer helper moves, CP is assumed off, which keeps slots (#69401).
+    `3 * work < SMs` on GDDR cards. Where the arch's CP kernel failed to load,
+    FlashInfer falls back to the non-CP route, so this is False there. On any
+    error, e.g. if these private FlashInfer names move, CP is assumed off,
+    which keeps slots (#69401).
     """
     try:
+        from flashinfer import gdn_prefill
         from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
             should_use_cp_host,
         )
 
         props = torch.cuda.get_device_properties(device)
-        return props.major in (9, 10, 12) and bool(
+        cp_kernel = {
+            9: "cp_delta_rule_dsl_sm90",
+            10: "cp_delta_rule_dsl_sm100",
+            12: "cp_delta_rule_dsl_sm120",
+        }.get(props.major)
+        if cp_kernel is None or getattr(gdn_prefill, cp_kernel) is None:
+            return False
+        # FlashInfer's SM100 CP DSL kernel needs CUDA 13.
+        cuda = tuple(int(x) for x in (torch.version.cuda or "0.0").split(".")[:2])
+        if props.major == 10 and cuda < (13, 0):
+            return False
+        return bool(
             should_use_cp_host(
                 num_rows * num_heads,
                 props.multi_processor_count,
