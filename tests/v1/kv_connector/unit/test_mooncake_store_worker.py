@@ -10,7 +10,7 @@ import queue
 import sys
 import threading
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -6710,7 +6710,7 @@ def _blocked_sdk(
     run: Callable[[], object],
     *,
     keys: list[str] | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     entered, release = threading.Event(), threading.Event()
     sdk_call = getattr(store, method)
 

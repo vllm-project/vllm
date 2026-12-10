@@ -45,6 +45,11 @@ from vllm.v1.engine.core import (
 )
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
+from vllm.v1.fault_tolerance.engine_core_sentinel import (
+    EngineCoreSentinel,
+    FaultTolerancePause,
+)
+from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -814,6 +819,42 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
         call(states, all_idle=False),
         call(states, all_idle=True),
     ]
+
+
+@pytest.mark.parametrize(
+    "generation_paused", [False, True], ids=["ft", "generation+ft"]
+)
+def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
+    core, _ = _cadenced_dp_engine_core(
+        monkeypatch, [(False, generation_paused), (False, False)], 1
+    )
+    core.engine_index = 0
+    core.output_queue = MagicMock()
+    core.model_executor = MagicMock(failure_callback=None, is_failed=False)
+    core.scheduler = MagicMock()
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.enable_fault_tolerance = True
+    config = core.vllm_config.parallel_config
+    config.data_parallel_size = 2
+    sentinel = core.ft_sentinel = EngineCoreSentinel(core, config)
+    monkeypatch.setattr(sentinel, "_prepare_round", MagicMock())
+    monkeypatch.setattr(sentinel, "_recover_and_vote", MagicMock())
+    monkeypatch.setattr(ParallelConfig, "has_unfinished_dp", lambda *_: False)
+
+    if generation_paused:
+        core._pause_complete()
+    core.engines_running = core._has_global_unfinished_reqs(False)
+    sentinel.on_fault(FaultTolerancePause())
+    core.model_executor.collective_rpc.assert_not_called()
+    sentinel.scale_down(FaultToleranceRequest("scale_down", {"removed_dp_ranks": [1]}))
+
+    if generation_paused:
+        # Resume as soon as recovery completes, before the next engine step.
+        core.resume_scheduler()
+    assert not core.ignore_start_dp_wave
+    assert core.engines_running
+    assert core._has_global_unfinished_reqs(False)
 
 
 @pytest.mark.parametrize(

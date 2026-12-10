@@ -15,7 +15,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -3602,6 +3602,119 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     assert out is not None and out.evicted_keys == to_keys([4])
 
 
+def _make_hint_tiering(num_chunks: int):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks, mmap_region=_mock_mmap_region(num_chunks)
+    )
+    lock = threading.Lock()
+    sec = MetricsSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), lock),
+        tier_type="test_metrics",
+    )
+    return TieringOffloadingManager(
+        lock=lock, primary_tier=primary, secondary_tiers=[sec]
+    ), sec
+
+
+def _invalidate_request_ctx(req_id: str) -> ReqContext:
+    from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+    action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+    return ReqContext(req_id, kv_hints=KvHintsEnvelope("0.1", req_id, [action]))
+
+
+def test_tiering_request_invalidate_keeps_promoted_keys():
+    mgr, sec = _make_hint_tiering(2)
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    k1, k2 = to_keys([1, 2])
+    sec.lookup_result = LookupResult.HIT
+    req = _invalidate_request_ctx("r1")
+    req.set_offload_key_position(k1, 16)
+    req.set_offload_key_position(k2, 32)
+    mgr.on_new_request(req)
+    assert mgr.lookup(k1, req) is LookupResult.HIT_PENDING
+    mgr.on_schedule_end(step)
+    job = sec.submitted_loads.pop()
+    assert job.materialize()
+    sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
+    mgr.on_schedule_end(step)
+    assert mgr.lookup(k1, req) is LookupResult.HIT
+    mgr.prepare_load([k1], req)
+    mgr.complete_load([k1], req)
+    # The request also stores k2 from the GPU, which it drops on finish.
+    out = mgr.prepare_store([k2], req, trigger=trigger)
+    assert out is not None and out.keys_to_store == [k2]
+    mgr.complete_store([k2], req, trigger=trigger)
+    mgr.on_request_finished(req)
+
+    other = ReqContext("r2")
+    mgr.on_new_request(other)
+    assert mgr.lookup(k1, other) is LookupResult.HIT
+    assert mgr.primary_tier.lookup(k2, other) is LookupResult.MISS
+
+
+def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
+    mgr, sec = _make_hint_tiering(2)
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    (k1,) = to_keys([1])
+    req = _invalidate_request_ctx("r1")
+    req.set_offload_key_position(k1, 16)
+    mgr.on_new_request(req)
+    out = mgr.prepare_store([k1], req, trigger=trigger)
+    assert out is not None and out.keys_to_store == [k1]
+    # The request finishes while k1 is still being written.
+    mgr.on_request_finished(req)
+
+    sec.lookup_result = LookupResult.HIT
+    other = ReqContext("r2")
+    mgr.on_new_request(other)
+    assert mgr.lookup(k1, other) is LookupResult.MISS
+    mgr.on_schedule_end(step)
+    assert sec.submitted_loads == []
+
+    mgr.complete_store([k1], req, trigger=trigger)
+    assert sec.submitted_stores == []
+
+
+def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
+    mgr, sec = _make_hint_tiering(2)
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    (k1,) = to_keys([1])
+    writer = _invalidate_request_ctx("r1")
+    writer.set_offload_key_position(k1, 16)
+    mgr.on_new_request(writer)
+    out = mgr.prepare_store([k1], writer, trigger=trigger)
+    assert out is not None and out.keys_to_store == [k1]
+    mgr.complete_store([k1], writer, trigger=trigger)
+    sec.finished_jobs.extend(
+        JobResult(job_id=j.job_id, success=True) for j in sec.submitted_stores
+    )
+    sec.submitted_stores.clear()
+    mgr.on_schedule_end(step)
+
+    reader = ReqContext("r2")
+    mgr.on_new_request(reader)
+    assert mgr.lookup(k1, reader) is LookupResult.HIT
+    assert mgr.commit_hits([k1], reader) is not None
+    # Only the reader's commit pin holds k1 when the writer drops it.
+    mgr.on_request_finished(writer)
+    assert mgr.primary_tier.is_invalidated(k1)
+
+    mgr.prepare_load([k1], reader)
+    mgr.complete_load([k1], reader)
+    assert not mgr.primary_tier.is_invalidated(k1)
+
+
 # ---------------------------------------------------------------------------
 # FS-tier integration tests
 # ---------------------------------------------------------------------------
@@ -3742,7 +3855,7 @@ class TestTieringOffloadingManagerWithFsTier:
     @contextmanager
     def _gate_fs_load_materialization(
         fs_tier, monkeypatch
-    ) -> Iterator[tuple[threading.Event, threading.Event]]:
+    ) -> Generator[tuple[threading.Event, threading.Event]]:
         """Hold back every task of the fs tier's next load job: each task
         waits on the gate before running, so the job is in flight
         (wait_idle() blocks on it) while load_task has not reached

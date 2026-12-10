@@ -494,6 +494,7 @@ def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
     [
         "flashinfer_mla_sparse.FlashInferMLASparseTRTLLMBackend",
         "flashinfer_mla_sparse_sm90.FlashInferMLASparseSM90Backend",
+        "flashinfer_mla_sparse.FlashInferMLASparseSM120Backend",
     ],
 )
 @pytest.mark.parametrize("num_speculative_tokens", [0, 7])

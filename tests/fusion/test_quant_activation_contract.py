@@ -12,6 +12,31 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_MXFP8_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
 )
+from vllm.model_executor.kernels.linear.fp8.aiter import (
+    AiterHipbMMPerTokenFp8LinearKernel,
+    AiterPerTokenFp8LinearKernel,
+    AiterPreshuffledPerTokenFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.base import (
+    Fp8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.fp8.block_base import (
+    Fp8BlockLinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.cutlass import (
+    CutlassFp8BlockLinearKernel,
+    CutlassFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.flashinfer import (
+    FlashInferFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.pytorch import (
+    PerTensorTorchFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.int8.base import (
+    Int8LinearKernel,
+    Int8LinearLayerConfig,
+)
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
@@ -37,29 +62,6 @@ from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferTrtllmNvFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.nvfp4.pytorch import TorchNvFp4LinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import (
-    AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
-    AiterPerTokenFp8ScaledMMLinearKernel,
-    AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
-    Fp8BlockScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.cutlass import (
-    CutlassFp8BlockScaledMMKernel,
-    CutlassFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-    FlashInferFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
-    PerTensorTorchFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
-    Int8ScaledMMLinearKernel,
-    Int8ScaledMMLinearLayerConfig,
-)
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     as_quantized_activation,
@@ -76,15 +78,15 @@ from vllm.platforms import current_platform
 
 # The only backends that consume a pre-quantized activation.
 SUPPORTING = {
-    CutlassFP8ScaledMMLinearKernel,
-    CutlassFp8BlockScaledMMKernel,
-    FlashInferFP8ScaledMMLinearKernel,
+    CutlassFp8LinearKernel,
+    CutlassFp8BlockLinearKernel,
+    FlashInferFp8LinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
-    PerTensorTorchFP8ScaledMMLinearKernel,
-    AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
-    AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
-    AiterPerTokenFp8ScaledMMLinearKernel,
+    PerTensorTorchFp8LinearKernel,
+    AiterHipbMMPerTokenFp8LinearKernel,
+    AiterPreshuffledPerTokenFp8LinearKernel,
+    AiterPerTokenFp8LinearKernel,
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
     RocmDotScaledMxfp8LinearKernel,
@@ -120,12 +122,12 @@ def _probe(cls: type):
     obj = cls.__new__(cls)  # type: ignore[call-overload]
     if issubclass(cls, NvFp4LinearKernel):
         obj.config = NvFp4LinearLayerConfig()
-    elif issubclass(cls, Int8ScaledMMLinearKernel):
-        obj.config = Int8ScaledMMLinearLayerConfig(
+    elif issubclass(cls, Int8LinearKernel):
+        obj.config = Int8LinearLayerConfig(
             is_static_input_scheme=True, is_channelwise=False, input_symmetric=True
         )
-    elif issubclass(cls, Fp8BlockScaledMMLinearKernel):
-        obj.config = FP8ScaledMMLinearLayerConfig(
+    elif issubclass(cls, Fp8BlockLinearKernel):
+        obj.config = Fp8LinearLayerConfig(
             weight_quant_key=kFp8Static128BlockSym,
             activation_quant_key=kFp8Dynamic128Sym,
             weight_shape=(128, 128),
@@ -133,7 +135,7 @@ def _probe(cls: type):
             out_dtype=torch.bfloat16,
         )
     else:
-        obj.config = FP8ScaledMMLinearLayerConfig(
+        obj.config = Fp8LinearLayerConfig(
             weight_quant_key=kFp8StaticTensorSym,
             activation_quant_key=kFp8StaticTensorSym,
             weight_shape=(16, 16),

@@ -543,6 +543,7 @@ class OffloadingConnectorScheduler:
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
         del self._req_status[req_id]
+        self._events_tracker.on_request_removed(req_id)
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
 
@@ -918,11 +919,15 @@ class OffloadingConnectorScheduler:
                 pending |= key in (self._chunks_being_loaded or ())
                 if group_state.lookup_hit_end_chunk_idx <= bridge_chunk_idx:
                     unconfirmed_bridge_keys.append((group_config, key))
-            for _, key in unconfirmed_bridge_keys:
+            for group_config, key in unconfirmed_bridge_keys:
                 result = self.manager.lookup(key, req_status.req_context)
                 if result is LookupResult.MISS:
                     max_boundary = bridge_boundary - tokens_per_hash
                     break
+                if result in (LookupResult.HIT, LookupResult.HIT_PENDING):
+                    self._events_tracker.record_lookup(
+                        req_status.req, group_config, bridge_chunk_idx, key
+                    )
                 pending |= result is not LookupResult.HIT
         bridge_pending = pending
         # A tail of this request may lie below a sibling's longer full-attention
@@ -936,12 +941,6 @@ class OffloadingConnectorScheduler:
                 req_status, boundary, loads_bridge and bridge_pending
             )
             if hit:
-                # The complete-chunk lookup recorded the confirmed bridge keys.
-                if loads_bridge:
-                    for group_config, key in unconfirmed_bridge_keys:
-                        self._events_tracker.record_lookup(
-                            req_status.req, group_config, bridge_chunk_idx, key
-                        )
                 req_status.partial_tail_boundary = boundary
                 return boundary - local_tokens
             pending |= boundary_pending
@@ -967,7 +966,6 @@ class OffloadingConnectorScheduler:
         req = req_status.req
         req_context = req_status.req_context
         pending = bridge_pending
-        boundary_keys: list[tuple[GroupOffloadConfig, OffloadKey]] = []
         for group_config in self.config.kv_group_configs:
             key = req_status.register_boundary_key(group_config.group_idx, boundary)
             # The offload manager can report HIT as soon as the source chunk
@@ -977,13 +975,14 @@ class OffloadingConnectorScheduler:
             result = self.manager.lookup(key, req_context)
             if result is LookupResult.MISS:
                 return False, False
+            if result in (LookupResult.HIT, LookupResult.HIT_PENDING):
+                self._events_tracker.record_partial_lookup(
+                    req, group_config, boundary, key
+                )
             pending |= result is not LookupResult.HIT
-            boundary_keys.append((group_config, key))
 
         if pending:
             return False, True
-        for group_config, key in boundary_keys:
-            self._events_tracker.record_partial_lookup(req, group_config, boundary, key)
         return True, False
 
     def _maybe_register_shared_prefix_junction(
@@ -1027,9 +1026,7 @@ class OffloadingConnectorScheduler:
         except Exception:
             del self._req_status[request.request_id]
             raise
-        self._events_tracker.on_new_request(
-            req_context, request, self.config.kv_group_configs
-        )
+        self._events_tracker.on_new_request(request, self.config.kv_group_configs)
 
     def get_num_new_matched_tokens(
         self,
@@ -1970,9 +1967,13 @@ class OffloadingConnectorScheduler:
         if self._manager_results.events_stale:
             self._poll_manager_results()
         manager_events = self._manager_results.take_events()
+        # Pending work can still emit events for requests already removed.
+        can_prune_retired = not self._manager_results.pending
         # Still a generator, so callers testing the result for truthiness keep
         # seeing a non-empty object the way they do today.
         yield from self._events_tracker.take_events(manager_events)
+        if can_prune_retired:
+            self._events_tracker.prune_retired_requests()
 
     def bind_core_block_ids(
         self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]]

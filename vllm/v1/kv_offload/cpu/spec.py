@@ -118,8 +118,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
             ),
             CPUOffloadingMetrics.CPU_CHUNK_LIFETIME: OffloadingHistogramMetadata(
-                documentation="Seconds from CPU chunk readiness to capacity eviction.",
+                documentation=(
+                    "Seconds from CPU chunk readiness to its removal, by whether "
+                    "a capacity eviction or a cpu.invalidate hint removed it."
+                ),
                 buckets=_CHUNK_AGE_BUCKETS,
+                labelnames=("reason",),
             ),
             CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
                 documentation=(

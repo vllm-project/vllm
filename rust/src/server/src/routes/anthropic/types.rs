@@ -222,7 +222,7 @@ pub(super) struct ToolChoice {
     #[serde(flatten)]
     pub(super) kind: ToolChoiceKind,
     #[serde(default)]
-    pub(super) disable_parallel_tool_use: bool,
+    pub(super) disable_parallel_tool_use: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

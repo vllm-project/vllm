@@ -75,11 +75,12 @@ def _reference_penalties(
         logits[token_id] -= frequency * count + presence
 
 
-def test_cpu_penalties_match_reference() -> None:
+@pytest.mark.parametrize("repetition", [1.7, 1.0])
+def test_cpu_penalties_match_reference(repetition: float) -> None:
     req_states, req_idx = _make_req_states()
     state = CPUPenalties(None, LogitsProcRequestState.from_request_state(req_states))
     params = SamplingParams(
-        repetition_penalty=1.7,
+        repetition_penalty=repetition,
         frequency_penalty=0.4,
         presence_penalty=-0.25,
     )
@@ -104,9 +105,10 @@ def test_cpu_penalties_match_reference() -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("repetitions", [(1.5, 1.2), (1.0, 1.2), (1.0, 1.0)])
 @pytest.mark.parametrize("placeholder_request", ["first", "second"])
 def test_cpu_penalties_keep_request_rows_independent(
-    placeholder_request: str,
+    placeholder_request: str, repetitions: tuple[float, float]
 ) -> None:
     req_states = CPURequestState(
         max_num_reqs=4,
@@ -134,12 +136,12 @@ def test_cpu_penalties_keep_request_rows_independent(
     second_idx = req_states.req_id_to_index["second"]
     state = CPUPenalties(None, LogitsProcRequestState.from_request_state(req_states))
     first_params = SamplingParams(
-        repetition_penalty=1.5,
+        repetition_penalty=repetitions[0],
         frequency_penalty=0.25,
         presence_penalty=0.1,
     )
     second_params = SamplingParams(
-        repetition_penalty=1.2,
+        repetition_penalty=repetitions[1],
         frequency_penalty=-0.5,
         presence_penalty=0.3,
     )

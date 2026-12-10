@@ -97,7 +97,9 @@ class SdsaFixture:
     """One SDSA layer set up as a worker does, with `history`: 3 requests' keys and
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
-    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True) -> None:
+    def __init__(
+        self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True, prefix="test.sdsa"
+    ) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
         tokens = config.scheduler_config.max_num_batched_tokens
@@ -110,7 +112,7 @@ class SdsaFixture:
                 sdsa_config=sdsa_config,
                 buffers=sdsa.allocate_sdsa_buffers(config, sdsa_config.top_k),
                 cache_config=config.cache_config,
-                prefix="test.sdsa",
+                prefix=prefix,
             )
             self.table = torch.randperm(pages, dtype=torch.int32).view(3, -1)
             position = torch.arange(length)
@@ -291,13 +293,13 @@ class SdsaFixture:
             columns = torch.arange(plan.unions.shape[1], device="cuda")
             chosen = columns < layer.valid_counts[batch, None]
             if plan.core == "union":
-                bits = layer.mask[query][:, columns // 32] >> columns % 32
+                bits = plan.mask[query][:, columns // 32] >> columns % 32
                 chosen &= (bits & 1) > 0
             slots = plan.unions[batch].long().clamp(min=0)
             positions = self.position_of_slot[slots].masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             selected[decodes + query] = positions.masked_fill(positions == 2**40, -1)
-        for buffer in (layer.topk_indices, layer.valid_counts, layer.mask):
+        for buffer in (layer.topk_indices, layer.valid_counts, self.builders[0].mask):
             buffer.fill_(-0x5A5A5A5B)
         return selected
 
@@ -324,6 +326,29 @@ def test_sdsa_matches_reference(
     monkeypatch.setattr(gsd, "_sync_check_enabled", True)
     gsd._install_copy_checkers()
     fixture.run([spec])
+
+
+@torch.inference_mode()
+def test_mtp_head_attends_with_its_own_union_masks(workspace_init) -> None:
+    """An MTP head takes the main model's prefill plan. With the union core,
+    it must attend with the mask rows of its own selections, not those of the
+    main model's layer that ran before it."""
+    config = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="union")
+    spec = SHAPES[2]  # prefill_over_cached_keys: each row selects 512 of its keys
+    # 32 heads: groups of 4 rows, whose mask rows differ between the layers.
+    worker = worker_config(32, 16384, spec.compute_num_tokens())
+    main = SdsaFixture(worker, config, lock=False)
+    head = SdsaFixture(worker, config, prefix="test.mtp")
+    inputs = main.step(spec)
+    with set_forward_context(main.metadata, worker, slot_mapping=main.slot_mapping):
+        main.layer(*inputs)
+    inputs = head.step(spec)  # another indexer query, so other selections
+    head.metadata = {
+        name: main.metadata[main_name]
+        for name, main_name in zip(head.names, main.names)
+    }
+    with set_forward_context(head.metadata, worker, slot_mapping=head.slot_mapping):
+        head.check(inputs, head.layer(*inputs))
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
@@ -658,7 +683,7 @@ def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
     ):
         layer(*inputs)
     logical = layer.topk_indices[: sum(query_lens)].clone()
-    buffers = (layer.topk_indices, layer.valid_counts, layer.mask)
+    buffers = (layer.topk_indices, layer.valid_counts, fixture.builders[0].mask)
     snapshots = [buffer.clone() for buffer in buffers]
     selected = fixture.selected_positions(sum(query_lens))
     for buffer, snapshot in zip(buffers, snapshots):

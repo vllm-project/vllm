@@ -22,10 +22,10 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
-    Fp8BlockScaledMMLinearKernel,
+    Fp8BlockLinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
@@ -59,6 +59,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     kFp8Dynamic128Sym,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -588,11 +589,11 @@ def test_compressed_tensors_fp8_block_enabled(
     assert isinstance(qkv_proj.quant_method, CompressedTensorsLinearMethod)
     assert isinstance(qkv_proj.scheme, CompressedTensorsW8A8Fp8)
     if linear_backend == "marlin":
-        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFp8LinearKernel)
         assert qkv_proj.weight.dtype is torch.int32
         assert qkv_proj.weight_scale.dtype is qkv_proj.orig_dtype
     else:
-        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockLinearKernel)
         assert qkv_proj.weight.dtype is fp8_dtype
         assert qkv_proj.weight_scale.dtype is torch.float32
     assert len(qkv_proj.weight.shape) == 2
@@ -1332,6 +1333,24 @@ def test_mxfp4_linear_with_fp8_inputs_requests_fp8_activations():
 
     assert isinstance(scheme, CompressedTensorsW4A8Mxfp4)
     assert scheme.kernel.config.activation_quant_key == kFp8Dynamic128Sym
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm MXFP4 kernels")
+def test_mxfp4_a16_linear_activations_on_rocm():
+    """Weight-only MXFP4 layers keep 16-bit activations unless the GPU computes
+    MXFP4 natively, where they keep the W4A4 kernel."""
+    weights = QuantizationArgs(
+        num_bits=4, type="float", strategy="group", group_size=32, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "mxfp4-pack-quantized", "config_groups": {}}
+    )
+    with set_current_vllm_config(VllmConfig()):
+        scheme = config._get_scheme_from_parts(weights, None)
+
+    assert isinstance(scheme, CompressedTensorsW4A4Mxfp4)
+    expected = kMxfp4Dynamic if current_platform.supports_mx() else None
+    assert scheme.kernel.config.activation_quant_key == expected
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernels")

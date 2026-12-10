@@ -386,7 +386,7 @@ pull_request_rules:
       - files=vllm/model_executor/layers/fused_moe/experts/xpu_moe.py
       - files=vllm/model_executor/kernels/linear/mixed_precision/xpu.py
       - files=vllm/model_executor/kernels/linear/mxfp8/xpu.py
-      - files=vllm/model_executor/kernels/linear/scaled_mm/xpu.py
+      - files=vllm/model_executor/kernels/linear/fp8/xpu.py
       - files=vllm/distributed/device_communicators/xpu_communicator.py
       - files=vllm/v1/attention/backends/mla/xpu_mla_sparse.py
       - files=vllm/v1/attention/ops/xpu_mla_sparse.py
@@ -409,15 +409,11 @@ pull_request_rules:
   description: Automatically apply cpu label
   conditions:
     - label != stale
-    - files~=^(?!.*kv_offload)(?!.*cpu_offload).*\bcpu.*
+    - files~=^(?!.*(offload|ec_(connector/|cpu_connector)))(.*[/_.-])?cpu([/_.-]|$)
   actions:
     label:
       add:
         - cpu
-    assign:
-      users:
-        - "fadara01"
-        - "aditew01"
 
 - name: label-structured-output
   description: Automatically apply structured-output label

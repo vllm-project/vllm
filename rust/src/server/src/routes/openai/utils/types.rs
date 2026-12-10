@@ -634,6 +634,9 @@ pub enum ChatMessage {
     #[serde(rename = "assistant")]
     Assistant {
         content: Option<MessageContent>,
+        /// The refusal of a refused turn, which the OpenAI SDK replays with
+        /// `content` null. The prompt reads it only when `content` is empty.
+        refusal: Option<String>,
         name: Option<String>,
         tool_calls: Option<Vec<ToolCall>>,
         /// Reasoning content for reasoning-capable models. Its aliases are
@@ -765,6 +768,16 @@ impl ChatMessage {
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
+}
+
+impl MessageContent {
+    /// Whether the content is an empty string or an empty part list.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Parts(parts) => parts.is_empty(),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for MessageContent {

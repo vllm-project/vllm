@@ -241,8 +241,10 @@ class OffloadingEvent:
     removal_expected: bool = False
     # Failed allocations release metadata without announcing a public eviction.
     metadata_only: bool = False
-    # Originating request context for a stored event.
-    req_context: ReqContext | None = field(default=None, repr=False, compare=False)
+    # Originating request ID and per-key end-token positions for stored events.
+    # A key without a recorded position has None.
+    req_id: str | None = None
+    positions: list[int | None] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +272,8 @@ class StepResult:
     """What on_step_end() reports to the connector."""
 
     # Whether the engine must keep stepping with no requests scheduled.
+    # Must stay True while any job the manager runs can still emit stored
+    # events: once False, the connector drops the contexts of removed requests.
     pending: bool = False
     # Events collected since the previous StepResult, in emission order.
     events: list[OffloadingEvent] = field(default_factory=list)

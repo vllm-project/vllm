@@ -921,7 +921,7 @@ class ModelConfig:
                 mm_processor_kwargs, mm_processor_device
             )
 
-            mm_config_kwargs = dict(
+            mm_config_kwargs: dict[str, Any] = dict(
                 language_model_only=language_model_only,
                 limit_per_prompt=limit_mm_per_prompt,
                 enable_mm_embeds=enable_mm_embeds,
@@ -957,19 +957,15 @@ class ModelConfig:
                 k: v for k, v in mm_config_kwargs.items() if v is not None
             }
 
-            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)  # type: ignore[arg-type]
+            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)
 
             pruning_spec = self.multimodal_config.get_video_pruning_spec()
             supported_pruning = self._model_info.supported_video_pruning_methods
-            if (
-                pruning_spec is not None
-                and supported_pruning
-                and pruning_spec[0] not in supported_pruning
-            ):
+            if pruning_spec is not None and pruning_spec[0] not in supported_pruning:
                 raise ValueError(
                     f"Video pruning method '{pruning_spec[0]}' is not "
                     f"supported by {self._model_info.architecture} "
-                    f"(supported methods: {supported_pruning})."
+                    f"(supported methods: {supported_pruning or 'none'})."
                 )
 
             if (
@@ -989,6 +985,11 @@ class ModelConfig:
             # Rebuild after multimodal_config exists so text-only mm_prefix
             # clearing is applied (and cached for later with_hf_config calls).
             self.model_arch_config = self.get_model_arch_config()
+        elif video_pruning_rate:
+            raise ValueError(
+                "Video pruning is not supported by text-only model "
+                f"{self._model_info.architecture}."
+            )
 
         if self.disable_sliding_window:
             # Set after get_and_verify_max_len to ensure that max_model_len

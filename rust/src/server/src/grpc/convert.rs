@@ -333,11 +333,13 @@ fn legacy_structured_output(
 // ========================================================================================
 
 /// Convert a `DecodedTextEvent::Start` into the prompt info portion of a gRPC
-/// response.
+/// response. `media` holds the prompt's media with only the CPU kwargs, built
+/// when `opts.prompt_media` is set.
 pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     cache_usage: PromptCacheUsage,
+    media: Vec<pb::MediaItem>,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -359,6 +361,7 @@ pub fn to_prompt_info(
         candidate_tokens,
         num_cached_tokens: Some(cache_usage.cached_token_count as u32),
         num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
+        media,
     }
 }
 
@@ -622,6 +625,7 @@ fn json_to_proto_value(v: &serde_json::Value) -> prost_types::Value {
 pub struct ResponseOpts {
     pub prompt_token_ids: bool,
     pub prompt_logprobs: bool,
+    pub prompt_media: bool,
     pub output_text: bool,
     pub output_token_ids: bool,
     pub output_logprobs: bool,
@@ -633,6 +637,7 @@ impl ResponseOpts {
             Some(r) => Self {
                 prompt_token_ids: r.prompt_token_ids,
                 prompt_logprobs: r.prompt_logprobs,
+                prompt_media: r.prompt_media,
                 output_text: r.output_text.unwrap_or(true),
                 output_token_ids: r.output_token_ids,
                 output_logprobs: r.output_logprobs,

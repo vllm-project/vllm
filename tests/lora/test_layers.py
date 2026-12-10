@@ -1303,7 +1303,11 @@ def test_merged_column_parallel_variable_slice(
                 # Create random LoRA weights
                 lora_a = torch.rand(8, 4096, dtype=torch.float16, device=device)
                 lora_b = torch.rand(total_output, 8, dtype=torch.float16, device=device)
-                lora_linear.set_lora(slot_idx, lora_a, lora_b)
+                with patch.object(
+                    lora_linear, "reset_lora", wraps=lora_linear.reset_lora
+                ) as reset:
+                    lora_linear.set_lora(slot_idx, lora_a, lora_b)
+                reset.assert_called_once_with(slot_idx)
                 lora_dict[lora_id] = (lora_a, lora_b)
 
                 # Split lora_b for expected computation
