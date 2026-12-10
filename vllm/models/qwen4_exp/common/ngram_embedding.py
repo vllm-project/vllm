@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -54,7 +55,11 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
-from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
+from vllm.models.deepseek_v41.common.engram import (
+    DPSharedEngramStorage,
+    _allocate_huge_page_storage,
+)
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -747,6 +752,19 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             return torch.empty(
                 num_embeddings, embedding_dim, dtype=dtype, device="meta"
             )
+        # pin_memory rounds each allocation up to a power of two, which can
+        # nearly double the pinned size of a large table. Follow
+        # EngramConfig.use_thp (always on for ROCm), as the DeepSeek V4.1
+        # Engram tables do.
+        vllm_config = get_current_vllm_config_or_none()
+        engram_config = vllm_config.engram_config if vllm_config else None
+        use_thp = engram_config is not None and engram_config.use_thp
+        if use_thp or current_platform.is_rocm():
+            storage = _allocate_huge_page_storage(
+                num_embeddings * embedding_dim * dtype.itemsize
+            )
+            if storage is not None:
+                return storage.view(dtype).view(num_embeddings, embedding_dim)
         return torch.empty(
             num_embeddings,
             embedding_dim,
