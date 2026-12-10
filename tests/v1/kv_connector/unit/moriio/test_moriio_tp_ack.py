@@ -472,29 +472,66 @@ def test_read_completion_waits_for_every_posted_read():
 
 
 @pytest.mark.parametrize(
-    ("has_mamba", "single_group", "expected_invalid"),
-    [(False, True, {1, 2}), (True, True, set()), (False, False, set())],
+    ("has_mamba", "single_group", "expected_invalid", "expected_failed"),
+    [
+        (False, True, {1, 2}, set()),
+        (True, True, set(), {"req"}),
+        (False, False, set(), {"req"}),
+    ],
 )
 def test_failed_read_reports_blocks_only_for_one_group(
-    has_mamba, single_group, expected_invalid
+    has_mamba, single_group, expected_invalid, expected_failed
 ):
+    """Block-level recovery needs one KV cache group and no recurrent state;
+    otherwise the request is reported for request-level recovery."""
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = has_mamba
     worker._single_kv_cache_group = single_group
     worker._recving_local_blocks = {"req": [1, 2]}
     worker._invalid_block_ids = set()
+    worker._failed_sync_recving = set()
     worker._unzeroed_read_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
 
     worker._record_failed_recv("req")
 
     assert worker.get_block_ids_with_load_errors() == expected_invalid
+    assert worker._failed_sync_recving == expected_failed
+
+
+_COMPLETION_ERROR = "transport retry counter exceeded"
+_POST_ERROR = "ibv_post_send failed with 12: Cannot allocate memory (posted 3/8 WRs)"
+_XGMI_COMPLETION_ERROR = "XGMI: hipEventSynchronize failed: unspecified launch failure"
+_XGMI_LAUNCH_ERROR = "XGMI: memcpy failed: invalid argument"
 
 
 @pytest.mark.parametrize(
-    ("has_mamba", "single_group"), [(True, False), (True, True), (False, False)]
+    ("has_mamba", "single_group", "backend", "qps", "message", "fails_step"),
+    [
+        (True, False, "rdma", 1, _COMPLETION_ERROR, False),
+        (True, True, "rdma", 1, _COMPLETION_ERROR, False),
+        (False, False, "rdma", 1, _COMPLETION_ERROR, False),
+        (True, False, "xgmi", 4, _XGMI_COMPLETION_ERROR, False),
+        (True, False, "xgmi", 1, _XGMI_LAUNCH_ERROR, True),
+        (True, False, "rdma", 4, _COMPLETION_ERROR, True),
+        (False, False, "rdma", 4, _COMPLETION_ERROR, True),
+        (False, True, "rdma", 4, _COMPLETION_ERROR, False),
+        (True, False, "rdma", 1, _POST_ERROR, True),
+        (True, False, "rdma", 1, "SQ full (read): ep=0", True),
+        (True, False, "rdma", 1, "EP is degraded, rejecting new submissions", True),
+        (True, False, "rdma", 1, "verbs async event IBV_EVENT_CQ_ERR: cq error", True),
+        (False, True, "rdma", 1, _POST_ERROR, False),
+    ],
 )
-def test_unrecoverable_step_barrier_fails_closed(has_mamba, single_group):
+def test_terminal_read_failure_fails_the_step_only_while_dma_may_continue(
+    has_mamba, single_group, backend, qps, message, fails_step
+):
+    """Once every READ is terminal the failure is reported instead of killing
+    the engine, unless request-level recovery would free blocks that the
+    failed transfer may still write into: through another QP, or through work
+    requests posted before a post failure. Block-level recovery for a single
+    KV cache group is unchanged."""
+
     class FailingWrapper:
         def waiting_for_transfer_complete(self, _statuses, fail_fast=True):
             raise TransferError("failed")
@@ -505,10 +542,53 @@ def test_unrecoverable_step_barrier_fails_closed(has_mamba, single_group):
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = has_mamba
     worker._single_kv_cache_group = single_group
-    worker._reads_issued_this_step = [_ReadStatus("failed")]
+    worker.moriio_config = SimpleNamespace(backend=backend, qp_per_transfer=qps)
+    worker._reads_issued_this_step = [_ReadStatus("failed", message)]
     worker.moriio_wrapper = FailingWrapper()
 
-    with pytest.raises(TransferError, match="failed"):
+    if fails_step:
+        with pytest.raises(TransferError, match="failed"):
+            worker._await_reads_issued_this_step()
+    else:
+        worker._await_reads_issued_this_step()
+    assert worker._reads_issued_this_step == []
+
+
+@pytest.mark.parametrize(
+    ("env", "config_qps", "fails_step"),
+    [
+        ("4", 1, True),  # MoRI-IO runs 4 QPs whatever the config says
+        (" +4", 1, True),
+        ("1", 4, False),
+        ("4x", 1, False),  # invalid: MoRI-IO keeps the config value
+        ("0", 1, False),
+    ],
+)
+def test_read_failure_gate_uses_the_qp_count_mori_runs(
+    monkeypatch, env, config_qps, fails_step
+):
+    """MORI_IO_QP_PER_TRANSFER overrides qp_per_transfer inside MoRI-IO, so the
+    gate must count the QPs MoRI-IO actually runs."""
+
+    class FailingWrapper:
+        def waiting_for_transfer_complete(self, _statuses, fail_fast=True):
+            raise TransferError("failed")
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setenv("MORI_IO_QP_PER_TRANSFER", env)
+    worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    worker._has_mamba = True
+    worker._single_kv_cache_group = False
+    worker.moriio_config = SimpleNamespace(backend="rdma", qp_per_transfer=config_qps)
+    worker._reads_issued_this_step = [_ReadStatus("failed", _COMPLETION_ERROR)]
+    worker.moriio_wrapper = FailingWrapper()
+
+    if fails_step:
+        with pytest.raises(TransferError, match="failed"):
+            worker._await_reads_issued_this_step()
+    else:
         worker._await_reads_issued_this_step()
 
 
@@ -562,7 +642,7 @@ def test_step_barrier_without_mamba_does_not_raise_on_failure():
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = False
     worker._single_kv_cache_group = True
-    worker._reads_issued_this_step = [_ReadStatus("failed")]
+    worker._reads_issued_this_step = [_ReadStatus("failed", _COMPLETION_ERROR)]
     worker.moriio_wrapper = FailingWrapper()
 
     worker._await_reads_issued_this_step()
@@ -570,8 +650,9 @@ def test_step_barrier_without_mamba_does_not_raise_on_failure():
 
 
 class _ReadStatus:
-    def __init__(self, state: str):
+    def __init__(self, state: str, message: str = "SQ full"):
         self.state = state
+        self.message = message
 
     def Succeeded(self):
         return self.state == "success"
@@ -580,7 +661,7 @@ class _ReadStatus:
         return self.state == "failed"
 
     def Message(self):
-        return "SQ full"
+        return self.message
 
     def Code(self):
         return -1
@@ -622,12 +703,14 @@ def fake_clock(monkeypatch):
 
 
 def _worker_with_failed_and_pending_read(has_mamba, pending_b, monkeypatch):
-    failed_a = _ReadStatus("failed")
+    failed_a = _ReadStatus("failed", _COMPLETION_ERROR)
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker._has_mamba = has_mamba
     worker._single_kv_cache_group = True
     worker.world_size = 1
-    worker.moriio_config = SimpleNamespace(recv_abort_timeout=600.0)
+    worker.moriio_config = SimpleNamespace(
+        recv_abort_timeout=600.0, backend="rdma", qp_per_transfer=1
+    )
     worker.moriio_wrapper = MoRIIOWrapper(moriio_engine=object(), transfer_timeout=5.0)
     monkeypatch.setattr(worker.moriio_wrapper, "send_notify", lambda *a, **kw: None)
     worker._reads_issued_this_step = [failed_a, pending_b]
@@ -642,6 +725,7 @@ def _worker_with_failed_and_pending_read(has_mamba, pending_b, monkeypatch):
     worker._recving_transfers_start = {}
     worker._recving_local_blocks = {"a": [1, 2], "b": [3, 4]}
     worker._invalid_block_ids = set()
+    worker._failed_sync_recving = set()
     worker._unzeroed_read_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
     return worker
@@ -660,15 +744,16 @@ def test_step_barrier_failure_still_awaits_other_requests(monkeypatch, fake_cloc
     assert worker.get_block_ids_with_load_errors() == {1, 2}
 
 
-def test_hybrid_step_barrier_failure_does_not_wait(monkeypatch, fake_clock):
-    pending_b = _PolledStatus()
-    worker = _worker_with_failed_and_pending_read(True, pending_b, monkeypatch)
+def test_hybrid_step_barrier_failure_awaits_other_requests(monkeypatch, fake_clock):
+    late_b = _PolledStatus(succeed_after=5)
+    worker = _worker_with_failed_and_pending_read(True, late_b, monkeypatch)
 
-    with pytest.raises(TransferError, match="SQ full"):
-        worker._await_reads_issued_this_step()
+    worker._await_reads_issued_this_step()
 
-    assert pending_b.state == "in_progress"
-    assert fake_clock.sleeps == 0
+    assert late_b.state == "success"
+    assert worker._pop_done_transfers() == {"tx-b"}
+    assert worker.get_block_ids_with_load_errors() == set()
+    assert worker._failed_sync_recving == {"a"}
 
 
 @pytest.mark.parametrize("has_mamba", [False, True])

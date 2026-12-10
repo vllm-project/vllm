@@ -179,7 +179,10 @@ def _make_reader(
     # _groups() puts attention groups before mamba, as the READ payload does.
     worker._hybrid_payload_index_by_layer = dict(worker.layer_to_group)
     worker.moriio_config = SimpleNamespace(
-        backend=backend, transfer_timeout=30.0, recv_abort_timeout=600.0
+        backend=backend,
+        transfer_timeout=30.0,
+        recv_abort_timeout=600.0,
+        qp_per_transfer=1,
     )
     monkeypatch.setattr(worker, "_get_built_session", get_built_session)
     worker.moriio_wrapper = SimpleNamespace(
@@ -196,6 +199,7 @@ def _make_reader(
     worker._recving_local_blocks = {}
     worker._reads_issued_this_step = []
     worker._invalid_block_ids = set()
+    worker._failed_sync_recving = set()
     worker._unzeroed_read_block_ids = set()
     worker._failed_read_block_ids_to_zero = set()
     consumer.sent = read_from
@@ -606,7 +610,9 @@ def _fail_handshakes_to(worker, bad_host: str, monkeypatch) -> None:
 def test_failed_handshake_fails_only_its_requests(monkeypatch):
     """A failed prefill handshake turns that engine's requests into released
     load errors; other engines' requests are still read, and the failed
-    engine is retried next step instead of failing the whole decode step."""
+    engine is retried next step instead of failing the whole decode step.
+    Its destinations were neither zeroed nor read, so they are queued for
+    zeroing."""
     heads, layers = MODELS["mla"]
     state = _global_state(layers, heads)
     producers, (consumer,) = _ranks("mla", 2, 1, True, LAYOUTS[0], state)
@@ -628,11 +634,13 @@ def test_failed_handshake_fails_only_its_requests(monkeypatch):
         local_block_ids=[[90, 91]],
     )
     metadata.reqs_to_recv["req-ok"] = _meta(["full"], 2)
+    metadata.unzeroed_read_block_ids = {90, *DECODE_BLOCKS["full"]}
 
     worker.start_load_kv(metadata)
     worker._handshake_initiation_executor.shutdown()
 
     assert worker._invalid_block_ids == {90, 91}
+    assert worker._failed_read_block_ids_to_zero == {90}
     assert sorted(s for s in sent if s[0] == "t-bad") == [
         ("t-bad", "bad", 0),
         ("t-bad", "bad", 1),
@@ -747,22 +755,26 @@ def test_release_to_a_failing_engine_skips_the_handshake(monkeypatch):
 
 
 @pytest.mark.parametrize("model", ["mla_hybrid", "sliding"])
-def test_failed_handshake_still_fails_the_step_without_block_recovery(
-    model, monkeypatch
-):
-    """With several KV cache groups or recurrent state the scheduler cannot
-    recover a load error, so a failed handshake still fails the step."""
+def test_failed_handshake_without_block_recovery_fails_the_request(model, monkeypatch):
+    """With several KV cache groups or recurrent state, a failed handshake is
+    reported per request for the scheduler to recover, not raised."""
     heads, layers = MODELS[model]
     state = _global_state(layers, heads)
-    _, (consumer,) = _ranks(model, 1, 1, True, LAYOUTS[0], state)
+    producers, (consumer,) = _ranks(model, 1, 1, True, LAYOUTS[0], state)
     worker = consumer.worker
-    worker.moriio_config = SimpleNamespace(backend="xgmi")
+    _make_reader(consumer, producers, "xgmi", monkeypatch)
     _fail_handshakes_to(worker, "prefill", monkeypatch)
     metadata = MoRIIOConnectorMetadata()
-    metadata.reqs_to_recv["req"] = _meta(["full"], 1)
-    with pytest.raises(HandshakeError, match="per block"):
-        worker._eager_handshake_all_dp_ranks(metadata)
+    meta = _meta(["full"], 1)
+    metadata.reqs_to_recv["req"] = meta
+
+    assert worker._eager_handshake_all_dp_ranks(metadata) == {"prefill:0"}
     worker._handshake_initiation_executor.shutdown()
+    meta.remote_engine_id = "prefill:0"
+    worker._fail_recv_without_read("req", meta)
+
+    assert worker._failed_sync_recving == {"req"}
+    assert worker._invalid_block_ids == set()
 
 
 def _mixed_layout_pair():
