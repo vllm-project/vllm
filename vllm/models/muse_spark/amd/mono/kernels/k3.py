@@ -85,7 +85,6 @@ from .dev import (
     fresh,
     hw_exp2,
     hw_rsq,
-    hw_sqrt,
     ld_f32,
     ld_i32,
     ld_i32_if,
@@ -95,6 +94,8 @@ from .dev import (
     mb_put,
     mb_put_sys,
     mfma_bf16,
+    o_apply,
+    o_ss,
     permlane_swap,
     popcount,
     readlane,
@@ -334,20 +335,7 @@ def fp4_mma(ops, base, bl, brow, lane, acc, c, jpar, rows, row0=0):
 
 def o_gate(xv, gv):
     """o-norm (over the head's 8 lanes) x sigmoid(gate) of 8 bf16 (4 pair words xv, gv) -> 4 words."""
-    ss = fx.Float32(0.0)
-    for d in range_constexpr(4):
-        ss = ss + bf_lo(xv[d]) * bf_lo(xv[d]) + bf_hi(xv[d]) * bf_hi(xv[d])
-    ss = butterfly(ss, (1, 2, 4))
-    rstd = fx.Float32(1.0) / hw_sqrt(ss * fx.Float32(1.0 / HD) + fx.Float32(PRE_EPS))
-    sig = lambda x: (
-        fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(x * fx.Float32(-LOG2E)))
-    )
-    ow = []
-    for d in range_constexpr(4):
-        s0 = sig(bf_lo(gv[d]))
-        s1 = sig(bf_hi(gv[d]))
-        ow.append(bf16_pair(bf_lo(xv[d]) * rstd * s0, bf_hi(xv[d]) * rstd * s1))
-    return ow
+    return o_apply(xv, gv, butterfly(o_ss(xv), (1, 2, 4)), HD, PRE_EPS)
 
 
 def mx_chunk(ok, w, ws, rbase, k, c, lane, g, r, nbytes, sbytes):
@@ -655,6 +643,7 @@ def build(key: Build):
             if_flag=False,
             merge_top=True,
             bal=key.attn == "full" and S // 8 == 2,
+            gate_eps=PRE_EPS,
         )
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run
@@ -1951,8 +1940,10 @@ def build(key: Build):
         ao=None,
     ):
         """Y = bf16(o rms(o) sigmoid(g)) per 64-wide head (the gated o-norm: fp32,
-        one rounding) into LDS for every CTA, then o_proj rows 32b.. (this rank's K slice),
-        the bf16 partial pushed into slot [par][rank] of the block owner's OP."""
+        one rounding) into LDS for every CTA (fused attention: the merge publishes
+        the gated rows and stage O stores them), then o_proj rows 32b.. (this rank's
+        K slice), the bf16 partial pushed into slot [par][rank] of the block owner's
+        OP."""
         tid = fresh(tid)  # no cross-stage CSE of tid-derived offsets (S=16 spills)
         lane = fresh(lane)
         par = tag_par(tag)
@@ -1964,7 +1955,9 @@ def build(key: Build):
             kk = (e % (OK_K // 8)) * 8
             if const_expr(ao is None):
                 xv = ld_vec(attn_o, (t * OK_K + kk) // 2, 4)
-            else:  # the fused attention: the merged rows as tagged pairs
+                gv = ld_vec(attn_g, (t * g_stride + kk) // 2, 4)
+                ow = o_gate(xv, gv)
+            else:  # the fused attention: the gated merged rows as tagged pairs
                 got = mb_poll(
                     tag,
                     ao[1],
@@ -1974,9 +1967,7 @@ def build(key: Build):
                     ],
                     43,
                 )
-                xv = got[0] + got[1]
-            gv = ld_vec(attn_g, (t * g_stride + kk) // 2, 4)
-            ow = o_gate(xv, gv)
+                ow = got[0] + got[1]
             if e < npc:
                 fx.ptr_store(
                     fx.Vector.from_elements(ow, fx.Int32), yl + (t * YROW + kk) // 2
@@ -2634,9 +2625,18 @@ def build(key: Build):
         tag = (ep & 0x1FFFFFF) * 64 + layer + 1
         ao = None
         if const_expr(FA is not None):
-            # attn_o is the fragment's descriptor; stage O polls the merged rows (tagged pairs)
+            # attn_o is the fragment's descriptor; stage O polls the gated merged rows
+            # (tagged pairs)
             attn_o, ao_t = FA.run(
-                attn_o, tag, health, tid, bid, lane, wave, sl.fa_.peek()
+                attn_o,
+                tag,
+                health,
+                tid,
+                bid,
+                lane,
+                wave,
+                sl.fa_.peek(),
+                gate=(attn_g, g_stride),
             )
             ao = (ao_t, health)
         o_ops = o_loads(w_o, bid, lane, wave)

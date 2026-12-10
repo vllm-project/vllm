@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The Muse Spark monokernel's fused verify-attention fragment
 (`mono/kernels/attn_frag.py`), launched alone on all CTAs, against a float32
-reference over the same paged KV cache."""
+reference over the same paged KV cache; the gated build (K3's) against a torch
+o-norm x sigmoid(gate) of the ungated output."""
 
 import functools
 
@@ -34,28 +35,37 @@ REPEATS = 50
 
 
 @functools.cache
-def _launcher(nr: int, swa: bool, kv_fp8: bool, bal: bool = False):
+def _launcher(nr: int, swa: bool, kv_fp8: bool, bal: bool = False, gate: bool = False):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int32, Int64
 
-    from vllm.models.muse_spark.amd.mono.kernels import attn_frag, dev
+    from vllm.models.muse_spark.amd.mono.kernels import attn_frag, dev, k3
 
-    # the balanced split as K3 builds it (no P_IF flags, merge items on the last CTAs)
-    kw = dict(if_flag=False, merge_top=True) if bal else {}
+    # the balanced split and the gated build as K3 builds them (no P_IF flags, merge
+    # items on the last CTAs)
+    kw = dict(if_flag=False, merge_top=True) if (bal or gate) else {}
+    if gate:
+        kw["gate_eps"] = k3.PRE_EPS
     frag = attn_frag.make(nr, swa, kv_fp8=kv_fp8, bal=bal, **kw)
     key = frag.key + "_test"
 
     @flyc.kernel(
-        name=f"attn_frag_test_nr{nr}{'_bal' if bal else ''}",
+        name=f"attn_frag_test_nr{nr}{'_bal' if bal else ''}{'_g' if gate else ''}",
         known_block_size=[dev.THREADS, 1, 1],
     )
-    def kern(dptr: Int64, epoch: Int64, health: Int64, layer: Int32):
+    def kern(
+        dptr: Int64, epoch: Int64, health: Int64, layer: Int32, g: Int64, gs: Int32
+    ):
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(frag.Lds).peek()
         ep = dev.uniform(dev.ld_i32(epoch, 0, dev.CM_DEV))
         tag = (ep & 0x1FFFFFF) * 64 + layer + 1
-        frag.run(dptr, tag, health, tid, fx.block_idx.x, tid % 64, tid // 64, lds)
+        args = (dptr, tag, health, tid, fx.block_idx.x, tid % 64, tid // 64, lds)
+        if fx.const_expr(gate):
+            frag.run(*args, gate=(g, gs))
+        else:
+            frag.run(*args)
 
     @flyc.jit
     def launch(
@@ -63,10 +73,12 @@ def _launcher(nr: int, swa: bool, kv_fp8: bool, bal: bool = False):
         epoch: Int64,
         health: Int64,
         layer: Int32,
+        g: Int64,
+        gs: Int32,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         _ = key
-        kern(dptr, epoch, health, layer).launch(
+        kern(dptr, epoch, health, layer, g, gs).launch(
             grid=(dev.BLOCKS,), block=(dev.THREADS,), stream=stream
         )
 
@@ -134,6 +146,13 @@ def _reference(af, case, ctxs, swa):
     return out
 
 
+def _gate_reference(af, o, g, eps):
+    """o-norm (rms over each head's 64 values) x sigmoid(g), float32."""
+    x = o.view(o.shape[0], af.NH, af.HD)
+    rstd = torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
+    return (x * rstd).view_as(o) * torch.sigmoid(g)
+
+
 def _check(nr, ctxs, nreq, swa, kv_fp8, bal=False):
     from vllm.models.muse_spark.amd.mono.kernels import attn_frag as af
 
@@ -163,19 +182,33 @@ def _check(nr, ctxs, nreq, swa, kv_fp8, bal=False):
     desc = torch.tensor(words, dtype=torch.int64, device=device)
     epoch = torch.ones(4, dtype=torch.int32, device=device)
     health = torch.zeros(4096, dtype=torch.int32, device=device)
+    # gate rows with a wider stride than the output, as K3 passes them
+    gs = af.NH * af.HD + 512
+    g = torch.randn(nr * af.NQ, gs, generator=gen).to(torch.bfloat16).to(device)
+    args = (desc.data_ptr(), epoch.data_ptr(), health.data_ptr(), 3, g.data_ptr(), gs)
     launch = _launcher(nr, swa, kv_fp8, bal)
     runs = []
     for _ in range(REPEATS):
         out.fill_(float("nan"))
-        launch(desc.data_ptr(), epoch.data_ptr(), health.data_ptr(), 3)
+        launch(*args)
         epoch.add_(1)
         runs.append(out.clone())
+    out.fill_(float("nan"))
+    _launcher(nr, swa, kv_fp8, bal, gate=True)(*args)
+    gated = out.clone()
     torch.accelerator.synchronize()
     assert int(health[0]) == 0
+    # the gated merge against a torch gate of the kernel's own ungated rows
+    from vllm.models.muse_spark.amd.mono.kernels import k3
+
+    want = _gate_reference(
+        af, runs[0].float(), g[:, : af.NH * af.HD].float(), k3.PRE_EPS
+    )
+    torch.testing.assert_close(gated.float(), want, rtol=2**-7, atol=1e-6)
     # same inputs, same reduction order: every launch writes the same bits
     for run in runs[1:]:
         assert torch.equal(run.view(torch.int16), runs[0].view(torch.int16))
-    got = out.float().cpu()
+    got = runs[0].float().cpu()
     rows = nreq * af.NQ
     ref = _reference(af, case, ctxs[:nreq], swa)[:rows]
     assert torch.isfinite(got[:rows]).all()
@@ -200,8 +233,9 @@ def _check(nr, ctxs, nreq, swa, kv_fp8, bal=False):
 @torch.inference_mode()
 def test_fragment_matches_the_float32_reference(nr, ctxs, nreq, swa, kv_fp8):
     """Masks (causal and window, block tails, keys of no visible block), the
-    split over CTAs and waves, the merge, and graph-padding requests (rows of
-    requests >= nreq are zero); repeated launches agree bit for bit."""
+    split over CTAs and waves, the merge (also gated, as K3 builds it), and
+    graph-padding requests (rows of requests >= nreq are zero); repeated launches
+    agree bit for bit."""
     _check(nr, ctxs, nreq, swa, kv_fp8)
 
 
