@@ -310,7 +310,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
 
     let enable_request_id_headers = state.api_server_options.enable_request_id_headers;
     let log_error_stack = state.api_server_options.log_error_stack;
-    let enable_api_key_auth = state.has_api_keys();
     let enable_access_log = state.access_log.enabled;
     let mut router = router
         .with_state(state.clone())
@@ -330,12 +329,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         router = router.layer(from_fn(middleware::log_error_response));
     }
 
-    if enable_api_key_auth {
-        router = router.layer(from_fn_with_state(
-            state.clone(),
-            middleware::authenticate_api_key,
-        ));
-    }
+    router = state.api_key_auth.apply(router);
 
     // Later layers wrap earlier ones. Keep tracing outside auth so rejected
     // requests are visible, while metrics/load only see authenticated traffic.
