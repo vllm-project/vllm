@@ -2058,7 +2058,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
 
-            let tool_names = prepared.chat_request.tool_context.initial_tools.iter();
+            let tool_names = prepared.chat_request.initial_tools().iter();
             assert_eq!(
                 tool_names.map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
                 ["get_weather", "get_time"]
