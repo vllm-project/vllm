@@ -492,8 +492,9 @@ def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     monkeypatch.setattr(
         torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
     )
+    device_module = torch.xpu if current_platform.is_xpu() else torch.cuda
     monkeypatch.setattr(
-        torch.get_device_module(DEVICE),
+        device_module,
         "set_per_process_memory_fraction",
         lambda fraction, device: fractions.append(fraction),
     )
