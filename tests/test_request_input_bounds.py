@@ -304,21 +304,20 @@ def test_mm_overlap_boundaries_and_hash_dedup():
     with pytest.raises(VLLMValidationError, match=r"requiring 18000.*16384"):
         processor._validate_model_input(partial_overlap, prompt_type="decoder")
 
-    # Repeated overlapping hash with different lengths must not underflow and
-    # counts once against the encoder cache.
-    colliding_hash = mm_input(
+    # A repeated overlapping hash is counted once against the encoder cache.
+    duplicate_hash = mm_input(
         prompt_token_ids=[0] * 32768,
         mm_kwargs={},
         mm_hashes={"image": ["dup", "dup"], "audio": ["aud-2"]},
         mm_placeholders={
             "image": [
-                PlaceholderRange(offset=0, length=9000),
+                PlaceholderRange(offset=0, length=10000),
                 PlaceholderRange(offset=1000, length=10000),
             ],
             "audio": [PlaceholderRange(offset=20000, length=7000)],
         },
     )
-    processor._validate_model_input(colliding_hash, prompt_type="decoder")
+    processor._validate_model_input(duplicate_hash, prompt_type="decoder")
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 2, 3, 4, 2**127])

@@ -726,9 +726,7 @@ class InputProcessor:
                     mm_hashes[modality], mm_positions, strict=True
                 ):
                     num_embeds = mm_position.get_num_embeds()
-                    num_embeds_by_hash[mm_hash] = max(
-                        num_embeds_by_hash.get(mm_hash, 0), num_embeds
-                    )
+                    num_embeds_by_hash[mm_hash] = num_embeds
                     if num_embeds > self.mm_encoder_cache_size:
                         raise VLLMValidationError(
                             f"The {prompt_type} prompt contains a(n) {modality} item "
