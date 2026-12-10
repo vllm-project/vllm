@@ -253,6 +253,13 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.start_lookup_prefetch(request)
 
+    @property
+    def supports_cross_step_lookup(self) -> bool:
+        return (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.lookup_async
+        )
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
