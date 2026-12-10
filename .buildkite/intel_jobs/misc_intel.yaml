@@ -278,8 +278,8 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s tests/v1/simple_kv_offload'
 
-- label: ":intel: (BMG) NixlConnector PD accuracy (4 GPUs)"
-  key: nixlconnector-pd-accuracy-4-gpus
+- label: ":intel: (BMG) NixlConnector PD accuracy ze_ipc (4 GPUs)"
+  key: nixlconnector-pd-accuracy-ze-ipc-4-gpus
   timeout_in_minutes: 60
   device: intel_gpu_k8s
   num_devices: 4
@@ -314,6 +314,95 @@ steps:
     - vllm/platforms/xpu.py
   commands:
     - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_mamba_prefix_cache
+
+- label: ":intel: (BMG) NixlConnector PD accuracy (2 GPUs)"
+  key: xpu-nixlconnector-pd-accuracy-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+    GPU_MEMORY_UTILIZATION: "0.6"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+
+- label: ":intel: (BMG) MultiConnector (Nixl+Offloading) PD accuracy (2 GPUs)"
+  key: xpu-multiconnector-nixl-offloading-pd-accuracy-2-gpus
+  timeout_in_minutes: 40
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_accuracy
+
+- label: ":intel: (BMG) MultiConnector (Nixl+Offloading) PD edge cases (2 GPUs)"
+  key: xpu-multiconnector-nixl-offloading-pd-edge-cases-2-gpus
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_multi_connector_edge_cases
+
+- label: ":intel: (BMG) NixlConnector PD + Spec Decode acceptance (2 GPUs)"
+  key: xpu-nixlconnector-pd-spec-decode-acceptance-2-gpus
+  timeout_in_minutes: 45
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - vllm/v1/spec_decode/
+    - tests/v1/kv_connector/nixl_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - bash tests/v1/kv_connector/nixl_integration/config_sweep_spec_decode_test.sh xpu
+
+- label: ":intel: (BMG) Push NixlConnector PP prefill PD accuracy (4 GPUs)"
+  key: xpu-push-nixlconnector-pp-prefill-pd-accuracy-4-gpus
+  timeout_in_minutes: 45
+  device: intel_gpu_k8s
+  num_devices: 4
+  resource_claim_template: b70-4
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+    - tests/v1/kv_connector/nixl_integration/
+    - tests/v1/kv_connector/nixl_push_integration/
+    - vllm/platforms/xpu.py
+  commands:
+    - pytest -v -s tests/v1/kv_connector/nixl_push_integration/test_push_accuracy_sweep.py
 
 - label: ":intel: (BMG) EPD Correctness (4 GPUs)"
   key: epd-correctness-4-gpus
@@ -575,17 +664,11 @@ steps:
 - label: ":intel: (BMG) Examples"
   key: examples-intel
   timeout_in_minutes: 60
+  device: intel_gpu_k8s
   num_devices: 1
-  device: intel_gpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  no_plugin: true
-  working_dir: "."
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
   env:
-    REGISTRY: "public.ecr.aws/q9t5s3a7"
-    REPO: "vllm-ci-test-repo"
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/entrypoints
@@ -593,8 +676,6 @@ steps:
     - examples/
     - tests/examples/
   commands:
-    - >-
-      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      uv pip install --no-deps tensorizer &&
-      pytest -v -s tests/examples/test_offline_examples.py -k "not llama2-13b"'
+    - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - uv pip install --no-deps tensorizer
+    - pytest -v -s tests/examples/test_offline_examples.py -k "not llama2-13b"
