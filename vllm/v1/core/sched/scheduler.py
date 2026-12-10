@@ -58,7 +58,12 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
-from vllm.v1.core.sched.pending_tree import PendingTree, TierMirror
+from vllm.v1.core.sched.pending_tree import (
+    CLUSTER_MIN_TOKENS,
+    INITIAL_FAIRNESS_SHARE,
+    PendingTree,
+    TierMirror,
+)
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
@@ -466,26 +471,30 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
-        # peek-lpm reorders the waiting queue by cached-prefix depth, so it
-        # needs a prefix cache to consult; without one it runs as fcfs.
-        self.peek_lpm = (
-            self.policy == SchedulingPolicy.PEEK_LPM
-            and self.cache_config.enable_prefix_caching
-        )
+        # peek-lpm and peek reorder the waiting queue by cached prefix (peek
+        # by shared-prefix cluster), so they need a prefix cache to consult;
+        # without one they run as fcfs.
+        peek_policy = self.policy in (SchedulingPolicy.PEEK_LPM, SchedulingPolicy.PEEK)
+        self.peek_lpm = peek_policy and self.cache_config.enable_prefix_caching
         self.pending_tree: PendingTree | None = None
-        # Prefixes a KV connector holds on its own tiers (e.g. LMCache's CPU
-        # tier), from its KV events; counted with the GPU prefix cache.
+        # Prefixes a KV connector holds on its CPU tier (LMCache's, or vLLM's
+        # CPU offloading), from its KV events; counted past the GPU hit.
         self.tier_mirror: TierMirror | None = None
+        # peek only: the fairness lane's share, carried across steps.
+        self.peek_fairness_share: float | None = None
         # Whether one walk of the pending tree gives get_num_cached_tokens:
         # a single full-attention group hashed at its own block size.
         self.pending_tree_hits = False
-        if self.policy == SchedulingPolicy.PEEK_LPM:
+        if peek_policy:
             if not self.peek_lpm:
                 logger.warning(
-                    "Scheduling policy 'peek-lpm' needs prefix caching; "
-                    "falling back to arrival (fcfs) order."
+                    "Scheduling policy '%s' needs prefix caching; "
+                    "falling back to arrival (fcfs) order.",
+                    self.policy.value,
                 )
             else:
+                if self.policy == SchedulingPolicy.PEEK:
+                    self.peek_fairness_share = INITIAL_FAIRNESS_SHARE
                 coordinator = self.kv_cache_manager.coordinator
                 self.pending_tree_hits = (
                     isinstance(coordinator, UnitaryKVCacheCoordinator)
@@ -495,13 +504,15 @@ class Scheduler(SchedulerInterface):
                     and coordinator.group_block_size
                     == coordinator.block_pool.hash_block_size
                 )
-                # Elsewhere each request is probed and the tree is not needed.
-                if self.pending_tree_hits:
+                # Elsewhere peek-lpm probes each request and needs no tree;
+                # peek always reads its clusters from it.
+                if self.pending_tree_hits or self.policy == SchedulingPolicy.PEEK:
                     self.pending_tree = PendingTree(self.policy.value)
             if self.scheduler_config.cache_aware_admission_window:
                 logger.warning(
                     "cache_aware_admission_window is ignored with scheduling "
-                    "policy 'peek-lpm', which reorders the whole waiting queue."
+                    "policy '%s', which reorders the whole waiting queue.",
+                    self.policy.value,
                 )
             self.tier_mirror = self._make_tier_mirror()
 
@@ -3235,7 +3246,9 @@ class Scheduler(SchedulerInterface):
             self.waiting.prepend_request(request)
 
     def _reorder_waiting_peek_lpm(self) -> None:
-        """Reorder the whole waiting queue by longest-prefix-match.
+        """Reorder the whole waiting queue by longest-prefix-match, or under
+        peek by PEEK's cluster order with its fairness lane (see
+        `PendingTree.cluster_order`).
 
         Deepest cached prefix first (GPU prefix cache, or a KV connector's
         CPU tier past it), then the deeper GPU hit, then arrival. Only plain,
@@ -3253,25 +3266,46 @@ class Scheduler(SchedulerInterface):
             and not request.num_computed_tokens
         ]
         reqs = [head[i] for i in slots]
+        tree = self.pending_tree
+        share = self.peek_fairness_share
         try:
-            if self.pending_tree_hits:
+            # peek reads its clusters from the tree, so keeps it in any scope.
+            if tree is not None and (self.pending_tree_hits or share is not None):
                 # Synced before any early return, so requests that left the
                 # queue are released even when nothing is left to reorder.
-                assert self.pending_tree is not None
-                self.pending_tree.sync(reqs)
+                tree.sync(reqs)
             if len(reqs) < 2:
                 return
             gpu, hits = self._peek_hits(reqs)
         except BaseException as exc:
             self._drop_pending_tree(exc)
+            tree = None
             if len(reqs) < 2:
                 return
             gpu, hits = self._peek_hits(reqs)
-        # At equal depth, a prefix on GPU goes ahead of one the connector must
-        # load from its CPU tier: ranking them alike costs GPU locality.
-        # Stable, so equal keys keep queue order.
-        keys = [(-hit, -g, r.arrival_time) for hit, g, r in zip(hits, gpu, reqs)]
-        order = sorted(range(len(reqs)), key=keys.__getitem__)
+        order = None
+        if share is not None and tree is not None:
+            block_size = self.kv_cache_manager.block_pool.hash_block_size
+            try:
+                clusters = tree.cluster_order(
+                    reqs,
+                    [hit // block_size for hit in hits],
+                    block_size,
+                    time.time(),
+                    share,
+                )
+            except BaseException as exc:
+                self._drop_pending_tree(exc)
+                clusters = None
+            if clusters is not None:
+                order, self.peek_fairness_share = clusters
+                order = self._gpu_warm_first(order, gpu, hits)
+        if order is None:
+            # At equal depth, a prefix on GPU goes ahead of one the connector
+            # must load from its CPU tier: ranking them alike costs GPU
+            # locality. Stable, so equal keys keep queue order.
+            keys = [(-hit, -g, r.arrival_time) for hit, g, r in zip(hits, gpu, reqs)]
+            order = sorted(range(len(reqs)), key=keys.__getitem__)
         if order == list(range(len(reqs))):
             return
         reordered = list(head)
@@ -3291,7 +3325,7 @@ class Scheduler(SchedulerInterface):
             raise exc
         logger.error(
             "%s: the pending tree failed; ranking each request by probing "
-            "the cache from now on.",
+            "the cache, in longest-prefix order, from now on.",
             self.policy.value,
             exc_info=exc,
         )
@@ -3306,6 +3340,21 @@ class Scheduler(SchedulerInterface):
             self.pending_tree.sync(())
         except BaseException as exc:
             self._drop_pending_tree(exc)
+
+    @staticmethod
+    def _gpu_warm_first(order: list[int], gpu: list[int], hits: list[int]) -> list[int]:
+        """The cluster order from peek, its warm slots (cached past
+        `CLUSTER_MIN_TOKENS`) refilled GPU-warm first, so a request warm only
+        on the KV connector's CPU tier does not go ahead of one warm on GPU.
+        Order is kept within each, and cold slots do not move."""
+        warm = [k for k, j in enumerate(order) if hits[j] > CLUSTER_MIN_TOKENS]
+        refill = sorted(
+            (order[k] for k in warm), key=lambda j: gpu[j] <= CLUSTER_MIN_TOKENS
+        )
+        order = list(order)
+        for k, j in zip(warm, refill):
+            order[k] = j
+        return order
 
     def _make_tier_mirror(self) -> TierMirror | None:
         """A mirror of the KV connector's CPU tier, when its KV events report

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority", "peek-lpm"]
+SchedulerPolicy = Literal["fcfs", "priority", "peek-lpm", "peek"]
 
 
 @config
@@ -222,7 +222,17 @@ class SchedulerConfig:
       counts past the GPU hit, in whole chunks the connector loads; at equal
       depth the deeper GPU hit goes first. Disk or remote data counts once it
       is back on CPU. Needs prefix caching (without it, runs as fcfs) and the
-      optional `peek-kv` package (`pip install vllm[peek]`)."""
+      optional `peek-kv` package (`pip install vllm[peek]`).
+    - "peek" is PEEK's cluster order, on the same steps and from the same
+      tree as "peek-lpm": requests with a cached prefix go ahead of cold
+      ones, and within each, requests that share a prefix of at least 32
+      tokens with other waiting requests are kept together in the cluster
+      lane, larger and deeper clusters first. An oldest-first fairness lane
+      (warm ahead of cold) is interleaved into the order at a share peek-kv
+      adapts each step (0.1 to 0.6): more when many requests are outside any
+      cluster or the oldest of them has waited long. It counts the same
+      CPU tier as "peek-lpm": a prefix there makes its request, or its
+      cluster, warm."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to

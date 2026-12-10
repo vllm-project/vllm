@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The waiting queue as a radix tree of block hashes, for the PEEK policies.
 
+`peek-lpm` ranks by the cached prefix the tree's walk gives; `peek` also reads
+the tree's shared-prefix clusters and interleaves a fairness lane
+(`PendingTree.cluster_order`).
+
 Backed by the optional `peek-kv` package (`pip install vllm[peek]`). Each
 waiting request is a path of its prompt's block hashes, so requests that share
 a prefix share a path, and one walk of the tree against the prefix cache checks
@@ -37,6 +41,16 @@ try:
 except ImportError:  # pragma: no cover - peek-kv is an optional extra
     _PendingTree = None
 
+# peek: shortest shared prefix, in tokens, that forms a cluster (so a short
+# chat template forms none); a request with more cached tokens is warm.
+CLUSTER_MIN_TOKENS = 32
+# peek: initial share of the order given to the fairness lane; peek-kv's
+# dynamic lane keeps it in [0.1, 0.6].
+INITIAL_FAIRNESS_SHARE = 0.3
+# peek: wait, in seconds, of the oldest request outside any cluster at which
+# the fairness lane's age pressure saturates.
+AGE_BUDGET_S = 2.0
+
 
 class PendingTree:
     """Waiting requests' block hashes as a radix tree, synced by diffing.
@@ -50,6 +64,15 @@ class PendingTree:
             raise ImportError(
                 f"--scheduling-policy {policy} requires the 'peek-kv' package; "
                 "install it with `pip install vllm[peek]`."
+            )
+        # peek's cluster order needs clpm_order's min_cluster_depth (peek-kv
+        # 0.3.0); fail at startup, not on the first reorder.
+        if policy == "peek" and "min_cluster_depth" not in (
+            getattr(_PendingTree.clpm_order, "__text_signature__", None) or ""
+        ):
+            raise ImportError(
+                "--scheduling-policy peek requires peek-kv>=0.3.0; upgrade "
+                "it with `pip install -U vllm[peek]`."
             )
         self.tree = _PendingTree()
         # The tree's tokens are 32-bit ids: each held block hash is interned
@@ -125,6 +148,56 @@ class PendingTree:
         cb = mirror.chunk_blocks
         hits = self.tree.compute_main_hits_stepwise(mirror.step(self._block_hash), 0)
         return {tree_id: hit - hit % cb for tree_id, hit in hits.items()}
+
+    def cluster_order(
+        self,
+        requests: Sequence[Request],
+        cached_blocks: Sequence[int],
+        block_size: int,
+        now: float,
+        fairness_share: float,
+    ) -> tuple[list[int], float] | None:
+        """PEEK's cluster order of `requests` (indices into it), and the next
+        fairness share; None if peek-kv returns no usable order.
+
+        Two lanes, interleaved by stride so `fairness_share` of the order comes
+        from the second. Cluster lane: warm requests (cached past
+        `CLUSTER_MIN_TOKENS`) ahead of cold ones; within each, requests
+        sharing the deepest prefix of at least `CLUSTER_MIN_TOKENS` with other
+        waiting requests form a cluster, contiguous in this lane, larger and
+        deeper clusters first. Fairness lane: oldest first, warm ahead of
+        cold. The next share is peek-kv's dynamic lane: more when many
+        requests are outside any cluster or the oldest of them has waited
+        long.
+        """
+        held = self._held
+        out = self.tree.clpm_order(
+            rids=[held[r.request_id][0] for r in requests],
+            main_hits=list(cached_blocks),
+            tok_lens=[len(held[r.request_id][1]) for r in requests],
+            arrival=[r.arrival_time for r in requests],
+            has_arrival=True,
+            now=now,
+            check_threshold=CLUSTER_MIN_TOKENS // block_size,
+            # No in-batch dedup: vLLM caches a request's blocks when it is
+            # scheduled, so requests sharing a cold prefix already reuse it
+            # once the first is admitted, even within the same step.
+            deprioritize_threshold=-1,
+            age_alpha=0.0,
+            big_lane_share=1.0 - fairness_share,
+            group_major=True,
+            dynamic_lane=True,
+            slo_budget_s=AGE_BUDGET_S,
+            prev_b=fairness_share,
+            min_cluster_depth=-(-CLUSTER_MIN_TOKENS // block_size),
+        )
+        if out is None or out[2] is None:
+            return None
+        order, _, lane = out
+        if sorted(order) != list(range(len(requests))):
+            return None
+        # lane[5]: the fairness share smoothed for the next step.
+        return order, lane[5]
 
     def tree_id(self, request: Request) -> int:
         return self._held[request.request_id][0]
