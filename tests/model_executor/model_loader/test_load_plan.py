@@ -336,7 +336,8 @@ def _toy_model():
 def test_planned_update_is_checked_for_completeness():
     """A plan whose names miss a parameter cold start loaded is refused as an
     update without it is; an update that leaves a declared name out is
-    refused at finish, by that name."""
+    refused at finish, by that name, and a failed update's deliveries do not
+    carry over to the next."""
     model = _cold_start(_toy_model, _checkpoint(_TOY_SHAPES, seed=0))
     new = _checkpoint(_TOY_SHAPES, seed=1)
     partial = {n: t for n, t in new.items() if n != "proj.weight"}
@@ -352,6 +353,10 @@ def test_planned_update_is_checked_for_completeness():
     plan = _plan(model, _TOY_SHAPES)
     _planned_reload(model, plan, new)
     assert plan.get_dest("proj.weight")  # a direct name
+    start_reload(model)
+    load_planned(model, plan, new.items())  # an update that fails before finish
+    start_reload(model)
+    _planned_reload(model, plan, new)  # its retry counts every name again
     start_reload(model)
     with pytest.raises(RuntimeError, match=r"did not deliver 1 .*proj\.weight"):
         _planned_reload(model, plan, partial)
@@ -859,6 +864,27 @@ def test_a_stop_resumes_without_replaying_names():
     with pytest.raises(RuntimeError, match=r"write nothing themselves.*weight_b"):
         plan_loads(model, _metadata(shapes))
     assert model.pending == []
+
+
+class _PairedThenValueRead(_Paired):
+    """Combines the stashed `weight_a` into `weight_b`'s write, then reads
+    `weight_b`'s values."""
+
+    def load_weights(self, weights):
+        for name, w in weights:
+            if name == "layer.weight_a":
+                self.pending.append(w)
+            else:
+                self.layer.weight.copy_(self.pending.pop() + w)
+                bool(w.sum() > 0)
+
+
+def test_a_fallback_caused_by_a_stopped_name_stays_one():
+    """`weight_b` stops the bake after combining `weight_a`; the rebake
+    without `weight_b` only stashes `weight_a`, which must still fall back."""
+    shapes = {"layer.weight_a": ((4,), BF16), "layer.weight_b": ((4,), BF16)}
+    _, plan = _check_plan_equals_cold_start(_PairedThenValueRead, shapes)
+    assert all(plan.get_dest(n) is None for n in shapes)
 
 
 def test_a_trace_kept_past_planning_fails_loudly(monkeypatch):

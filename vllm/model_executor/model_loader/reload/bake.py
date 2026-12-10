@@ -302,7 +302,7 @@ def _bake(
     with the names after it, on the same sink. Loaders handle each name as it
     arrives, so nothing is replayed within a bake.
     Module state a loader sets stays: it is what that loader would leave on
-    the `load_weights` path, so a second bake starts as a second update does."""
+    the `load_weights` path, and a second bake (`trace_loads`) starts from it."""
     sink = _PlanSink(targets)
     names = list(metas)
 
@@ -349,8 +349,11 @@ def trace_loads(
 ) -> Traced:
     """Bake all names (see `_bake`); names that stop the loader fall back. A
     stop unwinds `load_weights` and loses what it reported, so bake again
-    without the stopped names until one call handles all the others."""
+    without the stopped names until one call handles all the others. A
+    fallback in any bake stays one: its cause may have been a stopped name."""
     stops: dict[str, str] = {}
+    fallback: dict[str, str] = {}
+    wrote: set[str] = set()
     bakes = 0
     try:
         while True:  # each repeat drops at least one name
@@ -359,6 +362,8 @@ def trace_loads(
                 model._loaded_params = set()  # this bake's report only
             rest = {n: m for n, m in metas.items() if n not in stops}
             sink = _bake(model, rest, targets)
+            fallback = sink.fallback | fallback
+            wrote |= sink.wrote
             if not sink.stops:
                 break
             stops |= sink.stops
@@ -369,8 +374,8 @@ def trace_loads(
             "load plan: %d names stop the bake; baked %d times", len(stops), bakes
         )
     reasons = dict(stops)
-    lonely = [n for n in sink.fallback if n not in sink.wrote and n not in reasons]
-    for name, reason in sink.fallback.items():
+    lonely = [n for n in fallback if n not in wrote and n not in reasons]
+    for name, reason in fallback.items():
         reasons.setdefault(name, reason)
     # A plan replays copies, not a loader's `param.data = <view in another dtype>`.
     retyped = {
