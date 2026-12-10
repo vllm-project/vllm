@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import weakref
 
 import numpy as np
 import pytest
@@ -346,6 +347,54 @@ def test_fused_image_processor_matches_hf(image_processors, width: int, height: 
     assert fused.media_tokens_calculator(
         {"type": "image", "image": image}
     ) == hf.media_tokens_calculator({"type": "image", "image": image})
+
+
+def test_fused_preprocess_releases_resizes_with_exact_batch_outputs():
+    """Mixed batches retain their patch order without keeping every resize."""
+
+    class TrackingProcessor(KimiK25FusedVisionProcessor):
+        previous_resize: weakref.ReferenceType[np.ndarray] | None = None
+
+        def resize_image(
+            self, image: Image.Image, new_width: int, new_height: int
+        ) -> np.ndarray:
+            assert self.previous_resize is None or self.previous_resize() is None
+            resized = super().resize_image(image, new_width, new_height)
+            self.previous_resize = weakref.ref(resized)
+            return resized
+
+    config = {
+        "patch_size": 14,
+        "merge_kernel_size": 2,
+        "temporal_merge_kernel_size": 4,
+        "in_patch_limit": 65536,
+        "in_patch_limit_each_frame": 16384,
+        "in_patch_limit_video": 655360,
+        "patch_limit_on_one_side": 512,
+        "fixed_output_tokens": None,
+        "image_mean": [0.5] * 3,
+        "image_std": [0.5] * 3,
+    }
+    items = [
+        {"type": "image", "image": _noise_image(13, 9)},
+        {
+            "type": "video_chunk",
+            "video_chunk": [_noise_image(29, 17), _noise_image(25, 13)],
+        },
+        {"type": "image", "image": _noise_image(26, 57)},
+    ]
+    processor = TrackingProcessor(config)
+    for normalize in (True, False):
+        opts = dict(do_rescale=normalize, do_normalize=normalize, return_tensors="pt")
+        batched = processor.preprocess(items, **opts)
+        individual = [processor.preprocess([item], **opts) for item in items]
+        for field in ("grid_thws", "pixel_values"):
+            torch.testing.assert_close(
+                batched[field],
+                torch.cat([result[field] for result in individual]),
+                rtol=0,
+                atol=0,
+            )
 
 
 def _transparent_image(mode: str, width: int, height: int) -> Image.Image:
