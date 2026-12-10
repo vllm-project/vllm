@@ -78,6 +78,28 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             return self._zero_replay_start[:num_reqs]
         return super()._upload_replay_start(values, num_reqs)
 
+    # -- mono step glue of the draft and the FULL graphs --------------------
+    def full_graph_returns_outputs(self) -> bool:
+        return step_glue_on() or super().full_graph_returns_outputs()
+
+    def update_draft_decode_metadata(
+        self, attn_groups: Any, attn_metadata: dict[str, Any]
+    ) -> bool:
+        if not step_glue_on():
+            return super().update_draft_decode_metadata(attn_groups, attn_metadata)
+        from vllm.models.deepseek_v41.amd.mono import draft_swa_meta
+
+        return draft_swa_meta.update_groups(attn_groups, attn_metadata)
+
+    def prepare_draft_inputs(
+        self, shared: dict[str, Any], groups: list[dict[str, Any]]
+    ) -> bool:
+        if not step_glue_on():
+            return super().prepare_draft_inputs(shared, groups)
+        from vllm.models.deepseek_v41.amd.mono import draft_prepare
+
+        return draft_prepare.prepare_groups(shared, groups)
+
     # -- fused LM head / sampling / verify (mono/lm_head) ------------------
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         if not self._mono_head_supported():

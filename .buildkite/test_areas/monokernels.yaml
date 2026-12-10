@@ -33,8 +33,13 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/nvidia/model_state.py
+  - vllm/v1/attention/ops/metadata.py
+  - vllm/v1/worker/gpu/input_batch.py
+  - vllm/v1/worker/gpu/spec_decode/dflash/
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
+  - tests/models/test_dsv41_mono_head_merged.py
+  - tests/models/test_dsv41_mono_step_glue.py
   - tests/models/common/specialized_decode/reference.py
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
@@ -43,6 +48,12 @@ steps:
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
+  # TP4 merged LM-head tail against the stock tail; the step-glue launches
+  # against the per-group launches (1 GPU).
+  - >-
+    pytest -v -s
+    tests/models/test_dsv41_mono_head_merged.py
+    tests/models/test_dsv41_mono_step_glue.py
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
 
