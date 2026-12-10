@@ -305,6 +305,7 @@ class CandidateIndexer(SparseAttnIndexer):
         topk_indices_buffer: torch.Tensor,
         candidate_blocks: torch.Tensor,
         candidate_block_size: int,
+        ubatch_rows: bool = False,
     ) -> None:
         config = get_current_vllm_config()
         if dsa_indexer_uses_fp4(config):
@@ -322,6 +323,7 @@ class CandidateIndexer(SparseAttnIndexer):
             compress_ratio=k_cache.compress_ratio,
             candidate_blocks=candidate_blocks,
             candidate_block_size=candidate_block_size,
+            ubatch_rows=ubatch_rows,
         )
         self.config = config
         # Cache backends are resolved after model construction. Only caches

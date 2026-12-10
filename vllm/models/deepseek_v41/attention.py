@@ -95,6 +95,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 
 logger = init_logger(__name__)
 
@@ -296,6 +297,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     # workspace allocated in _forward_prefill and is also read by the dummy-run
     # path to pre-reserve that workspace.
     PREFILL_CHUNK_SIZE: ClassVar[int] = 4
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor | None:
+        """The calling DBO microbatch's rows of the shared top-k buffer."""
+        buffer = self._topk_indices_buffer
+        return None if buffer is None else dbo_ubatch_rows(buffer)
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._topk_indices_buffer = buffer
 
     # ---- attention-interface contract, declared by the platform subclass ----
 
@@ -1454,6 +1465,16 @@ class DeepseekV4Indexer(nn.Module):
     )
     attn_cls: ClassVar[type[SparseAttnIndexer]] = SparseAttnIndexer
 
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor | None:
+        """The calling DBO microbatch's rows of the shared top-k buffer."""
+        buffer = self._topk_indices_buffer
+        return None if buffer is None else dbo_ubatch_rows(buffer)
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._topk_indices_buffer = buffer
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1575,6 +1596,7 @@ class DeepseekV4Indexer(nn.Module):
                 topk_indices_buffer,
                 candidate_block_buffer,
                 candidate_block_size,
+                ubatch_rows=True,
             )
         else:
             self.indexer_op = self.attn_cls(
@@ -1585,13 +1607,14 @@ class DeepseekV4Indexer(nn.Module):
                 self.head_dim,
                 self.max_model_len,
                 self.max_total_seq_len,
-                self.topk_indices_buffer,
+                topk_indices_buffer,
                 skip_k_cache_insert=True,
                 use_fp4_cache=self.use_fp4_kv,
                 compress_ratio=self.compress_ratio,
                 candidate_blocks=candidate_block_buffer,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,
+                ubatch_rows=True,
             )
         # The fused Q kernel writes the per-head weights in the dtype the
         # scoring kernels take, so no cast runs per step. Its FP8 path emits

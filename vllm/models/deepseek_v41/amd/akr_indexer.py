@@ -30,6 +30,7 @@ from vllm.models.deepseek_v41.amd.akr_routes import (
     indexer_rows_ok,
     prepared,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_ubatch_rows
 
 logger = init_logger(__name__)
 
@@ -44,12 +45,12 @@ class IndexerState:
         self.bound = bound
         self.consumer = candidates is not None and not write
         self.candidates = candidates
-        self.buffers: Buffers | None = None
+        self.buffers: list[Buffers] | None = None
 
 
 class Buffers:
     """Static outputs shared by every indexer layer of one device (the layers
-    run one after another on one stream)."""
+    run one after another on one stream), one set per DBO microbatch."""
 
     def __init__(self, device: torch.device) -> None:
         i32 = torch.int32
@@ -124,8 +125,8 @@ def _run_decode(layer, st: IndexerState, q, q_scale, weights) -> bool:
     block_table = comp.block_table[: rows // next_n]
     if block_table.dtype != torch.int32 or block_table.stride(1) != 1:
         return False
-    buffers = st.buffers
-    assert buffers is not None
+    assert st.buffers is not None
+    buffers = st.buffers[dbo_current_ubatch_id()]
     ragged = mxfp4_indexer_ragged(
         slots=buffers.slots[: rows * TOPK],
         indptr=buffers.indptr[: rows + 1],
@@ -143,7 +144,9 @@ def _run_decode(layer, st: IndexerState, q, q_scale, weights) -> bool:
         row_ends,
     )
     out = layer.topk_indices_buffer[:rows]
-    candidates = None if st.candidates is None else st.candidates[:rows]
+    candidates = (
+        None if st.candidates is None else dbo_ubatch_rows(st.candidates)[:rows]
+    )
     if st.consumer:
         st.topk.candidate_topk(*args, candidates, out, ragged=ragged)
     else:
@@ -154,7 +157,7 @@ def _run_decode(layer, st: IndexerState, q, q_scale, weights) -> bool:
             ragged=ragged,
             scores=buffers.scores_for(st.bound),
         )
-    layer._topk_ragged_cache = {
+    layer._topk_ragged_cache[dbo_current_ubatch_id()] = {
         layer.compress_ratio: (ragged.slots, ragged.indptr, ragged.lens)
     }
     layer.akr.ragged_fresh = True
@@ -225,9 +228,12 @@ def post_load(model, draft: bool) -> None:
         on.append(layer)
     if not on:
         return
-    buffers = Buffers(on[0].topk_indices_buffer.device)
+    device = on[0].topk_indices_buffer.device
+    num_ubatches = max(1, cfg.parallel_config.num_ubatches)
+    buffers = [Buffers(device) for _ in range(num_ubatches)]
     for layer in on:
         layer.akr.indexer.buffers = buffers
         # allocate the shared workspace before graph capture
-        buffers.scores_for(layer.akr.indexer.bound)
+        for ubatch_buffers in buffers:
+            ubatch_buffers.scores_for(layer.akr.indexer.bound)
     logger.info("amd_kernels indexer on %d of %d index layers", len(on), len(layers))
