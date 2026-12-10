@@ -23,6 +23,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import triton
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionLayer,
@@ -45,15 +46,30 @@ from vllm.v1.worker.workspace import (
 # so the two cannot drift). Both are hardware dependent.
 _MIN_WORK_PER_SPLIT = 512
 _SPLIT_OCCUPANCY_MULTIPLIER = 2
+# Batch invariance: a split every _BI_SPLIT_LEN keys, at most _BI_MAX_SPLITS.
+_BI_SPLIT_LEN = 1024
+_BI_MAX_SPLITS = 128
 
 
-def _compute_num_kv_splits(max_seq_len: int, sm_count: int) -> int:
-    # Power of 2 to avoid excessive kernel instantiations, capped by an SM-based
-    # maximum (occupancy multiplier allows multiple blocks per SM
-    # for latency hiding).
+def _compute_num_kv_splits(max_seq_len: int, sm_count: int, split_len: int = 0) -> int:
+    # Power of 2 to avoid excessive kernel instantiations.
+    if split_len:
+        return triton.next_power_of_2(cdiv(max_seq_len, split_len))
+    # Capped by an SM-based maximum (occupancy multiplier allows multiple blocks
+    # per SM for latency hiding).
     ideal_splits = triton.next_power_of_2(max(1, max_seq_len // _MIN_WORK_PER_SPLIT))
     max_splits = sm_count * _SPLIT_OCCUPANCY_MULTIPLIER
     return min(ideal_splits, max_splits)
+
+
+def _decode_split_len(max_kv_len: int) -> int:
+    """Under batch invariance, decode starts a split every this many keys, so a
+    request's splits depend on its own length, not on the batch; `max_kv_len` is
+    the longest a decode row can attend to. 0 (even splits) otherwise."""
+    if not envs.VLLM_BATCH_INVARIANT:
+        return 0
+    # Longer splits only where _BI_MAX_SPLITS would not cover max_kv_len.
+    return _BI_SPLIT_LEN * cdiv(max_kv_len, _BI_SPLIT_LEN * _BI_MAX_SPLITS)
 
 
 def _reserve_attn_logits_workspace(
@@ -79,6 +95,7 @@ def _reserve_attn_logits_workspace(
     max_splits = _compute_num_kv_splits(
         max_kv_len,
         current_platform.num_compute_units(),
+        _decode_split_len(max_kv_len),
     )
     current_workspace_manager().get_simultaneous(
         ((max_decode_rows, q_num_heads, max_splits, kv_lora_rank + 1), torch.float32),
@@ -277,6 +294,11 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
 
         self._sm_count = current_platform.num_compute_units()
         self._vllm_config = get_current_vllm_config()
+        # The longest a decode row attends to.
+        self._max_kv_len = self._vllm_config.model_config.max_model_len
+        if sliding_window is not None:
+            self._max_kv_len = min(self._max_kv_len, sliding_window)
+        self._split_len = _decode_split_len(self._max_kv_len)
 
     def reserve_workspace(self) -> None:
         # The builder reserves after memory profiling; reserve its upper bound
@@ -312,16 +334,12 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             "nvfp4_ds_mla",
         ):
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
-        if envs.VLLM_BATCH_INVARIANT:
-            num_kv_splits: tuple[int, ...] = (1,)
-        else:
-            max_kv_len = self._vllm_config.model_config.max_model_len
-            if self.decode_sliding_window is not None:
-                max_kv_len = min(max_kv_len, self.decode_sliding_window)
-            max_splits = _compute_num_kv_splits(max_kv_len, self._sm_count)
-            num_kv_splits = tuple(
-                sorted({1 << i for i in range(max_splits.bit_length())} | {max_splits})
-            )
+        max_splits = _compute_num_kv_splits(
+            self._max_kv_len, self._sm_count, self._split_len
+        )
+        num_kv_splits = tuple(
+            sorted({1 << i for i in range(max_splits.bit_length())} | {max_splits})
+        )
         num_heads = self.num_heads * self.dcp_world_size
         dtype = self._vllm_config.model_config.dtype
         sliding_window = self.decode_sliding_window or 0
@@ -336,6 +354,7 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             kv_token_stride=kv_cache.stride(1),
             num_kv_splits=num_kv_splits,
             sliding_window=sliding_window,
+            split_len=self._split_len,
         )
         _decode_softmax_reducev_fwd.register_warmup(
             dtype=dtype,
@@ -343,6 +362,7 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             kv_lora_rank=self.kv_lora_rank,
             num_kv_splits=num_kv_splits,
             sliding_window=sliding_window,
+            split_len=self._split_len,
         )
 
     def forward_mqa(
@@ -368,14 +388,10 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         # The DCP combine weights each rank's output by exp(lse_r - lse); keep it fp32.
         lse = torch.empty(B, q_num_heads, dtype=torch.float32, device=q.device)
 
-        # For batch invariance, use only 1 split to ensure deterministic reduction
-        if envs.VLLM_BATCH_INVARIANT:
-            num_kv_splits = 1
-        else:
-            max_kv_len = attn_metadata.max_seq_len
-            if self.decode_sliding_window is not None:
-                max_kv_len = min(max_kv_len, self.decode_sliding_window)
-            num_kv_splits = _compute_num_kv_splits(max_kv_len, self._sm_count)
+        max_kv_len = min(attn_metadata.max_seq_len, self._max_kv_len)
+        num_kv_splits = _compute_num_kv_splits(
+            max_kv_len, self._sm_count, self._split_len
+        )
 
         # NOTE: the +1 stores the LogSumExp (LSE) that the stage2 kernel uses to
         # merge partial attention outputs across splits. The scratch is served
@@ -446,6 +462,7 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             v_scale=layer._k_scale,
             is_mla=True,
             sliding_window=self.decode_sliding_window,
+            split_len=self._split_len,
         )
 
         return o, lse
