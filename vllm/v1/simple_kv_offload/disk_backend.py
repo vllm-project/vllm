@@ -198,6 +198,12 @@ class DiskBackend:
         q = self._store_queue if is_store else self._load_queue
         q.put((src_blocks, dst_blocks, event_idx, events_list, wait_event))
 
+    def take_load_failures(self) -> set[int]:
+        """Drain the block ids whose load copy failed (GPU blocks)."""
+        # The disk backend has no batched DMA submission to fail as a unit; a
+        # failed pread surfaces through the shared event list instead.
+        return set()
+
     def shutdown(self) -> None:
         if self._shutdown:
             return

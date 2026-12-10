@@ -49,6 +49,12 @@ Native offload core
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
+A block stays readable until its copy lands, and that rule is enforced in
+`BlockPool` through `unpin_blocks(..., hold=)` and `release_hold`, not in a
+connector. A connector that copies out of a released block fires both:
+`unpin_blocks` with its hold predicate when the copy is queued, and
+`release_hold` when the copy completes, fails, or is abandoned.
+
 ## Boundary rules
 
 1. **Threads.** Every scheduler-side hook runs on the EngineCore busy-loop

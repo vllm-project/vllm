@@ -261,6 +261,10 @@ class SimpleCPUOffloadScheduler:
         self._reqs_to_store: dict[str, StoreRequestState] = {}
         self._store_event_to_reqs: dict[int, list[str]] = {}
         self._in_flight_store_gpu_blocks: set[int] = set()
+        # GPU blocks whose store copy is queued or in flight. They are released
+        # back to the GPU pool under a hold, so the pool counts them free again
+        # but does not hand them out until their copy lands (or fails).
+        self._store_held_gpu_blocks: set[int] = set()
         self._pending_finished_stores: dict[str, TransferMeta] = {}
         self._abandoned_reqs_to_load: dict[str, LoadRequestState] = {}
 
@@ -579,6 +583,10 @@ class SimpleCPUOffloadScheduler:
             self._store_event_to_blocks[store_event] = TransferMeta(
                 store_gpu, store_cpu, store_meta
             )
+            # Blocks reach here pinned once by touch() for the transfer. Hand
+            # the capacity back under a hold: the copy is only queued, so the
+            # pool must not reuse the block until the store lands.
+            self._hold_store_blocks(store_gpu)
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
                 for req_id in store_req_ids:
@@ -1230,22 +1238,75 @@ class SimpleCPUOffloadScheduler:
                         )
                     )
 
-        # Free CPU and GPU blocks' ref counts to turn them into prefix cache.
-        # Lazy stores come from the GPU eviction end; return them there.
+        # Free CPU blocks' ref counts to turn them into prefix cache. The GPU
+        # blocks were already released under a hold when the copy was queued:
+        # dropping it here is what makes them reusable.
         self.cpu_block_pool.free_blocks(cpu_blocks)
-        self._gpu_block_pool.free_blocks(
-            (self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids),
-            evict_first=self._lazy_mode,
+        self._finish_gpu_store_blocks(gpu_block_ids)
+
+    def _hold_store_blocks(self, gpu_block_ids: list[int]) -> None:
+        """Release store blocks to the GPU pool under a hold.
+
+        Each block is pinned once by `touch()` for its transfer. Releasing it
+        through `unpin_blocks(..., hold=...)` returns its capacity to the pool
+        while the copy is still queued: `get_new_blocks` skips a held block, so
+        it is not reused before the copy lands. The hold is dropped when the
+        store completes, fails, or is abandoned (`_finish_gpu_store_blocks`).
+        """
+        pool = self._gpu_block_pool
+        assert pool is not None
+        fresh = [
+            bid
+            for bid in dict.fromkeys(gpu_block_ids)
+            if bid not in self._store_held_gpu_blocks
+        ]
+        if not fresh:
+            return
+        self._store_held_gpu_blocks.update(fresh)
+        pool.unpin_blocks(
+            [pool.blocks[bid] for bid in fresh],
+            self._forget_store_hold,
+            hold=self._is_store_held,
         )
+
+    def _is_store_held(self, block: "KVCacheBlock") -> bool:
+        """Hold predicate: True while the block's store copy is in flight.
+
+        Called once per candidate block in the allocation path, so it is a set
+        membership test and nothing more.
+        """
+        return block.block_id in self._store_held_gpu_blocks
+
+    def _forget_store_hold(self, block: "KVCacheBlock") -> None:
+        self._store_held_gpu_blocks.discard(block.block_id)
+
+    def _finish_gpu_store_blocks(self, gpu_block_ids: Iterable[int]) -> None:
+        """Drop the holds a store took; free blocks that were never held.
+
+        Called on completion, on failure (the copy thread reports the store
+        event anyway) and when a transfer is abandoned by `reset()`.
+        """
+        pool = self._gpu_block_pool
+        assert pool is not None
+        still_pinned: list[int] = []
+        for block_id in dict.fromkeys(gpu_block_ids):
+            if block_id in self._store_held_gpu_blocks:
+                self._store_held_gpu_blocks.discard(block_id)
+                pool.release_hold(block_id)
+            else:
+                still_pinned.append(block_id)
+        if still_pinned:
+            pool.free_blocks(
+                (pool.blocks[bid] for bid in still_pinned),
+                evict_first=self._lazy_mode,
+            )
 
     def _release_transfer_refs(self, transfer: TransferMeta) -> None:
         """Release transfer refs without making copied data cacheable."""
         cpu_blocks = [self.cpu_block_pool.blocks[bid] for bid in transfer.cpu_block_ids]
         self.cpu_block_pool.free_blocks(cpu_blocks)
         assert self._gpu_block_pool is not None
-        self._gpu_block_pool.free_blocks(
-            self._gpu_block_pool.blocks[bid] for bid in transfer.gpu_block_ids
-        )
+        self._finish_gpu_store_blocks(transfer.gpu_block_ids)
 
     def has_pending_stores(self) -> bool:
         """Return True if a store transfer is queued or in flight."""
@@ -1522,6 +1583,14 @@ class SimpleCPUOffloadScheduler:
 
         self._store_event_to_blocks.clear()
         self._in_flight_store_gpu_blocks.clear()
+        # An abandoned store keeps its hold bookkeeping: its completion path is
+        # what drops the hold, and a forgotten block would be freed a second
+        # time when the abandoned DMA reports in.
+        self._store_held_gpu_blocks = {
+            block_id
+            for transfer in self._abandoned_store_event_to_blocks.values()
+            for block_id in transfer.gpu_block_ids
+        }
 
         # Loads that have not been sent to the worker cannot have running DMA.
         # In-flight loads stay pinned and are cleaned up on completion.

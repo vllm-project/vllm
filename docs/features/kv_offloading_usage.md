@@ -751,6 +751,10 @@ a `hold` predicate (`unpin_blocks(..., hold=...)`). The block is not reused
 until the caller drops the hold with `release_hold`, so the copy cannot race a
 fresh write. The default, `hold=None`, leaves allocation order unchanged.
 
+`SimpleCPUOffloadConnector` takes this hold on its store path and keeps it
+until the `OffloadingConnector` migration lands, so the same race is not fixed
+twice in two connectors in the meantime.
+
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).
