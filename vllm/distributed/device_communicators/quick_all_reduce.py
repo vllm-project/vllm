@@ -45,17 +45,19 @@ class QuickReduceRegime(Enum):
 KB = 1024
 MB = 1024 * KB
 
-_in_draft: ContextVar[bool] = ContextVar("vllm_quick_reduce_in_draft", default=False)
+_skip_quick_reduce: ContextVar[bool] = ContextVar(
+    "vllm_skip_quick_reduce", default=False
+)
 
 
 @contextmanager
-def draft_quick_reduce() -> Generator[None]:
-    """Mark all-reduces issued in this context as the draft model's."""
-    token = _in_draft.set(True)
+def skip_quick_reduce() -> Generator[None]:
+    """Route all-reduces issued in this context away from QuickReduce."""
+    token = _skip_quick_reduce.set(True)
     try:
         yield
     finally:
-        _in_draft.reset(token)
+        _skip_quick_reduce.reset(token)
 
 
 class QuickAllReduce:
@@ -188,7 +190,6 @@ class QuickAllReduce:
         # due to slower match operations
         # If environment variable is set to 1, we convert input to fp16
         self.use_fp16_kernels = envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16
-        self.draft_full_precision = envs.VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION
         regime_str = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
         if regime_str not in QuickReduceRegime.__members__:
             logger.warning(
@@ -368,7 +369,7 @@ class QuickAllReduce:
 
     def should_quick_allreduce(self, inp: torch.Tensor):
         """Check if quickreduce is available."""
-        if self.disabled or (self.draft_full_precision and _in_draft.get()):
+        if self.disabled or _skip_quick_reduce.get():
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False

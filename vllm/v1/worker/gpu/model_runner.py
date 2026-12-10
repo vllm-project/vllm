@@ -20,7 +20,7 @@ import functools
 import gc
 import time
 from collections.abc import Generator, Iterable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -47,7 +47,7 @@ from vllm.distributed.aux_output_connector.worker import (
     get_aux_output_connector,
 )
 from vllm.distributed.device_communicators.quick_all_reduce import (
-    draft_quick_reduce,
+    skip_quick_reduce,
 )
 from vllm.distributed.parallel_state import (
     get_dcp_group,
@@ -629,7 +629,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with (
             use_workspace_lane(self._draft_workspace_lane),
             single_pp_stage(),
-            draft_quick_reduce(),
+            skip_quick_reduce()
+            if envs.VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION
+            else nullcontext(),
         ):
             yield
 
