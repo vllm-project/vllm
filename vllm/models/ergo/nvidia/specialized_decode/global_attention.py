@@ -78,7 +78,7 @@ def bulk_copy_to_peer(dst, src, size: int, mbar, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def _tmem_ld_red_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
+def tmem_ld_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
     """32 columns of this warp's TMEM lanes and their max in one op
     (tcgen05.ld.red, SM103 only; no CuTe or NVVM op for it)."""
     taddr = (Int32(row) << Int32(16)) | Int32(col)
@@ -96,26 +96,6 @@ def _tmem_ld_red_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
         Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(33)
     ]
     return vals[:32], vals[32]
-
-
-def tmem_ld_row_max(row: Int32, col: Int32, ld_red: bool) -> tuple:
-    """128 TMEM columns of this warp's lanes (4 x 32) and their max, after one
-    wait_ld. SM103 reduces in the load; SM100 takes the max after the wait."""
-    mx = Float32(NEG_INF)
-    if ld_red:
-        vs = []
-        for c in range(4):
-            v, m = _tmem_ld_red_max_x32(row, col + 32 * c)
-            vs.append(v)
-            mx = cute.arch.fmax(mx, m)
-        tcgen05.wait_ld()
-    else:
-        vs = [tcgen05.ld(row, col + 32 * c, "32x32b", 32) for c in range(4)]
-        tcgen05.wait_ld()
-        for v in vs:
-            for e in range(32):
-                mx = cute.arch.fmax(mx, v[e])
-    return vs, mx
 
 
 def load_f32x4_cg(rows: cute.Tensor, z, chunk) -> cute.TensorSSA:
@@ -521,21 +501,77 @@ class ErgoGlobalAttnKernel:
             cute.arch.setmaxregister_decrease(REG_MERGE)
         else:
             cute.arch.setmaxregister_increase(REG_MERGE)
-        self._merge_tail(
-            slot,
-            recv,
-            b_recv,
-            s_is_last,
-            thread_idx,
-            warp,
-            lane,
-            cta_rank,
-            s_merge_meta[1],
-            s_merge_meta[0],
-            out,
-            workspace,
-            v_scale,
+        # Merge tail; re-read from SMEM (see s_merge_meta).
+        cluster_idx = s_merge_meta[1]
+        active_clusters = s_merge_meta[0]
+        cute.arch.cluster_wait()
+        if warp == Int32(0):
+            with cute.arch.elect_one():
+                # Staggered peer order so the 7 copies don't all target one CTA.
+                for d in cutlass.range_constexpr(1, self.cluster_size):
+                    peer = (cta_rank + Int32(d)) & Int32(self.cluster_size - 1)
+                    bulk_copy_to_peer(
+                        cute.arch.map_dsmem_ptr(
+                            recv[None, None, cta_rank].iterator, peer
+                        ),
+                        slot[None, None, peer].iterator,
+                        self.peer_bytes,
+                        cute.arch.map_dsmem_ptr(b_recv, peer),
+                    )
+        cute.arch.mbarrier_wait(b_recv, 0)
+        cute.arch.cluster_arrive_relaxed()
+
+        # Cross-cluster workspace: ticket counters, then FP32 partials
+        # [dim | lse, token, cluster, rank].
+        counters = cute.make_tensor(
+            cute.recast_ptr(workspace.iterator, dtype=Uint32),
+            cute.make_layout(COUNTER_BYTES // 4),
         )
+        parts = cute.make_tensor(
+            cute.recast_ptr(workspace.iterator + COUNTER_BYTES, dtype=Float32),
+            cute.make_layout(
+                (
+                    self.slot_bytes // 4,
+                    self.q_tokens,
+                    self.num_clusters,
+                    self.cluster_size,
+                )
+            ),
+        )
+        merge_threads = self.q_tokens * 32
+        if thread_idx < Int32(merge_threads):
+            self._merge_cluster(
+                slot,
+                recv,
+                warp,
+                lane,
+                cta_rank,
+                cluster_idx,
+                active_clusters,
+                parts,
+                out,
+                v_scale,
+            )
+            if active_clusters > Int32(1):
+                # Only the merge threads wrote partials: a named barrier over them.
+                cute.arch.barrier(barrier_id=BAR_MERGE, number_of_threads=merge_threads)
+                if thread_idx == Int32(0):
+                    arrived = cute.arch.atomic_add(
+                        counters.iterator + cta_rank,
+                        Uint32(1),
+                        sem="acq_rel",
+                        scope="gpu",
+                    )
+                    last = arrived == Uint32(active_clusters - 1)
+                    if last:
+                        cute.arch.atomic_exch(counters.iterator + cta_rank, Uint32(0))
+                    s_is_last[0] = Int32(last)
+                cute.arch.barrier(barrier_id=BAR_MERGE, number_of_threads=merge_threads)
+                if s_is_last[0] != Int32(0):
+                    self._merge_clusters(
+                        parts, warp, lane, cta_rank, active_clusters, out, v_scale
+                    )
+        cute.arch.cluster_wait()
 
     # --- TMA warps (one for K, one for V) -------------------------------------
 
@@ -869,7 +905,23 @@ class ErgoGlobalAttnKernel:
                 tcgen05.fence_after_thread_sync()
                 tile_start = (first_tile + i) * TILE
 
-                vs, raw_max = tmem_ld_row_max(tmem_lane0, s_col, self.ld_red)
+                # S row and its max behind one wait_ld: SM103 reduces in the
+                # load, SM100 takes the max after the wait.
+                vs = []
+                raw_max = Float32(NEG_INF)
+                for c in cutlass.range_constexpr(4):
+                    col = s_col + 32 * c
+                    if const_expr(self.ld_red):
+                        v, m = tmem_ld_max_x32(tmem_lane0, col)
+                        raw_max = cute.arch.fmax(raw_max, m)
+                    else:
+                        v = tcgen05.ld(tmem_lane0, col, "32x32b", 32)
+                    vs.append(v)
+                tcgen05.wait_ld()
+                if const_expr(not self.ld_red):
+                    for c in cutlass.range_constexpr(4):
+                        for e in cutlass.range_constexpr(32):
+                            raw_max = cute.arch.fmax(raw_max, vs[c][e])
 
                 if tile_start + TILE > new_from:
                     # Tiles holding the new keys: causal mask, then rescale.
@@ -967,92 +1019,6 @@ class ErgoGlobalAttnKernel:
                 )
 
     # --- Cluster & cross-cluster merge tail -----------------------------------
-
-    @cute.jit
-    def _merge_tail(
-        self,
-        slot,
-        recv,
-        b_recv,
-        s_is_last,
-        thread_idx,
-        warp,
-        lane,
-        cta_rank,
-        cluster_idx,
-        active_clusters,
-        out,
-        workspace,
-        v_scale,
-    ) -> None:
-        cute.arch.cluster_wait()
-        if warp == Int32(0):
-            with cute.arch.elect_one():
-                # Staggered peer order so the 7 copies don't all target one CTA.
-                for d in cutlass.range_constexpr(1, self.cluster_size):
-                    peer = (cta_rank + Int32(d)) & Int32(self.cluster_size - 1)
-                    bulk_copy_to_peer(
-                        cute.arch.map_dsmem_ptr(
-                            recv[None, None, cta_rank].iterator, peer
-                        ),
-                        slot[None, None, peer].iterator,
-                        self.peer_bytes,
-                        cute.arch.map_dsmem_ptr(b_recv, peer),
-                    )
-        cute.arch.mbarrier_wait(b_recv, 0)
-        cute.arch.cluster_arrive_relaxed()
-
-        # Cross-cluster workspace: ticket counters, then FP32 partials
-        # [dim | lse, token, cluster, rank].
-        counters = cute.make_tensor(
-            cute.recast_ptr(workspace.iterator, dtype=Uint32),
-            cute.make_layout(COUNTER_BYTES // 4),
-        )
-        parts = cute.make_tensor(
-            cute.recast_ptr(workspace.iterator + COUNTER_BYTES, dtype=Float32),
-            cute.make_layout(
-                (
-                    self.slot_bytes // 4,
-                    self.q_tokens,
-                    self.num_clusters,
-                    self.cluster_size,
-                )
-            ),
-        )
-        merge_threads = self.q_tokens * 32
-        if thread_idx < Int32(merge_threads):
-            self._merge_cluster(
-                slot,
-                recv,
-                warp,
-                lane,
-                cta_rank,
-                cluster_idx,
-                active_clusters,
-                parts,
-                out,
-                v_scale,
-            )
-            if active_clusters > Int32(1):
-                # Only the merge threads wrote partials: a named barrier over them.
-                cute.arch.barrier(barrier_id=BAR_MERGE, number_of_threads=merge_threads)
-                if thread_idx == Int32(0):
-                    arrived = cute.arch.atomic_add(
-                        counters.iterator + cta_rank,
-                        Uint32(1),
-                        sem="acq_rel",
-                        scope="gpu",
-                    )
-                    last = arrived == Uint32(active_clusters - 1)
-                    if last:
-                        cute.arch.atomic_exch(counters.iterator + cta_rank, Uint32(0))
-                    s_is_last[0] = Int32(last)
-                cute.arch.barrier(barrier_id=BAR_MERGE, number_of_threads=merge_threads)
-                if s_is_last[0] != Int32(0):
-                    self._merge_clusters(
-                        parts, warp, lane, cta_rank, active_clusters, out, v_scale
-                    )
-        cute.arch.cluster_wait()
 
     @cute.jit
     def _merge_cluster(
