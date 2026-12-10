@@ -469,10 +469,10 @@ class ErgoMegaMoE(nn.Module):
                 *self._events,
                 self._aux_stream if overlap else None,
             )
-            # One all-reduce sums both partial outputs.
+            # One 2-D all-reduce sums both partial outputs.
             routed, shared = tensor_model_parallel_all_reduce(
-                torch.stack((routed, shared))
-            )
+                torch.cat((routed, shared))
+            ).chunk(2)
             return routed, shared
         return experts(x, *self._route(x)), None
 
