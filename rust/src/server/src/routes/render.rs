@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
-use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -13,9 +12,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::from_fn;
 use axum::routing::{get, post};
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
@@ -276,33 +273,14 @@ fn resolve_mm_payload(mm_payload: Option<MmPayload>, return_mm_kwargs: Option<bo
     })
 }
 
-/// The render options Python's Messages and Responses requests also carry,
-/// read from the same body as the route's request.
+/// A Messages request plus the render options Python's Messages request also
+/// carries.
 #[derive(Deserialize)]
-#[serde(remote = "Self")]
-struct RenderOptions {
+pub(crate) struct MessagesRenderRequest {
+    #[serde(flatten, deserialize_with = "crate::json_body::flattened")]
+    request: MessagesRequest,
     mm_payload: Option<MmPayload>,
     return_mm_kwargs: Option<bool>,
-}
-
-impl<'de> Deserialize<'de> for RenderOptions {
-    /// Only from an object: from an array, the derived impl would take the
-    /// elements as the options and blame one of them for the body's shape.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Object;
-        impl<'de> Visitor<'de> for Object {
-            type Value = RenderOptions;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RenderOptions, A::Error> {
-                RenderOptions::deserialize(MapAccessDeserializer::new(map))
-            }
-        }
-        deserializer.deserialize_map(Object)
-    }
 }
 
 /// `/v1/messages/render` on both the render-only server and, with
@@ -316,19 +294,11 @@ pub(crate) async fn render_messages<S: RenderContext>(
     headers: HeaderMap,
     body: Result<JsonBody, JsonRejection>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let (
-        RenderOptions {
-            mm_payload,
-            return_mm_kwargs,
-        },
+    let MessagesRenderRequest {
         request,
-    ): (_, MessagesRequest) = {
-        // Scoped so the raw body is released before rendering. The options
-        // are read first, as their errors came first when they were fields
-        // beside the flattened request.
-        let body = body?;
-        (body.parse()?, body.parse()?)
-    };
+        mm_payload,
+        return_mm_kwargs,
+    } = body?.parse()?;
     let model = request.model().to_string();
     let lora_resolution = state.resolve_model(Some(&model)).await;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
@@ -360,6 +330,16 @@ pub(crate) async fn render_messages<S: RenderContext>(
     )?))
 }
 
+/// A Responses request plus the render options Python's Responses request also
+/// carries.
+#[derive(Deserialize)]
+pub(crate) struct ResponsesRenderRequest {
+    #[serde(flatten, deserialize_with = "crate::json_body::flattened")]
+    request: ResponsesRequest,
+    mm_payload: Option<MmPayload>,
+    return_mm_kwargs: Option<bool>,
+}
+
 /// `/v1/responses/render` on both the render-only server and, with
 /// `--enable-scale-out`, the engine-backed server. The body is lowered by the
 /// `/v1/responses` route's own conversion, so the tokens are the ones that
@@ -371,19 +351,11 @@ pub(crate) async fn render_responses<S: RenderContext>(
     headers: HeaderMap,
     body: Result<JsonBody, JsonRejection>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let (
-        RenderOptions {
-            mm_payload,
-            return_mm_kwargs,
-        },
+    let ResponsesRenderRequest {
         request,
-    ): (_, ResponsesRequest) = {
-        // Scoped so the raw body is released before rendering. The options
-        // are read first, as their errors came first when they were fields
-        // beside the flattened request.
-        let body = body?;
-        (body.parse()?, body.parse()?)
-    };
+        mm_payload,
+        return_mm_kwargs,
+    } = body?.parse()?;
     if request.previous_response_id.is_some() {
         bail_invalid_request!(
             param = "previous_response_id",

@@ -19,9 +19,7 @@ use crate::error::{ApiError, param_segments};
 
 /// A buffered JSON request body, deserialized on demand.
 ///
-/// Unlike [`Json`], the body can be read into several types from the same
-/// object (the render routes read the render options and the route's request
-/// apart), and an error inside a [`flattened`] member keeps its path.
+/// Unlike [`Json`], an error inside a [`flattened`] member keeps its path.
 pub(crate) struct JsonBody(Bytes);
 
 impl<S: Send + Sync> FromRequest<S> for JsonBody {
