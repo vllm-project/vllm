@@ -26,6 +26,58 @@ class AiterFlydslMxfp4Experts(AiterExperts):
     (a4w4), selected by VLLM_ROCM_USE_AITER_MOE_SITUV2."""
 
     @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from aiter.ops.shuffle import (
+            interleave_gate_up_rows,
+            moe_shuffle_scale,
+            moe_shuffle_weight,
+        )
+
+        num_experts = w13_weight.shape[0]
+        fp4_dtype = torch.float4_e2m1fn_x2
+        e8m0_dtype = torch.float8_e8m0fnu
+
+        w13_raw = w13_weight.data.view(fp4_dtype)
+        w2_raw = w2_weight.data.view(fp4_dtype)
+        w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
+        w2_scale_raw = w2_weight_scale.data.view(e8m0_dtype)
+        w13_scale_raw = w13_scale_raw.view(-1, w13_scale_raw.shape[-1])
+        w2_scale_raw = w2_scale_raw.view(-1, w2_scale_raw.shape[-1])
+
+        # gfx1250 FlyDSL only accepts gate/up-interleaved w13; must match
+        # this class's gate_mode.
+        w13 = moe_shuffle_weight(
+            w13_raw, num_experts, is_guinterleave=True, gate_up=True
+        )
+        w2 = moe_shuffle_weight(
+            w2_raw, num_experts, is_guinterleave=False, gate_up=False
+        )
+        w13_scale = moe_shuffle_scale(
+            w13_scale_raw, num_experts, is_guinterleave=True, gate_up=True
+        )
+        w2_scale = moe_shuffle_scale(
+            w2_scale_raw, num_experts, is_guinterleave=False, gate_up=False
+        )
+        w13.is_shuffled = True
+        w2.is_shuffled = True
+
+        if w13_bias is not None:
+            w13_bias = interleave_gate_up_rows(w13_bias.data.to(torch.float32))
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.float32)
+
+        return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
