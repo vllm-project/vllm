@@ -5,7 +5,7 @@ meta:
   provider: "DeepSeek"
   description: "DeepSeek V4.1 Flash vision-language MoE (552B backbone; 8B active per prompt token, 16B per output token) combining sliding-window plus compressed sparse attention with a two-level indexer, engram n-gram memory, hyper-connections, and a DSpark multi-token draft head."
   date_added: 2026-09-09
-  date_updated: 2026-12-09
+  date_updated: 2026-12-10
   tasks:
     - text
     - multimodal
@@ -1704,8 +1704,8 @@ presets:
     variants: [fp8, default]
     workload: "Agentic (InferenceX AgentX)"
     description: "Two or three DEP2 (two DEP4 at 2048) prefill workers, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE and the amd_kernels routes, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
-    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 312549e1c9e12ba809f93fbc561d4857d9a343c6 }
-    image: "vllm/vllm-openai-rocm:nightly-f07ca06331e194be6b7ef56504f38a0f258535ee@sha256:9568bcda8769922d290d1f7430213e2cccf9dcd0f7cabc7c9e72135ca4d0656a"
+    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: __IX_REVISION__ }
+    image: "vllm/vllm-openai-rocm:nightly-__NIGHTLY_SHA__@__NIGHTLY_DIGEST__"
     select:
       pd_connector: mooncake
       kv_offload: simple
@@ -1782,12 +1782,13 @@ presets:
           - "8"
         env: { MC_MAX_MR_SIZE: "1073741824" }
         json_args:
-          "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: null, cpu_bytes_to_use: 300000000000, lazy_offload: false, cpu_lru_eviction: true, canonical_kv: true } } }
+          "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use_per_rank: null, cpu_bytes_to_use: 150000000000, lazy_offload: false, cpu_lru_eviction: true, canonical_kv: true } } }
       decode:
         nodes: 1
         parallelism: dep
-        # Every amd_kernels route on; the static expert placement comes with
-        # vllm-project/vllm#72383.
+        # Every amd_kernels route on, and the static expert placement vLLM
+        # ships for this layout (vllm-project/vllm#72383): 49 slots per rank,
+        # no runtime rebalancing.
         args:
           - "--all2all-backend"
           - "mori"
@@ -1795,6 +1796,9 @@ presets:
           - "aiter_mega_moe"
           - "--kernel-config"
           - '{"amd_kernels":{"enabled":true}}'
+          - "--enable-eplb"
+          - "--eplb-config"
+          - '{"initial_placement":"expert_plan_S49.npz","rebalance":false}'
           - "--engram-config"
           - '{"cpu_offload":false,"embedding_across_dp":true}'
           - "--gpu-memory-utilization"
@@ -1816,7 +1820,7 @@ presets:
         json_args:
           "--compilation-config": { cudagraph_mode: null, cudagraph_capture_sizes: [6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78, 84, 90, 96, 102, 108, 114, 120, 126, 132, 138, 144, 150, 156, 162, 168, 174, 180, 186, 192, 198, 204, 210, 216, 222, 228, 234, 240, 246, 252, 258, 264, 270, 276, 282, 288, 294, 300, 306, 312, 318, 324, 330, 336, 342, 348, 354, 360, 366, 372, 378, 384, 390, 396, 402, 408, 414, 420, 426, 432], max_cudagraph_capture_size: 432 }
     # Two prefill workers (12 GPUs) at 512 and 768, three (14 GPUs) at 1024 and
-    # 1280, each rank's host KV tier halved; two DEP4 workers (16 GPUs) at 2048.
+    # 1280; two DEP4 workers (16 GPUs) at 2048.
     points:
       c512:
         label: "512 (2 prefill workers)"
@@ -1828,17 +1832,9 @@ presets:
       c1024:
         label: "1024 (3 prefill workers)"
         concurrency: 1024
-        roles:
-          prefill:
-            json_args:
-              "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use: 150000000000 } } }
       c1280:
         label: "1280 (3 prefill workers)"
         concurrency: 1280
-        roles:
-          prefill:
-            json_args:
-              "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use: 150000000000 } } }
       c2048:
         label: "2048 (2 DEP4 prefill workers)"
         concurrency: 2048
@@ -1846,8 +1842,6 @@ presets:
           prefill:
             # One worker is DEP4 (TP1, DP4, EP4) on four GPUs; a node holds two.
             devices: [0, 1, 2, 3]
-            json_args:
-              "--kv-transfer-config": { SimpleCPUOffloadConnector: { kv_connector_extra_config: { cpu_bytes_to_use: 150000000000 } } }
           decode:
             args: ["--max-num-seqs", "128"]
             # Graphs up to 128 requests x (1 + 5 draft tokens).
@@ -1863,24 +1857,21 @@ presets:
       results are not published yet, so this preset makes no performance claim.
 
       **Image.** The vLLM main nightly
-      `vllm/vllm-openai-rocm:nightly-f07ca06331e194be6b7ef56504f38a0f258535ee` (main
-      `f07ca0633`). It carries what the preset needs:
+      `vllm/vllm-openai-rocm:nightly-__NIGHTLY_SHA__` (main
+      `__NIGHTLY_SHORT__`). It carries what the preset needs:
       [vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415) (the
       `amd_kernels` routes),
       [#71195](https://github.com/vllm-project/vllm/pull/71195) (Mooncake packed rows on
-      padded ROCm KV storage), and
+      padded ROCm KV storage),
       [#71196](https://github.com/vllm-project/vllm/pull/71196) and
       [#71862](https://github.com/vllm-project/vllm/pull/71862) (the opt-in `canonical_kv`
       of `MooncakeConnector` and `SimpleCPUOffloadConnector`, which lets the per-tensor
-      `fp8_e4m3` KV cache with sparse MLA run behind them). Its Mooncake transfer engine is
-      the ROCm build. The static expert placement of the decode's MegaMoE comes with
-      [vllm-project/vllm#72383](https://github.com/vllm-project/vllm/pull/72383).
-
-      [vllm-project/vllm#72215](https://github.com/vllm-project/vllm/pull/72215) raises
-      Mooncake's ZMQ socket cap and is in the nightlies after this one. libzmq's default of
-      1023 sockets per context allows at most 341 concurrent KV pulls per worker. At 2048 the
-      warm-up burst goes past that, and some pulls fail with EMFILE; the lower points stay
-      under the cap.
+      `fp8_e4m3` KV cache with sparse MLA run behind them),
+      [#72215](https://github.com/vllm-project/vllm/pull/72215) (Mooncake's ZMQ socket cap;
+      libzmq's default allows at most 341 concurrent KV pulls per worker, which the 2048
+      warm-up burst exceeds) and
+      [#72383](https://github.com/vllm-project/vllm/pull/72383) (the decode's static expert
+      placement, `expert_plan_S49.npz`). Its Mooncake transfer engine is the ROCm build.
 
       Not required: [vllm-project/vllm#71878](https://github.com/vllm-project/vllm/pull/71878)
       (opt-in device sync after DP dummy batches). Paired 3600 s runs with and without it
@@ -1909,9 +1900,8 @@ presets:
       - **Decode: one DEP8 server** on all eight GPUs of its node, with vLLM's internal DP
         load balancing (one HTTP endpoint).
       - **Host KV tier.** The `SimpleCPUOffloadConnector` budget (`cpu_bytes_to_use`) is per
-        prefill rank and stores eagerly with LRU eviction: 300 GB per rank with two DEP2
-        workers, 150 GB per rank with three DEP2 or two DEP4 workers. In every layout a worker's
-        ranks stay within its share of the node's host DRAM; size it to yours.
+        prefill rank and stores eagerly with LRU eviction: 150 GB per rank in every layout, so
+        a worker's ranks stay within its share of the node's host DRAM; size it to yours.
 
       ### Router
 
@@ -1955,8 +1945,10 @@ presets:
       - **Prefill.** AITER MoE with the stock kernels (`amd_kernels` off), Engram tables in
         host memory, up to 128 sequences and 32768-token steps, and long prompts prefilled in
         8192-token chunks.
-      - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes and
-        GPU-resident Engram tables shared across the DP ranks.
+      - **Decode.** MoRI all-to-all, AITER MegaMoE, the `amd_kernels` routes, the S49
+        static expert placement (`--enable-eplb` with
+        `{"initial_placement":"expert_plan_S49.npz","rebalance":false}`; the plan sets 8
+        redundant experts) and GPU-resident Engram tables shared across the DP ranks.
         `--max-num-seqs` is 72 per rank (128 at 2048). CUDA graphs cover every
         running-request count: one graph per multiple of 6 (1 + 5 draft tokens) up to 432, and
         a coarser grid up to 768 at 2048.
