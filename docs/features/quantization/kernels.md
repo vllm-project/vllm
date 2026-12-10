@@ -92,7 +92,11 @@ error. The patterns set `kernel_config.linear_backend_targets`.
 
 - A fused layer (such as `qkv_proj`) matches by its own name. In a quantized
   model it can also match by its shards' names when every shard matches a
-  pattern with the same backend. Matching only some shards is an error.
+  pattern with the same backend. Matching only some shards is an error. The
+  shards come from the quantization config. A drafter's own config lists none,
+  so its shards come from its model class's `packed_modules_mapping`, and a
+  fusion that class does not list (such as `fused_qkv_a_proj` in DeepSeek MTP
+  and EAGLE-3 drafters) matches by its fused name only.
 - Patterns apply to the kernels of linear layers, quantized or not, and of LM
   heads that use a linear quantization method. An LM head left as a plain
   embedding weight (no quantization method) keeps automatic selection.
