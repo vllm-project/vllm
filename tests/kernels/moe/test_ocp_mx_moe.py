@@ -3714,6 +3714,16 @@ def test_inc_mxfp4_moe_uses_checkpoint_activation(
     assert layer.quant_method.activation_key == expected
 
 
+def test_inc_mxfp4_moe_rejects_unsupported_act_bits():
+    """Only act_bits=4 selects MXFP4 activations; others must not run as MXFP4."""
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+        INCMxfp4MoEMethod,
+    )
+
+    with pytest.raises(ValueError, match="act_bits=8"):
+        INCMxfp4MoEMethod(make_dummy_moe_config(), act_bits=8)
+
+
 @pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
 def test_inc_mxfp4_experts_are_collected_with_reload_metadata(
     packed_mxfp4_quant_config, default_vllm_config
@@ -3967,6 +3977,13 @@ def test_packed_mxfp4_layer_activation_survives_weight_processing(
     """Post-load processing must retain the layer's targeted activation override."""
     from vllm.config.quantization import QuantSpec
 
+    if activation == "mxfp8" and current_platform.is_device_capability_family(90):
+        # Hopper's WGMMA kernels need FP32 activation scales, not E8M0.
+        with pytest.raises(ValueError, match="'humming' does not support activation="):
+            _make_packed_mxfp4_layer(
+                packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)
+            )
+        return
     with torch.device("cuda"):
         layer = _make_packed_mxfp4_layer(
             packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)
