@@ -55,3 +55,13 @@ def polled_tile(tile_first, tiles, j):
     """The pick tile a down round polls as a slot's `j`-th, the slot's
     `tiles` tiles from `tile_first`: the last past them."""
     return tile_first + imin(j, tiles - 1)
+
+
+def down_y(tp, tokens, experts):
+    """Whether a build's down stage runs by queue units (`moe.run_down_y`):
+    MID and each pick's contribution as tagged pairs, no UGF flags. gfx950 only."""
+    if GFX942:
+        return False
+    if experts > 128:
+        return tp < 4 or tokens <= (24 if tp == 4 else 12)
+    return (tp < 8 and tokens <= 20) or (tp == 8 and tokens == 10)
