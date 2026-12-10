@@ -6,6 +6,8 @@ import torch
 
 from vllm.v1.worker.cpu.input_batch import InputBatch
 
+_BYTE_TO_BITS = ((torch.arange(256)[:, None] >> torch.arange(8)) & 1).bool()
+
 
 class CPUStructuredOutputsWorker:
     def __init__(
@@ -48,12 +50,7 @@ class CPUStructuredOutputsWorker:
 
         logit_rows = starts[active] + positions[active]
         packed = torch.from_numpy(grammar_bitmask).to(logits.device)[active]
-        token_ids = torch.arange(
-            logits.shape[1], dtype=torch.int64, device=logits.device
-        )
-        words = packed[:, token_ids // 32]
-        allowed = ((words >> (token_ids % 32)) & 1).bool()
-
-        masked_logits = logits.index_select(0, logit_rows)
-        masked_logits.masked_fill_(~allowed, -torch.inf)
-        logits.index_copy_(0, logit_rows, masked_logits)
+        shifts = torch.arange(0, 32, 8, dtype=torch.int32, device=logits.device)
+        byte_values = (packed.unsqueeze(-1) >> shifts) & 0xFF
+        allowed = _BYTE_TO_BITS[byte_values.long()].flatten(1)[:, : logits.shape[1]]
+        logits[logit_rows] = torch.where(allowed, logits[logit_rows], -torch.inf)
