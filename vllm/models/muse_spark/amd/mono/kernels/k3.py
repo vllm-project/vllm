@@ -527,7 +527,7 @@ def build(key: Build):
     # Any ER_NR CTAs can route; these sit past the SWA fragment's split CTAs.
     ER_CTA, ER_NR = 200, S // WAVES
     assert ER_CTA + ER_NR <= BLOCKS
-    ER_SLEEP = 4  # s_sleep between h_raw flag re-polls while the routers work
+    ER_SLEEP = 64  # s_sleep between h_raw flag re-polls while the routers work
     PF_DN = 2  # down tasks in flight
     # gate_up: the two 16-row halves of a task in separate MFMA passes
     GUSPLIT = S == 16
@@ -907,23 +907,15 @@ def build(key: Build):
                 bo.buffer_store(
                     hw, rsrc(pb + fx.Int64(play["hraw"][0])), idx, cache_modifier=CM_SYS
                 )
-        if const_expr(S == 8):
-            # 8 rows: only the K part 0 CTAs (the h_raw writers) drain and set their hf flag;
-            # the others go on to the route
-            if kq == 0:
-                rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
-            gpu.barrier()
-            if (tid == 0) & (kq == 0):
-                fidx = (par * W + rank) * BLOCKS + bid
-                for pb in pl:
-                    mb_put_sys(tag, pb + fx.Int64(play["hf"][0]), fidx, fx.Int32(1))
-        else:
+        # only the K part 0 CTAs (the h_raw writers) drain and set their hf flag; the
+        # others go straight on
+        if kq == 0:
             rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
-            gpu.barrier()
-            if tid == 0:
-                fidx = (par * W + rank) * BLOCKS + bid
-                for pb in pl:
-                    mb_put_sys(tag, pb + fx.Int64(play["hf"][0]), fidx, fx.Int32(1))
+        gpu.barrier()
+        if (tid == 0) & (kq == 0):
+            fidx = (par * W + rank) * BLOCKS + bid
+            for pb in pl:
+                mb_put_sys(tag, pb + fx.Int64(play["hf"][0]), fidx, fx.Int32(1))
         return bias_v
 
     @traced
@@ -950,8 +942,8 @@ def build(key: Build):
         of every token) from the local peer buffer and its w_pre values."""
         par = tag_par(tag)
         NSRC = W
-        # 8 rows: the flags of the K part 0 CTAs (bid < NG) only
-        NFLG = NG if S == 8 else BLOCKS
+        # the flags of the K part 0 CTAs (bid < NG) only
+        NFLG = NG
         nf = NSRC * NFLG
         specs, oks = [], []
         for i in range_constexpr((nf + THREADS - 1) // THREADS):
