@@ -110,6 +110,7 @@ def test_regex_keys_use_the_matcher_regex_engine():
         {"*": "no_such_backend"},
         {"*": "b12x", "re:(": "auto"},
         {"*": 3},
+        {"*": None},
     ],
 )
 def test_python_dict_values_are_validated(value):
@@ -132,6 +133,21 @@ def test_engine_args_value_applies_to_kernel_config(value, backend, targets):
     kernel_config = KernelConfig(linear_backend="cutlass")
     _apply_linear_backend(kernel_config, value)
     assert kernel_config.linear_backend == backend
+    assert kernel_config.linear_backend_targets == targets
+
+
+@pytest.mark.parametrize(
+    ("value", "targets"),
+    [
+        ("b12x", {"lm_head": "auto"}),
+        ({"*": "b12x"}, {"lm_head": "auto"}),  # no patterns: kept
+        ({"*": "b12x", "*.mlp.*": "cutlass"}, {"*.mlp.*": "cutlass"}),  # replaced
+    ],
+)
+def test_engine_args_patterns_replace_kernel_config_targets(value, targets):
+    kernel_config = KernelConfig(linear_backend_targets={"lm_head": "auto"})
+    _apply_linear_backend(kernel_config, value)
+    assert kernel_config.linear_backend == "b12x"
     assert kernel_config.linear_backend_targets == targets
 
 
@@ -220,7 +236,8 @@ def test_draft_layers_match_under_draft_model_prefix(use_config):
         assert matching_name("lm_head") == "draft_model.lm_head"
         # A drafter built under a `draft_model` prefix is qualified once.
         assert matching_name("draft_model.lm_head") == "draft_model.lm_head"
-        assert matching_name("") == "draft_model"
+        # An unnamed draft layer is still covered by `draft_model.*`.
+        assert matching_name("") == "draft_model."
 
     # EAGLE reuses the target's layer names: only the draft layer matches.
     targets = {"draft_model.*": "auto", "*.mlp.*": "b12x"}
@@ -228,6 +245,7 @@ def test_draft_layers_match_under_draft_model_prefix(use_config):
     assert resolve_layer_linear_backend("model.layers.0.mlp.down_proj") == "b12x"
     with draft_model_scope():
         assert resolve_layer_linear_backend("model.layers.0.self_attn.o_proj") == "auto"
+        assert resolve_layer_linear_backend("") == "auto"
         # `*.mlp.*` matches the draft name as well.
         with pytest.raises(ValueError, match="more than one"):
             resolve_layer_linear_backend("model.layers.0.mlp.down_proj")
@@ -458,3 +476,38 @@ def test_weight_cache_daemon_builds_a_drafter_under_the_draft_prefix(
     server.get_model = lambda: matching_name("lm_head")
     server.load_model()
     assert server.model == ("draft_model.lm_head" if is_draft else "lm_head")
+
+
+def test_drafter_fused_layers_match_by_the_model_class_shards(use_config, monkeypatch):
+    """A drafter's own quant config has no packed modules mapping: shards are
+    matched by the mapping of the model class being built."""
+    from contextlib import nullcontext
+
+    from vllm.model_executor.model_loader import utils as loader_utils
+    from vllm.model_executor.models import expert_substitution
+
+    # Only the construction itself is under test.
+    monkeypatch.setattr(
+        loader_utils, "set_current_vllm_config", lambda *a, **k: nullcontext()
+    )
+    monkeypatch.setattr(loader_utils, "record_metadata_for_reloading", lambda m: None)
+    monkeypatch.setattr(
+        expert_substitution, "as_expert_substitution_model", lambda cls, c: cls
+    )
+    use_config(linear_backend_targets={"draft_model.*.[qkv]_proj": "cutlass"})
+
+    class Drafter(torch.nn.Module):
+        packed_modules_mapping = _PACKED
+
+        def __init__(self, *, vllm_config, prefix=""):
+            super().__init__()
+            self.backend = resolve_layer_linear_backend(_QKV, {})
+
+    vllm_config = SimpleNamespace(quant_config=None)
+    model_config = SimpleNamespace()
+    with draft_model_scope():
+        assert resolve_layer_linear_backend(_QKV, {}) is None
+        drafter = loader_utils.initialize_model(
+            vllm_config, model_class=Drafter, model_config=model_config
+        )
+    assert drafter.backend == "cutlass"

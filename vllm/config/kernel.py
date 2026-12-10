@@ -634,8 +634,8 @@ class KernelConfig:
     optional `"*"` key for `linear_backend`, the fallback after
     `linear_backend_per_quant`.
 
-    It applies to the kernels each quantized `LinearBase` layer and LM head
-    selects, and to the unquantized GEMM of `LinearBase` layers. Configurations
+    It applies to the kernels each `LinearBase` layer selects, and those of LM
+    heads that use a linear quantization method. Configurations
     that require `linear_backend="auto"`, such as the Qwen3.5 XPU specialized
     decode path, are rejected while it is set."""
 

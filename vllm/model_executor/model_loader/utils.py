@@ -22,6 +22,7 @@ from vllm.config import (
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear_backend_targets import (
     layer_linear_backend_scope,
+    model_packed_modules_scope,
 )
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -108,7 +109,8 @@ def initialize_model(
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
-            model = model_class(vllm_config=vllm_config, prefix=prefix)
+            with model_packed_modules_scope(model_class):
+                model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
             maybe_offload_embeddings(model, prefix)
             record_metadata_for_reloading(model)
@@ -142,7 +144,8 @@ def initialize_model(
     if "scheduler_config" in all_params:
         kwargs["scheduler_config"] = vllm_config.scheduler_config
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
-        model = model_class(**kwargs)
+        with model_packed_modules_scope(model_class):
+            model = model_class(**kwargs)
         maybe_offload_embeddings(model, prefix)
         record_metadata_for_reloading(model)
 

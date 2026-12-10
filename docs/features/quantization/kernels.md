@@ -89,12 +89,11 @@ of the target LM head is matched as `draft_model.` plus the head's name, for
 example `draft_model.lm_head`. A layer that matches more than one pattern is an
 error. The patterns set `kernel_config.linear_backend_targets`.
 
-- A fused layer (such as `qkv_proj`) matches by its own name. In a quantized
-  model it can also match by its shards' names when every shard matches a
-  pattern with the same backend.
-- Patterns apply to the kernels of quantized linear layers and quantized LM
-  heads, and to the GEMM of unquantized linear layers. An unquantized LM head
-  keeps automatic selection.
+- A fused layer (such as `qkv_proj`) matches by its own name, or by its
+  shards' names when every shard matches a pattern with the same backend.
+- Patterns apply to the kernels of linear layers, quantized or not, and of LM
+  heads that use a linear quantization method. An LM head left as a plain
+  embedding weight (no quantization method) keeps automatic selection.
 - Configurations that require `--linear-backend auto`, such as the Qwen3.5 XPU
   specialized decode path, are rejected while patterns are set.
 

@@ -32,6 +32,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
@@ -135,7 +138,8 @@ def _pooling_projection(
     if not fp8_dense.use_online_fp8(layer, quant_config) and (
         not _pooling_uses_default_gemm()
     ):
-        layer.quant_method = MuseSparkTorchLinearMethod()
+        with layer_linear_backend_scope(layer):
+            layer.quant_method = MuseSparkTorchLinearMethod()
     return layer
 
 

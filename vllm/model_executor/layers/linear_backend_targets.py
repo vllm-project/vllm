@@ -25,6 +25,23 @@ _layer_linear_backend: ContextVar[str | None] = ContextVar(
     "layer_linear_backend", default=None
 )
 _in_draft_model: ContextVar[bool] = ContextVar("in_draft_model", default=False)
+_model_packed_modules: ContextVar[Mapping[str, list[str]] | None] = ContextVar(
+    "model_packed_modules", default=None
+)
+
+
+@contextmanager
+def model_packed_modules_scope(model_class: type) -> Generator[None]:
+    """Match fused layers built in this scope by the shards `model_class`
+    declares. A draft model's own quant config has no packed modules mapping,
+    and an unquantized model has no quant config."""
+    token = _model_packed_modules.set(
+        getattr(model_class, "packed_modules_mapping", None)
+    )
+    try:
+        yield
+    finally:
+        _model_packed_modules.reset(token)
 
 
 @contextmanager
@@ -42,9 +59,10 @@ def matching_name(prefix: str) -> str:
     layer prefix, under `draft_model.` (once) for draft layers."""
     if not _in_draft_model.get():
         return prefix
-    if prefix == DRAFT_MODEL_PREFIX or prefix.startswith(DRAFT_MODEL_PREFIX + "."):
+    if prefix.startswith(DRAFT_MODEL_PREFIX + "."):
         return prefix
-    return f"{DRAFT_MODEL_PREFIX}.{prefix}" if prefix else DRAFT_MODEL_PREFIX
+    # An unnamed draft layer is `draft_model.`, which `draft_model.*` matches.
+    return f"{DRAFT_MODEL_PREFIX}.{prefix}"
 
 
 def resolve_layer_linear_backend(
@@ -55,8 +73,9 @@ def resolve_layer_linear_backend(
     if no pattern matches it.
 
     As with `quantization_config.targets`, a pattern on a fused layer's name
-    wins. Otherwise every shard (from `packed_modules_mapping`) must match
-    exactly one pattern, and all shards the same backend.
+    wins. Otherwise every shard (from `packed_modules_mapping`, or the model
+    class's mapping while it is built) must match exactly one pattern, and all
+    shards the same backend.
     """
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.quantization.utils.config_utils import (
@@ -71,7 +90,7 @@ def resolve_layer_linear_backend(
     per_shard = find_matching_patterns(
         name,
         targets,
-        packed_modules_mapping or MappingProxyType({}),
+        packed_modules_mapping or _model_packed_modules.get() or MappingProxyType({}),
         use_fnmatch=True,
     )
     if all(not matches for matches in per_shard):

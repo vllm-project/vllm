@@ -353,7 +353,6 @@ class WeightCacheKey:
     repacked), so weights processed for one backend are wrong for another."""
     linear_backend: str = "auto"
     linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
-    linear_backend_targets: tuple[tuple[str, str], ...] = ()
     sliding_window_cache_dtype: str | None = None
     language_model_only: bool = False
     mm_encoder_only: bool = False
@@ -364,6 +363,8 @@ class WeightCacheKey:
     engram_dp_shared_memory: bool = False
     engram_embedding_across_dp: bool = False
     indexer_kv_dtype: str = "auto"
+    # Appended: the key is pickled by field position.
+    linear_backend_targets: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_model_config(

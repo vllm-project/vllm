@@ -487,13 +487,14 @@ def _split_linear_backend(
     if not isinstance(value, dict):
         return KernelConfig(linear_backend=value).linear_backend, None
     targets = dict(value)
-    default = targets.pop("*", None)
+    has_default = "*" in targets
+    # A `"*": None` entry is validated (and rejected) like any other value.
+    default = targets.pop("*") if has_default else "auto"
     config = KernelConfig(
-        linear_backend=default if default is not None else "auto",
-        linear_backend_targets=targets or None,
+        linear_backend=default, linear_backend_targets=targets or None
     )
     return (
-        config.linear_backend if default is not None else None,
+        config.linear_backend if has_default else None,
         config.linear_backend_targets,
     )
 
@@ -503,7 +504,8 @@ def _apply_linear_backend(
 ) -> None:
     """Apply `EngineArgs.linear_backend` to `kernel_config`. A single value
     overrides it unless it is the default `auto`. A dict's `"*"` entry always
-    does, and its patterns replace `linear_backend_targets`."""
+    does. A dict with patterns replaces `linear_backend_targets`, and one
+    without keeps them."""
     linear_backend, linear_backend_targets = _split_linear_backend(value)
     if linear_backend is not None and (
         linear_backend != "auto" or isinstance(value, dict)

@@ -30,6 +30,9 @@ from vllm.model_executor.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, zip_inputs
 from vllm.platforms import current_platform
 
@@ -569,7 +572,9 @@ def enable_glm52_low_latency_gemm(
         spec = table.get(tuple(weight.shape))
         if spec is None:
             continue
-        child.quant_method = GLM52LowLatencyLinearMethod(spec.build_plan())
+        # Its BF16 fallback GEMM is picked here, for this layer's backend.
+        with layer_linear_backend_scope(child):
+            child.quant_method = GLM52LowLatencyLinearMethod(spec.build_plan())
         planned.add(spec)
 
     for spec in planned:
