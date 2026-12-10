@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import dataclasses
 from typing import Any
 
 import torch
@@ -9,10 +10,12 @@ from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.model_executor.layers.mamba.short_conv import ShortConv
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
@@ -57,8 +60,13 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         )
         self.expanded_slot_mappings: torch.Tensor
         self.supports_mm_inputs = False
+        self.conv_checkpoints: dict[str, torch.Tensor] = {}
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # ShortConv drafters restore per-request step-0 conv checkpoints outside
+        # Mamba's target-only full-graph capture contract.
+        if self.conv_checkpoints:
+            cudagraph_mode = CUDAGraphMode.NONE
         # The expanded prefill adds a correction token to each request.
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
@@ -99,6 +107,22 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.max_num_tokens + self.max_num_reqs,
             self.device,
         )
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for name in self.draft_attn_layer_names:
+            layer = layers[name]
+            if not isinstance(layer, ShortConv):
+                continue
+            if self.vllm_config.cache_config.enable_prefix_caching:
+                raise ValueError(
+                    "ShortConv draft models require prefix caching to be disabled."
+                )
+            self.conv_checkpoints[name] = torch.empty(
+                self.max_num_reqs,
+                layer.conv.weight.shape[0],
+                layer.L_cache - 1,
+                dtype=layer.get_state_dtype()[0],
+                device=self.device,
+            )
 
     def _prefill_capture_slot_mappings(self) -> torch.Tensor:
         return self.expanded_slot_mappings
@@ -365,6 +389,8 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 last_token_indices=self.last_token_indices,
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=self.max_model_len,
+                num_sampled=num_sampled,
+                next_prefill_tokens=next_prefill_tokens,
             )
             max_query_len = int(input_batch.num_scheduled_tokens.max())
             uniform_token_count = get_uniform_decode_token_count(
@@ -419,6 +445,19 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             prefill_slot_maps_by_layer = build_slot_mappings_by_layer(
                 slot_mappings, self.kv_cache_config
             )
+            if self.conv_checkpoints:
+                assert prefill_batch_desc.cg_mode != CUDAGraphMode.FULL
+                assert prefill_attn_md is not None
+                for name, checkpoint in self.conv_checkpoints.items():
+                    metadata = prefill_attn_md[name]
+                    assert isinstance(metadata, ShortConvAttentionMetadata)
+                    assert metadata.num_decodes == 0
+                    prefill_attn_md[name] = dataclasses.replace(
+                        metadata,
+                        draft_checkpoint=checkpoint,
+                        draft_request_indices=self.idx_mapping[:num_reqs],
+                        draft_correction_indices=self.last_token_indices[:num_reqs],
+                    )
             if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.prefill_cudagraph_manager is not None
                 self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
@@ -465,6 +504,8 @@ def _prepare_prefill_inputs_kernel(
     query_start_loc_ptr,  # [num_reqs + 1] int32
     seq_lens_ptr,  # [num_reqs] int32
     num_rejected_ptr,  # [num_reqs] int32
+    num_sampled_ptr,
+    next_prefill_tokens_ptr,
     max_num_reqs,
     max_model_len,
     BLOCK_SIZE: tl.constexpr,
@@ -490,7 +531,10 @@ def _prepare_prefill_inputs_kernel(
     num_rejected = tl.load(num_rejected_ptr + req_idx)
 
     num_valid = q_next - q_start - num_rejected
-    correction_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
+    if tl.load(num_sampled_ptr + req_idx) > 0:
+        correction_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
+    else:
+        correction_token = tl.load(next_prefill_tokens_ptr + req_state_idx).to(tl.int32)
     start_pos = tl.load(target_positions_ptr + q_start)
     out_start = q_start + req_idx
     total_out = q_next - q_start + 1
@@ -546,6 +590,8 @@ def prepare_prefill_inputs(
     last_token_indices: torch.Tensor,  # [max_num_reqs] int64
     max_num_reqs: int,
     max_model_len: int,
+    num_sampled: torch.Tensor,
+    next_prefill_tokens: torch.Tensor,
 ) -> int:
     """Call _prepare_prefill_inputs_kernel and return total_expanded tokens.
 
@@ -553,7 +599,7 @@ def prepare_prefill_inputs(
       - expanded_input_ids, expanded_positions
       - last_token_indices
       - input_buffers.query_start_loc  (expanded: original[i] + i)
-      - input_buffers.seq_lens         (= target_seq_lens - num_rejected + 1)
+      - input_buffers.seq_lens         (= target_seq_lens + 1, including slots)
     """
     num_reqs = input_batch.num_reqs
     src_tokens = input_batch.num_tokens
@@ -575,6 +621,8 @@ def prepare_prefill_inputs(
         input_batch.query_start_loc,
         input_batch.seq_lens,
         num_rejected.int(),
+        num_sampled,
+        next_prefill_tokens,
         max_num_reqs,
         max_model_len,
         BLOCK_SIZE=BLOCK_SIZE,
