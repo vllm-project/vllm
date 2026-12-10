@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
@@ -52,7 +53,10 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     """Composite binding must reach HiSparse and existing pool-only connectors."""
     hisparse = object.__new__(HiSparseConnector)
     hisparse._role = KVConnectorRole.SCHEDULER
-    hisparse._vllm_config = SimpleNamespace(num_reprefillable_tokens=0)
+    hisparse._vllm_config = SimpleNamespace(
+        num_reprefillable_tokens=0,
+        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+    )
     hisparse.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
     legacy = object.__new__(ExampleConnector)
     monkeypatch.setattr(legacy, "bind_gpu_block_pool", MagicMock())

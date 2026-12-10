@@ -129,7 +129,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops import flashmla
 from vllm.v1.hisparse import runtime as hisparse_runtime
-from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.backend import CUDAHiSparseBackend, get_hisparse_backend
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseRuntime,
@@ -2934,6 +2934,11 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
             num_layers=num_layers,
             caches=caches,
         )
+        # The layers form one residency class whose representative is the
+        # first, as when HiSparse keeps the whole index group in one block.
+        for cache in caches:
+            cache.runtime.residency_class = SimpleNamespace(representative=caches[0])
+        caches[0].handle = caches[0]
     else:
         builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=buffer_rows - 1)
         group, _ = builder.register_layer(True)
@@ -3009,6 +3014,102 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
             assert sorted(indices[row, :count].tolist()) == sorted(
                 expected[row][expected[row] >= 0].tolist()
             )
+
+
+def test_hisparse_follower_class_converts_through_its_own_tables(monkeypatch):
+    """With role-tiered classes the followers of an index group read other
+    device pages than their leader. In a batch that converts on device, the
+    leader class shares the group's conversion and a follower class converts
+    itself through its own block table, leaving the group's rows alone."""
+    device = torch.device(DEVICE_TYPE)
+    block_size, stride = 4, 8
+    leader_table = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32, device=device)
+    follower_table = torch.tensor(
+        [[30, 31], [40, 41]], dtype=torch.int32, device=device
+    )
+    slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    logical = torch.tensor([[0, 3], [1, 2]], dtype=torch.int32, device=device)
+    caches = [
+        _StubHiSparseCacheHandle(
+            all_context_pages_on_device=True,
+            num_decode_tokens=0,
+            num_actual_tokens=2,
+            # Two rows do not fit the decode workspace: the batch converts
+            # on device.
+            runtime=SimpleNamespace(max_swap_rows=1, request_state_indices=slots),
+            view=SimpleNamespace(block_size=block_size, attention_block_stride=stride),
+            block_table=table,
+        )
+        for table in (leader_table, follower_table, follower_table)
+    ]
+    group = HiSparseMLAIndexGroup(
+        logical_topk_indices=logical,
+        physical_topk_indices=logical.new_empty(2, 2),
+        valid_topk_counts=logical.new_empty(2),
+        side_stream=torch.Stream(device=device),
+        logical_topk_ready=torch.Event(),
+        physical_topk_ready=torch.Event(),
+        has_indexer=True,
+        num_layers=3,
+        caches=caches,
+    )
+    # Layer 0 is the leader class; layers 1 and 2 form a follower class whose
+    # representative is layer 1.
+    caches[0].runtime.residency_class = SimpleNamespace(representative=caches[0])
+    caches[0].handle = caches[0]
+    for cache in caches[1:]:
+        cache.runtime.residency_class = SimpleNamespace(representative=caches[1])
+    caches[1].handle = caches[1]
+    metadata = SimpleNamespace(
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        block_table=leader_table,
+        block_size=block_size,
+        topk_start=0,
+    )
+    tables = []
+    convert = index_group_module.triton_convert_req_index_to_global_index
+
+    def convert_spy(*args, **kwargs):
+        tables.append(args[1].data_ptr())
+        return convert(*args, **kwargs)
+
+    monkeypatch.setattr(
+        index_group_module, "triton_convert_req_index_to_global_index", convert_spy
+    )
+
+    def convert_layer(layer_index):
+        return group.convert_logical_to_physical_topk(
+            layer_index,
+            logical,
+            metadata,
+            block_stride_rows=stride,
+            return_valid_counts=False,
+        ).clone()
+
+    group.set_logical_topk_ready(0)
+    leader, follower, second_follower = (convert_layer(i) for i in range(3))
+    torch.accelerator.synchronize()
+
+    positions = logical.long().cpu()
+
+    def expected(table):
+        return (
+            table.cpu()[torch.arange(2)[:, None], positions // block_size] * stride
+            + positions % block_size
+        ).int()
+
+    torch.testing.assert_close(leader.cpu(), expected(leader_table), rtol=0, atol=0)
+    torch.testing.assert_close(follower.cpu(), expected(follower_table), rtol=0, atol=0)
+    torch.testing.assert_close(
+        second_follower.cpu(), expected(follower_table), rtol=0, atol=0
+    )
+    # The leader converted once, into the group's buffer; each follower
+    # layer converted through its class's table.
+    assert tables.count(leader_table.data_ptr()) == 1
+    assert tables.count(follower_table.data_ptr()) == 2
+    torch.testing.assert_close(
+        group.physical_topk_indices.cpu(), expected(leader_table), rtol=0, atol=0
+    )
 
 
 @pytest.mark.parametrize(
@@ -4060,6 +4161,316 @@ def test_hisparse_multi_step_writes_request_major_output():
         hot_rows[physical.view(num_reqs * query_len, top_k).to(torch.long)].cpu(),
         host_rows[global_rows.cpu().to(torch.long)],
     )
+
+
+class _RecordingCacheOps:
+    """Stands in for the compiled HiSparse ops on CPU: a resolver launch fills
+    its output rows with a new mark and, when asked for, the valid counts."""
+
+    def __init__(self) -> None:
+        # Slot map of each resolved class, in launch order.
+        self.resolved_slot_maps: list[int] = []
+        # (op, launching stream, slot map or waited-for stream), in order.
+        self.timeline: list[tuple[str, str, int | str]] = []
+        self.stream = "compute"
+        self.marks = 0
+
+    def hisparse_resolve_residency(self, *args: Any) -> None:
+        top_k, slot_map = args[3], args[5]
+        physical, counts = args[11], args[16]
+        self.resolved_slot_maps.append(slot_map.data_ptr())
+        self.timeline.append(("resolve", self.stream, slot_map.data_ptr()))
+        self.marks += 1
+        physical.fill_(self.marks)
+        if counts is not None:
+            counts.fill_(top_k.shape[1])
+        args[17].fill_(-1)
+        args[18].fill_(-1)
+        args[19].zero_()
+
+    def hisparse_gather_compact(self, *args: Any) -> None:
+        self.timeline.append(("gather", self.stream, ""))
+
+
+class _LabelledStream:
+    """The group's copy stream, telling the recording ops which stream
+    launches what and which stream it waits for."""
+
+    def __init__(self, stream: torch.Stream, ops: _RecordingCacheOps) -> None:
+        self._stream = stream
+        self._ops = ops
+
+    def __enter__(self) -> "_LabelledStream":
+        self._stream.__enter__()
+        self._ops.stream = "copy"
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        self._ops.stream = "compute"
+        return self._stream.__exit__(*exc)
+
+    def wait_stream(self, other: torch.Stream) -> None:
+        self._ops.timeline.append(("copy waits", "copy", self._ops.stream))
+        self._stream.wait_stream(other)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+class _RecordingHiSparseBackend(CUDAHiSparseBackend):
+    """Runs the resolve paths on CPU by recording launches, not kernels."""
+
+    def __init__(self) -> None:
+        self.cache_ops = _RecordingCacheOps()
+
+    def check_available(self) -> None:
+        pass
+
+    def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
+        return self.cache_ops
+
+    def is_current_stream_capturing(self) -> bool:
+        # Host tensors cannot record a stream; the capture branch skips it.
+        return True
+
+
+def _make_cpu_hisparse_runtime(
+    backend: _RecordingHiSparseBackend,
+    *,
+    max_num_reqs: int = 2,
+    row_width: int = 8,
+    block_size: int = 64,
+    top_k: int = 4,
+    device_buffer_size: int = 5,
+    max_swap_rows: int | None = None,
+    index_group: hisparse_runtime.HiSparseIndexGroup | None = None,
+    follower_overlap: bool = True,
+) -> HiSparseRuntime:
+    device = DEVICE_TYPE
+    runtime = HiSparseRuntime(
+        config=ResolvedHiSparseConfig(
+            top_k=top_k,
+            device_buffer_size=device_buffer_size,
+            max_union_rows=device_buffer_size,
+            follower_overlap=follower_overlap,
+        ),
+        max_num_reqs=max_num_reqs,
+        row_width=row_width,
+        kv_dtype=torch.float32,
+        device=device,
+        max_swap_rows=max_swap_rows,
+        index_group=index_group,
+    )
+    blocks_per_request = cdiv(runtime.hot_buffer_stride, block_size)
+    num_blocks = max_num_reqs * blocks_per_request + 1
+    runtime.bind_hot_cache(
+        torch.zeros(num_blocks * block_size * row_width, dtype=torch.float32).view(
+            torch.int8
+        ),
+        byte_offset=0,
+        block_stride=block_size * row_width * 4,
+        num_blocks=num_blocks,
+        block_size=block_size,
+        block_table=torch.arange(
+            max_num_reqs * blocks_per_request, dtype=torch.int32
+        ).view(max_num_reqs, blocks_per_request),
+    )
+    runtime.request_state_indices = torch.arange(max_num_reqs, dtype=torch.int32)
+    return runtime
+
+
+def _resolve_cpu(
+    handle: HiSparseCacheHandle,
+    logical: torch.Tensor,
+    *,
+    num_reqs: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return handle.resolve_residency(
+        torch.arange(num_reqs, dtype=torch.int32),
+        torch.arange(1, num_reqs + 1, dtype=torch.int32).view(-1, 1),
+        logical,
+        block_size=block_size,
+        num_valid_rows=torch.tensor([num_reqs], dtype=torch.int32),
+        return_valid_counts=True,
+    )
+
+
+def test_hisparse_multi_step_resolves_each_row_window(monkeypatch):
+    """Every step of a multi-step forward resolves its own row window.
+
+    One ``begin_forward`` covers all the steps, so a class resolved for the
+    rows of step 0 must not count as resolved for the rows of later steps.
+    """
+    block_size, num_reqs, query_len, top_k = 64, 2, 3, 4
+    backend = _RecordingHiSparseBackend()
+    monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", lambda: backend)
+    runtime = _make_cpu_hisparse_runtime(
+        backend,
+        device_buffer_size=query_len * top_k,
+        max_swap_rows=num_reqs * query_len,
+    )
+    host = torch.zeros((num_reqs + 1) * block_size, 8)
+    runtime.bind_host_cache(host, registered_host_pool=host)
+    handle = HiSparseCacheHandle(runtime)
+    logical = torch.arange(num_reqs * query_len * top_k, dtype=torch.int32).view(
+        num_reqs, query_len, top_k
+    )
+
+    runtime.begin_forward()
+    step_marks = torch.zeros((num_reqs, query_len), dtype=torch.int32)
+    valid_counts = torch.zeros((num_reqs, query_len), dtype=torch.int32)
+    for step in range(query_len):
+        physical, counts = _resolve_cpu(
+            handle, logical[:, step], num_reqs=num_reqs, block_size=block_size
+        )
+        step_marks[:, step] = physical[:, 0]
+        valid_counts[:, step] = counts
+
+    slot_map = runtime.residency_class.device_global_indices.data_ptr()
+    assert backend.cache_ops.resolved_slot_maps == [slot_map] * query_len
+    assert (step_marks[:, 1:] != step_marks[:, :-1]).all()
+    torch.testing.assert_close(valid_counts, torch.full_like(valid_counts, top_k))
+
+
+@pytest.mark.parametrize(
+    ("prefetch_decode_group", "follower_overlap"),
+    [(True, True), (True, False), (False, True)],
+)
+def test_hisparse_follower_class_resolves_with_valid_counts(
+    monkeypatch, prefetch_decode_group, follower_overlap
+):
+    """A follower class resolved on the follower's behalf still produces the
+    valid counts the follower's attention asks for.
+
+    The leader resolves the follower class ahead of it with the group
+    prefetch, on the copy stream with the overlap or in sequence without; a
+    mixed batch has the follower resolve its own class. Either way the
+    resolver must be asked for the counts.
+    """
+    block_size, num_reqs, top_k = 64, 2, 4
+    backend = _RecordingHiSparseBackend()
+    monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", lambda: backend)
+    leader = _make_cpu_hisparse_runtime(
+        backend,
+        device_buffer_size=top_k,
+        max_swap_rows=num_reqs,
+        follower_overlap=follower_overlap,
+    )
+    follower = _make_cpu_hisparse_runtime(
+        backend,
+        device_buffer_size=top_k,
+        max_swap_rows=num_reqs,
+        index_group=leader.index_group,
+        follower_overlap=follower_overlap,
+    )
+    leader.assign_residency_class(leader.create_residency_class("leader"))
+    follower.assign_residency_class(leader.create_residency_class("follower"))
+    host = torch.zeros((num_reqs + 1) * block_size, 8)
+    leader.bind_host_cache(host, registered_host_pool=host)
+    follower.bind_host_cache(host.clone(), registered_host_pool=host)
+    leader_handle = HiSparseCacheHandle(leader)
+    leader_handle.prefetch_decode_group = prefetch_decode_group
+    follower_handle = HiSparseCacheHandle(follower)
+    logical = torch.arange(num_reqs * top_k, dtype=torch.int32).view(num_reqs, top_k)
+
+    leader.begin_forward()
+    _resolve_cpu(leader_handle, logical, num_reqs=num_reqs, block_size=block_size)
+    _, follower_counts = _resolve_cpu(
+        follower_handle, logical, num_reqs=num_reqs, block_size=block_size
+    )
+
+    slot_maps = [
+        cls.device_global_indices.data_ptr()
+        for cls in (leader.residency_class, follower.residency_class)
+    ]
+    assert backend.cache_ops.resolved_slot_maps == slot_maps
+    torch.testing.assert_close(follower_counts, torch.full_like(follower_counts, top_k))
+
+
+@pytest.mark.parametrize("prefetch_decode_group", [True, False])
+def test_hisparse_overlap_launches_followers_after_the_leaders_gather(
+    monkeypatch, prefetch_decode_group
+):
+    """With the overlap, the copy stream launches the follower resolves only
+    after the leader's resolver and gather.
+
+    The resolver takes every vector core while it runs. A follower resolver
+    started beside the leader's resolver holds back the small kernels the
+    leader's op queues behind it, which cost more per step than the overlap
+    saves. Without the overlap the resolves run in sequence on the compute
+    stream and only the gathers move to the copy stream.
+    """
+    block_size, num_reqs, top_k = 64, 2, 4
+    backend = _RecordingHiSparseBackend()
+    monkeypatch.setattr(hisparse_runtime, "get_hisparse_backend", lambda: backend)
+    leader = _make_cpu_hisparse_runtime(
+        backend, device_buffer_size=top_k, max_swap_rows=num_reqs
+    )
+    follower = _make_cpu_hisparse_runtime(
+        backend,
+        device_buffer_size=top_k,
+        max_swap_rows=num_reqs,
+        index_group=leader.index_group,
+    )
+    group = leader.index_group
+    group.copy_stream = _LabelledStream(group.copy_stream, backend.cache_ops)
+    leader.assign_residency_class(leader.create_residency_class("leader"))
+    follower.assign_residency_class(leader.create_residency_class("follower"))
+    host = torch.zeros((num_reqs + 1) * block_size, 8)
+    leader.bind_host_cache(host, registered_host_pool=host)
+    follower.bind_host_cache(host.clone(), registered_host_pool=host)
+    leader_handle = HiSparseCacheHandle(leader)
+    leader_handle.prefetch_decode_group = prefetch_decode_group
+    follower_handle = HiSparseCacheHandle(follower)
+    logical = torch.arange(num_reqs * top_k, dtype=torch.int32).view(num_reqs, top_k)
+    classes = {
+        cls.device_global_indices.data_ptr(): name
+        for cls, name in (
+            (leader.residency_class, "leader"),
+            (follower.residency_class, "follower"),
+        )
+    }
+
+    def run() -> list[tuple[str, str, str]]:
+        backend.cache_ops.timeline.clear()
+        leader.begin_forward()
+        follower.begin_forward()
+        _resolve_cpu(leader_handle, logical, num_reqs=num_reqs, block_size=block_size)
+        _resolve_cpu(follower_handle, logical, num_reqs=num_reqs, block_size=block_size)
+        return [
+            (op, stream, classes.get(detail, detail) if op == "resolve" else detail)
+            for op, stream, detail in backend.cache_ops.timeline
+        ]
+
+    if not prefetch_decode_group:
+        # A mixed batch: each layer resolves its own class on the compute
+        # stream and gathers it on the copy stream.
+        assert run() == [
+            ("resolve", "compute", "leader"),
+            ("copy waits", "copy", "compute"),
+            ("gather", "copy", ""),
+            ("resolve", "compute", "follower"),
+            ("copy waits", "copy", "compute"),
+            ("gather", "copy", ""),
+        ]
+        return
+    assert run() == [
+        ("copy waits", "copy", "compute"),  # stage the top-k
+        ("resolve", "compute", "leader"),
+        ("gather", "compute", ""),  # the leader's own gather
+        ("copy waits", "copy", "compute"),  # the followers wait for that
+        ("resolve", "copy", "follower"),
+        ("gather", "copy", ""),
+    ]
+    leader.follower_overlap = follower.follower_overlap = False
+    assert run() == [
+        ("resolve", "compute", "leader"),
+        ("resolve", "compute", "follower"),
+        ("copy waits", "copy", "compute"),
+        ("gather", "copy", ""),
+        ("gather", "copy", ""),
+    ]
 
 
 @requires_hisparse_ops
