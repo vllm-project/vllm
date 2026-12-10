@@ -666,6 +666,8 @@ class ECCPUScheduler:
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
             n_blocks = self._num_blocks(shape)
+            if n_blocks > self._region.num_blocks:
+                return
             entry = self._cache.alloc(mm_hash, n_blocks, shape)
             if entry is None and self._publication_pins:
                 counts = Counter(
