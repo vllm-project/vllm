@@ -40,6 +40,19 @@ class PendingRecv:
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
 
 
+@dataclass(slots=True)
+class DeferredRecv:
+    """Sampled-token receive not yet posted."""
+
+    num_reqs: int
+    sample_len: int
+    recv_drafts: bool
+    idx_mapping: torch.Tensor  # [num_reqs]
+    idx_mapping_np: np.ndarray  # [num_reqs]
+    need_sampled_mask: np.ndarray  # [num_reqs]
+    gen_at_receive_np: np.ndarray  # [num_reqs]
+
+
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
     """Return a bool array of shape `[input_batch.num_reqs]` marking requests
     with outputs that might be needed in a subsequent (decode) step.
@@ -66,6 +79,14 @@ class PPHandler:
     them, and otherwise a dedicated NCCL communicator (sibling of the PP
     `device_group`), so they do not serialize on the wire with the
     inter-stage hidden-state p2p ops.
+
+    With NCCL broadcasts, non-last ranks post step T's receive at the end of
+    step T+pp_size-1, not after step T's forward, where it would hold a CU
+    until the last rank samples step T. It must precede the next step's
+    activation receive: the broadcast is relayed between non-last ranks, so
+    where streams share a hardware queue (ROCm) the two can deadlock.
+    Copy-engine receives are posted at once: their wait holds no SMs, and the
+    last rank's next send waits for them.
     """
 
     def __init__(
@@ -78,6 +99,7 @@ class PPHandler:
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
+        self._broadcast_ready = False
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -87,7 +109,7 @@ class PPHandler:
         ring_depth = get_pp_group().world_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             ring_depth = 1
-        self.queue: deque[PendingRecv | None] = (
+        self.queue: deque[PendingRecv | DeferredRecv | None] = (
             deque() if self.is_last_rank else deque([None] * ring_depth)
         )
 
@@ -320,15 +342,21 @@ class PPHandler:
             )
         return hidden_states, aux_hidden_states
 
-    def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
+    def get_prev_sampled_outputs(
+        self, has_forward: bool = True
+    ) -> dict[str, torch.Tensor | None] | None:
         """Consume the entry from pp_size steps ago and wait for its recv event,
-        then filter out entries whose request was freed since `receive`.
+        then filter out entries whose request was freed since `receive`. A step
+        without a forward calls no `receive`, so posts the next receive here.
         """
         if not self.queue:
             return None
         slot = self.queue.popleft()
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
+        assert not isinstance(slot, DeferredRecv), "posted by the previous step"
+        if not has_forward:
+            self._post_recvs(1)
         if slot is None:
             return None
 
@@ -371,24 +399,53 @@ class PPHandler:
         need_sampled_mask = compute_need_sampled_mask(input_batch)
         if need_sampled_mask is None:
             # Leave this step's reserved slot as None.
+            self._post_recvs(1)
             return False
 
         # Snapshot the per-slot generation counter so a later free of any of
         # these RequestStates request indices is detectable at consume time.
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
-        num_reqs = input_batch.num_reqs
+        recv = DeferredRecv(
+            input_batch.num_reqs,
+            self._sample_len(input_batch),
+            recv_drafts,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            need_sampled_mask,
+            gen_at_receive_np,
+        )
+        self.queue[-1] = recv
+        # The first receive initializes pp_broadcast; deferring it can block an
+        # activation send on a peer that has not joined yet.
+        immediate = not self._broadcast_ready or not isinstance(
+            self.broadcasts["sampled"], NcclBroadcast
+        )
+        self._broadcast_ready = True
+        self._post_recvs(len(self.queue) if immediate else 1)
+        return bool(need_sampled_mask.all())
+
+    def _post_recvs(self, num_slots: int) -> None:
+        """Post the deferred receives in the first `num_slots` slots, in step
+        order to match the last rank's broadcasts."""
+        for i in range(num_slots):
+            slot = self.queue[i]
+            if isinstance(slot, DeferredRecv):
+                self.queue[i] = self._post_recv(slot)
+
+    def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
+        num_reqs = recv.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
             received = self.broadcasts["sampled"].recv(
                 {
-                    "tokens": (num_reqs, self._sample_len(input_batch)),
+                    "tokens": (num_reqs, recv.sample_len),
                     "counts": (2, num_reqs),
                 }
             )
             sampled_tokens, combined = received["tokens"], received["counts"]
             draft_tokens = None
-            if recv_drafts:
+            if recv.recv_drafts:
                 draft_tokens = self.broadcasts["drafts"].recv(
                     {"drafts": (num_reqs, self.num_speculative_steps)}
                 )["drafts"]
@@ -400,18 +457,17 @@ class PPHandler:
             combined.record_stream(self.main_stream)
             if draft_tokens is not None:
                 draft_tokens.record_stream(self.main_stream)
-        self.queue[-1] = PendingRecv(
+        return PendingRecv(
             event,
             sampled_tokens,
             num_sampled,
             num_rejected,
-            input_batch.idx_mapping,
-            input_batch.idx_mapping_np,
-            need_sampled_mask,
-            gen_at_receive_np,
+            recv.idx_mapping,
+            recv.idx_mapping_np,
+            recv.need_sampled_mask,
+            recv.gen_at_receive_np,
             draft_tokens,
         )
-        return bool(need_sampled_mask.all())
 
     def broadcast(
         self,
