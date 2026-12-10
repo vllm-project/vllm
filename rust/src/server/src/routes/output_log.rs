@@ -4,7 +4,7 @@
 //! Generated-output logging for `--enable-log-outputs`, mirroring Python's
 //! `RequestLogger.log_outputs`.
 
-use tracing::{Span, debug, info};
+use tracing::{debug, info};
 use vllm_chat::{AssistantBlockKind, AssistantContentBlock, AssistantMessageExt as _};
 
 use crate::config::OutputLogConfig;
@@ -144,9 +144,6 @@ pub(crate) struct StreamDeltaLog {
     pub(crate) current: UpdateOutput,
     /// The last ended update and its output token IDs.
     ended: Option<(UpdateOutput, Vec<u32>)>,
-    /// The request span the log is created in, which carries the request ID.
-    /// A client disconnect drops the stream outside it, so `Drop` enters it.
-    span: Span,
 }
 
 impl StreamDeltaLog {
@@ -155,7 +152,6 @@ impl StreamDeltaLog {
             log_outputs,
             current: UpdateOutput::default(),
             ended: None,
-            span: Span::current(),
         }
     }
 
@@ -202,8 +198,6 @@ impl Drop for StreamDeltaLog {
     /// the held update with its token IDs, and the output of an update that
     /// never ended on its own, without them.
     fn drop(&mut self) {
-        let span = self.span.clone();
-        let _entered = span.enter();
         self.log_ended();
         let current = std::mem::take(&mut self.current);
         self.log_update(&current, None, None);
