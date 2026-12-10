@@ -1895,12 +1895,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         Serving offers FlashInfer its chunk-parallel route only from
         _FI_GDN_PREFILL_CP_MIN_TOKENS tokens and with fewer (sequence, head)
-        tiles than SMs (see _forward_flashinfer_prefill), and FlashInfer picks
-        its specializations from the longest sequence, so the single-chunk
-        warmup does not reach them. This runs one sequence at the width real
-        prefills are batched to, on a state pool as serving does.
+        tiles than SMs (see _forward_flashinfer_prefill), and on SM80
+        FlashInfer also needs a long sequence before it takes that route,
+        so the single-chunk warmup does not reach it. This runs one sequence
+        at the width real prefills are batched to, on a state pool as serving
+        does. The width is rounded down to the checkpoint alignment, because
+        the warmup emits a checkpoint every T tokens when prefix caching is
+        on.
         """
         T = int(self.max_prefill_tokens)
+        T -= T % FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
         device = qkv_or_qkvz.device
         num_v_heads = self.num_v_heads // self.tp_size
         if T < _FI_GDN_PREFILL_CP_MIN_TOKENS or num_v_heads >= (
