@@ -16,7 +16,12 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
+from tests.v1.core.utils import (
+    full_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+    viewed_bytes,
+)
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
@@ -286,15 +291,6 @@ def _placement_cases():
     ]
 
 
-def _viewed_bytes(view: torch.Tensor, block: int) -> set[int]:
-    """Offsets from its storage's start of the bytes `view` addresses in `block`."""
-    page = view.view(torch.int8)[block]
-    offsets = torch.tensor(page.storage_offset())
-    for size, stride in zip(page.shape, page.stride()):
-        offsets = offsets[..., None] + torch.arange(size) * stride
-    return set(offsets.flatten().tolist())
-
-
 @pytest.mark.parametrize(
     ("groups", "layout"),
     [
@@ -315,7 +311,7 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
     assert placement.layers.keys() == pages.keys()
     for name, regions in placement.layers.items():
         for block in (0, NUM_BLOCKS - 1):
-            viewed = _viewed_bytes(kv_caches[name], block)
+            viewed = viewed_bytes(kv_caches[name], block)
             starts = [r.offset + block * r.block_stride for r in regions]
             held = {
                 start + i for start, r in zip(starts, regions) for i in range(r.length)

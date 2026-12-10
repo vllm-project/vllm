@@ -45,6 +45,8 @@ from vllm.utils.vmm_driver import (
 from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCachePlacement,
+    KVCacheRegion,
     KVCaches,
     KVCacheTensor,
     KVMemory,
@@ -254,18 +256,30 @@ class ExtensibleKVCache:
                 kv_caches[layer_name] = view
         return kv_caches
 
-    def committed_memory(
-        self, memory: KVMemory, kv_cache_config: KVCacheConfig, layout: KVCacheLayout
-    ) -> KVMemory:
-        """`memory` once committed: each segment's committed bytes back the
-        device pool, and the placement has `kv_cache_config`'s block count."""
+    def committed_memory(self, memory: KVMemory) -> KVMemory:
+        """`memory`, allocated by `allocate`, once committed: each segment's
+        committed bytes back the device pool, whose regions keep their place
+        and span the committed blocks."""
+
+        def committed(region: KVCacheRegion) -> KVCacheRegion:
+            if region.pool != 0:
+                return region
+            return region._replace(num_blocks=self.num_committed_blocks)
+
+        placement = memory.placement
         return replace(
             memory,
             backing=(
                 *map(self.buffer.segment_view, range(self.buffer.num_segments)),
                 *memory.backing[1:],
             ),
-            placement=get_kv_cache_placement(kv_cache_config, layout),
+            placement=KVCachePlacement(
+                tuple(map(committed, placement.segments)),
+                {
+                    name: tuple(map(committed, regions))
+                    for name, regions in placement.layers.items()
+                },
+            ),
         )
 
     def record_transient_peak(self) -> dict[str, Any]:
@@ -616,7 +630,7 @@ def extend_kv_cache(
         ]
     runner.kv_caches_by_layer = KVCaches(
         views,
-        kv_cache.committed_memory(allocated.memory, runner.kv_cache_config, layout),
+        kv_cache.committed_memory(allocated.memory),
     )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer

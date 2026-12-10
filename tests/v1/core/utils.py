@@ -509,3 +509,12 @@ def get_kv_cache_configs(
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+
+
+def viewed_bytes(view: torch.Tensor, block: int) -> set[int]:
+    """Offsets from its storage's start of the bytes `view` addresses in `block`."""
+    page = view.view(torch.int8)[block]
+    offsets = torch.tensor(page.storage_offset())
+    for size, stride in zip(page.shape, page.stride()):
+        offsets = offsets[..., None] + torch.arange(size) * stride
+    return set(offsets.flatten().tolist())
