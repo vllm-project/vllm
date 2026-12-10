@@ -922,58 +922,6 @@ class VllmConfig:
         architectures.update(getattr(text_config, "architectures", None) or ())
         return bool(architectures & default_breakable_cudagraph_architectures())
 
-    def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
-        """Avoid freezing runtime-M tile lookup in compiled forward (#54243).
-
-        Breakable graphs look up bf16, unquantized qkv/o/gate_up/down tiles by
-        runtime M at capture: tuned tiles on every family, and on Hopper also the
-        generic fallback, so every eligible Hopper model can use it. lm_head runs
-        outside compiled forward and does not benefit.
-        gpt-oss MXFP4 quantizes only MoE experts; its dense Linear layers stay
-        bf16. Plain "mxfp4" is excluded: as an online shorthand it also
-        quantizes Linear layers. An online quantization_config that quantizes
-        Linear layers (linear or targets) is excluded; a moe-only one is not."""
-        from vllm.model_executor.determinism import batch_invariant_configs as bi
-
-        model = self.model_config
-        if (
-            not envs.VLLM_BATCH_INVARIANT
-            or model is None
-            or model.enforce_eager
-            or model.dtype != torch.bfloat16
-            or model.quantization not in (None, "gpt_oss_mxfp4")
-            or not current_platform.is_cuda()
-        ):
-            return False
-        quant_cfg = getattr(model, "quantization_config", None)
-        if isinstance(quant_cfg, dict):
-            linear, targets = quant_cfg.get("linear"), quant_cfg.get("targets")
-        else:
-            linear = getattr(quant_cfg, "linear", None)
-            targets = getattr(quant_cfg, "targets", None)
-        if linear is not None or targets:
-            return False
-        family = bi._get_tuned_matmul_arch_family(
-            current_platform.get_device_capability()
-        )
-        if family is None or family not in bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS:
-            return False
-        table = bi._BATCH_INVARIANT_MATMUL_TUNED_CONFIGS[family]
-        if family == "hopper":
-            return True
-        parallel = self.parallel_config
-        tp = parallel.tensor_parallel_size
-        hidden = model.get_hidden_size()
-        head = model.get_head_size()
-        heads = model.get_num_attention_heads(parallel)
-        kv_heads = model.get_num_kv_heads(parallel)
-        shapes = [((heads + 2 * kv_heads) * head, hidden), (hidden, heads * head)]
-        intermediate = getattr(model.hf_text_config, "intermediate_size", None)
-        # Per-layer sizes (e.g. Gemma3n) are not modeled.
-        if isinstance(intermediate, int):
-            shapes += [(2 * intermediate // tp, hidden), (hidden, intermediate // tp)]
-        return any(shape in table for shape in shapes)
-
     def _maybe_enable_breakable_cudagraph(self) -> bool:
         if "VLLM_USE_BREAKABLE_CUDAGRAPH" in os.environ:
             enabled = envs.VLLM_USE_BREAKABLE_CUDAGRAPH
@@ -981,15 +929,6 @@ class VllmConfig:
             enabled = True
             logger.info_once(
                 "Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. "
-                "Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out."
-            )
-        elif (
-            envs.VLLM_BATCH_INVARIANT
-            and self._uses_breakable_cudagraph_for_batch_invariance()
-        ):
-            enabled = True
-            logger.info_once(
-                "VLLM_BATCH_INVARIANT=1: auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. "
                 "Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out."
             )
         else:
