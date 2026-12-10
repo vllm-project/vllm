@@ -172,6 +172,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 if TYPE_CHECKING:
     from .mono.dispatch import MonoDecode
@@ -882,6 +883,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             cache_config=cache_config,
             indexer_kv_dtype=self.indexer_kv_dtype,
             topk_indices_buffer=topk_indices_buffer,
+            ubatch_rows=True,
         )
         # Read back off the layer by the AITER attend, which builds the table
         # itself when they are absent.
@@ -921,6 +923,38 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         compilation_config.static_forward_context[self.layer_name] = self
         self.kv_cache = torch.tensor([])  # replaced by bind_kv_cache
+
+    # Skip-top-k layers read a selection an earlier layer wrote, so under DBO
+    # each microbatch keeps its own token rows of these shared buffers.
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor | None:
+        buffer = self._topk_indices_buffer
+        offset = dbo_current_ubatch_token_offset()
+        return buffer[:, offset:] if buffer is not None and offset else buffer
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._topk_indices_buffer = buffer
+
+    @property
+    def sparse_bt_buffer(self) -> torch.Tensor | None:
+        return self._sparse_table_rows(self._sparse_bt_buffer)
+
+    @sparse_bt_buffer.setter
+    def sparse_bt_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._sparse_bt_buffer = buffer
+
+    @property
+    def sparse_ctx_buffer(self) -> torch.Tensor | None:
+        return self._sparse_table_rows(self._sparse_ctx_buffer)
+
+    @sparse_ctx_buffer.setter
+    def sparse_ctx_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._sparse_ctx_buffer = buffer
+
+    def _sparse_table_rows(self, buffer: torch.Tensor | None) -> torch.Tensor | None:
+        offset = dbo_current_ubatch_token_offset() * self.num_kv_heads
+        return buffer[offset:] if buffer is not None and offset else buffer
 
     def get_attn_backend(self) -> type[MiniMaxM3SparseBackend]:
         return self.attn_backend

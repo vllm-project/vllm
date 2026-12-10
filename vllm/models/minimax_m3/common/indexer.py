@@ -63,6 +63,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 logger = init_logger(__name__)
 
@@ -394,8 +395,12 @@ class MiniMaxM3IndexerImpl(nn.Module):
         cache_config: CacheConfig | None = None,
         indexer_kv_dtype: IndexerKVDType | str = "bf16",
         topk_indices_buffer: torch.Tensor | None = None,
+        ubatch_rows: bool = False,
     ) -> None:
         super().__init__()
+        # Whether each DBO microbatch writes only its own token rows (dim 1 of
+        # the ROCm [H, T, K] layout) of the buffers shared across layers.
+        self.ubatch_rows = ubatch_rows
         self.num_kv_heads = num_kv_heads
         self.scale = scale
         self.topk_blocks = topk_blocks
@@ -429,6 +434,18 @@ class MiniMaxM3IndexerImpl(nn.Module):
             indexer_kv_dtype=indexer_kv_dtype,
             backend_cls=type(self).indexer_backend_cls,
         )
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor | None:
+        buffer = self._topk_indices_buffer
+        if buffer is None or not self.ubatch_rows:
+            return buffer
+        offset = dbo_current_ubatch_token_offset()
+        return buffer[:, offset:] if offset else buffer
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
+        self._topk_indices_buffer = buffer
 
     def reserve_workspace(self) -> None:
         """Reserve the workspace-manager scratch `forward` needs; called from
@@ -708,6 +725,7 @@ class MiniMaxM3Indexer(nn.Module):
         indexer_kv_dtype: IndexerKVDType | str = "bf16",
         topk_indices_buffer: torch.Tensor | None = None,
         use_flashinfer_msa: bool = False,
+        ubatch_rows: bool = False,
     ) -> None:
         super().__init__()
         impl_cls = select_indexer_impl_cls(
@@ -729,6 +747,7 @@ class MiniMaxM3Indexer(nn.Module):
             cache_config=cache_config,
             indexer_kv_dtype=indexer_kv_dtype,
             topk_indices_buffer=topk_indices_buffer,
+            ubatch_rows=ubatch_rows,
         )
 
     @property
