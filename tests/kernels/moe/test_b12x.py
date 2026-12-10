@@ -95,6 +95,20 @@ def _dequantize_nvfp4_linear(
     )
 
 
+def _gelu_tanh_reference(hidden_states, w1, w2, topk_weights, topk_ids):
+    """BF16-input GeGLU MoE: gelu_tanh(gate) * up with [gate, up] FC1 rows."""
+    out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=w1.device)
+    for expert in range(w1.shape[0]):
+        rows, slots = (topk_ids == expert).nonzero(as_tuple=True)
+        if rows.numel() == 0:
+            continue
+        gate, up = (hidden_states[rows].float() @ w1[expert].float().t()).chunk(2, -1)
+        act = torch.nn.functional.gelu(gate, approximate="tanh") * up
+        fc2 = act.to(torch.bfloat16).float() @ w2[expert].float().t()
+        out.index_add_(0, rows, fc2 * topk_weights[rows, slots, None])
+    return out.to(hidden_states.dtype)
+
+
 def _nvfp4_activation_reference(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -103,6 +117,7 @@ def _nvfp4_activation_reference(
     topk_ids: torch.Tensor,
     a1_scale: torch.Tensor,
     a2_scale: torch.Tensor,
+    activation: MoEActivation = MoEActivation.SILU,
 ) -> torch.Tensor:
     tokens, hidden_size = hidden_states.shape
     topk = topk_ids.shape[1]
@@ -136,7 +151,11 @@ def _nvfp4_activation_reference(
         )
         fc1 = a1 @ w1[expert].float().t()
         gate, up = fc1.chunk(2, dim=-1)
-        intermediate = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16)
+        if activation == MoEActivation.GELU_TANH:
+            act = torch.nn.functional.gelu(gate, approximate="tanh")
+        else:
+            act = torch.nn.functional.silu(gate)
+        intermediate = (act * up).to(torch.bfloat16)
         a2_q, a2_block_scale = ops.scaled_fp4_quant(
             intermediate,
             a2_scale[expert],
@@ -164,6 +183,13 @@ def _has_b12x_moe() -> bool:
         and current_platform.is_device_capability_family(120)
         and B12xExperts._supports_current_device()
     )
+
+
+# flashinfer-python 0.7.4 B12X does not plan gelu_tanh experts.
+_NEEDS_B12X_GELU_TANH = pytest.mark.skipif(
+    not b12x._b12x_supports_gelu_tanh(),
+    reason="the installed B12X does not plan gelu_tanh experts",
+)
 
 
 def _count_fp4_negative_zeros(packed: torch.Tensor) -> int:
@@ -369,6 +395,31 @@ _UNINTERLEAVED_W4A8_REASON = "kernel does not support swigluoai_uninterleave wit
             None,
             id="situ-standard-parameters",
         ),
+        # Gemma 4 NVFP4 experts (GeGLU): W4A4 and W4A16.
+        pytest.param(
+            {"activation": MoEActivation.GELU_TANH},
+            {},
+            kNvfp4Static,
+            kNvfp4Dynamic,
+            None,
+            id="nvfp4-w4a4-gelu-tanh",
+        ),
+        pytest.param(
+            {"activation": MoEActivation.GELU_TANH},
+            {},
+            kNvfp4Static,
+            None,
+            None,
+            id="nvfp4-w4a16-gelu-tanh",
+        ),
+        pytest.param(
+            {"activation": MoEActivation.GELU},
+            {},
+            kNvfp4Static,
+            None,
+            "kernel does not support MoEActivation.GELU activation",
+            id="nvfp4-w4a16-gelu-erf",
+        ),
     ],
 )
 def test_b12x_moe_config_support(
@@ -380,6 +431,7 @@ def test_b12x_moe_config_support(
     expected_reason: str | None,
 ) -> None:
     monkeypatch.setattr(B12xExperts, "_supports_current_device", lambda: True)
+    monkeypatch.setattr(b12x, "_b12x_supports_gelu_tanh", lambda: True)
     config = make_dummy_moe_config(
         **{"hidden_dim": 256, "intermediate_size": 64, **config_kwargs}
     )
@@ -395,6 +447,15 @@ def test_b12x_moe_config_support(
     )
 
     assert (supported, reason) == (expected_reason is None, expected_reason)
+
+
+def test_b12x_gelu_tanh_needs_a_b12x_that_plans_it(monkeypatch) -> None:
+    """flashinfer-python 0.7.4 B12X rejects gelu_tanh: such GeGLU experts keep
+    other kernels instead of failing at load."""
+    monkeypatch.setattr(b12x, "_b12x_supports_gelu_tanh", lambda: False)
+    assert not B12xExperts._supports_activation(MoEActivation.GELU_TANH)
+    monkeypatch.setattr(b12x, "_b12x_supports_gelu_tanh", lambda: True)
+    assert B12xExperts._supports_activation(MoEActivation.GELU_TANH)
 
 
 @pytest.mark.parametrize(
@@ -1218,6 +1279,20 @@ def _make_b12x_moe_case(
             MoEActivation.RELU2_NO_MUL,
             id="nvfp4-bf16-relu2",
         ),
+        pytest.param(
+            "nvfp4",
+            "nvfp4",
+            MoEActivation.GELU_TANH,
+            id="nvfp4-nvfp4-gelu-tanh",
+            marks=_NEEDS_B12X_GELU_TANH,
+        ),
+        pytest.param(
+            "nvfp4",
+            None,
+            MoEActivation.GELU_TANH,
+            id="nvfp4-bf16-gelu-tanh",
+            marks=_NEEDS_B12X_GELU_TANH,
+        ),
     ],
 )
 @torch.inference_mode()
@@ -1235,14 +1310,23 @@ def test_b12x_moe_matches_torch(
             activation_dtype,
             activation=activation,
         )
-        reference = torch_moe(
-            case.hidden_states,
-            case.w1_ref,
-            case.w2_ref,
-            case.score,
-            case.topk,
-            activation=case.activation,
-        )
+        if activation == MoEActivation.GELU_TANH:
+            # torch_moe has no GELU (tanh) and-mul op.
+            topk_weights, topk_ids, _ = fused_topk(
+                case.hidden_states, case.score, case.topk, renormalize=False
+            )
+            reference = _gelu_tanh_reference(
+                case.hidden_states, case.w1_ref, case.w2_ref, topk_weights, topk_ids
+            )
+        else:
+            reference = torch_moe(
+                case.hidden_states,
+                case.w1_ref,
+                case.w2_ref,
+                case.score,
+                case.topk,
+                activation=case.activation,
+            )
         if activation_dtype == "nvfp4":
             topk_weights, topk_ids, _ = fused_topk(
                 case.hidden_states,
@@ -1258,6 +1342,7 @@ def test_b12x_moe_matches_torch(
                 topk_ids,
                 case.quant_config.a1_gscale,
                 case.quant_config.a2_gscale,
+                case.activation,
             )
 
         checks_zero_canonicalization = (
@@ -1286,6 +1371,8 @@ def test_b12x_moe_matches_torch(
         dim=0,
     )
     assert cosine > 0.99
+    rel = (output.float() - reference.float()).norm() / reference.float().norm()
+    print(f"{weight_dtype}-{activation_dtype}-{activation.value}: rel L2 {rel:.4f}")
 
 
 @pytest.mark.skipif(not _has_b12x_moe(), reason="requires b12x MoE on SM120")

@@ -52,6 +52,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
+    needs_unquantized_rows,
 )
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -147,6 +148,8 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     Checked per call: keys are exposed after weight loading, and LoRA hides
     them (requires_unquantized_input).
     """
+    if needs_unquantized_rows(linear):
+        return None  # these norms do not hand over the unquantized rows
     key = get_input_quant_key(linear)
     if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym, kInt8DynamicTokenSym):
         return key
