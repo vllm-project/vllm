@@ -114,6 +114,7 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        unquantized_query: torch.Tensor | None = None,
     ) -> torch.Tensor:
         tree = self.tree
         if tree is None or not tree.active or attn_metadata is None:
@@ -127,6 +128,7 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
                 output,
                 output_scale,
                 output_block_scale,
+                unquantized_query,
             )
 
         decode = attn_metadata.decode
@@ -163,6 +165,7 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
             output,
             output_scale,
             output_block_scale,
+            unquantized_query,
         )
         assert self.bmm1_scale is not None and self.bmm2_scale is not None
         _TREE_ATTENTION_WINDOW_KERNEL(
