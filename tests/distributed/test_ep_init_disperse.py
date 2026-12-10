@@ -21,7 +21,6 @@ from vllm.distributed.eplb.init_disperse import (
     compute_dispersion_grams,
     disperse_from_gram,
     home_rank_to_bijection,
-    mehler_bvn_kernel,
 )
 
 
@@ -57,34 +56,33 @@ def _make_clustered_gates(
     return gates
 
 
-def test_mehler_bvn_kernel_properties():
-    """Plackett-Mehler kernel must be symmetric, PSD, unit-diagonal, positive
-    for rho > 0 (repulsion), and negative for rho < 0 (anti-correlated attraction)."""
-    rng = np.random.default_rng(7)
-    x = rng.normal(size=(32, 64))
-    x /= np.linalg.norm(x, axis=1, keepdims=True)
-    rho = x @ x.T
-    k = mehler_bvn_kernel(rho, t=1.5)
-
-    assert k.shape == (32, 32)
-    assert np.allclose(k, k.T, atol=1e-12)
-    assert np.allclose(np.diag(k), 1.0, atol=1e-12)
-
-    eigvals = np.linalg.eigvalsh(k)
-    assert eigvals.min() >= -1e-9
-
-    off_pos = rho > 0.05
-    off_neg = rho < -0.05
-    np.fill_diagonal(off_pos, False)
-    np.fill_diagonal(off_neg, False)
-    assert np.all(k[off_pos] > 0.0)
-    assert np.all(k[off_neg] < 0.0)
+def test_dispersion_correlation_matrix_properties():
+    """Shared-covariance routing correlation matrices must be symmetric, PSD,
+    unit-diagonal, bounded in [-1, 1], positive within semantic clusters, and
+    negative across opposing clusters."""
+    gates = _make_clustered_gates(
+        n_layers=3, num_experts=32, hidden_size=64, n_clusters=4
+    )
+    grams = compute_dispersion_grams(gates)
+    assert grams.shape == (3, 32, 32)
+    for g in grams:
+        assert np.allclose(g, g.T, atol=1e-12)
+        assert np.allclose(np.diag(g), 1.0, atol=1e-12)
+        assert g.min() >= -1.0 - 1e-9
+        assert g.max() <= 1.0 + 1e-9
+        assert np.linalg.eigvalsh(g).min() >= -1e-6
+        # Same-cluster pairs must correlate higher than cross-cluster pairs.
+        intra = g[:8, :8][~np.eye(8, dtype=bool)].mean()
+        inter = g[:8, 8:].mean()
+        assert intra > 0.3
+        assert inter < 0.0
 
 
 @pytest.mark.parametrize("n_layers", [1, 4])
 def test_compute_dispersion_grams_and_anticluster_reduction(n_layers):
-    """Parameter-free CKA^2 cross-layer dispersion must produce PSD Grams and
-    disperse contiguous domain clusters across EP ranks far below linear EP."""
+    """Parameter-free shared-covariance cubic dispersion must produce symmetric
+    Grams and disperse contiguous domain clusters across EP ranks far below
+    linear EP."""
     num_experts, ep_size, hidden_size = 32, 4, 64
     gates = _make_clustered_gates(
         n_layers=n_layers,
