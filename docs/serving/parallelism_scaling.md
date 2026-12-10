@@ -1,5 +1,7 @@
 # Parallelism and Scaling
 
+`--data-parallel-size`, `--pipeline-parallel-size`, `--tensor-parallel-size`, and `--prefill-context-parallel-size` must be positive integers; vLLM rejects invalid sizes at startup before inferring any data-parallel ranks.
+
 ## Distributed inference strategies for a single-model replica
 
 To choose a distributed inference strategy for a single-model replica, use the following guidelines:
