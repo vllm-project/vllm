@@ -1124,7 +1124,8 @@ def layer_spec_for_tensor(
 
 class KVCacheRegion(NamedTuple):
     """`length` bytes at `offset + b * block_stride` in the allocation of block
-    pool `pool`, for each block `b` of the pool."""
+    pool `pool`, for each block `b` of the pool. `length` is at most
+    `block_stride`."""
 
     pool: int
     offset: int
@@ -1191,8 +1192,8 @@ def get_kv_cache_placement(
 def _page_runs(
     spec: KVCacheSpec, num_blocks: int, layout: KVCacheLayout, tensor: KVCacheTensor
 ) -> list[tuple[int, int]]:
-    """(Offset, length) of each gapless byte run of a layer's page, from the
-    start of its block 0."""
+    """(Offset, length) of each gapless byte run of a layer's page within its
+    block slot, from the start of its block 0."""
     if not spec.has_layer_views:
         return [(0, spec.page_size_bytes)]
     _, _, *page_strides = compute_layout_strides(
@@ -1207,7 +1208,7 @@ def _page_runs(
     for stride, size in sorted(zip(page_strides, page_shape)):
         if size == 1:
             continue
-        if stride == run_length:
+        if stride == run_length and run_length * size <= tensor.block_stride:
             run_length *= size
         else:
             outer_offsets.append(range(0, size * stride, stride))

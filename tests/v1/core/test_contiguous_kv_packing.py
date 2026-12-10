@@ -299,18 +299,20 @@ def _placement_cases():
         for layout in layouts
     ],
 )
-def test_placement_covers_exactly_what_the_views_address(groups, layout):
+@pytest.mark.parametrize("num_blocks", [NUM_BLOCKS, 1])
+def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blocks):
     """Each layer's regions hold exactly its view's bytes in every block, plus
-    the padding of a padded page, and lie in one segment's block slots."""
+    the padding of a padded page, and lie in one segment's block slots, for any
+    number of blocks."""
     config = get_kv_cache_config_from_groups(
-        _mock_vllm_config(layout.name), groups, NUM_BLOCKS
+        _mock_vllm_config(layout.name), groups, num_blocks
     )
     kv_caches = _bind(config, layout.name)
     placement = kv_caches.memory.placement
     pages = _pages(groups)
     assert placement.layers.keys() == pages.keys()
     for name, regions in placement.layers.items():
-        for block in (0, NUM_BLOCKS - 1):
+        for block in (0, num_blocks - 1):
             viewed = viewed_bytes(kv_caches[name], block)
             starts = [r.offset + block * r.block_stride for r in regions]
             held = {
@@ -328,7 +330,7 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
     for segment in placement.segments:
         assert segment.length == segment.block_stride
         assert segment.offset >= end
-        end = segment.offset + NUM_BLOCKS * segment.block_stride
+        end = segment.offset + num_blocks * segment.block_stride
     assert end <= kv_caches.memory.allocations[0].numel()
 
 
