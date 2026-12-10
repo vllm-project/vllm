@@ -24,7 +24,9 @@ use vllm_chat::{ChatContent, ChatContentPart};
 
 use crate::error::{ApiError, bail_invalid_request};
 
+mod instrument;
 mod npy;
+pub(crate) use instrument::InstrumentStreamExt;
 pub(crate) use npy::npy_base64;
 
 /// The header line Claude Code puts at the start of system text.
