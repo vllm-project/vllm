@@ -6,7 +6,8 @@ quantization. A linear advertises the key its kernel can consume via
 expose_input_quant_key; the kernel validates and reads the activation via
 as_quantized_activation. Producers query the effective capability through
 get_input_quant_key, which hides the key when another consumer branch needs the
-original activation.
+original activation. A consumer that runs some rows unquantized sets
+needs_unquantized_rows; producers then also hand over the unquantized rows.
 """
 
 import math
@@ -35,6 +36,9 @@ class QuantizedActivation:
     orig_dtype: torch.dtype
     orig_shape: torch.Size
     quant_key: QuantKey
+    # The activation before quantization (orig_dtype, orig_shape, same rows),
+    # for consumers that set needs_unquantized_rows; None otherwise.
+    unquantized: torch.Tensor | None = None
 
     def flatten(self) -> "QuantizedActivation":
         """Return a view with all leading dimensions collapsed into one.
@@ -43,14 +47,22 @@ class QuantizedActivation:
         with the data; per-tensor and pre-flattened (e.g. swizzled) scales are
         kept as they are.
         """
-        data, scale = self.data, self.scale
+        data, scale, unquantized = self.data, self.scale, self.unquantized
         if data.ndim > 2:
             if scale.ndim == data.ndim:
                 scale = scale.view(-1, scale.shape[-1])
             data = data.view(-1, data.shape[-1])
         *lead, hidden = self.orig_shape
         orig_shape = torch.Size((math.prod(lead), hidden))
-        return replace(self, data=data, scale=scale, orig_shape=orig_shape)
+        if unquantized is not None:
+            unquantized = unquantized.view(orig_shape)
+        return replace(
+            self,
+            data=data,
+            scale=scale,
+            orig_shape=orig_shape,
+            unquantized=unquantized,
+        )
 
     def weak_ref(self) -> "QuantizedActivation":
         """Return a copy with non-owning tensor references for CUDA graph replay."""
@@ -60,6 +72,9 @@ class QuantizedActivation:
             self,
             data=weak_ref_tensor(self.data),
             scale=weak_ref_tensor(self.scale),
+            unquantized=None
+            if self.unquantized is None
+            else weak_ref_tensor(self.unquantized),
         )
 
 
@@ -80,10 +95,23 @@ def expose_input_quant_key(layer: torch.nn.Module, kernel) -> None:
 
 
 def get_input_quant_key(layer: torch.nn.Module) -> QuantKey | None:
-    """Return the pre-quantized input key the complete layer can consume."""
+    """Return the pre-quantized input key the complete layer can consume.
+
+    A layer whose key depends on the step (for example none for decode-only
+    steps) provides `input_quant_key_for_step`, called on every query."""
     if getattr(layer, "requires_unquantized_input", False):
         return None
+    for_step = getattr(layer, "input_quant_key_for_step", None)
+    if for_step is not None:
+        return for_step()
     return getattr(layer, "_input_quant_key", None)
+
+
+def needs_unquantized_rows(layer: torch.nn.Module) -> bool:
+    """Whether `layer` runs some rows on the unquantized activation, so a
+    producer that quantizes for it must also fill `unquantized` (all rows).
+    A producer that cannot do so hands over the plain activation instead."""
+    return bool(getattr(layer, "needs_unquantized_rows", False))
 
 
 def as_quantized_activation(

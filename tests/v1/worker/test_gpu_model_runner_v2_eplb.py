@@ -125,9 +125,16 @@ def _make_runner(**overrides: Any) -> Any:
     return runner
 
 
+def _moe_model() -> torch.nn.Module:
+    """A loaded model: load_model walks its modules (phase_split)."""
+    model = torch.nn.Module()
+    model.is_moe = True
+    return model
+
+
 def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
     FakeEplbState.instances.clear()
-    model = SimpleNamespace(is_moe=True)
+    model = _moe_model()
 
     monkeypatch.setattr(mrv2, "DeviceMemoryProfiler", FakeMemoryProfiler)
     monkeypatch.setattr(eplb, "EplbState", FakeEplbState)
@@ -161,7 +168,7 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
 
 def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
     FakeEplbState.instances.clear()
-    model = SimpleNamespace(is_moe=True)
+    model = _moe_model()
 
     monkeypatch.setattr(mrv2, "DeviceMemoryProfiler", FakeMemoryProfiler)
     monkeypatch.setattr(eplb, "EplbState", FakeEplbState)
@@ -200,7 +207,7 @@ def test_v2_setup_eplb_from_mapping_updates_state_in_place():
 
 def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
     FakeEplbState.instances.clear()
-    target_model = SimpleNamespace(is_moe=True)
+    target_model = _moe_model()
     draft_model = SimpleNamespace(is_moe=True)
     draft_model_config = SimpleNamespace(
         model="dspark-draft",

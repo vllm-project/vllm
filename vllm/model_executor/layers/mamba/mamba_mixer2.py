@@ -3,6 +3,7 @@
 
 
 import itertools
+from collections.abc import Hashable, Iterable, Iterator, Sequence
 
 import torch
 from torch import nn
@@ -21,6 +22,12 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
+from vllm.model_executor.layers.fusion.fused_act_quant import _bound_forward_is
+from vllm.model_executor.layers.fusion.rms_nvfp4_quant import (
+    for_consumer,
+    gated_rms_norm_nvfp4_dual_for,
+    unquantized,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -273,6 +280,114 @@ def mamba_v2_sharded_weight_loader(
     return loader
 
 
+def _set_in_proj_weight_loader(
+    in_proj: nn.Module, mamba_loader: LoaderFunction
+) -> None:
+    """Apply the Mamba sharding loader to in_proj.weight and its scales. Works
+    for both non-quantized (Parameter) and quantized (ModelWeightParameter,
+    which extends BasevLLMParameter) parameters."""
+    for attr_name in ("weight", "weight_scale", "input_scale"):
+        param = getattr(in_proj, attr_name, None)
+        # A tensor replicated on every rank (e.g. a static input scalar) keeps
+        # its own loader.
+        if param is None or getattr(param, "keep_weight_loader", False):
+            continue
+        loader = mamba_loader
+        # A quant method's check of the full checkpoint tensor runs first.
+        if (check := getattr(param, "check_loaded_weight", None)) is not None:
+
+            def loader(p, w, check=check):
+                check(w)
+                mamba_loader(p, w)
+
+        if isinstance(param, BasevLLMParameter):
+            param.weight_loader = loader
+        else:
+            if hasattr(param, "weight_loader"):
+                delattr(param, "weight_loader")
+            set_weight_attrs(param, {"weight_loader": loader})
+
+
+# Output slices of the Mamba2 input projection, in row order.
+MAMBA2_IN_PROJ_SLICES = ("z", "x", "B", "C", "dt")
+
+
+def mamba2_in_proj_group_name(group: Sequence[str]) -> str:
+    """`in_proj` for all slices, else e.g. `x_proj` or `z_B_C_dt_proj`."""
+    if len(group) == len(MAMBA2_IN_PROJ_SLICES):
+        return "in_proj"
+    return "_".join(group) + "_proj"
+
+
+def mamba2_in_proj_groups(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> list[tuple[str, ...]]:
+    """Groups the in_proj slices by weight format, so each format runs as one
+    GEMM. Slices only differ in checkpoints that store them as separate tensors
+    (`z_proj`, `x_proj`, ...); otherwise there is one group, the usual in_proj."""
+    groups: dict[Hashable, list[str]] = {}
+    for name in MAMBA2_IN_PROJ_SLICES:
+        key = None
+        if quant_config is not None:
+            key = quant_config.get_linear_format(f"{prefix}.{name}_proj")
+        groups.setdefault(key, []).append(name)
+    return [tuple(group) for group in groups.values()]
+
+
+def mamba2_in_proj_stacked_mapping(
+    groups: Sequence[Sequence[str]], mixer_name: str = "mixer"
+) -> dict[str, tuple[str, int]]:
+    """`WeightsMapper.orig_to_new_stacked` entries that load per-slice tensors into
+    their group, e.g. `.mixer.C_proj.` -> (`.mixer.B_C_dt_proj.`, 1)."""
+    return {
+        f".{mixer_name}.{name}_proj.": (
+            f".{mixer_name}.{mamba2_in_proj_group_name(group)}.",
+            index,
+        )
+        for group in groups
+        if len(group) > 1
+        for index, name in enumerate(group)
+    }
+
+
+def mamba2_per_slice_in_proj_error(
+    quant_config: QuantizationConfig | None, n_groups: int, tp_size: int
+) -> str | None:
+    """Why per-slice in_proj tensors (e.g. `.mixer.x_proj.`) cannot be loaded into
+    the in_proj groups, or None if they can."""
+    if n_groups % tp_size != 0:
+        # in_proj replicates groups across ranks and loads only the fused tensor.
+        return (
+            "needs the tensor parallel size to divide n_groups, got "
+            f"n_groups={n_groups} and tp_size={tp_size}"
+        )
+    if (
+        quant_config is not None
+        and type(quant_config).get_linear_format is QuantizationConfig.get_linear_format
+    ):
+        # All slices get one format, so an unquantized slice (e.g. an excluded
+        # z_proj) would load into a quantized in_proj.
+        return f"is not supported with {quant_config.get_name()} quantization"
+    return None
+
+
+def mamba2_reject_per_slice_in_proj(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    reason: str,
+    mixer_name: str = "mixer",
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Passes `weights` through, raising on a per-slice in_proj tensor (e.g.
+    `.mixer.x_proj.`), with `reason` from `mamba2_per_slice_in_proj_error`."""
+    patterns = [f".{mixer_name}.{s}_proj." for s in MAMBA2_IN_PROJ_SLICES]
+    for name, weight in weights:
+        if any(pattern in name for pattern in patterns):
+            raise ValueError(
+                f"{name!r} stores the Mamba2 in_proj as one tensor per slice, which "
+                f"{reason}. Use a checkpoint with a fused in_proj."
+            )
+        yield name, weight
+
+
 # Adapted from transformers.models.mamba.modeling_mamba.MambaMixer
 # --8<-- [start:mamba_mixer2]
 @PluggableLayer.register("mamba_mixer2")
@@ -372,6 +487,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.groups_ssm_state_size = self.n_groups * self.ssm_state_size
         self.conv_dim = intermediate_size + 2 * self.groups_ssm_state_size
 
+        self.in_proj_groups = mamba2_in_proj_groups(quant_config, prefix)
+        if len(self.in_proj_groups) > 1 and n_groups % self.tp_size != 0:
+            raise ValueError(
+                "Mamba2 in_proj slices with different weight formats require the "
+                "tensor parallel size to divide n_groups."
+            )
+
         if n_groups % self.tp_size == 0:
             self.conv1d = MergedColumnParallelLinear(
                 input_size=conv_kernel_size,
@@ -385,19 +507,30 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 prefix=f"{prefix}.conv1d",
             )
 
-            self.in_proj = MergedColumnParallelLinear(
-                input_size=hidden_size,
-                output_sizes=[
-                    intermediate_size,
-                    intermediate_size,
-                    self.groups_ssm_state_size,
-                    self.groups_ssm_state_size,
-                    self.num_heads,
-                ],
-                bias=use_bias,
-                quant_config=quant_config,
-                prefix=f"{prefix}.in_proj",
+            slice_sizes = dict(
+                zip(
+                    MAMBA2_IN_PROJ_SLICES,
+                    (
+                        intermediate_size,
+                        intermediate_size,
+                        self.groups_ssm_state_size,
+                        self.groups_ssm_state_size,
+                        self.num_heads,
+                    ),
+                )
             )
+            self._in_proj_local_sizes = {
+                name: size // self.tp_size for name, size in slice_sizes.items()
+            }
+            for group in self.in_proj_groups:
+                self._make_group(
+                    group,
+                    hidden_size,
+                    [slice_sizes[name] for name in group],
+                    use_bias,
+                    quant_config,
+                    prefix,
+                )
         else:
             # This is the n_groups == 1 case,
             # where we need to duplicate groups if TP>1.
@@ -482,18 +615,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 tp_rank,
             )
 
-            # Apply the custom weight loader to in_proj.weight and its scales.
-            # Works for both non-quantized (Parameter) and quantized
-            # (ModelWeightParameter which extends BasevLLMParameter)
-            for attr_name in ("weight", "weight_scale", "input_scale"):
-                param = getattr(self.in_proj, attr_name, None)
-                if param is not None:
-                    if isinstance(param, BasevLLMParameter):
-                        param.weight_loader = mamba_loader
-                    else:
-                        if hasattr(param, "weight_loader"):
-                            delattr(param, "weight_loader")
-                        set_weight_attrs(param, {"weight_loader": mamba_loader})
+            _set_in_proj_weight_loader(self.in_proj, mamba_loader)
 
         # unsqueeze to fit conv1d weights shape into the linear weights shape.
         # Can't do this in `weight_loader` since it already exists in
@@ -623,15 +745,92 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # Check if running on Blackwell (SM100+) for kernel tuning
         self.is_blackwell = current_platform.is_device_capability_family(100)
 
+    def _make_group(self, group, input_size, output_sizes, bias, quant_config, prefix):
+        name = mamba2_in_proj_group_name(group)
+        if len(group) == 1:
+            layer = ColumnParallelLinear(
+                input_size,
+                output_sizes[0],
+                bias=bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.{name}",
+            )
+        else:
+            # When the config gives the group's name a different format from its
+            # slices, register the group so the config resolves it through them;
+            # a fused checkpoint's own in_proj entry still resolves by name.
+            if quant_config is not None and quant_config.get_linear_format(
+                f"{prefix}.{name}"
+            ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):
+                # Copy before adding the group: the mapping can be the model
+                # class's own dict, which configure_quant_config passes by reference.
+                quant_config.packed_modules_mapping = {
+                    **quant_config.packed_modules_mapping,
+                    name: [f"{s}_proj" for s in group],
+                }
+            layer = MergedColumnParallelLinear(
+                input_size=input_size,
+                output_sizes=output_sizes,
+                bias=bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.{name}",
+            )
+            # Per-slice checkpoints have no fused-layer convention, so reject
+            # slices quantized with different NVFP4 global scales instead of
+            # running them with the group's max scale.
+            layer.requires_shared_weight_global_scale = True
+        setattr(self, name, layer)
+
+    def in_proj_linears(self) -> list[nn.Module]:
+        """The in_proj linear (or one per slice group), in row order."""
+        if len(self.in_proj_groups) == 1:
+            return [self.in_proj]
+        return [
+            getattr(self, mamba2_in_proj_group_name(g)) for g in self.in_proj_groups
+        ]
+
+    def _project_in(self, hidden_states) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the gate (`z`) and the conv + SSM input. The SSM input is
+        either the fused in_proj output (`z` included, which the custom op
+        skips) or `x, B, C, dt` alone, so `z` is never copied.
+
+        hidden_states: the normed activation, or a dual producer output
+        (QuantizedActivation with the unquantized rows) for one group."""
+        if len(self.in_proj_groups) == 1:
+            projected_states = self.in_proj(hidden_states)[0]
+            gate = projected_states[..., : self.tped_intermediate_size]
+            return gate, projected_states
+        slices: dict[str, torch.Tensor] = {}
+        outputs: dict[tuple[str, ...], torch.Tensor] = {}
+        for group in self.in_proj_groups:
+            linear = getattr(self, mamba2_in_proj_group_name(group))
+            output, _ = linear(for_consumer(hidden_states, linear))
+            outputs[group] = output
+            sizes = [self._in_proj_local_sizes[name] for name in group]
+            slices.update(zip(group, output.split(sizes, dim=-1)))
+        rest = MAMBA2_IN_PROJ_SLICES[1:]
+        if rest in outputs:
+            # x, B, C and dt come out of one GEMM, already in row order.
+            return slices["z"], outputs[rest]
+        return slices["z"], torch.cat([slices[name] for name in rest], dim=-1)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         mup_vector: torch.Tensor | None = None,
     ):
         # 1. Gated MLP's linear projection
-        projected_states, _ = self.in_proj(hidden_states)
+        gate, projected_states = self._project_in(hidden_states)
+        hidden_states = unquantized(hidden_states)
         if mup_vector is not None:
-            projected_states = projected_states * mup_vector
+            if projected_states.shape[-1] == mup_vector.shape[-1]:
+                projected_states = projected_states * mup_vector
+                gate = projected_states[..., : self.tped_intermediate_size]
+            else:
+                gate = gate * mup_vector[..., : self.tped_intermediate_size]
+                projected_states = (
+                    projected_states * mup_vector[..., self.tped_intermediate_size :]
+                )
 
         # 2. Prepare inputs for conv + SSM
         ssm_output = torch.empty(
@@ -656,8 +855,30 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # GatedRMSNorm internally applying SiLU to the gate
         # SiLU is applied internally before normalization, unlike standard
         # norm usage
-        gate = projected_states[..., : self.tped_intermediate_size]
-        hidden_states = self.norm(ssm_output, gate)
+        hidden_states = None
+        norm = self.norm
+        if (
+            norm.use_rms_norm
+            and norm.n_groups % norm.tp_size == 0
+            # forward_cuda runs rms_norm_gated (other rounding) for one group.
+            and (
+                norm.n_groups != 1
+                or _bound_forward_is(norm, Mixer2RMSNormGated.forward_native)
+            )
+        ):
+            # Per-group norm as forward_native, quantized for a PRQ out_proj.
+            hidden_states = gated_rms_norm_nvfp4_dual_for(
+                ssm_output,
+                gate,
+                norm.weight,
+                norm.variance_epsilon,
+                norm.group_size,
+                self.out_proj,
+                weight_per_head=True,
+                round_normed=True,
+            )
+        if hidden_states is None:
+            hidden_states = norm(ssm_output, gate)
 
         # 5. Final linear projection
         output, _ = self.out_proj(hidden_states)
@@ -808,8 +1029,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         projected_states: torch.Tensor,
         output: torch.Tensor,
     ):
+        if projected_states.shape[-1] != self.tped_conv_size + self.tped_dt_size:
+            # The fused in_proj output still holds the gate (z) up front.
+            projected_states = projected_states[..., self.tped_intermediate_size :]
         hidden_states_B_C, dt = torch.split(
-            projected_states[..., self.tped_intermediate_size :],
+            projected_states,
             [self.tped_conv_size, self.tped_dt_size],
             dim=-1,
         )

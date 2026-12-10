@@ -504,6 +504,11 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant, SupportsMultiModalEmbed
             )
 
         params_dict = dict(self.named_parameters())
+        # Optional ModelOpt PRQ scale buffers (prefill_global, input_scale) load
+        # through their own weight loaders, as parameters do.
+        params_dict.update(
+            (n, b) for n, b in self.named_buffers() if hasattr(b, "prq_name")
+        )
         loaded_params: set[str] = set()
         router_weights = []
 
@@ -525,6 +530,13 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant, SupportsMultiModalEmbed
 
             name = name.replace("mtp.layers.", "model.layers.")
 
+            # A PRQ scale buffer loads by its exact name, through its own loader.
+            prq_buffer = params_dict.get(name)
+            if prq_buffer is not None and hasattr(prq_buffer, "prq_name"):
+                prq_buffer.weight_loader(prq_buffer, loaded_weight)
+                loaded_params.add(name)
+                continue
+
             if "scale" in name or "zero_point" in name:
                 remapped_name = maybe_remap_kv_scale_name(name, params_dict)
                 if remapped_name is None:
@@ -534,7 +546,8 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant, SupportsMultiModalEmbed
             # Handle stacked parameters (qkv_proj) for attention layers
             is_stacked = False
             for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
+                # The whole module name: "v_proj" is also inside a fused "qkv_proj".
+                if f".{weight_name}." not in name:
                     continue
                 # Must be in a mixer (attention layer)
                 if ".mixer." not in name:

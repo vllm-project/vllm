@@ -276,6 +276,18 @@ FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 
+def _qkvz_keeps_capture_segment(qkvz_method, breakable_graphs: bool) -> bool:
+    """Whether in_proj_qkvz runs inside the current capture segment. A call that
+    is an eager break under breakable CUDA graphs (a PRQ method with
+    `breakable`, or an NVFP4 hybrid kernel with `breaks_breakable_capture`)
+    ends the segment while the ba GEMM still runs on the aux stream, so the
+    ba overlap stays off for it."""
+    if getattr(qkvz_method, "breakable", False):
+        return False
+    kernel = getattr(qkvz_method, "kernel", None)
+    return not (breakable_graphs and getattr(kernel, "breaks_breakable_capture", False))
+
+
 def supports_fused_mtp_decode() -> bool:
     """ROCm runs the Triton port; elsewhere the CUDA op must be built."""
     return current_platform.is_rocm() or hasattr(
@@ -959,6 +971,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ba_method = getattr(self.in_proj_ba, "quant_method", None)
         if (
             overlap_ba_proj
+            and _qkvz_keeps_capture_segment(
+                self.in_proj_qkvz.quant_method,
+                getattr(
+                    vllm_config.compilation_config, "use_breakable_cudagraph", False
+                ),
+            )
             and current_platform.is_cuda()
             and isinstance(ba_method, UnquantizedLinearMethod)
             and ba_method._gemm_impl is cuda_unquantized_gemm

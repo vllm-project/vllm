@@ -889,6 +889,11 @@ class MiMoV2Model(nn.Module, EagleModelMixin):
         tp_size = get_tensor_model_parallel_world_size()
 
         params_dict = dict(self.named_parameters(remove_duplicate=False))
+        # Optional ModelOpt PRQ scale buffers (prefill_global, input_scale) load
+        # through their own weight loaders, as parameters do.
+        params_dict.update(
+            (n, b) for n, b in self.named_buffers() if hasattr(b, "prq_name")
+        )
         loaded_params: set[str] = set()
         expert_params_mapping = self.get_expert_mapping()
         # Pro-format fused qkv_proj arrives as two tensors (weight and

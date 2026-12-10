@@ -28,6 +28,15 @@ from vllm.utils.torch_utils import common_broadcastable_dtype
 logger = init_logger(__name__)
 
 
+def _is_prq_quant_algo(quant_algo: str) -> bool:
+    from vllm.model_executor.layers.quantization.modelopt_prq import (
+        PRQ_QUANT_ALGOS,
+        prq_quant_algo,
+    )
+
+    return prq_quant_algo(quant_algo) in PRQ_QUANT_ALGOS
+
+
 class ModelArchConfigConvertorBase:
     def __init__(
         self,
@@ -272,6 +281,9 @@ class ModelArchConfigConvertorBase:
                     elif quant_algo_upper == "INT8_PB_WO":
                         quant_cfg["quant_method"] = "modelopt_int8"
                     elif quant_algo_upper == "MIXED_PRECISION":
+                        quant_cfg["quant_method"] = "modelopt_mixed"
+                    elif _is_prq_quant_algo(quant_algo_upper):
+                        # A uniform PRQ recipe (or its old NRV name).
                         quant_cfg["quant_method"] = "modelopt_mixed"
                     else:
                         raise ValueError(f"Unknown ModelOpt quant algo: {quant_algo}")
