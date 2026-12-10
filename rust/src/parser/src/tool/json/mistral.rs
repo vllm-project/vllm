@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use rand::distr::{Alphanumeric, SampleString as _};
 use serde_json::{Value, json};
 use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
@@ -29,8 +30,7 @@ use crate::tool::utils::{
     scan_markers,
 };
 use crate::tool::{
-    Result, ToolCallDelta, ToolCallIdFormat, ToolParser, ToolParserContext, ToolParserError,
-    ToolParserOutput,
+    Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError, ToolParserOutput,
 };
 
 const TOOL_CALLS: &str = "[TOOL_CALLS]";
@@ -66,6 +66,11 @@ enum Mode {
 /// the tokenizer flags it as special. Arguments are already OpenAI-style JSON
 /// text, so they are streamed as raw argument deltas without schema conversion
 /// or JSON normalization.
+///
+/// The chat template renders each history call's ID and accepts only 9
+/// alphanumeric characters, so every call gets such an ID here, like Python's
+/// `MistralToolCall.generate_random_id`; the model's own `"id"` member arrives
+/// after the arguments, too late for the call's first delta.
 pub(crate) struct MistralJsonArrayToolParser {
     tool_calls: Marker,
     tool_calls_token_id: Option<u32>,
@@ -74,6 +79,8 @@ pub(crate) struct MistralJsonArrayToolParser {
     mode: Mode,
     active_tool_index: Option<usize>,
     emitted_tool_count: usize,
+    /// The ID of each call so far, by tool index.
+    call_ids: Vec<String>,
 }
 
 impl MistralJsonArrayToolParser {
@@ -97,6 +104,7 @@ impl MistralJsonArrayToolParser {
             mode: Mode::Text,
             active_tool_index: None,
             emitted_tool_count: 0,
+            call_ids: Vec::new(),
         }
     }
 
@@ -117,6 +125,7 @@ impl MistralJsonArrayToolParser {
                 let tool_index = self.emitted_tool_count;
                 self.emitted_tool_count += 1;
                 self.active_tool_index = Some(tool_index);
+                self.call_ids.push(Alphanumeric.sample_string(&mut rand::rng(), 9));
                 self.mode = Mode::Arguments {
                     json_scan: JsonObjectScanState::default(),
                 };
@@ -156,8 +165,8 @@ impl ToolParser for MistralJsonArrayToolParser {
         self.preserve_special_tokens
     }
 
-    fn tool_call_id_format(&self) -> ToolCallIdFormat {
-        ToolCallIdFormat::Alphanumeric9
+    fn tool_call_id(&self, tool_index: usize) -> Option<&str> {
+        self.call_ids.get(tool_index).map(String::as_str)
     }
 
     fn build_call_format(
@@ -253,6 +262,7 @@ impl ToolParser for MistralJsonArrayToolParser {
         self.mode = Mode::Text;
         self.active_tool_index = None;
         self.emitted_tool_count = 0;
+        self.call_ids.clear();
         self.buffer.take().text
     }
 }
@@ -402,8 +412,8 @@ mod tests {
     use expect_test::expect;
     use serde_json::json;
     use thiserror_ext::AsReport;
-    use vllm_tokenizer::Tokenizer;
     use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
+    use vllm_tokenizer::{DecodedText, Tokenizer};
     use xgrammar_structural_tag::ToolChoice;
 
     use super::{MistralJsonArrayToolParser, TOOL_CALLS};
@@ -413,8 +423,7 @@ mod tests {
         collect_attributed_stream, collect_stream, decode_ids, split_by_chars, test_tools,
     };
     use crate::tool::{
-        Tool, ToolCallIdFormat, ToolParser, ToolParserContext, ToolParserOutput,
-        ToolParserTestExt as _,
+        Tool, ToolParser, ToolParserContext, ToolParserOutput, ToolParserTestExt as _,
     };
 
     fn create_parser(tokenizer: Arc<TestTokenizer>) -> Box<dyn ToolParser> {
@@ -468,10 +477,37 @@ mod tests {
             MistralJsonArrayToolParser::with_tokenizer(special_tokenizer().as_ref())
                 .preserve_special_tokens()
         );
-        assert_eq!(
-            text_parser().tool_call_id_format(),
-            ToolCallIdFormat::Alphanumeric9
-        );
+    }
+
+    /// The chat template accepts only 9 alphanumeric characters as a call ID,
+    /// so every call gets such an ID, also one committed before a later call
+    /// fails to parse.
+    #[test]
+    fn mistral_assigns_nine_character_call_ids() {
+        for (completion, calls) in [
+            (
+                r#"[TOOL_CALLS] [{"name": "get_weather", "arguments": {"city": "Tokyo"}}, {"name": "add", "arguments": {"x": 1}}]"#,
+                2,
+            ),
+            (
+                r#"[TOOL_CALLS] [{"name": "get_weather", "arguments": {"city": "Tokyo"}}, {"arguments": {}}]"#,
+                1,
+            ),
+        ] {
+            let mut parser = text_parser();
+            let mut output = ToolParserOutput::default();
+            let result = parser.parse_into(DecodedText::unattributed(completion), &mut output);
+            assert_eq!(result.is_err(), calls == 1, "{completion}");
+
+            let ids: Vec<&str> =
+                (0..calls).map(|index| parser.tool_call_id(index).unwrap()).collect();
+            for id in &ids {
+                assert_eq!(id.len(), 9, "{id:?}");
+                assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id:?}");
+            }
+            assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "{ids:?}");
+            assert_eq!(parser.tool_call_id(calls), None);
+        }
     }
 
     #[test]
@@ -654,7 +690,8 @@ mod tests {
                 for chunk in decode_chunks(tokenizer.as_ref(), &chunks) {
                     parser.parse_into(chunk, &mut output).unwrap();
                 }
-                assert_eq!(parser.tool_call_id(0), None);
+                // The model's ID arrives too late for the call's first delta.
+                assert_ne!(parser.tool_call_id(0), Some("a1b2c3d4e"));
                 output.append(parser.finish().unwrap());
 
                 let output = output.coalesce();
