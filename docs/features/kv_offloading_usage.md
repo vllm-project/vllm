@@ -336,6 +336,15 @@ Secondary tiers, such as `fs` and `obj`, accept an optional `access_mode` field 
 | `read` | Serves loads only. The tier is never written to except possibly at initialization for probing. Use it to consume a cache populated by another instance. |
 | `write` | Accepts stores only. Lookups always miss, so the tier never serves loads. Use it to populate a shared cache that other instances read. |
 
+Storage secondary tiers (`fs` and `obj`) also accept an optional `store_admission` field that pairs with per-request `kv_hints` (`<tier>.skip_store` / `<tier>.store`, protocol version `0.1`, action major version `1`):
+
+| Value | Behavior |
+| --- | --- |
+| `all` | Cascade every writable request unless it carries `<tier>.skip_store` (default; same behavior as omitting `store_admission`). |
+| `hint_only` | Skip cascading untagged requests; persist only requests carrying `<tier>.store`. Requests still cache normally in the primary CPU tier. |
+
+Server-level `access_mode: "read"` always overrides `<tier>.store` hints.
+
 ### Threading model
 
 Tier methods run in the scheduler process, under the tiering manager's lock, so they are never entered concurrently. They are not always called from the same thread, though.
@@ -362,6 +371,7 @@ The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `store_admission` | no | `all` | `all` or `hint_only` (see [Secondary Tiers](#secondary-tiers)). |
 
 Each thread group prefers its own queue but pulls from the other when its primary queue is empty, so a write-heavy or read-heavy burst won't leave the off-priority queue waiting. Size the totals to your storage's effective concurrency.
 
@@ -407,6 +417,7 @@ Set `type: "obj"` to use the object-storage tier. The `client` field selects the
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `store_admission` | no | `all` | `all` or `hint_only` (see [Secondary Tiers](#secondary-tiers)). |
 
 Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
 

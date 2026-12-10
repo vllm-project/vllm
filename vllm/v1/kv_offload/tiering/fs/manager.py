@@ -41,6 +41,7 @@ from vllm.v1.kv_offload.tiering.base import (
     ParentContext,
     ScheduleEndContext,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.fs.io import (
@@ -49,6 +50,10 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     probe_o_direct,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.hints import (
+    TierStoreAdmission,
+    resolve_tier_receives_stores,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -95,6 +100,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        store_admission: TierStoreAdmission | str = TierStoreAdmission.ALL,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -113,6 +119,9 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        store_admission: `all` (default) cascades every request unless it
+            carries an `fs.skip_store` KV hint; `hint_only` skips cascading
+            unless the request carries an `fs.store` KV hint.
 
         """
         super().__init__(
@@ -122,6 +131,7 @@ class FileSystemTierManager(SecondaryTierManager):
             backpressure_detector,
             access_mode=access_mode,
         )
+        self._store_admission = TierStoreAdmission.from_config(store_admission)
         self.locality = Locality(locality) if locality is not None else None
 
         self.events: list[OffloadingEvent] | None = None
@@ -200,6 +210,17 @@ class FileSystemTierManager(SecondaryTierManager):
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
+
+    @override
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+        return SecondaryTierRequestContext(
+            receives_stores=resolve_tier_receives_stores(
+                req_context.kv_hints,
+                tier_type=self.tier_type,
+                admission=self._store_admission,
+                can_write=self.access_mode.can_write,
+            )
+        )
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
