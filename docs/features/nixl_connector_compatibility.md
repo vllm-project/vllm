@@ -63,11 +63,11 @@ what may differ.
 
 <sup>2</sup> Cross-layer contiguity is achieved by using a `BLHNC` layout (set via `VLLM_KV_CACHE_LAYOUT=BLHNC`).
 
-<sup>3</sup> Supported only when HMA is **not** required (i.e., non-hybrid models). Block IDs are remapped automatically. Only P block size < D block size is supported with pull (`NixlPullConnector`); push (`NixlPushConnector`) requires identical P/D block sizes.
+<sup>3</sup> Supported only when HMA is **not** required (i.e., non-hybrid models). Block IDs are remapped automatically. Only P block size < D block size is supported.
 
 <sup>4</sup> MLA KV cache is replicated across TP workers, so heterogeneous TP works but there is no head-splitting. When P TP > D TP, only a single read is executed (redundant ranks are skipped). D TP > P TP also works.
 
-<sup>5</sup> Hybrid SSM/Mamba models (including GDN) support heterogeneous TP in both directions, provided one TP size is an integer multiple of the other.
+<sup>5</sup> Hybrid SSM/Mamba models (including GDN) support heterogeneous TP in both directions, provided one TP size is an integer multiple of the other and the conv state uses the DS layout (set `VLLM_SSM_CONV_STATE_LAYOUT=DS`). Mamba2 additionally requires both TP sizes to divide `n_groups`; otherwise the handshake fails.
 
 <sup>6</sup> HMA (required by hybrid models) does not support different remote block sizes.
 
@@ -79,7 +79,8 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 
 - vLLM version and NIXL connector version
 - Model (architecture, dtype, number of KV heads, head size, number of hidden layers)
-- Attention backend
+- Attention backend (sparse-MLA indexer backends do not count, since a
+  pipeline-parallel stage may start on, or hold only, layers without an indexer)
 - KV cache dtype (`cache_dtype`)
 - EAGLE/MTP-style speculative method and draft-model configuration
 - NIXL transfer mode (push vs pull) — a push (WRITE) connector and a pull (READ)
@@ -131,7 +132,8 @@ Current pull PP limitations:
 Current push PP + HMA limitations:
 
 - Only the prefiller (producer) may be PP-sharded; decode-side PP is not supported.
-- Hybrid SSM/Mamba layouts are not supported under PP.
+- DCP requires the same DCP size on P and D.
+- Every stage of a hybrid SSM/Mamba model must hold an attention layer.
 - HMA requires the same block size on P and D.
 - Non-MLA attention under HMA requires decode TP to be no greater than prefill TP.
 - Packed layouts under PP require MLA caches. Local and remote packed block strides may differ; layer pages must have equal sizes. MLA supports decode TP greater than prefill TP because its KV is replicated.

@@ -33,19 +33,26 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
+from vllm.utils import host_memory
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
-    HiSparseResidentManager,
-    HiSparseSourceManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
+    HiSparseHotManager,
 )
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend
 from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
-from vllm.v1.hisparse.runtime import _has_hisparse_ops
+from vllm.v1.hisparse.runtime import (
+    HiSparseCacheHandle,
+    HiSparseRuntime,
+    _has_hisparse_ops,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    HiSparseHotPageSpec,
     HiSparsePageSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
@@ -91,7 +98,11 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
     """Resolve shared MLA geometry before planning; leave other specs alone."""
     specs = {
         "main": MLAAttentionSpec(
-            block_size=block_size, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.bfloat16,
+            cache_role=SparseCacheRole.SPARSE,
         ),
         "indexer": MLAAttentionSpec(
             block_size=block_size,
@@ -153,7 +164,7 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
 
 
 def test_resolve_hisparse_specs_before_kv_cache_layout():
-    """Workers derive HiSparse's resident/hot specs before the engine core
+    """Workers derive HiSparse's device/hot specs before the engine core
     resolves the KV cache layout, even when the other layers have mixed page
     sizes, and derive the specs the engine core lays out."""
     specs: dict[str, KVCacheLayerConfig] = {}
@@ -164,6 +175,7 @@ def test_resolve_hisparse_specs_before_kv_cache_layout():
                 num_kv_heads=1,
                 head_size=576,
                 dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
                 is_index_group_leader=True,
                 topk_buffer_width=128,
             )
@@ -201,6 +213,7 @@ def test_resolve_hisparse_specs_before_kv_cache_layout():
     layers = {name: SimpleNamespace(get_attn_backend=lambda: backend) for name in specs}
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
     vllm_config.attention_config.hisparse_config = HiSparseConfig()
+    vllm_config.cache_config.enable_prefix_caching = False
     assert vllm_config.cache_config.kv_cache_layout is None
 
     resolved = attn_utils_module.resolve_hisparse_specs(vllm_config, specs, layers)
@@ -482,6 +495,7 @@ def test_varlen_cudagraph_unsupported_backend_checks_scoped_bounds():
     [
         "flashinfer_mla_sparse.FlashInferMLASparseTRTLLMBackend",
         "flashinfer_mla_sparse_sm90.FlashInferMLASparseSM90Backend",
+        "flashinfer_mla_sparse.FlashInferMLASparseSM120Backend",
     ],
 )
 @pytest.mark.parametrize("num_speculative_tokens", [0, 7])
@@ -717,7 +731,7 @@ def test_profiling_cleanup_keeps_host_pool_for_real_kv_cache():
     layer = torch.nn.Module()
     layer.hisparse_cache = cache
     try:
-        runtime.bind_source_cache(
+        runtime.bind_host_cache(
             backing.view(torch.float32).view(-1, 64, 8),
             registered_host_pool=pool.registered,
         )
@@ -756,9 +770,9 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
     region = _FakeSharedHostRegion()
     registered = torch.empty(4096, dtype=torch.int8)
     cudart = MagicMock()
-    cudart.cudaHostUnregister.return_value.value = 0
+    cudart.cudaHostUnregister.return_value = 0
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
+    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
@@ -1103,7 +1117,7 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
     """Host tensors get their own backing; view-less specs keep the raw one."""
     spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float32)
     page = spec.page_size_bytes
-    resident = HiSparseResidentManager.layer_config(
+    device = HiSparseDeviceManager.layer_config(
         HiSparsePageSpec(block_size=2, page_size=page)
     )
     device_size = 4 * page
@@ -1126,17 +1140,17 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
             ),
             KVCacheTensor(
                 size=device_size,
-                layers=["resident"],
+                layers=["device"],
                 layer_stride=device_size,
                 block_stride=page,
             ),
         ],
         kv_cache_groups=[
             new_kv_cache_group(
-                ["source"], HiSparseSourceManager.layer_config(spec), host_resident=True
+                ["source"], HiSparseHostManager.layer_config(spec), host_resident=True
             ),
             new_kv_cache_group(["indexer"], spec),
-            new_kv_cache_group(["resident"], resident),
+            new_kv_cache_group(["device"], device),
         ],
     )
     host_buffers: list[torch.Tensor] = []
@@ -1161,12 +1175,92 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
         == host_buffers[0].untyped_storage().data_ptr()
     )
     assert caches["indexer"].shape[0] == 4
-    backing = caches["resident"]
+    backing = caches["device"]
     assert backing.dtype == torch.int8 and backing.numel() >= device_size
     assert (
         backing.untyped_storage().data_ptr()
         == caches["indexer"].untyped_storage().data_ptr()
     )
+
+
+def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
+    """The row copy data plane sees all heads' K/V without copying host storage."""
+    spec = AttentionSpec(
+        block_size=2,
+        num_kv_heads=2,
+        head_size=2,
+        dtype=torch.bfloat16,
+        topk_buffer_width=2,
+        cache_role=SparseCacheRole.SPARSE,
+        is_index_group_leader=True,
+    )
+    pages = [("layer", spec, HiSparseHostManager.config(), True)]
+    for suffix, page_spec_cls, manager_config in (
+        ("device", HiSparsePageSpec, HiSparseDeviceManager.config()),
+        ("hot", HiSparseHotPageSpec, HiSparseHotManager.config(blocks_per_request=2)),
+    ):
+        page_spec = page_spec_cls(block_size=2, page_size=32)
+        pages.append((f"layer.hisparse_{suffix}", page_spec, manager_config, False))
+    config = KVCacheConfig(
+        num_blocks=4,
+        hisparse_host_num_blocks=3,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=96 if host else 128,
+                layers=[name],
+                layer_stride=32,
+                block_stride=32,
+                host_resident=host,
+            )
+            for name, _, _, host in pages
+        ],
+        kv_cache_groups=[
+            new_kv_cache_group([name], page_spec, manager, host_resident=host)
+            for name, page_spec, manager, host in pages
+        ],
+    )
+    host_backing = torch.zeros(96, dtype=torch.int8)
+    host_pool = SimpleNamespace(
+        allocate=lambda size: host_backing,
+        registered=host_backing,
+        shared_region=None,
+    )
+    caches = allocate_hisparse_kv_caches(
+        config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2, 2], host_pool
+    )
+    # Exercise the real bind methods on CPU without starting GPU streams.
+    runtime = object.__new__(HiSparseRuntime)
+    runtime.row_width = 8
+    runtime.kv_dtype = torch.bfloat16
+    runtime.backend = CUDAHiSparseBackend()
+    runtime.is_group_leader = True
+    runtime.index_group = SimpleNamespace(
+        followers=[],
+        device_global_indices=torch.full((1, 2), -1),
+        lru_slots=torch.arange(2),
+        swap_stats=torch.zeros(2),
+    )
+    handle = HiSparseCacheHandle(runtime)
+    # Distinct block/token/head/K/V values in the canonical attention view
+    # detect a silent head/token transpose in the row-copy view.
+    tagged_rows = torch.arange(48, dtype=torch.float32).view(3, 2, 2, 4)
+    caches["layer"].copy_(tagged_rows.to(torch.bfloat16).transpose(1, 2))
+
+    attn_utils_module.bind_hisparse_kv_caches(
+        forward_context={
+            "layer": SimpleNamespace(hisparse_cache=handle, is_draft_layer=False)
+        },
+        kv_cache_config=config,
+        kv_caches=caches,
+        block_tables=SimpleNamespace(
+            input_block_tables=[torch.tensor([[1, 2]], dtype=torch.int32)] * 3,
+            slot_mappings=[torch.arange(2, dtype=torch.int64)] * 3,
+        ),
+        host_pool=host_pool,
+    )
+
+    assert runtime.host_cache.data_ptr() == caches["layer"].data_ptr()
+    torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 
 
 class _TableBuilder:

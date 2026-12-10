@@ -97,6 +97,7 @@ def mock_vllm_config_producer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = True
+    config.ec_transfer_config.is_ec_consumer = False
     return config
 
 
@@ -107,6 +108,7 @@ def mock_vllm_config_consumer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = False
+    config.ec_transfer_config.is_ec_consumer = True
     return config
 
 
@@ -172,7 +174,7 @@ class TestCacheExistence:
         mock_vllm_config_consumer,
         mock_request_with_3_mm,
     ):
-        """Test has_cache_item returns True when all 3 caches exist."""
+        """Only consumers can use the saved files as external cache hits."""
         # Test for producer first
         producer = ECExampleConnector(
             vllm_config=mock_vllm_config_producer,
@@ -195,7 +197,7 @@ class TestCacheExistence:
 
         # Assert
         assert len(producer_result) == 3
-        assert all(producer_result), f"Expected all True, got {producer_result}"
+        assert not any(producer_result)
 
         # Also test consumer can check if cache exists
         consumer = ECExampleConnector(
@@ -214,11 +216,11 @@ class TestCacheExistence:
         assert all(consumer_result), f"Expected all True, got {consumer_result}"
 
     def test_has_cache_item_none_exist(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test has_caches returns False when no caches exist."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -235,7 +237,8 @@ class TestCacheExistence:
     def test_has_cache_item_partial_exist(
         self, mock_vllm_config_producer, mock_request_with_3_mm
     ):
-        """Test has_caches with some caches existing (1 of 3)."""
+        """An ec_both connector can load the one item it saved."""
+        mock_vllm_config_producer.ec_transfer_config.is_ec_consumer = True
         connector = ECExampleConnector(
             vllm_config=mock_vllm_config_producer,
             role=ECConnectorRole.SCHEDULER,
@@ -275,11 +278,11 @@ class TestStateManagement:
     """Test connector state management."""
 
     def test_update_state_after_alloc_3_items(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test state update after allocation for 3 MM items."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -301,11 +304,11 @@ class TestStateManagement:
         assert connector._mm_datas_need_loads["img_hash_3"] == 200
 
     def test_build_connector_meta_3_items(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test metadata building for 3 MM items."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -331,10 +334,10 @@ class TestStateManagement:
         # State should be cleared after building
         assert len(connector._mm_datas_need_loads) == 0
 
-    def test_build_connector_meta_empty(self, mock_vllm_config_producer):
+    def test_build_connector_meta_empty(self, mock_vllm_config_consumer):
         """Test metadata building with empty state."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -345,11 +348,11 @@ class TestStateManagement:
         assert len(metadata.mm_datas) == 0
 
     def test_state_cleared_after_metadata_build(
-        self, mock_vllm_config_producer, mock_request_with_3_mm
+        self, mock_vllm_config_consumer, mock_request_with_3_mm
     ):
         """Test that state is properly cleared after building metadata."""
         connector = ECExampleConnector(
-            vllm_config=mock_vllm_config_producer,
+            vllm_config=mock_vllm_config_consumer,
             role=ECConnectorRole.SCHEDULER,
         )
 
@@ -391,13 +394,6 @@ class TestCacheSaving:
         for mm_hash in mm_hashes:
             encoder_cache[mm_hash] = torch.randn(10, 768)
             connector.save_caches(encoder_cache, mm_hash)
-
-        # Verify all files exist using has_cache_item
-        result = [
-            connector.has_cache_item(mm_feature.identifier)
-            for mm_feature in mock_request_with_3_mm.mm_features
-        ]
-        assert all(result), f"Not all caches were saved: {result}"
 
         # Verify each file's content
         for mm_hash in mm_hashes:

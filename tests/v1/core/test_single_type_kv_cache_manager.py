@@ -79,7 +79,7 @@ def test_external_computed_blocks_do_not_corrupt_free_pool():
 def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
     spec = MambaManager.layer_config(
         MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
         num_speculative_blocks=1,
     )
     block_pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=4)
@@ -107,13 +107,13 @@ def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
 def test_mamba_retirement_crosses_null_gaps():
     spec = MambaManager.layer_config(
         MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
     )
-    pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=4)
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=4)
     manager = MambaManager(
         new_kv_cache_group(["layer"], spec),
         block_pool=pool,
-        enable_caching=False,
+        enable_caching=True,
         kv_cache_group_id=0,
         scheduler_block_size=4,
     )
@@ -145,7 +145,7 @@ def test_mamba_retirement_crosses_null_gaps():
 def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
     spec = MambaManager.layer_config(
         MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
         num_speculative_blocks=5,
     )
     pool = BlockPool(num_gpu_blocks=1000, enable_caching=True, hash_block_size=256)
@@ -185,7 +185,7 @@ def test_mamba_checkpoint_admission_matches_allocation(
     """Checkpoint admission must match the subsequent physical allocation."""
     spec = MambaManager.layer_config(
         MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
         num_speculative_blocks=num_speculative_blocks,
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=64,
@@ -222,13 +222,19 @@ def test_mamba_checkpoint_admission_matches_allocation(
 
     admission_estimate = estimate(prompt_tokens, computed_tokens, True)
     allocation_estimate = estimate(prompt_tokens, computed_tokens, False)
-    assert request_id in manager._checkpoints
 
     free_before = pool.get_num_free_blocks()
     manager.allocate_new_blocks(request_id, prompt_tokens, prompt_tokens)
+    ckpt = manager.prepare_prefill_checkpoint(
+        None,
+        computed_tokens,
+        prompt_tokens,
+    )
     allocated = free_before - pool.get_num_free_blocks()
 
     assert admission_estimate == allocation_estimate == allocated
+    assert ckpt is not None
+    pool.free_blocks([ckpt[1]])
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [1, 2, 3])
@@ -242,7 +248,7 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
     block_size = 128
     spec = MambaManager.layer_config(
         MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
-        mamba_cache_mode="align",
+        enable_prefix_caching=True,
         num_speculative_blocks=num_speculative_blocks,
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=16,
@@ -255,8 +261,6 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
         kv_cache_group_id=0,
         scheduler_block_size=block_size,
     )
-    # MTP/EAGLE moves the checkpoint one block below the last full block.
-    manager.drop_eagle_checkpoint_block = True
     init_none_hash(sha256)
     prompt_tokens = 6 * block_size + 50
     request = Request(
@@ -271,27 +275,32 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
         estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
         free_before = pool.get_num_free_blocks()
         manager.allocate_new_blocks("r", end, end)
-        assert free_before - pool.get_num_free_blocks() == estimate
+        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
         manager.cache_blocks(
             request,
             end,
             retention_interval=retention_interval,
-            replay_boundaries=[5 * block_size],
+            replay_boundaries=(5 * block_size,),
         )
+        assert free_before - pool.get_num_free_blocks() == estimate
         request.num_computed_tokens = end
+        return ckpt
 
-    step(0, first_chunk_blocks * block_size)
+    first_ckpt = step(0, first_chunk_blocks * block_size)
+    if first_ckpt is not None:
+        pool.free_blocks([first_ckpt[1]])
     speculative_blocks = manager.req_to_blocks["r"][-num_speculative_blocks:]
     manager.new_step_starts()
-    step(first_chunk_blocks * block_size, prompt_tokens)
+    ckpt = step(first_chunk_blocks * block_size, prompt_tokens)
 
-    checkpoint_position, checkpoint_idx = manager._checkpoints["r"]
-    checkpoint_block = manager.req_to_blocks["r"][checkpoint_idx]
-    assert all(
-        b.block_hash is None or b is checkpoint_block for b in speculative_blocks
-    )
+    assert ckpt is not None
+    offset, checkpoint_block = ckpt
+    checkpoint_position = first_chunk_blocks * block_size + offset
+    assert checkpoint_block not in manager.req_to_blocks["r"]
+    assert all(b.block_hash is None for b in speculative_blocks)
     block_hash = request.block_hashes[checkpoint_position // block_size - 1]
     assert pool.get_cached_block(block_hash, [0]) == [checkpoint_block]
+    pool.free_blocks([checkpoint_block])
 
 
 def get_sliding_window_manager(
@@ -465,6 +474,8 @@ def test_dflash_window_admission_cap_covers_lookahead_slots(
     cap_without_lookahead = DFlashSlidingWindowManager.max_admission_blocks(
         config.replace_params(num_lookahead_tokens=0), 4, max(chunks), 1000
     )
+    assert cap is not None
+    assert cap_without_lookahead is not None
     assert cap_without_lookahead < max_held <= cap
 
 
@@ -499,7 +510,6 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
         block_pool=block_pool,
         block_size=block_size,
         manager_config=new_dflash_window_layer().manager_config,
-        drop_eagle_block=False,
         alignment_tokens=block_size,
         num_request_tokens=41,
     )
@@ -548,7 +558,6 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
         block_pool=block_pool,
         block_size=4,
         manager_config=layer.manager_config,
-        drop_eagle_block=False,
         alignment_tokens=4,
         num_request_tokens=40,
     )
@@ -807,7 +816,6 @@ def test_chunked_local_attention_possible_cached_prefix():
             block_pool=block_pool,
             block_size=chunked_local_attention_spec.spec.block_size,
             manager_config=chunked_local_attention_spec.manager_config,
-            drop_eagle_block=False,
             alignment_tokens=block_size,
         )[0][0]
         assert len(computed_blocks) == expect_length
@@ -878,7 +886,6 @@ def test_sliding_window_possible_cached_prefix():
             block_pool=block_pool,
             block_size=sliding_window_spec.spec.block_size,
             manager_config=sliding_window_spec.manager_config,
-            drop_eagle_block=False,
             alignment_tokens=block_size,
         )[0][0]
         assert len(computed_blocks) == expect_length
@@ -944,7 +951,6 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
         block_pool=block_pool,
         block_size=sliding_window_spec.spec.block_size,
         manager_config=sliding_window_spec.manager_config,
-        drop_eagle_block=False,
         alignment_tokens=hash_block_size,
     )
 

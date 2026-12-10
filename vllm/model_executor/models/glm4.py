@@ -209,11 +209,6 @@ class Glm4DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-ALL_DECODER_LAYER_TYPES = {
-    "attention": Glm4DecoderLayer,
-}
-
-
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,

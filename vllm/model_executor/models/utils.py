@@ -20,9 +20,6 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.model_loader.reload import (
-    support_quantized_model_reload_from_hp_weights,
-)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import supports_any_eagle
 from vllm.multimodal import NestedTensors
@@ -460,7 +457,6 @@ class AutoWeightsLoader:
                 )
                 raise ValueError(msg)
 
-    @support_quantized_model_reload_from_hp_weights
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
@@ -500,7 +496,7 @@ class AutoWeightsLoader:
 
 def get_fused_shared_expert_layers(
     module: nn.Module,
-    moe_cls: type[nn.Module],
+    moe_cls: type[nn.Module] | tuple[type[nn.Module], ...],
     enable_eplb: bool = False,
 ) -> frozenset[int]:
     """Resolve fused-shared-expert layer indices from the live module tree.
@@ -510,7 +506,7 @@ def get_fused_shared_expert_layers(
     an `nn.ModuleList`, and absolute for `nn.ModuleDict` MTP layers keyed by
     layer index. No loader needs to hard-code an offset.
 
-    Also rejects mixed fusion when EPLB is enabled or the `nixl_ep` all2all
+    Also rejects mixed fusion when EPLB is enabled or an elastic-buffer all2all
     backend is selected, and logs the resolved policy.
     """
     fused_layers: set[int] = set()
@@ -549,7 +545,7 @@ def get_fused_shared_expert_layers(
         all2all_backend = (
             parallel_config.all2all_backend if parallel_config is not None else None
         )
-        if all2all_backend == "nixl_ep":
+        if all2all_backend in ("nixl_ep", "mooncake_ep"):
             raise NotImplementedError(
                 "Mixed per-layer shared-expert fusion is not supported with "
                 f"all2all_backend={all2all_backend!r}"
@@ -580,13 +576,14 @@ def maybe_fuse_shared_experts(
     n_shared_experts: int,
     fused_shared_expert_layers: frozenset[int],
     ckpt_prefix: str = "mlp.shared_experts",
+    experts_prefix: str = "mlp.experts",
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Route AITER fused-shared-expert checkpoint weights into fused slots.
 
     When AITER fused-shared-experts is active, shared experts are packed into
     the routed expert tensor. The checkpoint stores them under `ckpt_prefix`
     as a single (possibly widened) tensor; this splits it into
-    `n_shared_experts` chunks named `mlp.experts.{n_routed_experts + j}` so
+    `n_shared_experts` chunks named `{experts_prefix}.{n_routed_experts + j}` so
     the `RoutedExperts` loader treats them as extra experts. Yields the input
     unchanged when the fusion is inactive, so callers can wrap unconditionally.
 
@@ -595,6 +592,7 @@ def maybe_fuse_shared_experts(
         n_routed_experts: Number of routed experts; offsets the fused slots.
         n_shared_experts: Number of shared experts packed into the tensor.
         ckpt_prefix: Checkpoint module name of the shared experts.
+        experts_prefix: Checkpoint module name of the routed experts.
         fused_shared_expert_layers: Layer indices whose shared expert was fused
             at construction time, as returned by
             `get_fused_shared_expert_layers`. Only weights belonging to these
@@ -636,7 +634,7 @@ def maybe_fuse_shared_experts(
             else:
                 chunk_weight = loaded_weight[:, sl]
             yield (
-                name.replace(prefix, f"mlp.experts.{n_routed_experts + j}."),
+                name.replace(prefix, f"{experts_prefix}.{n_routed_experts + j}."),
                 chunk_weight,
             )
 
@@ -954,8 +952,8 @@ class PPMissingLayer(torch.nn.Identity):
         super().__init__()
 
     def forward(self, *args, **kwargs):
-        """Return the first arg from args or the first value from kwargs."""
-        return args[0] if args else next(iter(kwargs.values()))
+        """Return the first input that is not `None`."""
+        return next((x for x in (*args, *kwargs.values()) if x is not None), None)
 
 
 def spec_decode_needs_target_embed(vllm_config: VllmConfig) -> bool:
@@ -1126,8 +1124,12 @@ def make_empty_intermediate_tensors_factory(
     keys: list[str],
     hidden_size: int,
     buffers: Mapping[str, torch.Tensor] | None = None,
+    sequence_parallel: bool = False,
 ):
-    """`buffers` are token-major cross-layer state sent along with `keys`."""
+    """`buffers` are token-major cross-layer state sent along with `keys`.
+    `sequence_parallel` shards `keys` across tensor-parallel ranks, each holding
+    `cdiv(batch_size, tp_size)` rows; `PPHandler` reads the layout from the row
+    counts."""
     buffers = buffers or {}
 
     def make_empty_intermediate_tensors(
@@ -1135,9 +1137,12 @@ def make_empty_intermediate_tensors_factory(
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
+        rows = batch_size
+        if sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
-                key: torch.zeros((batch_size, hidden_size), dtype=dtype, device=device)
+                key: torch.zeros((rows, hidden_size), dtype=dtype, device=device)
                 for key in keys
             }
             | {
