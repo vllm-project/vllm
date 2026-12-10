@@ -156,6 +156,10 @@ class BlockPool:
         # list of free blocks (including eviction candidates when caching is
         # enabled).
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        # Blocks held by reservations that have not been released yet. They are
+        # out of the free queue, so the budget in `pin_blocks_by_hash` counts
+        # them separately.
+        self._num_pinned_blocks = 0
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
@@ -766,8 +770,9 @@ class BlockPool:
             kv_cache_group_ids: Groups to reserve in. Every group named here
                 must be served, because a prefix-cache hit needs all of them.
             block_size: Tokens per block of those groups.
-            max_fraction: Upper bound on the share of the free queue a single
-                reservation may take, so a prefetch cannot starve admissions.
+            max_fraction: Upper bound on the share of the free queue that the
+                reservations in flight may hold together, so a prefetch cannot
+                starve admissions.
 
         Returns:
             One set per group, covering every hash. An empty list when
@@ -778,6 +783,7 @@ class BlockPool:
         keyed per chunk and lands block for block, so it needs one block per
         hash either way. The extra copy costs bandwidth only; a hit takes
         whichever copy is listed first.
+
         """
         if self.enable_kv_cache_events:
             # A reservation cannot be described on the event stream: BlockStored
@@ -797,7 +803,12 @@ class BlockPool:
             return []
 
         needed = len(wanted) * len(group_ids)
-        limit = int(self.get_num_free_blocks() * max_fraction)
+        # One budget for every reservation in flight: a second caller before the
+        # first publishes must not get a second quarter of what is left.
+        # Reserved blocks are out of the free queue, so they are added back to
+        # get the queue the reservations were taken from.
+        free_and_reserved = self.get_num_free_blocks() + self._num_pinned_blocks
+        limit = int(free_and_reserved * max_fraction) - self._num_pinned_blocks
         if needed > limit:
             logger.debug(
                 "Skipping prefetch reservation of %d blocks: limit is %d",
@@ -806,7 +817,7 @@ class BlockPool:
             )
             return None
 
-        return [
+        pinned = [
             PinnedBlockSet(
                 kv_cache_group_id=group_id,
                 block_hashes=list(wanted),
@@ -815,6 +826,8 @@ class BlockPool:
             )
             for group_id in group_ids
         ]
+        self._num_pinned_blocks += needed
+        return pinned
 
     def publish_pinned_hashes(self, pinned: PinnedBlockSet) -> None:
         """Publish a reserved set, making it hittable.
@@ -829,9 +842,7 @@ class BlockPool:
                 continue
             if block.block_hash is not None:
                 # Handed out of the cached tail: the stale entries go first.
-                self._emit_block_removed_events(
-                    self._remove_cached_block_hashes(block)
-                )
+                self._emit_block_removed_events(self._remove_cached_block_hashes(block))
             self._insert_block_hash(
                 make_block_hash_with_group_id(block_hash, pinned.kv_cache_group_id),
                 block,
@@ -844,6 +855,7 @@ class BlockPool:
         The blocks keep their hashes, so a request that arrives after this call
         still hits them.
         """
+        self._num_pinned_blocks -= len(pinned.blocks)
         self.unpin_blocks(pinned.blocks, _on_pinned_reuse)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:

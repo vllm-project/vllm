@@ -98,6 +98,34 @@ def test_reservation_is_declined_over_the_fraction_limit():
     assert len(sets[0].blocks) == 7
 
 
+def test_interleaved_reservations_share_one_budget():
+    """Two callers before the first publishes cannot both take a quarter."""
+    pool = make_pool()
+    hashes = [BlockHash(bytes([i]) * 32) for i in range(14)]
+    first = pool.pin_blocks_by_hash(hashes[:7], [0], 16)
+    assert first is not None
+    assert len(first[0].blocks) == 7
+    # Nothing has been published, so the first reservation still holds its
+    # blocks: the budget is spent and a second caller gets nothing.
+    assert pool.pin_blocks_by_hash(hashes[7:], [0], 16) is None
+    pool.release_pinned(first[0])
+    second = pool.pin_blocks_by_hash(hashes[7:], [0], 16)
+    assert second is not None
+    assert len(second[0].blocks) == 7
+
+
+def test_a_second_reservation_gets_what_is_left_of_the_budget():
+    pool = make_pool()
+    hashes = [BlockHash(bytes([i]) * 32) for i in range(8)]
+    first = pool.pin_blocks_by_hash(hashes[:2], [0], 16)
+    assert first is not None
+    # 31 usable blocks, so the budget is 7 and 2 of them are already reserved.
+    assert pool.pin_blocks_by_hash(hashes[2:8], [0], 16) is None
+    second = pool.pin_blocks_by_hash(hashes[2:7], [0], 16)
+    assert second is not None
+    assert len(second[0].blocks) == 5
+
+
 def test_every_group_gets_its_own_set():
     pool = make_pool()
     sets = pool.pin_blocks_by_hash(HASHES[:2], [0, 1], 16)
@@ -107,6 +135,10 @@ def test_every_group_gets_its_own_set():
         assert len(pinned_set.blocks) == 2
     # A hash only counts as covered when every group serves it.
     pool.publish_pinned_hashes(sets[0])
+    # Reservations in flight share one budget, so give this one back before
+    # asking again.
+    for pinned_set in sets:
+        pool.release_pinned(pinned_set)
     again = pool.pin_blocks_by_hash(HASHES[:2], [0, 1], 16)
     assert again is not None
     assert len(again) == 2
