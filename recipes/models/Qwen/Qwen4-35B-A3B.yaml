@@ -317,6 +317,34 @@ guide: |
   print(resp.choices[0].message.content)
   ```
 
+  ## Agentic multi-turn traffic on MI355X
+
+  Each turn adds a short prefill on top of a cached prefix, and clients sample
+  at the checkpoint's default temperature. Two optional settings speed this
+  up:
+
+  - **Prefill graphs:**
+    `--compilation-config '{"max_prefill_cudagraph_capture_tokens":8192}'`
+    replays prefill steps of 513 to 8192 tokens as CUDA graphs instead of
+    launching each kernel.
+  - **Probabilistic drafts:** `"draft_sample_method":"probabilistic"` in
+    `--speculative-config` makes MTP sample its draft tokens, so more of them
+    are accepted when the request samples.
+
+  InferenceX AgentX trace at concurrency 16 on one MI355X with the default
+  BF16 command:
+
+  | MI355X TP1 | P50 / P90 output tok/s per user | TTFT P50 | TPOT P50 |
+  | --- | --- | --- | --- |
+  | default command | 313 / 152 | 202 ms | 2.39 ms |
+  | prefill graphs | 357 / 186 | 144 ms | 2.28 ms |
+  | probabilistic drafts | 351 / 173 | 202 ms | 2.09 ms |
+  | both | 394 / 204 | 143 ms | 2.03 ms |
+
+  GSM8K and GPQA Diamond show no measurable accuracy change. The prefill
+  graphs take under 1 GiB, with both settings the KV cache holds under 1%
+  fewer tokens, and startup time is unchanged.
+
   ## References
 
   - [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
