@@ -5,9 +5,9 @@
 The latent is rotated (random signs, then an orthonormal Walsh-Hadamard over the
 whole latent), then each dim gets the nearest 3-bit Lloyd-Max code of N(0, 1)
 and every 64 dims share one fp16 scale chosen so that x . x_hat = |x|^2.
-Attention runs in the rotated space: the absorbed query is rotated the same
-way and the output is rotated back, which is exact because the rotation is
-orthogonal and V is the latent itself.
+Attention runs in the rotated space: the rotation is folded into W_UK and
+W_UV at load time, which is exact because the rotation is orthogonal and V is
+the latent itself.
 
 Row (bytes), latent L: ROCM_OCTAVE's 3-bit packing (a 2-bit plane of L / 4
 bytes, then a 1-bit plane of L / 8 bytes), then L / 64 fp16 scales.
@@ -51,3 +51,14 @@ def rotation(
     if key not in _ROT:
         _ROT[key] = _rotation_cpu(n).to(device=device, dtype=dtype)
     return _ROT[key]
+
+
+def fold_rotation(w: torch.Tensor) -> torch.Tensor:
+    """W' = R^T W over the leading (latent) dim of `w`.
+
+    The cache holds the latent rotated as y = c R, so y W' = c W: W_UK and
+    W_UV folded this way let q and the attention output live in the rotated
+    space with no per-step rotation.
+    """
+    r = rotation(w.shape[0], w.device).T
+    return (r @ w.float().flatten(1)).view(w.shape).to(w.dtype)

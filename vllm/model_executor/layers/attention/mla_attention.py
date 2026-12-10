@@ -1712,6 +1712,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             self.qk_nope_head_dim,
             self.v_head_dim,
         )
+        if self.kv_cache_dtype == "octave3_mla":
+            # The cache holds the latent rotated by R; absorbing R here
+            # (W' = R^T W over the latent dim) makes q and the attention
+            # output live in that space with no per-step rotation.
+            from vllm.v1.attention.ops.octave_mla import fold_rotation
+
+            W_UK, W_UV = fold_rotation(W_UK), fold_rotation(W_UV)
 
         # If kv_b_proj_weight is unquantized, quantize it to mxfp4 if supported
         if self.is_aiter_triton_fp4_bmm_enabled:
