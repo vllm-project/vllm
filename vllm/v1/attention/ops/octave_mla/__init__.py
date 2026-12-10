@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Row layout of the octave3_mla KV cache (3-bit Octave codes for a NoPE MLA latent).
+"""Row layout of the octave3_mla KV cache (3-bit Octave codes for an MLA latent).
 
 The latent is rotated (random signs, then an orthonormal Walsh-Hadamard over the
 whole latent), then each dim gets the nearest 3-bit Lloyd-Max code of N(0, 1)
@@ -11,7 +11,9 @@ the latent itself.
 
 Row (bytes), latent L: ROCM_OCTAVE's 3-bit packing (a 2-bit plane of L / 4
 bytes, then a 1-bit plane of L / 8 bytes), then L / 64 fp16 scales.
-`row_bytes(512) == 208`.
+A head of L + P dims (P < L rope dims, unrotated, e.g. GLM-5.3's 512 + 64)
+appends the P rope dims as fp8 e4m3 and one fp32 scale (amax / 448).
+`row_bytes(512) == 208`, `row_bytes(576) == 276`.
 """
 
 import functools
@@ -23,12 +25,28 @@ SCALE_GROUP = 64
 _SIGN_SEED = 0x5E17
 
 
-def row_bytes(latent_dim: int) -> int:
-    if latent_dim % SCALE_GROUP or latent_dim & (latent_dim - 1):
+ROPE_SCALE_BYTES = 4
+
+
+def split_head(head_size: int) -> tuple[int, int]:
+    """(latent, rope) dims of an MLA head: the latent is the power-of-two part."""
+    latent = 1 << (head_size.bit_length() - 1)
+    rope = head_size - latent
+    if latent < 128 or rope % 16:
         raise ValueError(
-            f"octave3_mla needs a power-of-two latent >= 64, got {latent_dim}"
+            f"octave3_mla needs a power-of-two latent >= 128 plus a multiple of 16 "
+            f"rope dims, got head size {head_size}"
         )
+    return latent, rope
+
+
+def latent_bytes(latent_dim: int) -> int:
     return 3 * latent_dim // 8 + 2 * latent_dim // SCALE_GROUP
+
+
+def row_bytes(head_size: int) -> int:
+    latent, rope = split_head(head_size)
+    return latent_bytes(latent) + (rope + ROPE_SCALE_BYTES if rope else 0)
 
 
 @functools.cache

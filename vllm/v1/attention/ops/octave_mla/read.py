@@ -84,6 +84,24 @@ def load_octave3_rows(
 
 
 @triton.jit
+def load_octave3_rope(
+    cache_ptr, slots, valid, row_pitch, LATENT: tl.constexpr, ROPE: tl.constexpr
+):
+    """The fp8 rope dims of the gathered rows as a bf16 [BLOCK_K, ROPE] tile."""
+    base = (
+        cache_ptr
+        + slots[:, None].to(tl.int64) * row_pitch
+        + 3 * (LATENT // 8)
+        + 2 * (LATENT // 64)
+    )
+    m = valid[:, None]
+    pe = tl.load(base + tl.arange(0, ROPE)[None, :], mask=m, other=0)
+    s = tl.load((base + ROPE).to(tl.pointer_type(tl.float32)), mask=m, other=0.0)
+    pe = pe.to(tl.float8e4nv, bitcast=True).to(tl.float32) * s
+    return tl.where(m, pe, 0.0).to(tl.bfloat16)
+
+
+@triton.jit
 def _expand_octave3_kernel(
     cache_ptr,
     slots_ptr,
@@ -92,6 +110,7 @@ def _expand_octave3_kernel(
     row_pitch,
     num_slots,
     LATENT: tl.constexpr,
+    ROPE: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     rows = tl.program_id(0) * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -101,17 +120,25 @@ def _expand_octave3_kernel(
     tile = load_octave3_rows(
         cache_ptr, tl.where(valid, slots, 0), valid, row_pitch, BLOCK_K, LATENT
     )
-    out = out_ptr + rows[:, None].to(tl.int64) * LATENT + tl.arange(0, LATENT)[None, :]
-    tl.store(out, tile, mask=live[:, None])
+    out = out_ptr + rows[:, None].to(tl.int64) * (LATENT + ROPE)
+    tl.store(out + tl.arange(0, LATENT)[None, :], tile, mask=live[:, None])
+    if ROPE > 0:
+        pe = load_octave3_rope(
+            cache_ptr, tl.where(valid, slots, 0), valid, row_pitch, LATENT, ROPE
+        )
+        tl.store(out + LATENT + tl.arange(0, ROPE)[None, :], pe, mask=live[:, None])
 
 
-def expand_octave3_rows(cache, slots, latent_dim: int):
-    """BF16 latents (rotated space) of `slots` of a [rows, row_bytes] cache;
-    out-of-range slots give zero rows."""
+def expand_octave3_rows(cache, slots, head_size: int):
+    """BF16 heads (latent in the rotated space, then the rope dims) of `slots`
+    of a [rows, row_bytes] cache; out-of-range slots give zero rows."""
     import torch
 
+    from vllm.v1.attention.ops.octave_mla import split_head
+
+    latent_dim, rope_dim = split_head(head_size)
     out = torch.empty(
-        slots.shape[0], latent_dim, dtype=torch.bfloat16, device=cache.device
+        slots.shape[0], head_size, dtype=torch.bfloat16, device=cache.device
     )
     block_k = 32
     _expand_octave3_kernel[(triton.cdiv(slots.shape[0], block_k),)](
@@ -122,6 +149,7 @@ def expand_octave3_rows(cache, slots, latent_dim: int):
         cache.stride(0),
         cache.shape[0],
         LATENT=latent_dim,
+        ROPE=rope_dim,
         BLOCK_K=block_k,
         num_warps=4,
     )
