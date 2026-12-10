@@ -165,6 +165,8 @@ class ChatParams:
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
+        # The generic kwargs merge drops "auto", which can be template text.
+        # Callers select the default template by omitting chat_template.
         kwargs = {**self.chat_template_kwargs, "return_dict": False}
         if self.chat_template is not None:
             kwargs["chat_template"] = self.chat_template
