@@ -290,6 +290,54 @@ def test_polling_disabled_when_kv_checksum_worker_active(
     assert connector.output_poller() is None
 
 
+class _RecordingSender:
+    """Records each report the worker sends and whether it is step-bound."""
+
+    def __init__(self, *_args) -> None:
+        self.sent: list[tuple[KVConnectorOutput, bool]] = []
+        self.fence: dict[int, int] | None = None
+        self.address = "inproc://recording"
+
+    def send(self, report: KVConnectorOutput, step_bound: bool = False) -> None:
+        self.sent.append((report, step_bound))
+        self.fence = {0: len(self.sent)}
+
+
+@pytest.mark.parametrize("checksummed", [True, False])
+def test_checksummed_loads_are_applied_with_their_step(
+    monkeypatch: pytest.MonkeyPatch, checksummed: bool
+):
+    """The scheduler verifies a finished load against the KV checksums that
+    ride the output of the step that finished it, so that step's report is
+    bound to it rather than applied with an earlier output."""
+    monkeypatch.setattr(
+        kv_connector_module, "KVChecksumCopy", lambda *_args: Mock(record="record")
+    )
+    monkeypatch.setattr(kv_connector_module, "current_stream", Mock())
+    senders: list[_RecordingSender] = []
+    monkeypatch.setattr(
+        kv_connector_module,
+        "KVConnectorChannelSender",
+        lambda *args: senders.append(_RecordingSender(*args)) or senders[-1],
+    )
+    pending = "pending" if checksummed else None
+    connector = _make_connector(
+        monkeypatch, [], checksum_worker=Mock(post_forward=Mock(return_value=pending))
+    )
+    _backend(connector).get_transfer_results.side_effect = [
+        KVConnectorTransferResults(finished_recving={"a"})
+    ]
+    connector.init_channel(rank=0, engine_id=_ENGINE_ID)
+    connector.pre_forward(_scheduler_output(False))
+
+    kv_output = connector.post_forward(set())
+    assert kv_output is not None and kv_output.kv_report_fence == {0: 1}
+    assert kv_output.kv_checksums == (["record"] if checksummed else None)
+    [(report, step_bound)] = senders[0].sent
+    assert report.finished_recving == {"a"}
+    assert step_bound == checksummed
+
+
 def test_results_reach_the_engine_through_the_channel(
     monkeypatch: pytest.MonkeyPatch,
 ):

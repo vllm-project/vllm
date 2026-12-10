@@ -271,20 +271,7 @@ class ActiveKVConnector(KVConnector):
         output.kv_connector_worker_meta = (
             self.kv_connector.build_connector_worker_meta()
         )
-        if self._channel is not None:
-            self._num_steps += 1
-            report, output = output, KVConnectorOutput()
-            if not report.is_empty():
-                # Results of this step's sync loads are applied with its output.
-                self._channel.send(report, has_sync_loads)
-                if has_sync_loads:
-                    self._last_bound_step = self._num_steps
-            output.kv_report_fence = self._channel.fence
-        output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
-        output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
-        if self._mrope_position_deltas:
-            output.mrope_position_deltas = self._mrope_position_deltas
-            self._mrope_position_deltas = {}
+        kv_checksums = None
         if self.kv_checksum_worker is not None:
             pending = self.kv_checksum_worker.post_forward(
                 transfer_results, finished_req_ids
@@ -293,10 +280,27 @@ class ActiveKVConnector(KVConnector):
                 # Every post_forward's checksums must reach an output.
                 assert self._kv_checksums is None
                 # Copied on their own event, so other outputs do not wait for them.
-                self._kv_checksums = KVChecksumCopy(
+                kv_checksums = self._kv_checksums = KVChecksumCopy(
                     pending, current_stream(), self._output_copy_stream
                 )
-                output.kv_checksums = [self._kv_checksums.record]
+        if self._channel is not None:
+            self._num_steps += 1
+            report, output = output, KVConnectorOutput()
+            if not report.is_empty():
+                # Results of this step's sync loads, and loads its checksums
+                # verify, are applied with its output.
+                step_bound = has_sync_loads or kv_checksums is not None
+                self._channel.send(report, step_bound)
+                if step_bound:
+                    self._last_bound_step = self._num_steps
+            output.kv_report_fence = self._channel.fence
+        output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
+        output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
+        if self._mrope_position_deltas:
+            output.mrope_position_deltas = self._mrope_position_deltas
+            self._mrope_position_deltas = {}
+        if kv_checksums is not None:
+            output.kv_checksums = [kv_checksums.record]
         if not defer_finalize:
             self.kv_connector.clear_connector_metadata()
         return output
