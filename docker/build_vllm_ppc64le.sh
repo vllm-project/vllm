@@ -51,10 +51,10 @@ TORCH_PATCH=${TORCH_PATCH:-0}
 VISION_MINOR=$((TORCH_MINOR + 15))
 TORCHVISION_VERSION="0.${VISION_MINOR}.${TORCH_PATCH}"
 
-# 2. Calculate torchaudio (minor - 2 for >= 2.13, otherwise same as torch)
-if [ "${TORCH_MAJOR}" -eq 2 ] && [ "${TORCH_MINOR}" -ge 13 ]; then
-    AUDIO_MINOR=$((TORCH_MINOR - 2))
-    TORCHAUDIO_VERSION="${TORCH_MAJOR}.${AUDIO_MINOR}.${TORCH_PATCH}"
+# 2. Calculate torchaudio (same as torch up to 2.11; torchaudio 2.11.0 also
+#    supports later torch releases)
+if [ "${TORCH_MAJOR}" -eq 2 ] && [ "${TORCH_MINOR}" -ge 12 ]; then
+    TORCHAUDIO_VERSION="2.11.0"
 else
     TORCHAUDIO_VERSION="${TORCH_VERSION}"
 fi
