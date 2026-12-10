@@ -62,8 +62,11 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self._weight_bindings: tuple[torch.Tensor, torch.Tensor] | None = None
         self._layer: RoutedExperts | None = None
         self._lora_ones = torch.empty(0)
-        is_xe2_or_xe3 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
-        self._expects_unquantized_inputs = is_xe2_or_xe3
+        self._expects_unquantized_inputs = self._uses_unquantized_inputs()
+
+    @staticmethod
+    def _uses_unquantized_inputs() -> bool:
+        return torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
 
     @property
     def expects_unquantized_inputs(self) -> bool:
@@ -464,6 +467,10 @@ class XPUExpertsWNA16(XPUExperts):
 
 
 class XPUExpertsMxFp4(XPUExperts):
+    @classmethod
+    def activation_key(cls) -> QuantKey | None:
+        return None if cls._uses_unquantized_inputs() else kMxfp4Dynamic
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -501,8 +508,8 @@ class XPUExpertsMxFp4(XPUExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        SUPPORTED_W_A = [
-            (kMxfp4Static, None),
-            (kMxfp4Static, kMxfp4Dynamic),
-        ]
-        return (weight_key, activation_key) in SUPPORTED_W_A
+        return (
+            current_platform.is_xpu()
+            and weight_key == kMxfp4Static
+            and activation_key == XPUExpertsMxFp4.activation_key()
+        )
