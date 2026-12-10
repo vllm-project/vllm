@@ -500,11 +500,7 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         breakable = is_breakable_cudagraph_enabled()
         if not vllm_config.model_config.enforce_eager:
-            mode = compilation.mode
-            if (
-                not config_utils.is_runtime_default(mode)
-                and mode != CompilationMode.NONE
-            ):
+            if compilation.mode:
                 raise ValueError("Unlimited-OCR-2 currently requires compile mode NONE")
             compilation.mode = CompilationMode.NONE
             if config_utils.is_runtime_default(compilation.cudagraph_mode):

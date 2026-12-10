@@ -19,7 +19,6 @@ from vllm.config.utils import (
     RuntimeDefault,
     config,
     get_compile_factors,
-    is_runtime_default,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -1255,11 +1254,6 @@ class CompilationConfig:
             The backend for the compilation config.
 
         """
-        if is_runtime_default(self.mode):
-            raise ValueError(
-                "No compilation mode is set. This method should only be "
-                "called via vllm config where the mode is set if none is provided."
-            )
         if self.mode == CompilationMode.NONE:
             raise ValueError("No compilation mode is set.")
 
@@ -1573,7 +1567,7 @@ class CompilationConfig:
         from vllm.v1.attention.backend import AttentionCGSupport
 
         cudagraph_mode = self.cudagraph_mode
-        if is_runtime_default(cudagraph_mode) or cudagraph_mode == CUDAGraphMode.NONE:
+        if cudagraph_mode == CUDAGraphMode.NONE:
             self.cudagraph_mode = CUDAGraphMode.NONE
             return CUDAGraphMode.NONE
 

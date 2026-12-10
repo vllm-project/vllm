@@ -1149,8 +1149,7 @@ class VllmConfig:
             value: Default value (static or callable).
 
         """
-        current = getattr(config_obj, key)
-        if current is None or is_runtime_default(current):
+        if is_runtime_default(getattr(config_obj, key)):
             # Some config values are known before initialization and are
             # hard coded.
             # Other values depend on the user given configuration, so they are

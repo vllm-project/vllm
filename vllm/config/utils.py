@@ -138,7 +138,7 @@ def assert_runtime_defaults_resolved(obj: Any) -> None:
     unset: list[str] = []
     seen: set[int] = set()
 
-    def visit(node: Any, path: str) -> None:
+    def visit(node: Any, path: str = "") -> None:
         if not is_dataclass(node) or isinstance(node, type) or id(node) in seen:
             return
         seen.add(id(node))
@@ -148,7 +148,7 @@ def assert_runtime_defaults_resolved(obj: Any) -> None:
                 unset.append(f"{path}{f.name}")
             visit(value, f"{path}{f.name}.")
 
-    visit(obj, "")
+    visit(obj)
     if unset:
         raise ValueError(
             f"RuntimeDefault() fields must be set by the end of "
