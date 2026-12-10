@@ -1418,6 +1418,7 @@ steps:
   - csrc/torch_bindings.cpp
   - tests/models/kimi_k3/test_amd_attn_res.py
   - tests/models/kimi_k3/test_amd_kda_decode.py
+  - tests/models/kimi_k3/test_amd_routed_input_sharding.py
   - tests/models/kimi_k3/test_kda.py
   - tests/models/kimi_k3/test_kda_metadata.py
   - vllm/_custom_ops.py
@@ -1428,6 +1429,7 @@ steps:
     pytest -v -s
     tests/models/kimi_k3/test_amd_attn_res.py
     tests/models/kimi_k3/test_amd_kda_decode.py
+    tests/models/kimi_k3/test_amd_routed_input_sharding.py
     tests/models/kimi_k3/test_kda.py
     tests/models/kimi_k3/test_kda_metadata.py
 
