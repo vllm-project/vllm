@@ -737,6 +737,10 @@ pub struct ResponsesResponse {
     pub max_output_tokens: u32,
     pub model: String,
     pub output: Vec<ResponseOutputItem>,
+    /// Rendered input text and actual prompt tokens, when requested.
+    pub input_messages: Option<Vec<ResponseRawMessageAndToken>>,
+    /// Generated text before parsing and its tokens, when requested.
+    pub output_messages: Option<Vec<ResponseRawMessageAndToken>>,
     pub parallel_tool_calls: bool,
     #[serde(default)]
     pub previous_response_id: Option<String>,
@@ -770,6 +774,14 @@ pub struct ResponsesResponse {
     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
     #[serde(flatten)]
     pub echo: ResponseEchoFields,
+}
+
+/// If text and tokens diverge, the tokens are the source of truth.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(tag = "type", rename = "raw_message_tokens")]
+pub struct ResponseRawMessageAndToken {
+    pub message: String,
+    pub tokens: Vec<u32>,
 }
 
 /// The failure detail carried by a failed Responses API response.
@@ -896,6 +908,8 @@ mod tests {
     #[test]
     fn response_serializes_without_none_fields() {
         let response = ResponsesResponse {
+            input_messages: None,
+            output_messages: None,
             id: "resp_1".to_string(),
             object: ResponseObject,
             created_at: 1,
@@ -980,6 +994,8 @@ mod tests {
                   ]
                 }
               ],
+              "input_messages": null,
+              "output_messages": null,
               "parallel_tool_calls": true,
               "previous_response_id": null,
               "prompt": null,

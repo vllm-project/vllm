@@ -137,7 +137,7 @@ async fn main() -> Result<()> {
                     print!("[tool:{name}] ");
                     saw_stream_output = true;
                 }
-                ChatEvent::LogprobsDelta { .. } => {}
+                ChatEvent::LogprobsDelta { .. } | ChatEvent::RawTextDelta { .. } => {}
                 ChatEvent::Done {
                     message,
                     usage,

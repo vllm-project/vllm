@@ -68,6 +68,104 @@ async fn responses_stream_terminal(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn responses_return_raw_messages_and_tokens() {
+    let mut tool_output = weather_tool_call_output_specs();
+    tool_output.last_mut().unwrap().1 = None;
+    tool_output.push((vec![b'!' as u32], Some(EngineCoreFinishReason::Stop)));
+    let cases = [
+        (
+            reasoning_answer_output_specs(),
+            "<think>Need tool.</think>answer",
+            "completed",
+        ),
+        (
+            tool_output,
+            "<think>Need tool.</think><tool_call>\n{\"name\":\"get_weather\", \"arguments\":{\"city\":\"Paris\"}}\n</tool_call>",
+            "completed",
+        ),
+        (
+            vec![
+                (vec![0xe4], None),
+                (vec![0xbd, 0xa0], Some(EngineCoreFinishReason::Length)),
+            ],
+            "你",
+            "incomplete",
+        ),
+        (
+            vec![(vec![], Some(EngineCoreFinishReason::Stop))],
+            "",
+            "completed",
+        ),
+    ];
+    for (stream, enabled) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (specs, raw_text, status) in &cases {
+            let output_tokens: Vec<_> = specs.iter().flat_map(|(ids, _)| ids.clone()).collect();
+            let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+                Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+                specs.clone(),
+            )
+            .await;
+            let response = responses_call(
+                &app,
+                json!({
+                    "input": "hello", "stream": stream, "enable_response_messages": enabled,
+                    "tools": [weather_function_tool()], "include_reasoning": false
+                }),
+            )
+            .await;
+            let http_status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                http_status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            let response: serde_json::Value = if stream {
+                let payloads = sse_json_payloads(std::str::from_utf8(&body).unwrap());
+                for initial in &payloads[..2] {
+                    assert_eq!(initial["response"]["input_messages"], json!(null));
+                    assert_eq!(initial["response"]["output_messages"], json!(null));
+                }
+                payloads.last().unwrap()["response"].clone()
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            engine_task.finish().await;
+            assert_eq!(response["status"], *status);
+            if !enabled {
+                assert_eq!(response["input_messages"], json!(null));
+                assert_eq!(response["output_messages"], json!(null));
+                continue;
+            }
+            assert_eq!(
+                response["input_messages"],
+                json!([{
+                    "type": "raw_message_tokens", "message": "user: hello\nassistant:",
+                    "tokens": bytes_to_token_ids(b"user: hello\nassistant:")
+                }])
+            );
+            let expected_output = if raw_text.is_empty() && output_tokens.is_empty() {
+                json!(null)
+            } else {
+                json!([{
+                    "type": "raw_message_tokens", "message": raw_text, "tokens": output_tokens
+                }])
+            };
+            assert_eq!(response["output_messages"], expected_output);
+            assert!(
+                response["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["type"] != "reasoning")
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn responses_log_outputs_logs_complete_outputs_and_stream_deltas() {
     let mut logs = Vec::new();
     for stream in [false, true] {
@@ -316,7 +414,6 @@ async fn responses_rejects_invalid_controls_before_inference() {
         ("text", json!({"verbosity": "unknown"})),
         ("media_io_kwargs", json!({"image": {}})),
         ("mm_processor_kwargs", json!({})),
-        ("enable_response_messages", json!(true)),
         ("prompt_cache_retention", json!("1w")),
         ("prompt_cache_options", json!({"ttl": "1h"})),
         ("prompt_cache_options", json!({"mode": "bogus"})),

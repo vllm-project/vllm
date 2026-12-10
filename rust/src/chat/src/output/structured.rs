@@ -289,6 +289,9 @@ pub(crate) async fn structured_chat_event_stream(
                     y.yield_ok(next).await;
                 }
             }
+            AssistantEvent::RawTextDelta { delta } => {
+                y.yield_ok(ChatEvent::RawTextDelta { delta }).await;
+            }
             AssistantEvent::ToolCallStart { id, name } => {
                 for next in state.start_tool_call(id, name)? {
                     y.yield_ok(next).await;

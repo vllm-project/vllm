@@ -134,7 +134,7 @@ pub(crate) fn prepare_responses_request(
         chat_template_kwargs,
         media_io_kwargs: _,
         mm_processor_kwargs: _,
-        enable_response_messages: _,
+        enable_response_messages,
         structured_outputs,
         kv_transfer_params,
         ec_transfer_params,
@@ -275,7 +275,8 @@ pub(crate) fn prepare_responses_request(
         data_parallel_rank: ctx.data_parallel_rank,
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
-        return_prompt_text: false,
+        return_prompt_text: enable_response_messages,
+        return_raw_text: enable_response_messages,
     };
 
     let meta = ResponseMeta {
@@ -775,6 +776,8 @@ pub(crate) fn build_response(
         frequency_penalty: sampling.frequency_penalty,
         kv_transfer_params: None,
         ec_transfer_params: None,
+        input_messages: None,
+        output_messages: None,
     }
 }
 

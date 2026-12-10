@@ -163,6 +163,7 @@ impl ChatEventStream {
                     message.push_block(AssistantContentBlock::ToolCall(call));
                 }
                 ChatEvent::BlockStart { .. }
+                | ChatEvent::RawTextDelta { .. }
                 | ChatEvent::BlockDelta { .. }
                 | ChatEvent::ToolCallStart { .. }
                 | ChatEvent::ToolCallArgumentsDelta { .. } => {}

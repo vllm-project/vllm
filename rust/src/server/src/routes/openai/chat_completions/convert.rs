@@ -232,6 +232,7 @@ pub(super) fn prepare_chat_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
+        return_raw_text: false,
     };
 
     Ok(PreparedRequest {

@@ -215,6 +215,8 @@ pub enum ChatEvent {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
     },
+    /// Decoded output before reasoning and tool parsing, when requested.
+    RawTextDelta { delta: String },
     /// One assistant output block has ended.
     BlockEnd {
         index: usize,

@@ -516,6 +516,7 @@ async fn chat_completion_chunk_stream(
                     suppress_current_update_metadata = true;
                 }
             }
+            Ok(ChatEvent::RawTextDelta { .. }) => {}
             Ok(ChatEvent::LogprobsDelta {
                 logprobs,
                 token_ids,

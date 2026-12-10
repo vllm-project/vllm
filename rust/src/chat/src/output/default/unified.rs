@@ -238,6 +238,7 @@ fn push_piece_delta(
 pub(crate) async fn unified_event_stream(
     decoded_stream: impl DecodedTextEventStream,
     parser: Box<dyn UnifiedParser>,
+    return_raw_text: bool,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
     pin_mut!(decoded_stream);
@@ -271,9 +272,13 @@ pub(crate) async fn unified_event_stream(
                     },
                 finished,
             } => {
+                let raw_text = return_raw_text.then(|| decoded.text.clone());
                 for next in state.process_delta(decoded)? {
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
+                }
+                if let Some(delta) = raw_text.filter(|text| !text.is_empty()) {
+                    y.yield_ok(AssistantEvent::RawTextDelta { delta }).await;
                 }
                 if logprobs.is_some() || !token_ids.is_empty() {
                     y.yield_ok(AssistantEvent::LogprobsDelta {
@@ -442,7 +447,7 @@ mod tests {
         events: Vec<vllm_text::output::DecodedTextEvent>,
     ) -> Vec<AssistantEvent> {
         let stream = stream::iter(events.into_iter().map(Ok));
-        unified_event_stream(stream, Box::new(parser))
+        unified_event_stream(stream, Box::new(parser), false)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -538,7 +543,7 @@ mod tests {
         );
 
         let stream = stream::iter(vec![d1, d2].into_iter().map(Ok));
-        let events = unified_event_stream(stream, Box::new(parser))
+        let events = unified_event_stream(stream, Box::new(parser), false)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -942,7 +947,7 @@ mod tests {
                 finished_delta("world<|\"|>"),
             ];
             let stream = stream::iter(events.into_iter().map(Ok));
-            let events = unified_event_stream(stream, Box::new(parser))
+            let events = unified_event_stream(stream, Box::new(parser), false)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -995,7 +1000,7 @@ mod tests {
                 .map(|delta| Ok(decoded_delta(delta)))
                 .chain([Ok(finished_delta(last))])
                 .collect();
-            let events = unified_event_stream(stream::iter(events), Box::new(parser))
+            let events = unified_event_stream(stream::iter(events), Box::new(parser), false)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()

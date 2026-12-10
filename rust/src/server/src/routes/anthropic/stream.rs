@@ -166,6 +166,7 @@ async fn stream_events(
                 y.yield_ok(MessageStreamEvent::ContentBlockStop { index: block_index }).await;
                 block_index += 1;
             }
+            ChatEvent::RawTextDelta { .. } => {}
             ChatEvent::LogprobsDelta { token_ids, .. } => {
                 if let Some(delta_log) = delta_log.as_mut() {
                     delta_log.end_update(&token_ids);
