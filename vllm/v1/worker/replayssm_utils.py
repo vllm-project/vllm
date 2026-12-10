@@ -512,8 +512,9 @@ class ReplaySSMModelContext:
             max_num_reqs=max_num_reqs,
             mamba_block_size=first_spec.block_size,
             logical_window=int(first.replayssm_buffer_len),
-            # Every ReplaySSM layer's first ring is [slots, heads, R, dim].
-            ring_buffer_len=first.kv_cache[2].size(2),
+            # Every ReplaySSM layer's state ends with three rings and the ring
+            # trackers; the first ring is [slots, heads, R, dim].
+            ring_buffer_len=first.kv_cache[-4].size(2),
             materialize_prefixes=materialize_prefixes,
             materialize=materialize,
         )

@@ -1017,6 +1017,7 @@ def test_replayssm_resumed_prefill_resets_history_before_decode(
     mixer.kv_cache = (torch.empty(3, 1, device=device), *cache)
     mixer.A = -torch.ones(heads, device=device)
     mixer.use_flashinfer_replayssm = False
+    mixer.ssm_state_quantized = False
     mixer.prefix = "mixer"
     mixer.replayssm_buffer_len = 16
     mixer.mamba_config = MambaConfig()
