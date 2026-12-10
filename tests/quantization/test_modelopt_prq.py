@@ -164,6 +164,51 @@ def test_uniform_prq_config_quantizes_unexcluded_layers(b12x_stub, algo, form):
 
 
 @pytest.mark.parametrize(
+    "extra,error",
+    [
+        ({"scale_kind": "reciprocal"}, "scale_kind 'reciprocal' is not supported"),
+        ({"quant_algo": "PRQ1", "seed_decode_codebook": "lcg64"}, "dual32"),
+        ({"moe_w2_group_size": 48}, "unsupported PRQ2 recipe"),
+    ],
+)
+@pytest.mark.parametrize("form", ["hf_quant_config", "config_json"])
+def test_uniform_prq_config_checks_recipe_fields(b12x_stub, extra, error, form):
+    """Recipe fields beside quant_algo at the top level get the checks of a
+    MIXED_PRECISION entry: unsupported values fail at load."""
+    top = {"quant_algo": "PRQ2", "group_size": 128} | extra
+    cfg = (
+        {"quantization": top}
+        if form == "hf_quant_config"
+        else top | {"quant_method": "modelopt"}
+    )
+    with pytest.raises(ValueError, match=error):
+        ModelOptMixedPrecisionConfig.from_config(cfg)
+
+
+@pytest.mark.parametrize("form", ["hf_quant_config", "config_json"])
+def test_uniform_old_nrv_name_loads_as_prq(b12x_stub, form):
+    """A top-level NRV2 (the old name) selects the mixed-precision config and
+    the PRQ2 recipe, as in quantized_layers."""
+    top = {"quant_algo": "nrv2", "group_size": 128}
+    cfg = (
+        {"quantization": top}
+        if form == "hf_quant_config"
+        else top | {"quant_method": "modelopt"}
+    )
+    hf_cfg = cfg | {"quant_method": "modelopt"}
+    assert (
+        ModelOptMixedPrecisionConfig.override_quantization_method(hf_cfg, None)
+        == "modelopt_mixed"
+    )
+    config = ModelOptMixedPrecisionConfig.from_config(cfg)
+    assert isinstance(config, ModelOptMixedPrecisionConfig)
+    assert config.uniform_recipe == {"quant_algo": "PRQ2", "group_size": 128}
+    dense = config.get_quant_method(MagicMock(spec=LinearBase), SHARED)
+    assert isinstance(dense, prq.ModelOptPrqLinearMethod)
+    assert dense.codec is prq.PRQ2
+
+
+@pytest.mark.parametrize(
     "old,new", [("NRV1", "PRQ1"), ("NRV2", "PRQ2"), ("NRV3", "PRQ3")]
 )
 def test_old_nrv_quant_algo_names_load_as_prq(b12x_stub, old, new):
@@ -1954,3 +1999,27 @@ def test_prq_repack_rewrites_only_seed_headers(tmp_path):
             assert torch.equal(new[key].view(torch.uint8), tensor.view(torch.uint8))
     with pytest.raises(FileExistsError):
         repack(src, dst)
+    # A shard without seeds is copied as it is.
+    shard = "sub/s.safetensors"
+    assert (dst / shard).read_bytes() == (src / shard).read_bytes()
+
+
+def test_prq_repack_rejects_bad_headers(tmp_path):
+    """A file shorter than the 8-byte header size and a seed tensor with an
+    empty shape fail with a clear error."""
+    from safetensors.torch import save_file
+
+    from vllm.model_executor.layers.quantization.utils.prq_repack import repack
+
+    (tmp_path / "short").mkdir()
+    (tmp_path / "short" / "model.safetensors").write_bytes(b"1234")
+    with pytest.raises(ValueError, match="truncated"):
+        repack(tmp_path / "short", tmp_path / "short-out")
+    (tmp_path / "scalar").mkdir()
+    tensors = {
+        "a.weight": torch.tensor(7, dtype=torch.uint16),
+        "a.weight_scale": _random((1,), torch.float8_e4m3fn),
+    }
+    save_file(tensors, tmp_path / "scalar" / "model.safetensors")
+    with pytest.raises(ValueError, match="empty shape"):
+        repack(tmp_path / "scalar", tmp_path / "scalar-out")

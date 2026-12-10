@@ -31,7 +31,10 @@ _MAX_HEADER = 100 << 20  # the safetensors header limit
 def _read_header(path: Path) -> tuple[dict, int]:
     """The safetensors header and the file offset of the data region."""
     with path.open("rb") as f:
-        (size,) = struct.unpack("<Q", f.read(8))
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise ValueError(f"{path}: truncated safetensors header")
+        (size,) = struct.unpack("<Q", raw)
         if size > min(_MAX_HEADER, path.stat().st_size - 8):
             raise ValueError(f"{path}: invalid safetensors header size {size}")
         return json.loads(f.read(size)), 8 + size
@@ -68,6 +71,8 @@ def repack_file(src: Path, dst: Path, seeds: set[str]) -> list[str]:
     names = sorted(seeds & header.keys())
     for name in names:
         info = header[name]
+        if not info["shape"]:
+            raise ValueError(f"{src}: seed tensor {name} has an empty shape")
         info["shape"][-1] *= _WIDTH[info["dtype"]]
         info["dtype"] = "U8"
     blob = json.dumps(header, separators=(",", ":")).encode()
@@ -95,11 +100,16 @@ def repack(src: Path, dst: Path) -> int:
     files = sorted(src.rglob("*.safetensors"))
     if not files:
         raise FileNotFoundError(f"no *.safetensors in {src}")
-    seeds = _seed_names([_read_header(path)[0] for path in files])
+    headers = [_read_header(path)[0] for path in files]
+    seeds = _seed_names(headers)
     shutil.copytree(src, dst, ignore=shutil.ignore_patterns("*.safetensors"))
     count = 0
-    for path in files:
-        names = repack_file(path, dst / path.relative_to(src), seeds)
+    for path, header in zip(files, headers):
+        if seeds.isdisjoint(header):  # a shard without seeds: copied as is
+            shutil.copy2(path, dst / path.relative_to(src))
+            names = []
+        else:
+            names = repack_file(path, dst / path.relative_to(src), seeds)
         print(f"{path.relative_to(src)}: {len(names)} seed tensors re-packed")
         count += len(names)
     return count
