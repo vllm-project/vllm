@@ -448,7 +448,7 @@ class ErgoGlobalAttnKernel:
             ),
         )
         if warp < Int32(self.q_tokens):
-            self._merge_cluster(
+            self._merge_within_cluster(
                 slot,
                 recv,
                 warp,
@@ -473,7 +473,7 @@ class ErgoGlobalAttnKernel:
                 s_is_last[0] = Int32(last)
             cute.arch.barrier()
             if warp < Int32(self.q_tokens) and s_is_last[0] != Int32(0):
-                self._merge_clusters(
+                self._merge_across_clusters(
                     parts, warp, lane, cta_rank, active_clusters, out, v_scale
                 )
         cute.arch.cluster_wait()
@@ -911,7 +911,7 @@ class ErgoGlobalAttnKernel:
     # --- Cluster & cross-cluster merge tail -----------------------------------
 
     @cute.jit
-    def _merge_cluster(
+    def _merge_within_cluster(
         self,
         slot,
         recv,
@@ -982,7 +982,7 @@ class ErgoGlobalAttnKernel:
                 )
 
     @cute.jit
-    def _merge_clusters(
+    def _merge_across_clusters(
         self, parts, warp, lane, cta_rank, active_clusters, out, v_scale
     ) -> None:
         """The last cluster to arrive merges every cluster's partial of this
