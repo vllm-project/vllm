@@ -10,8 +10,8 @@ import json
 
 import pytest
 
+from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.abstract_parser import DelegatingParser
 from vllm.reasoning.basic_parsers import BaseThinkingReasoningParser
@@ -367,8 +367,6 @@ class TestParsableContextIncludeReasoning:
             response_messages=[],
             request=request,
             available_tools=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
     def test_process_include_false_suppresses_reasoning(self, tokenizer):

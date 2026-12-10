@@ -8,7 +8,6 @@ import torch
 
 from vllm.kernels.helion.case_key import CaseKey
 from vllm.kernels.helion.register import register_kernel
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
@@ -23,8 +22,6 @@ if not has_helion():
 
 import helion
 import helion.language as hl
-
-logger = init_logger(__name__)
 
 
 def generate_inputs() -> dict[CaseKey, tuple[Any, ...]]:
@@ -68,7 +65,6 @@ def pick_config(args: tuple[Any, ...], config_keys: list[CaseKey]) -> CaseKey | 
          the smallest num_tokens >= the input's num_tokens. If the input is
          larger than all available num_tokens, fall back to the largest.
     """
-
     if not config_keys:
         return None
 
@@ -100,15 +96,6 @@ def pick_config(args: tuple[Any, ...], config_keys: list[CaseKey]) -> CaseKey | 
     return result
 
 
-def fake_impl(
-    result: torch.Tensor,  # [num_tokens, hidden_size]
-    input: torch.Tensor,  # [num_tokens, hidden_size]
-    scale: torch.Tensor,  # [num_tokens, 1]
-    scale_ub: torch.Tensor | None = None,  # scalar tensor
-) -> None:
-    return
-
-
 def baseline(
     result: torch.Tensor,  # [num_tokens, hidden_size]
     input: torch.Tensor,  # [num_tokens, hidden_size]
@@ -135,7 +122,6 @@ def baseline(
     mutates_args=["result", "scale"],
     config_picker=pick_config,
     input_generator=generate_inputs,
-    fake_impl=fake_impl,
     helion_settings=helion.Settings(
         autotune_baseline_fn=baseline,
         ignore_warnings=[helion.exc.TensorOperationInWrapper],

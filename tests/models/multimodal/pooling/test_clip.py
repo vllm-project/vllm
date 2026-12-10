@@ -30,14 +30,23 @@ def _run_test(
     model: str,
     *,
     dtype: str,
+    mm_device_do_normalize: bool,
 ) -> None:
     # NOTE: take care of the order. run vLLM first, and then run HF.
     # vLLM needs a fresh new process without cuda initialization.
     # if we run HF first, the cuda initialization will be done and it
     # will hurt multiprocessing backend with fork method (the default method).
     with vllm_runner(
-        model, runner="pooling", dtype=dtype, enforce_eager=True, max_model_len=77
+        model,
+        runner="pooling",
+        dtype=dtype,
+        enforce_eager=True,
+        max_model_len=77,
+        mm_device_do_normalize=mm_device_do_normalize,
     ) as vllm_model:
+        mm_config = vllm_model.llm.llm_engine.model_config.multimodal_config
+        assert mm_config.mm_device_do_normalize == mm_device_do_normalize
+
         vllm_outputs_per_case = [
             vllm_model.embed(input_texts, images=input_images)
             for input_texts, input_images in input_cases
@@ -51,6 +60,31 @@ def _run_test(
         # Should still be able to run subsequent requests
         vllm_model.embed(texts)
         vllm_model.embed([""], images=images)
+
+        # Mixed image+text batch must not skip the text encoder (#53091).
+        mixed_outputs = vllm_outputs_per_case[2]
+        check_embeddings_close(
+            embeddings_0_lst=[vllm_outputs_per_case[0][0]],
+            embeddings_1_lst=[mixed_outputs[0]],
+            name_0="text_only",
+            name_1="mixed_text",
+        )
+        check_embeddings_close(
+            embeddings_0_lst=[vllm_outputs_per_case[1][0]],
+            embeddings_1_lst=[mixed_outputs[1]],
+            name_0="image_only",
+            name_1="mixed_image",
+        )
+        empty_text = vllm_model.embed([""])
+        empty_sim = torch.nn.functional.cosine_similarity(
+            torch.tensor(mixed_outputs[0]),
+            torch.tensor(empty_text[0]),
+            dim=0,
+        )
+        assert empty_sim < 0.99, (
+            "Mixed-batch text embedding collapsed to the empty-string vector "
+            f"(cosine={empty_sim:.4f})"
+        )
 
     with hf_runner(model, dtype=dtype, auto_cls=CLIPModel) as hf_model:
         hf_outputs_per_case = []
@@ -89,24 +123,28 @@ def _run_test(
 
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("dtype", ["float"])
+@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
 def test_models(
     hf_runner,
     vllm_runner,
     image_assets,
     model: str,
     dtype: str,
+    mm_device_do_normalize: bool,
 ) -> None:
     text_images = [None] * len(HF_TEXT_PROMPTS)
     images = [asset.pil_image for asset in image_assets]
     input_cases = [
         (HF_TEXT_PROMPTS, text_images),
         (HF_IMAGE_PROMPTS, images),
+        ([HF_TEXT_PROMPTS[0], HF_IMAGE_PROMPTS[0]], [None, images[0]]),
     ]
 
     _run_test(
         hf_runner,
         vllm_runner,
-        input_cases,  # type: ignore[arg-type]
+        input_cases,
         model,
         dtype=dtype,
+        mm_device_do_normalize=mm_device_do_normalize,
     )

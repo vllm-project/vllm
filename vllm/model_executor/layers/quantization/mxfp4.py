@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterator
+from types import MethodType
+from weakref import WeakMethod
+
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -17,9 +22,16 @@ from vllm.model_executor.layers.fused_moe import modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import (
     mxfp4_w4a16_moe_quant_config,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
+    _log_bf16_fallback,
+    _resolve_activation_key,
+    _resolve_humming_activation_key,
+    _user_moe_activation_override_is_set,
+    backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
@@ -27,6 +39,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     mxfp4_round_up_hidden_size_and_intermediate_size,
     select_deepseek_v4_mxfp4_moe_backend,
     select_mxfp4_moe_backend,
+    triton_weight,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationMethods
@@ -34,9 +47,23 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
-from vllm.platforms import current_platform
+from vllm.model_executor.layers.quantization.online.requantization import (
+    is_requantization_source,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+    dequantize_mxfp4_moe_weights,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    is_layer_skipped,
+    kMxfp4Dynamic,
+)
+from vllm.model_executor.utils import (
+    is_weights_pre_processed,
+    move_parameter,
+    replace_parameter,
+    set_weight_attrs,
+)
 
 logger = init_logger(__name__)
 
@@ -105,7 +132,7 @@ class Mxfp4Config(QuantizationConfig):
 class GptOssMxfp4Config(Mxfp4Config):
     """MXFP4 config for GPT-OSS checkpoints.
 
-    Checkpoints carry ``"quant_method": "mxfp4"`` in their JSON config.
+    Checkpoints carry `"quant_method": "mxfp4"` in their JSON config.
     override_quantization_method() maps that to the canonical internal name
     so that the rest of the loading path uses "gpt_oss_mxfp4" consistently.
     """
@@ -144,12 +171,12 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig):
         super().__init__(moe)
         self.weight_dtype = "gpt_oss_mxfp4"
+        self.activation_key = _resolve_activation_key(None)
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
 
         self.max_capture_size = moe.max_capture_size
 
         self._cache_permute_indices: dict[torch.Size, torch.Tensor] = {}
-        self.moe_kernel: mk.FusedMoEKernel | None = None
 
         # Used for triton kernel precision configs
         self.w13_precision_config = None
@@ -344,6 +371,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
                 _cache_permute_indices=self._cache_permute_indices,
+                activation=self.moe.activation,
+                activation_quant_key=self.activation_key,
             )
         )
 
@@ -355,8 +384,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             replace_parameter(layer, "w13_weight_scale", w13_scale)
             replace_parameter(layer, "w2_weight_scale", w2_scale)
         else:
-            layer.w13_weight = w13
-            layer.w2_weight = w2
+            layer.w13_weight_triton = w13
+            layer.w2_weight_triton = w2
             self.w13_precision_config = w13_scale
             self.w2_precision_config = w2_scale
 
@@ -376,6 +405,8 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
                 experts_cls=self.experts_cls,
                 routing_tables=layer._expert_routing_tables(),
             )
+            self.moe_kernel.fused_experts.keep_constants(layer)
+            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         w13 = layer.w13_weight
@@ -417,6 +448,7 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             gemm1_beta=1.0,
             swiglu_limit=7.0,
             layer=layer,
+            moe_config=self.moe,
         )
 
     def apply(
@@ -427,13 +459,13 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=layer.activation,
@@ -450,13 +482,13 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.is_monolithic
         assert self.moe_kernel is not None
         return self.moe_kernel.apply_monolithic(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             router_logits=router_logits,
             activation=layer.activation,
             global_num_experts=layer.global_num_experts,
@@ -466,26 +498,88 @@ class GptOssMxfp4MoEMethod(FusedMoEMethodBase):
             topk_group=layer.topk_group,
             e_score_correction_bias=layer.e_score_correction_bias,
             routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
+            input_ids=input_ids,
+            hash_indices_table=layer.hash_indices_table,
         )
+
+
+def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
+    """Route Kimi-K3 weight-only MXFP4 SiTU MoE to AITER SiTUv2 on gfx950."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return False
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.platforms.rocm import on_gfx950
+
+    return (
+        rocm_aiter_ops.is_fused_moe_enabled()
+        and on_gfx950()
+        and moe.activation == MoEActivation.SITU
+        and moe.activation_situ_linear_beta is not None
+        and rocm_aiter_ops.get_aiter_activation_type("situ") is not None
+    )
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
-    def __init__(self, moe: FusedMoEConfig):
-        super().__init__(moe)
+    supports_pre_processed_weights = True
 
+    def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
+        super().__init__(moe)
         self.weight_dtype = "mxfp4"
-        self.mxfp4_backend, self.experts_cls = select_deepseek_v4_mxfp4_moe_backend(moe)
+        self.activation_key = _resolve_activation_key(activation_key)
+        self.is_k3_situ_aiter = False
+        self.mxfp4_backend, self.experts_cls = self._select_backend()
+        if self.mxfp4_backend == Mxfp4MoeBackend.HUMMING:
+            self.activation_key = _resolve_humming_activation_key(
+                self.activation_key,
+                activation_override_is_set=_user_moe_activation_override_is_set(),
+            )
+        elif (
+            self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+            and self.activation_key is not None
+            and self.activation_key != kMxfp4Dynamic
+        ):
+            if envs.VLLM_STRICT_QUANT_SCHEME or _user_moe_activation_override_is_set():
+                raise ValueError(
+                    "moe_backend='emulation' does not support "
+                    f"activation={self.activation_key}. Use a backend that "
+                    "supports it, or request unquantized activations."
+                )
+            _log_bf16_fallback(self.mxfp4_backend, self.activation_key)
+            self.activation_key = None
 
         self.max_capture_size = moe.max_capture_size
 
         self._cache_permute_indices: dict[torch.Size, torch.Tensor] = {}
-        self.moe_kernel: mk.FusedMoEKernel | None = None
 
         # Used for triton kernel precision configs
         self.w13_precision_config = None
         self.w2_precision_config = None
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        moe = self.moe
+        # A requantization source only dequantizes its weights.
+        self.is_k3_situ_aiter = (
+            _use_k3_situ_aiter(moe) and not is_requantization_source()
+        )
+        if self.is_k3_situ_aiter:
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
+            logger.info_once(
+                "Using AITER_MXFP4_BF16 for Kimi-K3 SiTU MXFP4 MoE, SiTUv2 "
+                "activation mode %s (VLLM_ROCM_USE_AITER_MOE_SITUV2).",
+                rocm_aiter_ops.get_fused_moe_situv2_activation(),
+            )
+            return backend, backend_to_kernel_cls(backend)[0]
+        return select_deepseek_v4_mxfp4_moe_backend(moe)
 
     @property
     def supports_eplb(self) -> bool:
@@ -537,6 +631,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def get_scale_weight_loader(weight_loader):
+        # Reload metadata stores this closure, so holding the bound loader
+        # strongly would keep its expert layer and GPU weights alive.
+        resolve_loader = (
+            WeakMethod(weight_loader)
+            if isinstance(weight_loader, MethodType)
+            else lambda: weight_loader
+        )
+
         def mxfp4_weight_loader(
             param: torch.nn.Parameter,
             loaded_weight: torch.Tensor,
@@ -545,8 +647,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             expert_id: int,
             return_success: bool = False,
         ) -> bool | None:
+            loader = resolve_loader()
+            if loader is None:
+                raise ReferenceError("The MXFP4 scale loader's layer has been freed.")
             loaded_weight = Mxfp4MoEMethod._encode_mxfp4_weight_scale(loaded_weight)
-            return weight_loader(
+            return loader(
                 param,
                 loaded_weight,
                 weight_name,
@@ -728,28 +833,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 w2_bias=w2_bias,
                 _cache_permute_indices=self._cache_permute_indices,
                 activation=self.moe.activation,
+                use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
+                activation_quant_key=self.activation_key,
             )
         )
 
         # For TRITON backends, weights are wrapped tensors from triton_kernels
         # that don't support .detach(). Manually assign parameters.
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        uses_triton_weight_format = self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        )
-        if not uses_triton_weight_format:
+        if self.mxfp4_backend not in TRITON_BACKENDS:
             replace_parameter(layer, "w13_weight", w13)
             replace_parameter(layer, "w2_weight", w2)
             replace_parameter(layer, "w13_weight_scale", w13_scale)
             replace_parameter(layer, "w2_weight_scale", w2_scale)
         else:
-            layer.w13_weight = w13
-            layer.w2_weight = w2
+            layer.w13_weight_triton = w13
+            layer.w2_weight_triton = w2
             self.w13_precision_config = w13_scale
             self.w2_precision_config = w2_scale
 
@@ -758,9 +856,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             replace_parameter(layer, "w2_bias", w2_bias)
 
         # Build quant config
-        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        self._build_moe_kernel(layer)
 
-        # Build kernel (modular or monolithic)
+    def _build_moe_kernel(self, layer: RoutedExperts) -> None:
+        """Build the modular MoE kernel from the (already in-format) weights."""
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         if self.moe_quant_config is not None and self.experts_cls is not None:
             self.moe_kernel = make_mxfp4_moe_kernel(
                 moe_quant_config=self.moe_quant_config,
@@ -769,17 +869,41 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 experts_cls=self.experts_cls,
                 routing_tables=layer._expert_routing_tables(),
             )
+            self.moe_kernel.fused_experts.keep_constants(layer)
+            self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
-    def process_weights_after_loading(self, layer):
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield `(experts, w13, w2)` dequantized MXFP4 experts, for online
+        requantization."""
+        return dequantize_mxfp4_moe_weights(
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            out_dtype=layer.orig_dtype,
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        if self.mxfp4_backend == Mxfp4MoeBackend.NONE:
+            return
+
+        if is_weights_pre_processed():
+            if self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
+                raise RuntimeError(
+                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 "
+                    f"moe backend, got {self.mxfp4_backend}"
+                )
+            self._build_moe_kernel(layer)
+            return
+
         w13 = layer.w13_weight
         w2 = layer.w2_weight
         w13_scale = layer.w13_weight_scale
         w2_scale = layer.w2_weight_scale
         w13_bias = getattr(layer, "w13_bias", None)
         w2_bias = getattr(layer, "w2_bias", None)
-
-        if self.mxfp4_backend == Mxfp4MoeBackend.NONE:
-            return
 
         self._setup_kernel(layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
@@ -791,15 +915,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w2_bias = getattr(layer, "w2_bias", None)
         swiglu_limit = getattr(layer, "swiglu_limit", None)
 
-        is_gfx1250 = False
-        if current_platform.is_rocm():
-            from vllm.platforms.rocm import on_gfx1250
-
-            is_gfx1250 = on_gfx1250()
-
-        if self.mxfp4_backend in TRITON_BACKENDS or (
-            self.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_BF16 and is_gfx1250
-        ):
+        if self.mxfp4_backend in TRITON_BACKENDS:
             # TRITON backends free w13/w2_weight_scale after swizzling; the
             # swizzled scales live inside the precision configs instead.
             assert self.w13_precision_config is not None
@@ -810,10 +926,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w1_scale = layer.w13_weight_scale
             w2_scale = layer.w2_weight_scale
 
-        if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION:
-            # Canonical ``mxfp4`` checkpoints are weight-only W4A16. The
-            # generic EMULATION config is W4A4, so preserve BF16 activations
-            # while the fallback dequantizes only the weights.
+        if (
+            self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+            and self.activation_key is None
+        ):
             return mxfp4_w4a16_moe_quant_config(
                 w1_scale=w1_scale,
                 w2_scale=w2_scale,
@@ -830,6 +946,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w2_bias=w2_bias,
             swiglu_limit=swiglu_limit,
             layer=layer,
+            moe_config=self.moe,
+            activation_key=self.activation_key,
         )
 
     def apply(
@@ -840,13 +958,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         topk_ids: torch.Tensor,
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=layer.activation,
@@ -863,13 +981,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.is_monolithic
         assert self.moe_kernel is not None
         return self.moe_kernel.apply_monolithic(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             router_logits=router_logits,
             activation=layer.activation,
             global_num_experts=layer.global_num_experts,
@@ -879,4 +997,48 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             topk_group=layer.topk_group,
             e_score_correction_bias=layer.e_score_correction_bias,
             routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
+            input_ids=input_ids,
+            hash_indices_table=layer.hash_indices_table,
         )
+
+
+class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
+    """MXFP4 MoE checkpoints using `weight_packed` parameter names."""
+
+    # Processed weights no longer match the registered checkpoint names.
+    supports_pre_processed_weights = False
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        return select_mxfp4_moe_backend(
+            self.moe, activation_key=self.activation_key, prefer_native_bf16=True
+        )
+
+    @property
+    def supports_eplb(self) -> bool:
+        return self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
+
+    def create_weights(self, layer: RoutedExperts, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        for name in ("w13_weight", "w2_weight"):
+            param = getattr(layer, name)
+            delattr(layer, name)
+            layer.register_parameter(f"{name}_packed", param)
+
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        return dequantize_mxfp4_moe_weights(
+            layer.w13_weight_packed,
+            layer.w13_weight_scale,
+            layer.w2_weight_packed,
+            layer.w2_weight_scale,
+            out_dtype=layer.orig_dtype,
+        )
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        for name in ("w13_weight", "w2_weight"):
+            move_parameter(layer, f"{name}_packed", name)
+        super().process_weights_after_loading(layer)

@@ -14,18 +14,23 @@ from typing import Any, cast
 import pytest
 import torch
 
+from vllm.config.model import HfOverrides
 from vllm.model_executor.layers.fused_moe import RoutedExperts
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.quantization.inc import INCConfig
 from vllm.model_executor.layers.quantization.inc.config_parser import INCLayerConfig
 from vllm.model_executor.layers.quantization.inc.inc_linear import INCLinearMethod
 from vllm.model_executor.layers.quantization.inc.schemes import (
+    INCFp8Scheme,
     INCMxfp4Scheme,
     INCMxfp8Scheme,
     INCWna16Scheme,
+    inc_wna16_moe,
     resolve_scheme,
+)
+from vllm.model_executor.layers.quantization.inc.schemes.inc_fp8_linear import (
+    INCFp8LinearScheme,
 )
 from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_linear import (
     INCMxfp8LinearScheme,
@@ -41,12 +46,10 @@ from vllm.model_executor.layers.quantization.inc.schemes.inc_wna16_linear import
     INCWNA16LinearScheme,
     INCXPULinearMethod,
 )
-from vllm.model_executor.layers.quantization.inc.schemes.inc_wna16_scheme import (
-    _resolve_awq_moe,
-    _resolve_gptq_moe,
-)
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_humming, has_quark
 
 MODELS = [
     pytest.param(
@@ -56,8 +59,8 @@ MODELS = [
     pytest.param(
         "Intel/Qwen2-0.5B-Instruct-int4-sym-AutoRound",
         marks=pytest.mark.skipif(
-            not (current_platform.is_cuda() or current_platform.is_xpu()),
-            reason="AWQ AutoRound model only supports CUDA/XPU backend for now.",
+            not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+            reason="AWQ AutoRound model only supports CUDA/ROCm/XPU backend for now.",
         ),
         id="auto_round:auto_awq",
     ),
@@ -70,12 +73,20 @@ MODELS = [
         id="auto_round:auto_gptq_int2_tp2",
     ),
     pytest.param(
-        "INC4AI/Qwen3-8B-MXFP8-AR",
+        "vllm/Qwen3-8B-MXFP8-AR",
         marks=pytest.mark.skipif(
-            not (current_platform.is_cuda() or current_platform.is_xpu()),
-            reason="MXFP8 AutoRound model only supports CUDA/XPU backend for now.",
+            not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+            reason="MXFP8 AutoRound model only supports CUDA/ROCm/XPU backend for now.",
         ),
         id="auto_round:llm_compressor_mxfp8",
+    ),
+    pytest.param(
+        "vllm/Qwen3-8B-fp-w8g128x128-for-ut",
+        marks=pytest.mark.skipif(
+            not (current_platform.is_cuda_alike()),
+            reason="Block-wise AutoRound model only supports CUDA/ROCm for now.",
+        ),
+        id="auto_round:block_wise_fp8_on_cuda",
     ),
 ]
 
@@ -83,16 +94,16 @@ QWEN3_AUTOROUND_MODELS = [
     pytest.param(
         "INCModel/Qwen3-1.7B-AutoRound-MXFP4-W4A4",
         marks=pytest.mark.skipif(
-            not (current_platform.is_cuda() or current_platform.is_xpu()),
-            reason="Qwen3-1.7B MXFP4 AutoRound model requires CUDA/XPU.",
+            not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+            reason="Qwen3-1.7B MXFP4 AutoRound model requires CUDA/ROCm/XPU.",
         ),
         id="auto_round:mxfp4:qwen3-1p7b",
     ),
     pytest.param(
         "INCModel/Qwen3-30B-A3B-12L-W4A16-test",
         marks=pytest.mark.skipif(
-            not (current_platform.is_cuda() or current_platform.is_xpu()),
-            reason="Qwen3-30B-A3B W4A16 AutoRound model requires CUDA/XPU.",
+            not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+            reason="Qwen3-30B-A3B W4A16 AutoRound model requires CUDA/ROCm/XPU.",
         ),
         id="auto_round:w4a16:qwen3-30b-a3b",
     ),
@@ -104,18 +115,31 @@ QWEN3_AUTOROUND_MODELS = [
         ),
         id="auto_round:mxfp4:qwen3-30b-a3b",
     ),
+    pytest.param(
+        "INCModel/Qwen3-30B-A3B-12L-MXFP8-test",
+        marks=pytest.mark.skipif(
+            not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+            reason="Qwen3-30B-A3B MXFP8 AutoRound model requires CUDA/ROCm/XPU.",
+        ),
+        id="auto_round:mxfp8:qwen3-30b-a3b",
+    ),
 ]
 
 MODEL_RUNNER_KWARGS: dict[str, dict[str, Any]] = {
     "INCModel/Qwen3-1.7B-AutoRound-MXFP4-W4A4": {"enforce_eager": True},
     "INCModel/Qwen3-30B-A3B-12L-MXFP4-test": {"enforce_eager": True},
+    "INCModel/Qwen3-30B-A3B-12L-MXFP8-test": {"enforce_eager": True},
     "Intel/Qwen3-8B-w2g64-for-ut": {
         "block_size": 64,
         "gpu_memory_utilization": 0.8,
         "max_model_len": 512,
     },
-    "INC4AI/Qwen3-8B-MXFP8-AR": {
+    "vllm/Qwen3-8B-MXFP8-AR": {
         "block_size": 64,
+        "gpu_memory_utilization": 0.8,
+        "max_model_len": 512,
+    },
+    "vllm/Qwen3-8B-fp-w8g128x128-for-ut": {
         "gpu_memory_utilization": 0.8,
         "max_model_len": 512,
     },
@@ -126,13 +150,60 @@ MODEL_RUNNER_KWARGS: dict[str, dict[str, Any]] = {
     not (
         current_platform.is_cpu()
         or current_platform.is_xpu()
-        or current_platform.is_cuda()
+        or current_platform.is_cuda_alike()
     ),
-    reason="Only supports CPU/XPU/CUDA backend.",
+    reason="Only supports CPU/XPU/CUDA/ROCm backend.",
 )
 @pytest.mark.parametrize("model", MODELS + QWEN3_AUTOROUND_MODELS)
-def test_auto_round_model(vllm_runner, model):
+def test_auto_round_model(vllm_runner, model, monkeypatch):
+    is_mxfp4_moe = model == "INCModel/Qwen3-30B-A3B-12L-MXFP4-test"
+    check_xpu_mxfp4_moe = is_mxfp4_moe and current_platform.is_xpu()
+    check_hopper_mxfp4_moe = (
+        is_mxfp4_moe
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+        and has_quark()
+        and not has_humming()
+    )
+    if check_xpu_mxfp4_moe or check_hopper_mxfp4_moe:
+        monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    if check_hopper_mxfp4_moe:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
+
+    def check_mxfp4_activations(model):
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+        from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+            INCMxfp4MoEMethod,
+        )
+
+        if check_xpu_mxfp4_moe:
+            expected_backends = {Mxfp4MoeBackend.XPU}
+        else:
+            expected_backends = {
+                Mxfp4MoeBackend.MARLIN,
+                Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+            }
+        methods = [
+            layer.quant_method
+            for layer in model.modules()
+            if isinstance(layer, RoutedExperts)
+            and isinstance(layer.quant_method, INCMxfp4MoEMethod)
+        ]
+        assert methods
+        for method in methods:
+            assert method.mxfp4_backend in expected_backends
+            config = method.moe_quant_config
+            assert config is not None and config.weight_quant_dtype == "mxfp4"
+            assert config.quant_dtype == expected_dtype
+
     with vllm_runner(model, **MODEL_RUNNER_KWARGS.get(model, {})) as llm:
+        if check_xpu_mxfp4_moe or check_hopper_mxfp4_moe:
+            expected_dtype = None
+            if check_xpu_mxfp4_moe and not (
+                torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+            ):
+                expected_dtype = "mxfp4"
+            llm.apply_model(check_mxfp4_activations)
         output = llm.generate_greedy(["The capital of France is"], max_tokens=8)
 
     assert output
@@ -153,7 +224,7 @@ class DummyFusedMoE:
 
 
 def make_config(**overrides) -> INCConfig:
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "weight_bits": 4,
         "group_size": 128,
         "sym": True,
@@ -168,7 +239,7 @@ def make_config(**overrides) -> INCConfig:
 
 
 def make_layer_config(**overrides) -> INCLayerConfig:
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "bits": 4,
         "group_size": 128,
         "sym": True,
@@ -179,6 +250,27 @@ def make_layer_config(**overrides) -> INCLayerConfig:
     }
     kwargs.update(overrides)
     return INCLayerConfig(**kwargs)
+
+
+def make_block_fp8_raw_config(**overrides) -> dict[str, object]:
+    kwargs = {
+        "bits": 8,
+        "group_size": [128, 128],
+        "sym": True,
+        "packing_format": "auto_round:fp8",
+        "quant_method": "auto-round",
+        "data_type": "fp",
+        "act_bits": 8,
+        "act_data_type": "fp",
+        "act_group_size": 128,
+        "act_sym": True,
+        "act_dynamic": True,
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "weight_block_size": [128, 128],
+    }
+    kwargs.update(overrides)
+    return kwargs
 
 
 def make_qwen3_autoround_config(kind: str) -> INCConfig:
@@ -232,6 +324,23 @@ def make_qwen3_autoround_config(kind: str) -> INCConfig:
                 },
             },
         },
+        "qwen3_30b_a3b_mxfp8": {
+            "quant_method": "auto-round",
+            "bits": 8,
+            "group_size": 32,
+            "sym": True,
+            "packing_format": "auto_round:llm_compressor",
+            "data_type": "mx_fp",
+            "act_bits": 8,
+            "act_group_size": 32,
+            "act_data_type": "mx_fp",
+            "extra_config": {
+                "model.layers.0.mlp.gate": {
+                    "bits": 16,
+                    "data_type": "float",
+                },
+            },
+        },
     }
     try:
         config = configs[kind]
@@ -270,10 +379,164 @@ def test_inc_model_prefix_early_exit() -> None:
             },
         }
     )
+    layer = object.__new__(LinearBase)
 
     # get_quant_method checks model. prefix for unquantized early-exit
-    result = config.get_quant_method(DummyLayer(), "layers.1.mlp.gate_proj")
+    result = config.get_quant_method(layer, "layers.1.mlp.gate_proj")
     assert isinstance(result, UnquantizedLinearMethod)
+
+
+def test_inc_get_quant_method_unquantized_parallel_lm_head_returns_unquantized() -> (
+    None
+):
+    """ParallelLMHead with bits >= 16 returns UnquantizedLinearMethod via the
+    early-exit path (parallel_lm_head is explicitly handled alongside LinearBase).
+    """
+    config = make_config(extra_config={"lm_head": {"bits": 16}})
+    layer = object.__new__(ParallelLMHead)
+
+    method = config.get_quant_method(layer, "lm_head")
+
+    assert isinstance(method, UnquantizedLinearMethod)
+
+
+def test_inc_get_quant_method_unquantized_unknown_layer_returns_none() -> None:
+    """Regression test: non-Linear/non-MoE layers with bits >= 16 must return
+    None from the early-exit path instead of being misclassified as linear.
+    """
+    config = make_config(extra_config={"layer": {"bits": 16}})
+
+    method = config.get_quant_method(DummyLayer(), "layer")
+
+    assert method is None
+
+
+@pytest.mark.parametrize(
+    "layer_factory",
+    [
+        pytest.param(
+            lambda: object.__new__(LinearBase),
+            id="LinearBase",
+        ),
+        pytest.param(
+            lambda: object.__new__(ParallelLMHead),
+            id="ParallelLMHead",
+        ),
+    ],
+)
+def test_inc_get_quant_method_unquantized_layer_with_model_prefix(
+    layer_factory,
+) -> None:
+    """`model.`-prefixed extra_config entries trigger early exit for both
+    LinearBase and ParallelLMHead layers."""
+    config = make_config(extra_config={"model.layer": {"bits": 16}})
+    layer = layer_factory()
+
+    method = config.get_quant_method(layer, "layer")
+
+    assert isinstance(method, UnquantizedLinearMethod)
+
+
+def test_inc_get_quant_method_unquantized_routed_experts_with_model_prefix(
+    monkeypatch,
+) -> None:
+    """`model.`-prefixed extra_config entries trigger early exit for
+    RoutedExperts layers, returning UnquantizedFusedMoEMethod."""
+
+    class DummyUnquantizedFusedMoEMethod:
+        def __init__(self, moe_config) -> None:
+            self.moe_config = moe_config
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.inc.UnquantizedFusedMoEMethod",
+        DummyUnquantizedFusedMoEMethod,
+    )
+
+    config = make_config(extra_config={"model.moe_layer": {"bits": 16}})
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = None
+
+    method = config.get_quant_method(layer, "moe_layer")
+
+    assert isinstance(method, DummyUnquantizedFusedMoEMethod)
+    assert method.moe_config is None
+
+
+def test_inc_get_quant_method_unknown_layer_with_model_prefix_returns_none() -> None:
+    """`model.`-prefixed extra_config entries return None for unhandled
+    layer types (non-Linear, non-MoE)."""
+    config = make_config(extra_config={"model.unknown": {"bits": 16}})
+
+    method = config.get_quant_method(DummyLayer(), "unknown")
+
+    assert method is None
+
+
+def _patch_safetensors_metadata(monkeypatch, metadata) -> None:
+    def fake_metadata(model_name, revision=None):
+        if isinstance(metadata, Exception):
+            raise metadata
+        return metadata
+
+    monkeypatch.setattr(
+        "vllm.transformers_utils.config.get_safetensors_params_metadata",
+        fake_metadata,
+    )
+
+
+def test_inc_maybe_update_config_detects_unquantized_checkpoint_modules(
+    monkeypatch,
+) -> None:
+    """A linear module stored as a float `weight` resolves to
+    UnquantizedLinearMethod even inside a quantized block, while a module
+    stored as `qweight` keeps the INC path."""
+    _patch_safetensors_metadata(
+        monkeypatch,
+        {
+            "model.layers.0.mlp.gate.weight": {"dtype": "BF16"},
+            "model.layers.1.mlp.gate.qweight": {"dtype": "I32"},
+            "model.layers.1.mlp.gate.qzeros": {"dtype": "I32"},
+            "model.layers.1.mlp.gate.scales": {"dtype": "F16"},
+            "model.norm.weight": {"dtype": "BF16"},
+        },
+    )
+    config = make_config(block_name_to_quantize="model.layers")
+    config.maybe_update_config("dummy-model")
+
+    assert config.checkpoint_unquantized_modules == {
+        "model.layers.0.mlp.gate",
+        "model.norm",
+    }
+    layer = object.__new__(LinearBase)
+    method = config.get_quant_method(layer, "model.layers.0.mlp.gate")
+    assert isinstance(method, UnquantizedLinearMethod)
+    assert not config._is_checkpoint_unquantized("model.layers.1.mlp.gate")
+
+
+def test_inc_checkpoint_unquantized_modules_follow_vllm_mapper(monkeypatch) -> None:
+    _patch_safetensors_metadata(
+        monkeypatch,
+        {"model.language_model.layers.0.mlp.gate.weight": {"dtype": "BF16"}},
+    )
+    config = make_config()
+    config.maybe_update_config("dummy-model")
+    config.apply_vllm_mapper(
+        WeightsMapper(
+            orig_to_new_prefix={"model.language_model.": "language_model.model."}
+        )
+    )
+
+    layer = object.__new__(LinearBase)
+    method = config.get_quant_method(layer, "language_model.model.layers.0.mlp.gate")
+    assert isinstance(method, UnquantizedLinearMethod)
+
+
+def test_inc_maybe_update_config_ignores_unreadable_metadata(monkeypatch) -> None:
+    _patch_safetensors_metadata(monkeypatch, OSError("no safetensors"))
+    config = make_config()
+    config.maybe_update_config("dummy-model")
+
+    assert config.checkpoint_unquantized_modules == set()
 
 
 def test_inc_config_parser_regex_match() -> None:
@@ -454,6 +717,52 @@ def test_inc_layer_config_mx_fp_helpers() -> None:
     assert layer_config.is_mxfp8 is False
 
 
+def test_inc_config_accepts_block_fp8() -> None:
+    config = INCConfig.from_config(make_block_fp8_raw_config())
+
+    assert config.weight_bits == 8
+    assert config.group_size == (128, 128)
+    assert config.sym is True
+    assert config.data_type == "fp"
+    assert config.packing_format == "auto_round:fp8"
+
+
+def test_inc_config_rejects_invalid_block_fp8_activation_config() -> None:
+    with pytest.raises(AssertionError, match="act_dynamic=True"):
+        INCConfig.from_config(make_block_fp8_raw_config(act_dynamic=False))
+
+
+def test_inc_layer_config_fp8_block_helper() -> None:
+    layer_config = INCLayerConfig(
+        bits=8,
+        group_size=(128, 128),
+        sym=True,
+        packing_format="auto_round:fp8",
+        backend="auto",
+        data_type="fp",
+        quantized=True,
+    )
+
+    assert layer_config.is_fp8_block is True
+    assert layer_config.is_wna16_int is False
+
+
+def test_inc_resolve_scheme_selects_fp8_block() -> None:
+    layer_config = INCLayerConfig(
+        bits=8,
+        group_size=(128, 128),
+        sym=True,
+        packing_format="auto_round:fp8",
+        backend="auto",
+        data_type="fp",
+        quantized=True,
+    )
+
+    scheme = resolve_scheme(layer_config)
+
+    assert isinstance(scheme, INCFp8Scheme)
+
+
 def test_inc_resolve_scheme_selects_wna16() -> None:
     layer_config = INCLayerConfig(
         bits=4,
@@ -468,6 +777,97 @@ def test_inc_resolve_scheme_selects_wna16() -> None:
     scheme = resolve_scheme(layer_config)
 
     assert isinstance(scheme, INCWna16Scheme)
+
+
+@pytest.mark.parametrize("bits", [2, 3])
+@pytest.mark.parametrize(
+    "packing_format", ["auto_round:auto_gptq", "auto_round:auto_awq"]
+)
+def test_wna16_cuda_low_bit_linear_routes_to_humming(
+    monkeypatch, bits, packing_format
+) -> None:
+    expected_method = object()
+    captured = {}
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes."
+        "inc_wna16_scheme._build_humming_linear_method",
+        lambda layer_config: (
+            captured.update({"layer_config": layer_config}) or expected_method
+        ),
+    )
+
+    layer_config = make_layer_config(bits=bits, packing_format=packing_format)
+    method = INCWna16Scheme().get_linear_method(
+        make_config(), object(), "model.layers.0.mlp.down_proj", layer_config
+    )
+
+    assert method is expected_method
+    assert captured["layer_config"] is layer_config
+
+
+@pytest.mark.parametrize("bits", [2, 3])
+def test_wna16_cuda_low_bit_moe_routes_to_humming(monkeypatch, bits) -> None:
+    expected_method = object()
+    captured = {}
+
+    class DummyMoeConfig:
+        pass
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes."
+        "inc_wna16_scheme._build_humming_moe_method",
+        lambda layer, layer_config: (
+            captured.update({"layer": layer, "layer_config": layer_config})
+            or expected_method
+        ),
+    )
+
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = DummyMoeConfig()
+    layer_config = make_layer_config(bits=bits)
+    method = INCWna16Scheme().get_moe_method(
+        make_config(), layer, "model.layers.0.mlp", layer_config
+    )
+
+    assert method is expected_method
+    assert captured["layer"] is layer
+    assert captured["layer_config"] is layer_config
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="This test only exercises the CUDA Marlin path.",
+)
+@pytest.mark.parametrize("bits", [4, 8])
+def test_wna16_cuda_high_bit_skips_humming(monkeypatch, bits) -> None:
+    """4/8-bit int stays on the Marlin/GPTQ/AWQ path even on CUDA so a single
+    model can mix high-bit Marlin and low-bit humming layers."""
+    called = {"humming": False}
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes."
+        "inc_wna16_scheme._build_humming_linear_method",
+        lambda layer_config: called.update({"humming": True}),
+    )
+
+    method = INCWna16Scheme().get_linear_method(
+        make_config(),
+        object(),
+        "model.layers.0.mlp.down_proj",
+        make_layer_config(bits=bits),
+    )
+
+    assert called["humming"] is False
+    assert isinstance(method, INCLinearMethod)
 
 
 def test_inc_config_accepts_mxfp_family_llm_compressor() -> None:
@@ -547,15 +947,19 @@ def test_qwen3_30b_a3b_w4a16_autoround_routes_to_gptq_moe(
     class DummyMoeConfig:
         pass
 
-    def fake_resolve_gptq_moe(layer, layer_config):
-        captured["layer"] = layer
-        captured["layer_config"] = layer_config
-        return expected_method
+    class DummyMoEScheme:
+        def __init__(self, layer_config) -> None:
+            captured["layer_config"] = layer_config
 
+        def get_method(self, layer):
+            captured["layer"] = layer
+            return expected_method
+
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.inc.schemes."
-        "inc_wna16_scheme._resolve_gptq_moe",
-        fake_resolve_gptq_moe,
+        inc_wna16_moe,
+        "INCWNA16MoEScheme",
+        DummyMoEScheme,
     )
 
     config = make_qwen3_autoround_config("qwen3_30b_a3b_w4a16")
@@ -579,7 +983,7 @@ def test_qwen3_30b_a3b_mxfp4_autoround_routes_to_mxfp4_moe(
         pass
 
     class DummyMxfp4MoEMethod:
-        def __init__(self, moe_config) -> None:
+        def __init__(self, moe_config, *, act_bits) -> None:
             self.moe_config = moe_config
 
     monkeypatch.setattr(
@@ -604,6 +1008,164 @@ def test_qwen3_30b_a3b_mxfp4_autoround_routes_to_mxfp4_moe(
     assert isinstance(resolve_scheme(layer_config), INCMxfp4Scheme)
     assert isinstance(method, DummyMxfp4MoEMethod)
     assert method.moe_config is layer.moe_config
+
+
+def test_qwen3_30b_a3b_mxfp8_autoround_routes_to_mxfp8_moe(
+    monkeypatch,
+) -> None:
+    expected_backend = object()
+    expected_experts_cls = object()
+    captured = {}
+
+    def fake_select_mxfp8_moe_backend(*, config):
+        captured["moe_config"] = config
+        return expected_backend, expected_experts_cls
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes."
+        "inc_mxfp8_moe.select_mxfp8_moe_backend",
+        fake_select_mxfp8_moe_backend,
+    )
+
+    config = make_qwen3_autoround_config("qwen3_30b_a3b_mxfp8")
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = cast(Any, "moe-config")
+
+    linear_method = config.get_quant_method(
+        object.__new__(LinearBase), "model.layers.0.self_attn.q_proj"
+    )
+    moe_method = config.get_quant_method(layer, "model.layers.0.mlp")
+    gate_method = config.get_quant_method(
+        object.__new__(LinearBase), "model.layers.0.mlp.gate"
+    )
+
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_moe import (
+        INCMxfp8MoEMethod,
+    )
+
+    assert isinstance(linear_method, INCLinearMethod)
+    assert isinstance(linear_method.scheme, INCMxfp8LinearScheme)
+    assert isinstance(moe_method, INCMxfp8MoEMethod)
+    assert moe_method.mxfp8_backend is expected_backend
+    assert moe_method.experts_cls is expected_experts_cls
+    assert captured["moe_config"] == layer.moe_config
+    assert isinstance(gate_method, UnquantizedLinearMethod)
+
+
+def test_inc_mxfp8_moe_method_registers_block_scaled_weights(monkeypatch) -> None:
+    expected_backend = object()
+    expected_experts_cls = object()
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes."
+        "inc_mxfp8_moe.select_mxfp8_moe_backend",
+        lambda *, config: (expected_backend, expected_experts_cls),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_rank",
+        lambda: 0,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.parameter.get_tensor_model_parallel_world_size",
+        lambda: 1,
+    )
+
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_moe import (
+        INCMxfp8MoEMethod,
+    )
+
+    class DummyMoeConfig:
+        is_act_and_mul = True
+
+    method = INCMxfp8MoEMethod(cast(Any, DummyMoeConfig()))
+    layer = torch.nn.Module()
+    layer.hidden_size = 64
+    layer.intermediate_size_per_partition = 32
+
+    method.create_weights(
+        layer,
+        num_experts=2,
+        hidden_size=64,
+        intermediate_size_per_partition=32,
+        params_dtype=torch.bfloat16,
+    )
+
+    assert method.mxfp8_backend is expected_backend
+    assert method.experts_cls is expected_experts_cls
+    assert method.weight_block_size == [1, 32]
+    assert layer.w13_weight.shape == (2, 64, 64)
+    assert layer.w2_weight.shape == (2, 64, 32)
+    assert layer.w13_weight.dtype is torch.float8_e4m3fn
+    assert layer.w2_weight.dtype is torch.float8_e4m3fn
+    assert layer.w13_weight_scale.shape == (2, 64, 2)
+    assert layer.w2_weight_scale.shape == (2, 64, 1)
+    assert layer.w13_weight_scale.dtype is torch.uint8
+    assert layer.w2_weight_scale.dtype is torch.uint8
+    assert layer.w13_weight_scale.quant_method == "block"
+    assert layer.w2_weight_scale.quant_method == "block"
+
+    misaligned_layer = torch.nn.Module()
+    misaligned_layer.hidden_size = 65
+    misaligned_layer.intermediate_size_per_partition = 32
+    with pytest.raises(ValueError, match="hidden_size divisible by 32"):
+        method.create_weights(
+            misaligned_layer,
+            num_experts=2,
+            hidden_size=65,
+            intermediate_size_per_partition=32,
+            params_dtype=torch.bfloat16,
+        )
+
+
+def test_inc_mxfp8_moe_method_forwards_monolithic_kernel(monkeypatch) -> None:
+    """A monolithic MXFP8 MoE kernel (e.g. the AITER Triton one on gfx942) gets
+    the router logits and the layer's routing parameters."""
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes."
+        "inc_mxfp8_moe.select_mxfp8_moe_backend",
+        lambda *, config: (object(), object()),
+    )
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_moe import (
+        INCMxfp8MoEMethod,
+    )
+
+    method = INCMxfp8MoEMethod(cast(Any, SimpleNamespace(is_act_and_mul=True)))
+    method.moe_kernel = Mock(is_monolithic=True)
+    layer = SimpleNamespace(
+        w13_weight=object(),
+        w2_weight=object(),
+        activation=object(),
+        global_num_experts=8,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+        num_expert_group=4,
+        topk_group=2,
+        e_score_correction_bias=object(),
+        routed_scaling_factor=2.5,
+        routing_sink=object(),
+    )
+    x, router_logits = object(), object()
+
+    out = method.apply_monolithic(cast(Any, layer), x, router_logits)
+
+    assert out is method.moe_kernel.apply_monolithic.return_value
+    method.moe_kernel.apply_monolithic.assert_called_once_with(
+        x,
+        layer.w13_weight,
+        layer.w2_weight,
+        router_logits,
+        activation=layer.activation,
+        global_num_experts=layer.global_num_experts,
+        expert_map=layer.expert_map,
+        apply_router_weight_on_input=layer.apply_router_weight_on_input,
+        num_expert_group=layer.num_expert_group,
+        topk_group=layer.topk_group,
+        e_score_correction_bias=layer.e_score_correction_bias,
+        routed_scaling_factor=layer.routed_scaling_factor,
+        routing_sink=layer.routing_sink,
+    )
 
 
 def test_inc_mxfp4_linear_method_registers_and_processes_weights(
@@ -659,79 +1221,116 @@ def test_inc_mxfp4_linear_method_registers_and_processes_weights(
     method.process_weights_after_loading(layer)
 
     assert layer.weight.data.data_ptr() == packed_data.data_ptr()
-    assert not hasattr(layer, "weight_packed")
+    assert layer.weight_packed is layer.weight
     assert captured["processed_layer"] is layer
 
 
-def test_inc_mxfp4_moe_method_registers_weights_and_builds_kernel(
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="MXFP4 MoE regression requires CUDA"
+)
+def test_mxfp4_moe_rejects_incompatible_activation_in_llm(
+    vllm_runner,
     monkeypatch,
-) -> None:
-    captured = {}
-    expected_quant_config = object()
-    expected_kernel = object()
-    expected_experts_cls = object()
+):
+    """The real INC model must reject an activation unsupported by DeepGEMM."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with (
+        pytest.raises(ValueError, match="does not support activation="),
+        vllm_runner(
+            "INCModel/Qwen3-30B-A3B-12L-MXFP4-test",
+            moe_backend="deep_gemm",
+            quantization_config={"moe": {"activation": "mxfp8"}},
+            enforce_eager=True,
+            max_model_len=128,
+            max_num_seqs=1,
+            gpu_memory_utilization=0.3,
+        ),
+    ):
+        pass
 
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe."
-        "CutlassExpertsMxfp4._supports_current_device",
-        lambda: False,
-    )
-    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe."
-        "select_mxfp4_moe_backend",
-        lambda moe: (Mxfp4MoeBackend.XPU, expected_experts_cls),
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe."
-        "make_mxfp4_moe_quant_config",
-        lambda **kwargs: captured.update({"quant_config_kwargs": kwargs})
-        or expected_quant_config,
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe."
-        "make_mxfp4_moe_kernel",
-        lambda **kwargs: captured.update({"kernel_kwargs": kwargs}) or expected_kernel,
-    )
 
-    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
-        INCMxfp4MoEMethod,
-    )
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_humming(),
+    reason="Requires CUDA Humming kernels",
+)
+@pytest.mark.parametrize("scope", ["global", "layer", "humming_env", "checkpoint"])
+def test_mxfp4_moe_retains_bf16_activation_after_model_loading(
+    vllm_runner, monkeypatch, caplog_vllm, disable_log_dedup, scope
+):
+    """Humming must retain BF16 from checkpoint metadata or an override."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    target = "model.layers.0.mlp.experts"
+    hf_overrides: HfOverrides = {}
+    args = None
+    if scope == "humming_env":
+        monkeypatch.setenv(
+            "VLLM_HUMMING_INPUT_QUANT_CONFIG", '{"input_quant_mode": "none"}'
+        )
+    elif scope == "checkpoint":
 
-    expected_moe_config = SimpleNamespace(w13_num_shards=2)
-    method = INCMxfp4MoEMethod(moe=cast(Any, expected_moe_config))
-    layer = torch.nn.Module()
-    layer._expert_routing_tables = lambda: "routing-tables"
+        def weight_only_metadata(config):
+            if hasattr(config, "quantization_config"):
+                # W4A16 exports use the same packed weights and omit act fields.
+                config.quantization_config = {
+                    key: value
+                    for key, value in config.quantization_config.items()
+                    if not key.startswith("act_")
+                }
+            return config
 
-    method.create_weights(
-        layer,
-        num_experts=2,
-        hidden_size=64,
-        intermediate_size_per_partition=32,
-        params_dtype=torch.bfloat16,
-    )
+        hf_overrides = weight_only_metadata
+    else:
+        args = (
+            {"moe": {"activation": None}}
+            if scope == "global"
+            else {"targets": {target: {"activation": None}}}
+        )
 
-    assert method.experts_cls is expected_experts_cls
-    assert layer.w13_weight_packed.shape == (2, 64, 32)
-    assert layer.w2_weight_packed.shape == (2, 64, 16)
-    assert layer.w13_weight_scale.shape == (2, 64, 2)
-    assert layer.w2_weight_scale.shape == (2, 64, 1)
+    def activations(model):
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+        from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+            INCMxfp4MoEMethod,
+        )
 
-    w13_packed_data = layer.w13_weight_packed.data
-    w2_packed_data = layer.w2_weight_packed.data
-    method.process_weights_after_loading(layer)
+        actual = {}
+        for layer in model.modules():
+            if isinstance(layer, RoutedExperts):
+                method = layer.quant_method
+                assert isinstance(method, INCMxfp4MoEMethod)
+                assert method.mxfp4_backend is Mxfp4MoeBackend.HUMMING
+                config = method.moe_quant_config
+                assert config is not None
+                actual[layer.layer_name] = config.quant_dtype
+        return actual
 
-    assert layer.w13_weight.data.data_ptr() == w13_packed_data.data_ptr()
-    assert layer.w2_weight.data.data_ptr() == w2_packed_data.data_ptr()
-    assert not hasattr(layer, "w13_weight_packed")
-    assert not hasattr(layer, "w2_weight_packed")
-    assert captured["quant_config_kwargs"]["w1_scale"] is layer.w13_weight_scale
-    assert captured["quant_config_kwargs"]["w2_scale"] is layer.w2_weight_scale
-    assert captured["kernel_kwargs"]["moe_quant_config"] is expected_quant_config
-    assert captured["kernel_kwargs"]["moe_config"] is expected_moe_config
-    assert captured["kernel_kwargs"]["experts_cls"] is expected_experts_cls
-    assert captured["kernel_kwargs"]["routing_tables"] == "routing-tables"
-    assert method.moe_kernel is expected_kernel
+    uses_mxfp4 = scope == "layer" and current_platform.has_device_capability(100)
+    with vllm_runner(
+        "INCModel/Qwen3-30B-A3B-12L-MXFP4-test",
+        moe_backend="humming",
+        quantization_config=args,
+        hf_overrides=hf_overrides,
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.3,
+    ) as llm:
+        for actual in llm.apply_model(activations):
+            assert len(actual) > 1 and target in actual
+            assert actual == {
+                name: "float4e2m1" if uses_mxfp4 and name != target else None
+                for name in actual
+            }
+        assert (
+            "Falling back to 'HUMMING' with BF16 activations" in caplog_vllm.text
+        ) == (scope == "layer" and not uses_mxfp4)
+        assert (
+            "Humming is using unquantized activations for MXFP4 MoE" in caplog_vllm.text
+        ) == (scope == "humming_env")
+        output = llm.generate_greedy("The capital of France is", max_tokens=4)
+        assert output[0][0]
 
 
 def test_wna16_xpu_moe_routes_to_gptq_moe(monkeypatch) -> None:
@@ -741,15 +1340,25 @@ def test_wna16_xpu_moe_routes_to_gptq_moe(monkeypatch) -> None:
     class DummyMoeConfig:
         pass
 
+    class DummyMoEScheme:
+        def __init__(self, layer_config) -> None:
+            captured["layer_config"] = layer_config
+
+        def get_method(self, layer):
+            captured["layer"] = layer
+            return expected_method
+
+    monkeypatch.delenv(_BACKEND_ENV, raising=False)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
     monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.inc.schemes."
-        "inc_wna16_scheme._resolve_gptq_moe",
-        lambda layer, layer_config: captured.update(
-            {"layer": layer, "layer_config": layer_config}
-        )
-        or expected_method,
+        _ARK_STATE,
+        lambda: (False, "missing", None, None),
+    )
+    monkeypatch.setattr(
+        inc_wna16_moe,
+        "INCWNA16MoEScheme",
+        DummyMoEScheme,
     )
 
     layer = object.__new__(RoutedExperts)
@@ -764,6 +1373,146 @@ def test_wna16_xpu_moe_routes_to_gptq_moe(monkeypatch) -> None:
     assert method is expected_method
     assert captured["layer"] is layer
     assert captured["layer_config"].is_gptq is True
+
+
+def test_wna16_xpu_moe_prefers_ark_when_moe_kernel_available(monkeypatch) -> None:
+    captured = {}
+
+    class DummyMoeConfig:
+        pass
+
+    class DummyArk:
+        xpu_lib = object()
+
+        class MoeSymmetricGemm:
+            pass
+
+    class DummyArkMethod:
+        def __init__(self, quant_config, moe_config) -> None:
+            captured["quant_config"] = quant_config
+            captured["moe_config"] = moe_config
+
+    monkeypatch.delenv(_BACKEND_ENV, raising=False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(_ARK_STATE, lambda: (True, None, DummyArk(), object()))
+    monkeypatch.setattr(
+        inc_wna16_moe,
+        "INCARKWNA16MoEMethod",
+        DummyArkMethod,
+    )
+
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = DummyMoeConfig()
+
+    method = INCWna16Scheme().get_moe_method(
+        make_config(),
+        layer,
+        "model.layers.0.mlp",
+        make_layer_config(group_size=32),
+    )
+
+    assert isinstance(method, DummyArkMethod)
+    assert captured["quant_config"].weight_bits == 4
+    assert captured["quant_config"].group_size == 32
+    assert captured["moe_config"] is layer.moe_config
+
+
+def test_wna16_xpu_moe_falls_back_when_ark_lacks_moe_kernel(monkeypatch) -> None:
+    expected_method = object()
+
+    class DummyMoeConfig:
+        pass
+
+    class DummyArk:
+        xpu_lib = object()
+
+    class DummyMoEScheme:
+        def __init__(self, layer_config) -> None:
+            self.layer_config = layer_config
+
+        def get_method(self, layer):
+            return expected_method
+
+    monkeypatch.delenv(_BACKEND_ENV, raising=False)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(_ARK_STATE, lambda: (True, None, DummyArk(), object()))
+    monkeypatch.setattr(
+        inc_wna16_moe,
+        "INCWNA16MoEScheme",
+        DummyMoEScheme,
+    )
+
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = DummyMoeConfig()
+
+    method = INCWna16Scheme().get_moe_method(
+        make_config(),
+        layer,
+        "model.layers.0.mlp",
+        make_layer_config(group_size=32),
+    )
+
+    assert method is expected_method
+
+
+def test_wna16_xpu_moe_ark_backend_requested_but_unavailable_raises(
+    monkeypatch,
+) -> None:
+    class DummyMoeConfig:
+        pass
+
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(_ARK_STATE, lambda: (False, "missing", None, None))
+
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = DummyMoeConfig()
+
+    with pytest.raises(NotImplementedError, match="ARK MoE kernels are unavailable"):
+        INCWna16Scheme().get_moe_method(
+            make_config(),
+            layer,
+            "model.layers.0.mlp",
+            make_layer_config(group_size=32),
+        )
+
+
+def test_wna16_xpu_moe_w4a16_backend_overrides_available_ark(monkeypatch) -> None:
+    expected_method = object()
+
+    class DummyMoeConfig:
+        pass
+
+    class DummyMoEScheme:
+        def __init__(self, layer_config) -> None:
+            self.layer_config = layer_config
+
+        def get_method(self, layer):
+            return expected_method
+
+    monkeypatch.setenv(_BACKEND_ENV, "w4a16")
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(
+        inc_wna16_moe,
+        "INCWNA16MoEScheme",
+        DummyMoEScheme,
+    )
+
+    layer = object.__new__(RoutedExperts)
+    layer.moe_config = DummyMoeConfig()
+
+    method = INCWna16Scheme().get_moe_method(
+        make_config(),
+        layer,
+        "model.layers.0.mlp",
+        make_layer_config(group_size=32),
+    )
+
+    assert method is expected_method
 
 
 def test_inc_resolve_scheme_selects_mxfp8() -> None:
@@ -816,7 +1565,7 @@ def test_inc_mxfp8_linear_scheme_delegates_to_kernel(monkeypatch) -> None:
     kernel = DummyKernel()
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_linear.init_mxfp8_linear_kernel",
-        lambda: kernel,
+        lambda weight_shape: kernel,
     )
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_linear.ModelWeightParameter",
@@ -855,7 +1604,7 @@ def test_inc_mxfp8_linear_scheme_delegates_to_kernel(monkeypatch) -> None:
 def test_inc_mxfp8_linear_scheme_requires_block_32_input(monkeypatch) -> None:
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp8_linear.init_mxfp8_linear_kernel",
-        lambda: object(),
+        lambda weight_shape: object(),
     )
     scheme = INCMxfp8LinearScheme()
 
@@ -892,6 +1641,82 @@ def test_inc_linear_method_delegates() -> None:
         "create_weights",
         "process_weights_after_loading",
         "apply_weights",
+    ]
+
+
+def test_inc_fp8_linear_scheme_delegates_to_fp8_linear_method(
+    monkeypatch,
+) -> None:
+    captured = {}
+
+    class DummyMethod:
+        def __init__(self, quant_config) -> None:
+            captured["quant_config"] = quant_config
+            captured["method"] = self
+            self.calls: list[tuple] = []
+
+        def create_weights(
+            self,
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        ) -> None:
+            self.calls.append(
+                (
+                    "create_weights",
+                    layer,
+                    input_size_per_partition,
+                    output_partition_sizes,
+                    input_size,
+                    output_size,
+                    params_dtype,
+                    extra_weight_attrs,
+                )
+            )
+
+        def process_weights_after_loading(self, layer) -> None:
+            self.calls.append(("process_weights_after_loading", layer))
+
+        def apply(self, layer, x, bias=None):
+            self.calls.append(("apply", layer, x, bias))
+            return "applied"
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.inc.schemes.inc_fp8_linear."
+        "Fp8LinearMethod",
+        DummyMethod,
+    )
+
+    scheme = INCFp8LinearScheme(
+        prefix="layers.0.mlp.down_proj",
+        weight_block_size=(128, 128),
+    )
+    layer = torch.nn.Module()
+
+    scheme.create_weights(
+        layer=layer,
+        input_size_per_partition=128,
+        output_partition_sizes=[64, 64],
+        input_size=128,
+        output_size=128,
+        params_dtype=torch.bfloat16,
+        weight_loader=lambda *args, **kwargs: None,
+    )
+    scheme.process_weights_after_loading(layer)
+    result = scheme.apply_weights(layer, torch.randn(1, 128), None)
+
+    assert captured["quant_config"].is_checkpoint_fp8_serialized is True
+    assert captured["quant_config"].activation_scheme == "dynamic"
+    assert captured["quant_config"].weight_block_size == [128, 128]
+    assert result == "applied"
+    assert [call[0] for call in captured["method"].calls] == [
+        "create_weights",
+        "process_weights_after_loading",
+        "apply",
     ]
 
 
@@ -1036,8 +1861,7 @@ def test_inc_ark_linear_method_xpu_int2_create_weights(monkeypatch) -> None:
     assert layer.scales.dtype == torch.bfloat16
     assert layer.qzeros.shape == (1, 4)
     assert layer.qzeros.dtype == torch.int32
-    assert layer.g_idx.shape == (64,)
-    assert layer.g_idx.dtype == torch.int32
+    assert not hasattr(layer, "g_idx")
     assert layer.in_features == 64
     assert layer.out_features == 64
     assert layer.params_dtype == torch.bfloat16
@@ -1126,7 +1950,7 @@ def test_wna16_linear_gptq_uses_auto_gptq_when_supported(monkeypatch) -> None:
 
     scheme = INCWNA16LinearScheme(make_layer_config())
 
-    assert isinstance(scheme.inner_method, DummyMethod)
+    assert isinstance(scheme.linear_method, DummyMethod)
     assert isinstance(captured["cfg"], AutoGPTQConfig)
     assert captured["cfg"].weight_bits == 4
     assert captured["cfg"].group_size == 128
@@ -1136,19 +1960,6 @@ def test_wna16_linear_gptq_uses_auto_gptq_when_supported(monkeypatch) -> None:
 def test_wna16_linear_gptq_unsupported_config_raises() -> None:
     with pytest.raises(NotImplementedError, match="Only 4-bit and 8-bit symmetric"):
         INCWNA16LinearScheme(make_layer_config(sym=False))
-
-
-def test_wna16_xpu_unsupported_config_still_raises(monkeypatch) -> None:
-    monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
-    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
-
-    with pytest.raises(NotImplementedError, match="unsupported config"):
-        INCWna16Scheme().get_linear_method(
-            make_config(weight_bits=2, sym=False),
-            object(),
-            "layer",
-            make_layer_config(bits=2, sym=False),
-        )
 
 
 def test_inc_get_quant_method_unquantized_linear_returns_unquantized() -> None:
@@ -1167,7 +1978,7 @@ def test_inc_get_quant_method_unquantized_moe_returns_unquantized(
     when extra_config has bits >= 16."""
     config = make_config(extra_config={"layer": {"bits": 16}})
     layer = object.__new__(RoutedExperts)
-    layer.moe_config = None  # UnquantizedFusedMoEMethod accepts moe_config
+    layer.moe_config = None
 
     class DummyUnquantizedFusedMoEMethod:
         def __init__(self, moe_config) -> None:
@@ -1293,7 +2104,7 @@ def test_resolve_gptq_moe_falls_back_to_moe_wna16(monkeypatch) -> None:
         quantized=True,
     )
 
-    _resolve_gptq_moe(DummyLayer(), layer_config)
+    inc_wna16_moe.INCWNA16MoEScheme(layer_config)._build_gptq_method(DummyLayer())
 
     assert captured["from_config"] == {
         "quant_method": "gptq",
@@ -1330,7 +2141,9 @@ def test_resolve_gptq_moe_uses_auto_gptq_when_supported(monkeypatch) -> None:
         DummyMethod,
     )
 
-    _resolve_gptq_moe(DummyLayer(), make_layer_config())
+    inc_wna16_moe.INCWNA16MoEScheme(make_layer_config())._build_gptq_method(
+        DummyLayer()
+    )
 
     assert isinstance(captured["cfg"], AutoGPTQConfig)
     assert captured["cfg"].weight_bits == 4
@@ -1376,7 +2189,7 @@ def test_resolve_awq_moe_uses_marlin_when_supported(monkeypatch) -> None:
         quantized=True,
     )
 
-    _resolve_awq_moe(DummyLayer(), layer_config)
+    inc_wna16_moe.INCWNA16MoEScheme(layer_config)._build_awq_method(DummyLayer())
 
     assert captured["cfg"].weight_bits == 4
     assert captured["cfg"].zero_point is True
@@ -1530,9 +2343,9 @@ E2E_MODELS = [
 
 
 def _has_xpu_ops() -> bool:
-    """True when ``vllm._xpu_ops`` is importable.
+    """True when `vllm._xpu_ops` is importable.
 
-    ``apply_weights`` imports it for the activation quantizer, and the stubs
+    `apply_weights` imports it for the activation quantizer, and the stubs
     below patch through it, so tests that exercise that path cannot even be set
     up on a build without vllm-xpu-kernels installed.
     """
@@ -1548,8 +2361,8 @@ def _has_xpu_ops() -> bool:
 def _has_w4a8_kernel() -> bool:
     """True when this build can actually run the w4a8 GEMM.
 
-    The op is registered as a side effect of importing ``vllm._xpu_ops``, so it
-    is not visible on ``torch.ops._xpu_C`` until that import happens.
+    The op is registered as a side effect of importing `vllm._xpu_ops`, so it
+    is not visible on `torch.ops._xpu_C` until that import happens.
     """
     return _has_xpu_ops() and hasattr(torch.ops._xpu_C, "int4_gemm_w4a8")
 
@@ -1592,7 +2405,7 @@ def _with_w4a8_kernel(monkeypatch) -> None:
 
 def _dispatch(layer_config=None):
     return INCWna16Scheme().get_linear_method(
-        object(), object(), "layer", layer_config or make_layer_config()
+        make_config(), object(), "layer", layer_config or make_layer_config()
     )
 
 
@@ -1849,7 +2662,7 @@ def test_keeps_fp16_scales(w4a8_layer) -> None:
     """The kernel reads scales as fp16 regardless of activation dtype.
 
     Passing bf16 scales does not raise — it silently returns wrong results — so
-    an fp16 copy must exist, while the bf16 ``scales`` survive for the
+    an fp16 copy must exist, while the bf16 `scales` survive for the
     small-batch w4a16 fallback.
     """
     method, layer = w4a8_layer
@@ -1943,7 +2756,7 @@ def test_calls_kernel_at_threshold(monkeypatch, w4a8_layer) -> None:
         w_scale,
         w_zp,
         group_size,
-        g_idx,
+        group_idx,
         bias,
     ) = captured["gemm_args"]
     assert quant_x.dtype is torch.int8
@@ -1955,7 +2768,7 @@ def test_calls_kernel_at_threshold(monkeypatch, w4a8_layer) -> None:
     assert qweight is layer.qweight
     assert w_zp is layer.qzeros
     assert group_size == 128
-    assert g_idx is None
+    assert group_idx is None
     assert bias is None
 
     # The kernel emits fp16; the result is cast back to the activation dtype.

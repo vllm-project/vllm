@@ -6,12 +6,17 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
-use tonic::{Request, Response, Status};
-use vllm_engine_core_client::EngineCoreClient;
+use tokio_util::sync::CancellationToken;
+use tonic::{Code, Request, Response, Status};
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
-use vllm_engine_core_client::protocol::utility::PauseMode as EnginePauseMode;
+use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
+use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
 
 use super::{ControlServer, pb};
+use crate::config::LoraModulePath;
+use crate::lora::{
+    LoadLoraError, LoadedLora, LoraDisabledError, LoraPathAccessError, UnloadLoraError,
+};
 use crate::state::AppState;
 
 pub(crate) type ControlGrpcService = ControlServer<ControlServiceImpl>;
@@ -20,6 +25,7 @@ pub(crate) type ControlGrpcService = ControlServer<ControlServiceImpl>;
 pub struct ControlServiceImpl {
     state: Arc<AppState>,
     rl_lock: Mutex<()>,
+    engine_shutdown: Option<CancellationToken>,
 }
 
 impl ControlServiceImpl {
@@ -27,7 +33,13 @@ impl ControlServiceImpl {
         Self {
             state,
             rl_lock: Mutex::new(()),
+            engine_shutdown: None,
         }
+    }
+
+    pub fn with_engine_shutdown(mut self, shutdown: Option<CancellationToken>) -> Self {
+        self.engine_shutdown = shutdown;
+        self
     }
 
     fn ready(&self) -> &EngineCoreReadyResponse {
@@ -46,6 +58,8 @@ impl ControlServiceImpl {
             data_parallel_size: self.client().data_parallel_size().min(u32::MAX as usize) as u32,
             data_parallel_rank: ready.data_parallel_rank,
             decode_context_parallel_size: ready.decode_context_parallel_size,
+            world_size: ready.world_size,
+            data_parallel_size_local: self.client().engine_count() as u32,
         }
     }
 
@@ -83,6 +97,14 @@ impl ControlServiceImpl {
         self.weight_transfer_backend().map(|_| ()).ok_or_else(|| {
             Status::failed_precondition(
                 "weight transfer is not configured; start vLLM with --weight-transfer-config",
+            )
+        })
+    }
+
+    fn require_profiler(&self) -> Result<(), Status> {
+        self.state.profiler.is_some().then_some(()).ok_or_else(|| {
+            Status::failed_precondition(
+                "the profiler is not configured; start vLLM with --profiler-config",
             )
         })
     }
@@ -133,8 +155,58 @@ fn weight_version(value: String) -> Result<String, Status> {
     Ok(value)
 }
 
+fn lora_to_proto(adapter: &LoadedLora) -> pb::LoraAdapter {
+    pb::LoraAdapter {
+        lora_id: adapter.lora_int_id.min(i64::MAX as u64) as i64,
+        lora_name: adapter.lora_name.clone(),
+        source_path: adapter.lora_path.clone(),
+    }
+}
+
+fn load_lora_status(error: LoadLoraError) -> Status {
+    let code = match &error {
+        LoadLoraError::Disabled(_) => Code::FailedPrecondition,
+        LoadLoraError::InvalidAdapter { .. } => Code::InvalidArgument,
+        LoadLoraError::PathAccess(LoraPathAccessError::NotFound { .. }) => Code::NotFound,
+        LoadLoraError::PathAccess(LoraPathAccessError::InvalidPath { .. }) => Code::InvalidArgument,
+        LoadLoraError::PathAccess(LoraPathAccessError::InvalidConfiguration { .. }) => {
+            Code::Internal
+        }
+        LoadLoraError::AlreadyLoaded { .. } | LoadLoraError::BaseModelName { .. } => {
+            Code::AlreadyExists
+        }
+        LoadLoraError::Engine { .. } | LoadLoraError::NotLoaded { .. } => Code::Internal,
+    };
+    Status::new(code, error.to_report_string())
+}
+
+fn unload_lora_status(error: UnloadLoraError) -> Status {
+    let code = match &error {
+        UnloadLoraError::Disabled(_) => Code::FailedPrecondition,
+        UnloadLoraError::NotFound { .. } => Code::NotFound,
+        UnloadLoraError::IntIdMismatch { .. } | UnloadLoraError::Engine { .. } => Code::Internal,
+    };
+    Status::new(code, error.to_report_string())
+}
+
+fn list_loras_status(error: LoraDisabledError) -> Status {
+    Status::failed_precondition(error.to_report_string())
+}
+
 #[tonic::async_trait]
 impl pb::control_server::Control for ControlServiceImpl {
+    async fn shutdown(
+        &self,
+        _request: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        let shutdown = self.engine_shutdown.as_ref().ok_or_else(|| {
+            Status::failed_precondition("this frontend does not manage the engine process")
+        })?;
+        tracing::info!("engine shutdown requested via gRPC");
+        shutdown.cancel();
+        Ok(Response::new(pb::ShutdownResponse {}))
+    }
+
     async fn get_server_info(
         &self,
         _request: Request<pb::GetServerInfoRequest>,
@@ -152,6 +224,9 @@ impl pb::control_server::Control for ControlServiceImpl {
             max_batched_tokens: ready.max_num_batched_tokens,
             max_loras: ready.max_loras,
             rl_capabilities: Some(self.rl_capabilities()),
+            proto_version: pb::VERSION.to_string(),
+            effective_attention_block_size: self.client().effective_attention_block_size(),
+            num_hash_lookahead_tokens: self.client().num_hash_lookahead_tokens(),
         }))
     }
 
@@ -164,8 +239,9 @@ impl pb::control_server::Control for ControlServiceImpl {
             model_id: self.state.chat.text().model_id().to_string(),
             served_model_name: self.state.primary_model_name().to_string(),
             served_model_aliases: served.iter().skip(1).cloned().collect(),
-            // GenerateRequest accepts both prompt representations.
-            supports_text_input: true,
+            // Without a tokenizer (`--skip-tokenizer-init`), text prompts,
+            // text output and stop strings are rejected.
+            supports_text_input: self.state.chat.text().has_tokenizer(),
             supports_token_ids_input: true,
             supports_lora: self.ready().supports_lora,
             supports_multimodal: self.state.chat.supports_multimodal(),
@@ -200,12 +276,67 @@ impl pb::control_server::Control for ControlServiceImpl {
         Ok(Response::new(pb::AbortResponse {}))
     }
 
+    async fn load_lora(
+        &self,
+        request: Request<pb::LoadLoraRequest>,
+    ) -> Result<Response<pb::LoadLoraResponse>, Status> {
+        let request = request.into_inner();
+        let module = LoraModulePath {
+            name: request.lora_name,
+            path: request.source_path,
+            base_model_name: None,
+            is_3d_lora_weight: false,
+        };
+        let adapter = self.state.load_lora(module, false).await.map_err(load_lora_status)?;
+        Ok(Response::new(pb::LoadLoraResponse {
+            adapter: Some(lora_to_proto(&adapter)),
+        }))
+    }
+
+    async fn unload_lora(
+        &self,
+        request: Request<pb::UnloadLoraRequest>,
+    ) -> Result<Response<pb::UnloadLoraResponse>, Status> {
+        let name = request.into_inner().lora_name;
+        if name.trim().is_empty() {
+            return Err(Status::invalid_argument("lora_name is required"));
+        }
+
+        let adapter = self
+            .state
+            .list_loras()
+            .await
+            .map_err(list_loras_status)?
+            .into_iter()
+            .find(|adapter| adapter.lora_name == name)
+            .ok_or_else(|| Status::not_found(format!("LoRA adapter `{name}` is not loaded")))?;
+        let adapter = self
+            .state
+            .unload_lora(&name, Some(adapter.lora_int_id))
+            .await
+            .map_err(unload_lora_status)?;
+        Ok(Response::new(pb::UnloadLoraResponse {
+            adapter: Some(lora_to_proto(&adapter)),
+        }))
+    }
+
+    async fn list_loras(
+        &self,
+        _request: Request<pb::ListLorasRequest>,
+    ) -> Result<Response<pb::ListLorasResponse>, Status> {
+        let mut adapters = self.state.list_loras().await.map_err(list_loras_status)?;
+        adapters.sort_by(|left, right| left.lora_name.cmp(&right.lora_name));
+        Ok(Response::new(pb::ListLorasResponse {
+            adapters: adapters.iter().map(lora_to_proto).collect(),
+        }))
+    }
+
     async fn get_kv_event_sources(
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
         let client = self.state.engine_core_client();
-        let sources = client.ready_responses().into_iter().filter_map(kv_event_source).collect();
+        let sources = client.ready_responses().into_iter().flat_map(kv_event_sources).collect();
         Ok(Response::new(pb::GetKvEventSourcesResponse { sources }))
     }
 
@@ -218,7 +349,7 @@ impl pb::control_server::Control for ControlServiceImpl {
         let clear_cache = request.clear_cache.unwrap_or(true);
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .pause_scheduler(mode, clear_cache)
+            .pause_generation(mode, clear_cache)
             .await
             .map_err(|error| utility_status("pause_generation", error))?;
         Ok(Response::new(pb::PauseGenerationResponse {}))
@@ -255,10 +386,14 @@ impl pb::control_server::Control for ControlServiceImpl {
         self.require_sleep_mode()?;
         let request = request.into_inner();
         let mode = pause_mode(request.mode)?;
-        let level = request.level.unwrap_or(1);
+        let level = match request.level {
+            Some(level) => SleepLevel::try_from(level).map_err(Status::invalid_argument)?,
+            None => SleepLevel::OffloadWeights,
+        };
+        let reset_connector = request.reset_connector.unwrap_or(true);
         let _guard = self.rl_lock.lock().await;
         self.client()
-            .sleep(level, mode)
+            .sleep(level, mode, reset_connector)
             .await
             .map_err(|error| utility_status("sleep", error))?;
         Ok(Response::new(pb::SleepResponse {}))
@@ -396,15 +531,74 @@ impl pb::control_server::Control for ControlServiceImpl {
             weight_version,
         }))
     }
-}
 
-pub(super) fn kv_event_source(response: &EngineCoreReadyResponse) -> Option<pb::KvEventSource> {
-    let config = response.kv_events_config.as_ref()?;
-    if !config.enable_kv_cache_events || config.publisher != "zmq" {
-        return None;
+    async fn reset_prefix_cache(
+        &self,
+        request: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        let request = request.into_inner();
+        let success = self
+            .client()
+            .reset_prefix_cache(request.reset_running_requests, request.reset_external)
+            .await
+            .map_err(|error| utility_status("reset_prefix_cache", error))?;
+        Ok(Response::new(pb::ResetPrefixCacheResponse { success }))
     }
 
-    Some(pb::KvEventSource {
+    async fn start_profile(
+        &self,
+        request: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        self.require_profiler()?;
+        let request = request.into_inner();
+        let profiler_kwargs = (!request.profiler_kwargs_json.is_empty())
+            .then(|| json_object(&request.profiler_kwargs_json, "profiler_kwargs_json"))
+            .transpose()?;
+        self.client()
+            .start_profile(
+                request.profile_prefix.as_deref(),
+                request.delay_iterations,
+                request.max_iterations,
+                profiler_kwargs.as_ref().and_then(JsonValue::as_object),
+            )
+            .await
+            .map_err(|error| match error {
+                EngineCoreClientError::ProfileAlreadyActive => Status::failed_precondition(
+                    "a profiling session is already active; call StopProfile before starting \
+                     another session",
+                ),
+                EngineCoreClientError::InvalidProfilePrefix => {
+                    Status::invalid_argument(error.to_string())
+                }
+                error => utility_status("start_profile", error),
+            })?;
+        Ok(Response::new(pb::StartProfileResponse {}))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        self.require_profiler()?;
+        self.client()
+            .stop_profile(None)
+            .await
+            .map_err(|error| utility_status("stop_profile", error))?;
+        Ok(Response::new(pb::StopProfileResponse {}))
+    }
+}
+
+/// The engine's ZMQ publisher, and the `KvEvents` stream of this server when
+/// the engine publishes to it.
+pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::KvEventSource> {
+    let Some(config) = response.kv_events_config.as_ref() else {
+        return Vec::new();
+    };
+    if !config.enable_kv_cache_events || config.publisher != "zmq" {
+        return Vec::new();
+    }
+
+    let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),
         endpoint: config.endpoint.clone(),
         topic: config.topic.clone(),
@@ -415,5 +609,31 @@ pub(super) fn kv_event_source(response: &EngineCoreReadyResponse) -> Option<pb::
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
-    })
+    }];
+    if config.frontend_endpoint.is_some() {
+        sources.push(pb::KvEventSource {
+            transport: "grpc".to_string(),
+            data_parallel_rank: Some(response.data_parallel_rank),
+            encoding: "protobuf".to_string(),
+            schema_version: 1,
+            ..Default::default()
+        });
+    }
+    sources
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::Code;
+
+    use super::load_lora_status;
+    use crate::lora::{LoadLoraError, LoraPathAccessError};
+
+    #[test]
+    fn load_lora_reports_missing_adapter_path_as_not_found() {
+        let status = load_lora_status(LoadLoraError::PathAccess(LoraPathAccessError::NotFound {
+            lora_path: "/not/an/adapter".to_string(),
+        }));
+        assert_eq!(status.code(), Code::NotFound);
+    }
 }

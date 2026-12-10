@@ -13,11 +13,11 @@ from typing import (
     TypeAlias,
     TypeGuard,
     TypeVar,
+    assert_never,
 )
 
 import numpy as np
 import torch
-from typing_extensions import assert_never
 
 from vllm.inputs import ModalityData, MultiModalDataDict, MultiModalUUIDDict
 from vllm.utils.collection_utils import is_list_of
@@ -36,6 +36,7 @@ from .inputs import (
     VideoItem,
 )
 from .media import MediaWithBytes
+from .video import DecodedFrames
 
 _T = TypeVar("_T")
 _I = TypeVar("_I")
@@ -57,8 +58,7 @@ else:
 
 
 class ModalityDataItems(ABC, Generic[_T, _I]):
-    """
-    Represents data items for a modality in
+    """Represents data items for a modality in
     [`MultiModalDataItems`][vllm.multimodal.parse.MultiModalDataItems].
     """
 
@@ -150,6 +150,7 @@ def validate_embedding_ndim(
         tensor: The tensor to validate.
         modality: The modality name for error messages (e.g., "image", "audio").
         index: Optional index for list items, included in error messages.
+
     """
     if tensor.ndim < 2 or tensor.ndim > 3:
         idx_str = f" [{index}]" if index is not None else ""
@@ -163,8 +164,7 @@ def validate_embedding_ndim(
 class EmbeddingItems(
     ModalityDataItems[torch.Tensor | list[torch.Tensor], torch.Tensor]
 ):
-    """
-    Base class for data items that are expressed as a batched embedding tensor,
+    """Base class for data items that are expressed as a batched embedding tensor,
     or a list of embedding tensors (one per item).
     """
 
@@ -250,8 +250,7 @@ class EmbeddingItems(
 class DictEmbeddingItems(
     ModalityDataItems[Mapping[str, torch.Tensor], Mapping[str, torch.Tensor]]
 ):
-    """
-    Base class for data items that are expressed as a dictionary of tensors.
+    """Base class for data items that are expressed as a dictionary of tensors.
 
     Usually, the dictionary keys correspond to the outputs of HF processor.
     """
@@ -267,18 +266,18 @@ class DictEmbeddingItems(
         ],
         optional_fields: Set[str] = frozenset(),
     ) -> None:
-        """
-        Args:
-            data: The dictionary of tensors for this modality.
-            modality: The modality these items belong to.
-            required_fields: Fields `data` must contain.
-            fields_factory: Builds the field config from the data.
-            optional_fields: Fields `data` may omit. Which fields these are is
-                the caller's decision -- see
-                `MultiModalDataParser.embedding_field_sets`, where a deployment
-                that receives embeddings through an EC connector makes the
-                embeddings optional. They still need a field config, since they
-                are used whenever they *are* supplied.
+        """Args:
+        data: The dictionary of tensors for this modality.
+        modality: The modality these items belong to.
+        required_fields: Fields `data` must contain.
+        fields_factory: Builds the field config from the data.
+        optional_fields: Fields `data` may omit. Which fields these are is
+            the caller's decision -- see
+            `MultiModalDataParser.embedding_field_sets`, where a deployment
+            that receives embeddings through an EC connector makes the
+            embeddings optional. They still need a field config, since they
+            are used whenever they *are* supplied.
+
         """
         from transformers.feature_extraction_utils import BatchFeature
 
@@ -470,14 +469,12 @@ _D = TypeVar("_D", bound=ModalityDataItems[Any, Any])
 
 
 class MultiModalDataItems(UserDict[str, ModalityDataItems[Any, Any]]):
-    """
-    A normalized [`MultiModalDataDict`][vllm.inputs.MultiModalDataDict]
+    """A normalized [`MultiModalDataDict`][vllm.inputs.MultiModalDataDict]
     such that each entry corresponds to a list.
     """
 
     def select(self, modalities: Set[str]):
-        """
-        Construct a new `MultiModalDataItems` instance containing only the
+        """Construct a new `MultiModalDataItems` instance containing only the
         selected modalities.
         """
         return MultiModalDataItems(
@@ -485,8 +482,7 @@ class MultiModalDataItems(UserDict[str, ModalityDataItems[Any, Any]]):
         )
 
     def get_count(self, modality: str, *, strict: bool = True) -> int:
-        """
-        Get the number of data items belonging to a modality.
+        """Get the number of data items belonging to a modality.
 
         If `strict=False`, return `0` instead of raising [`KeyError`][]
         even if the modality is not found.
@@ -512,8 +508,7 @@ class MultiModalDataItems(UserDict[str, ModalityDataItems[Any, Any]]):
         modality: str,
         typ: type[_D] | tuple[type[_D], ...],
     ) -> _D:
-        """
-        Get the data items belonging to a modality,
+        """Get the data items belonging to a modality,
         requiring that they belong to a certain type.
         """
         if modality not in self:
@@ -539,14 +534,98 @@ ModalityDataParser: TypeAlias = Callable[
 ]
 
 
-class MultiModalDataParser:
+def _convert_pil_frames(frames: HfVideoItem) -> HfVideoItem:
+    """Convert PIL video frames to RGB, as is done for PIL images."""
+    if not isinstance(frames, list):
+        return frames
+    return [
+        convert_image_mode(frame, "RGB") if isinstance(frame, PILImage.Image) else frame
+        for frame in frames
+    ]
+
+
+def _normalize_image_array(image: np.ndarray) -> np.ndarray:
+    """Convert an in-memory image array to RGB, matching the PIL path.
+
+    MediaIO composites transparency and converts non-RGB modes before the
+    data reaches the parser; arrays skip that path, so apply the same rule
+    here. RGB arrays are returned unchanged to keep the zero-copy path.
     """
-    Parses [`MultiModalDataDict`][vllm.inputs.MultiModalDataDict]
+    if image.dtype != np.uint8 or image.ndim not in (2, 3):
+        return image
+
+    mode = None
+    if image.ndim == 3:
+        channels = image.shape[2]
+        if channels == 3:
+            return image
+        if channels == 1:
+            image = image[..., 0]
+        elif channels == 2:
+            mode = "LA"
+        elif channels == 4:
+            mode = "RGBA"
+        else:
+            return image
+
+    try:
+        pil_image = PILImage.fromarray(np.ascontiguousarray(image), mode)
+        return np.asarray(convert_image_mode(pil_image, "RGB"))
+    except (TypeError, ValueError):
+        return image
+
+
+def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
+    """Convert a CPU uint8 image tensor to RGB, matching PIL and ndarray.
+
+    Device tensors are left alone: the parser does not move data between
+    devices, and converting them would require a D2H copy.
+    """
+    if image.device.type != "cpu" or image.dtype != torch.uint8:
+        return image
+    if image.ndim != 3 or image.shape[2] not in (1, 2, 4):
+        return image
+    return torch.from_numpy(_normalize_image_array(image.detach().numpy()))
+
+
+def _is_image_tensor(data: Any) -> bool:
+    """Whether a tensor holds image pixels rather than image embeddings.
+
+    A 3-D tensor is normally an embeddings batch. A CPU uint8 HWC tensor can
+    only be an image, so it is routed to the image path instead. Device
+    tensors keep the embeddings path because the parser does not copy data
+    between devices.
+    """
+    return (
+        isinstance(data, torch.Tensor)
+        and data.device.type == "cpu"
+        and data.dtype == torch.uint8
+        and data.ndim == 3
+        and data.shape[2] in (1, 2, 3, 4)
+    )
+
+
+def _normalize_image_item(item: Any) -> Any:
+    """Match MediaIO's RGB default for images that never went through it."""
+    if isinstance(item, PILImage.Image):
+        return convert_image_mode(normalize_image(item), "RGB")
+    if isinstance(item, torch.Tensor):
+        return _normalize_torch_image(item)
+    if isinstance(item, np.ndarray):
+        return _normalize_image_array(item)
+    return item
+
+
+class MultiModalDataParser:
+    """Parses [`MultiModalDataDict`][vllm.inputs.MultiModalDataDict]
     into [`MultiModalDataItems`][vllm.multimodal.parse.MultiModalDataItems].
 
     Args:
         target_sr (float, optional): Enables automatic resampling of audio
             items to the model's expected sampling rate.
+        audio_resample_method (str): Backend used for the resampling above.
+            Defaults to torchaudio; models with specific needs may override
+            (e.g. phi4mm uses scipy).
         target_channels (int, optional): Target number of audio channels.
             If provided, normalizes audio to this many channels (e.g., 1 for mono).
             If None, audio channels are passed through unchanged.
@@ -557,6 +636,7 @@ class MultiModalDataParser:
         allow_missing_mm_embeddings (bool): Whether pre-computed embedding
             tensors may be absent from the request on a disaggregated consumer.
             Derived by `BaseProcessingInfo.allow_missing_mm_embeddings`.
+
     """
 
     embedding_fields: Mapping[str, Mapping[str, EmbeddingFieldRole]] = {}
@@ -602,7 +682,9 @@ class MultiModalDataParser:
         *,
         target_sr: float | None = None,
         target_channels: int | None = None,
-        audio_resample_method: Literal["pyav", "scipy", "soxr"] = "pyav",
+        audio_resample_method: Literal["pyav", "scipy", "soxr", "torchaudio"] = (
+            "torchaudio"
+        ),
         video_needs_metadata: bool = False,
         expected_hidden_size: int | None = None,
         allow_missing_mm_embeddings: bool = False,
@@ -641,31 +723,70 @@ class MultiModalDataParser:
         if isinstance(audio, np.ndarray):
             return audio, None
         if isinstance(audio, torch.Tensor):
-            return audio.numpy(), None
+            return audio.detach().cpu().numpy(), None
 
         assert_never(audio)
 
     def _get_video_with_metadata(
         self,
         video: VideoItem,
-    ) -> tuple[np.ndarray | MediaWithBytes[np.ndarray], dict[str, Any] | None]:
+    ) -> tuple[DecodedFrames | MediaWithBytes[DecodedFrames], dict[str, Any] | None]:
         if isinstance(video, MediaWithBytes):
             new_video, metadata = self._get_video_with_metadata(video.media)
             return MediaWithBytes(new_video, video.original_bytes), metadata
         if isinstance(video, tuple):
-            return video
+            frames, metadata = video
+            return _convert_pil_frames(frames), metadata
         if isinstance(video, list):
-            return np.array(video), None
-        if isinstance(video, np.ndarray):
+            return np.array(_convert_pil_frames(video)), None
+        if isinstance(video, (np.ndarray, torch.Tensor)):
+            # Tensors pass through untouched: HF video processors accept them
+            # directly, and device tensors (e.g. NVDEC-decoded frames) must
+            # stay on-device to avoid a D2H round-trip.
             return video, None
-        if isinstance(video, torch.Tensor):
-            return video.numpy(), None
 
         assert_never(video)
 
+    def _parse_audio_embedding_data(
+        self, data: dict[str, torch.Tensor]
+    ) -> DictEmbeddingItems:
+        counts = data.get("audio_num_tokens")
+        if (
+            not isinstance(counts, torch.Tensor)
+            or counts.dtype not in (torch.int32, torch.int64)
+            or counts.ndim not in (1, 2)
+            or (counts.ndim == 2 and counts.shape[1] != 1)
+            or not torch.all(counts > 0)
+        ):
+            raise ValueError(
+                "audio_num_tokens must contain one positive integer per audio"
+            )
+
+        counts = counts.flatten()
+        if "audio_embeds" in data:
+            embeds = data["audio_embeds"]
+            if len(embeds) != len(counts) or any(
+                len(embedding) != count for embedding, count in zip(embeds, counts)
+            ):
+                raise ValueError("audio_num_tokens does not match audio_embeds")
+
+        required, optional = self.embedding_field_sets("audio")
+        return DictEmbeddingItems(
+            {**data, "audio_num_tokens": counts},
+            modality="audio",
+            required_fields=required,
+            optional_fields=optional,
+            fields_factory=lambda _: {
+                "audio_embeds": MultiModalFieldConfig.batched("audio"),
+                "audio_num_tokens": MultiModalFieldConfig.batched(
+                    "audio", keep_on_cpu=True
+                ),
+            },
+        )
+
     def _parse_audio_data(
         self,
-        data: ModalityData[AudioItem],
+        data: dict[str, torch.Tensor] | ModalityData[AudioItem],
     ) -> ModalityDataItems[Any, Any] | None:
         if data is None:
             return None
@@ -673,7 +794,12 @@ class MultiModalDataParser:
         if self.is_embeddings(data):
             return AudioEmbeddingItems(data, self.expected_hidden_size)
 
-        data_items: list[AudioItem]
+        if isinstance(data, dict) and "audio_num_tokens" in self.embedding_fields.get(
+            "audio", {}
+        ):
+            return self._parse_audio_embedding_data(data)
+
+        data_items: list[AudioItem | None]
         if (
             (is_list_of(data, float) and len(data) > 0)
             or (isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 1)
@@ -685,9 +811,16 @@ class MultiModalDataParser:
         else:
             data_items = data  # type: ignore[assignment]
 
-        new_audios = list[np.ndarray]()
+        new_audios = list[np.ndarray | None]()
         for data_item in data_items:
+            # Requests can omit audio samples when reusing a cached UUID.
+            if data_item is None:
+                new_audios.append(None)
+                continue
+
             audio, orig_sr = self._get_audio_with_sr(data_item)
+            if isinstance(audio, np.ndarray) and any(s < 0 for s in audio.strides):
+                audio = np.ascontiguousarray(audio)
             if orig_sr is None:
                 new_audio = audio
             else:
@@ -709,7 +842,7 @@ class MultiModalDataParser:
         if data is None:
             return None
 
-        if self.is_embeddings(data):
+        if self.is_embeddings(data) and not _is_image_tensor(data):
             return ImageEmbeddingItems(data, self.expected_hidden_size)
 
         if isinstance(data, (PILImage.Image, MediaWithBytes)) or (
@@ -721,9 +854,12 @@ class MultiModalDataParser:
         else:
             data_items = data
 
+        data_items = [_normalize_image_item(item) for item in data_items]
+
         data_items = [
-            convert_image_mode(normalize_image(item), "RGB")
-            if isinstance(item, PILImage.Image)
+            np.ascontiguousarray(item)
+            if isinstance(item, np.ndarray)
+            and any(stride < 0 for stride in item.strides)
             else item
             for item in data_items
         ]
@@ -741,8 +877,14 @@ class MultiModalDataParser:
             return VideoEmbeddingItems(data, self.expected_hidden_size)
 
         data_items: list[VideoItem]
-        if (is_list_of(data, PILImage.Image) and len(data) > 0) or (
-            isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 4
+        if (
+            (is_list_of(data, PILImage.Image) and len(data) > 0)
+            or (
+                is_list_of(data, (np.ndarray, torch.Tensor), check="all")
+                and len(data) > 0
+                and all(item.ndim == 3 for item in data)
+            )
+            or (isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 4)
         ):
             data_items = [data]
         elif isinstance(data, (np.ndarray, torch.Tensor)):
@@ -753,13 +895,22 @@ class MultiModalDataParser:
             data_items = data  # type: ignore[assignment]
 
         new_videos = list[
-            np.ndarray
-            | MediaWithBytes[np.ndarray]
-            | tuple[np.ndarray | MediaWithBytes[np.ndarray], dict[str, Any]]
+            DecodedFrames
+            | MediaWithBytes[DecodedFrames]
+            | tuple[DecodedFrames | MediaWithBytes[DecodedFrames], dict[str, Any]]
+            | None
         ]()
         metadata_lst: list[dict[str, Any] | None] = []
         for data_item in data_items:
+            # Allow None video items, valid requests can contain empty URLs
+            # if they use multi-modal uuids.
+            if data_item is None:
+                new_videos.append(None)
+                metadata_lst.append(None)
+                continue
             video, metadata = self._get_video_with_metadata(data_item)
+            if isinstance(video, np.ndarray) and any(s < 0 for s in video.strides):
+                video = np.ascontiguousarray(video)
             if self.video_needs_metadata:
                 if metadata is None:
                     raise ValueError(

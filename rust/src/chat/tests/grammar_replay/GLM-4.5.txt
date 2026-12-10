@@ -1,0 +1,10 @@
+# none_schema, auto_schema_content (from_token_zero)
+sequence
+  optional
+    sequence
+      `\n`
+      token `<think>`
+      tokens excluding [`</think>`]
+      token `</think>`
+      `\n`
+  json({ answer: string })
