@@ -1192,21 +1192,35 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         )
 
     def _get_max_video_frames(self, max_tokens: int, start_num_frames: int = 1) -> int:
-        return self._get_max_video_frames_for_size(
-            self.get_image_size_with_most_features(), max_tokens, start_num_frames
-        )
+        image_processor = self.get_image_processor()
+        target_width, target_height = self.get_image_size_with_most_features()
+
+        num_frames = start_num_frames
+
+        while True:
+            next_num_frames = num_frames + 1
+            next_max_tokens = self.get_num_video_tokens(
+                image_width=target_width,
+                image_height=target_height,
+                num_frames=next_num_frames,
+                image_processor=image_processor,
+                mm_kwargs={},
+            )
+
+            if next_max_tokens > max_tokens:
+                break
+
+            num_frames = next_num_frames
+
+        return num_frames
 
     def _get_max_video_frames_for_size(
-        self,
-        size: ImageSize,
-        max_tokens: int,
-        start_num_frames: int = 1,
-        do_resize: bool = True,
+        self, size: ImageSize, max_tokens: int, do_resize: bool = True
     ) -> int:
         image_processor = self.get_image_processor()
         target_width, target_height = size
 
-        num_frames = start_num_frames
+        num_frames = 1
 
         while True:
             next_num_frames = num_frames + 1

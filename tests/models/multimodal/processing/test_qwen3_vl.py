@@ -203,7 +203,7 @@ def test_processor_flat_video_pixel_aliases_match_scoped_size(model_id: str) -> 
 
 
 @pytest.mark.parametrize(
-    ("longest_edge", "num_frames"), [(65536 * 32 * 32, 4), (768 * 32 * 32, 88)]
+    ("longest_edge", "num_frames"), [(65536 * 32 * 32, 4), (768 * 32 * 32, 2048)]
 )
 def test_scoped_video_size_keeps_encoder_graph_frame_count(
     longest_edge: int, num_frames: int
