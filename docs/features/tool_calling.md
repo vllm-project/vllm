@@ -419,24 +419,30 @@ Supported models:
 
 Flags: `--tool-call-parser deepseek_v31 --chat-template {see_above}`
 
-### DeepSeek-V3.2, V4 and V4.1 Models (`deepseek_v32`, `deepseek_v4`, `deepseek_v41`)
-
-These models use their own chat encoding instead of a Jinja template, so pass the `--tokenizer-mode` that matches the tool parser.
+### DeepSeek-V3.2 Models (`deepseek_v32`)
 
 Supported models:
 
 * `deepseek-ai/DeepSeek-V3.2`
 
-Flags: `--tokenizer-mode deepseek_v32 --enable-auto-tool-choice --tool-call-parser deepseek_v32 --reasoning-parser deepseek_v3`
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v32 --reasoning-parser deepseek_v3`
+
+### DeepSeek-V4 Models (`deepseek_v4`)
+
+Supported models:
 
 * `deepseek-ai/DeepSeek-V4-Flash`
 * `deepseek-ai/DeepSeek-V4-Pro`
 
-Flags: `--tokenizer-mode deepseek_v4 --enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
+
+### DeepSeek-V4.1 Models (`deepseek_v41`)
+
+Supported models:
 
 * `deepseek-ai/DeepSeek-V4.1-Flash`
 
-Flags: `--tokenizer-mode deepseek_v41 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41`
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41`
 
 ### OpenAI OSS Models (`openai`)
 
@@ -516,7 +522,7 @@ Supported models:
 
 Flags: `--tool-call-parser glm45`
 
-### GLM-4.7 Models (`glm47`)
+### GLM-4.7 and GLM-5 Models (`glm47`)
 
 Supported models:
 
