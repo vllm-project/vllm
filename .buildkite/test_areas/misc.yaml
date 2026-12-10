@@ -75,6 +75,7 @@ steps:
   timeout_in_minutes: 45
   source_file_dependencies: &v1-core-kv-metrics-deps
     - vllm/config/
+    - vllm/env_override.py
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
@@ -752,7 +753,6 @@ steps:
 #   - tests/test_embedded_commit.py
 #   - tests/test_envs.py
 #   - tests/test_force_first_config.py
-#   - tests/test_fxgraphcache_pickle_patch.py
 #   - tests/test_logprobs.py
 #   - tests/test_outputs.py
 #   - tests/test_pcp_dp.py
@@ -800,7 +800,6 @@ steps:
 #   - pytest -v -s test_embedded_commit.py
 #   - pytest -v -s test_envs.py
 #   - pytest -v -s test_force_first_config.py
-#   - pytest -v -s test_fxgraphcache_pickle_patch.py
 #   - pytest -v -s test_logprobs.py
 #   - pytest -v -s test_outputs.py
 #   - pytest -v -s test_pcp_dp.py
@@ -873,7 +872,6 @@ steps:
   - tests/test_embedded_commit.py
   - tests/test_envs.py
   - tests/test_force_first_config.py
-  - tests/test_fxgraphcache_pickle_patch.py
   - tests/test_logprobs.py
   - tests/test_outputs.py
   - tests/test_pcp_dp.py
@@ -973,6 +971,7 @@ steps:
   - vllm/model_executor/layers
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/determinism
+  - vllm/v1/worker/gpu/sample
   - tests/v1/determinism/
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
@@ -995,6 +994,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1021,6 +1021,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -1045,6 +1046,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1073,6 +1075,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
