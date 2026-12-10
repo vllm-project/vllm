@@ -19,11 +19,13 @@ Each test:
   3. Asserts that render_for_completion produces identical token sequences.
 """
 
+import pytest
 from openai.types.responses import ResponseFunctionToolCall
-from openai_harmony import Message, Role
+from openai_harmony import DeveloperContent, Message, Role, ToolDescription
 
 from tests.entrypoints.openai.utils import verify_harmony_messages
 from vllm.entrypoints.openai.parser.harmony_utils import (
+    HarmonyPromptBudget,
     get_encoding,
     get_system_message,
     parse_chat_input_to_harmony_message,
@@ -33,6 +35,30 @@ from vllm.entrypoints.openai.responses.harmony import (
     response_input_to_harmony,
     response_previous_input_to_harmony,
 )
+from vllm.exceptions import VLLMValidationError
+
+
+def test_harmony_render_budget_is_shared_across_conversations():
+    message = Message.from_role_and_content(Role.USER, "A short user message.")
+    expected = render_for_completion([message])
+    budget = HarmonyPromptBudget(max_input_tokens=1)
+
+    assert render_for_completion([message], budget=budget) == expected
+    with pytest.raises(VLLMValidationError, match="pre-tokenization size limit"):
+        render_for_completion([message], budget=budget)
+
+
+def test_harmony_render_budget_counts_nested_tool_schema():
+    tool = ToolDescription.new(
+        "lookup",
+        "Look up a phrase.",
+        {"properties": {"phrase": {"description": "A searchable phrase. " * 16}}},
+    )
+    content = DeveloperContent.new().with_function_tools([tool])
+    message = Message.from_role_and_content(Role.DEVELOPER, content)
+
+    with pytest.raises(VLLMValidationError, match="pre-tokenization size limit"):
+        render_for_completion([message], budget=HarmonyPromptBudget(3))
 
 
 def test_render_uses_legacy_tool_call_header():
