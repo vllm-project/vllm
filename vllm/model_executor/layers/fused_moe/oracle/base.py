@@ -348,9 +348,15 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             kernel_cls.executed_activation_key(self.weight_key, self.activation_key)
             for kernel_cls in kernel_classes
         }
-        # TODO: derive this from the class that is actually selected. A backend
-        # may map to several expert classes (fused/unfused, monolithic/modular
-        # variants), and this assumes they all run the same activation.
+        # TODO: `FusedMoEExperts.executed_activation_key` is optional and its
+        # default echoes the requested key, so this only tells weight-only
+        # classes (which return None) apart; whether a class runs the key at all
+        # is left to `_supports_quant_scheme` in `try_backend`. It is also
+        # per backend, while a backend may map to several classes (fused/unfused,
+        # monolithic/modular): mixing a weight-only class with a quantizing one
+        # raises below. No in-tree backend does today. Once every experts class
+        # declares the activation it runs, evaluate it per probed class in
+        # `try_backend` and drop this check.
         if len(executed) != 1:
             raise ValueError(
                 f"{self.name} backend '{backend.value}' maps to kernel classes "

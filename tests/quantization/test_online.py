@@ -3218,6 +3218,79 @@ def test_online_ptpc_activation_override(default_vllm_config) -> None:
         OnlineQuantizationConfig(args).resolve_quant_method_cls(_TestLinear, "linear")
 
 
+@pytest.mark.parametrize("targets", [False, True], ids=["moe", "targets"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit"])
+@pytest.mark.parametrize(
+    ("weight_key", "activation_key", "method_cls"),
+    [
+        (kFp8StaticTensorSym, kFp8DynamicTensorSym, Fp8PerTensorOnlineMoEMethod),
+        (kFp8Static128BlockSym, kFp8Dynamic128Sym, Fp8PerBlockOnlineMoEMethod),
+        (kMxfp8Static, kMxfp8Dynamic, Mxfp8OnlineMoEMethod),
+    ],
+)
+def test_online_moe_activation_request_is_never_traded(
+    default_vllm_config,
+    monkeypatch,
+    targets,
+    explicit,
+    weight_key,
+    activation_key,
+    method_cls,
+) -> None:
+    """An online MoE layer's explicit activation is a user request whether it
+    comes from `quantization_config.moe` or from a `targets` entry: no backend may
+    run it with BF16 activations. A method's default key may still fall back."""
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+        MarlinExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp8 as mxfp8_oracle
+
+    # Only weight-only Marlin, which runs BF16 activations, is available. The
+    # FP8 oracle drops the vLLM CUTLASS backends itself.
+    monkeypatch.setattr(
+        fp8_oracle,
+        "_get_priority_backends",
+        lambda *_: [
+            Fp8MoeBackend.VLLM_CUTLASS,
+            Fp8MoeBackend.BATCHED_VLLM_CUTLASS,
+            Fp8MoeBackend.MARLIN,
+        ],
+    )
+    monkeypatch.setattr(mxfp8_oracle, "_SUPPORTED_BACKENDS", (Fp8MoeBackend.MARLIN,))
+    for module in (fp8_oracle, mxfp8_oracle):
+        monkeypatch.setattr(
+            module, "backend_to_kernel_cls", lambda backend: [MarlinExperts]
+        )
+    monkeypatch.setattr(
+        MarlinExperts, "is_supported_config", staticmethod(lambda *_: (True, None))
+    )
+
+    prefix = "model.layers.0.mlp.experts"
+    spec = (
+        QuantSpec(weight=weight_key, activation=activation_key)
+        if explicit
+        else QuantSpec(weight=weight_key)
+    )
+    args = (
+        QuantizationConfigArgs(targets={prefix: spec})
+        if targets
+        else QuantizationConfigArgs(moe=spec)
+    )
+    config = OnlineQuantizationConfig(args)
+
+    if explicit:
+        with pytest.raises(
+            (NotImplementedError, ValueError),
+            match="cannot honour the requested|No MXFP8 MoE backends available",
+        ):
+            config.get_quant_method(_TestRoutedExperts(), prefix)
+        return
+    method = config.get_quant_method(_TestRoutedExperts(), prefix)
+    assert isinstance(method, method_cls)
+    assert method.fp8_backend is Fp8MoeBackend.MARLIN
+
+
 def test_online_quantization_targets_reject_unsupported_layer() -> None:
     """A targets match on a non-linear, non-MoE layer is rejected."""
     config = OnlineQuantizationConfig(

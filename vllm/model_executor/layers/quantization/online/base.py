@@ -556,14 +556,13 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 # (its method default, or `quantization_config.moe.activation`),
                 # which the MoE oracle uses to select a backend.
                 kwargs["activation_quant_key"] = quant_spec.activation
-                if quant_method_cls is Mxfp4OnlineMoEMethod:
-                    # The normalized spec also marks an inferred default explicit.
-                    # The MXFP4 method also reads the user override while it
-                    # converts weights, so expose this layer's `targets` spec.
-                    override = self.get_activation_override(type(layer), prefix)
-                    with layer_target_spec_scope(override):
-                        return quant_method_cls(moe=layer.moe_config, **kwargs)
-                return quant_method_cls(moe=layer.moe_config, **kwargs)
+                # The oracle tells a user request, which it must honour, from a
+                # default it may fall back from, by reading the override. Expose
+                # this layer's `targets` spec to it: the normalized `quant_spec`
+                # marks an inferred default explicit too.
+                override = self.get_activation_override(type(layer), prefix)
+                with layer_target_spec_scope(override):
+                    return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
             if quant_method_cls.accepts_activation_override:

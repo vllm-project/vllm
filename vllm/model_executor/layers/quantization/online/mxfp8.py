@@ -130,7 +130,7 @@ class Mxfp8OnlineMoEMethod(OnlineMoEMethodBase):
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: QuantKey | None = kMxfp8Dynamic,
+        activation_quant_key: QuantKey | None = activation_quant_key,
     ):
         super().__init__(moe, activation_quant_key)
         self.weight_block_size: list[int] = [1, MXFP8_BLOCK_SIZE]

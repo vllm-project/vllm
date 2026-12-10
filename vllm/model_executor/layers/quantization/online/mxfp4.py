@@ -163,7 +163,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: "QuantKey | None" = kMxfp4Dynamic,
+        activation_quant_key: "QuantKey | None" = activation_quant_key,
     ):
         super().__init__(moe, activation_quant_key)
         # The activation the self-quantizing backends (Humming, emulation) run

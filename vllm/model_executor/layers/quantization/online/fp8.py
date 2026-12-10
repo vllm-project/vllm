@@ -716,9 +716,7 @@ class Fp8PerTensorOnlineMoEMethod(_Fp8OnlineMoEBase):
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: "QuantKey | None" = (
-            kFp8DynamicTokenSym if envs.VLLM_BATCH_INVARIANT else kFp8DynamicTensorSym
-        ),
+        activation_quant_key: "QuantKey | None" = activation_quant_key,
     ):
         super().__init__(
             weight_block_size=None,
@@ -783,7 +781,7 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: "QuantKey | None" = kFp8Dynamic128Sym,
+        activation_quant_key: "QuantKey | None" = activation_quant_key,
     ):
         super().__init__(
             weight_block_size=[128, 128],
@@ -896,7 +894,7 @@ class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: "QuantKey | None" = kFp8DynamicTokenSym,
+        activation_quant_key: "QuantKey | None" = activation_quant_key,
     ):
         from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 

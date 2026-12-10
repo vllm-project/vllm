@@ -187,14 +187,14 @@ class Int4PerGroup32OnlineMoEMethod(OnlineMoEMethodBase):
     on the WNA16 MoE oracle."""
 
     weight_format = WNA16WeightFormat(num_bits=4, group_size=32)
-    activation_quant_key = None
+    activation_quant_key: QuantKey | None = None
     experts_cls: "type[mk.FusedMoEExperts]"
 
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: QuantKey | None = None,
+        activation_quant_key: QuantKey | None = activation_quant_key,
     ):
         # The CUDA WNA16 backends have not been validated with this method yet.
         if not current_platform.is_rocm():

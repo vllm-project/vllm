@@ -229,13 +229,13 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     Blackwell or with Triton emulation on ROCm.
     """
 
-    activation_quant_key = kNvfp4DynamicToken
+    activation_quant_key: QuantKey | None = kNvfp4DynamicToken
 
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: QuantKey | None = kNvfp4DynamicToken,
+        activation_quant_key: QuantKey | None = activation_quant_key,
     ):
         if not (
             current_platform.is_device_capability_family(100)

@@ -54,7 +54,7 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
         self,
         *,
         moe: FusedMoEConfig,
-        activation_quant_key: QuantKey | None = kInt8DynamicTokenSym,
+        activation_quant_key: QuantKey | None = activation_quant_key,
     ):
         super().__init__(moe, activation_quant_key)
         self.int8_backend, self.experts_cls = select_int8_moe_backend(
