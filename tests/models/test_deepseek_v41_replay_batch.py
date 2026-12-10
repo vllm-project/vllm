@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The decoder-side SWA bounded replay batch DeepseekV41ModelState prepares."""
+"""The decoder-side SWA bounded replay batch DeepseekV41StepState prepares."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -20,11 +20,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41StepState
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 pytestmark = pytest.mark.skipif(
@@ -56,13 +55,22 @@ PREFILLING = [False, True, True]
 REPLAY_ROWS = [0, *range(301 - WINDOW, 301), *range(301, 401)]
 
 
+def _step_state(cfg, model, prepare_attn) -> DeepseekV41StepState:
+    """A step state on 16 requests and 1024 tokens whose kind's attention
+    builds are `prepare_attn`; the kind's other hooks do nothing."""
+    model.device, model.max_num_reqs, model.max_num_tokens = DEVICE, 16, 1024
+
+    def default(name, *args, **kwargs):
+        return prepare_attn(*args, **kwargs) if name == "prepare_attn" else None
+
+    return DeepseekV41StepState(model, cfg, default)
+
+
 @pytest.fixture
 def state(monkeypatch, request):
-    """A DeepseekV41ModelState whose attention builds are recorded, not run."""
+    """A DeepseekV41StepState whose attention builds are recorded, not run."""
     cfg = MagicMock()
     cfg.model_config.enable_prompt_embeds = False
-    cfg.model_config.uses_mrope = False
-    cfg.model_config.is_multimodal_model = False
     cfg.model_config.supports_multimodal_inputs = False
     cfg.scheduler_config.max_num_seqs = 16
     cfg.scheduler_config.max_num_batched_tokens = 1024
@@ -79,7 +87,7 @@ def state(monkeypatch, request):
     model = SimpleNamespace(token_lookback_depth=0, decoder_replay_layers=layers)
     builds: list = []
 
-    def prepare_attn(self, input_batch, cg_mode, block_tables, slot_mappings, *a, **kw):
+    def prepare_attn(input_batch, cg_mode, block_tables, slot_mappings, *a, **kw):
         build = SimpleNamespace(
             batch=input_batch,
             cg_mode=cg_mode,
@@ -90,8 +98,7 @@ def state(monkeypatch, request):
         builds.append(build)
         return {"swa": build.attn_metadata, "swa_first": build.attn_metadata}
 
-    monkeypatch.setattr(DefaultModelState, "prepare_attn", prepare_attn)
-    state = DeepseekV41ModelState(cfg, model, None, DEVICE)
+    state = _step_state(cfg, model, prepare_attn)
     state.builds = builds  # type: ignore[attr-defined]
     return state
 
@@ -528,8 +535,6 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
 
     cfg = MagicMock()
     cfg.model_config.enable_prompt_embeds = False
-    cfg.model_config.uses_mrope = False
-    cfg.model_config.is_multimodal_model = False
     cfg.scheduler_config.max_num_seqs = 16
     cfg.scheduler_config.max_num_batched_tokens = 1024
     cfg.parallel_config.data_parallel_size = 1
@@ -558,11 +563,10 @@ def test_zero_prefix_window_warms_gather_and_skips_pad(monkeypatch):
         ]
     )
 
-    def prepare_attn(self, input_batch, cg_mode, block_tables, slot_mappings, *a, **kw):
+    def prepare_attn(input_batch, cg_mode, block_tables, slot_mappings, *a, **kw):
         return {"swa": kw["model_specific_attn_metadata"]}
 
-    monkeypatch.setattr(DefaultModelState, "prepare_attn", prepare_attn)
-    state = DeepseekV41ModelState(cfg, model, None, DEVICE)
+    state = _step_state(cfg, model, prepare_attn)
     state._replay_start_np[0] = 16
     batch = _input_batch([8], [24], [True])
     state.prepare_attn(

@@ -456,36 +456,30 @@ def test_speculator_capture_preserves_decode_query_bounds(
 
 @pytest.mark.parametrize(
     (
-        "supports_mm",
-        "enable_prompt_embeds",
+        "uses_inputs_embeds",
         "state_embeds",
-        "self_supplies_embeds",
         "raw_tokens",
         "is_first_pp_rank",
         "expects_input_ids",
         "expects_inputs_embeds",
-        "expects_dummy_embeds_calls",
     ),
     [
-        (True, False, True, False, False, True, False, True, 1),
-        (False, True, True, False, False, True, False, True, 1),
-        (True, False, True, False, True, True, True, True, 1),
-        (True, False, False, True, False, True, True, True, 1),
-        (False, False, False, True, False, True, True, True, 0),
-        (True, False, True, False, False, False, False, False, 0),
+        (True, True, False, True, False, True),
+        (True, True, True, True, True, True),
+        # A model's own inputs_embeds leave input_ids in place.
+        (False, True, False, True, True, True),
+        (False, False, False, True, True, False),
+        (True, True, False, False, False, False),
     ],
 )
 def test_capture_inputs_match_execute_model(
     monkeypatch,
-    supports_mm,
-    enable_prompt_embeds,
+    uses_inputs_embeds,
     state_embeds,
-    self_supplies_embeds,
     raw_tokens,
     is_first_pp_rank,
     expects_input_ids,
     expects_inputs_embeds,
-    expects_dummy_embeds_calls,
 ):
     """Capture must match execute_model's input_ids / inputs_embeds selection."""
     num_tokens = 4
@@ -516,18 +510,12 @@ def test_capture_inputs_match_execute_model(
 
     class _RecordingModelState:
         def __init__(self):
-            self.dummy_embeds_calls = 0
-
-        def dummy_inputs_embeds(self, n: int) -> torch.Tensor | None:
-            self.dummy_embeds_calls += 1
-            return embeds[:n] if state_embeds else None
+            self.uses_inputs_embeds = uses_inputs_embeds
 
         def prepare_dummy_inputs(
             self, num_reqs: int, n: int
         ) -> dict[str, torch.Tensor]:
-            if self_supplies_embeds:
-                return {"inputs_embeds": embeds[:n]}
-            return {}
+            return {"inputs_embeds": embeds[:n]} if state_embeds else {}
 
         def full_graph_returns_outputs(self) -> bool:
             return False
@@ -543,8 +531,6 @@ def test_capture_inputs_match_execute_model(
             return torch.zeros(num_tokens, 8)
 
     vllm_config = _create_vllm_config()
-    vllm_config.model_config.supports_multimodal_inputs = supports_mm
-    vllm_config.model_config.enable_prompt_embeds = enable_prompt_embeds
     intermediate = (
         None
         if is_first_pp_rank
@@ -568,7 +554,6 @@ def test_capture_inputs_match_execute_model(
     assert len(calls) == 1
     assert (calls[0]["input_ids"] is not None) == expects_input_ids
     assert (calls[0]["inputs_embeds"] is not None) == expects_inputs_embeds
-    assert model_state.dummy_embeds_calls == expects_dummy_embeds_calls
     assert list(calls[0].keys())[:4] == [
         "input_ids",
         "positions",

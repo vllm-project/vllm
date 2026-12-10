@@ -95,6 +95,10 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferSM120Attention,
 )
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
+from vllm.models.deepseek_v41.nvidia.model_state import (
+    DeepseekV41StepHooks,
+    DeepseekV41StepState,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -1872,7 +1876,7 @@ def _make_deepseek_v4_weights_mapper(
 
 
 class DeepseekV41LLMForCausalLM(
-    nn.Module,
+    DeepseekV41StepHooks,
     SupportsPP,
     SupportsEagle3,
     SupportsLoRA,
@@ -1898,8 +1902,9 @@ class DeepseekV41LLMForCausalLM(
 
         config = vllm_config.model_config.hf_config
         self.config = config
+        self.vllm_config = vllm_config
         # decode_backend=latency_specialized: a decode executor over self.model, built
-        # by the model state once the weights are loaded.
+        # in warmup().
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
         # SM80 records the metadata builds of FULL decode steps.
@@ -1989,22 +1994,20 @@ class DeepseekV41LLMForCausalLM(
         )
         return self.specialized_decode
 
-    def get_model_state_cls(self):
+    def step_state_cls(self) -> type[DeepseekV41StepState]:
         if self.specialized_decode_config is not None:
             from .specialized_decode.runtime.model_state import (
-                DeepseekV41SpecializedDecodeModelState,
+                DeepseekV41SpecializedDecodeStepState,
             )
 
-            return DeepseekV41SpecializedDecodeModelState
+            return DeepseekV41SpecializedDecodeStepState
         if self.records_decode_metadata:
             from .specialized_decode.runtime.model_state import (
-                DeepseekV41MetadataGraphModelState,
+                DeepseekV41MetadataGraphStepState,
             )
 
-            return DeepseekV41MetadataGraphModelState
-        from .model_state import DeepseekV41ModelState
-
-        return DeepseekV41ModelState
+            return DeepseekV41MetadataGraphStepState
+        return DeepseekV41StepState
 
     @property
     def token_lookback_depth(self) -> int:

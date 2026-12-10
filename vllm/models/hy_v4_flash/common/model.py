@@ -19,6 +19,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     is_pp_missing_parameter,
 )
+from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41StepHooks
 from vllm.models.hy_v4.weight_utils import HYV4_WEIGHTS_MAPPER
 
 from .engram import FlashEngram, FlashNgramHashState, loads_dummy_weights
@@ -250,8 +251,9 @@ class HYV4FlashModelMixin(nn.Module):
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
 
 
-class HYV4FlashForCausalLMMixin(nn.Module):
-    """Audited weight loading and V2 model state for `HYV4FlashForCausalLM`.
+class HYV4FlashForCausalLMMixin(DeepseekV41StepHooks):
+    """Audited weight loading and DeepSeek-V4.1 step hooks for
+    `HYV4FlashForCausalLM`.
 
     Listed before the vendor `HYV4ForCausalLM` base.
     """
@@ -261,17 +263,12 @@ class HYV4FlashForCausalLMMixin(nn.Module):
     hf_to_vllm_mapper: WeightsMapper
 
     def init_weight_loading(self, vllm_config: VllmConfig) -> None:
+        self.vllm_config = vllm_config
         self.token_lookback_depth = self.model.token_lookback_depth
         self._weight_loading_depth = 0
         self._seen_weights: set[str] = set()
         self._loaded_weights: set[str] = set()
         self._load_config = vllm_config.load_config
-
-    @staticmethod
-    def get_model_state_cls():
-        from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
-
-        return DeepseekV41ModelState
 
     def forward(
         self,

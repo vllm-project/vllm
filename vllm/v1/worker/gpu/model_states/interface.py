@@ -69,6 +69,18 @@ class ModelState(ABC):
         self.dtype = self.model_config.dtype
 
         self.supports_mm_inputs = encoder_cache is not None
+        # Only the first PP stage takes input embeddings.
+        from vllm.distributed.parallel_state import (
+            get_pp_group,
+            model_parallel_is_initialized,
+        )
+
+        first_stage = (
+            not model_parallel_is_initialized() or get_pp_group().is_first_rank
+        )
+        self.uses_inputs_embeds = first_stage and (
+            self.supports_mm_inputs or self.model_config.enable_prompt_embeds
+        )
         if encoder_cache is not None:
             enable_encoder_cuda_graph = (
                 not self.model_config.enforce_eager
@@ -124,6 +136,14 @@ class ModelState(ABC):
         if supports_realtime(self.model):
             supported_tasks.append("realtime")
         return tuple(supported_tasks)
+
+    def warmup(self) -> None:
+        """JIT compile and autotune, once, before memory profiling."""
+        return None
+
+    def warmup_kernels(self, run: Any) -> None:
+        """Warmups needing the bound KV cache or engine steps, before capture."""
+        return None
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
@@ -186,26 +206,6 @@ class ModelState(ABC):
     ) -> None:
         return None
 
-    @abstractmethod
-    def prepare_inputs_embeds(
-        self,
-        scheduled_encoder_inputs: dict[str, list[int]],
-        input_batch: InputBatch,
-        req_states: RequestState,
-    ) -> torch.Tensor | None:
-        """Prepare the `inputs_embeds` tensor for the current forward pass."""
-        raise NotImplementedError
-
-    def dummy_inputs_embeds(
-        self, num_tokens: int, input_ids: torch.Tensor | None = None
-    ) -> torch.Tensor | None:
-        """Pre-allocated inputs_embeds buffer for dummy runs.
-
-        Holds the embeddings of `input_ids` when given; otherwise the contents
-        are unused.
-        """
-        return None
-
     def execute_mm_encoder(
         self, scheduled_encoder_inputs: dict[str, list[int]]
     ) -> None:
@@ -245,12 +245,19 @@ class ModelState(ABC):
 
     @abstractmethod
     def prepare_inputs(
-        self, input_batch: InputBatch, req_states: RequestState
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
     ) -> dict[str, Any]:
+        """Extra forward kwargs, including `inputs_embeds` when the model takes
+        them; `scheduled_encoder_inputs` is None on dummy steps."""
         raise NotImplementedError
 
     @abstractmethod
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        """Forward kwargs for graph capture, including `inputs_embeds` when the
+        model takes them."""
         raise NotImplementedError
 
     @abstractmethod
@@ -293,13 +300,11 @@ class ModelState(ABC):
 
         Called after model loading with the already-constructed base
         `Sampler`.  Return `None` to keep the defaults, or
-        `(sampler, rejection_sampler | None)` to override.
+        `(sampler, rejection_sampler | None)` to override. A returned sampler
+        with `profile_run(hidden_states)` profiles itself; one with
+        `takes_hidden_states = True` samples from hidden states, not logits.
         """
         return None
-
-    def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Project the sampled hidden states to the logits fed to the sampler."""
-        return cast(Any, self.model).compute_logits(hidden_states)
 
     def select_sample_hidden_states(
         self, hidden_states: torch.Tensor, input_batch: InputBatch
@@ -317,13 +322,6 @@ class ModelState(ABC):
     def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
         """Whether the custom sampler already ran the runner's `post_update`
         for these sampled tokens."""
-        return False
-
-    def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
-        """Run a model-specific sampler profiling pass.
-
-        Return `True` to skip the default dummy sampler run.
-        """
         return False
 
     num_new_sampled_tokens_per_step: int = 1

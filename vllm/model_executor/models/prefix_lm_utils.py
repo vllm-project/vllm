@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PrefixLM model state shared by the slot-decision models."""
+"""PrefixLM runner hooks shared by the slot-decision models."""
 
 from typing import Any
 
 import torch
 
+from vllm.config import get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.models.model import Model
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.sched.prefix_lm_scheduler import prefix_lm_len
@@ -15,17 +17,19 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpecKind
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
 
-class PrefixLMMixin(DefaultModelState):
-    """Place before hybrid states so they build the non-full-attention groups."""
+class PrefixLMMixin(Model):
+    """Builds the full-attention groups' metadata with each PrefixLM request's
+    bidirectional blocks; the kind's default builds the other groups."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def warmup(self) -> None:
+        super().warmup()
         self.blocks: dict[str, list[tuple[int, int]]] = {}
+        # Read live: auto-fit can lower max_model_len after warmup.
+        self._model_config = get_current_vllm_config().model_config
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
         # A FULL graph applies no ranges, so only one-token decodes may run in one.
@@ -95,7 +99,7 @@ class PrefixLMMixin(DefaultModelState):
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
         if for_capture:
-            max_seq_len = self.max_model_len
+            max_seq_len = self._model_config.max_model_len
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
         pcp = input_batch.pcp

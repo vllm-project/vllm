@@ -6,9 +6,9 @@ objects, without changing their classes:
 - the KDA layers (`install_layers`, before the specialized providers are built):
   verify records indexed by record slot (with a scratch row) and a verify that
   flushes the pending replays and writes the records to each request's record slot;
-- the model runner state (`install_model_state`): the per-request pending replay
-  counts (`DeferredRecoverSSMState`), reset per new request and bound, with the
-  step's request slots, to the KDA metadata builders before their build;
+- the model's runner hooks: the per-request pending replay counts
+  (`DeferredRecoverSSMState`), reset per new request and bound, with the step's
+  request slots, to the KDA metadata builders before their build;
 - the KDA metadata builders (`install_builder`, on first bind): the
   `fp32_deferred` commit context, and each step's `recoverssm_deferred`."""
 
@@ -67,50 +67,6 @@ class DeferredRecoverSSMState(RecoverSSMState):
                 if getattr(builder, "recoverssm_pending", None) is not self.pending:
                     install_builder(builder, self.pending)
                 builder.recoverssm_request_slots = idx_mapping
-
-
-def install_model_state(state: Any) -> None:
-    """Install the deferred RecoverSSM on a `KimiK3ModelState` (no-op without
-    RecoverSSM): its `recoverssm` becomes a `DeferredRecoverSSMState`, and its
-    `add_request` / `prepare_attn` reset a new request's pending count after the
-    base and bind the KDA builders before the metadata build."""
-    if state.recoverssm is None:
-        return
-    deferred = DeferredRecoverSSMState(state.max_num_reqs, state.device)
-    state.recoverssm = deferred
-    base_add_request = state.add_request
-    base_prepare_attn = state.prepare_attn
-
-    def add_request(req_index, new_req_data) -> None:
-        base_add_request(req_index, new_req_data)
-        deferred.add_request(req_index)
-
-    def prepare_attn(
-        input_batch,
-        cudagraph_mode,
-        block_tables,
-        slot_mappings,
-        attn_groups,
-        kv_cache_config,
-        for_capture=False,
-        ubatch_idx=0,
-        model_specific_attn_metadata=None,
-    ) -> dict[str, Any]:
-        deferred.bind(attn_groups, None if for_capture else input_batch.idx_mapping)
-        return base_prepare_attn(
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=model_specific_attn_metadata,
-        )
-
-    state.add_request = add_request
-    state.prepare_attn = prepare_attn
 
 
 class _DeferredStepCommit:

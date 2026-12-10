@@ -4018,7 +4018,7 @@ def test_prepared_dsa_compiles_once_per_kernel(
     import cutlass.cute as cute
 
     from vllm.config import set_current_vllm_config
-    from vllm.models.kimi_k3.nvidia.model_state import KimiK3ModelState
+    from vllm.models.kimi_k3.nvidia.model import KimiLinearForCausalLM
     from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.dsa import (
         indexer,
         prepared,
@@ -4030,7 +4030,6 @@ def test_prepared_dsa_compiles_once_per_kernel(
     from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (
         pack_dsa_projection,
     )
-    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
     if LAYER_CORES[core][2] == "prims_ts" and not has_flashinfer_prims_ts_sparse_mla():
         pytest.skip("FlashInfer has no prims_ts sparse MLA")
@@ -4093,9 +4092,6 @@ def test_prepared_dsa_compiles_once_per_kernel(
 
         # prepare_kv prepares only the real cache (the worker records its block
         # count first); the profiling cache is bound unprepared.
-        monkeypatch.setattr(
-            MambaHybridModelState, "initialize_kv_cache", lambda *a: None
-        )
         bound: list = []
         prepare_layout = lambda caches: (bound.append("prepared"), prepare(16))  # type: ignore[func-returns-value]
         cache_config = SimpleNamespace(num_gpu_blocks=None)
@@ -4103,13 +4099,16 @@ def test_prepared_dsa_compiles_once_per_kernel(
         decode.cache_config, decode.kv_prepared = cache_config, True
         decode.layers = (SimpleNamespace(layer_idx=0, self_attn=None),)
         decode.attention = {0: SimpleNamespace(prepare_layout=prepare_layout)}
-        state = KimiK3ModelState.__new__(KimiK3ModelState)
-        state.language_model = SimpleNamespace(specialized_decode=decode)
-        initialize = KimiK3ModelState.initialize_kv_cache
-        initialize(state, SimpleNamespace(num_blocks=4), None)  # profiling
+        model = object.__new__(KimiLinearForCausalLM)
+        torch.nn.Module.__init__(model)
+        kind = SimpleNamespace(initialize_kv_cache=lambda *a: None)
+        model.__dict__["_core"] = (None, kind)
+        model.specialized_decode = decode
+        initialize = model.initialize_kv_cache
+        initialize(SimpleNamespace(num_blocks=4), None)  # profiling
         assert not bound and not decode.kv_prepared and not compiles
         cache_config.num_gpu_blocks = 16  # gpu_worker.initialize_from_config
-        initialize(state, SimpleNamespace(num_blocks=16), None)
+        initialize(SimpleNamespace(num_blocks=16), None)
         assert bound == ["prepared"] and decode.kv_prepared
         # The second layer compiles nothing: no kernel compiled twice.
         first = per_layer[0]

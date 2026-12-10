@@ -67,9 +67,9 @@ For graph-off execution, use
 
 ## Planning, graphs and fallback
 
-The model selects a `MambaHybridModelState` subclass only when specialization
-is requested. It keeps the existing KV/SSM handling and uses the runner's CPU
-`InputBatch` metadata to plan the optional MoE stage once per model step.
+When specialization is requested, the model's `prepare_inputs` and
+`prepare_dummy_inputs` hooks plan the optional MoE stage once per model step from
+the runner's CPU `InputBatch` metadata, over the stock hybrid KV/SSM handling.
 
 B is the current request count, q_i is the scheduled query length,
 T_actual=sum(q_i), and T_padded is the executed row count after graph padding.
@@ -152,7 +152,6 @@ checkpoint, speculative mode or numerical format.
 - `hooks.py`: optional, idempotent post-load initialization.
 - `weights.py`: static guards and canonical parameter preparation.
 - `planning.py`: host-only batch plan and bounded diagnostics.
-- `model_state.py`: stock hybrid state integration and batch planning.
 - `moe.py`: bound provider, runtime tensor guards, native call and TP reduction.
 
 Layer smoke test: `tests/kernels/moe/test_moe.py -k xpu_qwen3_5`.

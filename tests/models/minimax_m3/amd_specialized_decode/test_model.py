@@ -425,7 +425,9 @@ def test_sparse_layers_match_native(native):
 
 
 def _executor(worker):
-    return worker.model_runner.model_state.backbone.specialized_decode.executor
+    return (
+        worker.model_runner.model.get_language_model().model.specialized_decode.executor
+    )
 
 
 def _reset_every(worker, steps):
@@ -488,7 +490,7 @@ def test_monokernel_accepts_only_canonical_kv_connectors(
 
 
 def _mono_coverage(worker):
-    decode = worker.model_runner.model_state.backbone.specialized_decode
+    decode = worker.model_runner.model.get_language_model().model.specialized_decode
     return decode.mono_steps, decode.health().failed
 
 

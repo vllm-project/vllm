@@ -26,7 +26,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 from torch import nn
@@ -112,6 +112,7 @@ from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
 )
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
@@ -124,7 +125,11 @@ from .specialized_decode.hooks import initialize_specialized_decode
 if TYPE_CHECKING:
     from vllm_xpu_kernels.moe_shared_fused_interface import XpuFusedMoeWithSharedExpert
 
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.states import RequestState
+
     from .specialized_decode.moe import FusedMoeDecode
+    from .specialized_decode.planning import DecodeRuntime
 
 
 class Qwen3_5SparseMoeBlock(Qwen3NextSparseMoeBlock):
@@ -503,7 +508,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
 
 class Qwen3_5ForCausalLMBase(
-    nn.Module,
+    Model,
     HasInnerState,
     IsHybrid,
     SupportsEagle3,
@@ -514,16 +519,27 @@ class Qwen3_5ForCausalLMBase(
     def process_weights_after_loading(self) -> None:
         initialize_specialized_decode(self)
 
-    def get_model_state_cls(self) -> type:
-        from .specialized_decode import is_requested
+    # Built after loading when decode_backend=latency_specialized.
+    _xpu_moe_decode_runtime: "DecodeRuntime | None" = None
 
-        if is_requested(self.vllm_config):
-            from .specialized_decode.model_state import Qwen3_5XPUModelState
+    def prepare_inputs(
+        self,
+        input_batch: "InputBatch",
+        req_states: "RequestState",
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        inputs = super().prepare_inputs(
+            input_batch, req_states, scheduled_encoder_inputs
+        )
+        if self._xpu_moe_decode_runtime is not None:
+            self._xpu_moe_decode_runtime.prepare_step(input_batch)
+        return inputs
 
-            return Qwen3_5XPUModelState
-        from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-
-        return MambaHybridModelState
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        if self._xpu_moe_decode_runtime is not None:
+            self._xpu_moe_decode_runtime.prepare_capture(num_reqs, num_tokens)
+        return inputs
 
     packed_modules_mapping = {
         "qkv_proj": [
@@ -692,9 +708,6 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid):
-    def get_model_state_cls(self) -> type:
-        return self.language_model.get_model_state_cls()
-
     def process_weights_after_loading(self) -> None:
         initialize_specialized_decode(self.language_model)
 

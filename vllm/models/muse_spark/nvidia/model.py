@@ -93,6 +93,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm.models.model import Model
 from vllm.models.muse_spark.common.layers import (  # noqa: F401 re-exported
     MulTanhSoftCap,
     MuseSparkNormPreservingResidualConnection,
@@ -161,7 +162,8 @@ if TYPE_CHECKING:
     from vllm.models.muse_spark.nvidia.specialized_decode.runtime.decode import (
         SpecializedDecode,
     )
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
 
 logger = init_logger(__name__)
 
@@ -1984,7 +1986,7 @@ class MuseSparkModel(LlamaModel):
         return output
 
 
-class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+class MuseSparkForCausalLM(Model, LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -2056,7 +2058,7 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
 
         self.set_moe_parameters()
         # decode_backend=latency_specialized: a specialized decode executor over
-        # self.model, built by the model state once the weights are loaded.
+        # self.model, built in warmup() once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
 
@@ -2070,15 +2072,21 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
             self.model, self.specialized_decode_config
         )
 
-    def get_model_state_cls(self) -> "type[ModelState]":
-        if self.specialized_decode_config is None:
-            # decode_backend=auto: the runner's default state for this model.
-            from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+    def warmup(self) -> None:
+        """Builds the specialized decode once the weights are loaded and the aux
+        layers set."""
+        super().warmup()
+        if self.specialized_decode_config is not None:
+            self.build_specialized_decode()
 
-            return DefaultModelState
-        from vllm.models.muse_spark.nvidia.model_state import MuseSparkModelState
-
-        return MuseSparkModelState
+    def initialize_kv_cache(
+        self, kv_cache_config: "KVCacheConfig", block_tables: "BlockTables"
+    ) -> None:
+        # Prepares the specialized decode for every bound KV cache (the profiling
+        # cache, then the real one).
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.specialized_decode is not None:
+            self.specialized_decode.prepare_kv()
 
     def forward(
         self,

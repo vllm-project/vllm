@@ -97,8 +97,8 @@ per launch (the word and the clock are read every 32 polls of a wait).
 
 Everything lives in this folder. The model files only call in: `model.py` (the
 config check in `MistralLarge4Model.__init__`, `plan` / `run` / `after_step` in
-`forward`, `get_model_state_cls`) and `../model_state.py` (builds the decode
-after load). `pixtral.py` forwards `get_model_state_cls` from its text model.
+`forward`, and `MistralLarge4ForCausalLM.warmup`, which builds the decode after
+load). Under `pixtral.py`, core calls the text model's `warmup`.
 
 ```text
 runtime/

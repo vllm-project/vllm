@@ -240,21 +240,19 @@ def test_planner_rules(tmp_path):
 
 
 def test_expert_counts_opt_in(monkeypatch):
-    """`VLLM_DSV41_EXPERT_COUNTS` picks the counting model state and the
+    """`VLLM_DSV41_EXPERT_COUNTS` picks the counting step state and the
     MegaMoE count hook; unset, neither runs."""
     from vllm.models.deepseek_v41.amd.model import DeepseekV41LLMForCausalLM
-    from vllm.models.deepseek_v41.amd.model_state import DeepseekV41RocmModelState
-    from vllm.models.deepseek_v41.amd.vl_model import DeepseekV41ForCausalLM
+    from vllm.models.deepseek_v41.amd.model_state import DeepseekV41RocmStepState
 
+    model = object.__new__(DeepseekV41LLMForCausalLM)
     monkeypatch.delenv("VLLM_DSV41_EXPERT_COUNTS", raising=False)
-    rocm_state = DeepseekV41RocmModelState
-    assert DeepseekV41LLMForCausalLM.get_model_state_cls() is rocm_state
+    assert model.step_state_cls() is DeepseekV41RocmStepState
     assert not _experts(monkeypatch, None, 0)._count_experts
     monkeypatch.setenv("VLLM_DSV41_EXPERT_COUNTS", "/tmp/counts")
-    for model in (DeepseekV41LLMForCausalLM, DeepseekV41ForCausalLM):
-        cls = model.get_model_state_cls()
-        assert cls.__name__ == "ExpertCountsModelState"
-        assert issubclass(cls, rocm_state)
+    cls = model.step_state_cls()
+    assert cls.__name__ == "ExpertCountsStepState"
+    assert issubclass(cls, DeepseekV41RocmStepState)
     assert _experts(monkeypatch, None, 0)._count_experts
 
 

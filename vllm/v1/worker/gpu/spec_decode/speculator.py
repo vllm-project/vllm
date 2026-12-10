@@ -134,6 +134,11 @@ class BaseSpeculator(ABC):
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
 
+    def warmup(self) -> None:
+        """Once after the target model's `warmup()`, before memory profiling.
+        No-op by default."""
+        return
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot
         `req_index`, e.g. to reset per-slot state. No-op by default."""

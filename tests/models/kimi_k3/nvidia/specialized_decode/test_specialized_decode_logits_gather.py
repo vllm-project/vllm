@@ -95,7 +95,7 @@ def test_install_keeps_stock_gather(tp, dcp, kwargs):
 
 
 def test_install_keeps_an_installed_gather():
-    """A second install (`bind_model_state` again) keeps the first HeadGather: no
+    """A second install (`SpecializedDecode.bind` again) keeps the first HeadGather: no
     second mailbox, no wrapper around the wrapper, no collective."""
     model, stock = _model(16)
     lp = model.logits_processor

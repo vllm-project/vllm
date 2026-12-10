@@ -18,8 +18,9 @@ from tests.v1.core.utils import (
     new_kv_cache_spec,
     new_sliding_window_layer,
 )
+from vllm.config import set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.models.gemma4_slot import Gemma4SlotDecisionModelState
+from vllm.model_executor.models.prefix_lm_utils import PrefixLMMixin
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
@@ -30,6 +31,7 @@ from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.utils import AttentionGroup
 
 BASE = os.environ.get("BLOCK_ATTN_BASE", "baselabs/elephant-1")
@@ -441,7 +443,10 @@ def test_full_cudagraph_rejects_a_step_inside_a_block(tmp_path):
 
 def prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode):
     config = make_vllm_config(tmp_path)
-    state = Gemma4SlotDecisionModelState(config, torch.nn.Module(), None, DEVICE)
+    model = PrefixLMMixin()
+    state = init_model_state(config, model, None, DEVICE)
+    with set_current_vllm_config(config):
+        model.warmup()
     groups = KV_CACHE_CONFIG.kv_cache_groups
     block_tables = BlockTables(
         block_sizes=[group.block_size for group in groups],

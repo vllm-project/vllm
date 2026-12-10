@@ -1635,7 +1635,7 @@ def test_fused_lm_head_leaves_unsupported_engines_to_vllms_sampler(
         change.get("compute_nans", False),
         raising=False,
     )
-    state = object.__new__(ms.DeepseekV41RocmModelState)
+    state = object.__new__(ms.DeepseekV41RocmStepState)
     state.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4,

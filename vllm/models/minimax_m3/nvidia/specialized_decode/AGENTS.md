@@ -3,8 +3,8 @@
 A decode executor for small decode batches of MiniMax-M3.1-Flash on GB300
 (and B200/GB200), enabled with
 `--additional-config '{"decode_backend": "latency_specialized"}'`. The default,
-`auto`, keeps the stock decode: the model then builds no executor, defines no
-model state of its own and runs exactly as without this package. The executor
+`auto`, keeps the stock decode: the model then builds no executor, and its
+runner hooks defer to the defaults, so it runs exactly as without this package. The executor
 runs the target model's decoder layers; the DSpark drafter keeps its stock
 model but, with the switch on, samples its Markov chain in one kernel per
 position (`drafter.py`), fuses its norms with the next MXFP8 quantize
@@ -62,14 +62,13 @@ off (fp8 KV + fp8 index cache), not the recipe's NVFP4 default.
 | `draft_norm.py` | The draft norms fused with the next linear's MXFP8 quantize (after the stock all-reduce) |
 | `peer_logits.py` | Target and draft LM-head logits pushed through CUDA IPC memory instead of the NCCL all-gather |
 | `runtime/decode.py` | `SpecializedDecode` (per-layer plans, `plan()`, `run()`), `DecodeStep`, `default_stages()`, `captures_pure_decode()` |
-| `runtime/model_state.py` | `MiniMaxM3SpecializedDecodeModelState`: builds the executor after the weights are loaded and warms it up, before memory profiling |
 | `runtime/warmup.py` | Calls each stage implementation's `warm_up` for the step rows it supports |
 | `kernels/` | The kernels and their registry (stage -> implementation + arch/TP/rows envelope); `kernels/wide.py` holds the front and o_proj GEMVs above the fused kernels' rows; each kernel family is a host module plus its CuTe DSL kernel module (`front_kernel.py`, `page_topk_kernel.py`, `sparse_decode_kernel.py`, `post/`, `o_proj/`, `moe/`) |
 
 Outside the package, `../model.py` reads the switch in
 `MiniMaxM3SparseForCausalLM.__init__`, adds `build_specialized_decode()`,
-sets `get_model_state_cls` only when the switch is on (the VL wrapper forwards
-it), and `MiniMaxM3Model.forward(..., decode_step=...)` hands the layers to the
+builds and warms up the executor and the peer logits in `warmup()` when the
+switch is on (core calls it on the VL wrapper's language model), and `MiniMaxM3Model.forward(..., decode_step=...)` hands the layers to the
 step after the embedding. `../../common/dspark.py` calls
 `drafter.attach_drafter` only with the switch on. No shared vLLM file
 changes: the model runner, the CUDA graph manager and the DSpark speculator

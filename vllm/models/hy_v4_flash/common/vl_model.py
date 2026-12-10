@@ -90,10 +90,6 @@ class HYV4FlashVLForConditionalGeneration(HYV4VLForConditionalGeneration):
             if name.startswith("dfly_"):
                 setattr(self.language_model.config, name, value)
 
-    @staticmethod
-    def get_model_state_cls():
-        return HYV4FlashForCausalLM.get_model_state_cls()
-
     def load_weights(self, weights):
         with (
             nullcontext()

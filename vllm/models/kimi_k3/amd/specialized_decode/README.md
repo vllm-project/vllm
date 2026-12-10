@@ -78,7 +78,7 @@ If you request the specialized decode for anything else, startup fails with one
   an unserved max_num_seqs / speculative tokens / DCP,
   adaptive verification, dynamic speculative decoding, ReplaySSM / RecoverSSM,
   `STOCK_TORCH_COMPILE`, another model's shapes, another GPU.
-- **Loaded weights, when the model state builds the executor:** each kernel
+- **Loaded weights, when the model's `warmup()` builds the executor:** each kernel
   layer's weight shapes and dtypes and the MoE backend (`AITER_MXFP4_BF16`, K3
   SiTU). Each MLA layer's attention backend, shapes, gate, DCP setup, fp8 E4M3
   cache and bmm weights decide M1 or vLLM's ops (not a refusal for ordinary
@@ -137,14 +137,13 @@ a served model and checks that the engine stops.
 Everything lives in this folder. The model files only call in: `linear.py`
 (the config check in `__init__`, `plan_specialized_decode` in `forward`,
 `step.layer(i)` in the layer loop, `after_specialized_decode_step` in
-`compute_logits`), `model.py` (`get_model_state_cls`) and `mla.py`
+`compute_logits`, `warmup` and `initialize_kv_cache`) and `mla.py`
 (`skip_o_proj`). Nothing outside the model changes: M1a writes the query
 AITER's cprr decode pads to (e.g. 96 -> 128 heads), and `runtime/mla.py` hands
 it to `forward_mqa` in place of the backend's padding copy.
 
 ```text
 hooks.py         SpecializedDecodeMixin: the model-side hooks
-model_state.py   KimiK3ModelState: builds the executor after load, binds KV caches
 runtime/
     __init__.py  DecodeConfig, specialized_decode_config(), unsupported(),
                  m1_reasons()

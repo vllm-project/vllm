@@ -32,7 +32,7 @@ The layers are sliding-window only: they share each SWA KV-cache group's
 sparse-index table (`SparseIndexTables`), and the sparse MLA keeps the stock
 decode's wide non-causal window of the draft tokens.
 
-The target's model state builds this executor after the target's, on every TP
+The target's step state builds this executor after the target's, on every TP
 rank in the same order, and warms its GEMMs up with the target's. Every
 forward that `plan` refuses runs the stock layers.
 """

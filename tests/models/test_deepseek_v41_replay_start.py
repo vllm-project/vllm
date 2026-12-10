@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SWA bounded replay in DeepseekV41ModelState: the batch's replay starts reach
+"""SWA bounded replay in DeepseekV41StepState: the batch's replay starts reach
 the sliding-window builders, and the replayed tokens' slots are padded in the
 prefix-cacheable groups only."""
 
@@ -13,11 +13,10 @@ import pytest
 import torch
 
 from vllm.config import CUDAGraphMode
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41StepState
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -33,26 +32,22 @@ KV_CACHE_CONFIG = SimpleNamespace(
 
 
 @pytest.fixture
-def state(monkeypatch):
+def state():
     cfg = MagicMock()
-    cfg.model_config.enable_prompt_embeds = False
-    cfg.model_config.uses_mrope = False
-    cfg.model_config.is_multimodal_model = False
-    cfg.model_config.supports_multimodal_inputs = False
     cfg.parallel_config.prefill_context_parallel_size = 1
-    cfg.scheduler_config.max_num_seqs = 8
-    cfg.scheduler_config.max_num_batched_tokens = 64
     seen: dict = {}
 
-    def prepare_attn(self, input_batch, cg_mode, block_tables, slot_mappings, *a, **kw):
-        seen["slot_mappings"] = slot_mappings.clone()
-        seen["extra"] = kw["model_specific_attn_metadata"]
-        return {}
+    def default(name, *args, **kwargs):
+        # The kind's hooks: record the attention build, nothing else.
+        if name == "prepare_attn":
+            seen["slot_mappings"] = args[3].clone()
+            seen["extra"] = kwargs["model_specific_attn_metadata"]
+            return {}
 
-    monkeypatch.setattr(DefaultModelState, "prepare_attn", prepare_attn)
-    state = DeepseekV41ModelState(
-        cfg, SimpleNamespace(token_lookback_depth=0), None, DEVICE
+    model = SimpleNamespace(
+        token_lookback_depth=0, device=DEVICE, max_num_reqs=8, max_num_tokens=64
     )
+    state = DeepseekV41StepState(model, cfg, default)
     state.seen = seen  # type: ignore[attr-defined]
     return state
 

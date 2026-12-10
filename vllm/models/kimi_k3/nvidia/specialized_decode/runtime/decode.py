@@ -34,7 +34,6 @@ from ..cutedsl.moe.tail_runtime import MoeTailBox, PreparedTail
 from ..cutedsl.moe.wide import WideMoE, WideScratch, wide_batches
 from ..cutedsl.oproj.prepared import OprojMailbox
 from ..recoverssm.state import install_layers as install_recoverssm_layers
-from ..recoverssm.state import install_model_state as install_recoverssm_model_state
 from .logits_gather import install_logits_gather
 from .prefetch import PrefetchController
 from .providers import (
@@ -361,13 +360,10 @@ class SpecializedDecode:
                     packed=packed[index],
                 )
 
-    def bind_model_state(self, state):
-        """Install the runner-state side of the deferred RecoverSSM on the model
-        runner state (`recoverssm.state.install_model_state`), and the TP
-        specialized decode's target logits gather (`logits_gather`)."""
-        install_recoverssm_model_state(state)
-        model = getattr(state, "language_model", None)
-        if model is not None and not self.dep and self.hybrid is None:
+    def bind(self, model):
+        """Install the TP specialized decode's target logits gather
+        (`logits_gather`) on the language model."""
+        if not self.dep and self.hybrid is None:
             install_logits_gather(
                 model, self.group, self.tp, self.rank, self.device, self.dcp
             )

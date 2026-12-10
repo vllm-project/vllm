@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from typing import Any, cast
+
 import torch
 import torch.nn as nn
 
@@ -16,22 +18,43 @@ def init_model_state(
     encoder_cache: EncoderCache | None,
     device: torch.device,
 ) -> ModelState:
+    """Core's state for the model's kind, dispatching to the hooks a `Model`
+    (or the `Model` its wrapper returns from `get_language_model()`) overrides."""
+    from vllm.models.model import Model, language_model_of
+
+    outer = model if isinstance(model, Model) else None
+    language_model = language_model_of(model)
+    inner = (
+        language_model
+        if isinstance(language_model, Model) and language_model is not model
+        else None
+    )
     cls = resolve_model_state_cls(vllm_config, model)
+    if outer is not None or inner is not None:
+        from vllm.v1.worker.gpu.model_states.dispatch import dispatching
 
-    # Reject enable_prompt_embeds for states that would silently ignore it.
-    if vllm_config.model_config.enable_prompt_embeds and not cls.supports_prompt_embeds:
+        cls = dispatching(
+            cls, type(outer) if outer else None, type(inner) if inner else None
+        )
+
+    # Reject enable_prompt_embeds for states that would silently ignore it; a
+    # model's own value is known once bound.
+    prompt_embeds = vllm_config.model_config.enable_prompt_embeds
+    if prompt_embeds and not cls.supports_prompt_embeds:
         raise ValueError(f"--enable-prompt-embeds not supported with {cls.__name__}.")
-
-    return cls(vllm_config, model, encoder_cache, device)
+    state = cls(vllm_config, model, encoder_cache, device)
+    if outer is not None or inner is not None:
+        cast(Any, state).bind(outer, inner)
+        if prompt_embeds and not state.supports_prompt_embeds:
+            raise ValueError(
+                f"--enable-prompt-embeds not supported with {cls.__name__}."
+            )
+    return state
 
 
 def resolve_model_state_cls(
     vllm_config: VllmConfig, model: nn.Module
 ) -> type[ModelState]:
-    # Let the model provide its own ModelState if it defines one.
-    if hasattr(model, "get_model_state_cls"):
-        return model.get_model_state_cls()
-
     # Cross-attention encoder-decoder models (Whisper, CohereASR, NemotronParse, ...)
     if any(isinstance(m, CrossAttention) for m in model.modules()):
         from vllm.v1.worker.gpu.model_states.encoder_decoder import (

@@ -759,12 +759,12 @@ def test_dummy_inputs_embeds_holds_random_input_id_embeddings(multimodal):
     input_ids = torch.tensor([3, 7, 7, 1, 30])
 
     with torch.inference_mode():
-        inputs_embeds = state.dummy_inputs_embeds(6, input_ids)
+        inputs_embeds = state._dummy_inputs_embeds(6, input_ids)
         expected = model.embed_input_ids(input_ids)
 
     assert inputs_embeds.shape == (6, model_config.get_inputs_embeds_size())
     torch.testing.assert_close(inputs_embeds[:5], expected)
-    torch.testing.assert_close(state.dummy_inputs_embeds(5), expected)
+    torch.testing.assert_close(state._dummy_inputs_embeds(5), expected)
 
 
 def test_speculator_request_hooks(gpu_model_runner_for_requests):
@@ -793,3 +793,40 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+def test_model_hooks_dispatch_to_wrapper_then_language_model():
+    """Core calls a hook on the wrapper if it overrides it, else on its language
+    model; an override's super() reaches the kind's implementation."""
+    from vllm.models.model import Model
+    from vllm.v1.worker.gpu.model_states.dispatch import dispatching
+
+    class Kind:
+        num_new_sampled_tokens_per_step = 1
+
+        def __init__(self):
+            self.calls = []
+
+        def add_request(self, req_index, new_req_data):
+            self.calls.append(("add", req_index))
+
+        def prepare_inputs(self, input_batch, req_states, scheduled_encoder_inputs):
+            self.calls.append(("prepare", scheduled_encoder_inputs))
+            return {"positions": 0}
+
+    class Text(Model):
+        def add_request(self, req_index, new_req_data):
+            super().add_request(req_index + 1, new_req_data)
+
+    class Wrapper(Model):
+        num_new_sampled_tokens_per_step = 0
+
+        def prepare_inputs(self, input_batch, req_states, scheduled_encoder_inputs):
+            return {**super().prepare_inputs(None, None, {}), "extra": 1}
+
+    state = dispatching(Kind, Wrapper, Text)()
+    state.bind(Wrapper(), Text())
+    assert state.prepare_inputs(None, None, None) == {"positions": 0, "extra": 1}
+    state.add_request(2, None)
+    assert state.calls == [("prepare", {}), ("add", 3)]
+    assert state.num_new_sampled_tokens_per_step == 0

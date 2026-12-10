@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The DeepSeek V4.1 step state, run by the model's hooks on top of its
+kind's state."""
+
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 import numpy as np
 import torch
 import torch.distributed as dist
-import torch.nn as nn
 
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
@@ -19,6 +22,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.models.model import Model
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -30,8 +34,6 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
-from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
 from vllm.v1.worker.gpu.states import RequestState
@@ -209,8 +211,9 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     return max_graph_tokens + 2 * window
 
 
-class DeepseekV41ModelState(DefaultModelState):
-    """DefaultModelState plus the engram lookback window and SWA bounded replay.
+class DeepseekV41StepState:
+    """The engram lookback window and SWA bounded replay, on top of the model
+    kind's state.
 
     The engram n-gram hash needs the ids of the `depth` tokens preceding
     each request's chunk start (see `common/engram.py`). The runner keeps
@@ -233,13 +236,15 @@ class DeepseekV41ModelState(DefaultModelState):
     """
 
     def __init__(
-        self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-        encoder_cache: EncoderCache | None,
-        device: torch.device,
+        self, model: Model, vllm_config: VllmConfig, default: Callable[..., Any]
     ):
-        super().__init__(vllm_config, model, encoder_cache, device)
+        # `default(name, ...)` runs the model kind's hook `name`.
+        self._default = default
+        self.model = model
+        self.vllm_config = vllm_config
+        self.device = device = model.device
+        self.max_num_reqs = model.max_num_reqs
+        self.max_num_tokens = model.max_num_tokens
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         max_local_reqs = self.max_num_reqs * (2 if self.pcp_size > 1 else 1)
         depth = model.token_lookback_depth
@@ -326,8 +331,62 @@ class DeepseekV41ModelState(DefaultModelState):
                 vllm_config, layers.window
             )
 
+    @property
+    def max_model_len(self) -> int:
+        # Auto-fit can reduce the limit after warmup.
+        return self.vllm_config.model_config.max_model_len
+
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        self._default("initialize_kv_cache", kv_cache_config, block_tables)
+
+    def preprocess_state(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+        num_computed_tokens: torch.Tensor,
+    ) -> None:
+        self._default(
+            "preprocess_state",
+            input_batch,
+            block_tables,
+            kv_cache_config,
+            num_computed_tokens,
+        )
+
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        return self._default("custom_sampler", sampler)
+
+    def full_graph_returns_outputs(self) -> bool:
+        return self._default("full_graph_returns_outputs")
+
+    def update_draft_decode_metadata(
+        self, attn_groups: list[list[AttentionGroup]], attn_metadata: dict[str, Any]
+    ) -> bool:
+        return self._default("update_draft_decode_metadata", attn_groups, attn_metadata)
+
+    def prepare_draft_inputs(
+        self, shared: dict[str, Any], groups: list[dict[str, Any]]
+    ) -> bool:
+        return self._default("prepare_draft_inputs", shared, groups)
+
+    def select_sample_hidden_states(
+        self, hidden_states: torch.Tensor, input_batch: InputBatch
+    ) -> torch.Tensor:
+        return self._default("select_sample_hidden_states", hidden_states, input_batch)
+
+    def take_draft_counts(
+        self, input_batch: InputBatch
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return self._default("take_draft_counts", input_batch)
+
+    def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
+        return self._default("post_update_done", sampled_tokens)
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        super().add_request(req_index, new_req_data)
+        self._default("add_request", req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
@@ -340,9 +399,14 @@ class DeepseekV41ModelState(DefaultModelState):
             ) or self.vllm_config.aux_output_config.enable_return_routed_experts
 
     def prepare_inputs(
-        self, input_batch: InputBatch, req_states: RequestState
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
     ) -> dict[str, torch.Tensor | None]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)
+        model_inputs = self._default(
+            "prepare_inputs", input_batch, req_states, scheduled_encoder_inputs
+        )
         if self.lookback_token_ids is None:
             return model_inputs
         self._fill_lookback(input_batch, req_states)
@@ -368,7 +432,7 @@ class DeepseekV41ModelState(DefaultModelState):
         )
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        model_inputs = self._default("prepare_dummy_inputs", num_reqs, num_tokens)
         if self.lookback_token_ids is not None:
             # The captured graph reads this buffer; replays refill it in place.
             self.lookback_token_ids.fill_(-1)
@@ -479,8 +543,8 @@ class DeepseekV41ModelState(DefaultModelState):
         )
 
     def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        """The step's attention-metadata build (`DefaultModelState.prepare_attn`)."""
-        return super().prepare_attn(*args, **kwargs)
+        """The step's attention-metadata build (the kind's `prepare_attn`)."""
+        return self._default("prepare_attn", *args, **kwargs)
 
     def _warm_up_replay_kernels(
         self, input_batch: InputBatch, slot_mappings: torch.Tensor
@@ -647,7 +711,8 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         assert self._replay_attn_groups is not None
         replay_groups, first_swa_groups = self._replay_attn_groups
-        attn_metadata = super().prepare_attn(
+        attn_metadata = self._default(
+            "prepare_attn",
             kept_batch,
             CUDAGraphMode.NONE,
             block_tables,
@@ -661,7 +726,8 @@ class DeepseekV41ModelState(DefaultModelState):
         # The first replay layer wrote every row's window KV: its window starts
         # are the batch's.
         first_swa = layers.first_swa_prefix
-        attn_metadata[first_swa] = super().prepare_attn(
+        attn_metadata[first_swa] = self._default(
+            "prepare_attn",
             kept_batch,
             CUDAGraphMode.NONE,
             block_tables,
@@ -856,3 +922,147 @@ class DeepseekV41ModelState(DefaultModelState):
                 copies.append(copy)
             own_groups.append(copies)
         return own_groups
+
+
+class DeepseekV41StepHooks(Model):
+    """Model hooks running the `step_state_cls()` state, or the kind's defaults
+    when it returns None. Built in `warmup()`."""
+
+    vllm_config: VllmConfig
+    _step_state: DeepseekV41StepState | None = None
+
+    def step_state_cls(self) -> type[DeepseekV41StepState] | None:
+        return DeepseekV41StepState
+
+    def warmup(self) -> None:
+        super().warmup()
+        cls = self.step_state_cls()
+        if cls is not None:
+            self._step_state = cls(self, self.vllm_config, self._call_default)
+
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        if (state := self._step_state) is None:
+            return super().initialize_kv_cache(kv_cache_config, block_tables)
+        state.initialize_kv_cache(kv_cache_config, block_tables)
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if (state := self._step_state) is None:
+            return super().add_request(req_index, new_req_data)
+        state.add_request(req_index, new_req_data)
+
+    def preprocess_state(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+        num_computed_tokens: torch.Tensor,
+    ) -> None:
+        if (state := self._step_state) is None:
+            return super().preprocess_state(
+                input_batch, block_tables, kv_cache_config, num_computed_tokens
+            )
+        state.preprocess_state(
+            input_batch, block_tables, kv_cache_config, num_computed_tokens
+        )
+
+    def prepare_inputs(
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        if (state := self._step_state) is None:
+            return super().prepare_inputs(
+                input_batch, req_states, scheduled_encoder_inputs
+            )
+        return state.prepare_inputs(input_batch, req_states, scheduled_encoder_inputs)
+
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        if (state := self._step_state) is None:
+            return super().prepare_dummy_inputs(num_reqs, num_tokens)
+        return state.prepare_dummy_inputs(num_reqs, num_tokens)
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+    ) -> dict[str, Any]:
+        state = self._step_state
+        prepare_attn = super().prepare_attn if state is None else state.prepare_attn
+        return prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+        )
+
+    def capture_inner_cudagraphs(
+        self,
+        input_buffers: InputBuffers,
+        block_tables: BlockTables,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        state = self._step_state
+        capture = (
+            super().capture_inner_cudagraphs
+            if state is None
+            else state.capture_inner_cudagraphs
+        )
+        capture(input_buffers, block_tables, attn_groups, kv_cache_config, stream)
+
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        if (state := self._step_state) is None:
+            return super().custom_sampler(sampler)
+        return state.custom_sampler(sampler)
+
+    def full_graph_returns_outputs(self) -> bool:
+        if (state := self._step_state) is None:
+            return super().full_graph_returns_outputs()
+        return state.full_graph_returns_outputs()
+
+    def update_draft_decode_metadata(
+        self, attn_groups: list[list[AttentionGroup]], attn_metadata: dict[str, Any]
+    ) -> bool:
+        if (state := self._step_state) is None:
+            return super().update_draft_decode_metadata(attn_groups, attn_metadata)
+        return state.update_draft_decode_metadata(attn_groups, attn_metadata)
+
+    def prepare_draft_inputs(
+        self, shared: dict[str, Any], groups: list[dict[str, Any]]
+    ) -> bool:
+        if (state := self._step_state) is None:
+            return super().prepare_draft_inputs(shared, groups)
+        return state.prepare_draft_inputs(shared, groups)
+
+    def select_sample_hidden_states(
+        self, hidden_states: torch.Tensor, input_batch: InputBatch
+    ) -> torch.Tensor:
+        if (state := self._step_state) is None:
+            return super().select_sample_hidden_states(hidden_states, input_batch)
+        return state.select_sample_hidden_states(hidden_states, input_batch)
+
+    def take_draft_counts(
+        self, input_batch: InputBatch
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (state := self._step_state) is None:
+            return super().take_draft_counts(input_batch)
+        return state.take_draft_counts(input_batch)
+
+    def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
+        if (state := self._step_state) is None:
+            return super().post_update_done(sampled_tokens)
+        return state.post_update_done(sampled_tokens)

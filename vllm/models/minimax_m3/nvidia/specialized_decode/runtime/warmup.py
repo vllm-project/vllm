@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tuning and compiling the specialized decode's stages.
 
-The model state calls `warm_up` once the executor is built, before memory
+The model's `warmup()` calls `warm_up` once the executor is built, before memory
 profiling and CUDA graph capture, so no kernel compiles or tunes inside a
 capture. Each stage implementation warms up for the row counts it runs; the
 stock stages need nothing (the eager stock forward before each capture

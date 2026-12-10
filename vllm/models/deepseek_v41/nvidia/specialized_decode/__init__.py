@@ -190,7 +190,7 @@ def records_decode_metadata(vllm_config: VllmConfig) -> bool:
 
 
 # The DSpark draft models built with decode_backend=latency_specialized and not yet
-# given an executor. The target's model state builds theirs once both models
+# given an executor. The target's step state builds theirs once both models
 # are loaded, in registration order, which every TP rank shares.
 _drafts: list["weakref.ref[DSparkDeepseekV4ForCausalLM]"] = []
 

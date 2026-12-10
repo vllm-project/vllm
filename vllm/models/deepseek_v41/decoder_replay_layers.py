@@ -4,7 +4,7 @@
 
 Once the last KV-source layer has written every row's KV, it and the layers past
 it (which own only SWA KV) run on each request's last `window` rows only.
-`DeepseekV41ModelState` prepares those rows as a sub-batch with attention
+`DeepseekV41StepState` prepares those rows as a sub-batch with attention
 metadata and a forward context of its own, like a microbatch;
 `DecoderReplayLayers` gathers the layer inputs by its rows, runs the layers
 under that context and scatters the outputs back to batch rows. FULL graphs and
@@ -65,9 +65,9 @@ class DecoderReplayLayers:
         self.metadata_prefixes = metadata_prefixes
         self.first_swa_prefix = first_swa_prefix
         self.has_early_aux = has_early_aux
-        # Set by the model state every step; None runs the layers on the batch.
+        # Set by the step state every step; None runs the layers on the batch.
         self.replay_batch: ReplayBatch | None = None
-        # Set by the model state with replay graphs: PIECEWISE model graphs of
+        # Set by the step state with replay graphs: PIECEWISE model graphs of
         # this many tokens or more break out to the replay batch.
         self.trim_threshold: int | None = None
         self._break_outputs: list[torch.Tensor] | None = None
@@ -93,7 +93,7 @@ class DecoderReplayLayers:
 
     def graph_uses_replay_batch(self, num_tokens: int) -> bool:
         """Whether a PIECEWISE graph of `num_tokens` breaks out to the replay
-        batch; capture and the model state's runtime replay batch share it."""
+        batch; capture and the step state's runtime replay batch share it."""
         return self.trim_threshold is not None and num_tokens >= self.trim_threshold
 
     @eager_break_during_capture

@@ -10,7 +10,7 @@ one persistent int64 GPU buffer `[2 kinds, 64 layers, 384 experts]` with one
 Triton launch, so it is CUDA graph safe and is replayed with the graphs. Rows
 that the forward context marks as CUDA graph or DP padding and ids < 0 are not
 counted. The kind (0: decode-only step, 1: a step that carries prefill tokens)
-is a device scalar that `ExpertCountsModelState` writes before every step.
+is a device scalar that `ExpertCountsStepState` writes before every step.
 
 The first step after CUDA graph capture zeroes the buffer, which drops the
 profile, warm-up and capture traffic. Every `DUMP_INTERVAL_S` a step copies the
@@ -22,10 +22,11 @@ last counts are also written at exit.
 import atexit
 import os
 import time
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -34,11 +35,11 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.models.deepseek_v41.amd.model_state import DeepseekV41RocmModelState
+from vllm.models.deepseek_v41.amd.model_state import DeepseekV41RocmStepState
+from vllm.models.model import Model
 from vllm.triton_utils import tl, triton
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 logger = init_logger(__name__)
 
@@ -258,18 +259,14 @@ def _at_exit() -> None:
         logger.warning("expert counts: final dump failed: %s", e)
 
 
-class ExpertCountsModelState(DeepseekV41RocmModelState):
-    """`DeepseekV41RocmModelState` that also tells the counters whether the step
+class ExpertCountsStepState(DeepseekV41RocmStepState):
+    """`DeepseekV41RocmStepState` that also tells the counters whether the step
     carries prefill tokens."""
 
     def __init__(
-        self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-        encoder_cache: EncoderCache | None,
-        device: torch.device,
+        self, model: Model, vllm_config: VllmConfig, default: Callable[..., Any]
     ) -> None:
-        super().__init__(vllm_config, model, encoder_cache, device)
+        super().__init__(model, vllm_config, default)
         configure(
             envs.VLLM_DSV41_EXPERT_COUNTS,
             vllm_config.parallel_config.data_parallel_rank,

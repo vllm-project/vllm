@@ -23,7 +23,6 @@ from functools import cached_property
 from typing import Any
 
 import torch
-import torch.nn as nn
 from terratorch.vllm import (
     DummyDataGenerator,
     InferenceRunner,
@@ -39,6 +38,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.pooler import IdentityPooler
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     ImageItem,
@@ -60,8 +60,13 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     TimingContext,
 )
+from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.states import RequestState
 
 from .interfaces import IsAttentionFree, MultiModalEmbeddings, SupportsMultiModal
 from .interfaces_base import attn_type
@@ -244,15 +249,9 @@ class TerratorchMultiModalProcessor(BaseMultiModalProcessor[TerratorchProcessing
     info=TerratorchProcessingInfo,
     dummy_inputs=TerratorchInputBuilder,
 )
-class Terratorch(nn.Module, IsAttentionFree, SupportsMultiModal):
+class Terratorch(Model, IsAttentionFree, SupportsMultiModal):
     supports_multimodal_raw_input_only = True
     is_pooling_model = True
-
-    @classmethod
-    def get_model_state_cls(cls):
-        from terratorch.vllm import TerratorchModelState
-
-        return TerratorchModelState
 
     def get_language_model(self) -> "Terratorch":
         # Terratorch is a pure pooling model with no inner language model.
@@ -276,6 +275,56 @@ class Terratorch(nn.Module, IsAttentionFree, SupportsMultiModal):
         self.model = self.inference_runner.model
 
         self.pooler = IdentityPooler()
+        # Each named tensor input of forward (name -> shape).
+        self.input_definition = InputDefinition(**config["input"])
+        # req_id -> [(modality, MultiModalKwargsItem)] captured at request add.
+        self._req_mm_kwargs: dict[str, list] = {}
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        # Terratorch placeholders have zero length, so the scheduler frees the
+        # encoder cache's data before prepare_inputs(); keep the tensors here.
+        self._req_mm_kwargs[new_req_data.req_id] = [
+            (feature.modality, feature.data)
+            for feature in new_req_data.mm_features
+            if feature.data is not None
+        ]
+
+    def remove_request(self, req_id: str) -> None:
+        super().remove_request(req_id)
+        self._req_mm_kwargs.pop(req_id, None)
+
+    def prepare_inputs(
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        """The batch's raw mm tensors, which forward() takes instead of
+        embeddings; dummy tensors when the requests carry none (warmup)."""
+        mm_kwargs_list = []
+        for req_id in input_batch.req_ids:
+            mm_kwargs_list.extend(self._req_mm_kwargs.get(req_id, []))
+        if not mm_kwargs_list:
+            return self.prepare_dummy_inputs(
+                input_batch.num_reqs, input_batch.num_tokens
+            )
+        combined: dict[str, Any] = {}
+        for _, _, batch in group_and_batch_mm_kwargs(
+            mm_kwargs_list, device=self.device, pin_memory=PIN_MEMORY
+        ):
+            combined.update(batch)
+        return combined
+
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        # A leading batch dim, as group_and_batch_mm_kwargs gives one item.
+        return {
+            name: torch.full(
+                [1, *inp.shape], 1.0, dtype=torch.float16, device=self.device
+            )
+            for name, inp in self.input_definition.data.items()
+            if inp.type == InputTypeEnum.tensor
+        }
 
     def embed_input_ids(
         self,

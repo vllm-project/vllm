@@ -182,38 +182,10 @@ def install_lm_head_method(lm_head: torch.nn.Module) -> None:
     lm_head.quant_method = ErgoShuffledLmHeadMethod()
 
 
-def _make_model_state_cls():
-    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-    class ErgoRocmModelState(DefaultModelState):
-        """DefaultModelState plus the warm-up and health check of the DSpark
-        drafter routes (`attach_drafter`)."""
-
-        def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
-            super().initialize_kv_cache(kv_cache_config, block_tables)
-            warm_up_drafters()
-
-        def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            poll_drafters()
-            return super().compute_sample_logits(hidden_states)
-
-    return ErgoRocmModelState
-
-
-_MODEL_STATE_CLS = None
-
-
-def model_state_cls():
-    global _MODEL_STATE_CLS
-    if _MODEL_STATE_CLS is None:
-        _MODEL_STATE_CLS = _make_model_state_cls()
-    return _MODEL_STATE_CLS
-
-
 # -- DSpark drafter ---------------------------------------------------------------
 
-# The draft models `attach_drafter` bound in this process; the target's model
-# state warms them up and polls them.
+# The draft models `attach_drafter` bound in this process; the target model
+# warms them up and polls them.
 _ATTACHED: "weakref.WeakSet[torch.nn.Module]" = weakref.WeakSet()
 
 

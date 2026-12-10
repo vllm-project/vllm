@@ -23,12 +23,19 @@ def init_model_state(
 def resolve_model_state_cls(
     vllm_config: VllmConfig, model: nn.Module
 ) -> type[ModelState]:
-    # Custom model states are GPU-owned until a CPU implementation is provided.
-    if hasattr(model, "get_model_state_cls"):
-        raise ValueError(
-            f"Custom model state from {type(model).__name__} is not supported "
-            "by CPU Model Runner V2 without Triton."
-        )
+    # The CPU runner calls no Model hooks; it may skip only GPU warmups.
+    from vllm.models.model import FACTS, HOOKS, Model, language_model_of, overridden
+
+    language_model = language_model_of(model)
+    for m in (model, language_model):
+        if not isinstance(m, Model):
+            continue
+        hooks = [n for n in HOOKS + FACTS if overridden(type(m), n)]
+        if hooks:
+            raise ValueError(
+                f"Model hooks {hooks} of {type(m).__name__} are not supported "
+                "by CPU Model Runner V2 without Triton."
+            )
 
     # Cross-attention encoder-decoder models (Whisper, CohereASR, ...).
     if any(isinstance(module, CrossAttention) for module in model.modules()):

@@ -4,7 +4,7 @@
 
 `SpecializedDecode` runs the decoder layers of `MiniMaxM3Model` for the
 steps captured into FULL CUDA graphs of pure decode batches of up to
-`max_rows` rows. Its model state builds it once the weights are loaded.
+`max_rows` rows. The model's `warmup()` builds it once the weights are loaded.
 `plan` decides per forward whether it runs; the model's forward then passes
 the returned `DecodeStep` to the backbone, which embeds the input as usual
 and hands the layers to `DecodeStep.run`. Every other forward (prefill,

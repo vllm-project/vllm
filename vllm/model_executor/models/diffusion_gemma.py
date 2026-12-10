@@ -67,18 +67,20 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.models.model import Model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.logprob import (
     compute_topk_scores,
     concat_logprob_stashes,
@@ -87,6 +89,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.penalties import use_penalty
 from vllm.v1.worker.gpu.states import RequestState
+from vllm.v1.worker.utils import AttentionGroup
 
 from .interfaces import (
     SupportsMultiModal,
@@ -193,7 +196,7 @@ class DiffusionGemmaProcessingInfo(Gemma4ProcessingInfo):
     dummy_inputs=Gemma4DummyInputsBuilder,
 )
 class DiffusionGemmaForConditionalGeneration(
-    nn.Module,
+    Model,
     SupportsMultiModal,
     SupportsQuant,
 ):
@@ -207,7 +210,7 @@ class DiffusionGemmaForConditionalGeneration(
     Always includes a vision tower (same as Gemma4) for image understanding.
 
     In practice, the model's forward() dispatches based on the `mode` kwarg
-    set by DiffusionGemmaModelState.prepare_inputs().
+    set by prepare_inputs().
     """
 
     supports_mm_device_do_normalize = True
@@ -231,15 +234,12 @@ class DiffusionGemmaForConditionalGeneration(
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
-    @staticmethod
-    def get_model_state_cls():
-        return DiffusionGemmaModelState
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
         text_config = vllm_config.model_config.hf_text_config
         self.config = config
+        self.vllm_config = vllm_config
         self.model_dtype = vllm_config.model_config.dtype
 
         # DiffusionGemma's full-attention layers have NO v_proj — V is
@@ -420,6 +420,214 @@ class DiffusionGemmaForConditionalGeneration(
             else:
                 logits = torch.tanh(logits.float() / cap) * cap
         return logits
+
+    # Runner hooks. The backbone runs in encoder mode (no draft tokens: causal,
+    # writes KV) or decoder mode (draft tokens: bidirectional, reads KV).
+    supports_prompt_embeds = False
+    num_new_sampled_tokens_per_step = 0
+
+    def warmup(self) -> None:
+        super().warmup()
+        model_config = self.vllm_config.model_config
+        diffusion_config = self.vllm_config.diffusion_config
+        assert diffusion_config is not None
+        options = diffusion_config.model_options
+        assert isinstance(options, DiffusionGemmaDiffusionOptions)
+        text_config = model_config.hf_text_config
+        overrides = {
+            "t_min": options.t_min,
+            "t_max": options.t_max,
+            "confidence_threshold": options.confidence_threshold,
+            "stability_threshold": options.stability_threshold,
+        }
+        self._gen_config = {
+            **model_config.try_get_generation_config(),
+            **{k: v for k, v in overrides.items() if v is not None},
+        }
+        max_denoising_steps = diffusion_config.max_denoising_steps or (
+            self._gen_config.get("max_denoising_steps", 48)
+        )
+        # compute_logits reads the step's shared allowed set from here.
+        self.diffusion_states = DiffusionGemmaRequestStates(
+            max_num_reqs=self.max_num_reqs,
+            canvas_length=diffusion_config.canvas_length,
+            vocab_size=model_config.get_vocab_size(),
+            max_denoising_steps=max_denoising_steps,
+            device=self.device,
+            hidden_size=text_config.hidden_size,
+            stability_threshold=stability_rows(self._gen_config),
+        )
+        self._req_id_to_index: dict[str, int] = {}
+        # Per-request causal flags, updated in place so FULL CUDA graph replay
+        # sees the latest values; int32 because FlashAttentionMetadataBuilder
+        # rejects other dtypes rather than copy (which would detach the graph).
+        self._causal_buf = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=self.device
+        )
+        # Persistent inputs_embeds: capture and runtime must use one address.
+        self._inputs_embeds_buf = torch.zeros(
+            self.max_num_tokens,
+            text_config.hidden_size,
+            dtype=model_config.dtype,
+            device=self.device,
+        )
+
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        diffusion_config = self.vllm_config.diffusion_config
+        assert diffusion_config is not None
+        options = diffusion_config.model_options
+        assert isinstance(options, DiffusionGemmaDiffusionOptions)
+        gen = self._gen_config
+        sampler_cfg = gen.get("sampler_config") or {}
+        if "EntropyBound" not in sampler_cfg.get("_cls_name", ""):
+            raise ValueError("DiffusionGemma requires an EntropyBound sampler_config")
+        entropy_bound = options.entropy_bound or sampler_cfg.get("entropy_bound")
+        if entropy_bound is None or entropy_bound <= 0:
+            raise ValueError(
+                f"entropy_bound must be a positive float (got {entropy_bound})"
+            )
+        # The self-conditioning matmul (probs @ embed_tokens.weight) runs over a
+        # vocab-parallel embedding shard. Hand the sampler this rank's vocab
+        # slice and TP group so it can all-reduce the partial products.
+        embed_tokens = self.model.embed_tokens
+        shard = embed_tokens.shard_indices
+        tp_group = get_tp_group()
+        return DiffusionSampler(
+            sampler=sampler,
+            diffusion_config=diffusion_config,
+            vocab_size=self.vllm_config.model_config.get_vocab_size(),
+            diffusion_states=self.diffusion_states,
+            compute_logits=self.compute_logits,
+            t_min=gen["t_min"],
+            t_max=gen["t_max"],
+            entropy_bound=entropy_bound,
+            confidence_threshold=gen["confidence_threshold"],
+            embed_weight=embed_tokens.weight,
+            normalizer=self.model.normalizer,
+            sc_vocab_start=shard.org_vocab_start_index,
+            sc_vocab_end=shard.org_vocab_end_index,
+            tp_size=tp_group.world_size,
+            tp_group_name=tp_group.unique_name,
+        ), None
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        self._req_id_to_index[new_req_data.req_id] = req_index
+        self.diffusion_states.add_request(req_index)
+        if not new_req_data.req_id.startswith("_warmup_"):
+            assert new_req_data.prompt_token_ids is not None
+            prompt_len = len(new_req_data.prompt_token_ids)
+            self.diffusion_states.prompt_len[req_index].fill_(prompt_len)
+
+    def remove_request(self, req_id: str) -> None:
+        idx = self._req_id_to_index.pop(req_id, None)
+        if idx is not None:
+            self.diffusion_states.remove_request(idx)
+
+    def prepare_inputs(
+        self,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        scheduled_encoder_inputs: dict[str, list[int]] | None,
+    ) -> dict[str, Any]:
+        states = self.diffusion_states
+        num_tokens = input_batch.num_tokens
+        num_reqs = input_batch.num_reqs
+
+        # Write into the PERSISTENT inputs_embeds buffer so FULL CUDA graph
+        # replay sees the latest values at the captured address.
+        num_tokens_padded = input_batch.num_tokens_after_padding
+        inputs_embeds = self._inputs_embeds_buf[:num_tokens_padded]
+
+        # The default runs the vision encoder and merges its outputs when the
+        # model takes multimodal inputs; otherwise embed the text ids here.
+        merged = None
+        if scheduled_encoder_inputs is not None:
+            merged = (
+                super()
+                .prepare_inputs(input_batch, req_states, scheduled_encoder_inputs)
+                .get("inputs_embeds")
+            )
+        if merged is not None:
+            inputs_embeds[:num_tokens].copy_(merged[:num_tokens])
+        else:
+            input_ids = input_batch.input_ids[:num_tokens]
+            inputs_embeds[:num_tokens].copy_(self.embed_input_ids(input_ids))
+
+        # Apply self-conditioning ONLY for denoising decode requests.
+        states.step_allowed = None
+        if input_batch.num_draft_tokens > 0 and self._req_id_to_index:
+            slots_np = input_batch.idx_mapping_np[:num_reqs]
+            num_logits_np = np.diff(input_batch.cu_num_logits_np[: num_reqs + 1])
+            is_decode_indices_np = np.where(num_logits_np > 0)[0]
+            states.step_allowed = states.batch_allowed(
+                slots_np[is_decode_indices_np].tolist()
+            )
+            _apply_self_conditioning(
+                cast(DiffusionGemmaSelfConditioning, self.self_conditioning),
+                slots_np[is_decode_indices_np],
+                is_decode_indices_np,
+                input_batch.query_start_loc_np,
+                inputs_embeds,
+                states.self_conditioning_embeds,
+            )
+
+        return {"inputs_embeds": inputs_embeds}
+
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        # Capture reads the same persistent buffer prepare_inputs writes.
+        return {"inputs_embeds": self._inputs_embeds_buf[:num_tokens]}
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+    ) -> dict[str, Any]:
+        assert ubatch_idx == 0, "DBO is not supported"
+        if cudagraph_mode == CUDAGraphMode.FULL:
+            num_reqs = input_batch.num_reqs_after_padding
+            num_tokens = input_batch.num_tokens_after_padding
+        else:
+            num_reqs = input_batch.num_reqs
+            num_tokens = input_batch.num_tokens
+
+        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
+        max_query_len = input_batch.num_scheduled_tokens.max().item()
+
+        # Per-request causal mode: encoder (commit) = causal,
+        # denoise = bidirectional. Pass GPU tensor so the attention
+        # backend can handle mixed batches.
+        actual_num_reqs = input_batch.num_reqs
+        slots = input_batch.idx_mapping[:actual_num_reqs]
+        # Invariant: the sampler flips is_encoder_phase to False only after a
+        # request's FINAL prompt chunk, so a prompt spanning multiple chunks
+        # (longer than the token budget) stays causal for every chunk.
+        self._causal_buf[:actual_num_reqs].copy_(
+            self.diffusion_states.is_encoder_phase[slots]
+        )
+        if actual_num_reqs < num_reqs:
+            self._causal_buf[actual_num_reqs:num_reqs] = 0
+        causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
+
+        return build_attn_metadata(
+            attn_groups=attn_groups,
+            num_reqs=num_reqs,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=input_batch.query_start_loc,
+            query_start_loc_cpu=query_start_loc_cpu,
+            max_query_len=max_query_len,
+            seq_lens=input_batch.seq_lens,
+            max_seq_len=self.vllm_config.model_config.max_model_len,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=kv_cache_config,
+            causal=causal,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Some checkpoints carry a vestigial Gemma3n-style embedding table.
@@ -815,288 +1023,6 @@ class DiffusionGemmaRequestStates:
         )
 
 
-class DiffusionGemmaModelState(ModelState):
-    """ModelState for DiffusionGemma.
-
-    Single Gemma4 backbone in two modes:
-    - encoder mode (num_draft_tokens == 0): causal attention, writes KV
-    - decoder mode (num_draft_tokens > 0): bidirectional attention, reads KV
-    """
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        model: nn.Module,
-        encoder_cache: Any,
-        device: torch.device,
-    ) -> None:
-        super().__init__(vllm_config, model, encoder_cache, device)
-
-        # Per-step MM data produced by prepare_inputs_embeds and consumed by
-        # prepare_inputs.  Stored as raw (mm_embeds, is_mm_embed) so that
-        # prepare_inputs can call embed_input_ids directly into the
-        # persistent _inputs_embeds_buf, avoiding the intermediate copy
-        # through encoder_runner.inputs_embeds.
-        self._pending_mm_embeds: tuple[list[torch.Tensor], torch.Tensor] | None = None
-
-        diffusion_config = vllm_config.diffusion_config
-        assert diffusion_config is not None
-        options = diffusion_config.model_options
-        assert isinstance(options, DiffusionGemmaDiffusionOptions)
-        canvas_length = diffusion_config.canvas_length
-
-        text_config = self.model_config.hf_text_config
-        overrides = {
-            "t_min": options.t_min,
-            "t_max": options.t_max,
-            "confidence_threshold": options.confidence_threshold,
-            "stability_threshold": options.stability_threshold,
-        }
-        self.gen_config = {
-            **self.model_config.try_get_generation_config(),
-            **{k: v for k, v in overrides.items() if v is not None},
-        }
-        max_denoising_steps = diffusion_config.max_denoising_steps or (
-            self.gen_config.get("max_denoising_steps", 48)
-        )
-        self.diffusion_states = DiffusionGemmaRequestStates(
-            max_num_reqs=self.max_num_reqs,
-            canvas_length=canvas_length,
-            vocab_size=self.model_config.get_vocab_size(),
-            max_denoising_steps=max_denoising_steps,
-            device=device,
-            hidden_size=text_config.hidden_size,
-            stability_threshold=stability_rows(self.gen_config),
-        )
-        # compute_logits reads the step's shared allowed set from here.
-        self.model.diffusion_states = self.diffusion_states
-        self._req_id_to_index: dict[str, int] = {}
-
-        # Persistent buffer for per-request causal flags, updated in-place
-        # so FULL CUDA graph replay sees the latest values. Must be int32:
-        # FlashAttentionMetadataBuilder.build() rejects other dtypes, since
-        # an out-of-place cast there would detach the captured graph from
-        # this buffer and freeze replay at the capture-time snapshot.
-        self._causal_buf = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, device=device
-        )
-
-        # Persistent inputs_embeds buffer — required so FULL CUDA graph
-        # capture and runtime point at the SAME memory address.
-        # `prepare_dummy_inputs` (capture path) and `prepare_inputs` (runtime
-        # path) both must hand the captured graph a tensor at this address.
-        self._inputs_embeds_buf = torch.zeros(
-            self.max_num_tokens,
-            text_config.hidden_size,
-            dtype=self.model_config.dtype,
-            device=device,
-        )
-
-    def get_supported_generation_tasks(self):
-        return ("generate",)
-
-    def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return hidden_states
-
-    def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
-        sampler.profile_run(hidden_states)
-        return True
-
-    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
-        diffusion_config = self.vllm_config.diffusion_config
-        assert diffusion_config is not None
-        options = diffusion_config.model_options
-        assert isinstance(options, DiffusionGemmaDiffusionOptions)
-        gen = self.gen_config
-        sampler_cfg = gen.get("sampler_config") or {}
-        if "EntropyBound" not in sampler_cfg.get("_cls_name", ""):
-            raise ValueError("DiffusionGemma requires an EntropyBound sampler_config")
-        entropy_bound = options.entropy_bound or sampler_cfg.get("entropy_bound")
-        if entropy_bound is None or entropy_bound <= 0:
-            raise ValueError(
-                f"entropy_bound must be a positive float (got {entropy_bound})"
-            )
-        # The self-conditioning matmul (probs @ embed_tokens.weight) runs over a
-        # vocab-parallel embedding shard. Hand the sampler this rank's vocab
-        # slice and TP group so it can all-reduce the partial products.
-        embed_tokens = self.model.model.embed_tokens
-        shard = embed_tokens.shard_indices
-        tp_group = get_tp_group()
-        return DiffusionSampler(
-            sampler=sampler,
-            diffusion_config=diffusion_config,
-            vocab_size=self.model_config.get_vocab_size(),
-            diffusion_states=self.diffusion_states,
-            compute_logits=self.model.compute_logits,
-            t_min=gen["t_min"],
-            t_max=gen["t_max"],
-            entropy_bound=entropy_bound,
-            confidence_threshold=gen["confidence_threshold"],
-            embed_weight=embed_tokens.weight,
-            normalizer=self.model.model.normalizer,
-            sc_vocab_start=shard.org_vocab_start_index,
-            sc_vocab_end=shard.org_vocab_end_index,
-            tp_size=tp_group.world_size,
-            tp_group_name=tp_group.unique_name,
-        ), None
-
-    def apply_staged_writes(self) -> None:
-        pass
-
-    def add_request(self, req_index: int, new_req_data: Any) -> None:
-        self._req_id_to_index[new_req_data.req_id] = req_index
-        self.diffusion_states.add_request(req_index)
-        if not new_req_data.req_id.startswith("_warmup_"):
-            prompt_len = len(new_req_data.prompt_token_ids)
-            self.diffusion_states.prompt_len[req_index].fill_(prompt_len)
-
-    def remove_request(self, req_id: str) -> None:
-        idx = self._req_id_to_index.pop(req_id, None)
-        if idx is not None:
-            self.diffusion_states.remove_request(idx)
-
-    def prepare_inputs_embeds(
-        self,
-        scheduled_encoder_inputs: dict[str, list[int]],
-        input_batch: InputBatch,
-        req_states: RequestState,
-    ) -> torch.Tensor | None:
-        if not self.supports_mm_inputs:
-            return None
-
-        mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(
-            scheduled_encoder_inputs
-        )
-        if mm_kwargs:
-            encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
-            self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
-
-        mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
-
-        if not mm_embeds:
-            # No MM tokens in this batch (e.g. all-decode step).
-            # prepare_inputs will use embed_input_ids (text-only) directly.
-            self._pending_mm_embeds = None
-            return None
-
-        # Stash raw MM ingredients for prepare_inputs to merge directly
-        # into the persistent buffer, avoiding the intermediate copy
-        # through encoder_runner.inputs_embeds.
-        self._pending_mm_embeds = (mm_embeds, is_mm_embed)
-        return None
-
-    def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
-        states = self.diffusion_states
-        num_tokens = input_batch.num_tokens
-        num_reqs = input_batch.num_reqs
-
-        # Write into the PERSISTENT inputs_embeds buffer so FULL CUDA graph
-        # replay sees the latest values at the captured address.
-        num_tokens_padded = input_batch.num_tokens_after_padding
-        inputs_embeds = self._inputs_embeds_buf[:num_tokens_padded]
-
-        # Populate embeddings: merge MM features when available,
-        # otherwise embed input_ids as text-only.
-        input_ids = input_batch.input_ids[:num_tokens]
-        if self._pending_mm_embeds is not None:
-            mm_embeds, is_mm_embed = self._pending_mm_embeds
-            self._pending_mm_embeds = None
-            inputs_embeds[:num_tokens].copy_(
-                self.model.embed_input_ids(
-                    input_ids,
-                    multimodal_embeddings=mm_embeds,
-                    is_multimodal=is_mm_embed,
-                )
-            )
-        else:
-            inputs_embeds[:num_tokens].copy_(self.model.embed_input_ids(input_ids))
-
-        # Apply self-conditioning ONLY for denoising decode requests.
-        states.step_allowed = None
-        if input_batch.num_draft_tokens > 0 and self._req_id_to_index:
-            slots_np = input_batch.idx_mapping_np[:num_reqs]
-            num_logits_np = np.diff(input_batch.cu_num_logits_np[: num_reqs + 1])
-            is_decode_indices_np = np.where(num_logits_np > 0)[0]
-            states.step_allowed = states.batch_allowed(
-                slots_np[is_decode_indices_np].tolist()
-            )
-            _apply_self_conditioning(
-                cast(DiffusionGemmaSelfConditioning, self.model.self_conditioning),
-                slots_np[is_decode_indices_np],
-                is_decode_indices_np,
-                input_batch.query_start_loc_np,
-                inputs_embeds,
-                states.self_conditioning_embeds,
-            )
-
-        return {"inputs_embeds": inputs_embeds}
-
-    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        # CUDA graph capture path — return a slice of the SAME persistent
-        # inputs_embeds buffer that `prepare_inputs` writes to at runtime,
-        # so the captured graph and runtime point to identical addresses.
-        return {"inputs_embeds": self._inputs_embeds_buf[:num_tokens]}
-
-    def postprocess_state(
-        self, idx_mapping, num_sampled, num_computed_tokens=None
-    ) -> None:
-        return None
-
-    def prepare_attn(
-        self,
-        input_batch,
-        cudagraph_mode,
-        block_tables,
-        slot_mappings,
-        attn_groups,
-        kv_cache_config,
-        for_capture=False,
-        ubatch_idx: int = 0,
-    ) -> dict[str, Any]:
-        assert ubatch_idx == 0, "DBO is not supported"
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
-        max_query_len = input_batch.num_scheduled_tokens.max().item()
-
-        # Per-request causal mode: encoder (commit) = causal,
-        # denoise = bidirectional. Pass GPU tensor so the attention
-        # backend can handle mixed batches.
-        actual_num_reqs = input_batch.num_reqs
-        slots = input_batch.idx_mapping[:actual_num_reqs]
-        # Invariant: the sampler flips is_encoder_phase to False only after a
-        # request's FINAL prompt chunk, so a prompt spanning multiple chunks
-        # (longer than the token budget) stays causal for every chunk.
-        self._causal_buf[:actual_num_reqs].copy_(
-            self.diffusion_states.is_encoder_phase[slots]
-        )
-        if actual_num_reqs < num_reqs:
-            self._causal_buf[actual_num_reqs:num_reqs] = 0
-        causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
-
-        return build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
-            seq_lens=input_batch.seq_lens,
-            max_seq_len=self.max_model_len,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            causal=causal,
-        )
-
-    num_new_sampled_tokens_per_step: int = 0
-
-
 # Penalty stub for the diffusion path: the runner reads
 # penalties_state.output_bin_counts, and post_update treats None as
 # "no penalty bookkeeping".
@@ -1110,6 +1036,9 @@ class DiffusionSampler:
     decomposed into named methods, all GPU state in pre-allocated buffers,
     no GPU→CPU syncs on the hot path.
     """
+
+    # Samples from hidden states: it computes the logits itself.
+    takes_hidden_states = True
 
     def __init__(
         self,

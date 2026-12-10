@@ -1,21 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The runner side of the deferred RecoverSSM (`DeferredRecoverSSMState`) and how
-the specialized decode installs it on `KimiK3ModelState` and the KDA metadata
-builders: CPU only, the hybrid state's base class mocked."""
+Kimi K3's runner hooks install it on the KDA metadata builders: CPU only, the
+kind's default hooks mocked."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
 from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
-from vllm.models.kimi_k3.nvidia.model_state import KimiK3ModelState
+from vllm.models.kimi_k3.nvidia.model import KimiLinearForCausalLM
 from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.state import (
     DeferredRecoverSSMState,
-    install_model_state,
 )
-from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
 
@@ -87,108 +84,61 @@ def test_bind_installs_only_on_recoverssm_kda_builders() -> None:
         assert builder.build is build
 
 
-def _fake_base_init(use_recoverssm: bool):
-    def init(self, vllm_config, model, encoder_cache, device):
-        self.max_num_reqs = 8
-        self.device = device
-        self.recoverssm = RecoverSSMState() if use_recoverssm else None
+class _Kind:
+    """The kind's default hooks, recording what the deferring builders saw."""
 
-    return init
+    def __init__(self, deferring=()) -> None:
+        self.deferring = deferring
+        self.calls: list = []
 
+    def add_request(self, state, req_index, new_req_data) -> None:
+        self.calls.append(("add_request", req_index))
 
-def _make_state(use_recoverssm: bool, model=None) -> KimiK3ModelState:
-    model = model or SimpleNamespace(specialized_decode_config=None)
-    with patch.object(
-        MambaHybridModelState, "__init__", _fake_base_init(use_recoverssm)
-    ):
-        return KimiK3ModelState(None, model, None, torch.device("cpu"))
-
-
-def test_model_state_hands_itself_to_the_specialized_decode() -> None:
-    bound: list = []
-    decode = SimpleNamespace(bind_model_state=bound.append)
-    model = SimpleNamespace(specialized_decode_config=object())
-    model.build_specialized_decode = lambda: setattr(
-        model, "specialized_decode", decode
-    )
-    state = _make_state(use_recoverssm=True, model=model)
-    assert bound == [state]
-    # Without the specialized decode the stock state is left as it is.
-    assert type(_make_state(use_recoverssm=True).recoverssm) is RecoverSSMState
-
-
-def test_install_model_state_only_with_recoverssm() -> None:
-    state = _make_state(use_recoverssm=True)
-    install_model_state(state)
-    assert type(state.recoverssm) is DeferredRecoverSSMState
-    assert state.recoverssm.pending.shape == (8,)
-    plain = _make_state(use_recoverssm=False)
-    install_model_state(plain)
-    assert plain.recoverssm is None
-    assert "add_request" not in vars(plain) and "prepare_attn" not in vars(plain)
-
-
-def test_installed_add_request_resets_the_slot_after_the_base() -> None:
-    calls = []
-
-    def base_add_request(self, req_index, new_req_data):
-        calls.append((req_index, self.recoverssm.pending[req_index].item()))
-
-    with patch.object(MambaHybridModelState, "add_request", base_add_request):
-        state = _make_state(use_recoverssm=True)
-        install_model_state(state)
-        assert isinstance(state.recoverssm, DeferredRecoverSSMState)
-        state.recoverssm.pending.fill_(3)
-        state.add_request(5, SimpleNamespace())
-    assert calls == [(5, 3)]
-    assert state.recoverssm.pending.tolist() == [3] * 5 + [0] + [3] * 2
-
-
-def test_installed_prepare_attn_binds_before_the_metadata_build() -> None:
-    groups, deferring, _ = _groups()
-    idx_mapping = torch.tensor([1, 4, 0], dtype=torch.int32)
-    input_batch = SimpleNamespace(idx_mapping=idx_mapping)
-    seen = []
-
-    def base_prepare_attn(
-        self,
-        input_batch,
-        cudagraph_mode,
-        block_tables,
-        slot_mappings,
-        attn_groups,
-        kv_cache_config,
-        for_capture=False,
-        ubatch_idx=0,
-        model_specific_attn_metadata=None,
-    ):
-        seen.append(
+    def prepare_attn(self, state, input_batch, *args) -> dict:
+        for_capture = args[5] if len(args) > 5 else False
+        self.calls.append(
             [
-                (
-                    getattr(b, "recoverssm_pending", None) is self.recoverssm.pending,
-                    b.recoverssm_request_slots,
-                )
-                for b in deferring
+                (b.recoverssm_pending is not None, b.recoverssm_request_slots)
+                for b in self.deferring
             ]
         )
         return {"for_capture": for_capture}
 
-    with patch.object(MambaHybridModelState, "prepare_attn", base_prepare_attn):
-        state = _make_state(use_recoverssm=True)
-        install_model_state(state)
-        out = state.prepare_attn(input_batch, None, (), None, groups, None)
-        assert out == {"for_capture": False}
-        assert seen[-1] == [(True, idx_mapping), (True, idx_mapping)]
 
-        out = state.prepare_attn(
-            input_batch, None, (), None, groups, None, for_capture=True
-        )
-        assert out == {"for_capture": True}
-        assert seen[-1] == [(True, None), (True, None)]
+def _model(kind: _Kind, deferred: DeferredRecoverSSMState | None):
+    model = object.__new__(KimiLinearForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.__dict__["_core"] = (None, kind)
+    model._deferred_recoverssm = deferred
+    return model
 
-    # Without the install (stock) nothing is bound.
-    plain = _make_state(use_recoverssm=True)
+
+def test_add_request_resets_the_slot_after_the_default() -> None:
+    kind = _Kind()
+    deferred = DeferredRecoverSSMState(8, torch.device("cpu"))
+    deferred.pending.fill_(3)
+    _model(kind, deferred).add_request(5, SimpleNamespace())
+    assert kind.calls == [("add_request", 5)]
+    assert deferred.pending.tolist() == [3] * 5 + [0] + [3] * 2
+
+
+def test_prepare_attn_binds_before_the_metadata_build() -> None:
     groups, deferring, _ = _groups()
-    with patch.object(MambaHybridModelState, "prepare_attn", lambda self, *a, **k: {}):
-        plain.prepare_attn(input_batch, None, (), None, groups, None)
+    for builder in deferring:
+        builder.recoverssm_pending = None
+    idx_mapping = torch.tensor([1, 4, 0], dtype=torch.int32)
+    input_batch = SimpleNamespace(idx_mapping=idx_mapping)
+    kind = _Kind(deferring)
+    model = _model(kind, DeferredRecoverSSMState(8, torch.device("cpu")))
+
+    out = model.prepare_attn(input_batch, None, (), None, groups, None)
+    assert out == {"for_capture": False}
+    assert kind.calls[-1] == [(True, idx_mapping), (True, idx_mapping)]
+    out = model.prepare_attn(input_batch, None, (), None, groups, None, True)
+    assert out == {"for_capture": True}
+    assert kind.calls[-1] == [(True, None), (True, None)]
+
+    # Without the specialized decode nothing is bound.
+    groups, deferring, _ = _groups()
+    _model(_Kind(), None).prepare_attn(input_batch, None, (), None, groups, None)
     assert all(getattr(b, "recoverssm_pending", None) is None for b in deferring)

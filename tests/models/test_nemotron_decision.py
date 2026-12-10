@@ -139,7 +139,6 @@ def test_model_uses_encoder_only_attention(config, backbone):
     from vllm.model_executor.models.nemotron_decision import (
         NemotronForDecision,
         NemotronPackedReadImpl,
-        NemotronPackedReadModelState,
     )
     from vllm.v1.worker.gpu.model_states import resolve_model_state_cls
     from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
@@ -157,11 +156,8 @@ def test_model_uses_encoder_only_attention(config, backbone):
     packed = cannot_pack(config) is None
     assert packed == (state_end_token_id(model_config.hf_config) is not None)
     assert model_config.logits_processors == [VALIDATORS[packed]]
-    model_state_cls = resolve_model_state_cls(config, backbone)
-    assert model_state_cls is (
-        NemotronPackedReadModelState if packed else EncoderOnlyModelState
-    )
-    assert issubclass(model_state_cls, EncoderOnlyModelState)
+    assert resolve_model_state_cls(config, backbone) is EncoderOnlyModelState
+    assert backbone.packs == packed
     for layer in backbone.model.layers:
         assert layer.self_attn.attn.attn_type == AttentionType.ENCODER_ONLY
         assert (type(layer.self_attn.attn.impl) is NemotronPackedReadImpl) == packed
@@ -507,7 +503,6 @@ def test_server_without_packed_reads_is_the_stock_encoder_only_model(config, bac
 
     assert attention_layout(config.model_config.hf_config) == OWN_QUESTION
     assert f"has no {STATE_END_TOKEN_ID}" in (cannot_pack(config) or "")
-    assert not hasattr(backbone, "get_model_state_cls")
     assert resolve_model_state_cls(config, backbone) is EncoderOnlyModelState
     with set_current_vllm_config(config):
         selected = get_attn_backend(
