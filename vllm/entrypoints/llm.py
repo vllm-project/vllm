@@ -861,6 +861,10 @@ class LLM(
             reset_running_requests, reset_connector
         )
 
+    def reset_encoder_cache(self) -> None:
+        """Drop cached encoder outputs, e.g. after a weight update."""
+        self.llm_engine.reset_encoder_cache()
+
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ):

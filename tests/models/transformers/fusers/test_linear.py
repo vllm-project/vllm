@@ -335,6 +335,33 @@ class DeprecatedKwargAttention(FakeAttention):
         return self.o_proj(attn_output), attn_weights
 
 
+apply_rotary = nn.Identity()
+
+
+class GlobalModuleAttention(FakeAttention):
+    """A module called as a global, like the wrappers `kernels` makes of functions,
+    belongs to no attention -> it is traced through."""
+
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        q = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, None
+        )
+        attn_output, attn_weights = attention_interface(
+            self, apply_rotary(q), k, v, attention_mask, scaling=self.scaling, **kwargs
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_output), attn_weights
+
+
 class ResidDropoutAttention(FakeAttention):
     """GPT-style dropout after `o_proj` -> the output projection is still found."""
 
@@ -1048,6 +1075,8 @@ def test_qkv_identifies_output_projection():
             ResidDropoutAttention,
             # A decorated forward with the renamed `cache` argument still traces.
             DeprecatedKwargAttention,
+            # A module outside the attention's hierarchy is traced through.
+            GlobalModuleAttention,
         ]:
             fuser = get_fuser(cls(), QKVFuser)
             assert fuser is not None

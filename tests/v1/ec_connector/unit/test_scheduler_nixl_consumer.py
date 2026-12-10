@@ -177,6 +177,32 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
     s.shutdown()
 
 
+def test_in_flight_read_settles_without_requests_after_shutdown(monkeypatch):
+    """An in-flight read still settles after its request is aborted."""
+    s = _consumer_sched(monkeypatch)
+    fake = _FakeSession()
+
+    def _fake_start(mm_hash, info, size, shape):
+        assert s._cache.alloc(mm_hash, size // _BS, shape) is not None
+        fake.started.append(mm_hash)
+        return True
+
+    monkeypatch.setattr(s, "_start_xfer", _fake_start)
+    req = _Request([_feature("h1")], params=_params("h1", 1))
+    assert s.ensure_cache_available(req, 0) is False
+    s._sessions[("h", 1)] = fake
+    s.build_connector_meta(scheduler_output=None)
+
+    # The request is aborted; the read is still in flight.
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    fake._results.completed.add("h1")
+    s.build_connector_meta(scheduler_output=None)
+    assert s.has_pending_push_work() is False
+    s.shutdown()
+
+
 @pytest.mark.parametrize("params", [None, {"x": 123}])
 def test_no_remote_announcement_is_ready(monkeypatch, params):
     s = _consumer_sched(monkeypatch)
@@ -510,4 +536,49 @@ def test_in_flight_hash_defers_without_second_transfer(monkeypatch):
 
     assert s.ensure_cache_available(req, 0) is False
     assert started == []
+    s.shutdown()
+
+
+def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
+    """Blocks of a READ in flight when its producer goes down are freed only
+    after the READ settles, and not lost with the closed session."""
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.session import ConsumerXfer
+
+    s = _consumer_sched(monkeypatch)
+    assert s._cache.alloc("h1", 2, (1, _HID)) is not None
+    data = MagicMock()
+    data.check_xfer_state.return_value = "PROC"
+    data.xfer_in_flight.return_value = False
+    xfer = ConsumerXfer(
+        mm_hash="h1",
+        block_indices=[0, 1],
+        addr=("h", 1),
+        deadline=time.monotonic() + 60,
+        data=data,
+        consumer_session_id="sess",
+    )
+    xfer.transfer_handle = 7
+
+    class _DownSession(_FakeSession):
+        def on_peer_down(self):
+            xfer.quarantine(time.monotonic())
+            self._results.quarantined.add("h1")
+
+        def take_quarantined(self):
+            return [xfer]
+
+    s._sessions[("h", 1)] = _DownSession()
+    s._in_flight.add("h1")
+    s._on_peer_down(("h", 1))
+    assert ("h", 1) not in s._sessions
+
+    s._poll_step()
+    assert s._cache.get("h1") is not None  # still being written
+
+    data.check_xfer_state.return_value = "DONE"
+    s._poll_step()
+    assert s._cache.get("h1") is None
+    assert s._orphaned_xfers == []
     s.shutdown()

@@ -494,11 +494,14 @@ def test_fp32_cache_state(
             example_prompts, max_tokens, num_logprobs
         )
 
+    # Tolerate near-ties at the top-k boundary: HF runs with bf16 cache/lm_head
+    # while vLLM uses fp32 cache state, which can reorder tied bf16 candidates.
     check_logprobs_close(
         outputs_0_lst=hf_outputs,
         outputs_1_lst=vllm_outputs,
         name_0="hf",
         name_1="vllm",
+        near_tie_tol=0.1,
     )
 
 
@@ -580,7 +583,7 @@ def test_apc_single_prompt(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts.
@@ -644,7 +647,7 @@ def test_apc_single_prompt_block_align_alignment(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts. This custom prompt is used, as it causes the most issues
@@ -725,7 +728,7 @@ def test_apc_multiple_prompts_all_cached_outputs(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts.
@@ -794,7 +797,7 @@ def test_apc_multiple_prompts_block_align_alignment(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts. This custom prompt is used, as it causes the most issues
@@ -879,7 +882,7 @@ def test_apc_multiple_prompts_partial_cached_outputs(
         pass
 
     compare_operator: Callable = (
-        check_logprobs_close if num_logprobs > 0 else check_outputs_equal  # type: ignore
+        check_logprobs_close if num_logprobs > 0 else check_outputs_equal
     )
 
     # Sample prompts.

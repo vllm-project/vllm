@@ -17,10 +17,7 @@ from starlette.background import BackgroundTask, BackgroundTasks
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 
 def create_json_response(

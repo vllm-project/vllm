@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -1554,9 +1555,10 @@ def _fused_moe_lora(
     assert output.shape[0] == topk_weights.shape[0]
     assert top_k_num == topk_weights.shape[1]
 
-    # Fast path: single fused kernel
+    # BI keeps the reduction and residual-rounding path fixed across batches.
     if (
-        not fully_sharded
+        not envs.VLLM_BATCH_INVARIANT
+        and not fully_sharded
         and max_lora_rank <= _FUSED_MOE_LORA_ONE_SHOT_MAX_RANK
         and topk_weights.shape[0] > FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS
     ):

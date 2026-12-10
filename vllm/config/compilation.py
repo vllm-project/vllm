@@ -918,7 +918,7 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
-    local_cache_dir: str = field(default=None, init=False)  # type: ignore
+    local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
     fast_moe_cold_start: bool | None = None
@@ -974,11 +974,6 @@ class CompilationConfig:
         "vllm::mamba_mixer2",
         "vllm::short_conv",
         "vllm::zaya_cca",
-        # Qwen4Exp's AMD backend still uses these splitting ops.
-        "vllm::qwen4_exp_ple_short_conv",
-        "vllm::qwen4_exp_qsa_with_output",
-        # The fused prepare calls this op instead of the one above.
-        "vllm::qwen4_exp_qsa_prepare_with_output",
         "vllm::linear_attention",
         "vllm::qwen_gdn_attention_core",
         "vllm::qwen_gdn_attention_core_fused_norm_packed",
@@ -1018,6 +1013,17 @@ class CompilationConfig:
             "cudagraph_copy_inputs",
         }
 
+        if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:
+            # Custom Inductor passes can read their source from disk in uuid().
+            ignored_factors.update(
+                {
+                    "compile_cache_save_format",
+                    "compile_ranges_endpoints",
+                    "dynamic_shapes_config",
+                    "inductor_passes",
+                    "inductor_compile_config",
+                }
+            )
         return get_compile_factors(self, ignored_factors)
 
     def __repr__(self) -> str:
@@ -1325,7 +1331,7 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
-        self.compile_sizes = computed_compile_sizes  # type: ignore
+        self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
         self.cudagraph_capture_sizes.sort()
@@ -1731,3 +1737,11 @@ class CompilationConfig:
             return []
         endpoints = sorted(set(self.compile_ranges_endpoints))
         return [Range(s + 1, e) for s, e in zip([0] + endpoints[:-1], endpoints)]
+
+    def find_compile_range(
+        self, num_tokens: int, compile_ranges: Iterable[Range]
+    ) -> Range | None:
+        """Exact compile size if listed, else the containing compile range."""
+        if self.compile_sizes and num_tokens in self.compile_sizes:
+            return Range(start=num_tokens, end=num_tokens)
+        return next((r for r in compile_ranges if num_tokens in r), None)
