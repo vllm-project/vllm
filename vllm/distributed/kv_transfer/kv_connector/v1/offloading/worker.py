@@ -43,7 +43,6 @@ class CanonicalKVCacheRefInfo:
     layer_name: str
     group_id: int
     tensor_idx: int
-    unpadded_page_size_bytes: int
 
 
 def build_canonical_kv_caches(
@@ -156,7 +155,7 @@ def build_canonical_kv_caches(
                 [[CanonicalKVCacheRef(0, block_stride)] for _ in selected_groups],
             ),
             [
-                CanonicalKVCacheRefInfo(packed_layer_name, group_id, 0, block_stride)
+                CanonicalKVCacheRefInfo(packed_layer_name, group_id, 0)
                 for group_id in selected_group_ids
             ],
         )
@@ -210,9 +209,7 @@ def build_canonical_kv_caches(
             for ref in block_data_refs[layer_name]:
                 group_refs.append(ref)
                 ref_infos.append(
-                    CanonicalKVCacheRefInfo(
-                        layer_name, group_id, ref.tensor_idx, ref.page_size_bytes
-                    )
+                    CanonicalKVCacheRefInfo(layer_name, group_id, ref.tensor_idx)
                 )
         group_data_refs.append(group_refs)
 

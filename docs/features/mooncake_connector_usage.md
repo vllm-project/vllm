@@ -250,9 +250,11 @@ The following Prometheus metrics are exported when MooncakeConnector is active, 
 
 Decode instances (`kv_consumer` or `kv_both`) can land remote KV directly into
 a host DRAM pool managed by `vllm.v1.kv_offload` (`CPUOffloadingSpec`), rather
-than holding decode GPU KV blocks while RDMA transfers are in flight. Completed
-blocks remain warm in the decode host cache for subsequent prefix hits and
-post-preemption reloads without an extra GPU-to-host copy.
+than holding decode GPU KV blocks while RDMA transfers are in flight. Stage 1
+pulls missing full blocks from the prefiller GPU into decode host DRAM; Stage 2
+loads them asynchronously from host DRAM into decode GPU blocks. Completed
+blocks stay warm in decode host DRAM for subsequent prefix reuse and
+post-preemption reloads with zero extra GPU-to-host copy.
 
 Configure RD2H on the decode instance with `kv_load_failure_policy="recompute"`:
 
@@ -263,43 +265,37 @@ vllm serve <model> \
     "kv_role": "kv_consumer",
     "kv_load_failure_policy": "recompute",
     "kv_connector_extra_config": {
-      "rd2h": true,
-      "rd2h_config": {
+      "rd2h": {
         "cpu_bytes_to_use": 34359738368,
-        "eviction_policy": "lru",
-        "sync_load_budget_bytes": 67108864,
-        "defer_timeout_s": 30.0,
-        "fallback_to_d2d": true
+        "eviction_policy": "lru"
       }
     }
   }'
 ```
 
-Key options under `rd2h_config`:
+Options under `rd2h`:
 
 - `cpu_bytes_to_use` (required): Host DRAM budget in bytes for the CPU offload
-  pool (mapped via `/dev/shm` `SharedOffloadRegion` when supported).
-- `eviction_policy` (default `"lru"`): Primary CPU tier eviction policy
-  (`"lru"` or `"arc"`).
-- `sync_load_budget_bytes` (default `0`): Maximum per-request H2D load size
-  eligible for expedited synchronous loading in the same scheduler step when at
-  least one prompt token remains to compute.
-- `defer_timeout_s` (default `30.0`): Upper bound on waiting for host pool
-  capacity or a concurrent peer pull of the same prefix before falling back.
-- `fallback_to_d2d` (default `true`): Fall back to a direct device-to-device
-  pull when a prompt exceeds host capacity or hits `defer_timeout_s`; otherwise
-  recompute locally.
-- `host_mr_chunk_bytes` (default `64 GiB`, minimum `1 MiB`, page-aligned):
-  Maximum memory-region chunk size per `TransferBackend.register_regions` call.
-  Keep this large (multi-GiB) so the host pool does not fan out into excessive
-  RDMA memory registrations.
+  pool (mapped via `/dev/shm` `SharedOffloadRegion` when supported). Must fit
+  at least one aligned host chunk.
+- `eviction_policy` (default `"lru"`): Host pool eviction policy (`"lru"` or
+  `"arc"`).
+
+Requests whose missing chunks exceed host capacity fall back automatically to
+direct device-to-device (D2D) pulls.
+
+!!! note
+    RD2H pulls use Mooncake wire `protocol_version=2`. Upgrade prefillers before
+    enabling RD2H on decoders so prefillers recognize indexed host pulls; older
+    prefillers fail closed and trigger local recompute.
 
 Current constraints: RD2H requires `blocks_per_chunk=1`,
 `transfer_mode="request"` (not `"layerwise"`),
-`kv_load_failure_policy="recompute"`, matching producer/consumer `block_size`,
-no decode/prefill context parallelism (`dcp=1`, `pcp=1`), and models whose KV
-transfer groups are all full-retention prefix-cacheable (no sliding-window,
-chunked-local, or Mamba/GDN block-skipping groups).
+`kv_load_failure_policy="recompute"`, matching producer/consumer `block_size`
+with unsplit kernel blocks, no decode/prefill context parallelism (`dcp=1`,
+`pcp=1`), no HiSparse host pools, and models whose KV transfer groups are all
+full-retention prefix-cacheable (no sliding-window, chunked-local, RSWA, or
+Mamba/GDN groups).
 
 ## Example Scripts/Code
 

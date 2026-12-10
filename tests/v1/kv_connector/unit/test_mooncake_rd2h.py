@@ -5,10 +5,9 @@
 import asyncio
 import contextlib
 import ctypes
-import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -23,6 +22,7 @@ from tests.v1.kv_connector.unit.utils import (
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+    _PROTOCOL_VERSION_RD2H,
     MooncakeConnector,
     MooncakeXferMetadata,
     MooncakeXferResponse,
@@ -33,8 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.rd2h import (
     MooncakeRD2HMetadata,
     MooncakeRD2HWorkerMetadata,
-    RD2HPullMeta,
-    build_rd2h_config,
+    RD2HLoadJob,
     build_rd2h_spec,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
@@ -44,7 +43,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend impo
 from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    RSWAManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -53,17 +55,79 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import Request
 
 _ENGINE_ID = "prefill-engine-0"
 _LAYER_NAMES = ("model.layers.0.self_attn", "model.layers.1.self_attn")
 
 
+class _MemmoveStream(CopyStream):
+    def wait_for_compute(self) -> None:
+        pass
+
+    def wait_for(self, previous: CopyStream) -> None:
+        pass
+
+    def submit(self, batch: CopyBatch, num_ops: int) -> None:
+        for i in range(num_ops):
+            ctypes.memmove(
+                int(batch.dst_ptrs[i]),
+                int(batch.src_ptrs[i]),
+                int(batch.sizes[i]),
+            )
+
+    def abort(self) -> None:
+        pass
+
+    def done(self) -> bool:
+        return True
+
+    def synchronize(self) -> None:
+        pass
+
+    def elapsed_seconds(self) -> float:
+        return 0.0
+
+
+class _MemmoveCopyEngine(CopyEngine):
+    def __init__(self, device_to_cpu: bool):
+        self.device_to_cpu = device_to_cpu
+
+    def new_stream(self) -> CopyStream:
+        return _MemmoveStream()
+
+    def new_batch(self, num_ops: int) -> CopyBatch:
+        return CopyBatch(
+            src_ptrs=np.empty(num_ops, dtype=np.uint64),
+            dst_ptrs=np.empty(num_ops, dtype=np.uint64),
+            sizes=np.empty(num_ops, dtype=np.uint64),
+        )
+
+
+class _CPUSharedRegionRuntime(DeviceRuntime):
+    """Minimal CPU runtime exercising real SharedOffloadRegion + CPUOffloadingWorker."""
+
+    capabilities = RuntimeCapabilities(cpu_offload=True, shared_region=True)
+
+    def create_copy_engine(self, *, device_to_cpu, host_memory_is_pinned, page_sizes):
+        return _MemmoveCopyEngine(device_to_cpu=device_to_cpu)
+
+
 @pytest.fixture(autouse=True)
-def _patch_cpu_offload_barrier(monkeypatch):
+def _patch_cpu_offload_runtime(monkeypatch):
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.spec._all_workers_barrier", lambda: None
+    )
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.spec.get_device_runtime",
+        lambda: _CPUSharedRegionRuntime(),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.worker.get_device_runtime",
+        lambda: _CPUSharedRegionRuntime(),
     )
 
 
@@ -83,17 +147,11 @@ def _make_kv_config(
 ) -> KVCacheConfig:
     if mla:
         spec = MLAAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=64,
-            dtype=torch.float16,
+            block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
         )
     else:
         spec = AttentionSpec(
-            block_size=block_size,
-            num_kv_heads=2,
-            head_size=64,
-            dtype=torch.float16,
+            block_size=block_size, num_kv_heads=2, head_size=64, dtype=torch.float16
         )
     groups = [
         make_kv_cache_group(
@@ -116,16 +174,14 @@ def _make_rd2h_vllm_config(
     *,
     kv_role: str = "kv_consumer",
     kv_load_failure_policy: str = "recompute",
-    rd2h_config: dict | None = None,
+    rd2h: dict | bool | None = None,
     extra_config: dict | None = None,
     tp_size: int = 1,
     block_size: int = 16,
-    enable_prefix_caching: bool = True,
 ):
     cfg_extra = dict(extra_config or {})
-    if rd2h_config is not None:
-        cfg_extra["rd2h"] = True
-        cfg_extra["rd2h_config"] = rd2h_config
+    if rd2h is not None:
+        cfg_extra["rd2h"] = rd2h
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role=kv_role,
@@ -135,7 +191,7 @@ def _make_rd2h_vllm_config(
     vllm_config.kv_transfer_config.kv_load_failure_policy = kv_load_failure_policy
     vllm_config.parallel_config.tensor_parallel_size = tp_size
     vllm_config.parallel_config.world_size = tp_size
-    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
+    vllm_config.cache_config.enable_prefix_caching = True
     return vllm_config
 
 
@@ -146,7 +202,7 @@ def _make_remote_request(
     block_size: int = 16,
     token_offset: int = 100,
     transfer_id: str | None = None,
-):
+) -> Request:
     init_none_hash(sha256)
     sampling_params = SamplingParams(max_tokens=16)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -171,15 +227,12 @@ def _make_kv_caches(
     num_blocks: int = 8, *, random: bool = False
 ) -> dict[str, torch.Tensor]:
     shape = (num_blocks, 2, 16, 2, 64)
-    if random:
-        return {
-            name: torch.randint(1, 100, shape, dtype=torch.float16).contiguous()
-            for name in _LAYER_NAMES
-        }
-    return {
-        name: torch.zeros(shape, dtype=torch.float16).contiguous()
-        for name in _LAYER_NAMES
-    }
+    gen = (
+        (lambda: torch.randint(1, 100, shape, dtype=torch.float16).contiguous())
+        if random
+        else (lambda: torch.zeros(shape, dtype=torch.float16).contiguous())
+    )
+    return {name: gen() for name in _LAYER_NAMES}
 
 
 class _FakeBlocks:
@@ -198,9 +251,6 @@ class _FakeBlocks:
 def _make_scheduler(
     *,
     num_host_chunks: int = 8,
-    sync_load_budget_bytes: int = 0,
-    defer_timeout_s: float = 30.0,
-    fallback_to_d2d: bool = True,
     tp_size: int = 1,
     block_size: int = 16,
     num_layers: int = 2,
@@ -212,12 +262,7 @@ def _make_scheduler(
     page_bytes = _group_page_bytes(kv_cfg)
     per_chunk = max(4096, ((page_bytes * num_layers + 4095) // 4096) * 4096)
     vllm_cfg = _make_rd2h_vllm_config(
-        rd2h_config={
-            "cpu_bytes_to_use": per_chunk * num_host_chunks * tp_size,
-            "sync_load_budget_bytes": sync_load_budget_bytes,
-            "defer_timeout_s": defer_timeout_s,
-            "fallback_to_d2d": fallback_to_d2d,
-        },
+        rd2h={"cpu_bytes_to_use": per_chunk * num_host_chunks * tp_size},
         tp_size=tp_size,
         block_size=block_size,
     )
@@ -227,80 +272,77 @@ def _make_scheduler(
     return connector, connector.connector_scheduler, connector.connector_scheduler._rd2h
 
 
-def _pull_job_id(connector: MooncakeConnector, req_id: str) -> int:
+def _pull_meta(connector: MooncakeConnector, req_id: str) -> PullReqMeta:
     meta = connector.build_connector_meta(MagicMock())
-    return meta.rd2h.pulls[_ENGINE_ID][req_id].job_id
+    return meta.rd2h.pulls[_ENGINE_ID][req_id]
 
 
-def _settle_rd2h(
+def _settle(
     connector: MooncakeConnector, job_id: int, *, count: int = 1, ok: bool = True
 ) -> None:
     connector.update_connector_output(
         KVConnectorOutput(
             kv_connector_worker_meta=MooncakeRD2HWorkerMetadata(
-                completed_rd2h_jobs={job_id: (count, ok)}
+                completed_jobs=[(job_id, ok)] * count
             )
         )
     )
 
 
-def _settle_h2d(
-    connector: MooncakeConnector, job_id: int, *, count: int = 1, ok: bool = True
+def _complete_request_via_rd2h(
+    connector: MooncakeConnector,
+    req: Request,
+    *,
+    expected_tokens: int,
+    gpu_blocks: list[int],
 ) -> None:
-    connector.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=MooncakeRD2HWorkerMetadata(
-                completed_h2d_jobs={job_id: (count, ok)}
-            )
-        )
-    )
+    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
+    pull = _pull_meta(connector, req.request_id)
+    assert pull.rd2h_job_id is not None
+    _settle(connector, pull.rd2h_job_id)
+    assert connector.get_num_new_matched_tokens(req, 0) == (expected_tokens, True)
+    connector.update_state_after_alloc(req, _FakeBlocks([gpu_blocks]), expected_tokens)
+    meta = connector.build_connector_meta(MagicMock())
+    assert len(meta.rd2h.h2d_jobs) == 1
+    _settle(connector, next(iter(meta.rd2h.h2d_jobs)))
+    connector.request_finished_all_groups(req, ([],))
 
 
-def test_rd2h_config_disabled_for_producer_and_when_unset():
+# -- Config & startup validation --
+
+
+def test_rd2h_spec_disabled_for_producer_and_when_unset():
     kv_cfg = _make_kv_config()
     vllm_prod = _make_rd2h_vllm_config(
-        kv_role="kv_producer",
-        rd2h_config={"cpu_bytes_to_use": 1024 * 1024},
+        kv_role="kv_producer", rd2h={"cpu_bytes_to_use": 1024 * 1024}
     )
-    assert build_rd2h_config(vllm_prod, kv_cfg) is None
-    assert build_rd2h_config(_make_rd2h_vllm_config(), kv_cfg) is None
+    assert build_rd2h_spec(vllm_prod, kv_cfg) is None
+    assert build_rd2h_spec(_make_rd2h_vllm_config(), kv_cfg) is None
+    assert build_rd2h_spec(_make_rd2h_vllm_config(rd2h=False), kv_cfg) is None
 
 
 @pytest.mark.parametrize(
     ("kwargs", "dcp", "match"),
     [
+        ({"rd2h": True}, 1, "dict"),
+        ({"rd2h": {"cpu_bytes_to_use": 0}}, 1, "cpu_bytes_to_use"),
+        ({"rd2h": {"cpu_bytes_to_use": True}}, 1, "cpu_bytes_to_use"),
         (
             {
                 "kv_load_failure_policy": "fail",
-                "rd2h_config": {"cpu_bytes_to_use": 1024 * 1024},
+                "rd2h": {"cpu_bytes_to_use": 1024 * 1024},
             },
             1,
             "recompute",
         ),
-        ({"rd2h_config": {"cpu_bytes_to_use": 0}}, 1, "cpu_bytes_to_use"),
         (
-            {"rd2h_config": {"cpu_bytes_to_use": 1024 * 1024, "blocks_per_chunk": 2}},
+            {"rd2h": {"cpu_bytes_to_use": 1024 * 1024, "blocks_per_chunk": 2}},
             1,
             "blocks_per_chunk=1",
         ),
         (
-            {"rd2h_config": {"cpu_bytes_to_use": 1024 * 1024, "defer_timeout_s": 0}},
-            1,
-            "defer_timeout_s",
-        ),
-        (
             {
-                "rd2h_config": {
-                    "cpu_bytes_to_use": 4 * 1024 * 1024,
-                    "host_mr_chunk_bytes": 4096,
-                }
-            },
-            1,
-            "host_mr_chunk_bytes",
-        ),
-        (
-            {
-                "rd2h_config": {"cpu_bytes_to_use": 4 * 1024 * 1024},
+                "rd2h": {"cpu_bytes_to_use": 4 * 1024 * 1024},
                 "extra_config": {"transfer_mode": "layerwise"},
             },
             1,
@@ -308,74 +350,67 @@ def test_rd2h_config_disabled_for_producer_and_when_unset():
         ),
         (
             {
-                "rd2h_config": {"cpu_bytes_to_use": 4 * 1024 * 1024},
+                "rd2h": {"cpu_bytes_to_use": 4 * 1024 * 1024},
                 "extra_config": {"canonical_layout": True},
             },
             1,
             "canonical_layout",
         ),
-        (
-            {"rd2h_config": {"cpu_bytes_to_use": 4 * 1024 * 1024}},
-            2,
-            "context parallelism",
-        ),
+        ({"rd2h": {"cpu_bytes_to_use": 4 * 1024 * 1024}}, 2, "context parallelism"),
+        ({"rd2h": {"cpu_bytes_to_use": 128}}, 1, "single host chunk"),
     ],
 )
-def test_rd2h_config_fails_closed_on_bad_params(kwargs, dcp, match):
+def test_rd2h_spec_fails_closed_on_bad_params(kwargs, dcp, match):
     kv_cfg = _make_kv_config()
     vllm_cfg = _make_rd2h_vllm_config(**kwargs)
     vllm_cfg.parallel_config.decode_context_parallel_size = dcp
     with pytest.raises(ValueError, match=match):
-        build_rd2h_config(vllm_cfg, kv_cfg)
+        build_rd2h_spec(vllm_cfg, kv_cfg)
 
 
-def test_rd2h_config_rejects_non_prefix_cacheable_and_forces_threshold():
+def test_rd2h_spec_namespaces_engine_id_and_rejects_windowed_groups():
     kv_cfg = _make_kv_config()
     vllm_cfg = _make_rd2h_vllm_config(
-        rd2h_config={"cpu_bytes_to_use": 4 * 1024 * 1024},
-        extra_config={
-            "store_threshold": 5,
-            "max_tracker_size": 1234,
-            "async_init": True,
-        },
+        rd2h={"cpu_bytes_to_use": 4 * 1024 * 1024},
+        extra_config={"store_threshold": 5, "async_init": True},
     )
-    cfg = build_rd2h_config(vllm_cfg, kv_cfg)
-    assert cfg is not None
-    spec = build_rd2h_spec(cfg, vllm_cfg, kv_cfg)
+    spec = build_rd2h_spec(vllm_cfg, kv_cfg)
+    assert spec is not None
     assert spec.extra_config["store_threshold"] == 0
-    assert spec.extra_config["max_tracker_size"] == 1234
     assert spec.extra_config["async_init"] is False
+    assert spec.config.engine_id.endswith("_rd2h")
+    assert spec.num_chunks > 0
 
-    with (
-        patch(
-            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.rd2h."
-            "get_offloading_group_ids",
-            return_value=(),
-        ),
-        pytest.raises(ValueError, match="prefix cacheable"),
+    attn = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float16
+    )
+    for mgr_cls, kwargs in (
+        (SlidingWindowManager, {"sliding_window": 64}),
+        (RSWAManager, {"rswa_window": 64}),
     ):
-        build_rd2h_config(vllm_cfg, kv_cfg)
+        bad_cfg = KVCacheConfig(
+            num_blocks=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["model.layers.0.self_attn"], mgr_cls.layer_config(attn, **kwargs)
+                )
+            ],
+        )
+        with pytest.raises(ValueError, match="full-retention"):
+            build_rd2h_spec(vllm_cfg, bad_cfg)
 
-    swa_layer = SlidingWindowManager.layer_config(
-        AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float16),
-        sliding_window=64,
-    )
-    swa_cfg = KVCacheConfig(
-        num_blocks=16,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["model.layers.0.self_attn"], swa_layer)],
-    )
-    with pytest.raises(ValueError, match="full-retention"):
-        build_rd2h_config(vllm_cfg, swa_cfg)
+
+# -- Data plane, MR alignment, and wire protocol --
 
 
 @pytest.mark.cpu_test
-def test_rd2h_end_to_end_data_plane_roundtrip_with_partial_tail():
+def test_rd2h_end_to_end_data_plane_roundtrip_and_row_aligned_host_mrs():
     """Verify P GPU -> D Host SharedOffloadRegion -> D GPU exact byte copy."""
     kv_cfg = _make_kv_config(num_blocks=8, block_size=16, num_layers=2)
     per_chunk = ((_group_page_bytes(kv_cfg) * 2 + 4095) // 4096) * 4096
     vllm_d = _make_rd2h_vllm_config(
-        rd2h_config={"cpu_bytes_to_use": per_chunk * 8}, block_size=16
+        rd2h={"cpu_bytes_to_use": per_chunk * 8}, block_size=16
     )
     vllm_p = _make_rd2h_vllm_config(kv_role="kv_producer", block_size=16)
 
@@ -403,30 +438,48 @@ def test_rd2h_end_to_end_data_plane_roundtrip_with_partial_tail():
     ):
         p_worker.register_kv_caches(p_caches)
         d_worker.register_kv_caches(d_caches)
-        assert d_worker._rd2h is not None
-        assert d_worker._rd2h.host_layout_fields()["registered_row_offsets"] == [-1, -1]
-        assert d_worker._rd2h.host_kv_layout_id != d_worker.kv_layout_id
+        assert d_worker._rd2h is not None and d_worker._rd2h.host_layout is not None
+        assert d_worker._rd2h.host_layout.registered_row_offsets == [-1, -1]
+
+        # Regression: host_buffer_regions cuts strictly on row_stride multiples.
+        offload_worker = d_worker._rd2h._offload_worker
+        assert offload_worker is not None and offload_worker._mmap_region is not None
+        row_stride = offload_worker._mmap_region._row_stride
+        split_regions = offload_worker.host_buffer_regions(
+            max_chunk_bytes=row_stride * 2 + 4096
+        )
+        assert len(split_regions) == 4
+        assert all(r.nbytes == row_stride * 2 for r in split_regions)
 
         # 53-token prompt: 3 full blocks (0..2) + 5-token partial tail (3).
         p_blocks = [5, 2, 7, 4]
         host_chunks = [1, 3, 0]
         src_indices = [0, 1, 2]
-
-        rd2h_pull = RD2HPullMeta(
-            req_id="req-tail",
-            job_id=0,
+        pull_meta = PullReqMeta(
+            d_req_id="req-tail",
             transfer_id="tx-tail",
+            local_block_ids=[host_chunks],
             remote_engine_id="prefill-0",
             remote_bootstrap_addr="127.0.0.1:18998",
-            host_block_ids=[host_chunks],
+            rd2h_job_id=0,
             src_block_indices=[src_indices],
         )
-        pull_meta = d_worker._rd2h.to_pull_req_meta(rd2h_pull)
         xfer_meta = d_worker._build_pull_metadata(
-            {"req-tail": pull_meta}, include_layout=True, use_host_layout=True
+            {"req-tail": pull_meta}, include_layout=True
         )
-        assert xfer_meta.layout_id == d_worker._rd2h.host_kv_layout_id
+        assert xfer_meta.protocol_version == _PROTOCOL_VERSION_RD2H
+        assert xfer_meta.layout_id == d_worker._rd2h.host_layout.layout_id
         assert xfer_meta.req_src_block_indices == {"req-tail": [src_indices]}
+        assert xfer_meta.rd2h_block_sizes == [16]
+
+        # Non-writer ranks blank wire block/index lists while preserving completion.
+        d_worker._rd2h._is_host_writer = False
+        nw_meta = d_worker._build_pull_metadata(
+            {"req-tail": pull_meta}, include_layout=False
+        )
+        assert nw_meta.req_blocks["req-tail"] == ("tx-tail", [[]])
+        assert nw_meta.req_src_block_indices == {"req-tail": [[]]}
+        d_worker._rd2h._is_host_writer = True
 
         local_regions, remote_regions, err = p_worker._prepare_transfer_regions(
             xfer_meta
@@ -457,218 +510,128 @@ def test_rd2h_end_to_end_data_plane_roundtrip_with_partial_tail():
         assert copied_ranges == [2 * 3]
 
         d_gpu_blocks = [2, 6, 1]
-        load_job = SimpleNamespace(
+        load_job = RD2HLoadJob(
             job_id=10,
             req_id="req-tail",
             src_spec=CPULoadStoreSpec(host_chunks),
             dst_spec=GPULoadStoreSpec(d_gpu_blocks, [3], [0]),
-            sync=True,
         )
-        d_worker._rd2h.start_load_kv(MooncakeRD2HMetadata(h2d_jobs={10: load_job}))
+        d_worker._rd2h.start_h2d_and_failures(
+            MooncakeRD2HMetadata(h2d_jobs={10: load_job})
+        )
+        res = d_worker.get_transfer_results()
+        assert "req-tail" in res.finished_recving and not res.failed_recving
 
         for name in _LAYER_NAMES:
             for p_blk, d_blk in zip(p_blocks[:3], d_gpu_blocks):
                 assert torch.equal(p_caches[name][p_blk], d_caches[name][d_blk])
             assert torch.all(d_caches[name][0] == 0)
 
+        # Sleep keeps host MR; shutdown unregisters host MR before unmapping.
+        events: list[str] = []
+        orig_unreg = d_worker.transfer_backend.unregister_regions
+        orig_offload_shutdown = offload_worker.shutdown
+        d_worker.transfer_backend.unregister_regions = lambda regs: (
+            events.append("unreg"),
+            orig_unreg(regs),
+        )[-1]
+        offload_worker.shutdown = lambda: (
+            events.append("unmap"),
+            orig_offload_shutdown(),
+        )[-1]
+        d_worker.unregister_kv_caches()
+        assert events == ["unreg"]
+        events.clear()
+        d_worker.shutdown()
+        assert events == ["unreg", "unmap"]
+        p_worker.shutdown()
+
+
+def test_rd2h_protocol_version_and_layout_guards():
+    kv_cfg = _make_kv_config(num_blocks=8)
+    vllm_p = _make_rd2h_vllm_config(kv_role="kv_producer")
+    vllm_d = _make_rd2h_vllm_config(rd2h={"cpu_bytes_to_use": 4 * 1024 * 1024})
+
+    with (
+        mooncake_register_worker(kv_cfg, kv_role="kv_producer", vllm_config=vllm_p) as (
+            p_worker,
+            _,
+        ),
+        mooncake_register_worker(kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d) as (
+            d_worker,
+            _,
+        ),
+    ):
+        p_worker.register_kv_caches(_make_kv_caches(8))
+        d_worker.register_kv_caches(_make_kv_caches(8))
+
+        assert d_worker._rd2h is not None
+        with pytest.raises(ValueError, match="kernel blocks"):
+            d_worker._rd2h.register_kv_caches(
+                _make_kv_caches(8), physical_blocks_per_logical_kv_block=2
+            )
+
+        pull = PullReqMeta(
+            d_req_id="r1",
+            transfer_id="tx1",
+            local_block_ids=[[0]],
+            remote_engine_id="p0",
+            remote_bootstrap_addr="127.0.0.1:1",
+            rd2h_job_id=1,
+            src_block_indices=[[0]],
+        )
+        xfer = d_worker._build_pull_metadata({"r1": pull}, include_layout=True)
+
+        # Layerwise producer fails closed on protocol_version=2.
+        p_worker._layerwise = True
+        with pytest.raises(ValueError, match="same transfer_mode"):
+            asyncio.run(p_worker.send_kv_to_decode(b"id", MagicMock(), xfer))
+        p_worker._layerwise = False
+
+        # Producer rejects block-size mismatch once at layout preparation.
+        xfer.rd2h_block_sizes = [32]
+        _, _, err = p_worker._prepare_transfer_regions(xfer)
+        assert err is not None and "block size mismatch" in err
+
+        # Producer rejects NULL_BLOCK_ID and out-of-range indices in pairing.
+        xfer.rd2h_block_sizes = [16]
+        local_regions, remote_regions, err = p_worker._prepare_transfer_regions(xfer)
+        assert err is None
+        null_send = SendBlockMeta(
+            p_req_id="p1",
+            transfer_id="tx1",
+            local_block_ids=[[NULL_BLOCK_ID]],
+            ready=asyncio.Event(),
+        )
+        with pytest.raises(ValueError, match="skipped producer block"):
+            p_worker._get_request_block_runs(
+                "r1", null_send, xfer, local_regions, remote_regions
+            )
+        oob_send = SendBlockMeta(
+            p_req_id="p2",
+            transfer_id="tx1",
+            local_block_ids=[[]],
+            ready=asyncio.Event(),
+        )
+        with pytest.raises(ValueError, match="out of range"):
+            p_worker._get_request_block_runs(
+                "r1", oob_send, xfer, local_regions, remote_regions
+            )
+
         d_worker.shutdown()
         p_worker.shutdown()
 
 
-def test_rd2h_warm_host_hit_reuses_cache_and_releases_prefiller():
-    connector, _, _ = _make_scheduler(num_host_chunks=8)
-    req1 = _make_remote_request("r1", num_tokens=53, token_offset=10)
-    assert connector.get_num_new_matched_tokens(req1, 0) == (None, False)
-    meta = connector.build_connector_meta(MagicMock())
-    pull = meta.rd2h.pulls[_ENGINE_ID]["r1"]
-    assert pull.src_block_indices == [[0, 1, 2]]
-    assert len(pull.host_block_ids[0]) == 3
-
-    _settle_rd2h(connector, pull.job_id)
-    assert connector.get_num_new_matched_tokens(req1, 0) == (48, True)
-    connector.update_state_after_alloc(req1, _FakeBlocks([[1, 2, 3, 4]]), 48)
-    meta2 = connector.build_connector_meta(MagicMock())
-    assert len(meta2.rd2h.h2d_jobs) == 1
-    _settle_h2d(connector, next(iter(meta2.rd2h.h2d_jobs)))
-
-    # Request 2 with identical prefix hits warm host cache and releases P.
-    req2 = _make_remote_request("r2", num_tokens=53, token_offset=10)
-    assert connector.get_num_new_matched_tokens(req2, 0) == (48, True)
-    meta3 = connector.build_connector_meta(MagicMock())
-    assert not meta3.rd2h.pulls
-    assert meta3.reqs_to_recv[_ENGINE_ID]["r2"].local_block_ids == []
-
-
-@pytest.mark.parametrize("r1_succeeds", [True, False])
-def test_rd2h_concurrent_duplicate_prefix_dedup_and_recovery(r1_succeeds):
-    connector, _, _ = _make_scheduler(num_host_chunks=8)
-    r1 = _make_remote_request("r1", num_tokens=36, token_offset=77)
-    r2 = _make_remote_request("r2", num_tokens=36, token_offset=77)
-
-    assert connector.get_num_new_matched_tokens(r1, 0) == (None, False)
-    job1 = _pull_job_id(connector, "r1")
-
-    # R2 sees HIT_PENDING and defers without issuing a duplicate RD2H pull.
-    assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
-    assert not connector.build_connector_meta(MagicMock()).rd2h.pulls
-
-    _settle_rd2h(connector, job1, ok=r1_succeeds)
-    if r1_succeeds:
-        assert connector.get_num_new_matched_tokens(r2, 0) == (32, True)
-        meta3 = connector.build_connector_meta(MagicMock())
-        assert not meta3.rd2h.pulls
-        assert "r2" in meta3.reqs_to_recv[_ENGINE_ID]
-    else:
-        assert connector.get_num_new_matched_tokens(r1, 0) == (0, False)
-        assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
-        meta3 = connector.build_connector_meta(MagicMock())
-        assert "r2" in meta3.rd2h.pulls[_ENGINE_ID]
-
-
-@pytest.mark.parametrize("fail_pull", [False, True])
-def test_rd2h_pull_never_leaks_to_finished_or_failed_recving(fail_pull):
+def test_rd2h_dual_layout_id_ack_isolation():
     kv_cfg = _make_kv_config(num_blocks=8)
-    vllm_d = _make_rd2h_vllm_config(rd2h_config={"cpu_bytes_to_use": 4 * 1024 * 1024})
-    with mooncake_register_worker(
-        kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d
-    ) as (worker, _):
-        assert worker._rd2h is not None
-        pull = PullReqMeta(
-            d_req_id="r-iso",
-            transfer_id="tx-iso",
-            local_block_ids=[[0, 1]],
-            remote_engine_id="p0",
-            remote_bootstrap_addr="127.0.0.1:1",
-            rd2h_job_id=42,
-            src_block_indices=[[0, 1]],
-        )
-        pull.pull_tasks_count = 1
-        if fail_pull:
-            worker._handle_failed_recv(
-                {"r-iso": pull}, ["r-iso"], "simulated rdma error"
-            )
-        else:
-            worker._complete_pull_task(pull)
-
-        res = worker.get_transfer_results()
-        assert res.finished_recving == set()
-        assert res.failed_recving == set()
-        assert worker.get_block_ids_with_load_errors() == set()
-
-        wmeta = worker.build_connector_worker_meta()
-        assert isinstance(wmeta, MooncakeRD2HWorkerMetadata)
-        assert wmeta.completed_rd2h_jobs == {42: (1, not fail_pull)}
-        worker.shutdown()
-
-
-def test_rd2h_reset_cache_refuses_while_inflight_and_succeeds_when_quiescent():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=8)
-    req = _make_remote_request("r-reset", num_tokens=36, token_offset=11)
-    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-    assert connector.has_pending_push_work()
-    assert connector.reset_cache() is False
-
-    job_id = _pull_job_id(connector, "r-reset")
-    assert connector.reset_cache() is False
-
-    _settle_rd2h(connector, job_id)
-    assert not connector.has_pending_push_work()
-    assert connector.reset_cache() is True
-    assert rd2h.manager.get_num_available_chunks() == rd2h.spec.num_chunks
-
-
-def test_rd2h_partial_prepare_store_rolls_back_without_leaking_chunks():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=4)
-    avail_before = rd2h.manager.get_num_available_chunks()
-    req = _make_remote_request("r-partial", num_tokens=50, token_offset=20)
-    orig_prepare = rd2h.manager.prepare_store
-
-    def partial_prepare(keys, ctx, trigger):
-        out = orig_prepare(keys[:1], ctx, trigger=trigger)
-        assert out is not None
-        out.keys_to_retry = list(keys[1:])
-        return out
-
-    with patch.object(rd2h.manager, "prepare_store", side_effect=partial_prepare):
-        assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-
-    assert rd2h.manager.get_num_available_chunks() == avail_before
-    assert not rd2h.has_pending_push_work()
-
-
-def test_rd2h_oversized_prompt_falls_back_to_d2d():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=2, fallback_to_d2d=True)
-    req = _make_remote_request("r-big", num_tokens=68, token_offset=30)
-    assert connector.get_num_new_matched_tokens(req, 0) == (68, True)
-    connector.request_finished_all_groups(req, ([],))
-    assert "r-big" not in rd2h._states
-
-
-def test_rd2h_incomplete_transfer_params_declines_without_crashing():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=8, fallback_to_d2d=False)
-    avail_before = rd2h.manager.get_num_available_chunks()
-    req = _make_remote_request("r-bad-params", num_tokens=36, token_offset=31)
-    assert req.kv_transfer_params is not None
-    del req.kv_transfer_params["transfer_id"]
-    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
-    assert rd2h.manager.get_num_available_chunks() == avail_before
-
-
-def test_rd2h_eviction_before_alloc_recovers_without_crashing():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=8)
-    req = _make_remote_request("r-evict", num_tokens=36, token_offset=33)
-    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-    _settle_rd2h(connector, _pull_job_id(connector, "r-evict"))
-    assert connector.get_num_new_matched_tokens(req, 0) == (32, True)
-
-    # Simulate an eviction race before update_state_after_alloc.
-    rd2h.manager.reset_cache()
-    connector.update_state_after_alloc(req, _FakeBlocks([[1, 2, 3]]), 32)
-    meta = connector.build_connector_meta(MagicMock())
-    assert "r-evict" in meta.rd2h.failed_load_reqs
-    assert not meta.rd2h.h2d_jobs
-
-    # Worker must deliver failed_load_reqs even when pulls and h2d_jobs are empty.
-    kv_cfg = _make_kv_config(num_blocks=8)
-    vllm_d = _make_rd2h_vllm_config(rd2h_config={"cpu_bytes_to_use": 4 * 1024 * 1024})
-    with mooncake_register_worker(
-        kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d
-    ) as (worker, _):
-        worker.start_load_kv(meta)
-        res = worker.get_transfer_results()
-        assert "r-evict" in res.finished_recving
-        assert "r-evict" in res.failed_recving
-        worker.shutdown()
-
-
-def test_rd2h_sync_h2d_leaves_at_least_one_token_to_compute():
-    connector, _, _ = _make_scheduler(
-        num_host_chunks=8, sync_load_budget_bytes=1024 * 1024 * 1024
-    )
-    # 33 tokens -> 32 cached (< 33, leaves 1 token to compute -> sync load).
-    r1 = _make_remote_request("r-sync", num_tokens=33, token_offset=50)
-    assert connector.get_num_new_matched_tokens(r1, 0) == (None, False)
-    _settle_rd2h(connector, _pull_job_id(connector, "r-sync"))
-    assert connector.get_num_new_matched_tokens(r1, 0) == (32, False)
-
-    # Exact 32 tokens == cached tokens -> must remain async.
-    r2 = _make_remote_request("r-exact", num_tokens=32, token_offset=50)
-    assert connector.get_num_new_matched_tokens(r2, 0) == (32, True)
-
-
-@pytest.mark.asyncio
-async def test_rd2h_dual_layout_id_ack_isolation():
-    kv_cfg = _make_kv_config(num_blocks=8)
-    vllm_d = _make_rd2h_vllm_config(rd2h_config={"cpu_bytes_to_use": 4 * 1024 * 1024})
+    vllm_d = _make_rd2h_vllm_config(rd2h={"cpu_bytes_to_use": 4 * 1024 * 1024})
     with mooncake_register_worker(
         kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d
     ) as (worker, _):
         worker.register_kv_caches(_make_kv_caches(8))
-        assert worker._rd2h is not None
-        host_id = worker._rd2h.host_kv_layout_id
-        assert worker.kv_layout_id != host_id
+        assert worker._rd2h is not None and worker._rd2h.host_layout is not None
+        host_id = worker._rd2h.host_layout.layout_id
 
-        # Ack GPU layout for peer; host pull must still include host layout.
         worker._acked_layout_peers.add("tcp://peer:1234")
         assert "tcp://peer:1234" not in worker._rd2h.acked_layout_peers
 
@@ -695,316 +658,287 @@ async def test_rd2h_dual_layout_id_ack_isolation():
         mc_mod = (
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
         )
+        pull = PullReqMeta(
+            d_req_id="r-host",
+            transfer_id="tx-h",
+            local_block_ids=[[0]],
+            remote_engine_id="p0",
+            remote_bootstrap_addr="127.0.0.1:1",
+            rd2h_job_id=7,
+            src_block_indices=[[0]],
+        )
+        pull.pull_tasks_count = 1
         with (
             patch(f"{mc_mod}.make_zmq_socket", side_effect=fake_ctx),
             patch(f"{mc_mod}._lost_peer_monitor", side_effect=fake_ctx),
             patch(f"{mc_mod}._recv_unless_lost", AsyncMock(return_value=reply)),
         ):
-            pull = PullReqMeta(
-                d_req_id="r-host",
-                transfer_id="tx-h",
-                local_block_ids=[[0]],
-                remote_engine_id="p0",
-                remote_bootstrap_addr="127.0.0.1:1",
-                rd2h_job_id=7,
-                src_block_indices=[[0]],
-            )
-            pull.pull_tasks_count = 1
-            await worker.receive_kv_from_single_worker(
-                "tcp://peer:1234", {"r-host": pull}, use_host_layout=True
+            asyncio.run(
+                worker.receive_kv_from_single_worker(
+                    "tcp://peer:1234", {"r-host": pull}
+                )
             )
         assert len(sent) == 1
+        assert sent[0].protocol_version == _PROTOCOL_VERSION_RD2H
         assert sent[0].layout_id == host_id
-        assert (
-            sent[0].kv_caches_base_addr
-            == worker._rd2h.host_layout_fields()["kv_caches_base_addr"]
-        )
+        assert sent[0].rd2h_block_sizes == [16]
         assert "tcp://peer:1234" in worker._rd2h.acked_layout_peers
         worker.shutdown()
 
 
-def test_pair_rd2h_blocks_handles_null_host_zero_and_bounds():
-    kv_cfg = _make_kv_config(num_blocks=8, include_mamba=True)
-    vllm_p = _make_rd2h_vllm_config(kv_role="kv_producer")
-    with mooncake_register_worker(
-        kv_cfg, kv_role="kv_producer", vllm_config=vllm_p
-    ) as (worker, _):
-        # Host chunk id 0 is valid (never treated as NULL_BLOCK_ID).
-        local_ids = [[10, 11, 12, 13], [4, 5, 6, 7]]
-        host_ids = [[0, 2], [0, 3]]
-        src_indices = [[0, 2], [1, 3]]
-        paired_local, paired_host = worker._pair_rd2h_blocks(
-            local_ids, host_ids, src_indices, remote_block_sizes=[16, 16]
-        )
-        assert paired_local == [[10, 12], [5, 7]]
-        assert paired_host == [[0, 2], [0, 3]]
-
-        with pytest.raises(ValueError, match="skipped producer block"):
-            worker._pair_rd2h_blocks(
-                [[NULL_BLOCK_ID, 11], [4, 5]], [[0], []], [[0], []]
-            )
-        with pytest.raises(ValueError, match="skipped producer block"):
-            worker._pair_rd2h_blocks(
-                [[10, 11], [NULL_BLOCK_ID, 5]], [[], [0]], [[], [0]]
-            )
-        with pytest.raises(ValueError, match="host chunk id out of range"):
-            worker._pair_rd2h_blocks(local_ids, [[-1], []], [[0], []])
-        with pytest.raises(ValueError, match="block size mismatch"):
-            worker._pair_rd2h_blocks(
-                local_ids, host_ids, src_indices, remote_block_sizes=[32, 16]
-            )
-        with pytest.raises(ValueError, match="out of range"):
-            worker._pair_rd2h_blocks(local_ids, [[0], []], [[99], []])
-        with pytest.raises(ValueError, match="count mismatch"):
-            worker._pair_rd2h_blocks(local_ids, [[0, 1], []], [[0], []])
-        worker.shutdown()
+# -- Scheduler state machine & regression tests --
 
 
-def test_rd2h_abort_while_inflight_keeps_chunks_pinned_without_duplicate_pull():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=8)
-    req = _make_remote_request("r-abort", num_tokens=36, token_offset=88)
-    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-    job_id = _pull_job_id(connector, "r-abort")
-    avail_while_inflight = rd2h.manager.get_num_available_chunks()
+def test_rd2h_lru_head_eviction_gap_pulls_exact_holes_without_stall():
+    """Regression: evicted chunk 0 + resident chunks 1-2 + new chunk 3 pulls [0, 3]."""
+    connector, _, _ = _make_scheduler(num_host_chunks=4)
+    r1 = _make_remote_request("r1", num_tokens=50, token_offset=10)
+    _complete_request_via_rd2h(connector, r1, expected_tokens=48, gpu_blocks=[1, 2, 3])
 
-    req.status = RequestStatus.FINISHED_ABORTED
-    delay, _ = connector.request_finished_all_groups(req, ([],))
-    assert delay is False
-    assert not connector.build_connector_meta(MagicMock()).reqs_to_recv
-    assert rd2h.manager.get_num_available_chunks() == avail_while_inflight
-    assert connector.has_pending_push_work()
+    # Touch [B1, B2] so they are fresher in LRU than B0.
+    r_touch = _make_remote_request("r-touch", num_tokens=50, token_offset=10)
+    assert connector.get_num_new_matched_tokens(r_touch, 16) == (32, True)
+    connector.update_state_after_alloc(r_touch, _FakeBlocks([[1, 2, 3]]), 32)
+    h2d_id = next(iter(connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs))
+    _settle(connector, h2d_id)
+    connector.request_finished_all_groups(r_touch, ([],))
 
-    _settle_rd2h(connector, job_id)
-    assert not connector.has_pending_push_work()
-    assert rd2h.manager.get_num_available_chunks() == rd2h.spec.num_chunks
-
-
-@pytest.mark.parametrize("fallback_to_d2d", [True, False])
-def test_rd2h_defer_timeout_falls_back_cleanly(fallback_to_d2d):
-    connector, _, rd2h = _make_scheduler(
-        num_host_chunks=8, defer_timeout_s=0.05, fallback_to_d2d=fallback_to_d2d
+    # Insert 2 unrelated blocks to evict B0 (leaves B1, B2 warm).
+    r_evict = _make_remote_request("r-evict", num_tokens=34, token_offset=5000)
+    _complete_request_via_rd2h(
+        connector, r_evict, expected_tokens=32, gpu_blocks=[4, 5]
     )
-    r1 = _make_remote_request("r1", num_tokens=36, token_offset=99)
-    r2 = _make_remote_request("r2", num_tokens=36, token_offset=99)
+
+    # New request shares prefix [B0, B1, B2] + new suffix B3 -> pulls ONLY [0, 3].
+    r2 = _make_remote_request("r2", num_tokens=66, token_offset=10)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
+    pull = _pull_meta(connector, "r2")
+    assert pull.src_block_indices == [[0, 3]]
+    assert len(pull.local_block_ids[0]) == 2
+    assert pull.rd2h_job_id is not None
+
+    _settle(connector, pull.rd2h_job_id)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (64, True)
+
+
+def test_rd2h_warm_prefix_pinned_across_stage1_prevents_self_eviction():
+    """Regression: warm [B0, B1] stay pinned while pulling [B2, B3] in 4-chunk pool."""
+    connector, _, rd2h = _make_scheduler(num_host_chunks=4)
+    r1 = _make_remote_request("r1", num_tokens=34, token_offset=20)
+    _complete_request_via_rd2h(connector, r1, expected_tokens=32, gpu_blocks=[1, 2])
+
+    r_fill = _make_remote_request("r-fill", num_tokens=34, token_offset=9000)
+    _complete_request_via_rd2h(connector, r_fill, expected_tokens=32, gpu_blocks=[3, 4])
+
+    r2 = _make_remote_request("r2", num_tokens=66, token_offset=20)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
+    pull = _pull_meta(connector, "r2")
+    assert pull.src_block_indices == [[2, 3]]
+    assert pull.rd2h_job_id is not None
+
+    _settle(connector, pull.rd2h_job_id)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (64, True)
+    connector.request_finished_all_groups(r2, ([],))
+    assert rd2h.manager.get_num_available_chunks() == 4
+
+
+def test_rd2h_invalidated_write_pending_chunk_does_not_crash_on_settle():
+    """Regression: chunks removed during on_step_end do not crash re-pinning."""
+    connector, _, rd2h = _make_scheduler(num_host_chunks=8)
+    req = _make_remote_request("r-inv", num_tokens=36, token_offset=25)
+    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
+    pull = _pull_meta(connector, "r-inv")
+    assert pull.rd2h_job_id is not None
+
+    # Simulate chunks being removed (e.g. invalidated while write-pending) when
+    # on_step_end completes the store.
+    orig_on_step_end = rd2h.manager.on_step_end
+
+    def on_step_end_dropping_chunks(ctx):
+        res = orig_on_step_end(ctx)
+        rd2h.manager.reset_cache()
+        return res
+
+    with patch.object(
+        rd2h.manager, "on_step_end", side_effect=on_step_end_dropping_chunks
+    ):
+        _settle(connector, pull.rd2h_job_id, ok=True)
+
+    # No chunks survived, so contiguous prefix hit is 0 -> local recompute.
+    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+    connector.request_finished_all_groups(req, ([],))
+    assert rd2h.manager.get_num_available_chunks() == 8
+
+
+def test_rd2h_saturated_pool_unpins_warm_hits_and_falls_back_to_d2d():
+    connector, _, rd2h = _make_scheduler(num_host_chunks=3)
+    r1 = _make_remote_request("r1", num_tokens=34, token_offset=30)
+    _complete_request_via_rd2h(connector, r1, expected_tokens=32, gpu_blocks=[1, 2])
+
+    # 2 warm + 2 missing = 4 > 3 pool capacity -> immediate D2D fallback.
+    r2 = _make_remote_request("r2", num_tokens=66, token_offset=30)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (66, True)
+    assert rd2h.manager.get_num_available_chunks() == 3
+    assert not rd2h.has_pending_push_work()
+
+
+def test_rd2h_warm_host_hit_reuses_cache_and_releases_prefiller():
+    connector, _, _ = _make_scheduler(num_host_chunks=8)
+    r1 = _make_remote_request("r1", num_tokens=53, token_offset=40)
+    _complete_request_via_rd2h(connector, r1, expected_tokens=48, gpu_blocks=[1, 2, 3])
+
+    r2 = _make_remote_request("r2", num_tokens=53, token_offset=40)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (48, True)
+    meta = connector.build_connector_meta(MagicMock())
+    assert not meta.rd2h.pulls
+    assert meta.reqs_to_recv[_ENGINE_ID]["r2"].local_block_ids == []
+
+
+@pytest.mark.parametrize("r1_succeeds", [True, False])
+def test_rd2h_concurrent_duplicate_prefix_dedup_and_recovery(r1_succeeds):
+    connector, _, _ = _make_scheduler(num_host_chunks=8)
+    r1 = _make_remote_request("r1", num_tokens=36, token_offset=77)
+    r2 = _make_remote_request("r2", num_tokens=36, token_offset=77)
 
     assert connector.get_num_new_matched_tokens(r1, 0) == (None, False)
-    assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
+    pull1 = _pull_meta(connector, "r1")
+    assert pull1.rd2h_job_id is not None
 
-    rd2h._states["r2"].defer_start = time.monotonic() - 1.0
-    result = connector.get_num_new_matched_tokens(r2, 0)
-    if fallback_to_d2d:
-        assert result == (36, True)
+    # R2 sees HIT_PENDING and defers WITHOUT releasing P.
+    assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
+    meta2 = connector.build_connector_meta(MagicMock())
+    assert not meta2.rd2h.pulls and not meta2.reqs_to_recv
+
+    _settle(connector, pull1.rd2h_job_id, ok=r1_succeeds)
+    if r1_succeeds:
+        assert connector.get_num_new_matched_tokens(r2, 0) == (32, True)
+        meta3 = connector.build_connector_meta(MagicMock())
+        assert not meta3.rd2h.pulls and "r2" in meta3.reqs_to_recv[_ENGINE_ID]
     else:
-        assert result == (0, False)
+        assert connector.get_num_new_matched_tokens(r1, 0) == (0, False)
+        assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
         assert (
-            "r2" in connector.build_connector_meta(MagicMock()).reqs_to_recv[_ENGINE_ID]
+            "r2" in connector.build_connector_meta(MagicMock()).rd2h.pulls[_ENGINE_ID]
         )
 
 
-def test_rd2h_sleep_keeps_host_mr_and_shutdown_unregisters_before_unmap():
+def test_rd2h_stage1_failure_preserves_surviving_warm_prefix():
+    connector, _, _ = _make_scheduler(num_host_chunks=8)
+    r1 = _make_remote_request("r1", num_tokens=34, token_offset=88)
+    _complete_request_via_rd2h(connector, r1, expected_tokens=32, gpu_blocks=[1, 2])
+
+    r2 = _make_remote_request("r2", num_tokens=66, token_offset=88)
+    assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
+    pull2 = _pull_meta(connector, "r2")
+    assert pull2.src_block_indices == [[2, 3]]
+    assert pull2.rd2h_job_id is not None
+    _settle(connector, pull2.rd2h_job_id, ok=False)
+    # Stage-1 already pulled transfer_id once; failure must not emit a duplicate
+    # release pull for the same transfer_id.
+    assert not connector.build_connector_meta(MagicMock()).reqs_to_recv
+
+    assert connector.get_num_new_matched_tokens(r2, 0) == (32, True)
+
+
+def test_rd2h_fail_alloc_sets_load_failed_preventing_retry_loop():
+    connector, _, rd2h = _make_scheduler(num_host_chunks=8)
+    r1 = _make_remote_request("r1", num_tokens=36, token_offset=99)
+    assert connector.get_num_new_matched_tokens(r1, 0) == (None, False)
+    pull = _pull_meta(connector, "r1")
+    assert pull.rd2h_job_id is not None
+    _settle(connector, pull.rd2h_job_id)
+    assert connector.get_num_new_matched_tokens(r1, 0) == (32, True)
+
+    connector.update_state_after_alloc(r1, _FakeBlocks([[1, 2, 3]]), 20)
+    meta = connector.build_connector_meta(MagicMock())
+    assert "r1" in meta.rd2h.failed_load_reqs and not meta.rd2h.h2d_jobs
+    assert connector.get_num_new_matched_tokens(r1, 0) == (0, False)
+    assert rd2h.manager.get_num_available_chunks() == 8
+
+
+@pytest.mark.parametrize("fail_pull", [False, True])
+def test_rd2h_pull_isolation_and_empty_worker_addrs_settlement(fail_pull):
     kv_cfg = _make_kv_config(num_blocks=8)
-    vllm_d = _make_rd2h_vllm_config(rd2h_config={"cpu_bytes_to_use": 4 * 1024 * 1024})
+    vllm_d = _make_rd2h_vllm_config(rd2h={"cpu_bytes_to_use": 4 * 1024 * 1024})
     with mooncake_register_worker(
         kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d
     ) as (worker, _):
-        worker.register_kv_caches(_make_kv_caches(8))
         assert worker._rd2h is not None
-        assert len(worker._rd2h._registered_host_regions) >= 1
-
-        events: list[str] = []
-        orig_unreg = worker.transfer_backend.unregister_regions
-        orig_offload_shutdown = worker._rd2h._offload_worker.shutdown
-
-        def record_unreg(regions):
-            events.append(f"unreg:{len(regions)}")
-            return orig_unreg(regions)
-
-        def record_offload_shutdown():
-            events.append("offload_shutdown")
-            return orig_offload_shutdown()
-
-        worker.transfer_backend.unregister_regions = record_unreg
-        worker._rd2h._offload_worker.shutdown = record_offload_shutdown
-
-        # Sleep / wake touches GPU MRs only, leaving host regions intact.
-        worker.unregister_kv_caches()
-        assert len(worker._rd2h._registered_host_regions) >= 1
-        assert "offload_shutdown" not in events
-
-        # Shutdown stops receiver_loop before unregistering host MRs and unmapping.
-        events.clear()
-        with (
-            patch.object(worker.receiver_loop, "is_running", return_value=True),
-            patch.object(
-                worker.receiver_loop,
-                "call_soon_threadsafe",
-                side_effect=lambda fn, *a: events.append("receiver_stop"),
-            ),
-            patch.object(
-                worker._mooncake_receiver_t,
-                "join",
-                side_effect=lambda *a, **kw: events.append("receiver_joined"),
-            ),
-        ):
-            worker.shutdown()
-        assert events.index("receiver_stop") < events.index("receiver_joined")
-        assert events.index("receiver_joined") < events.index("unreg:1")
-        assert events.index("unreg:1") < events.index("offload_shutdown")
-
-
-def test_rd2h_multirank_barrier_waits_for_all_workers_and_mla_non_leader():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=8, tp_size=2, mla=True)
-    req = _make_remote_request("r-tp2", num_tokens=36, token_offset=123)
-    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-    job_id = _pull_job_id(connector, "r-tp2")
-
-    m0 = MooncakeRD2HWorkerMetadata(completed_rd2h_jobs={job_id: (1, True)})
-    m1 = MooncakeRD2HWorkerMetadata(completed_rd2h_jobs={job_id: (1, False)})
-    assert m0.aggregate(m1).completed_rd2h_jobs == {job_id: (2, False)}
-
-    # Only 1 of 2 workers reporting must not settle the job yet.
-    connector.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=m0))
-    assert job_id in rd2h._rd2h_jobs
-    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-
-    _settle_rd2h(connector, job_id)
-    assert job_id not in rd2h._rd2h_jobs
-    assert connector.get_num_new_matched_tokens(req, 0) == (32, True)
-
-    # Non-leader MLA worker emits empty host_block_ids and src_block_indices.
-    kv_cfg = _make_kv_config(num_blocks=8, mla=True)
-    vllm_d = _make_rd2h_vllm_config(
-        rd2h_config={"cpu_bytes_to_use": 4 * 1024 * 1024}, tp_size=2
-    )
-    with mooncake_register_worker(
-        kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d, tp_size=2, tp_rank=1
-    ) as (worker, _):
-        assert worker._rd2h is not None
-        worker._rd2h._is_host_writer = False
-        pull = RD2HPullMeta(
-            req_id="r-nl",
-            job_id=9,
-            transfer_id="tx-nl",
+        pull = PullReqMeta(
+            d_req_id="r-iso",
+            transfer_id="tx-iso",
+            local_block_ids=[[0, 1]],
             remote_engine_id="p0",
             remote_bootstrap_addr="127.0.0.1:1",
-            host_block_ids=[[0, 1]],
+            rd2h_job_id=42,
             src_block_indices=[[0, 1]],
         )
-        pm = worker._rd2h.to_pull_req_meta(pull)
-        assert pm.local_block_ids == [[]]
-        assert pm.src_block_indices == [[]]
-        worker.shutdown()
+        pull.pull_tasks_count = 1
+        if fail_pull:
+            worker._handle_failed_recv({"r-iso": pull}, ["r-iso"], "simulated error")
+        else:
+            worker._complete_pull_task(pull)
 
-
-def test_rd2h_preempted_request_reloads_from_warm_host_cache():
-    connector, _, _ = _make_scheduler(num_host_chunks=8)
-    req = _make_remote_request("r-preempt", num_tokens=53, token_offset=42)
-    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-    _settle_rd2h(connector, _pull_job_id(connector, "r-preempt"))
-    assert connector.get_num_new_matched_tokens(req, 0) == (48, True)
-    connector.update_state_after_alloc(req, _FakeBlocks([[1, 2, 3, 4]]), 48)
-    h2d_id = next(iter(connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs))
-    _settle_h2d(connector, h2d_id)
-
-    # Preemption resets num_computed_tokens=0 and reloads from warm host cache.
-    assert connector.get_num_new_matched_tokens(req, 0) == (48, True)
-    connector.update_state_after_alloc(req, _FakeBlocks([[5, 6, 7, 8]]), 48)
-    assert len(connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs) == 1
-
-
-def test_rd2h_defer_resets_and_skips_redundant_walks_until_cache_changes():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=8, defer_timeout_s=30.0)
-    r1 = _make_remote_request("r1", num_tokens=64, token_offset=140)
-    r2 = _make_remote_request("r2", num_tokens=64, token_offset=140)
-    assert connector.get_num_new_matched_tokens(r1, 0) == (None, False)
-    job_id = _pull_job_id(connector, "r1")
-
-    assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
-    assert rd2h._states["r2"].defer_start is not None
-    with patch.object(
-        rd2h.manager, "lookup", side_effect=AssertionError("should skip lookup")
-    ):
-        assert connector.get_num_new_matched_tokens(r2, 0) == (None, False)
-
-    _settle_rd2h(connector, job_id)
-    assert connector.get_num_new_matched_tokens(r2, 0) == (64, True)
-    assert rd2h._states["r2"].defer_start is None
-
-
-def test_rd2h_sync_wait_preserves_concurrent_async_h2d_completions():
-    kv_cfg = _make_kv_config(num_blocks=8)
-    vllm_d = _make_rd2h_vllm_config(
-        rd2h_config={
-            "cpu_bytes_to_use": 4 * 1024 * 1024,
-            "sync_load_budget_bytes": 1024 * 1024 * 1024,
-        }
-    )
-    with mooncake_register_worker(
-        kv_cfg, kv_role="kv_consumer", vllm_config=vllm_d
-    ) as (worker, _):
-        worker.register_kv_caches(_make_kv_caches(8))
-        assert worker._rd2h is not None
-
-        async_job = SimpleNamespace(
-            job_id=100,
-            req_id="r-async",
-            src_spec=CPULoadStoreSpec([0]),
-            dst_spec=GPULoadStoreSpec([1], [1], [0]),
-            sync=False,
-        )
-        sync_job = SimpleNamespace(
-            job_id=101,
-            req_id="r-sync",
-            src_spec=CPULoadStoreSpec([1]),
-            dst_spec=GPULoadStoreSpec([2], [1], [0]),
-            sync=True,
-        )
-        worker._rd2h.start_load_kv(
-            MooncakeRD2HMetadata(h2d_jobs={100: async_job, 101: sync_job})
-        )
-        # Async completion drained during wait({101}) must still be reported.
-        worker._rd2h._offload_worker.wait({100})
         res = worker.get_transfer_results()
-        assert "r-async" in res.finished_recving
-        assert res.failed_recving == set()
+        assert res.finished_recving == set() and res.failed_recving == set()
+        assert worker.get_block_ids_with_load_errors() == set()
+
+        wmeta = worker.build_connector_worker_meta()
+        assert isinstance(wmeta, MooncakeRD2HWorkerMetadata)
+        assert wmeta.completed_jobs == [(42, not fail_pull)]
+
+        # Regression: empty worker_addrs in receive_kv fail-settles both RD2H and D2D.
+        worker._remote_agents["p-empty"] = {}
+        worker._select_remote_workers = MagicMock(return_value={})
+        pull_rd2h = PullReqMeta(
+            d_req_id="r-empty",
+            transfer_id="tx-empty",
+            local_block_ids=[[0]],
+            remote_engine_id="p-empty",
+            remote_bootstrap_addr="127.0.0.1:1",
+            rd2h_job_id=99,
+            src_block_indices=[[0]],
+        )
+        worker.receive_kv("p-empty", {"r-empty": pull_rd2h})
+        wmeta2 = worker.build_connector_worker_meta()
+        assert isinstance(wmeta2, MooncakeRD2HWorkerMetadata)
+        assert wmeta2.completed_jobs == [(99, False)]
+
+        pull_d2d = PullReqMeta(
+            d_req_id="r-d2d-empty",
+            transfer_id="tx-d2d",
+            local_block_ids=[[3]],
+            remote_engine_id="p-empty",
+            remote_bootstrap_addr="127.0.0.1:1",
+        )
+        worker.receive_kv("p-empty", {"r-d2d-empty": pull_d2d})
+        res2 = worker.get_transfer_results()
+        assert "r-d2d-empty" in res2.finished_recving
+        assert 3 in worker.get_block_ids_with_load_errors()
         worker.shutdown()
 
 
-def test_rd2h_h2d_failure_and_edge_guards():
-    connector, _, rd2h = _make_scheduler(num_host_chunks=8)
-
-    # 1. H2D load failure marks request failed so retry recomputes instead of looping.
-    req = _make_remote_request("r-h2d-fail", num_tokens=36, token_offset=201)
+def test_rd2h_multi_rank_barrier_reset_cache_and_preemption_reload():
+    connector, _, rd2h = _make_scheduler(num_host_chunks=8, tp_size=2)
+    req = _make_remote_request("r-tp2", num_tokens=36, token_offset=120)
     assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
-    _settle_rd2h(connector, _pull_job_id(connector, "r-h2d-fail"))
+    assert connector.has_pending_push_work() and connector.reset_cache() is False
+
+    pull = _pull_meta(connector, "r-tp2")
+    assert pull.rd2h_job_id is not None
+    _settle(connector, pull.rd2h_job_id, count=1, ok=True)
+    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
+    assert connector.reset_cache() is False
+
+    _settle(connector, pull.rd2h_job_id, count=1, ok=True)
+    assert not connector.has_pending_push_work()
     assert connector.get_num_new_matched_tokens(req, 0) == (32, True)
-    connector.update_state_after_alloc(req, _FakeBlocks([[1, 2, 3]]), 32)
-    h2d_id = next(iter(connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs))
-    _settle_h2d(connector, h2d_id, ok=False)
-    assert connector.get_num_new_matched_tokens(req, 0) == (0, False)
+    connector.update_state_after_alloc(req, _FakeBlocks([[1, 2]]), 32)
+    h2d_job = next(iter(connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs))
+    _settle(connector, h2d_job, count=2, ok=True)
 
-    # 2. skip_reading_external_kv releases P immediately without dispatching RD2H.
-    req_skip = _make_remote_request("r-skip", num_tokens=36, token_offset=211)
-    req_skip.prefix_cache_hit_limit = 0
-    assert req_skip.skip_reading_external_kv is True
-    assert connector.get_num_new_matched_tokens(req_skip, 0) == (0, False)
-    meta_skip = connector.build_connector_meta(MagicMock())
-    assert not meta_skip.rd2h.pulls
-    assert meta_skip.reqs_to_recv[_ENGINE_ID]["r-skip"].local_block_ids == []
-
-    # 3. Unaligned trimmed num_external_tokens fails closed instead of hanging.
-    req_trim = _make_remote_request("r-trim", num_tokens=36, token_offset=201)
-    assert connector.get_num_new_matched_tokens(req_trim, 0) == (32, True)
-    connector.update_state_after_alloc(req_trim, _FakeBlocks([[4, 5, 6]]), 8)
-    meta_trim = connector.build_connector_meta(MagicMock())
-    assert "r-trim" in meta_trim.rd2h.failed_load_reqs
-    assert not meta_trim.rd2h.h2d_jobs
-
-    # 4. Shorter block_hashes (e.g. MTP lookahead) clamps remote_end without IndexError.
-    req_mtp = _make_remote_request("r-mtp", num_tokens=36, token_offset=221)
-    req_mtp.block_hashes = req_mtp.block_hashes[:1]
-    assert connector.get_num_new_matched_tokens(req_mtp, 0) == (None, False)
-    pull_mtp = connector.build_connector_meta(MagicMock()).rd2h.pulls[_ENGINE_ID][
-        "r-mtp"
-    ]
-    assert pull_mtp.src_block_indices == [[0]]
+    # Preemption reloads cleanly from warm host DRAM.
+    assert connector.get_num_new_matched_tokens(req, 0) == (32, True)
+    connector.request_finished_all_groups(req, ([],))
+    assert connector.reset_cache() is True
+    assert rd2h.manager.get_num_available_chunks() == rd2h.spec.num_chunks
