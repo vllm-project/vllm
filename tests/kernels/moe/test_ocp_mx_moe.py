@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import types
+import weakref
 from dataclasses import dataclass, replace
 from typing import Any, NotRequired, TypedDict
 
@@ -45,8 +47,10 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 )
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.import_utils import has_humming, has_quark
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
 
@@ -2962,15 +2966,34 @@ def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
 
 
 @pytest.mark.parametrize(
-    "moe_backend,w4a4,supported,expected",
+    "moe_backend,w4a4,supported,expected,packed,strict",
     [
         # The checkpoint's activation wins over BF16 backends listed first.
-        ("auto", True, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "CUTLASS_MXFP4_MXFP4"),
+        (
+            "auto",
+            True,
+            {"CUTLASS_MXFP4_MXFP4", "MARLIN", "EMULATION"},
+            "CUTLASS_MXFP4_MXFP4",
+            True,
+            False,
+        ),
         # No W4A4 kernel: run at BF16 rather than another quantized activation.
-        ("auto", True, {"FLASHINFER_TRTLLM_MXFP4_MXFP8", "MARLIN"}, "MARLIN"),
-        ("marlin", True, {"MARLIN"}, "MARLIN"),
+        (
+            "auto",
+            True,
+            {"FLASHINFER_TRTLLM_MXFP4_MXFP8", "MARLIN"},
+            "MARLIN",
+            False,
+            False,
+        ),
+        ("marlin", True, {"MARLIN"}, "MARLIN", False, False),
         # A BF16 checkpoint never gets its activations quantized.
-        ("auto", False, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "MARLIN"),
+        ("auto", False, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "MARLIN", False, False),
+        ("auto", False, {"EMULATION", "MARLIN"}, "MARLIN", True, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION", False, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "MARLIN", True, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION", True, True),
+        ("auto", True, {"EMULATION"}, "EMULATION", True, False),
     ],
 )
 def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
@@ -2979,13 +3002,12 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
     w4a4: bool,
     supported: set[str],
     expected: str,
+    packed: bool,
+    strict: bool,
 ):
-    """Activations run at the checkpoint's precision when a backend supports
-    it and fall back to BF16 otherwise, never to a lower precision."""
+    """Packed checkpoints prefer native BF16 to emulation outside strict mode."""
     import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Dynamic,
-    )
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
 
     def backend_to_kernel_cls(backend):
         class Experts:
@@ -2997,12 +3019,15 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
 
     monkeypatch.setattr(mxfp4_oracle, "backend_to_kernel_cls", backend_to_kernel_cls)
     monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     moe_config = make_dummy_moe_config()
     moe_config.moe_backend = moe_backend
 
-    backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(
-        moe_config, activation_key=kMxfp4Dynamic if w4a4 else None
-    )
+    activation_key = kMxfp4Dynamic if w4a4 else None
+    if packed:
+        backend = PackedMxfp4MoEMethod(moe_config, activation_key).mxfp4_backend
+    else:
+        backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(moe_config, activation_key)
 
     assert backend.name == expected
 
@@ -3536,6 +3561,668 @@ def test_emulation_a_mxfp6_moe_forward_quantizes_activations():
         "w_mxfp4_a_mxfp6_e3m2 output is bit-identical to weight-only w_mxfp4:"
         " the emulation never fake-quantized the activations"
     )
+
+
+def test_interleave_mxfp4_gate_up_bias():
+    """Triton conversion must interleave expert bias along the gate/up rows."""
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        _interleave_gate_up_rows,
+    )
+
+    bias = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.float32)
+    expected = torch.tensor([[1, 3, 2, 4], [5, 7, 6, 8]], dtype=torch.float32)
+    torch.testing.assert_close(_interleave_gate_up_rows(bias), expected)
+    torch.testing.assert_close(
+        _interleave_gate_up_rows(bias.unsqueeze(-1)),
+        expected.unsqueeze(-1),
+    )
+
+
+def test_convert_weight_to_mxfp4_cutlass_swizzles_scales_per_expert():
+    """CUTLASS W4A4 consumes the E8M0 block scales in a tiled layout.
+
+    Packed MXFP4 checkpoints (compressed-tensors, AutoRound) store flat
+    `[E, N, K // 32]` scales, so the converter has to swizzle every expert
+    while leaving the packed weights in their checkpoint form.
+    """
+    from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+        swizzle_mxfp4_scales,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_weight_to_mxfp4_moe_kernel_format,
+    )
+
+    num_experts, hidden_size, intermediate_size = 2, 256, 128
+    w13_n = 2 * intermediate_size
+    gen = torch.Generator().manual_seed(0)
+
+    def rand_u8(*shape: int) -> torch.Tensor:
+        return torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen)
+
+    w13 = rand_u8(num_experts, w13_n, hidden_size // 2)
+    w2 = rand_u8(num_experts, hidden_size, intermediate_size // 2)
+    w13_scale = rand_u8(num_experts, w13_n, hidden_size // 32)
+    w2_scale = rand_u8(num_experts, hidden_size, intermediate_size // 32)
+
+    out_w13, out_w2, out_w13_scale, out_w2_scale, w13_bias, w2_bias = (
+        convert_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+            layer=torch.nn.Module(),
+            w13_weight=w13,
+            w2_weight=w2,
+            w13_weight_scale=w13_scale,
+            w2_weight_scale=w2_scale,
+        )
+    )
+
+    # W4A4 CUTLASS reads the checkpoint packing directly; only scales move.
+    assert out_w13.data_ptr() == w13.data_ptr()
+    assert out_w2.data_ptr() == w2.data_ptr()
+    assert w13_bias is None and w2_bias is None
+
+    expected_w13_scale = torch.stack(
+        [
+            swizzle_mxfp4_scales(w13_scale[e], w13_n, hidden_size).reshape(
+                w13_n, hidden_size // 32
+            )
+            for e in range(num_experts)
+        ]
+    )
+    expected_w2_scale = torch.stack(
+        [
+            swizzle_mxfp4_scales(w2_scale[e], hidden_size, intermediate_size).reshape(
+                hidden_size, intermediate_size // 32
+            )
+            for e in range(num_experts)
+        ]
+    )
+    assert torch.equal(out_w13_scale, expected_w13_scale)
+    assert torch.equal(out_w2_scale, expected_w2_scale)
+    # A no-op here would feed the kernel scales in the wrong tile order.
+    assert not torch.equal(out_w13_scale, w13_scale)
+    assert not torch.equal(out_w2_scale, w2_scale)
+
+
+@pytest.fixture(params=["compressed_tensors", "compressed_tensors_w4a16", "inc"])
+def packed_mxfp4_quant_config(request):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.layers.quantization.inc import INCConfig
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+
+    if request.param == "native":
+        return Mxfp4Config()
+    if request.param in ("inc", "inc_w4a16", "inc_w4a16_explicit"):
+        config = {
+            "bits": 4,
+            "group_size": 32,
+            "sym": True,
+            "packing_format": "auto_round:llm_compressor",
+            "data_type": "mx_fp",
+        }
+        if request.param == "inc":
+            config.update(act_bits=4, act_group_size=32, act_data_type="mx_fp")
+        elif request.param == "inc_w4a16_explicit":
+            config["act_bits"] = 16
+        quant_config = INCConfig.from_config(config)
+    else:
+        weights = {
+            "num_bits": 4,
+            "type": "float",
+            "strategy": "group",
+            "group_size": 32,
+            "symmetric": True,
+            "dynamic": False,
+        }
+        activations = weights | {"dynamic": True}
+        if request.param == "compressed_tensors_w4a8":
+            activations |= {"num_bits": 8, "group_size": 128}
+        elif request.param == "compressed_tensors_w4a16":
+            activations = None
+        quant_config = CompressedTensorsConfig.from_config(
+            {
+                "format": "mxfp4-pack-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": weights,
+                        "input_activations": activations,
+                    }
+                },
+            }
+        )
+    return quant_config
+
+
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config,expected",
+    [("inc", kMxfp4Dynamic), ("inc_w4a16", None), ("inc_w4a16_explicit", None)],
+    indirect=["packed_mxfp4_quant_config"],
+)
+def test_inc_mxfp4_moe_uses_checkpoint_activation(
+    packed_mxfp4_quant_config, default_vllm_config, expected
+):
+    """AutoRound can omit activation metadata when it quantizes only weights."""
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    with skip_checkpoint_backend_selection():
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    assert layer.quant_method.activation_key == expected
+
+
+def test_inc_mxfp4_moe_rejects_unsupported_act_bits():
+    """Only act_bits=4 selects MXFP4 activations; others must not run as MXFP4."""
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+        INCMxfp4MoEMethod,
+    )
+
+    with pytest.raises(ValueError, match="act_bits=8"):
+        INCMxfp4MoEMethod(make_dummy_moe_config(), act_bits=8)
+
+
+@pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
+def test_inc_mxfp4_experts_are_collected_with_reload_metadata(
+    packed_mxfp4_quant_config, default_vllm_config
+):
+    """A recorded scale loader must allow its expert layer to be collected."""
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    with skip_checkpoint_backend_selection():
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    record_metadata_for_reloading(layer)
+
+    scale = layer.w2_weight_scale
+    loaded_scale = torch.full_like(scale[0], 2.0, dtype=torch.float32)
+    assert scale.weight_loader(
+        scale, loaded_scale, "w2_weight_scale", "w2", 0, return_success=True
+    )
+    assert torch.equal(scale[0], torch.full_like(scale[0], 128))
+
+    layer_ref = weakref.ref(layer)
+    del scale, layer
+    gc.collect()
+    assert layer_ref() is None
+
+
+@pytest.mark.parametrize(
+    "moe_backend,activation,strict",
+    [
+        ("deep_gemm", "mxfp8", False),
+        ("cutlass", "fp8_per_block_dynamic", False),
+        ("deep_gemm", None, False),
+        ("cutlass", None, False),
+        ("marlin", "mxfp8", True),
+    ],
+)
+def test_packed_mxfp4_rejects_incompatible_activation(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    monkeypatch,
+    moe_backend,
+    activation,
+    strict,
+):
+    """Packed loaders must use the oracle's activation and strictness checks."""
+    from vllm.config.quantization import QuantSpec
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    with pytest.raises(ValueError, match="does not support activation="):
+        _make_packed_mxfp4_layer(
+            packed_mxfp4_quant_config, moe_backend, QuantSpec(activation=activation)
+        )
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config,expected",
+    [
+        ("compressed_tensors", "CUTLASS_MXFP4_MXFP4"),
+        ("compressed_tensors_w4a16", "FLASHINFER_TRTLLM_MXFP4_BF16"),
+        ("inc", "CUTLASS_MXFP4_MXFP4"),
+        ("inc_w4a16", "FLASHINFER_TRTLLM_MXFP4_BF16"),
+    ],
+    indirect=["packed_mxfp4_quant_config"],
+)
+def test_packed_mxfp4_auto_honors_checkpoint_activation(
+    packed_mxfp4_quant_config, default_vllm_config, expected
+):
+    """Weight-only checkpoints must retain BF16 activations without an override."""
+    layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    assert layer.quant_method.mxfp4_backend.name == expected
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize(
+    "activation,expected",
+    [
+        ("mxfp4", "CUTLASS_MXFP4_MXFP4"),
+        (None, "FLASHINFER_TRTLLM_MXFP4_BF16"),
+        ("fp8_per_block_dynamic", "DEEPGEMM_MXFP4"),
+    ],
+)
+def test_packed_mxfp4_auto_honors_activation_override(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    activation,
+    expected,
+):
+    """Auto selection must follow the requested precision, including BF16."""
+    from vllm.config.quantization import QuantSpec
+
+    layer = _make_packed_mxfp4_layer(
+        packed_mxfp4_quant_config, "auto", QuantSpec(activation=activation)
+    )
+    assert layer.quant_method.mxfp4_backend.name == expected
+
+
+def test_mxfp4_cutlass_rejects_expert_bias(default_vllm_config):
+    """The common CUTLASS mapping must reject GPT-OSS's unsupported bias."""
+    from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4MoEMethod
+
+    config = replace(
+        make_dummy_moe_config(hidden_dim=256, intermediate_size=128),
+        moe_backend="cutlass",
+        has_bias=True,
+    )
+    with pytest.raises(ValueError, match="expert bias"):
+        GptOssMxfp4MoEMethod(config)
+
+
+def _make_packed_mxfp4_layer(
+    quant_config, backend, activation_override=None, *, has_bias=False
+):
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    if activation_override is not None:
+        quant_config.online_quantization_config = OnlineQuantizationConfig(
+            QuantizationConfigArgs(
+                targets={"model.layers.0.mlp.experts": activation_override}
+            )
+        )
+    config = replace(
+        make_dummy_moe_config(num_experts=2, hidden_dim=256, intermediate_size=128),
+        moe_backend=backend,
+        has_bias=has_bias,
+        activation=MoEActivation.SWIGLUOAI
+        if backend == "triton"
+        else MoEActivation.SILU,
+    )
+    manager = ExpertMapManager(
+        max_num_batched_tokens=config.max_num_tokens,
+        top_k=config.experts_per_token,
+        global_num_experts=config.num_experts,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    return RoutedExperts(
+        "model.layers.0.mlp.experts",
+        torch.bfloat16,
+        config,
+        quant_config,
+        manager,
+    )
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize("backend", ["marlin", "triton", "flashinfer_trtllm"])
+def test_packed_mxfp4_weight_only_backends_execute(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    backend,
+):
+    """Packed checkpoint names reach each backend's real weight format and GEMMs."""
+    from tests.kernels.utils import torch_experts
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(
+            packed_mxfp4_quant_config, backend, has_bias=backend == "triton"
+        )
+    method = layer.quant_method
+    assert isinstance(method, PackedMxfp4MoEMethod)
+    assert (
+        method.mxfp4_backend
+        == {
+            "marlin": Mxfp4MoeBackend.MARLIN,
+            "triton": Mxfp4MoeBackend.TRITON,
+            "flashinfer_trtllm": Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+        }[backend]
+    )
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256)
+    layer.w13_weight_scale.data.random_(122, 126)
+    layer.w2_weight_scale.data.random_(122, 126)
+    w13 = dq_mxfp4_torch(
+        layer.w13_weight_packed, layer.w13_weight_scale, torch.bfloat16
+    )
+    w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, torch.bfloat16)
+    expected_bias = None
+    if backend == "triton":
+        # SWIGLUOAI consumes adjacent gate/up rows; checkpoints store halves.
+        gate, up = w13.chunk(2, dim=1)
+        w13 = torch.stack((gate, up), dim=2).flatten(1, 2)
+        gate_bias, up_bias = layer.w13_bias.data.chunk(2, dim=1)
+        gate_bias.fill_(0.03125)
+        up_bias.fill_(-0.0625)
+        expected_bias = torch.stack((gate_bias, up_bias), dim=2).flatten(1, 2)
+    method.process_weights_after_loading(layer)
+    assert layer.w13_weight_packed is layer.w13_weight
+    assert layer.w2_weight_packed is layer.w2_weight
+    if expected_bias is not None:
+        torch.testing.assert_close(
+            layer.w13_bias, expected_bias.float(), rtol=0, atol=0
+        )
+
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda") / 10
+    ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
+    weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
+    if expected_bias is None:
+        expected = torch_experts(x, w13, w2, weights, ids, activation=layer.activation)
+    else:
+        # Triton applies bias and SwiGLU to the FP32 accumulator before rounding.
+        experts = ids[:, 0].long()
+        gate_up = torch.bmm(w13[experts].float(), x.float().unsqueeze(-1)).squeeze(-1)
+        gate_up += expected_bias[experts]
+        intermediate = swiglu(gate_up, limit=7.0, interleaved=True).to(x.dtype)
+        expected = torch.bmm(w2[experts], intermediate.unsqueeze(-1)).squeeze(-1)
+    if method.is_monolithic:
+        logits = torch.full((4, 2), -100.0, device="cuda")
+        logits.scatter_(1, ids.long(), 0.0)
+        actual = layer.forward_monolithic(x, logits)
+    else:
+        actual = layer.forward_modular(x, weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_humming(),
+    reason="Requires CUDA Humming kernels",
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config",
+    ["compressed_tensors", "compressed_tensors_w4a8", "inc"],
+    indirect=True,
+)
+@pytest.mark.parametrize("activation", [None, "mxfp8"])
+def test_packed_mxfp4_layer_activation_survives_weight_processing(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    activation,
+):
+    """Post-load processing must retain the layer's targeted activation override."""
+    from vllm.config.quantization import QuantSpec
+
+    if activation == "mxfp8" and current_platform.is_device_capability_family(90):
+        # Hopper's WGMMA kernels need FP32 activation scales, not E8M0.
+        with pytest.raises(ValueError, match="'humming' does not support activation="):
+            _make_packed_mxfp4_layer(
+                packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)
+            )
+        return
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(
+            packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)
+        )
+    layer.w13_weight_packed.data.fill_(0x12)
+    layer.w2_weight_packed.data.fill_(0x34)
+    layer.w13_weight_scale.data.fill_(125)
+    layer.w2_weight_scale.data.fill_(124)
+    layer.quant_method.process_weights_after_loading(layer)
+
+    config = layer.quant_method.moe_quant_config
+    assert config is not None
+    assert config.quant_dtype == ("float8e4m3" if activation else None)
+    assert not config.is_block_quantized
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+def test_packed_mxfp4_w4a8_executes_block_fp8(
+    packed_mxfp4_quant_config, default_vllm_config, dist_init, workspace_init
+):
+    """A real CT W4A8 layer must execute its declared block-FP8 activation."""
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a8_mxfp4 import (  # noqa: E501
+        CompressedTensorsW4A8Mxfp4MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+
+    def quant_dequant(x):
+        q, scale = per_token_group_quant_fp8(x.contiguous(), 128)
+        return (
+            (q.float().view(-1, x.shape[-1] // 128, 128) * scale[..., None])
+            .view_as(x)
+            .to(x.dtype)
+        )
+
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "deep_gemm")
+    method = layer.quant_method
+    assert isinstance(method, CompressedTensorsW4A8Mxfp4MoEMethod)
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256)
+    layer.w13_weight_scale.data.random_(122, 126)
+    layer.w2_weight_scale.data.random_(122, 126)
+    w13 = dq_mxfp4_torch(
+        layer.w13_weight_packed, layer.w13_weight_scale, torch.bfloat16
+    )
+    w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, torch.bfloat16)
+    method.process_weights_after_loading(layer)
+    assert method.moe_quant_config is not None
+    assert method.moe_quant_config.quant_dtype == torch.float8_e4m3fn
+    assert method.moe_quant_config.block_shape == [128, 128]
+
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda") / 10
+    ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
+    weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
+    expected = torch.empty_like(x)
+    quantized_x = quant_dequant(x)
+    for expert in range(2):
+        rows = ids[:, 0] == expert
+        gate, up = (quantized_x[rows] @ w13[expert].T).float().chunk(2, dim=-1)
+        intermediate = (torch.nn.functional.silu(gate) * up).to(x.dtype)
+        expected[rows] = quant_dequant(intermediate) @ w2[expert].T
+    actual = layer.forward_modular(x, weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike() or not has_quark(),
+    reason="Requires a GPU and Quark emulation support",
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config",
+    ["native", "compressed_tensors", "compressed_tensors_w4a8", "inc"],
+    indirect=True,
+)
+@pytest.mark.parametrize("activation", [None, "mxfp4"])
+def test_mxfp4_emulation_retains_layer_activation(
+    packed_mxfp4_quant_config, default_vllm_config, activation
+):
+    """Emulation must build its activation config outside the construction scope."""
+    from vllm.config.quantization import QuantSpec
+
+    layer = _make_packed_mxfp4_layer(
+        packed_mxfp4_quant_config, "emulation", QuantSpec(activation=activation)
+    )
+    config = layer.quant_method.get_fused_moe_quant_config(layer)
+    assert config.quant_dtype == activation
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike() or not has_quark(),
+    reason="Requires a GPU and Quark emulation support",
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+@pytest.mark.parametrize(
+    "strict,override",
+    [(False, None), (True, None), (False, "fp8_per_block_dynamic")],
+)
+def test_ct_w4a8_mxfp4_emulation_falls_back_only_for_checkpoint_default(
+    packed_mxfp4_quant_config, default_vllm_config, monkeypatch, strict, override
+):
+    """Unsupported FP8 falls back to BF16 or fails before weight loading."""
+    from vllm.config.quantization import QuantSpec
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    if strict or override is not None:
+        spec = QuantSpec(activation=override) if override is not None else None
+        with pytest.raises(ValueError, match="emulation.*does not support activation="):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "emulation", spec)
+    else:
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "emulation")
+        config = layer.quant_method.get_fused_moe_quant_config(layer)
+        assert config is not None
+        assert config.weight_quant_dtype == "mxfp4"
+        assert config.quant_dtype is None
+
+
+@pytest.mark.skipif(
+    not ROCM_GFX942 or not has_quark(), reason="Requires MI300 with amd-quark"
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+@pytest.mark.parametrize("strict", [False, True], ids=["fallback", "strict"])
+def test_ct_w4a8_mxfp4_auto_emulation_on_gfx942(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    monkeypatch,
+    strict,
+):
+    """Auto must preserve the supported BF16 emulation path on MI300."""
+    from tests.kernels.utils import torch_experts
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    if strict:
+        with pytest.raises(ValueError, match="emulation.*does not support activation="):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        return
+
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        inputs = torch.randn(4, 256, dtype=torch.bfloat16) / 10
+        ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32)
+        routing_weights = torch.ones(4, 1, dtype=torch.float32)
+
+    method = layer.quant_method
+    assert method.mxfp4_backend is Mxfp4MoeBackend.EMULATION
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256)
+    for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+        scale.data.fill_(124)
+    w13 = dq_mxfp4_torch(layer.w13_weight_packed, layer.w13_weight_scale, inputs.dtype)
+    w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, inputs.dtype)
+
+    method.process_weights_after_loading(layer)
+    config = method.moe_quant_config
+    assert config is not None and config.quant_dtype is None
+    expected = torch_experts(inputs, w13, w2, routing_weights, ids)
+    actual = layer.forward_modular(inputs, routing_weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU MXFP4 MoE")
+@pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
+def test_packed_mxfp4_xpu_strict_activation(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    monkeypatch,
+):
+    """Strict XPU dispatch and input preparation agree on activation precision."""
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEPrepareAndFinalizeModular,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    uses_bf16 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+    override = None
+    if uses_bf16:
+        with pytest.raises(NotImplementedError, match="No MXFP4 MoE backend supports"):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        override = QuantSpec(activation=None)
+
+    with torch.device("xpu"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto", override)
+        inputs = torch.full((4, 256), 0.125, dtype=torch.bfloat16)
+        ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32)
+        routing_weights = torch.ones(4, 1, dtype=torch.float32)
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.fill_(0x22)
+    for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+        scale.data.fill_(124)
+
+    method = layer.quant_method
+    assert method.mxfp4_backend is Mxfp4MoeBackend.XPU
+    method.process_weights_after_loading(layer)
+    config = method.moe_quant_config
+    kernel = method.moe_kernel
+    assert config is not None and kernel is not None
+    assert config.quant_dtype == (None if uses_bf16 else "mxfp4")
+    prepare_finalize = kernel.prepare_finalize
+    assert isinstance(prepare_finalize, FusedMoEPrepareAndFinalizeModular)
+    prepared, scales, *_ = prepare_finalize.prepare(
+        inputs,
+        routing_weights,
+        ids,
+        num_experts=layer.global_num_experts,
+        expert_map=layer.expert_map,
+        apply_router_weight_on_input=layer.apply_router_weight_on_input,
+        quant_config=config,
+        defer_input_quant=kernel.fused_experts.expects_unquantized_inputs,
+    )
+    if uses_bf16:
+        torch.testing.assert_close(prepared, inputs, atol=0, rtol=0)
+        assert scales is None
+    else:
+        assert prepared.shape == (4, inputs.size(-1) // 2)
+        assert scales is not None and scales.numel() > 0
+
+    output = layer.forward_modular(inputs, routing_weights, ids)
+    assert output.shape == inputs.shape
+    assert torch.isfinite(output).all()
+    assert (output > 0).all()
 
 
 # The emulation dequantizes only the batch's distinct experts, one per slot:
