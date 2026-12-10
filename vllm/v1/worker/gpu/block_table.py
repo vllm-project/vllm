@@ -400,15 +400,15 @@ def _compute_slot_mappings_kernel(
             local_positions = positions
             is_local = True
         else:
-            # Context parallelism is used.
-            virtual_block_size = kv_block_size * CP_SIZE
-            virtual_block_indices = positions // virtual_block_size
-            virtual_block_offsets = positions % virtual_block_size
-            is_local = virtual_block_offsets // CP_INTERLEAVE % CP_SIZE == cp_rank
-            rounds = virtual_block_offsets // (CP_INTERLEAVE * CP_SIZE)
-            remainder = virtual_block_offsets % CP_INTERLEAVE
-            local_offsets = rounds * CP_INTERLEAVE + remainder
-            local_positions = virtual_block_indices * kv_block_size + local_offsets
+            # Context parallelism is used: tokens are dealt to ranks in groups
+            # of CP_INTERLEAVE; a rank's tokens are stored densely in order.
+            # This holds for any kernel block size (also one smaller than the
+            # interleave, e.g. sparse MLA's flat 1-token kernel blocks).
+            is_local = positions // CP_INTERLEAVE % CP_SIZE == cp_rank
+            local_positions = (
+                positions // (CP_INTERLEAVE * CP_SIZE) * CP_INTERLEAVE
+                + positions % CP_INTERLEAVE
+            )
             local_positions = tl.where(sharded, local_positions, positions)
             is_local = ~sharded | is_local
 
