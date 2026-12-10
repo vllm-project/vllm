@@ -24,7 +24,7 @@ from .engram import FlashEngram, FlashNgramHashState, loads_dummy_weights
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_packed|_scale(?:_inv)?)?|_scale(?:_inv)?)?"
+    r"(\.weight(?:_packed|_scale(?:_inv|_2)?|_shape)?|\.input_scale|_scale(?:_inv)?)?"
 )
 
 
@@ -104,6 +104,17 @@ class HYV4FlashModelMixin(nn.Module):
                     else (projection,)
                 )
                 suffix = (suffix or "").removeprefix(".weight")
+                is_shape = suffix == "_shape"
+                if is_shape and (
+                    expert_id is None
+                    or len(projections) != 1
+                    or value.shape != (2,)
+                    or value.dtype not in (torch.int32, torch.int64)
+                ):
+                    raise ValueError(
+                        f"Flash expert weight_shape requires a per-expert, "
+                        f"unfused projection with two integers: {name}"
+                    )
                 if expert_id is None:
                     if value.ndim != 3 or value.shape[0] != self.config.num_experts:
                         raise ValueError(
@@ -116,12 +127,24 @@ class HYV4FlashModelMixin(nn.Module):
                     if not 0 <= index < self.config.num_experts:
                         raise ValueError(f"Expert index out of range: {name}")
                     tensor = value[index] if expert_id is None else value
-                    pieces = tensor.chunk(len(projections), dim=-2)
+                    # A per-tensor NVFP4 scale is a scalar and a compressed-tensors
+                    # weight_shape is an [N, K] vector. Neither is split.
+                    pieces = (
+                        (tensor,)
+                        if is_shape or len(projections) == 1
+                        else tensor.chunk(len(projections), dim=-2)
+                    )
                     for projection, piece in zip(projections, pieces):
                         param_name, mapped_expert, shard = expert_mapping[
                             f"experts.{index}.{projection}."
                         ]
-                        target = f"{prefix}.{param_name}weight{suffix}"
+                        # ModelOpt NVFP4: weight_scale_2 and input_scale per expert
+                        leaf = (
+                            "input_scale"
+                            if suffix == ".input_scale"
+                            else f"weight{suffix}"
+                        )
+                        target = f"{prefix}.{param_name}{leaf}"
                         if target not in parameters:
                             raise ValueError(f"Unknown Flash expert weight: {name}")
                         parameter = parameters[target]
@@ -171,7 +194,7 @@ class HYV4FlashModelMixin(nn.Module):
             module_name, _, leaf = name.rpartition(".")
             module = self.get_submodule(module_name)
             expected: set[Any]
-            if leaf.startswith(("w13_weight", "w2_weight")):
+            if leaf.startswith(("w13_", "w2_")):
                 expert_map = module.expert_map_manager.expert_map
                 local_ids = (
                     range(self.config.num_experts)
@@ -185,7 +208,19 @@ class HYV4FlashModelMixin(nn.Module):
             else:
                 # Engram stacks one checkpoint tensor per parameter row.
                 expected = set(range(getattr(module, leaf).shape[0]))
-            if parts != expected:
+            # NVFP4 per-tensor scales (input_scale, weight_scale_2) also load for
+            # experts another expert-parallel rank owns.
+            per_tensor = leaf.endswith(("_input_scale", "_weight_scale_2"))
+            if (
+                leaf.startswith(("w13_", "w2_"))
+                and leaf.endswith("_input_scale")
+                and getattr(module.quant_method, "use_global_sf", False)
+            ):
+                # Global input scales: every expert's row feeds one amax reduction.
+                expected = {
+                    (i, s) for i in range(self.config.num_experts) for s in shards
+                }
+            if not (expected <= parts if per_tensor else parts == expected):
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
 
 

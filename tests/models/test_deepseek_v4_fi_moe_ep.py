@@ -172,6 +172,7 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         has_bias=False,
         swiglu_alpha=None,
         swiglu_beta=None,
+        qat_activation_key=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)

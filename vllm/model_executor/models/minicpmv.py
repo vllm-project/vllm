@@ -29,7 +29,7 @@ from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence, Set
 from functools import cached_property, partial
 from itertools import chain
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias, cast
+from typing import Annotated, Any, Literal, TypeAlias, cast
 
 import numpy as np
 import torch
@@ -1593,8 +1593,6 @@ def _mcpmv_pack_flat_pixels(
 
 class _MiniCPMVEncoderCudaGraphMixin(MiniCPMVBaseModel, SupportsEncoderCudaGraph):
     """SupportsEncoderCudaGraph for MiniCPM-V Idefics2 + resampler (not 2.0)."""
-
-    supports_encoder_cudagraph: ClassVar[Literal[True]] = True
 
     def _mcpmv_slice_pixel_size(self) -> tuple[int, int]:
         image_size = int(self.vpm.embeddings.image_size)

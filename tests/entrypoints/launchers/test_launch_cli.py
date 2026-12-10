@@ -15,12 +15,14 @@ import sys
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import create_autospec, patch
+from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
 
 import pytest
 
 import vllm.snapshot.attachments as snapshot_attachments
+import vllm.snapshot.engine as snapshot_engine
 import vllm.snapshot.runtime as snapshot_runtime
 import vllm.snapshot.server as snapshot_server
 from vllm.entrypoints.cli import snapshot as snapshot_cli
@@ -52,6 +54,7 @@ from vllm.snapshot.device_map import (
     is_auto_device_map,
     parse_device_map,
 )
+from vllm.snapshot.engine import SnapshotCanaryError
 from vllm.snapshot.manifest import (
     SnapshotAttachment,
     SnapshotCompatibilityError,
@@ -68,9 +71,9 @@ from vllm.snapshot.runtime import (
     _decode_endpoint,
     _TcpSocketRecord,
 )
-from vllm.snapshot.server import SnapshotCanaryError
 from vllm.snapshot.types import Oracle, oracles_match
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.v1.engine import CheckpointState
 
 
 @pytest.fixture
@@ -571,6 +574,13 @@ def test_snapshot_create_cli_accepts_only_pinned_compact_mode(
         ("spec_method", "ngram", "does not support speculative decoding"),
         ("spec_model", "draft-model", "does not support speculative decoding"),
         ("spec_tokens", 3, "does not support speculative decoding"),
+        ("checkpoint_prepare_on_startup", True, "checkpoint-prepare-on-startup"),
+        ("kv_transfer_config", {}, "kv-transfer-config"),
+        (
+            "distributed_executor_backend",
+            "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor",
+            "local executor",
+        ),
     ],
 )
 def test_snapshot_create_rejects_invalid_config(
@@ -767,43 +777,330 @@ def test_snapshot_create_abort_rejects_surviving_process_group(
         tools.abort_create(100)
 
 
-@pytest.mark.asyncio
-async def test_snapshot_child_rejects_mismatch_before_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+@pytest.fixture
+def snapshot_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from vllm.entrypoints.launchers import launcher
     from vllm.entrypoints.launchers.api_server import entry as api_server
 
-    canaries = iter((_oracle(), _oracle((42,), " Lyon")))
+    engine = SimpleNamespace(
+        get_num_unfinished_requests=Mock(return_value=0),
+        checkpoint_prepare=AsyncMock(return_value=None),
+        checkpoint_state=AsyncMock(return_value=(CheckpointState.PREPARED, None)),
+        checkpoint_restore=AsyncMock(),
+        collective_rpc=AsyncMock(),
+        shutdown=Mock(),
+    )
+    canary = AsyncMock(return_value=_oracle())
+    closed = Mock()
 
     @asynccontextmanager
     async def engine_context():
-        yield object()
+        try:
+            yield engine
+        finally:
+            closed()
 
-    async def next_canary(_engine: object) -> Oracle:
-        return next(canaries)
+    async def serve(*_args):
+        return asyncio.sleep(0)
 
-    async def return_none(_engine: object) -> None:
-        return None
-
-    monkeypatch.setattr(
-        api_server, "build_async_engine_client", lambda _args: engine_context()
-    )
-    monkeypatch.setattr(snapshot_server, "run_engine_canary", next_canary)
-    monkeypatch.setattr(snapshot_server, "_release_reloadable_state", return_none)
-    monkeypatch.setattr(snapshot_server, "_restore_reloadable_state", return_none)
+    builder = Mock(side_effect=lambda _args: engine_context())
+    bind = Mock(return_value=("http://127.0.0.1:8000", Mock()))
+    serving = AsyncMock(side_effect=serve)
+    monkeypatch.setattr(api_server, "build_async_engine_client", builder)
+    monkeypatch.setattr(api_server, "build_and_serve", serving)
+    monkeypatch.setattr(launcher, "bind_server_socket", bind)
+    monkeypatch.setattr(snapshot_engine, "run_engine_canary", canary)
     monkeypatch.setattr(snapshot_server, "detach_snapshot_streams", lambda: None)
-    monkeypatch.setattr(
-        snapshot_server,
-        "write_ready_atomic",
-        lambda *_args: pytest.fail("mismatched snapshot was published"),
-    )
     control = snapshot_server.ControlArgs(
         ready_file=tmp_path / "ready.json",
         release_file=tmp_path / "release.json",
         release_timeout_s=1,
     )
+    control.release_file.write_text(json.dumps({"release": True, "port": 8000}))
+    return SimpleNamespace(
+        engine=engine,
+        canary=canary,
+        control=control,
+        args=snapshot_server.parse_vllm_args(["test-model"]),
+        builder=builder,
+        bind=bind,
+        serving=serving,
+        closed=closed,
+    )
+
+
+@pytest.mark.asyncio
+async def test_snapshot_child_rejects_mismatch_before_publication(
+    snapshot_child, monkeypatch: pytest.MonkeyPatch
+):
+    child = snapshot_child
+    child.canary.side_effect = [_oracle(), _oracle((42,), " Lyon")]
+    monkeypatch.setattr(
+        snapshot_server,
+        "write_ready_atomic",
+        lambda *_args: pytest.fail("mismatched snapshot was published"),
+    )
     with pytest.raises(SnapshotCanaryError, match="rehearsal changed"):
-        await snapshot_server.run_vllm_snapshot_child(control, argparse.Namespace())
+        await snapshot_server.run_vllm_snapshot_child(child.control, child.args)
+    assert not child.control.ready_file.exists()
+    child.bind.assert_not_called()
+    child.engine.shutdown.assert_called_once_with(timeout=0)
+    child.closed.assert_called_once()
+    error = json.loads(child.control.ready_file.with_name("error.json").read_text())
+    assert error["phase"] == "rehearsal: canary"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_child_waits_for_workers_and_canary_before_binding(
+    snapshot_child,
+):
+    child = snapshot_child
+    prepare_entered, prepare_done = asyncio.Event(), asyncio.Event()
+    recover_entered, recover_done = asyncio.Event(), asyncio.Event()
+    canary_entered, canary_done = asyncio.Event(), asyncio.Event()
+    preparations = recoveries = canaries = 0
+
+    async def checkpoint_prepare(*_args, **_kwargs):
+        nonlocal preparations
+        preparations += 1
+        return None
+
+    async def checkpoint_state():
+        if preparations == 2 and not prepare_done.is_set():
+            prepare_entered.set()
+            return CheckpointState.PREPARING, None
+        return CheckpointState.PREPARED, None
+
+    async def checkpoint_restore():
+        nonlocal recoveries
+        recoveries += 1
+        if recoveries == 2:
+            recover_entered.set()
+            await recover_done.wait()
+
+    async def canary(_engine):
+        nonlocal canaries
+        canaries += 1
+        if canaries == 3:
+            canary_entered.set()
+            await canary_done.wait()
+        return _oracle()
+
+    child.engine.checkpoint_prepare.side_effect = checkpoint_prepare
+    child.engine.checkpoint_state.side_effect = checkpoint_state
+    child.engine.checkpoint_restore.side_effect = checkpoint_restore
+    child.canary.side_effect = canary
+    task = asyncio.create_task(
+        snapshot_server.run_vllm_snapshot_child(child.control, child.args)
+    )
+    try:
+        await asyncio.wait_for(prepare_entered.wait(), 1)
+        assert not child.control.ready_file.exists()
+        child.bind.assert_not_called()
+        child.control.ready_file.with_name("error.json").write_text("old activation")
+        prepare_done.set()
+        await asyncio.wait_for(recover_entered.wait(), 1)
+        assert child.control.ready_file.exists()
+        assert not child.control.ready_file.with_name("error.json").exists()
+        child.bind.assert_not_called()
+        recover_done.set()
+        await asyncio.wait_for(canary_entered.wait(), 1)
+        # Memory is awake and may have resumed scheduling. It is still private.
+        assert child.canary.await_count == 3
+        child.bind.assert_not_called()
+        child.serving.assert_not_awaited()
+        canary_done.set()
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    child.bind.assert_called_once()
+    child.serving.assert_awaited_once()
+    child.closed.assert_called_once()
+    assert child.engine.checkpoint_prepare.await_args_list == [
+        call(mode="wait", release_weights=True),
+        call(mode="wait", release_weights=True),
+    ]
+    assert child.engine.checkpoint_state.await_count >= 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["restore", "synchronize", "canary"])
+async def test_snapshot_recovery_failure_never_binds_and_keeps_diagnostic(
+    snapshot_child, failure: str
+):
+    child = snapshot_child
+    if failure == "restore":
+        child.engine.checkpoint_restore.side_effect = [
+            None,
+            RuntimeError("injected recovery failure"),
+        ]
+    elif failure == "synchronize":
+        child.engine.collective_rpc.side_effect = [
+            None,
+            RuntimeError("injected recovery failure"),
+        ]
+    else:
+        child.canary.side_effect = [_oracle(), _oracle(), _oracle((42,), " Lyon")]
+    # Cleanup failure must not hide the failure that made recovery unsafe.
+    child.engine.shutdown.side_effect = RuntimeError("cleanup failed")
+    with pytest.raises(RuntimeError, match="recovery failure|changed canary"):
+        await snapshot_server.run_vllm_snapshot_child(child.control, child.args)
+    error = json.loads(child.control.ready_file.with_name("error.json").read_text())
+    assert error["phase"].startswith("recovery:")
+    assert "cleanup failed" not in error["error"]
+    child.bind.assert_not_called()
+    child.serving.assert_not_awaited()
+    child.engine.shutdown.assert_called_once_with(timeout=0)
+    child.closed.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_serve_cancellation_skips_recovery_error_handling(
+    snapshot_child,
+):
+    child = snapshot_child
+    sock = child.bind.return_value[1]
+
+    async def cancelled_serve(*_args):
+        async def shutdown():
+            raise asyncio.CancelledError
+
+        return shutdown()
+
+    child.serving.side_effect = cancelled_serve
+    with pytest.raises(asyncio.CancelledError):
+        await snapshot_server.run_vllm_snapshot_child(child.control, child.args)
+    assert not child.control.ready_file.with_name("error.json").exists()
+    child.engine.shutdown.assert_not_called()
+    sock.close.assert_called_once()
+    child.closed.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_snapshot_recovery_deadline_or_cancellation_is_terminal(
+    snapshot_child, cancel: bool
+):
+    child = snapshot_child
+    session = snapshot_engine.SnapshotSession(child.engine, timeout_s=0.1)
+    await session.prepare()
+    entered = asyncio.Event()
+
+    async def held_canary(_engine):
+        entered.set()
+        await asyncio.Event().wait()
+
+    child.canary.side_effect = held_canary
+    recovery = asyncio.create_task(session.restore())
+    await asyncio.wait_for(entered.wait(), 1)
+    if cancel:
+        recovery.cancel()
+    with pytest.raises(asyncio.CancelledError if cancel else asyncio.TimeoutError):
+        await recovery
+    assert session.state == "failed"
+    assert session.phase == "recovery: canary"
+    rpc_count = child.engine.collective_rpc.await_count
+    with pytest.raises(RuntimeError, match="state failed"):
+        await session.restore()
+    with pytest.raises(RuntimeError, match="state failed"):
+        await session.prepare()
+    assert child.engine.collective_rpc.await_count == rpc_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_phase", "expected_exc", "expected_error"),
+    [
+        ("busy", "reference canary", RuntimeError, "idle engine"),
+        ("refusal", "prepare checkpoint", RuntimeError, "incomplete weight update"),
+        (
+            "failed-state",
+            "wait for checkpoint prepare",
+            RuntimeError,
+            "failure after releasing",
+        ),
+        (
+            "unexpected-state",
+            "wait for checkpoint prepare",
+            RuntimeError,
+            "unexpected checkpoint",
+        ),
+        ("timeout", "wait for checkpoint prepare", asyncio.TimeoutError, None),
+    ],
+)
+async def test_snapshot_prepare_failure_is_terminal(
+    snapshot_child,
+    mode: str,
+    expected_phase: str,
+    expected_exc: type[BaseException],
+    expected_error: str | None,
+):
+    child = snapshot_child
+    timeout_s = 0.05 if mode == "timeout" else 1.0
+    if mode == "busy":
+        child.engine.get_num_unfinished_requests.return_value = 1
+    elif mode == "refusal":
+        child.engine.checkpoint_prepare.return_value = "incomplete weight update"
+    elif mode == "failed-state":
+        child.engine.checkpoint_state.return_value = (
+            CheckpointState.FAILED,
+            "failure after releasing memory",
+        )
+    elif mode == "unexpected-state":
+        child.engine.checkpoint_state.return_value = (CheckpointState.RUNNING, None)
+    else:
+        child.engine.checkpoint_state.return_value = (CheckpointState.PREPARING, None)
+
+    session = snapshot_engine.SnapshotSession(child.engine, timeout_s=timeout_s)
+    with pytest.raises(expected_exc, match=expected_error):
+        await session.prepare()
+    assert session.state == "failed"
+    assert session.phase == expected_phase
+    if mode == "busy":
+        child.canary.assert_not_awaited()
+        child.engine.checkpoint_prepare.assert_not_awaited()
+    elif mode == "refusal":
+        child.engine.checkpoint_state.assert_not_awaited()
+    with pytest.raises(RuntimeError, match="state failed"):
+        await session.restore()
+    child.engine.checkpoint_restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_parser_validation_precedes_engine_creation(snapshot_child):
+    child = snapshot_child
+    child.args.enable_auto_tool_choice = True
+    child.args.tool_call_parser = "not-registered-snapshot-parser"
+    with pytest.raises(KeyError, match="invalid tool call parser"):
+        await snapshot_server.run_vllm_snapshot_child(child.control, child.args)
+    child.builder.assert_not_called()
+    child.bind.assert_not_called()
+    assert not child.control.ready_file.exists()
+
+
+def test_default_server_setup_still_validates_before_binding(monkeypatch):
+    from vllm.entrypoints.launchers import launcher
+
+    events = []
+    monkeypatch.setattr(
+        launcher, "prepare_server_args", lambda _args: events.append("validate")
+    )
+    monkeypatch.setattr(
+        launcher,
+        "bind_server_socket",
+        lambda _args, **_kwargs: events.append("bind"),
+    )
+    launcher.setup_server(argparse.Namespace(), reuse_port=False)
+    assert events == ["validate", "bind"]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_snapshot_session_rejects_unbounded_deadline(timeout):
+    with pytest.raises(ValueError, match="positive and finite"):
+        snapshot_engine.SnapshotSession(object(), timeout_s=timeout)
 
 
 def test_snapshot_release_marker_ignores_unknown_keys(tmp_path: Path):
@@ -1236,76 +1533,39 @@ def test_snapshot_device_map_refreshes_cached_vllm_envs(
 
 @pytest.mark.asyncio
 async def test_snapshot_child_applies_device_map_before_reloading_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    snapshot_child, monkeypatch: pytest.MonkeyPatch
 ):
-    from vllm.entrypoints.launchers import launcher as server_launcher
-    from vllm.entrypoints.launchers.api_server import entry as api_server
-
+    child = snapshot_child
     events: list[tuple[object, ...]] = []
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", _SOURCE_GPU)
-
-    class FakeEngine:
-        async def collective_rpc(self, method: str, args: tuple = ()) -> None:
-            events.append(("rpc", method, args, os.environ["CUDA_VISIBLE_DEVICES"]))
-
-    @asynccontextmanager
-    async def engine_context():
-        yield FakeEngine()
-
-    async def fake_canary(_engine: object) -> Oracle:
-        return _oracle()
-
-    async def fake_release(_engine: object) -> None:
-        events.append(("release_state",))
-
-    async def fake_restore(_engine: object) -> None:
-        events.append(("restore_state", os.environ["CUDA_VISIBLE_DEVICES"]))
-
-    async def fake_wait_release(*_args: object, **_kwargs: object):
-        return snapshot_server.ListenerConfig(
-            host="127.0.0.1", port=9000, device_map=_SINGLE_MAP
-        )
-
-    class FakeSocket:
-        def close(self) -> None:
-            events.append(("close",))
-
-    async def fake_build_and_serve(*_args: object, **_kwargs: object):
-        events.append(("serve",))
-
-        async def _done() -> None:
-            return None
-
-        return asyncio.create_task(_done())
-
-    monkeypatch.setattr(
-        api_server, "build_async_engine_client", lambda _args: engine_context()
+    child.control.release_file.write_text(
+        json.dumps({"release": True, "port": 8000, "device_map": _SINGLE_MAP})
     )
-    monkeypatch.setattr(api_server, "build_and_serve", fake_build_and_serve)
-    monkeypatch.setattr(
-        server_launcher,
-        "setup_server",
-        lambda *_args, **_kwargs: ("127.0.0.1:9000", FakeSocket()),
-    )
-    monkeypatch.setattr(snapshot_server, "run_engine_canary", fake_canary)
-    monkeypatch.setattr(snapshot_server, "_release_reloadable_state", fake_release)
-    monkeypatch.setattr(snapshot_server, "_restore_reloadable_state", fake_restore)
-    monkeypatch.setattr(snapshot_server, "detach_snapshot_streams", lambda: None)
-    monkeypatch.setattr(snapshot_server, "write_ready_atomic", lambda *_args: None)
-    monkeypatch.setattr(snapshot_server, "wait_for_release_marker", fake_wait_release)
 
-    control = snapshot_server.ControlArgs(
-        ready_file=tmp_path / "ready.json",
-        release_file=tmp_path / "release.json",
-        release_timeout_s=1,
-    )
-    await snapshot_server.run_vllm_snapshot_child(control, argparse.Namespace())
+    async def record_rpc(
+        method: str, *, timeout: float | None = None, args: tuple = ()
+    ) -> None:
+        events.append(("rpc", method, args, timeout, os.environ["CUDA_VISIBLE_DEVICES"]))
+
+    async def record_restore() -> None:
+        events.append(("restore", os.environ["CUDA_VISIBLE_DEVICES"]))
+
+    child.engine.collective_rpc.side_effect = record_rpc
+    child.engine.checkpoint_restore.side_effect = record_restore
+
+    await snapshot_server.run_vllm_snapshot_child(child.control, child.args)
 
     assert os.environ["CUDA_VISIBLE_DEVICES"] == _TARGET_GPU
     rpc_index = events.index(
-        ("rpc", "apply_snapshot_device_map", (_SINGLE_MAP,), _TARGET_GPU)
+        (
+            "rpc",
+            "apply_snapshot_device_map",
+            (_SINGLE_MAP,),
+            child.control.release_timeout_s,
+            _TARGET_GPU,
+        )
     )
-    assert events[rpc_index + 1] == ("restore_state", _TARGET_GPU)
+    assert events[rpc_index + 1] == ("restore", _TARGET_GPU)
 
 
 @pytest.mark.parametrize(
