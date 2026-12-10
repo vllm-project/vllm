@@ -302,7 +302,8 @@ class FileSystemTierManager(SecondaryTierManager):
             raise next(iter(self._job_errors.values()))
         results = []
         for finished in self._pool.get_finished():
-            assert finished.job_id in self._job_records, (
+            job_id = finished.job_id
+            assert job_id in self._job_records, (
                 f"Job record for {job_id} is unavailable"
             )
             record = self._job_records.pop(job_id)
@@ -312,7 +313,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 block_count * self._block_size if block_count is not None else None
             )
 
-            if (not record.job.is_promotion) and success:
+            if (not record.job.is_promotion) and finished.success:
                 # Successful store makes previously absent keys known-present.
                 store_keys = record.job.keys
                 self._lookup_manager.mark_present(store_keys)
@@ -331,7 +332,11 @@ class FileSystemTierManager(SecondaryTierManager):
                         )
                     )
 
-            if record.job.is_promotion and record.is_materialized and not success:
+            if (
+                record.job.is_promotion
+                and record.is_materialized
+                and not finished.success
+            ):
                 # A materialized load job that is unsuccessful.
                 assert block_count is not None
 
