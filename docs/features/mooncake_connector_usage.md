@@ -246,6 +246,60 @@ The following Prometheus metrics are exported when MooncakeConnector is active, 
     engine exports its own set on a separate HTTP port; see the TENT section
     above.
 
+## Remote Device-to-Host (RD2H) Offloading
+
+Decode instances (`kv_consumer` or `kv_both`) can land remote KV directly into
+a host DRAM pool managed by `vllm.v1.kv_offload` (`CPUOffloadingSpec`), rather
+than holding decode GPU KV blocks while RDMA transfers are in flight. Completed
+blocks remain warm in the decode host cache for subsequent prefix hits and
+post-preemption reloads without an extra GPU-to-host copy.
+
+Configure RD2H on the decode instance with `kv_load_failure_policy="recompute"`:
+
+```bash
+vllm serve <model> \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnector",
+    "kv_role": "kv_consumer",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+      "rd2h": true,
+      "rd2h_config": {
+        "cpu_bytes_to_use": 34359738368,
+        "eviction_policy": "lru",
+        "sync_load_budget_bytes": 67108864,
+        "defer_timeout_s": 30.0,
+        "fallback_to_d2d": true
+      }
+    }
+  }'
+```
+
+Key options under `rd2h_config`:
+
+- `cpu_bytes_to_use` (required): Host DRAM budget in bytes for the CPU offload
+  pool (mapped via `/dev/shm` `SharedOffloadRegion` when supported).
+- `eviction_policy` (default `"lru"`): Primary CPU tier eviction policy
+  (`"lru"` or `"arc"`).
+- `sync_load_budget_bytes` (default `0`): Maximum per-request H2D load size
+  eligible for expedited synchronous loading in the same scheduler step when at
+  least one prompt token remains to compute.
+- `defer_timeout_s` (default `30.0`): Upper bound on waiting for host pool
+  capacity or a concurrent peer pull of the same prefix before falling back.
+- `fallback_to_d2d` (default `true`): Fall back to a direct device-to-device
+  pull when a prompt exceeds host capacity or hits `defer_timeout_s`; otherwise
+  recompute locally.
+- `host_mr_chunk_bytes` (default `64 GiB`, minimum `1 MiB`, page-aligned):
+  Maximum memory-region chunk size per `TransferBackend.register_regions` call.
+  Keep this large (multi-GiB) so the host pool does not fan out into excessive
+  RDMA memory registrations.
+
+Current constraints: RD2H requires `blocks_per_chunk=1`,
+`kv_load_failure_policy="recompute"`, matching producer/consumer `block_size`,
+no decode/prefill context parallelism (`dcp=1`, `pcp=1`), and models whose KV
+transfer groups are all full-retention prefix-cacheable (no sliding-window,
+chunked-local, or Mamba/GDN block-skipping groups).
+
 ## Example Scripts/Code
 
 Refer to these example scripts in the vLLM repository:
