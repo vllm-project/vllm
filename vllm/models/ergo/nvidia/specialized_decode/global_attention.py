@@ -98,16 +98,6 @@ def tmem_ld_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
     return vals[:32], vals[32]
 
 
-def load_f32x4_cg(rows: cute.Tensor, z, chunk) -> cute.TensorSSA:
-    """Dims [4 chunk, 4 chunk + 4) of cluster z's partial, through L2 (ld.global.cg):
-    other SMs wrote it, so L1 may hold stale lines."""
-    quad = cute.local_tile(rows[None, z], (4,), (chunk,))
-    v = cute.arch.load(
-        quad.iterator, ir.VectorType.get([4], Float32.mlir_type), cop="cg"
-    )
-    return cute.TensorSSA(v, (4,), Float32)
-
-
 def fma4(w: Float32, v, acc: list) -> list:
     a0, a1 = cute.arch.fma_packed_f32x2((w, w), (v[0], v[1]), (acc[0], acc[1]))
     a2, a3 = cute.arch.fma_packed_f32x2((w, w), (v[2], v[3]), (acc[2], acc[3]))
@@ -163,21 +153,6 @@ HALF_BYTES = TILE * SW128_ROW  # 64 BF16 dims of a tile
 #     clamp boxes past seq_len to the last valid page.
 
 
-def lse_merge_f32(lses, chunks) -> tuple:
-    """Merge partials (log2-sum-exp `lses`, 4 normalized dims each in
-    `chunks`): (max lse, sum of weights, weighted sum)."""
-    mx = Float32(NEG_BIG)
-    for lse in lses:
-        mx = cute.arch.fmax(mx, lse)
-    acc = [Float32(0.0)] * 4
-    weight_sum = Float32(0.0)
-    for lse, vals in zip(lses, chunks):
-        w = cute.math.exp2(lse - mx, fastmath=True)
-        weight_sum = weight_sum + w
-        acc = fma4(w, vals, acc)
-    return mx, weight_sum, acc
-
-
 # --- Kernel -------------------------------------------------------------------
 
 
@@ -187,7 +162,21 @@ class ErgoGlobalAttnKernel:
         self.num_clusters = num_clusters
         self.ld_red = ld_red
 
-    def _set_shapes(self, q_tokens: int, page: int, heads: int, head_dim: int) -> None:
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Tensor,
+        kv: cute.Tensor,
+        block_table: cute.Tensor,
+        seq_lens: cute.Tensor,
+        out: cute.Tensor,
+        workspace: cute.Tensor,
+        scale_log2: Float32,
+        v_scale: Float32,
+        stream: cuda.CUstream,
+    ) -> None:
+        head_dim = kv.shape[3] // 2
+        q_tokens, heads, page = q.shape[0], q.shape[1] // head_dim, kv.shape[2]
         assert head_dim == HEAD_DIM and heads == HEADS
         assert 1 <= q_tokens <= MAX_QT
         assert page == TILE
@@ -211,21 +200,6 @@ class ErgoGlobalAttnKernel:
         self.tmem_s = head_dim // 2
         self.tmem_o = self.tmem_s + 2 * TILE
 
-    @cute.jit
-    def __call__(
-        self,
-        q: cute.Tensor,
-        kv: cute.Tensor,
-        block_table: cute.Tensor,
-        seq_lens: cute.Tensor,
-        out: cute.Tensor,
-        workspace: cute.Tensor,
-        scale_log2: Float32,
-        v_scale: Float32,
-        stream: cuda.CUstream,
-    ) -> None:
-        head_dim = kv.shape[3] // 2
-        self._set_shapes(q.shape[0], kv.shape[2], q.shape[1] // head_dim, head_dim)
         kv_tmap = create_tensor_map_tiled(
             kv.iterator.toint(),
             Uint8,
@@ -765,52 +739,6 @@ class ErgoGlobalAttnKernel:
     # --- Softmax warps --------------------------------------------------------
 
     @cute.jit
-    def _prep_q(self, q, tbase, warp, lane) -> None:
-        """This thread's Q row (token * heads + head) as BF16 pairs into TMEM
-        columns [tmem_q, tmem_q + 64) of its lane: the QK MMA's A operand."""
-        r = 32 * warp + lane
-        q_by_row = cute.make_tensor(
-            q.iterator,
-            cute.make_layout((self.q_rows, self.head_dim), stride=(self.head_dim, 1)),
-        )
-        # Every Q byte is read once: skip L1.
-        g2r = cute.make_copy_atom(
-            CopyG2ROp(),
-            BFloat16,
-            num_bits_per_copy=256,
-            l1c_evict_priority=CacheEvictionPriority.NO_ALLOCATE,
-        )
-        frag = cute.make_rmem_tensor(cute.make_layout((self.head_dim,)), BFloat16)
-        src = q_by_row[cutlass.min(r, Int32(self.q_rows - 1)), None]
-        cute.copy(g2r, cute.flat_divide(src, (16,)), cute.flat_divide(frag, (16,)))
-        words = cute.recast_tensor(frag, Float32)
-        valid = r < Int32(self.q_rows)
-        buf = cute.make_rmem_tensor(cute.make_layout((16,)), Float32)
-        for c in cutlass.range_constexpr(4):
-            for k in cutlass.range_constexpr(16):
-                buf[k] = cutlass.select_(valid, words[16 * c + k], Float32(0.0))
-            tcgen05.st(32 * warp, tbase + self.tmem_q + 16 * c, "32x32b", 16, buf)
-        tcgen05.wait_st()
-
-    @cute.jit
-    def _rescale_o(self, tmem_lane0, tbase, i, c_scale, b_odone) -> None:
-        # O holds tile i - 1's PV once its commit lands. Waiting only when
-        # rescaling is safe: the next commit to this barrier is PV of tile
-        # i + 1, which needs this tile's P, so its parity cannot alias.
-        cute.arch.mbarrier_wait(b_odone + ((i - 1) % 2), ((i - 1) // 2) & 1)
-        tcgen05.fence_after_thread_sync()
-        o_frag = cute.make_rmem_tensor(cute.make_layout((32,)), Float32)
-        for c in cutlass.range_constexpr(4):
-            o_vals = tcgen05.ld(tmem_lane0, tbase + self.tmem_o + 32 * c, "32x32b", 32)
-            tcgen05.wait_ld()
-            for e in cutlass.range_constexpr(0, 32, 2):
-                o_frag[e], o_frag[e + 1] = cute.arch.mul_packed_f32x2(
-                    (o_vals[e], o_vals[e + 1]), (c_scale, c_scale)
-                )
-            tcgen05.st(tmem_lane0, tbase + self.tmem_o + 32 * c, "32x32b", 32, o_frag)
-        tcgen05.wait_st()
-
-    @cute.jit
     def _update_max(
         self, tmax, tmem_lane0, tbase, i, valid_row, neg_max, row_sum, b_odone
     ):
@@ -833,7 +761,25 @@ class ErgoGlobalAttnKernel:
                 c_scale = cute.math.exp2(delta, fastmath=True)
                 neg_max = -m_new
                 row_sum = row_sum * c_scale
-                self._rescale_o(tmem_lane0, tbase, i, c_scale, b_odone)
+                # O holds tile i - 1's PV once its commit lands. Waiting only when
+                # rescaling is safe: the next commit to this barrier is PV of tile
+                # i + 1, which needs this tile's P, so its parity cannot alias.
+                cute.arch.mbarrier_wait(b_odone + ((i - 1) % 2), ((i - 1) // 2) & 1)
+                tcgen05.fence_after_thread_sync()
+                o_frag = cute.make_rmem_tensor(cute.make_layout((32,)), Float32)
+                for c in cutlass.range_constexpr(4):
+                    o_vals = tcgen05.ld(
+                        tmem_lane0, tbase + self.tmem_o + 32 * c, "32x32b", 32
+                    )
+                    tcgen05.wait_ld()
+                    for e in cutlass.range_constexpr(0, 32, 2):
+                        o_frag[e], o_frag[e + 1] = cute.arch.mul_packed_f32x2(
+                            (o_vals[e], o_vals[e + 1]), (c_scale, c_scale)
+                        )
+                    tcgen05.st(
+                        tmem_lane0, tbase + self.tmem_o + 32 * c, "32x32b", 32, o_frag
+                    )
+                tcgen05.wait_st()
         return delta, neg_max, row_sum
 
     def _exp_store_p(self, scores, tmem_lane0, s_col, row_sum, p_frag, b_pfull_b):
@@ -888,7 +834,31 @@ class ErgoGlobalAttnKernel:
                     cute.copy(cp16, quad, cute.local_tile(slot, (4,), (c,)))
                 slot[lse_dim] = Float32(NEG_BIG)
         else:
-            self._prep_q(q, tbase, warp, lane)
+            # This thread's Q row (token * heads + head) as BF16 pairs into
+            # TMEM columns [tmem_q, tmem_q + 64) of its lane: QK's A operand.
+            q_by_row = cute.make_tensor(
+                q.iterator,
+                cute.make_layout(
+                    (self.q_rows, self.head_dim), stride=(self.head_dim, 1)
+                ),
+            )
+            # Every Q byte is read once: skip L1.
+            g2r = cute.make_copy_atom(
+                CopyG2ROp(),
+                BFloat16,
+                num_bits_per_copy=256,
+                l1c_evict_priority=CacheEvictionPriority.NO_ALLOCATE,
+            )
+            frag = cute.make_rmem_tensor(cute.make_layout((self.head_dim,)), BFloat16)
+            src = q_by_row[cutlass.min(r, Int32(self.q_rows - 1)), None]
+            cute.copy(g2r, cute.flat_divide(src, (16,)), cute.flat_divide(frag, (16,)))
+            words = cute.recast_tensor(frag, Float32)
+            buf = cute.make_rmem_tensor(cute.make_layout((16,)), Float32)
+            for c in cutlass.range_constexpr(4):
+                for k in cutlass.range_constexpr(16):
+                    buf[k] = cutlass.select_(valid_row, words[16 * c + k], Float32(0.0))
+                tcgen05.st(tmem_lane0, tbase + self.tmem_q + 16 * c, "32x32b", 16, buf)
+            tcgen05.wait_st()
             tcgen05.fence_before_thread_sync()
             cute.arch.mbarrier_arrive(b_qfull)
 
@@ -1057,7 +1027,16 @@ class ErgoGlobalAttnKernel:
             v = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
             cute.copy(cp16, cute.local_tile(row, (4,), (chunk,)), v)
             chunks.append(v)
-        mx, weight_sum, acc = lse_merge_f32(lses, chunks)
+        # Merge the partials (log2-sum-exp lses, 4 normalized dims each).
+        mx = Float32(NEG_BIG)
+        for src in cutlass.range_constexpr(self.cluster_size):
+            mx = cute.arch.fmax(mx, lses[src])
+        acc = [Float32(0.0)] * 4
+        weight_sum = Float32(0.0)
+        for src in cutlass.range_constexpr(self.cluster_size):
+            w = cute.math.exp2(lses[src] - mx, fastmath=True)
+            weight_sum = weight_sum + w
+            acc = fma4(w, chunks[src], acc)
         if active_clusters == Int32(1):
             self._store_out(acc, weight_sum, v_scale, out, token, cta_rank, chunk)
         else:
@@ -1100,7 +1079,13 @@ class ErgoGlobalAttnKernel:
             )
         for z in cutlass.range_constexpr(self.num_clusters):
             if Int32(z) < active_clusters:
-                vbuf[None, z].store(load_f32x4_cg(rows, z, chunk))
+                # Through L2 (ld.global.cg): other SMs wrote these rows, so L1
+                # may hold stale lines.
+                quad = cute.local_tile(rows[None, z], (4,), (chunk,))
+                v = cute.arch.load(
+                    quad.iterator, ir.VectorType.get([4], Float32.mlir_type), cop="cg"
+                )
+                vbuf[None, z].store(cute.TensorSSA(v, (4,), Float32))
         mx = Float32(cute.arch.warp_redux_sync(lse_lane, "fmax"))
         w_lane = cutlass.select_(
             lane < active_clusters,
