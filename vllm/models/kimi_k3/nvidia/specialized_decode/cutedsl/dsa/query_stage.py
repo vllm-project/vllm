@@ -18,6 +18,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_stream
 
+import vllm.envs as envs
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 from ..common.host import fake, prepare_shared_carveout, stream, to_cute
@@ -39,8 +40,12 @@ def gate_columns(heads):
 def index_policies(batches):
     """Split-K tactics of the replicated wq_b projection (N 4096, K 1536) per padded
     batch (GB300 us, previous / these: B1-8 4.9/2.9, B32 3.7/3.4, B64 4.9/3.9);
-    wider batches run 64-row N tiles."""
+    wider batches run 64-row N tiles. VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: 33-40
+    rows on 40-row batch tiles with six stages (the same K order; measured faster in
+    A/B, 48 distinct weights back to back). Opt-in; default off."""
     tactics = {8: (128, 8, 3, 4), 16: (64, 16, 2, 6), 32: (64, 32, 1, 8)}
+    if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE:
+        tactics[40] = (64, 40, 1, 6)
     tactics[64] = (64, 64, 1, 4)
     return {b: tactics[next((n for n in tactics if b <= n), 64)] for b in batches}
 
@@ -104,6 +109,7 @@ def compile_query(
     overlap="serial",
     cap=64,
     release=True,
+    pdl=True,
 ):
     """MlaQuery (dsa) of one batch of rows. `fakes`: the fake weight and cache
     tensors (q_a norm, kv_a norm, Q_B, W_UK, the MLA cache). Under DCP the query
@@ -112,12 +118,14 @@ def compile_query(
     q mailbox rows (DcpBox.cap). `overlap` (overlap.MODES): "fork" and "front"
     leave the q_c rows to QueryNorm or IndexFront, and every mode but "serial" the
     mailbox poll to QueryWait.
-    `release`: launch the next kernel early (PDL)."""
+    `release`: launch the next kernel early (PDL). `pdl`: MlaQuery itself
+    launches with PDL (else it starts once the kernel it follows completes)."""
     qnorm, kvnorm, qb, uk, kv = fakes
     scalar = fake((1,), (1,), torch.float32, 4)
     if runs_split(heads, batch, dcp, fp8):
         # Under DCP QueryWait polls the q mailbox (MlaAbsorb only publishes).
         assert not dcp or overlap != "serial", "the split query does not poll"
+        assert pdl, "the split query launches with PDL"
         # FlashMLA sparse's BF16 query rows hold QUERY_HEADS (64) heads.
         assert fp8, "the split query writes the FlashInfer (per-tensor FP8) query"
         norm = (
@@ -146,6 +154,7 @@ def compile_query(
         poll=overlap == "serial",
         late=overlap in ("late", "late_front"),
         release=release,
+        pdl=pdl,
     )
     eps = cutlass.Float32(1e-6)
     q_args = (projected, qnorm, kvnorm, qb, uk, kv, slots, scalar, scalar, eps)
