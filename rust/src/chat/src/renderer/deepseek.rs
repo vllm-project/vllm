@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io;
 
 use llm_multimodal::DEEPSEEK_V41_IMAGE_PLACEHOLDER;
 use serde::Serialize;
@@ -36,6 +37,7 @@ const ASSISTANT_SP_TOKEN: &str = "<｜Assistant｜>";
 const FIM_BEGIN_TOKEN: &str = "<｜fim▁begin｜>";
 const FIM_HOLE_TOKEN: &str = "<｜fim▁hole｜>";
 const FIM_END_TOKEN: &str = "<｜fim▁end｜>";
+const MAX_UPDATED_TOOL_SCHEMA_BYTES: usize = 4 * 1024 * 1024;
 
 /// Special tokens the V4 template writes.
 const V4_TEMPLATE_TOKENS: [&str; 7] = [
@@ -137,6 +139,17 @@ struct RenderedToolSchema<'a> {
     strict: Option<bool>,
 }
 
+impl<'a> From<&'a ChatTool> for RenderedToolSchema<'a> {
+    fn from(tool: &'a ChatTool) -> Self {
+        Self {
+            name: &tool.name,
+            description: tool.description.as_deref(),
+            parameters: &tool.parameters,
+            strict: tool.strict,
+        }
+    }
+}
+
 /// Tokenizer for the dialect's template tokens and the grounding tokens.
 pub(super) fn special_tokenizer(
     tokenizer: DynTokenizer,
@@ -213,6 +226,7 @@ pub(super) fn render_request_with_media_order(
     }
 
     let mut last_tool_call_order = HashMap::new();
+    let mut updated_tool_schemas = UpdatedToolSchemas::new(MAX_UPDATED_TOOL_SCHEMA_BYTES);
     for (message_index, message) in request.messages.iter().enumerate() {
         if is_following_user_content(request.messages.as_slice(), message_index) {
             continue;
@@ -266,7 +280,12 @@ pub(super) fn render_request_with_media_order(
                     &mut media_order,
                 )?;
                 if dialect == DsDialect::V41 {
-                    write_updated_tool_schemas(&mut out, request, message_index)?;
+                    write_updated_tool_schemas(
+                        &mut out,
+                        request,
+                        message_index,
+                        &mut updated_tool_schemas,
+                    )?;
                 }
             }
             ChatMessage::Assistant { content } => {
@@ -580,12 +599,7 @@ Otherwise, output directly after </think> with tool calls or final response.
 
 /// Serialize one typed tool schema into the JSON shape embedded in the prompt.
 fn render_tool_schema(out: &mut PromptWriter<'_>, tool: &ChatTool) -> Result<()> {
-    out.ordinary(&json_dumps(&RenderedToolSchema {
-        name: &tool.name,
-        description: tool.description.as_deref(),
-        parameters: &tool.parameters,
-        strict: tool.strict,
-    })?);
+    out.ordinary(&json_dumps(&RenderedToolSchema::from(tool))?);
     Ok(())
 }
 
@@ -594,37 +608,99 @@ fn is_deferred(tool: &ChatTool) -> bool {
     tool.defer_loading == Some(true)
 }
 
+/// Bound the cumulative JSON written for tool references before appending it to the prompt.
+struct UpdatedToolSchemas<'a> {
+    tools: Option<HashMap<&'a str, &'a ChatTool>>,
+    bytes: Vec<u8>,
+    remaining: usize,
+    limit: usize,
+}
+
+impl<'a> UpdatedToolSchemas<'a> {
+    fn new(limit: usize) -> Self {
+        Self {
+            tools: None,
+            bytes: Vec::new(),
+            remaining: limit,
+            limit,
+        }
+    }
+
+    fn tool(&mut self, request: &'a ChatRequest, name: &str) -> Option<&'a ChatTool> {
+        let tools = self.tools.get_or_insert_with(|| {
+            let mut tools = HashMap::with_capacity(request.tools().len());
+            for tool in request.tools() {
+                tools.entry(tool.name.as_str()).or_insert(tool);
+            }
+            tools
+        });
+        tools.get(name).copied()
+    }
+
+    fn serialize(&mut self, tool: &ChatTool) -> Result<&str> {
+        self.bytes.clear();
+        match json_format().format_to_writer(&mut *self, &RenderedToolSchema::from(tool)) {
+            Ok(()) => {
+                Ok(std::str::from_utf8(&self.bytes).expect("JSON serialization writes UTF-8"))
+            }
+            Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => {
+                bail_invalid_messages!(
+                    "Referenced tool schemas exceed the {}-byte request limit.",
+                    self.limit
+                );
+            }
+            Err(error) => Err(deepseek_json_error(error)),
+        }
+    }
+}
+
+impl io::Write for UpdatedToolSchemas<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.remaining =
+            self.remaining.checked_sub(bytes.len()).ok_or(io::ErrorKind::FileTooLarge)?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// V4.1: after a user turn whose tool results reference tools, write a system
 /// turn with the referenced tools' schemas, as deepseek-recipe does for tools
 /// found by tool search. References keep their order, duplicates included.
-fn write_updated_tool_schemas(
+fn write_updated_tool_schemas<'a>(
     out: &mut PromptWriter<'_>,
-    request: &ChatRequest,
+    request: &'a ChatRequest,
     message_index: usize,
+    updated_tool_schemas: &mut UpdatedToolSchemas<'a>,
 ) -> Result<()> {
     let messages = request.messages.as_slice();
     let (block_start, block_end) = user_content_block_bounds(messages, message_index);
-    // A referenced tool is missing only when `tool_choice: none` excluded the
-    // request-level tools from the prompt; it stays unlisted then.
-    let tools = messages[block_start..block_end]
+    let references = messages[block_start..block_end]
         .iter()
         .filter_map(|message| match message {
             ChatMessage::ToolResponse { content, .. } => Some(content),
             _ => None,
         })
-        .flat_map(ChatContent::tool_references)
-        .filter_map(|name| request.tool(name))
-        .collect::<Vec<_>>();
-    if tools.is_empty() {
-        return Ok(());
-    }
-    out.control(SYSTEM_SP_TOKEN);
-    out.control("\n\n### Updated Tool Schemas\n\n");
-    for (index, tool) in tools.into_iter().enumerate() {
-        if index > 0 {
+        .flat_map(ChatContent::tool_references);
+    let mut wrote_schema = false;
+    for name in references {
+        // A referenced tool is missing only when `tool_choice: none` excluded the
+        // request-level tools from the prompt; it stays unlisted then.
+        let Some(tool) = updated_tool_schemas.tool(request, name) else {
+            continue;
+        };
+        let schema = updated_tool_schemas.serialize(tool)?;
+        if wrote_schema {
             out.control("\n");
+        } else {
+            out.control(SYSTEM_SP_TOKEN);
+            out.control("\n\n### Updated Tool Schemas\n\n");
+            wrote_schema = true;
         }
-        render_tool_schema(out, tool)?;
+        out.ordinary(schema);
     }
     Ok(())
 }
@@ -939,16 +1015,56 @@ fn write_assistant_text(out: &mut PromptWriter<'_>, content: &[AssistantContentB
 
 /// Compact JSON serialization used by this renderer for exact prompt text.
 fn json_dumps<T: Serialize>(value: &T) -> Result<String> {
+    json_format().format_to_string(value).map_err(deepseek_json_error)
+}
+
+fn json_format() -> JsonFormat {
     JsonFormat::new()
         .comma(", ")
         .expect("literal comma separator is valid JSON")
         .colon(": ")
         .expect("literal colon separator is valid JSON")
         .ascii(false)
-        .format_to_string(value)
-        .map_err(|error| {
-            Error::ChatTemplate(format!(
-                "failed to serialize DeepSeek JSON payload: {error}"
-            ))
-        })
+}
+
+fn deepseek_json_error(error: serde_json::Error) -> Error {
+    Error::ChatTemplate(format!(
+        "failed to serialize DeepSeek JSON payload: {error}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::test_utils::tool_search_request;
+
+    #[test]
+    fn limits_referenced_schema_bytes_across_blocks() {
+        let mut request = tool_search_request(&["get_time"]);
+        let first = request.messages.len() - 1;
+        request.messages.extend_from_within(..);
+        let second = request.messages.len() - 1;
+
+        let schema =
+            json_dumps(&RenderedToolSchema::from(request.tool("get_time").unwrap())).unwrap();
+        let total = 2 * schema.len();
+        let block = format!("{SYSTEM_SP_TOKEN}\n\n### Updated Tool Schemas\n\n{schema}");
+
+        for limit in [total - 1, total] {
+            let mut out = PromptWriter::new(None);
+            let mut schemas = UpdatedToolSchemas::new(limit);
+            write_updated_tool_schemas(&mut out, &request, first, &mut schemas).unwrap();
+            assert_eq!(out.text(), block);
+
+            let result = write_updated_tool_schemas(&mut out, &request, second, &mut schemas);
+            if limit == total {
+                result.unwrap();
+                assert_eq!(out.text(), block.repeat(2));
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), crate::ErrorKind::invalid_param("messages"));
+                assert_eq!(out.text(), block);
+            }
+        }
+    }
 }

@@ -15,6 +15,7 @@ from tests.entrypoints.openai.chat_completion.test_serving_chat import (
     MockModelConfig,
     MockParallelConfig,
     MockVllmConfig,
+    _build_mock_engine,
     _build_renderer,
 )
 from tests.entrypoints.openai.chat_completion.test_serving_chat import (
@@ -592,6 +593,47 @@ def test_batch_rejects_kv_transfer_prompt_token_ids():
             ],
             kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
         )
+
+
+def test_batch_rejects_chat_template_tools():
+    with pytest.raises(VLLMValidationError, match="do not support tools") as exc_info:
+        BatchChatCompletionRequest(
+            messages=[[{"role": "user", "content": "Hello"}]],
+            chat_template_kwargs={
+                "tools": [{"type": "function", "function": {"name": "clock"}}],
+            },
+        )
+    assert exc_info.value.parameter == "chat_template_kwargs.tools"
+
+
+@pytest.mark.asyncio
+async def test_batch_render_omits_default_tools():
+    engine = _build_mock_engine()
+    engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(
+            chat_template="{{ 'with tools' if tools else 'without tools' }}",
+            default_chat_template_kwargs={
+                "tools": [{"type": "function", "function": {"name": "clock"}}],
+            },
+        )
+    )
+    serving = OpenAIServingChatBatch(
+        engine,
+        OpenAIServingModels(engine, BASE_MODEL_PATHS),
+        response_role="assistant",
+        online_renderer=OnlineRenderer(
+            engine.model_config, engine.renderer, request_logger=None
+        ),
+        request_logger=None,
+    )
+    result = await serving.render_batch_chat_request(
+        BatchChatCompletionRequest(messages=[[{"role": "user", "content": "Hello"}]])
+    )
+    assert not isinstance(result, ErrorResponse)
+    _, _, (prompt,) = result
+    assert prompt["type"] == "token"
+    tokenizer = engine.renderer.get_tokenizer()
+    assert tokenizer.decode(prompt["prompt_token_ids"]) == "without tools"
 
 
 @pytest.mark.asyncio

@@ -99,7 +99,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 return error_check_ret
 
         parser = renderer.parser
-        tool_dicts: list[dict] | None = None
+        defaults = renderer.chat_template_config.default_chat_template_kwargs or {}
+        # An empty tool list overrides startup tool defaults for this endpoint.
+        tool_dicts: list[dict] | None = (
+            [] if defaults.get("tools") is not None else None
+        )
 
         single_requests: list[ChatCompletionRequest] = []
         all_conversations: list[list[ConversationMessage]] = []
@@ -110,7 +114,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             if renderer.use_harmony:
                 renderer.adjust_harmony_request(single_request)
                 conversation, engine_prompts = renderer._make_request_with_harmony(
-                    single_request, should_include_tools=tool_dicts is not None
+                    single_request, should_include_tools=False
                 )
             else:
                 conversation, engine_prompts = await renderer.preprocess_chat(

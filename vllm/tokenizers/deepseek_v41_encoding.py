@@ -8,7 +8,7 @@ Differences from the reference:
 - `developer` messages are supported and render as user turns.
 - Images arrive as placeholders; deepseek_v41.py flattens content first.
 - Tool namespaces (`ns::name`) are not supported.
-- A system message's `updated_tools` renders as deepseek-recipe's
+- A system message's `updated_tools` holds serialized schemas for deepseek-recipe's
   "### Updated Tool Schemas" (tool search results).
 
 Message normalization and serving controls live in deepseek_v41.py.
@@ -403,9 +403,8 @@ def render_message(
         if tools:
             prompt += "\n\n" + render_tools(tools)
         if msg.get("updated_tools"):
-            schemas = tools_from_openai_format(msg["updated_tools"])
             prompt += "\n\n### Updated Tool Schemas\n\n" + "\n".join(
-                to_json(t) for t in schemas
+                msg["updated_tools"]
             )
         if response_format:
             prompt += "\n\n" + response_format_template.format(

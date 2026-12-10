@@ -1229,6 +1229,15 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 "when using `logprob_token_ids`, `logprobs` must be set to true.",
                 parameter="logprob_token_ids",
             )
+        template_kwargs = data.get("chat_template_kwargs")
+        if (
+            isinstance(template_kwargs, dict)
+            and template_kwargs.get("tools") is not None
+        ):
+            raise VLLMValidationError(
+                "Batch chat completions do not support tools.",
+                parameter="chat_template_kwargs.tools",
+            )
         kv_transfer_params = data.get("kv_transfer_params")
         if (
             isinstance(kv_transfer_params, dict)
