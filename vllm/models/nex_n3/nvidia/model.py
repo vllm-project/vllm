@@ -213,11 +213,11 @@ class NexN3Model(DeepseekV4Model):
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_config
         parallel = vllm_config.parallel_config
-        if current_platform.is_cuda() and not current_platform.has_device_capability(
-            90
+        if not current_platform.is_cpu() and not (
+            current_platform.is_cuda() and current_platform.has_device_capability(90)
         ):
             raise NotImplementedError(
-                "Nex-N3 BF16 on CUDA requires compute capability >= 9.0 (SM90+)"
+                "Nex-N3 BF16 requires NVIDIA CUDA compute capability >= 9.0 (SM90+)"
             )
         if config.expert_dtype != "bfloat16" or vllm_config.quant_config is not None:
             raise ValueError("Nex-N3 BF16 requires unquantized BF16 weights")

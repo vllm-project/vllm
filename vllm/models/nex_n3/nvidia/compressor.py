@@ -62,9 +62,9 @@ class NexN3Compressor(DeepseekCompressor):
                 or (head_dim == 128 and compress_ratio == 4)
             )
         )
-        if current_platform.is_cuda() and not self._use_shared_kernels:
+        if not self._use_shared_kernels and not current_platform.is_cpu():
             raise NotImplementedError(
-                "Nex-N3 BF16 CUDA compression requires SM90+ with "
+                "Nex-N3 BF16 compression requires NVIDIA CUDA SM90+ with "
                 "(head_dim=512, compress_ratio in (4, 128)) or "
                 f"(head_dim=128, compress_ratio=4); got "
                 f"head_dim={head_dim}, compress_ratio={compress_ratio}"
@@ -76,3 +76,15 @@ class NexN3Compressor(DeepseekCompressor):
     def _init_cache_kernels(self, vllm_config: VllmConfig) -> None:
         if self._use_shared_kernels:
             super()._init_cache_kernels(vllm_config)
+
+    def forward(
+        self,
+        kv_score: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> None:
+        if not self._use_shared_kernels:
+            raise NotImplementedError(
+                "Nex-N3 BF16 compression requires NVIDIA CUDA SM90+."
+            )
+        super().forward(kv_score, positions, rotary_emb)

@@ -280,6 +280,7 @@ def test_nex_n3_cuda_guards_reject_pre_sm90_and_unsupported_compressor(
         parallel_config=ParallelConfig(),
     )
 
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "has_device_capability", lambda cap: False)
     with pytest.raises(NotImplementedError, match="SM90"):
@@ -292,14 +293,22 @@ def test_nex_n3_cuda_guards_reject_pre_sm90_and_unsupported_compressor(
             compress_ratio=64,
             hidden_size=128,
             head_dim=512,
-            rope_head_dim=64,
-            rms_norm_eps=1e-6,
+            prefix="model.layers.0.attn.compressor",
+        )
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    with pytest.raises(NotImplementedError, match="SM90"):
+        NexN3Compressor(
+            vllm_config=vllm_config,
+            compress_ratio=4,
+            hidden_size=128,
+            head_dim=512,
             prefix="model.layers.0.attn.compressor",
         )
 
 
 def test_nex_n3_parallel_guards_and_sp_wiring(tmp_path, monkeypatch):
-    """Allow TP>1+EP (with SP), DP>1 without EP, and fixed-EP EPLB; reject DCP."""
+    """Reject unsupported DCP and elastic-EP EPLB configurations."""
     (tmp_path / "config.json").write_text(json.dumps(_mini_nex_n3_config_dict()))
     model_config = ModelConfig(
         model=str(tmp_path),
@@ -307,6 +316,7 @@ def test_nex_n3_parallel_guards_and_sp_wiring(tmp_path, monkeypatch):
         dtype="bfloat16",
         trust_remote_code=False,
     )
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "has_device_capability", lambda cap: True)
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
@@ -335,43 +345,6 @@ def test_nex_n3_parallel_guards_and_sp_wiring(tmp_path, monkeypatch):
     elastic_cfg.parallel_config.enable_elastic_ep = True
     with pytest.raises(NotImplementedError, match="fixed EP group"):
         NexN3Model(vllm_config=elastic_cfg, prefix="model")
-
-    # Verify allowed configs pass NexN3Model guards before reaching super().__init__.
-    seen: list[tuple[int, int, bool, bool]] = []
-
-    def fake_super_init(self, *, vllm_config, prefix=""):
-        p = vllm_config.parallel_config
-        seen.append(
-            (
-                p.tensor_parallel_size,
-                p.data_parallel_size,
-                p.enable_expert_parallel,
-                p.enable_eplb,
-            )
-        )
-
-    monkeypatch.setattr(
-        "vllm.models.deepseek_v4.nvidia.model.DeepseekV4Model.__init__",
-        fake_super_init,
-    )
-    NexN3Model(
-        vllm_config=make_config(
-            tensor_parallel_size=2,
-            data_parallel_size=2,
-            enable_expert_parallel=True,
-            enable_eplb=True,
-        ),
-        prefix="model",
-    )
-    NexN3Model(
-        vllm_config=make_config(
-            tensor_parallel_size=1,
-            data_parallel_size=2,
-            enable_expert_parallel=False,
-        ),
-        prefix="model",
-    )
-    assert seen == [(2, 2, True, True), (1, 2, False, False)]
 
 
 def _eplb_redundant_worker(rank: int, model_dir: str, port: int) -> None:

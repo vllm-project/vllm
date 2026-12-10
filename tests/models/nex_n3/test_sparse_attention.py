@@ -197,19 +197,22 @@ def test_gather_decode_bf16_active_lengths_matches_full_gather():
     ),
     reason="SM90 cooperative_topk CUDA only",
 )
+@pytest.mark.parametrize("max_keys", [32768, 32769])
 @pytest.mark.parametrize("queries", [1, 5])
-def test_indexer_active_only_decode_matches_full_scan(queries):
+def test_indexer_active_only_decode_matches_full_scan(queries, max_keys):
     """Active-tile decode scoring (max_keys > 8192) matches full-scan top-k."""
     torch.manual_seed(0)
     device = torch.device("cuda")
-    heads, dim, block_size, pages = 16, 128, 64, 32
+    heads, dim, block_size, pages, logical_pages = 16, 128, 64, 32, 513
     q = torch.randn((queries, heads, dim), dtype=torch.bfloat16, device=device)
     k_cache = torch.randn((pages, block_size, dim), dtype=torch.bfloat16, device=device)
     weights = torch.randn((queries, heads), dtype=torch.bfloat16, device=device)
     pos_pool = [6000, 0, 3, 511, 2400]
     positions = torch.tensor(pos_pool[:queries], dtype=torch.int64, device=device)
     token_to_req = torch.zeros((queries,), dtype=torch.int32, device=device)
-    block_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+    block_table = (
+        torch.arange(logical_pages, dtype=torch.int32, device=device) % pages
+    ).unsqueeze(0)
 
     ref = torch.empty((queries, 512), dtype=torch.int32, device=device)
     active = torch.empty((queries, 512), dtype=torch.int32, device=device)
@@ -235,7 +238,7 @@ def test_indexer_active_only_decode_matches_full_scan(queries):
         block_table,
         topk=512,
         compress_ratio=4,
-        max_keys=16384,
+        max_keys=max_keys,
         out=active,
         is_decode=True,
     )

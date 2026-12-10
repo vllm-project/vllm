@@ -320,6 +320,16 @@ class NexN3Attention(nn.Module, AttentionLayerBase):
         self.max_num_batched_tokens = (
             vllm_config.scheduler_config.max_num_batched_tokens
         )
+        decode_cg_sizes = (
+            vllm_config.compilation_config.decode_cudagraph_capture_request_sizes or []
+        )
+        self.max_decode_tokens = min(
+            max(
+                vllm_config.scheduler_config.max_num_seqs,
+                max(decode_cg_sizes, default=0),
+            ),
+            self.max_num_batched_tokens,
+        )
         self.max_model_len = vllm_config.model_config.max_model_len
         self.kv_cache_dtype = cache_config.cache_dtype
 
@@ -488,7 +498,15 @@ class NexN3Attention(nn.Module, AttentionLayerBase):
         self,
         q: torch.Tensor,
         out: torch.Tensor,
+        indexer_q: torch.Tensor | None = None,
+        indexer_weights: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> None:
+        if self.indexer is not None:
+            assert indexer_q is not None
+            assert indexer_weights is not None
+            assert positions is not None
+            self.indexer.select_topk(indexer_q, indexer_weights, positions)
         self.forward_mqa(q, out)
 
     def forward(
@@ -522,18 +540,18 @@ class NexN3Attention(nn.Module, AttentionLayerBase):
             q = self.wq_b(qr).view(-1, self.n_local_heads, self.head_dim)
             return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
+        indexer_q = None
         if indexer is not None:
             assert compressor is not None
             assert kv_score is not None
             assert indexer_kv_score is not None
             assert indexer_weights is not None
-            q, _ = execute_in_parallel(
+            q, (indexer_q, _) = execute_in_parallel(
                 project_query_and_cache_kv,
                 [
-                    lambda: indexer(
+                    lambda: indexer.prepare_q_and_cache(
                         qr,
                         indexer_kv_score,
-                        indexer_weights,
                         positions,
                         self.rotary_emb,
                     ),
@@ -557,7 +575,7 @@ class NexN3Attention(nn.Module, AttentionLayerBase):
         else:
             q = project_query_and_cache_kv()
 
-        self._run_mqa(q, attn_out)
+        self._run_mqa(q, attn_out, indexer_q, indexer_weights, positions)
         return self._o_proj(attn_out, positions)
 
     def _o_proj(self, o, positions):
@@ -603,7 +621,8 @@ class NexN3Attention(nn.Module, AttentionLayerBase):
                     top_k = self.topk_indices_buffer.shape[-1]
                 else:
                     top_k = round_up(n, 128)
-            current_workspace_manager().get_simultaneous(
+            workspace_manager = current_workspace_manager()
+            workspace_manager.get_simultaneous(
                 (
                     (
                         self.PREFILL_CHUNK_SIZE,
@@ -620,6 +639,16 @@ class NexN3Attention(nn.Module, AttentionLayerBase):
                     torch.int32,
                 ),
                 ((self.max_num_batched_tokens,), torch.int32),
+            )
+            workspace_manager.get_simultaneous(
+                (
+                    (
+                        self.max_decode_tokens,
+                        top_k + self.window_size,
+                        self.head_dim,
+                    ),
+                    torch.bfloat16,
+                ),
             )
             output.zero_()
             return
@@ -703,12 +732,16 @@ class NexN3Attention(nn.Module, AttentionLayerBase):
                 topk_lens = attn_metadata.c128a_decode_topk_lens[:num_tokens]
             max_topk = topk_indices_2d.shape[1]
 
-        workspace = gather_decode_bf16(
+        (workspace,) = current_workspace_manager().get_simultaneous(
+            ((num_tokens, max_topk + max_swa, self.head_dim), torch.bfloat16),
+        )
+        gather_decode_bf16(
             kv_cache,
             topk_indices_2d,
             swa_k_cache,
             swa_indices,
             lengths=(topk_lens, swa_lens),
+            out=workspace,
         )
         combined_indices = pack_decode_indices(topk_lens, max_topk, swa_lens, max_swa)
         combined_lens = swa_lens if topk_lens is None else topk_lens + swa_lens

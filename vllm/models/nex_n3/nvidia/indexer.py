@@ -378,9 +378,7 @@ def _indexer_topk_cuda(
     """Select logical IDs from validated nonempty inputs."""
     queries, heads, dim = q.shape
     query_chunk_size = 64 if is_decode else 1024
-    score_stride = max_keys
-    if query_bounds is not None:
-        score_stride = triton.cdiv(max_keys, 4) * 4
+    score_stride = triton.cdiv(max_keys, 4) * 4
     chunk_queries = min(
         query_chunk_size, queries, max(1, (8 << 20) // (4 * score_stride))
     )
@@ -389,7 +387,6 @@ def _indexer_topk_cuda(
         and query_bounds is None
         and topk == 512
         and max_keys >= topk
-        and max_keys % 4 == 0
         and chunk_queries <= 64
         and out.is_contiguous()
         and current_platform.is_device_capability(90)
@@ -623,26 +620,18 @@ class NexN3Indexer(nn.Module):
             use_fp4_cache=False,
         )
 
-    def forward(
+    def prepare_q_and_cache(
         self,
         qr: torch.Tensor,
         compressed_kv_score: torch.Tensor,
-        indexer_weights: torch.Tensor,
         positions: torch.Tensor,
         rotary_emb,
-    ) -> None:
-        metadata = get_forward_context().attn_metadata
-        if not isinstance(metadata, dict):
-            return
-        index_meta = cast(NexN3BF16FlashMLAMetadata, metadata[self.k_cache.prefix])
-        assert self.topk_indices_buffer is not None
-        assert compressed_kv_score is not None
-        count = index_meta.slot_mapping.numel()
-        q, _ = self.wq_b(qr[:count])
+    ) -> torch.Tensor:
+        q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim).contiguous()
         if q.numel():
             ops.rotary_embedding(
-                positions[:count],
+                positions,
                 q,
                 None,
                 self.head_dim,
@@ -651,19 +640,32 @@ class NexN3Indexer(nn.Module):
                 rope_dim_offset=self.head_dim - rotary_emb.cos_sin_cache.shape[-1],
             )
         self.compressor(compressed_kv_score, positions, rotary_emb)
+        return q
+
+    def select_topk(
+        self,
+        q: torch.Tensor,
+        indexer_weights: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        forward_context = get_forward_context()
+        metadata = forward_context.attn_metadata
+        if not isinstance(metadata, dict):
+            return
+        index_meta = cast(NexN3BF16FlashMLAMetadata, metadata[self.k_cache.prefix])
+        assert self.topk_indices_buffer is not None
+        count = index_meta.slot_mapping.numel()
         max_keys = index_meta.max_seq_len // self.compress_ratio
-        cg_mode = self.vllm_config.compilation_config.cudagraph_mode
-        if index_meta.max_query_len == 1 and cg_mode.has_full_cudagraphs():
+        in_full_cg = forward_context.cudagraph_runtime_mode.has_full_cudagraphs()
+        if index_meta.max_query_len == 1 and in_full_cg:
             max_keys = self.max_model_len
         bounds = index_meta.indexer_bounds
         if bounds is not None and (
-            bounds[0][0] != 0
-            or bounds[0][-1] != count
-            or get_forward_context().cudagraph_runtime_mode.has_full_cudagraphs()
+            bounds[0][0] != 0 or bounds[0][-1] != count or in_full_cg
         ):
             bounds = None
         indexer_topk(
-            q,
+            q[:count],
             self.k_cache.kv_cache,
             indexer_weights[:count],
             positions[:count],
@@ -676,3 +678,15 @@ class NexN3Indexer(nn.Module):
             is_decode=index_meta.max_query_len == 1,
             query_bounds=bounds,
         )
+
+    def forward(
+        self,
+        qr: torch.Tensor,
+        compressed_kv_score: torch.Tensor,
+        indexer_weights: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> None:
+        assert compressed_kv_score is not None
+        q = self.prepare_q_and_cache(qr, compressed_kv_score, positions, rotary_emb)
+        self.select_topk(q, indexer_weights, positions)
