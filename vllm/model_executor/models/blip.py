@@ -256,8 +256,6 @@ class BlipEncoder(nn.Module):
 
 
 class BlipVisionModel(nn.Module, SupportsQuant):
-    config_class = BlipVisionConfig
-    main_input_name = "pixel_values"
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     hf_to_vllm_mapper = WeightsMapper(

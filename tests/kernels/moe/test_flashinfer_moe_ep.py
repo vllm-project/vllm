@@ -1362,7 +1362,10 @@ def _fake_mega_layer(
     class FakeMegaLayer:
         def __init__(self, *args) -> None:
             layer_args.append(args)
-            self._transformed = args[3].transformed_weights
+            self.transformed_weights = args[3].transformed_weights
+
+        def get_transformed_weights(self):
+            return self.transformed_weights
 
         def create_workspace(self, max_tokens_per_rank: int) -> object:
             assert workspace_capacities is not None
