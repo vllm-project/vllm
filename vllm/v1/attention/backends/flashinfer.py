@@ -1021,9 +1021,6 @@ class FlashInferMetadata:
     num_actual_tokens: int
     """Total number of tokens in the batch (excluding padding)."""
 
-    slot_mapping: torch.Tensor
-    """Tensor for writing K/V to the cache. Shape: [num_actual_tokens]"""
-
     # The data types of the query for prefill and decode.
     # On SM90, these two data types may be different.
     q_data_type_prefill: torch.dtype
@@ -1986,7 +1983,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         attn_metadata = FlashInferMetadata(
             kv_cache_layout=self.kv_cache_layout,
             num_actual_tokens=num_actual_tokens,
-            slot_mapping=common_attn_metadata.slot_mapping,
             q_data_type_prefill=self.q_data_type_prefill,
             q_data_type_decode=self.q_data_type_decode,
             num_decodes=num_decodes,
@@ -2796,11 +2792,10 @@ class FlashInferImpl(AttentionImpl):
             prefill_query = query[num_decode_tokens:]
             assert prefill_query.shape[0] == num_prefill_tokens
 
-            # Chosen at forward time: Gemma4 clears the ranges for its
-            # full-attention groups after the metadata is built.
             mm_wrapper = (
                 attn_metadata.mm_wrapper
                 if attn_metadata.mm_prefix_query_range_tensor is not None
+                and layer.use_mm_prefix
                 else None
             )
             if mm_wrapper is None:

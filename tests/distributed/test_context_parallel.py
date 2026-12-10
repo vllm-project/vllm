@@ -24,12 +24,14 @@ from tests.models.utils import check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
+    large_gpu_mark,
     multi_gpu_marks,
     multi_gpu_test,
 )
-from vllm import SamplingParams, TokensPrompt
+from vllm import SamplingParams, TextPrompt, TokensPrompt
 from vllm.config import KVTransferConfig
 from vllm.config.model import RunnerOption
+from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Counter, Gauge
@@ -374,6 +376,93 @@ def test_cp_generation(
 
 
 @pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Kimi multimodal PCP requires CUDA"
+)
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        pytest.param(
+            "KimiVLForConditionalGeneration",
+            marks=large_gpu_mark(min_gb=48),
+            id="kimi-vl",
+        ),
+        pytest.param("KimiK25ForConditionalGeneration", id="kimi-k2.5"),
+    ],
+)
+@multi_gpu_test(num_gpus=2)
+def test_kimi_image_pcp_matches_unpartitioned(
+    vllm_runner, image_assets, monkeypatch, architecture
+):
+    """Compare generation when an image spans multiple prefill chunks."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
+    image = image_assets[0].pil_image.resize((560, 560))
+    mm_data: MultiModalDataDict
+    model_kwargs = {}
+    if architecture == "KimiK25ForConditionalGeneration":
+        media_start = "<|media_begin|>"
+        mm_data = {"vision_chunk": [{"type": "image", "image": image, "uuid": None}]}
+        model_kwargs = {
+            "load_format": "dummy",
+            "hf_overrides": {
+                "text_config": {"num_hidden_layers": 1, "quantization_config": None},
+                "vision_config": {"num_hidden_layers": 1, "vt_num_hidden_layers": 1},
+            },
+        }
+    else:
+        media_start = "<|media_start|>"
+        mm_data = {"image": image}
+
+    prompt = TextPrompt(
+        prompt=(
+            "<|im_user|>user<|im_middle|>"
+            f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
+            "What text is on the sign?"
+            "<|im_end|><|im_assistant|>assistant<|im_middle|>"
+        ),
+        multi_modal_data=mm_data,
+    )
+    sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
+    max_num_batched_tokens = 128
+    results = []
+    for pcp_size in (1, 2):
+        with vllm_runner(
+            model,
+            trust_remote_code=True,
+            dtype="bfloat16",
+            prefill_context_parallel_size=pcp_size,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=1,
+            **model_kwargs,
+        ) as runner:
+            output = runner.llm.generate(prompt, sampling)[0]
+            media_token_id = runner.llm.get_tokenizer().convert_tokens_to_ids(
+                "<|media_pad|>"
+            )
+            assert isinstance(media_token_id, int)
+            assert output.prompt_token_ids is not None
+            assert (
+                output.prompt_token_ids.count(media_token_id) > max_num_batched_tokens
+            )
+            completion = output.outputs[0]
+            assert completion.token_ids
+            results.append(
+                (list(completion.token_ids), completion.text, completion.logprobs)
+            )
+
+    check_logprobs_close(
+        outputs_0_lst=[results[0]],
+        outputs_1_lst=[results[1]],
+        name_0="PCP1",
+        name_1="PCP2",
+    )
+
+
+@pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
         current_platform.is_device_capability_family(90)
@@ -579,3 +668,95 @@ def test_dcp_routed_experts_match_tp(vllm_runner, dcp_size: int, monkeypatch):
     assert overlap.mean() >= 0.9, f"{overlap.mean()=}"
     assert overlap.mean(axis=-1).min() >= 0.5, f"{overlap.mean(axis=-1).min()=}"
     assert shifted.mean() < 0.8 * overlap.mean(), f"{shifted.mean()=}"
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(90),
+    reason="FlashAttention 3 requires Hopper",
+)
+@pytest.mark.parametrize("has_sinks", [False, True])
+@pytest.mark.parametrize("chunked_prefill", [False, True])
+@create_new_process_for_each_test()
+def test_flash_attention_dcp_sinks(
+    vllm_runner, tmp_path, num_gpus_available, has_sinks, chunked_prefill
+):
+    """DCP must preserve sink logits in prefill, context extension and decode."""
+    from safetensors.torch import save_file
+    from transformers import GraniteConfig, GraniteForCausalLM
+
+    if num_gpus_available < 2:
+        pytest.skip("DCP requires two GPUs")
+
+    config = GraniteConfig(
+        architectures=["GraniteForCausalLM"],
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        max_position_embeddings=128,
+        attention_multiplier=128**-0.5,
+        embedding_multiplier=1.0,
+        residual_multiplier=1.0,
+        logits_scaling=1.0,
+        attention_sinks=has_sinks,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        model = GraniteForCausalLM(config)
+    weights = model.state_dict()
+    if has_sinks:
+        # Distinct per-head logits expose missing or misaligned sink contributions.
+        weights["model.layers.0.self_attn.sinks"] = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    config.save_pretrained(tmp_path)
+    save_file(weights, tmp_path / "model.safetensors")
+
+    prompts = [TokensPrompt(prompt_token_ids=list(range(3, 3 + n))) for n in (8, 80)]
+    outputs = []
+    for dcp_size in (1, 2):
+        with vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+            attention_config={"backend": "FLASH_ATTN", "flash_attn_version": 3},
+            max_model_len=128,
+            max_logprobs=config.vocab_size,
+            logprobs_mode="raw_logprobs",
+            max_num_seqs=2,
+            max_num_batched_tokens=32 if chunked_prefill else 128,
+            enable_chunked_prefill=chunked_prefill,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+            kv_cache_memory_bytes=64 * 1024 * 1024,
+        ) as runner:
+            results = runner.llm.generate(
+                prompts,
+                SamplingParams(
+                    temperature=0,
+                    max_tokens=4,
+                    ignore_eos=True,
+                    allowed_token_ids=[1],
+                    logprobs=config.vocab_size,
+                ),
+                use_tqdm=False,
+            )
+        # Fix the decode trajectory while comparing the unmasked model logprobs.
+        outputs.append(
+            torch.tensor(
+                [
+                    [
+                        [
+                            step[token_id].logprob
+                            for token_id in range(config.vocab_size)
+                        ]
+                        for step in result.outputs[0].logprobs
+                    ]
+                    for result in results
+                ]
+            )
+        )
+    torch.testing.assert_close(outputs[0], outputs[1], atol=0.02, rtol=0)
