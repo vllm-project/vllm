@@ -8,6 +8,7 @@ profiling by a lookup table: tuning, the bucket mapping and the winner lookup
 are FlashInfer's. No GPU kernels run.
 """
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -110,8 +111,15 @@ def tuner(monkeypatch):
 
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def fake_mm_fp4(a, b, a_scale, b_scale, g_scale, dtype, **kwargs):
+        choose("fp4_gemm", a.shape[0], FP4_CONFIG)
+        return a.new_zeros(a.shape[0], N)
+
     monkeypatch.setattr(flashinfer, "mm_bf16", fake_mm_bf16)
+    monkeypatch.setattr(flashinfer, "mm_fp4", fake_mm_fp4)
     monkeypatch.setattr(fi_utils, "_cutedsl_bf16_buckets", None)
+    monkeypatch.setattr(fi_utils, "_gemm_tuning_buckets", None)
     fresh = AutoTuner()
     monkeypatch.setattr(AutoTuner, "_instance", fresh)
 
@@ -125,6 +133,17 @@ def tuner(monkeypatch):
         return chosen[before][2]
 
     t.bf16 = bf16
+
+    def fp4(m):
+        """An FP4 GEMM through vLLM's flashinfer_mm_fp4 op; its tactic."""
+        before = len(chosen)
+        x = torch.empty(m, K)
+        fi_utils.flashinfer_mm_fp4(
+            x, torch.empty(K, N), x, x, x, torch.bfloat16, False, "cutlass"
+        )
+        return chosen[before][2]
+
+    t.fp4 = fp4
     t.new_process = lambda: monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
     return t
 
@@ -286,3 +305,165 @@ def test_moe_and_fp4_tuning_and_lookup_agree(tuner, config):
         assert mapper(m) in listed, m
         assert tuner.choose("op", m, config) == _best(mapper(m)), m
     assert len(tuner.profiled["op"]) == calls
+
+
+def test_test_configs_match_flashinfer():
+    """The FP4 and MoE test configs map M as FlashInfer's real ones do."""
+    from flashinfer.gemm import gemm_base
+
+    for name in ("_MM_FP4_TUNING_CONFIG_8x4", "_MM_FP4_TUNING_CONFIG_128x4"):
+        spec = getattr(gemm_base, name).dynamic_tensor_specs[0]
+        assert spec.gen_tuning_buckets is get_hybrid_num_tokens_buckets
+        assert spec.map_to_tuning_buckets is map_to_hybrid_bucket_uncapped
+    # TRT-LLM MoE: make_hybrid_bucket_mapper(tune_max_num_tokens), where vLLM
+    # passes fi_moe_largest_bucket() = max(max_num_tokens * dp, 8192).
+    assert make_hybrid_bucket_mapper(21504)(20000) == 21504
+
+
+def _fp4_warmup(t, monkeypatch, max_tokens, speculator=None, max_num_tokens=None):
+    """VLLM's dummy-run pass for FP4/MoE: hybrid buckets of the largest M, with
+    one FP4 GEMM and one MoE op per dummy run; then the lookup buckets that
+    flashinfer_autotune sets (also after a cache hit)."""
+    from types import SimpleNamespace as NS
+
+    runner = NS(
+        scheduler_config=NS(max_num_batched_tokens=max_tokens),
+        speculator=speculator,
+        max_num_reqs=1024,
+        max_num_tokens=max_num_tokens or max_tokens,
+        get_model=lambda: NS(modules=lambda: []),
+    )
+
+    def dummy_run(num_tokens, **kwargs):
+        t.fp4(num_tokens)
+        t.choose(
+            "moe",
+            num_tokens,
+            TuningConfig(
+                dynamic_tensor_specs=(
+                    DynamicTensorSpec(
+                        (0,),
+                        (0,),
+                        get_hybrid_num_tokens_buckets,
+                        make_hybrid_bucket_mapper(max_tokens),
+                    ),
+                )
+            ),
+        )
+
+    runner._dummy_run = dummy_run
+    # The pass also tunes a DeepSeek-V4.1 op; stub its module (model-free).
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.deepseek_v41.attention",
+        NS(autotune_indexer_wq_b=lambda model, n: None),
+    )
+    warmup._run_flashinfer_autotune_dummy_runs(runner)
+    buckets = warmup.flashinfer_gemm_tuning_buckets(runner)
+    fi_utils.set_flashinfer_gemm_tuning_buckets(buckets)
+    return runner, buckets
+
+
+@pytest.mark.parametrize("max_tokens,m", [(8192, 6000), (21504, 20000)])
+def test_fp4_finds_the_winner_of_the_top_bucket(tuner, monkeypatch, max_tokens, m):
+    """Tuned up to max_tokens (hybrid buckets ending at it), an FP4 GEMM at M
+    finds the winner measured at the bucket M rounds up to, without profiling;
+    without the lookup buckets the op's own mapper misses for 21504."""
+    _, buckets = _fp4_warmup(tuner, monkeypatch, max_tokens)
+    assert buckets == get_hybrid_num_tokens_buckets(max_tokens)
+    assert sorted(set(tuner.profiled["fp4_gemm"])) == list(buckets)
+    calls = sum(len(v) for v in tuner.profiled.values())
+
+    own = map_to_hybrid_bucket_uncapped(m)
+    expected_bucket = min(b for b in buckets if b >= m)
+    # The reported problem: the op's own mapping outside the context.
+    fi_utils.set_flashinfer_gemm_tuning_buckets(None)
+    assert tuner.fp4(m) == (_best(own) if own in buckets else -1)
+    if max_tokens == 21504:
+        assert own == 32768 and tuner.fp4(m) == -1  # fallback: no winner
+    # The fix: the warmup buckets around the call.
+    fi_utils.set_flashinfer_gemm_tuning_buckets(buckets)
+    assert tuner.fp4(m) == _best(expected_bucket)
+    assert tuner.fp4(max_tokens) == _best(max_tokens)
+    assert tuner.fp4(300) == _best(512)
+    assert sum(len(v) for v in tuner.profiled.values()) == calls
+    assert not AutoTuner.get().is_tuning_mode
+    assert AutoTuner.get()._override_tuning_buckets is None
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_fp4_top_bucket_after_saving_and_loading(tuner, monkeypatch, tmp_path, version):
+    from flashinfer.autotune_cache import autotune_v2
+
+    for target in (
+        "flashinfer.autotuner._collect_metadata",
+        "flashinfer.autotuner.autotuner._collect_metadata",
+    ):
+        monkeypatch.setattr(target, lambda: {"test": "fp4-buckets"})
+    if version == "v1":
+        with fi_utils.autotune():
+            _, buckets = _fp4_warmup(tuner, monkeypatch, 21504)
+        AutoTuner.get().save_configs(str(tmp_path / "v1.json"))
+    else:
+        with autotune_v2(cache_root=tmp_path / "v2"):
+            _, buckets = _fp4_warmup(tuner, monkeypatch, 21504)
+    calls = sum(len(v) for v in tuner.profiled.values())
+
+    tuner.new_process()
+    if version == "v1":
+        assert AutoTuner.get().load_configs(str(tmp_path / "v1.json"))
+    else:
+        with autotune_v2(mode="replay", cache_root=tmp_path / "v2"):
+            pass
+    # A cache hit skips the dummy runs; flashinfer_autotune still sets these.
+    fi_utils.set_flashinfer_gemm_tuning_buckets(buckets)
+    assert tuner.fp4(20000) == _best(21504)
+    assert tuner.fp4(6000) == _best(8192)
+    assert sum(len(v) for v in tuner.profiled.values()) == calls
+
+
+def test_drafter_tokens_raise_the_fp4_buckets(tuner, monkeypatch):
+    """The largest dummy-run M includes the drafter's, not only
+    max_num_batched_tokens."""
+    from types import SimpleNamespace as NS
+
+    runner, buckets = _fp4_warmup(
+        tuner,
+        monkeypatch,
+        100,
+        speculator=NS(num_query_per_req=4),
+        max_num_tokens=400,
+    )
+    assert buckets == get_hybrid_num_tokens_buckets(400)
+    assert buckets[-1] == 400
+
+
+def test_fp4_buckets_keep_bf16_and_moe_isolated(tuner, monkeypatch):
+    """The FP4 and BF16 lookup buckets apply to their own calls only: MoE keeps
+    its own (consistent) mapping, BF16 its CUDA graph sizes, and every call
+    restores the enclosing settings."""
+    _fp4_warmup(tuner, monkeypatch, 21504)
+    fi_utils.set_flashinfer_cutedsl_bf16_buckets(BF16_BUCKETS)
+    with fi_utils.autotune():
+        tuner.bf16(32)
+    assert sorted(set(tuner.profiled["bf16_gemm"])) == list(BF16_BUCKETS)
+    calls = sum(len(v) for v in tuner.profiled.values())
+    at = AutoTuner.get()
+    moe = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                (0,),
+                (0,),
+                get_hybrid_num_tokens_buckets,
+                make_hybrid_bucket_mapper(21504),
+            ),
+        )
+    )
+    assert tuner.fp4(20000) == _best(21504)
+    assert at._override_tuning_buckets is None
+    # MoE without any context: its real mapper already gives the tuned key.
+    assert tuner.choose("moe", 20000, moe) == _best(21504)
+    assert tuner.bf16(24) == _best(24)
+    assert tuner.bf16(20) == _best(24)
+    assert at._override_tuning_buckets is None and not at.is_tuning_mode
+    assert sum(len(v) for v in tuner.profiled.values()) == calls
