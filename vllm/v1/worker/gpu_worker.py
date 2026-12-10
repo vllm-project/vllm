@@ -1043,14 +1043,15 @@ class Worker(WorkerBase):
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
-        if hasattr(self.model_runner, "share_weights_when_ready"):
-            self.model_runner.share_weights_when_ready(after_kv_extend=True)
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+            compilation_times = self._compile_or_warm_up_model()
+        if self.model_runner.weight_sharing_session is not None:
+            self.model_runner.weight_sharing_session.share_weights_when_ready()
+        return compilation_times
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1283,9 +1284,6 @@ class Worker(WorkerBase):
                     requested_memory=int(self.requested_memory),
                 )
             )
-
-        if hasattr(self.model_runner, "share_weights_when_ready"):
-            self.model_runner.share_weights_when_ready(after_kv_extend=False)
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,

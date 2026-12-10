@@ -374,8 +374,8 @@ vllm serve <model> -tp 8 --weight-sharing-config.peers <source-host>:29700 --wei
 ```
 
 Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
-`token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`),
-`timeout_s` (`60.0`). EPLB / elastic EP unsupported; drafts load from disk.
+`token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`).
+EPLB / elastic EP unsupported; drafts load from disk.
 Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
 
 ## Sharing warmup caches through Mooncake (optional)

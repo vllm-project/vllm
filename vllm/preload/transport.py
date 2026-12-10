@@ -105,13 +105,10 @@ class SeedTransport:
         self._seed_config = seed_config
         self._server: socket.socket | None = None
 
-    def fetch(
-        self, seedable: Seedable, ctx: Any, *, timeout_s: float | None = None
-    ) -> Any | None:
+    def fetch(self, seedable: Seedable, ctx: Any) -> Any | None:
         """Fetch and validate a seed payload; None on a miss, else raise."""
         response = self.request(
             {"kind": seedable.kind, **seedable.request_params(ctx)},
-            timeout_s=timeout_s,
         )
         if response is None:
             raise RuntimeError(
@@ -184,9 +181,7 @@ class SeedTransport:
             return {"status": "miss"}
         return {"status": "ok", "payload": payload}
 
-    def request(
-        self, payload: dict[str, Any], *, timeout_s: float | None = None
-    ) -> dict[str, Any] | None:
+    def request(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         """Send one request to the source daemon; None with a log line on failure."""
         source = self._seed_config.source
         if source is None:
@@ -194,15 +189,14 @@ class SeedTransport:
         label = payload.get("kind", "payload")
         try:
             if isinstance(source, str):
-                response = self._request_local(source, payload, timeout_s)
+                response = self._request_local(source, payload)
             else:
-                conn_t = _REQUEST_TIMEOUT_S if timeout_s is None else timeout_s
-                recv_t = _AUTHENTICATED_TIMEOUT_S if timeout_s is None else timeout_s
-                with socket.create_connection(source, timeout=conn_t) as sock:
+                with socket.create_connection(
+                    source, timeout=_REQUEST_TIMEOUT_S
+                ) as sock:
                     send_json(sock, {**payload, "token": self._seed_config.token})
-                    sock.settimeout(recv_t)
-                    dl = time.monotonic() + timeout_s if timeout_s is not None else None
-                    response = recv_json(sock, deadline=dl)
+                    sock.settimeout(_AUTHENTICATED_TIMEOUT_S)
+                    response = recv_json(sock)
         except (OSError, ValueError, WeightCacheUnavailableError) as e:
             logger.warning(
                 "Cannot fetch %s from %s over D2D; falling back locally: %s",
@@ -220,18 +214,14 @@ class SeedTransport:
             return None
         return response
 
-    def _request_local(
-        self, path: str, payload: dict[str, Any], timeout_s: float | None = None
-    ) -> Any:
+    def _request_local(self, path: str, payload: dict[str, Any]) -> Any:
         """Fetch over the source's owner-verified Unix socket (pickle)."""
         verify_socket_owner(path, strict_perms=False)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(_REQUEST_TIMEOUT_S if timeout_s is None else timeout_s)
+            sock.settimeout(_REQUEST_TIMEOUT_S)
             sock.connect(path)
             # Authenticated by ownership: seed handlers may be slow.
-            sock.settimeout(
-                _AUTHENTICATED_TIMEOUT_S if timeout_s is None else timeout_s
-            )
+            sock.settimeout(_AUTHENTICATED_TIMEOUT_S)
             send_msg(sock, {"cmd": "seed", **payload})
             return recv_msg(sock)
 

@@ -2366,7 +2366,6 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
 def test_engine_weight_sharing_e2e(vllm_runner, monkeypatch, tmp_path):
     """Copy post-processed weights from a live serving engine over Mooncake."""
     from tests.utils import RemoteOpenAIServer
-    from vllm.preload.transport import SeedConfig, SeedTransport
 
     monkeypatch.setenv("MC_FORCE_TCP", "1")
     _wait_for_previous_engines()
@@ -2389,7 +2388,7 @@ def test_engine_weight_sharing_e2e(vllm_runner, monkeypatch, tmp_path):
     ).split() + ["--kernel-config", json.dumps(kcfg)]
     sp = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
 
-    ws_base = {"token_file": str(tok_file), "export": False, "timeout_s": 5.0}
+    ws_base = {"token_file": str(tok_file), "export": False}
 
     def _run(peer_port: int, fallback: bool) -> list:
         ws = {**ws_base, "peers": f"127.0.0.1:{peer_port}", "fallback": fallback}
@@ -2401,12 +2400,6 @@ def test_engine_weight_sharing_e2e(vllm_runner, monkeypatch, tmp_path):
     with RemoteOpenAIServer(
         QWEN_CASE.model, serve_args, env_dict=env, max_wait_seconds=240
     ):
-        probe = SeedTransport(seed_config=SeedConfig(None, ("127.0.0.1", port), token))
-        req = {"kind": "weights", "role": "probe", "seed_backend": "mooncake"}
-        end = time.monotonic() + 60.0
-        while probe.request(req, timeout_s=1.0) != {"status": "miss"}:
-            assert time.monotonic() < end, f"Exporter not ready on port {port}"
-            time.sleep(0.25)
         assert _run(port, fallback=False) == baseline
     assert _run(get_open_port(), fallback=True) == baseline
 

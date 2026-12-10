@@ -8,6 +8,7 @@ from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import CompileFactors, config
 from vllm.logger import init_logger
+from vllm.utils.network_utils import split_host_port
 
 DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS = 8
 DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE = 16 * 1024 * 1024
@@ -26,18 +27,16 @@ logger = init_logger(__name__)
 def parse_peer_addresses(peers: list[str] | str) -> list[tuple[str, int]]:
     """Parse `host:port` (or `[ipv6]:port`) peer addresses."""
     items = peers.split(",") if isinstance(peers, str) else peers
-    addrs: list[tuple[str, int]] = []
-    for item in (r.strip() for r in items if r.strip()):
-        raw_host, sep, port_str = item.rpartition(":")
-        bracketed = raw_host.startswith("[") and raw_host.endswith("]")
-        host = raw_host[1:-1] if bracketed else raw_host
-        bad = not host or "[" in host or "]" in host or (not bracketed and ":" in host)
-        if not sep or bad:
-            raise ValueError(f"Expected host:port peer address, got {item!r}")
-        if not 1 <= (port := int(port_str)) <= 65535:
-            raise ValueError(f"Peer port out of range (1-65535): {port}")
-        addrs.append((host, port))
-    return addrs
+    addresses: list[tuple[str, int]] = []
+    for item in (entry.strip() for entry in items if entry.strip()):
+        try:
+            host, port = split_host_port(item)
+        except (IndexError, ValueError) as exc:
+            raise ValueError(f"Expected host:port peer address, got {item!r}") from exc
+        if not host or not 1 <= port <= 65535:
+            raise ValueError(f"Invalid peer address: {item!r}")
+        addresses.append((host, port))
+    return addresses
 
 
 @config
@@ -58,14 +57,12 @@ class WeightSharingConfig:
     """Inline shared secret (mutually exclusive with `token_file`)."""
     fallback: bool = True
     """Fall back to disk when no peer can serve the weights."""
-    timeout_s: float = Field(default=60.0, gt=0.0)
-    """Control-plane socket timeout in seconds."""
 
     @field_validator("peers", mode="before")
     @classmethod
     def _parse_peers(cls, value: Any) -> Any:
         if isinstance(value, str):
-            return [s.strip() for s in value.split(",") if s.strip()]
+            return [entry.strip() for entry in value.split(",") if entry.strip()]
         return [] if value is None else value
 
     @model_validator(mode="after")
@@ -190,8 +187,12 @@ class LoadConfig:
     """Configuration for copying weights from live peer vLLM engines."""
 
     def __post_init__(self) -> None:
-        ws = self.weight_sharing_config
-        if ws is not None and ws.peers and self.load_format == "auto":
+        weight_sharing_config = self.weight_sharing_config
+        if (
+            weight_sharing_config is not None
+            and weight_sharing_config.peers
+            and self.load_format == "auto"
+        ):
             logger.info("Weight sharing peers set; using load_format='weight_sharing'.")
             self.load_format = "weight_sharing"
 

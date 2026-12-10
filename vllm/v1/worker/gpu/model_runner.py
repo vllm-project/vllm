@@ -397,12 +397,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculator is not None:
             self.speculator.update_max_model_len(max_model_len)
 
-    def share_weights_when_ready(self, *, after_kv_extend: bool = False) -> None:
-        if self.weight_sharing_session is not None:
-            self.weight_sharing_session.share_weights_when_ready(
-                after_kv_extend=after_kv_extend
-            )
-
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks: list[SupportedTask] = []
         if self.model_config.runner_type == "generate":
@@ -424,9 +418,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         time_before_load = time.perf_counter()
         if model is None and load_dummy_weights:
             self.load_config.load_format = "dummy"
-        if self.weight_sharing_session is not None:
-            self.weight_sharing_session.close()
-            self.weight_sharing_session = None
         ws_cfg = self.load_config.weight_sharing_config
         if not load_dummy_weights and ws_cfg is not None and ws_cfg.export:
             from vllm.preload.weight_seed.engine import WeightSharingSession
