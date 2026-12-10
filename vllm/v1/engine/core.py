@@ -199,13 +199,6 @@ class EngineCore:
         # Setup scheduler.
         Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
 
-        if len(kv_cache_config.kv_cache_groups) == 0:  # noqa: SIM102
-            # Encoder models without KV cache don't support
-            # chunked prefill. But do SSM models?
-            if vllm_config.scheduler_config.enable_chunked_prefill:
-                logger.warning("Disabling chunked prefill for model without KVCache")
-                vllm_config.scheduler_config.enable_chunked_prefill = False
-
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
@@ -364,14 +357,15 @@ class EngineCore:
         for kv_cache_config in kv_cache_configs:
             kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
 
-        # If auto-fit reduced max_model_len, sync the new value to workers.
-        # This is needed because workers were spawned before memory profiling
-        # and have the original (larger) max_model_len cached.
+        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
+        if not scheduler_kv_cache_config.kv_cache_groups:
+            vllm_config.resolve_unchunked_prefill(no_kv_cache=True)
+
+        # Workers were started before memory profiling and cache discovery.
         max_model_len_after = vllm_config.model_config.max_model_len
         if max_model_len_after != max_model_len_before:
             self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
 
-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -2027,6 +2021,8 @@ class EngineCoreProc(EngineCore):
                     )
 
             self.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+            if (ec_connector := self.scheduler.get_ec_connector()) is not None:
+                ec_connector.request_shutdown()
 
         # Exit when no work remaining
         if not self.has_work():
