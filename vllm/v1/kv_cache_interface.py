@@ -1124,13 +1124,12 @@ def layer_spec_for_tensor(
 
 class KVCacheRegion(NamedTuple):
     """`length` bytes at `offset + b * block_stride` in the allocation of block
-    pool `pool`, for each of its `num_blocks` blocks `b`."""
+    pool `pool`, for each block `b` of the pool."""
 
     pool: int
     offset: int
     block_stride: int
     length: int
-    num_blocks: int
 
 
 @dataclass(frozen=True)
@@ -1162,8 +1161,8 @@ class KVCachePlacement:
 def get_kv_cache_placement(
     kv_cache_config: KVCacheConfig, layout: KVCacheLayout
 ) -> KVCachePlacement:
-    """The placement of `kv_cache_config`'s tensors, from the strides that
-    `create_kv_cache_views` views them with."""
+    """The placement of `kv_cache_config`'s tensors in memory allocated for its
+    block counts, from the strides that `create_kv_cache_views` views them with."""
     segments: set[KVCacheRegion] = set()
     layers: dict[str, tuple[KVCacheRegion, ...]] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
@@ -1179,7 +1178,7 @@ def get_kv_cache_placement(
         for layer_idx, layer_name in enumerate(tensor.layers):
             start = tensor.offset + layer_idx * tensor.layer_stride
             layers[layer_name] = regions = tuple(
-                KVCacheRegion(pool, start + offset, stride, length, num_blocks)
+                KVCacheRegion(pool, start + offset, stride, length)
                 for offset, length in runs
             )
             segments.update(
@@ -1226,9 +1225,10 @@ class KVMemory:
     """Each block pool's allocation, by pool ID: the bytes that placement
     offsets start from."""
 
-    backing: tuple[torch.Tensor, ...]
-    """The pools' separately backed byte ranges, which hold every region between
-    them: what a transport registers, one memory region each."""
+    backing: tuple[tuple[torch.Tensor, ...], ...]
+    """Each block pool's separately backed byte ranges, by pool ID, which hold
+    every region of the pool between them: what a transport registers, one
+    memory region each."""
 
     placement: KVCachePlacement
 
@@ -1240,11 +1240,12 @@ class KVMemory:
         """The address of block 0's bytes of `region`."""
         return self.pools[region.pool].data_ptr() + region.offset
 
-    def region_view(self, region: KVCacheRegion) -> torch.Tensor:
-        """`region` as a `[num_blocks, length]` int8 tensor."""
+    def region_view(self, region: KVCacheRegion, num_blocks: int) -> torch.Tensor:
+        """The first `num_blocks` blocks of `region` as a `[num_blocks, length]`
+        int8 tensor."""
         pool = self.pools[region.pool].view(torch.int8)
         return pool.as_strided(
-            (region.num_blocks, region.length),
+            (num_blocks, region.length),
             (region.block_stride, 1),
             pool.storage_offset() + region.offset,
         )

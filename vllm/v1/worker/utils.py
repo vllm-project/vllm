@@ -648,7 +648,7 @@ def allocate_kv_cache(
         )
         kv_caches.update(zip(tensor.layers, views))
     return KVCaches(
-        kv_caches, KVMemory((buf,), (buf,), placement, group_kernel_block_sizes)
+        kv_caches, KVMemory((buf,), ((buf,),), placement, group_kernel_block_sizes)
     )
 
 

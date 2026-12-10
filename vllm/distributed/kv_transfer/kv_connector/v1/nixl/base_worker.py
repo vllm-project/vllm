@@ -1572,16 +1572,17 @@ class NixlBaseConnectorWorker:
             else:
                 # A page of several runs (heads apart) starts at its first.
                 regions = memory.placement.layers[layer_name]
+                pool = regions[0].pool
                 base_addr = memory.address(regions[0])
                 backing = next(
                     b
-                    for b in memory.backing
+                    for b in memory.backing[pool]
                     if 0 <= base_addr - b.data_ptr() < b.nbytes
                 )
                 memory_ptr, memory_len = backing.data_ptr(), backing.nbytes
                 block_stride = regions[0].block_stride // physical_blocks
                 block_len = sum(r.length for r in regions) // physical_blocks
-                num_blocks = regions[0].num_blocks * physical_blocks
+                num_blocks = config.pool_num_blocks(pool) * physical_blocks
                 contiguous = len(regions) == 1
             if cache.device.type == "cpu":
                 mem_type = "DRAM"

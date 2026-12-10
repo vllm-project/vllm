@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import torch
 
@@ -107,30 +107,33 @@ class OffloadingConnectorWorker:
                 else:
                     raise NotImplementedError
                 regions = memory.placement.layers[layer_name]
-                tensors_per_block[layer_name] = tuple(map(memory.region_view, regions))
+                tensors_per_block[layer_name] = tuple(
+                    memory.region_view(
+                        region, kv_cache_config.pool_num_blocks(region.pool)
+                    )
+                    for region in regions
+                )
                 unpadded_page_size_bytes[layer_name] = unpadded // len(regions)
 
-        # Packed layouts (e.g. DSv4) interleave all layers within each manager
-        # block: a layer's block stride exceeds its page size. Offload the
-        # whole packed block as a single transfer region.
-        packed_region = next(
-            (
-                region
-                for layer_name in tensors_per_block
-                for region in memory.placement.layers[layer_name]
-                if region.block_stride != region.length
-            ),
+        # Packed layouts (e.g. DSv4) place several layers' pages in each block
+        # slot of a segment. Offload the whole slot as a single transfer region.
+        pages = {r for n in tensors_per_block for r in memory.placement.layers[n]}
+        regions_per_segment = Counter(map(memory.placement.segment_of, pages))
+        packed_segment = next(
+            (segment for segment, count in regions_per_segment.items() if count > 1),
             None,
         )
         if (
-            packed_region is not None
+            packed_segment is not None
             and kv_cache_config.hisparse_host_num_blocks is None
         ):
-            segment = memory.placement.segment_of(packed_region)
-            stride = segment.block_stride
+            stride = packed_segment.block_stride
+            packed = memory.region_view(
+                packed_segment, kv_cache_config.pool_num_blocks(packed_segment.pool)
+            )
             self._init_worker(
                 CanonicalKVCaches(
-                    [CanonicalKVCacheTensor(memory.region_view(segment), stride)],
+                    [CanonicalKVCacheTensor(packed, stride)],
                     [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
                 )
             )

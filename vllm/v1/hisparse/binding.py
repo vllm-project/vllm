@@ -209,11 +209,12 @@ def allocate_hisparse_kv_caches(
         )
         kv_caches.update(zip(tensor.layers, views))
     (device_pool,) = kv_caches.memory.pools
+    (device_backing,) = kv_caches.memory.backing
     assert host_pool.registered is not None
     kv_caches.memory = replace(
         kv_caches.memory,
         pools=(device_pool, backing),
-        backing=(device_pool, host_pool.registered),
+        backing=(device_backing, (host_pool.registered,)),
         placement=get_kv_cache_placement(kv_cache_config, layout),
     )
     return kv_caches

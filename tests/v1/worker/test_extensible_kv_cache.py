@@ -139,14 +139,14 @@ def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm, lay
         memory = replace(
             kv_caches.memory,
             pools=(*kv_caches.memory.pools, host[:32]),
-            backing=(*kv_caches.memory.backing, host),
+            backing=(*kv_caches.memory.backing, (host,)),
         )
         committed = kv_cache.committed_memory(memory)
-        *segments, host_backing = committed.backing
+        segments, (host_backing,) = committed.backing
         assert host_backing is host
         base = memory.pools[0].data_ptr()
         assert [s.data_ptr() - base for s in segments] == kv_cache.segment_offsets
-        assert {r.num_blocks for r in committed.placement.segments} == {2}
+        assert [s.nbytes for s in segments] == [2 * n for n in kv_cache.segment_strides]
         for name, regions in committed.placement.layers.items():
             storage = kv_caches[name].untyped_storage().data_ptr()
             for block in range(2):

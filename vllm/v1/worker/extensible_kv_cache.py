@@ -45,8 +45,6 @@ from vllm.utils.vmm_driver import (
 from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    KVCachePlacement,
-    KVCacheRegion,
     KVCaches,
     KVCacheTensor,
     KVMemory,
@@ -257,30 +255,10 @@ class ExtensibleKVCache:
         return kv_caches
 
     def committed_memory(self, memory: KVMemory) -> KVMemory:
-        """`memory`, allocated by `allocate`, once committed: each segment's
-        committed bytes back the device pool, whose regions keep their place
-        and span the committed blocks."""
-
-        def committed(region: KVCacheRegion) -> KVCacheRegion:
-            if region.pool != 0:
-                return region
-            return region._replace(num_blocks=self.num_committed_blocks)
-
-        placement = memory.placement
-        return replace(
-            memory,
-            backing=(
-                *map(self.buffer.segment_view, range(self.buffer.num_segments)),
-                *memory.backing[1:],
-            ),
-            placement=KVCachePlacement(
-                tuple(map(committed, placement.segments)),
-                {
-                    name: tuple(map(committed, regions))
-                    for name, regions in placement.layers.items()
-                },
-            ),
-        )
+        """`memory`, whose device pool `allocate` returned, once committed:
+        each segment's committed bytes back the device pool."""
+        segments = map(self.buffer.segment_view, range(self.buffer.num_segments))
+        return replace(memory, backing=(tuple(segments), *memory.backing[1:]))
 
     def record_transient_peak(self) -> dict[str, Any]:
         """Fold the allocated transient since peak tracking last restarted

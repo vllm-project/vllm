@@ -323,7 +323,6 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
             assert (
                 region.offset + region.length <= segment.offset + segment.block_stride
             )
-            assert region.num_blocks == segment.num_blocks == NUM_BLOCKS
     # Segments are disjoint runs of whole block slots.
     end = 0
     for segment in placement.segments:
