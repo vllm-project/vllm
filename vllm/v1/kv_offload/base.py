@@ -399,17 +399,22 @@ class OffloadingManager(ABC):
         return nullcontext()
 
     @abstractmethod
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        """Checks whether a single block is offloaded and ready to be read.
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        """Checks whether each block is offloaded and ready to be read.
+
+        Asking for a slice gives the same answers as asking for each key in
+        order. The caller decides which keys to ask about.
 
         Args:
-            key: the key identifying the block to lookup.
+            keys: the keys identifying the blocks to lookup.
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            HIT if the block is offloaded and ready, MISS if not found,
-            HIT_PENDING if found but not yet readable, or RETRY if the
-            lookup should be retried later.
+            One result per key, in order: HIT if the block is offloaded and
+            ready, MISS if not found, HIT_PENDING if found but not yet
+            readable, or RETRY if the lookup should be retried later.
 
         """
         pass

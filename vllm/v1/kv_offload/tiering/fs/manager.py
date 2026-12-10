@@ -16,13 +16,14 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
 
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.async_lookup import PROBE_LOOKUP_RESULT
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -202,11 +203,13 @@ class FileSystemTierManager(SecondaryTierManager):
         self._draining = False
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        result = self._lookup_manager.lookup(key, req_context)
-        if result is None:
-            return LookupResult.RETRY
-        return LookupResult.HIT if result else LookupResult.MISS
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        return [
+            PROBE_LOOKUP_RESULT[found]
+            for found in self._lookup_manager.lookup(keys, req_context)
+        ]
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:

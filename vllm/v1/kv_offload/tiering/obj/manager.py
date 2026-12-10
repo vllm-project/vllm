@@ -4,7 +4,7 @@
 
 import ctypes
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
@@ -12,7 +12,7 @@ import numpy as np
 from vllm.distributed.nixl_utils import NixlWrapper as nixl_agent
 from vllm.distributed.nixl_utils import nixl_agent_config
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
+from vllm.v1.kv_offload.async_lookup import PROBE_LOOKUP_RESULT, AsyncLookupManager
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -353,13 +353,15 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             obj_handle=obj_handle,
         )
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
         if not self._request_is_ready(req_context):
-            return LookupResult.MISS
-        result = self._lookup_manager.lookup(key, req_context)
-        if result is None:
-            return LookupResult.RETRY
-        return LookupResult.HIT if result else LookupResult.MISS
+            return [LookupResult.MISS] * len(keys)
+        return [
+            PROBE_LOOKUP_RESULT[found]
+            for found in self._lookup_manager.lookup(keys, req_context)
+        ]
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):

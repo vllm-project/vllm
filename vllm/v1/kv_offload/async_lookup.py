@@ -40,12 +40,12 @@ mark_present()).
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import OffloadKey, ReqContext
+from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
 
 logger = init_logger(__name__)
 
@@ -67,6 +67,14 @@ class LookupState:
     # marked missing after a failed load.
     result: bool | None = None
     request_ids: set[str] = field(default_factory=set)  # requests asking for the lookup
+
+
+# What a lookup() answer means to the owning tier's lookup.
+PROBE_LOOKUP_RESULT: dict[bool | None, LookupResult] = {
+    True: LookupResult.HIT,
+    False: LookupResult.MISS,
+    None: LookupResult.RETRY,
+}
 
 
 class AsyncLookupManager(ABC):
@@ -143,28 +151,34 @@ class AsyncLookupManager(ABC):
     # Scheduler-thread API
     # ------------------------------------------------------------------
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[bool | None]:
         """Non-blocking lookup called from the scheduler thread.
 
         Returns:
-            True  — block is present in this tier.
-            False — block is not present in this tier.
-            None  — result not yet available; retry next step.
+            One result per key, in order: True if the block is present in
+            this tier, False if not, None if the result is not available yet
+            (retry next step).
 
         """
         if self._need_to_drain:
             self.drain_results()
             self._need_to_drain = False
         req_id = req_context.req_id
-        state = self._lookup_state.get(key)
-        if state is None:
-            state = LookupState(generation=self._next_generation)
-            self._next_generation += 1
-            self._lookup_state[key] = state
-            self._lookup_batch.append((key, req_context, state.generation))
-        state.request_ids.add(req_id)
-        self._req_keys.setdefault(req_id, set()).add(key)
-        return state.result
+        req_keys = self._req_keys.setdefault(req_id, set())
+        results: list[bool | None] = []
+        for key in keys:
+            state = self._lookup_state.get(key)
+            if state is None:
+                state = LookupState(generation=self._next_generation)
+                self._next_generation += 1
+                self._lookup_state[key] = state
+                self._lookup_batch.append((key, req_context, state.generation))
+            state.request_ids.add(req_id)
+            req_keys.add(key)
+            results.append(state.result)
+        return results
 
     def flush(self) -> None:
         """Post this step's accumulated keys to the worker thread.

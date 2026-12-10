@@ -302,7 +302,10 @@ class FakeParent:
         self.calls.append(("on_new_request", ctx.req_id))
         return RequestOffloadingContext()
 
-    def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
+    def lookup(self, keys: Sequence[OffloadKey], ctx: ReqContext) -> list[LookupResult]:
+        return [self.lookup_key(key, ctx) for key in keys]
+
+    def lookup_key(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
         self.calls.append(("lookup", key, ctx.req_id))
         if key in self.pending:
             return LookupResult.HIT_PENDING
@@ -1983,7 +1986,7 @@ class TestServerLookupHandling:
         key = OffloadKey(b"hA")
 
         class RejectedAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
+            def lookup_key(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
                 return LookupResult.HIT
 
         cb = RejectedAtClaim(rejected={key})
@@ -2006,7 +2009,7 @@ class TestServerLookupHandling:
         key = OffloadKey(b"hA")
 
         class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
+            def lookup_key(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
                 return LookupResult.HIT
 
         cb = EvictedAfterLookup(pending={key})
@@ -2039,7 +2042,7 @@ class TestServerLookupHandling:
         h_a, h_b = OffloadKey(b"hA"), OffloadKey(b"hB")
 
         class EvictedAfterLookup(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
+            def lookup_key(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
                 return LookupResult.HIT
 
         cb = EvictedAfterLookup(stored={h_a: 7}, pending={h_b})
@@ -2135,7 +2138,7 @@ class TestServerLookupHandling:
         key = OffloadKey(b"hA")
 
         class ReadyAtClaim(FakeParent):
-            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
+            def lookup_key(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
                 return LookupResult.HIT_PENDING
 
         cb = ReadyAtClaim(stored={key: 3})

@@ -453,7 +453,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     # ------------------------------------------------------------------
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        return [self._lookup_key(key, req_context) for key in keys]
+
+    def _lookup_key(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         if not self._request_is_ready(req_context):
             return LookupResult.MISS
         request = self._fetching.get(req_context.req_id)

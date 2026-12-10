@@ -2,7 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Generator, Iterable, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -94,6 +101,43 @@ class _LookupProbe:
     # Readable tokens of the full-attention prefix. The tail search may extend
     # past it, but the shared-prefix junction may not.
     readable_full_attention_boundary: int | None = None
+    # Answers the manager gave during this walk; a rescan reuses them.
+    results: dict[OffloadKey, LookupResult] = field(default_factory=dict)
+
+
+def _lookup_missing(
+    manager: OffloadingManager,
+    keys: Iterable[OffloadKey],
+    req_context: ReqContext,
+    results: dict[OffloadKey, LookupResult],
+) -> None:
+    """Ask `manager`, in one call, about the `keys` not in `results` yet."""
+    missing = [key for key in keys if key not in results]
+    if missing:
+        results.update(zip(missing, manager.lookup(missing, req_context), strict=True))
+
+
+def _lookup_in_order(
+    manager: OffloadingManager,
+    keys: Sequence[OffloadKey],
+    order: range,
+    req_context: ReqContext,
+    first_page: int,
+    results: dict[OffloadKey, LookupResult],
+) -> Iterator[tuple[int, LookupResult]]:
+    """Yield `(index, result)` for `keys` in `order`.
+
+    A key without an answer is asked together with the keys after it, in a
+    page that doubles each time: a scan that stops early asks about few keys
+    past its stop, and a full scan takes O(log n) calls.
+    """
+    page_size = first_page
+    for pos, idx in enumerate(order):
+        if keys[idx] not in results:
+            page = order[pos : pos + page_size]
+            _lookup_missing(manager, [keys[i] for i in page], req_context, results)
+            page_size *= 2
+        yield idx, results[keys[idx]]
 
 
 def _parse_tier_filter(raw: Any) -> TierFilter:
@@ -582,7 +626,7 @@ class OffloadingConnectorScheduler:
 
     def _maximal_prefix_lookup(
         self,
-        keys: Iterable[OffloadKey],
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         req: Request,
         group_config: GroupOffloadConfig,
@@ -597,8 +641,10 @@ class OffloadingConnectorScheduler:
         num_readable_prefix = 0
         in_readable_prefix = True
         defer_lookup = False
-        for local_idx, key in enumerate(keys):
-            result = self.manager.lookup(key, req_context)
+        for local_idx, result in _lookup_in_order(
+            self.manager, keys, range(len(keys)), req_context, 1, probe.results
+        ):
+            key = keys[local_idx]
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
                     # HIT_PENDING is present, just not readable yet (a store or
@@ -645,8 +691,15 @@ class OffloadingConnectorScheduler:
         defer_lookup = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
-        for idx in range(len(keys) - 1, -1, -1):
-            match self.manager.lookup(keys[idx], req_context):
+        for idx, result in _lookup_in_order(
+            self.manager,
+            keys,
+            range(len(keys) - 1, -1, -1),
+            req_context,
+            required_window,
+            probe.results,
+        ):
+            match result:
                 case LookupResult.HIT:
                     probe.readable_keys.add(keys[idx])
                     consecutive_hits += 1
@@ -996,8 +1049,14 @@ class OffloadingConnectorScheduler:
                 pending |= key in (self._chunks_being_loaded or ())
                 if group_state.lookup_hit_end_chunk_idx <= bridge_chunk_idx:
                     unconfirmed_bridge_keys.append((group_config, key))
+            _lookup_missing(
+                self.manager,
+                (key for _, key in unconfirmed_bridge_keys),
+                req_status.req_context,
+                probe.results,
+            )
             for group_config, key in unconfirmed_bridge_keys:
-                result = self.manager.lookup(key, req_status.req_context)
+                result = probe.results[key]
                 if result is LookupResult.MISS:
                     max_boundary = bridge_boundary - tokens_per_hash
                     break
@@ -1014,9 +1073,29 @@ class OffloadingConnectorScheduler:
         # A tail of this request may lie below a sibling's longer full-attention
         # prefix. A block-aligned boundary there is a complete chunk, which the
         # complete-chunk lookup already missed.
-        for boundary in range(max_boundary, complete_boundary, -tokens_per_hash):
-            if boundary <= anchor_boundary and boundary % block_size == 0:
-                continue
+        boundaries = [
+            boundary
+            for boundary in range(max_boundary, complete_boundary, -tokens_per_hash)
+            if boundary > anchor_boundary or boundary % block_size != 0
+        ]
+        # Ask about whole boundaries in pages that double, as the scans do.
+        page_size = 1
+        num_asked = 0
+        for idx, boundary in enumerate(boundaries):
+            if idx == num_asked:
+                page = boundaries[idx : idx + page_size]
+                _lookup_missing(
+                    self.manager,
+                    [
+                        req_status.register_boundary_key(g.group_idx, b)
+                        for b in page
+                        for g in self.config.kv_group_configs
+                    ],
+                    req_status.req_context,
+                    probe.results,
+                )
+                num_asked += len(page)
+                page_size *= 2
             loads_bridge = boundary >= bridge_boundary
             hit, boundary_pending = self._lookup_partial_tail(
                 req_status, boundary, loads_bridge and bridge_pending, probe=probe
@@ -1048,15 +1127,19 @@ class OffloadingConnectorScheduler:
         another request is still loading a required key or bridge chunk.
         """
         req = req_status.req
-        req_context = req_status.req_context
+        group_configs = self.config.kv_group_configs
+        keys = [
+            req_status.register_boundary_key(g.group_idx, boundary)
+            for g in group_configs
+        ]
+        _lookup_missing(self.manager, keys, req_status.req_context, probe.results)
         pending = bridge_pending
-        for group_config in self.config.kv_group_configs:
-            key = req_status.register_boundary_key(group_config.group_idx, boundary)
+        for group_config, key in zip(group_configs, keys):
+            result = probe.results[key]
             # The offload manager can report HIT as soon as the source chunk
             # is ready, while its earlier GPU load is still in flight.  Do
             # not schedule the same partial-tail transfer twice.
             pending |= key in (self._chunks_being_loaded or ())
-            result = self.manager.lookup(key, req_context)
             if result is LookupResult.MISS:
                 return False, False
             if result in (LookupResult.HIT, LookupResult.HIT_PENDING):

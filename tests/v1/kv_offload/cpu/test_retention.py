@@ -259,7 +259,7 @@ def test_retained_evicted_last_and_still_evictable(
     assert _store(mgr, [k3], retain="L2") == [k2]
     # Whole cache retained: stores still succeed by evicting a retained chunk.
     assert _store(mgr, [k4]) == [k1]
-    assert mgr.lookup(k4, _ctx()) is LookupResult.HIT
+    assert mgr.lookup([k4], _ctx())[0] is LookupResult.HIT
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
@@ -696,7 +696,7 @@ def test_invalidate_lease_frees_its_idle_chunks(clock: _FakeClock, policy: str) 
     _removed(mgr)
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0] is LookupResult.MISS
     assert _removed(mgr) == [[k1]]
     # One free chunk plus evictable k2: two of three new keys fit.
     assert _store(mgr, [_key(3), _key(4), _key(5)]) == [k2]
@@ -712,8 +712,8 @@ def test_invalidate_keeps_keys_another_lease_retains(
     _reuse(mgr, [k1], _act("cpu.retain", lease_id="L2"))
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup(k1, _ctx()) is LookupResult.HIT
-    assert mgr.lookup(k2, _ctx()) is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0] is LookupResult.HIT
+    assert mgr.lookup([k2], _ctx())[0] is LookupResult.MISS
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
@@ -730,7 +730,7 @@ def test_invalidate_removes_a_loading_chunk_when_its_load_completes(
     _removed(mgr)
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0] is LookupResult.MISS
     assert _removed(mgr) == []
     mgr.complete_load([k1], loader)
     assert _removed(mgr) == [[k1]]
@@ -761,7 +761,7 @@ def test_request_invalidate_drops_only_the_keys_it_stored(
     lifetimes = stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_LIFETIME]
     assert len(lifetimes[("invalidation",)]) == 1
 
-    assert [mgr.lookup(k, _ctx()) for k in (k1, k2, k3)] == [
+    assert [mgr.lookup([k], _ctx())[0] for k in (k1, k2, k3)] == [
         LookupResult.HIT,
         LookupResult.MISS,
         LookupResult.MISS,
@@ -813,7 +813,7 @@ def test_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
     clock.advance(10.0)
     # No on_schedule_end has swept L1 yet.
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup(k1, _ctx()) is LookupResult.HIT
+    assert mgr.lookup([k1], _ctx())[0] is LookupResult.HIT
 
 
 def test_request_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
@@ -829,7 +829,7 @@ def test_request_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
     clock.advance(10.0)
     # No on_schedule_end has swept L1 yet.
     mgr.on_request_finished(req)
-    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0] is LookupResult.MISS
 
 
 def test_invalidated_loading_chunk_is_not_retained_when_offered(

@@ -92,6 +92,13 @@ _REQUIRED_ROUTER_CAPABILITIES = ROUTER_HINT_CAPABILITIES
 
 logger = init_logger(__name__)
 
+# A FETCHING key is on its way to a readable cache; anything else is absent.
+_QUERY_RESULT = {
+    QueryStatus.HIT: LookupResult.HIT,
+    QueryStatus.FETCHABLE: LookupResult.HIT,
+    QueryStatus.FETCHING: LookupResult.RETRY,
+}
+
 _BUILTIN_POLICIES: dict[str, type[KVCachePolicy]] = {
     "fifo": FIFOPolicy,
     "lru": LRUPolicy,
@@ -499,14 +506,14 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._jobs_by_op: dict[OpHandle, _JobState] = {}
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        block_key = self._key_adapter.decode_from_framework(key)
-        status, _ = self._kvcr.query((block_key,), req_context.req_id)[0]
-        if status is QueryStatus.FETCHING:
-            return LookupResult.RETRY
-        if status in (QueryStatus.HIT, QueryStatus.FETCHABLE):
-            return LookupResult.HIT
-        return LookupResult.MISS
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        block_keys = [self._key_adapter.decode_from_framework(key) for key in keys]
+        return [
+            _QUERY_RESULT.get(status, LookupResult.MISS)
+            for status, _ in self._kvcr.query(block_keys, req_context.req_id)
+        ]
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:

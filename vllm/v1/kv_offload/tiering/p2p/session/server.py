@@ -556,10 +556,9 @@ class ServerRole:
         a de-duplicated `keys` collection.
         """
         claimable: list[OffloadKey] = []
-        for h in keys:
-            if h in lookup.resolved:
-                continue
-            result = parent.lookup(h, lookup.ctx)
+        unresolved = [h for h in keys if h not in lookup.resolved]
+        results = parent.lookup(unresolved, lookup.ctx) if unresolved else ()
+        for h, result in zip(unresolved, results, strict=True):
             if result is LookupResult.HIT:
                 claimable.append(h)
                 lookup.resolved[h] = True
