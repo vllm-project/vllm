@@ -895,6 +895,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     COMPILE_OPTIONS --fmad=false
   )
 
+  # Ergo's low-batch expert-major MXFP4 routed-expert decode path.
+  optional_cuda_sources(ergo_sparse_decode
+    ARCHS 8.9 9.0a 10.0af 10.3af 11.0f 12.0f
+    SRCS "csrc/ergo/sparse_moe_decode.cu"
+    DEFINES VLLM_ENABLE_ERGO_SPARSE_DECODE=1
+  )
+
   optional_cuda_sources(kimi_k3_attn_res
     ARCHS 13.0: 10.0f
     SRCS "csrc/kimi_k3/attn_res_kernel.cu"

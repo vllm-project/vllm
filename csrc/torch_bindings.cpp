@@ -662,6 +662,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int world, int src_offset, int first, Tensor! out) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_ERGO_SPARSE_DECODE
+  // Ergo's low-batch routed experts: expert-major MXFP8 GEMM1, the ReLU^2
+  // row compaction and the selective-row-gather MXFP4 down projection.
+  ops.def(
+      "ergo_sparse_moe_decode_workspace_bytes(int max_pairs, int inter, "
+      "int hidden, int experts) -> int");
+  ops.def(
+      "ergo_sparse_moe_decode(Tensor! out, Tensor xq, Tensor xs, "
+      "Tensor local_ids, Tensor topk_weights, Tensor w1, Tensor w1_perm_inv, "
+      "Tensor w1_scale, Tensor w_down, Tensor w_down_scale, "
+      "Tensor norm_weights, Tensor! workspace, int max_pairs, "
+      "int num_local_experts, int topk, float eps, bool round_routes) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX
   // SM100 only; impl registrations are in
   // csrc/qwen4_exp/hc_{up_gate_mix,down_silu}.cu.
@@ -982,6 +996,12 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("inkling2_seq_parallel_conv_mix",
            TORCH_BOX(&inkling2_seq_parallel_conv_mix));
   ops.impl("inkling2_reduce_scatter", TORCH_BOX(&inkling2_reduce_scatter));
+#endif
+
+#ifdef VLLM_ENABLE_ERGO_SPARSE_DECODE
+  ops.impl("ergo_sparse_moe_decode_workspace_bytes",
+           TORCH_BOX(&ergo_sparse_moe_decode_workspace_bytes));
+  ops.impl("ergo_sparse_moe_decode", TORCH_BOX(&ergo_sparse_moe_decode));
 #endif
 
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
