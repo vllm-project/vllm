@@ -866,6 +866,19 @@ class ChatCompletionRequest(OpenAIBaseModel):
                     parameter="response_format",
                 )
 
+        if rf_type == "text":
+            json_schema = (
+                response_format.get("json_schema")
+                if isinstance(response_format, dict)
+                else getattr(response_format, "json_schema", None)
+            )
+            if json_schema is not None:
+                raise VLLMValidationError(
+                    "When response_format type is 'text', the 'json_schema' "
+                    "field must not be provided.",
+                    parameter="response_format.json_schema",
+                )
+
         if rf_type == "structural_tag":
             validate_structural_tag_response_format(response_format)
 
@@ -1054,6 +1067,60 @@ class ChatCompletionRequest(OpenAIBaseModel):
             " match any of the specified `tools`",
             parameter="tool_choice",
         )
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_tool_call_results(cls, data):
+        """Reject tool calls and tool results that do not map one to one.
+
+        Each `tool` message must respond to an earlier tool call that has
+        no result yet, and each tool call must be followed by a `tool`
+        message. This mirrors the OpenAI API, which returns a 400 for the
+        same requests. Call ids are matched as a set so duplicate ids and
+        empty ids are accepted the way the OpenAI API accepts them; see
+        open question 1 of the RFC.
+        """
+        if isinstance(data, ValueError):
+            raise data
+        if not isinstance(data, dict):
+            return data
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return data
+
+        pending_call_ids: set[str] = set()
+        for i, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for tool_call in tool_calls:
+                        if isinstance(tool_call, dict):
+                            pending_call_ids.add(tool_call.get("id") or "")
+            elif role == "tool":
+                tool_call_id = msg.get("tool_call_id") or ""
+                if tool_call_id not in pending_call_ids:
+                    raise VLLMValidationError(
+                        f"Invalid parameter: 'tool_call_id' of "
+                        f"'{tool_call_id}' not found in 'tool_calls' of "
+                        "previous message.",
+                        parameter=f"messages.[{i}].tool_call_id",
+                    )
+                pending_call_ids.discard(tool_call_id)
+
+        if pending_call_ids:
+            missing_ids = ", ".join(sorted(pending_call_ids))
+            raise VLLMValidationError(
+                "An assistant message with 'tool_calls' must be followed by "
+                "tool messages responding to each 'tool_call_id'. The "
+                "following tool_call_ids did not have response messages: "
+                f"{missing_ids}",
+                parameter="messages",
+            )
+
+        return data
 
     @model_validator(mode="before")
     @classmethod
