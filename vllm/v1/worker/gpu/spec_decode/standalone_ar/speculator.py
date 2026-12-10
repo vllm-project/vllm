@@ -9,6 +9,7 @@ from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.model_executor.layers.linear_backend_targets import draft_model_scope
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.triton_utils import tl, triton
@@ -123,7 +124,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.vllm_config.parallel_config.data_parallel_index
         )
         self._draft_vllm_config = draft_vllm_config
-        with set_model_tag("draft_model"):
+        with set_model_tag("draft_model"), draft_model_scope():
             return get_model(
                 vllm_config=draft_vllm_config,
                 prefix="draft_model",

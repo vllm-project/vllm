@@ -7,6 +7,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
 from vllm.lora.layers.base import BaseLayerWithLoRA
+from vllm.model_executor.layers.linear_backend_targets import draft_model_scope
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
 )
@@ -69,7 +70,9 @@ def share_target_lm_head(
         return None
     head = target_lm_head
     if quantization is not None:
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+        # The copy is a draft layer for `linear_backend_targets`.
+        with draft_model_scope():
+            head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
@@ -124,7 +127,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     draft_load_config = get_draft_load_config(vllm_config)
     if draft_load_config is not vllm_config.load_config:
         vllm_config = replace(vllm_config, load_config=draft_load_config)
-    with set_model_tag("eagle_head"):
+    with set_model_tag("eagle_head"), draft_model_scope():
         eagle_model = get_model(
             vllm_config=vllm_config, model_config=draft_model_config
         )

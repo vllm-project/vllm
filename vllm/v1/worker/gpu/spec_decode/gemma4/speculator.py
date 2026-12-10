@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, replace
+from vllm.model_executor.layers.linear_backend_targets import draft_model_scope
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
@@ -53,7 +54,7 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_vllm_config = self._create_draft_vllm_config()
-        with set_model_tag("eagle_head"):
+        with set_model_tag("eagle_head"), draft_model_scope():
             draft_model = get_model(
                 vllm_config=draft_vllm_config,
                 model_config=self.speculative_config.draft_model_config,

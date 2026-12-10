@@ -353,6 +353,7 @@ class WeightCacheKey:
     repacked), so weights processed for one backend are wrong for another."""
     linear_backend: str = "auto"
     linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
+    linear_backend_targets: tuple[tuple[str, str], ...] = ()
     sliding_window_cache_dtype: str | None = None
     language_model_only: bool = False
     mm_encoder_only: bool = False
@@ -435,6 +436,9 @@ class WeightCacheKey:
             moe_backend=kernel_config.moe_backend,
             linear_backend=kernel_config.linear_backend,
             linear_backend_per_quant=linear_backend_per_quant,
+            linear_backend_targets=tuple(
+                sorted((kernel_config.linear_backend_targets or {}).items())
+            ),
             language_model_only=bool(mm_config and mm_config.language_model_only),
             mm_encoder_only=bool(mm_config and mm_config.mm_encoder_only),
             mm_disabled_modalities=tuple(
