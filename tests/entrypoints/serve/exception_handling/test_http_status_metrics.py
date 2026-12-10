@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Test that http_requests_total metric records correct status codes.
+"""Test the request labels recorded by HTTP metrics.
 
 Regression test for: Prometheus http_requests_total records 4xx exceptions
 (ValueError, TypeError, etc.) as 5xx because they propagate through the
@@ -11,8 +11,12 @@ from argparse import Namespace
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from prometheus_client import CollectorRegistry
+from prometheus_fastapi_instrumentator.metrics import Info
+from prometheus_fastapi_instrumentator.middleware import (
+    PrometheusInstrumentatorMiddleware,
+)
 
 from vllm.entrypoints.launchers.api_server.entry import build_app
 from vllm.exceptions import (
@@ -122,6 +126,35 @@ def app(registry):
         return {"status": "ok"}
 
     return app
+
+
+def test_http_metrics_use_bounded_method_labels(app, registry):
+    middleware = next(
+        entry
+        for entry in app.user_middleware
+        if entry.cls is PrometheusInstrumentatorMiddleware
+    )
+    request = Request({"type": "http", "method": "GET", "headers": []})
+    for metric_method in ("GET", "extension-a", "extension-b"):
+        info = Info(
+            request=request,
+            response=None,
+            method=metric_method,
+            modified_handler="/method-labels",
+            modified_status="2xx",
+            modified_duration=0.1,
+        )
+        for instrument in middleware.kwargs["instrumentations"]:
+            instrument(info)
+
+    for metric, labels in (
+        ("http_requests_total", {"status": "2xx"}),
+        ("http_request_duration_seconds_count", {}),
+    ):
+        labels["handler"] = "/method-labels"
+        assert registry.get_sample_value(metric, dict(labels, method="GET")) == 1
+        assert registry.get_sample_value(metric, dict(labels, method="other")) == 2
+    assert request.method == "GET"
 
 
 def _get_http_requests_total(registry, method: str, handler: str):
