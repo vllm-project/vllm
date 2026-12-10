@@ -12,7 +12,7 @@ use futures::{Stream, StreamExt as _, pin_mut};
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
+    AuxObject, EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
 };
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
@@ -83,6 +83,9 @@ pub struct CollectedGenerateOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request.
     pub routed_experts: Option<WireNdArray>,
+    /// Listing of the request's auxiliary outputs in the object store, from
+    /// the terminal output.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Prompt-scoped metadata emitted only once on the first [`GenerateOutput`] for
@@ -211,6 +214,9 @@ pub struct GenerateOutput {
     /// request finishes, so text decoding can drop the rows of tokens cut off
     /// by a stop string.
     pub routed_experts: AuxOutputRows,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there. Set on the terminal output only.
+    pub aux_objects: Option<Vec<AuxObject>>,
     /// Snapshot of engine lifecycle timestamps after this output.
     ///
     /// Every output carries a snapshot because text decoding may finish the
@@ -272,6 +278,7 @@ impl GenerateOutput {
         self.spec_decode_metrics = next.spec_decode_metrics;
         self.weight_versions.append(next.weight_versions);
         self.routed_experts.append(next.routed_experts);
+        self.aux_objects = next.aux_objects;
         self.timestamps = next.timestamps;
     }
 }
@@ -304,6 +311,7 @@ impl GenerateOutput {
             spec_decode_metrics: None,
             weight_versions,
             routed_experts: AuxOutputRows::default(),
+            aux_objects: None,
             timestamps: RequestTimestamps::default(),
         }
     }
@@ -438,6 +446,7 @@ impl GenerateOutputStream {
             spec_decode_metrics: raw.spec_decode_metrics,
             weight_versions,
             routed_experts: AuxOutputRows::from_engine(raw.routed_experts),
+            aux_objects: raw.aux_objects,
             timestamps: self.request_metrics.timestamps(),
         };
 
@@ -552,6 +561,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                         spec_decode_metrics: None,
                         weight_versions: None,
                         routed_experts: None,
+                        aux_objects: None,
                     });
                 }
 
@@ -568,6 +578,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
                     collected.spec_decode_metrics = output.spec_decode_metrics.map(|value| *value);
                     collected.weight_versions = weight_versions.spans();
                     collected.routed_experts = routed_experts.concat()?;
+                    collected.aux_objects = output.aux_objects;
                     if let Some(mask) = collected.sampling_mask.as_ref()
                         && mask.rows.len() != collected.token_ids.len()
                     {
