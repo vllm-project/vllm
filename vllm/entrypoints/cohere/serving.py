@@ -22,6 +22,7 @@ vLLM's renderer pipeline (`vllm.renderers`):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -254,6 +255,7 @@ class CohereServingChatV2(OpenAIServingChat):
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
         is_reasoning_model: bool = True,
+        parse_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         super().__init__(
             engine_client=engine_client,
@@ -270,6 +272,7 @@ class CohereServingChatV2(OpenAIServingChat):
             enable_force_include_usage=enable_force_include_usage,
             enable_log_outputs=enable_log_outputs,
             enable_log_deltas=enable_log_deltas,
+            parse_semaphore=parse_semaphore,
         )
         # Controls how the assistant's chain-of-thought is surfaced on
         # turns that also contain tool calls.

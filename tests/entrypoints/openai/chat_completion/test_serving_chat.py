@@ -2,16 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
-from collections.abc import AsyncIterator, Coroutine
+from argparse import Namespace
+from collections.abc import AsyncIterator, Coroutine, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from threading import Event, Thread
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 from openai import OpenAI
+from starlette.datastructures import State
 from starlette.requests import Request
+from vllm.renderers.types import ChatTemplateConfig
 
 from tests.entrypoints.openai.utils import (
     accumulate_streaming_response,
@@ -24,6 +30,7 @@ from vllm.config import MultiModalConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
+    FunctionCall,
     RequestResponseMetadata,
 )
 from vllm.entrypoints.generate.base.serving import build_per_request_timing_metrics
@@ -45,6 +52,7 @@ from vllm.entrypoints.openai.models.serving import (
 )
 from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeCompletionRequest
 from vllm.entrypoints.serve.utils.tool_calls_utils import resolve_finish_reason
 from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
 from vllm.inputs import TokensPrompt
@@ -56,7 +64,6 @@ from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -342,7 +349,7 @@ class TestGPTOSSChat:
                     }
                 ],
             },
-            {"role": "tool", "content": "The weather in Paris, TX is sunny, 22°C"},
+            {"role": "tool", "content": "The weather in Paris, TX is sunny, 22Â°C"},
         ]
 
         response_string = await gptoss_client.chat.completions.create(
@@ -409,7 +416,7 @@ class TestGPTOSSChat:
                 "role": "tool",
                 "content": [
                     {"type": "text", "text": "Weather data: "},
-                    {"type": "text", "text": "Austin, TX - Partly cloudy, 25°C"},
+                    {"type": "text", "text": "Austin, TX - Partly cloudy, 25Â°C"},
                     {"type": "text", "text": " with 60% humidity"},
                 ],
             },
@@ -703,6 +710,213 @@ async def _single_request_output(
     yield request_output
 
 
+@pytest.mark.asyncio
+async def test_parser_admission_shared_across_handlers():
+    """A parse in one API must leave one renderer worker free for tokenization."""
+    parse_started = Event()
+    second_parse_started = Event()
+    release_parses = Event()
+
+    model_config = MockModelConfig(renderer_num_workers=2)
+    engine = MagicMock(spec=AsyncLLM)
+    engine.errored = False
+    engine.model_config = model_config
+    engine.input_processor = MagicMock()
+    engine.renderer = _build_renderer(model_config)
+    models = OpenAIServingModels(
+        engine_client=engine, base_model_paths=BASE_MODEL_PATHS
+    )
+    online_renderer = _build_online_renderer(engine, models.registry)
+    state = State()
+    state.openai_serving_models = models
+    state.online_renderer = online_renderer
+    state.tool_server = None
+    args = Namespace(
+        response_role="assistant",
+        return_tokens_as_token_ids=False,
+        enable_auto_tool_choice=False,
+        exclude_tools_when_tool_choice_none=False,
+        tool_call_parser=None,
+        tool_strict_level=None,
+        structured_outputs_config=Namespace(reasoning_parser="qwen3"),
+        enable_prompt_tokens_details=False,
+        enable_force_include_usage=False,
+        enable_per_request_metrics=False,
+        enable_log_outputs=False,
+        enable_log_deltas=True,
+        anthropic_disabled_thinking_effort="auto",
+        max_tokenize_tokens=None,
+        cohere_is_reasoning_model=True,
+        fingerprint_mode="full",
+        fingerprint_value=None,
+    )
+
+    from vllm.entrypoints.generate.api_router import init_generate_state
+
+    await init_generate_state(engine, state, args, None, ("generate",))
+    openai_chat = state.openai_serving_chat
+    anthropic_messages = state.anthropic_serving_messages
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "test"}],
+    )
+
+    class EventControlledParser:
+        def __init__(self, started: Event):
+            self.started = started
+
+        def parse(self, text, request, **kwargs):
+            self.started.set()
+            assert release_parses.wait(10), "Held parser was not released"
+            return None, text, None
+
+        def count_reasoning_tokens(self, token_ids):
+            return 0
+
+    first_parse = asyncio.create_task(
+        openai_chat._parse_full_response_async(
+            EventControlledParser(parse_started), "first", request, [1]
+        )
+    )
+    tokenize = None
+    second_parse = None
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(parse_started.wait), 5)
+        second_parse = asyncio.create_task(
+            anthropic_messages._parse_full_response_async(
+                EventControlledParser(second_parse_started), "second", request, [2]
+            )
+        )
+        tokenize_request = TokenizeCompletionRequest(
+            model=MODEL_NAME, prompt="tokenize while parsing"
+        )
+        tokenize = asyncio.create_task(
+            online_renderer.preprocess_completion(
+                tokenize_request, tokenize_request.prompt, None
+            )
+        )
+        done, _ = await asyncio.wait({tokenize}, timeout=5)
+        assert done, "Tokenization could not use the free renderer worker"
+        assert tokenize.result()
+        assert not second_parse.done()
+        assert not second_parse_started.is_set()
+    finally:
+        release_parses.set()
+        await asyncio.gather(
+            first_parse,
+            *(task for task in (second_parse, tokenize) if task is not None),
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_nonstreaming_parser_does_not_block_other_api_operations():
+    """A held final parse must leave the event loop free for another request."""
+    parse_started = Event()
+    release_parse = Event()
+    health_completed = Event()
+    watchdog_released_parse = Event()
+
+    engine = _build_mock_engine()
+    serving_chat = _build_serving_chat(engine, reasoning_parser="qwen3")
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test prompt"}],
+        max_tokens=8,
+        stream=False,
+    )
+    tokenizer = serving_chat.renderer.tokenizer
+    from vllm.parser.abstract_parser import Parser
+
+    class EventControlledParser(Parser):
+        def parse(
+            self,
+            model_output: str,
+            request: Any,
+            enable_auto_tools: bool = False,
+            model_output_token_ids: Sequence[int] = (),
+        ) -> tuple[str | None, str | None, list[FunctionCall] | None]:
+            parse_started.set()
+            assert release_parse.wait(10), "Held parser was not released"
+            return "reasoning", model_output, []
+
+        def is_reasoning_end(self, input_ids: list[int]) -> bool:
+            return False
+
+        def parse_delta(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+        def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
+            return 1
+
+    parser = EventControlledParser(
+        tokenizer, request.tools, model_config=serving_chat.model_config
+    )
+    request_output = _make_metrics_request_output()
+    app = FastAPI()
+
+    @app.post("/chat")
+    async def chat():
+        response = await serving_chat.chat_completion_full_generator(
+            request=request,
+            result_generator=_single_request_output(request_output),
+            request_id="chatcmpl-test-id",
+            model_name=MODEL_NAME,
+            conversation=request.messages,
+            tokenizer=tokenizer,
+            request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+            parser=parser,
+        )
+        assert isinstance(response, ChatCompletionResponse)
+        return response.model_dump()
+
+    @app.get("/health")
+    async def health():
+        health_completed.set()
+        return {"ok": True}
+
+    def release_if_event_loop_is_blocked() -> None:
+        if parse_started.wait(10) and not health_completed.wait(5):
+            watchdog_released_parse.set()
+            release_parse.set()
+
+    watchdog = Thread(target=release_if_event_loop_is_blocked, daemon=True)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    )
+    chat_task = None
+    watchdog.start()
+    try:
+        chat_task = asyncio.create_task(client.post("/chat"))
+        assert await asyncio.wait_for(
+            asyncio.to_thread(parse_started.wait, 10), timeout=11
+        )
+
+        health_response = await client.get("/health")
+        assert health_response.status_code == 200
+        assert health_response.json() == {"ok": True}
+        assert not watchdog_released_parse.is_set(), (
+            "The independent API operation only ran after parsing was released"
+        )
+
+        release_parse.set()
+        chat_response = await asyncio.wait_for(chat_task, 5)
+        assert chat_response.status_code == 200
+        assert chat_response.json()["choices"][0]["message"]["content"] == "Hello"
+        assert chat_response.json()["choices"][0]["message"]["reasoning"] == (
+            "reasoning"
+        )
+    finally:
+        release_parse.set()
+        health_completed.set()
+        parse_started.set()
+        if chat_task is not None:
+            await asyncio.gather(chat_task, return_exceptions=True)
+        await client.aclose()
+        watchdog.join(timeout=1)
+        serving_chat.renderer._executor.shutdown(wait=True)
+
+
 async def _stream_request_outputs(
     *request_outputs: RequestOutput,
 ) -> AsyncIterator[RequestOutput]:
@@ -872,7 +1086,7 @@ async def test_streaming_errors_preserve_envelope(
     ]
     if raw:
         assert all(
-            isinstance(chunk, (ChatCompletionStreamResponse, ErrorResponse))
+            isinstance(chunk, ChatCompletionStreamResponse | ErrorResponse)
             for chunk in chunks
         )
         assert isinstance(chunks[-1], ErrorResponse)
@@ -1691,7 +1905,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
     assert mock_engine.generate.call_args.args[1].max_tokens == 10
 
     # Model author's generation_config.json sets max_tokens (auto, no override)
-    # — should act as fallback only, not ceiling
+    # â€” should act as fallback only, not ceiling
     mock_model_config = MockModelConfig()
     mock_model_config.diff_sampling_param = {"max_tokens": 10}
 
@@ -1734,7 +1948,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
     assert mock_engine.generate.call_args.args[1].max_tokens == 5
 
     # User explicitly sets max_tokens via --override-generation-config
-    # — should act as a ceiling
+    # â€” should act as a ceiling
     mock_model_config = MockModelConfig()
     mock_model_config.diff_sampling_param = {"max_tokens": 10}
     mock_model_config.override_generation_config = {"max_new_tokens": 10}
@@ -1747,7 +1961,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     serving_chat = _build_serving_chat(mock_engine)
 
-    # Test Case 3.1: No max_tokens — uses override as default
+    # Test Case 3.1: No max_tokens â€” uses override as default
     req = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "what is 1+1?"}],
@@ -1758,7 +1972,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     assert mock_engine.generate.call_args.args[1].max_tokens == 10
 
-    # Test Case 3.2: Request max_tokens higher — capped by user ceiling from override
+    # Test Case 3.2: Request max_tokens higher â€” capped by user ceiling from override
     req.max_tokens = 15
 
     with suppress(Exception):
@@ -1766,7 +1980,7 @@ async def test_serving_chat_should_set_correct_max_tokens():
 
     assert mock_engine.generate.call_args.args[1].max_tokens == 10
 
-    # Test Case 3.3: Request max_tokens lower — respected
+    # Test Case 3.3: Request max_tokens lower â€” respected
     req.max_tokens = 5
 
     with suppress(Exception):
