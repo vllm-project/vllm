@@ -29,6 +29,9 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MegaMoEWeightFormat,
     MegaMoEWeightSpec,
 )
+from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+    TrtLlmMxfp4Mxfp8ExpertsModular,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
     convert_flashinfer_moe_output,
@@ -262,9 +265,9 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
             return
         converted = convert_weight_to_mxfp4_moe_kernel_format(
             Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+            TrtLlmMxfp4Mxfp8ExpertsModular,
             self,
             *params,
-            _cache_permute_indices={},
         )
         for param, tensor in zip(params, converted):
             assert isinstance(tensor, torch.Tensor)
