@@ -5,15 +5,18 @@
 //! physical block per request (`FxHashMap<ReqId, u32>`), with no block table or
 //! prefix-cache metadata.
 
+use std::collections::hash_map::Entry;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
+use crate::managers::{AllocCheckContext, CoordConfig, SingleTypeManager, StepOutputs};
 
 pub(crate) struct CircularBufferManager {
-    pub(crate) block_size: usize,
+    block_size: usize,
     req_to_block: FxHashMap<ReqId, u32>,
 }
 
@@ -29,28 +32,53 @@ impl CircularBufferManager {
             req_to_block: FxHashMap::default(),
         })
     }
+}
 
-    pub(crate) fn get_num_blocks_to_allocate(&self, req_id: Option<ReqId>) -> usize {
-        usize::from(!req_id.is_some_and(|id| self.req_to_block.contains_key(&id)))
+impl SingleTypeManager for CircularBufferManager {
+    fn block_size(&self) -> usize {
+        self.block_size
     }
 
-    pub(crate) fn allocate_external_computed_blocks(
+    fn get_num_blocks_to_allocate(
+        &self,
+        _pool: &BlockPool,
+        _coord: &CoordConfig,
+        p: &AllocCheckContext<'_>,
+    ) -> PyResult<usize> {
+        Ok(usize::from(
+            !p.req_id.is_some_and(|id| self.req_to_block.contains_key(&id)),
+        ))
+    }
+
+    fn allocate_external_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
         req_id: ReqId,
+        _num_local_computed_tokens: usize,
+        _num_external_computed_tokens: usize,
+        _num_tokens_main_model: usize,
+        _skip_zeroing: bool,
     ) -> PyResult<()> {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.req_to_block.entry(req_id) {
+        if let Entry::Vacant(e) = self.req_to_block.entry(req_id) {
             e.insert(pool.allocate()?);
         }
         Ok(())
     }
 
-    pub(crate) fn allocate_new_blocks(
+    fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
         req_id: ReqId,
+        _request_id: &str,
+        _num_tokens: usize,
+        _num_tokens_main_model: usize,
+        _num_encoder_tokens: usize,
     ) -> PyResult<Option<BlockTable>> {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.req_to_block.entry(req_id) {
+        if let Entry::Vacant(e) = self.req_to_block.entry(req_id) {
             let block_id = pool.allocate()?;
             e.insert(block_id);
             Ok(Some(BlockTable::from_tail(0, vec![block_id])))
@@ -59,20 +87,20 @@ impl CircularBufferManager {
         }
     }
 
-    pub(crate) fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
         if let Some(block_id) = self.req_to_block.remove(&req_id) {
             pool.release_one(block_id)?;
         }
         Ok(())
     }
 
-    pub(crate) fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
         if let Some(block_id) = self.req_to_block.remove(&req_id) {
             out.push(block_id);
         }
     }
 
-    pub(crate) fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
         self.req_to_block.get(&req_id).map_or(&[], std::slice::from_ref)
     }
 }

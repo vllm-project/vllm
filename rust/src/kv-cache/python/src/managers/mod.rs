@@ -317,7 +317,7 @@ impl ManagerConfig {
 }
 
 /// Per-request block table + prefix-cache cursor used by standard attention
-/// managers (`SlidingWindowManager`, `ChunkedLocalManager`).
+/// managers (`FullAttentionManager`, `SlidingWindowManager`, `ChunkedLocalManager`).
 #[derive(Default)]
 pub(crate) struct CachedBlockState {
     pub(crate) table: BlockTable,
@@ -656,458 +656,21 @@ pub(crate) fn record_table_blocks_for_zeroing(
 }
 
 // ---------------------------------------------------------------------------
-// Static-dispatch enum of independent SingleTypeManager implementations
+// SingleTypeManager trait & factory (extensible dynamic dispatch, zero match)
 // ---------------------------------------------------------------------------
 
-pub(crate) enum SingleTypeManager {
-    FullAttention(FullAttentionManager),
-    Rswa(RswaManager),
-    SlidingWindow(SlidingWindowManager),
-    DFlashSlidingWindow(DFlashSlidingWindowManager),
-    ChunkedLocal(ChunkedLocalManager),
-    CircularBuffer(CircularBufferManager),
-    CrossAttention(CrossAttentionManager),
-    Mamba(MambaManager),
-}
+pub(crate) trait SingleTypeManager: Send + Sync {
+    fn block_size(&self) -> usize;
 
-impl SingleTypeManager {
-    pub(crate) fn from_config(group_id: usize, cfg: ManagerConfig) -> PyResult<Self> {
-        match cfg.0 {
-            ManagerConfigKind::FullAttention {
-                block_size,
-                max_admission_blocks,
-            } => Ok(Self::FullAttention(FullAttentionManager::new(
-                group_id,
-                block_size,
-                max_admission_blocks,
-            )?)),
-            ManagerConfigKind::Rswa {
-                block_size,
-                rswa_window,
-                max_admission_blocks,
-            } => Ok(Self::Rswa(RswaManager::new(
-                group_id,
-                block_size,
-                rswa_window,
-                max_admission_blocks,
-            )?)),
-            ManagerConfigKind::SlidingWindow {
-                block_size,
-                window_size,
-                extra_retained_tokens,
-                prefix_cacheable,
-                max_admission_blocks,
-            } => Ok(Self::SlidingWindow(SlidingWindowManager::new(
-                group_id,
-                block_size,
-                window_size,
-                extra_retained_tokens,
-                prefix_cacheable,
-                max_admission_blocks,
-            )?)),
-            ManagerConfigKind::DFlashSlidingWindow {
-                block_size,
-                window_size,
-                extra_retained_tokens,
-                tail_tokens,
-                prefix_cacheable,
-                max_admission_blocks,
-            } => Ok(Self::DFlashSlidingWindow(DFlashSlidingWindowManager::new(
-                group_id,
-                block_size,
-                window_size,
-                extra_retained_tokens,
-                tail_tokens,
-                prefix_cacheable,
-                max_admission_blocks,
-            )?)),
-            ManagerConfigKind::ChunkedLocal {
-                block_size,
-                chunk_size,
-                max_admission_blocks,
-            } => Ok(Self::ChunkedLocal(ChunkedLocalManager::new(
-                group_id,
-                block_size,
-                chunk_size,
-                max_admission_blocks,
-            )?)),
-            ManagerConfigKind::CircularBuffer { block_size } => Ok(Self::CircularBuffer(
-                CircularBufferManager::new(group_id, block_size)?,
-            )),
-            ManagerConfigKind::CrossAttention {
-                block_size,
-                max_admission_blocks,
-            } => Ok(Self::CrossAttention(CrossAttentionManager::new(
-                group_id,
-                block_size,
-                max_admission_blocks,
-            )?)),
-            ManagerConfigKind::Mamba {
-                block_size,
-                enable_prefix_caching,
-                num_speculative_blocks,
-                num_prefill_checkpoint_blocks,
-                prefill_checkpoint_alignment,
-                shared_prefix_checkpoint,
-                max_admission_blocks,
-            } => Ok(Self::Mamba(MambaManager::new(
-                group_id,
-                block_size,
-                enable_prefix_caching,
-                num_speculative_blocks,
-                num_prefill_checkpoint_blocks,
-                prefill_checkpoint_alignment,
-                shared_prefix_checkpoint,
-                max_admission_blocks,
-            )?)),
-        }
-    }
-
-    pub(crate) fn block_size(&self) -> usize {
-        match self {
-            Self::FullAttention(m) => m.block_size,
-            Self::Rswa(m) => m.inner.block_size,
-            Self::SlidingWindow(m) => m.block_size,
-            Self::DFlashSlidingWindow(m) => m.inner.block_size,
-            Self::ChunkedLocal(m) => m.block_size,
-            Self::CircularBuffer(m) => m.block_size,
-            Self::CrossAttention(m) => m.block_size,
-            Self::Mamba(m) => m.block_size,
-        }
-    }
-
-    pub(crate) fn is_prefix_cacheable(&self) -> bool {
-        match self {
-            Self::FullAttention(_) | Self::Rswa(_) | Self::ChunkedLocal(_) => true,
-            Self::SlidingWindow(m) => m.prefix_cacheable,
-            Self::DFlashSlidingWindow(m) => m.inner.prefix_cacheable,
-            Self::Mamba(m) => m.enable_prefix_caching,
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => false,
-        }
-    }
-
-    pub(crate) fn is_full_attention_family(&self) -> bool {
-        matches!(self, Self::FullAttention(_) | Self::Rswa(_))
-    }
-
-    pub(crate) fn is_mamba_prefix_cached(&self) -> bool {
-        matches!(self, Self::Mamba(m) if m.enable_prefix_caching)
-    }
-
-    pub(crate) fn needs_remove_skipped(&self) -> bool {
-        !matches!(
-            self,
-            Self::FullAttention(_) | Self::CircularBuffer(_) | Self::CrossAttention(_)
-        )
-    }
-
-    pub(crate) fn needs_prompt_metadata(
-        &self,
-        enable_caching: bool,
-        hash_block_size: usize,
-    ) -> bool {
-        match self {
-            Self::FullAttention(m) => enable_caching && m.block_size != hash_block_size,
-            Self::Rswa(_) => true,
-            Self::Mamba(m) => m.enable_prefix_caching,
-            _ => false,
-        }
-    }
-
-    pub(crate) fn lookup_key(&self) -> Option<LookupKey> {
-        if !self.is_prefix_cacheable() {
-            return None;
-        }
-        match self {
-            Self::FullAttention(m) => Some(LookupKey::FullAttention(m.block_size)),
-            Self::Rswa(m) => Some(LookupKey::FullAttention(m.inner.block_size)),
-            Self::SlidingWindow(m) => Some(LookupKey::SlidingWindow {
-                block_size: m.block_size,
-                window_size: m.window_size,
-            }),
-            Self::DFlashSlidingWindow(m) => Some(LookupKey::DFlashSlidingWindow {
-                block_size: m.inner.block_size,
-                window_size: m.inner.window_size,
-                extra_retained_tokens: m.inner.extra_retained_tokens,
-            }),
-            Self::ChunkedLocal(m) => Some(LookupKey::ChunkedLocal {
-                block_size: m.block_size,
-                chunk_size: m.chunk_size,
-            }),
-            Self::Mamba(m) => Some(LookupKey::Mamba(m.block_size)),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn find_longest_cache_hit_groups(
-        &self,
-        pool: &BlockPool,
-        coord: &CoordConfig,
-        group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
-        max_length: usize,
-        num_request_tokens: Option<usize>,
-        num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
-        match self {
-            Self::FullAttention(m) => m.find_longest_cache_hit_groups(
-                pool,
-                coord,
-                group_ids,
-                block_hashes,
-                max_length,
-                num_hashes,
-            ),
-            Self::Rswa(m) => m.inner.find_longest_cache_hit_groups(
-                pool,
-                coord,
-                group_ids,
-                block_hashes,
-                max_length,
-                num_hashes,
-            ),
-            Self::SlidingWindow(m) => m.find_longest_cache_hit_groups(
-                pool,
-                coord,
-                group_ids,
-                block_hashes,
-                max_length,
-                num_hashes,
-            ),
-            Self::DFlashSlidingWindow(m) => m.find_longest_cache_hit_groups(
-                pool,
-                coord,
-                group_ids,
-                block_hashes,
-                max_length,
-                num_request_tokens,
-                num_hashes,
-            ),
-            Self::ChunkedLocal(m) => m.find_longest_cache_hit_groups(
-                pool,
-                coord,
-                group_ids,
-                block_hashes,
-                max_length,
-                num_hashes,
-            ),
-            Self::Mamba(m) => m.find_longest_cache_hit_groups(
-                pool,
-                coord,
-                group_ids,
-                block_hashes,
-                max_length,
-                num_hashes,
-            ),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => {
-                Ok((group_ids.iter().map(|_| BlockTable::default()).collect(), 0))
-            }
-        }
-    }
-
-    pub(crate) fn truncate_computed(
-        &self,
-        group: &BlockTable,
-        num_computed_tokens: usize,
-    ) -> PyResult<BlockTable> {
-        truncate_computed_table(
-            group,
-            self.block_size(),
-            self.is_prefix_cacheable(),
-            matches!(self, Self::Mamba(_)),
-            num_computed_tokens,
-        )
-    }
-
-    pub(crate) fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
-        match self {
-            Self::FullAttention(_) | Self::CircularBuffer(_) | Self::CrossAttention(_) => Ok(()),
-            Self::Rswa(m) => {
-                m.remove_skipped_blocks(pool, req_id, processed_tokens, num_prompt_tokens)
-            }
-            Self::SlidingWindow(m) => m.remove_skipped_blocks(pool, req_id, processed_tokens),
-            Self::DFlashSlidingWindow(m) => m.remove_skipped_blocks(pool, req_id, processed_tokens),
-            Self::ChunkedLocal(m) => m.remove_skipped_blocks(pool, req_id, processed_tokens),
-            Self::Mamba(m) => {
-                m.remove_skipped_blocks(pool, coord, req_id, processed_tokens, num_prompt_tokens)
-            }
-        }
-    }
-
-    pub(crate) fn get_num_blocks_to_allocate(
+    fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
         coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
-        match self {
-            Self::FullAttention(m) => m.get_num_blocks_to_allocate(pool, p),
-            Self::Rswa(m) => m.inner.get_num_blocks_to_allocate(pool, p),
-            Self::SlidingWindow(m) => m.get_num_blocks_to_allocate(pool, p),
-            Self::DFlashSlidingWindow(m) => m.get_num_blocks_to_allocate(pool, p),
-            Self::ChunkedLocal(m) => m.get_num_blocks_to_allocate(pool, p),
-            Self::CircularBuffer(m) => Ok(m.get_num_blocks_to_allocate(p.req_id)),
-            Self::CrossAttention(m) => Ok(m.get_num_blocks_to_allocate(p)),
-            Self::Mamba(m) => m.get_num_blocks_to_allocate(pool, coord, p),
-        }
-    }
-
-    pub(crate) fn has_cached_entry(&self, req_id: ReqId) -> bool {
-        match self {
-            Self::FullAttention(m) => m.has_cached_entry(req_id),
-            Self::Rswa(m) => m.inner.has_cached_entry(req_id),
-            Self::SlidingWindow(m) => m.has_cached_entry(req_id),
-            Self::DFlashSlidingWindow(m) => m.inner.has_cached_entry(req_id),
-            Self::ChunkedLocal(m) => m.has_cached_entry(req_id),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => false,
-            Self::Mamba(m) => m.has_cached_entry(req_id),
-        }
-    }
-
-    pub(crate) fn add_local_computed_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        computed: &BlockTable,
-        num_local_computed_tokens: usize,
-        num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
-        match self {
-            Self::FullAttention(m) => m.add_local_computed_blocks(
-                pool,
-                coord,
-                req_id,
-                computed,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            ),
-            Self::Rswa(m) => m.inner.add_local_computed_blocks(
-                pool,
-                coord,
-                req_id,
-                computed,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            ),
-            Self::SlidingWindow(m) => m.add_local_computed_blocks(
-                pool,
-                coord,
-                req_id,
-                computed,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            ),
-            Self::DFlashSlidingWindow(m) => m.inner.add_local_computed_blocks(
-                pool,
-                coord,
-                req_id,
-                computed,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            ),
-            Self::ChunkedLocal(m) => m.add_local_computed_blocks(
-                pool,
-                coord,
-                req_id,
-                computed,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            ),
-            Self::CircularBuffer(_) => Ok(()),
-            Self::CrossAttention(m) => m.add_local_computed_blocks(computed),
-            Self::Mamba(m) => m.add_local_computed_blocks(
-                pool,
-                coord,
-                req_id,
-                computed,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            ),
-        }
-    }
+    ) -> PyResult<usize>;
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn allocate_external_computed_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        num_local_computed_tokens: usize,
-        num_external_computed_tokens: usize,
-        num_tokens_main_model: usize,
-        skip_zeroing: bool,
-    ) -> PyResult<()> {
-        match self {
-            Self::FullAttention(m) => m.allocate_external_computed_blocks(
-                pool,
-                outputs,
-                coord,
-                req_id,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-                skip_zeroing,
-            ),
-            Self::Rswa(m) => m.inner.allocate_external_computed_blocks(
-                pool,
-                outputs,
-                coord,
-                req_id,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-                skip_zeroing,
-            ),
-            Self::SlidingWindow(m) => m.allocate_external_computed_blocks(
-                pool,
-                outputs,
-                coord,
-                req_id,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-                skip_zeroing,
-            ),
-            Self::DFlashSlidingWindow(m) => m.allocate_external_computed_blocks(
-                pool,
-                outputs,
-                coord,
-                req_id,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-                num_tokens_main_model,
-                skip_zeroing,
-            ),
-            Self::ChunkedLocal(m) => m.allocate_external_computed_blocks(
-                pool,
-                outputs,
-                coord,
-                req_id,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-                skip_zeroing,
-            ),
-            Self::CircularBuffer(m) => m.allocate_external_computed_blocks(pool, req_id),
-            Self::CrossAttention(_) => Ok(()),
-            Self::Mamba(m) => m.allocate_external_computed_blocks(
-                pool,
-                outputs,
-                req_id,
-                num_local_computed_tokens,
-                num_external_computed_tokens,
-            ),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn allocate_new_blocks(
+    fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
@@ -1117,256 +680,288 @@ impl SingleTypeManager {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
-        match self {
-            Self::FullAttention(m) => {
-                m.allocate_new_blocks(pool, outputs, coord, req_id, num_tokens)
-            }
-            Self::Rswa(m) => m.inner.allocate_new_blocks(pool, outputs, coord, req_id, num_tokens),
-            Self::SlidingWindow(m) => {
-                m.allocate_new_blocks(pool, outputs, coord, req_id, num_tokens)
-            }
-            Self::DFlashSlidingWindow(m) => m.allocate_new_blocks(
-                pool,
-                outputs,
-                coord,
-                req_id,
-                num_tokens,
-                num_tokens_main_model,
-            ),
-            Self::ChunkedLocal(m) => {
-                m.allocate_new_blocks(pool, outputs, coord, req_id, num_tokens)
-            }
-            Self::CircularBuffer(m) => m.allocate_new_blocks(pool, req_id),
-            Self::CrossAttention(m) => {
-                m.allocate_new_blocks(pool, outputs, coord, req_id, num_encoder_tokens)
-            }
-            Self::Mamba(m) => m.allocate_new_blocks(
-                pool,
-                outputs,
-                req_id,
-                request_id,
-                num_tokens,
-                num_tokens_main_model,
-            ),
-        }
+    ) -> PyResult<Option<BlockTable>>;
+
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()>;
+
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>);
+
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32];
+
+    fn is_prefix_cacheable(&self) -> bool {
+        false
+    }
+
+    fn is_full_attention_family(&self) -> bool {
+        false
+    }
+
+    fn is_mamba_prefix_cached(&self) -> bool {
+        false
+    }
+
+    fn needs_remove_skipped(&self) -> bool {
+        false
+    }
+
+    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
+        false
+    }
+
+    fn lookup_key(&self) -> Option<LookupKey> {
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_prefill_checkpoints(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        request_id: &str,
-        block_hashes: Option<&Bound<'_, PyAny>>,
-        total_computed_tokens: usize,
-        num_tokens_main_model: usize,
-        prefill_end: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
-        if let Self::Mamba(m) = self {
-            m.prepare_prefill_checkpoints(
-                pool,
-                outputs,
-                coord,
-                req_id,
-                request_id,
-                block_hashes,
-                total_computed_tokens,
-                num_tokens_main_model,
-                prefill_end,
-                num_prompt_tokens,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn needs_caching(
+    fn find_longest_cache_hit_groups(
         &self,
-        coord: &CoordConfig,
-        num_groups: usize,
-        req_id: ReqId,
-        max_cacheable: usize,
-        processed_computed_tokens: usize,
-        num_prompt_tokens: Option<usize>,
-    ) -> bool {
-        match self {
-            Self::FullAttention(m) => {
-                m.needs_caching(coord, req_id, max_cacheable, num_prompt_tokens)
-            }
-            Self::Rswa(m) => m.inner.needs_caching(coord, req_id, max_cacheable, num_prompt_tokens),
-            Self::SlidingWindow(m) => m.needs_caching(req_id, max_cacheable),
-            Self::DFlashSlidingWindow(m) => m.inner.needs_caching(req_id, max_cacheable),
-            Self::ChunkedLocal(m) => m.needs_caching(req_id, max_cacheable),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => false,
-            Self::Mamba(m) => m.needs_caching(
-                coord,
-                num_groups,
-                req_id,
-                max_cacheable,
-                processed_computed_tokens,
-                num_prompt_tokens,
-            ),
-        }
+        _pool: &BlockPool,
+        _coord: &CoordConfig,
+        group_ids: &[usize],
+        _block_hashes: &Bound<'_, PyAny>,
+        _max_length: usize,
+        _num_request_tokens: Option<usize>,
+        _num_hashes: usize,
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
+        Ok((group_ids.iter().map(|_| BlockTable::default()).collect(), 0))
     }
 
-    pub(crate) fn cache_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
-        match self {
-            Self::FullAttention(m) => m.cache_blocks(pool, coord, ctx),
-            Self::Rswa(m) => m.inner.cache_blocks(pool, coord, ctx),
-            Self::SlidingWindow(m) => m.cache_blocks(pool, coord, ctx),
-            Self::DFlashSlidingWindow(m) => m.cache_blocks(pool, coord, ctx),
-            Self::ChunkedLocal(m) => m.cache_blocks(pool, coord, ctx),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => Ok(()),
-            Self::Mamba(m) => m.cache_blocks(pool, outputs, coord, ctx),
-        }
-    }
-
-    pub(crate) fn on_free_before_release(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        ctx: &FreeContext<'_>,
-    ) -> PyResult<()> {
-        if let Self::Mamba(m) = self {
-            m.on_free_before_release(pool, coord, ctx)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
-        match self {
-            Self::FullAttention(m) => m.free(pool, req_id),
-            Self::Rswa(m) => m.inner.free(pool, req_id),
-            Self::SlidingWindow(m) => m.free(pool, req_id),
-            Self::DFlashSlidingWindow(m) => m.free(pool, req_id),
-            Self::ChunkedLocal(m) => m.free(pool, req_id),
-            Self::CircularBuffer(m) => m.free(pool, req_id),
-            Self::CrossAttention(m) => m.free(pool, req_id),
-            Self::Mamba(m) => m.free(pool, req_id),
-        }
-    }
-
-    pub(crate) fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        match self {
-            Self::FullAttention(m) => m.pop_blocks_for_free(req_id, out),
-            Self::Rswa(m) => m.inner.pop_blocks_for_free(req_id, out),
-            Self::SlidingWindow(m) => m.pop_blocks_for_free(req_id, out),
-            Self::DFlashSlidingWindow(m) => m.pop_blocks_for_free(req_id, out),
-            Self::ChunkedLocal(m) => m.pop_blocks_for_free(req_id, out),
-            Self::CircularBuffer(m) => m.pop_blocks_for_free(req_id, out),
-            Self::CrossAttention(m) => m.pop_blocks_for_free(req_id, out),
-            Self::Mamba(m) => m.pop_blocks_for_free(req_id, out),
-        }
-    }
-
-    pub(crate) fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
-        match self {
-            Self::FullAttention(m) => m.request_block_slice(req_id),
-            Self::Rswa(m) => m.inner.request_block_slice(req_id),
-            Self::SlidingWindow(m) => m.request_block_slice(req_id),
-            Self::DFlashSlidingWindow(m) => m.inner.request_block_slice(req_id),
-            Self::ChunkedLocal(m) => m.request_block_slice(req_id),
-            Self::CircularBuffer(m) => m.request_block_slice(req_id),
-            Self::CrossAttention(m) => m.request_block_slice(req_id),
-            Self::Mamba(m) => m.request_block_slice(req_id),
-        }
-    }
-
-    pub(crate) fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
-        match self {
-            Self::FullAttention(m) => m.get_num_cached_blocks(req_id),
-            Self::Rswa(m) => m.inner.get_num_cached_blocks(req_id),
-            Self::SlidingWindow(m) => m.get_num_cached_blocks(req_id),
-            Self::DFlashSlidingWindow(m) => m.inner.get_num_cached_blocks(req_id),
-            Self::ChunkedLocal(m) => m.get_num_cached_blocks(req_id),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => None,
-            Self::Mamba(m) => m.get_num_cached_blocks(req_id),
-        }
-    }
-
-    pub(crate) fn num_cached_entries(&self) -> usize {
-        match self {
-            Self::FullAttention(m) => m.num_cached_entries(),
-            Self::Rswa(m) => m.inner.num_cached_entries(),
-            Self::SlidingWindow(m) => m.num_cached_entries(),
-            Self::DFlashSlidingWindow(m) => m.inner.num_cached_entries(),
-            Self::ChunkedLocal(m) => m.num_cached_entries(),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => 0,
-            Self::Mamba(m) => m.num_cached_entries(),
-        }
-    }
-
-    pub(crate) fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
-        match self {
-            Self::FullAttention(m) => Some(m.estimate_cached_tokens(pool, req_id)),
-            Self::Rswa(m) => Some(m.inner.estimate_cached_tokens(pool, req_id)),
-            Self::SlidingWindow(m) => m.estimate_cached_tokens(pool, req_id),
-            Self::DFlashSlidingWindow(m) => m.inner.estimate_cached_tokens(pool, req_id),
-            Self::ChunkedLocal(m) => Some(m.estimate_cached_tokens(pool, req_id)),
-            Self::CircularBuffer(_) | Self::CrossAttention(_) => None,
-            Self::Mamba(m) => m.estimate_cached_tokens(pool, req_id),
-        }
-    }
-
-    pub(crate) fn record_blocks_for_zeroing(
+    fn truncate_computed(
         &self,
-        req_id: ReqId,
-        start_token: usize,
-        outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
-        match self {
-            Self::FullAttention(m) => m.record_blocks_for_zeroing(req_id, start_token, outputs),
-            Self::Rswa(m) => m.inner.record_blocks_for_zeroing(req_id, start_token, outputs),
-            Self::SlidingWindow(m) => m.record_blocks_for_zeroing(req_id, start_token, outputs),
-            Self::DFlashSlidingWindow(m) => {
-                m.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
-            }
-            Self::ChunkedLocal(m) => m.record_blocks_for_zeroing(req_id, start_token, outputs),
-            Self::CrossAttention(m) => m.record_blocks_for_zeroing(req_id, start_token, outputs),
-            Self::CircularBuffer(_) | Self::Mamba(_) => Ok(()),
-        }
-    }
-
-    pub(crate) fn new_step_starts(&mut self, pool: &mut BlockPool) -> PyResult<()> {
-        if let Self::Mamba(m) = self {
-            m.new_step_starts(pool)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn on_prefix_cache_reset(&mut self) {
-        if let Self::Mamba(m) = self {
-            m.on_prefix_cache_reset();
-        }
-    }
-
-    pub(crate) fn take_pending_prefill_checkpoints(&mut self) -> Option<PendingCheckpointGroup> {
-        match self {
-            Self::Mamba(m) => m.take_pending_prefill_checkpoints(),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn finalize_partial_tail_offload(
-        &mut self,
-        req_id: ReqId,
+        group: &BlockTable,
         num_computed_tokens: usize,
-        num_in_flight_tokens: usize,
+    ) -> PyResult<BlockTable> {
+        truncate_computed_table(
+            group,
+            self.block_size(),
+            self.is_prefix_cacheable(),
+            false,
+            num_computed_tokens,
+        )
+    }
+
+    fn remove_skipped_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        _req_id: ReqId,
+        _processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
+    fn has_cached_entry(&self, _req_id: ReqId) -> bool {
+        false
+    }
+
+    fn add_local_computed_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        _req_id: ReqId,
+        _computed: &BlockTable,
+        _num_local_computed_tokens: usize,
+        _num_external_computed_tokens: usize,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_external_computed_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
+        _req_id: ReqId,
+        _num_local_computed_tokens: usize,
+        _num_external_computed_tokens: usize,
+        _num_tokens_main_model: usize,
+        _skip_zeroing: bool,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_prefill_checkpoints(
+        &mut self,
+        _pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
+        _req_id: ReqId,
+        _request_id: &str,
+        _block_hashes: Option<&Bound<'_, PyAny>>,
+        _total_computed_tokens: usize,
+        _num_tokens_main_model: usize,
+        _prefill_end: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
+    fn needs_caching(
+        &self,
+        _coord: &CoordConfig,
+        _num_groups: usize,
+        _req_id: ReqId,
+        _max_cacheable: usize,
+        _processed_computed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> bool {
+        false
+    }
+
+    fn cache_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
+        _ctx: &CacheContext<'_>,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
+    fn on_free_before_release(
+        &mut self,
+        _pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        _ctx: &FreeContext<'_>,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
+    fn get_num_cached_blocks(&self, _req_id: ReqId) -> Option<usize> {
+        None
+    }
+
+    fn num_cached_entries(&self) -> usize {
+        0
+    }
+
+    fn estimate_cached_tokens(&self, _pool: &BlockPool, _req_id: ReqId) -> Option<usize> {
+        None
+    }
+
+    fn record_blocks_for_zeroing(
+        &self,
+        _req_id: ReqId,
+        _start_token: usize,
+        _outputs: &mut StepOutputs,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
+    fn new_step_starts(&mut self, _pool: &mut BlockPool) -> PyResult<()> {
+        Ok(())
+    }
+
+    fn on_prefix_cache_reset(&mut self) {}
+
+    fn take_pending_prefill_checkpoints(&mut self) -> Option<PendingCheckpointGroup> {
+        None
+    }
+
+    fn finalize_partial_tail_offload(
+        &mut self,
+        _req_id: ReqId,
+        _num_computed_tokens: usize,
+        _num_in_flight_tokens: usize,
     ) -> Option<(usize, u32, usize)> {
-        match self {
-            Self::Mamba(m) => {
-                m.finalize_partial_tail_offload(req_id, num_computed_tokens, num_in_flight_tokens)
-            }
-            _ => None,
+        None
+    }
+}
+
+pub(crate) fn create_manager(
+    group_id: usize,
+    cfg: ManagerConfig,
+) -> PyResult<Box<dyn SingleTypeManager>> {
+    match cfg.0 {
+        ManagerConfigKind::FullAttention {
+            block_size,
+            max_admission_blocks,
+        } => Ok(Box::new(FullAttentionManager::new(
+            group_id,
+            block_size,
+            max_admission_blocks,
+        )?)),
+        ManagerConfigKind::Rswa {
+            block_size,
+            rswa_window,
+            max_admission_blocks,
+        } => Ok(Box::new(RswaManager::new(
+            group_id,
+            block_size,
+            rswa_window,
+            max_admission_blocks,
+        )?)),
+        ManagerConfigKind::SlidingWindow {
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            prefix_cacheable,
+            max_admission_blocks,
+        } => Ok(Box::new(SlidingWindowManager::new(
+            group_id,
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            prefix_cacheable,
+            max_admission_blocks,
+        )?)),
+        ManagerConfigKind::DFlashSlidingWindow {
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            tail_tokens,
+            prefix_cacheable,
+            max_admission_blocks,
+        } => Ok(Box::new(DFlashSlidingWindowManager::new(
+            group_id,
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            tail_tokens,
+            prefix_cacheable,
+            max_admission_blocks,
+        )?)),
+        ManagerConfigKind::ChunkedLocal {
+            block_size,
+            chunk_size,
+            max_admission_blocks,
+        } => Ok(Box::new(ChunkedLocalManager::new(
+            group_id,
+            block_size,
+            chunk_size,
+            max_admission_blocks,
+        )?)),
+        ManagerConfigKind::CircularBuffer { block_size } => {
+            Ok(Box::new(CircularBufferManager::new(group_id, block_size)?))
         }
+        ManagerConfigKind::CrossAttention {
+            block_size,
+            max_admission_blocks,
+        } => Ok(Box::new(CrossAttentionManager::new(
+            group_id,
+            block_size,
+            max_admission_blocks,
+        )?)),
+        ManagerConfigKind::Mamba {
+            block_size,
+            enable_prefix_caching,
+            num_speculative_blocks,
+            num_prefill_checkpoint_blocks,
+            prefill_checkpoint_alignment,
+            shared_prefix_checkpoint,
+            max_admission_blocks,
+        } => Ok(Box::new(MambaManager::new(
+            group_id,
+            block_size,
+            enable_prefix_caching,
+            num_speculative_blocks,
+            num_prefill_checkpoint_blocks,
+            prefill_checkpoint_alignment,
+            shared_prefix_checkpoint,
+            max_admission_blocks,
+        )?)),
     }
 }

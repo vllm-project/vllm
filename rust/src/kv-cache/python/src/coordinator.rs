@@ -18,7 +18,7 @@ use crate::block_table::{
 };
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
-    PendingCheckpointGroup, SingleTypeManager, StepOutputs,
+    PendingCheckpointGroup, SingleTypeManager, StepOutputs, create_manager,
 };
 
 struct LookupGroup {
@@ -45,7 +45,7 @@ pub(crate) struct CoordAllocCheck<'a> {
 pub(crate) struct KVCacheCoordinator {
     pub(crate) config: CoordConfig,
     pub(crate) pool: BlockPool,
-    pub(crate) managers: Vec<SingleTypeManager>,
+    pub(crate) managers: Vec<Box<dyn SingleTypeManager>>,
     pub(crate) req_ids: ReqIdInterner,
     pub(crate) has_remove_skipped: bool,
     pub(crate) has_mamba_prefix_cached: bool,
@@ -82,7 +82,7 @@ impl KVCacheCoordinator {
         let group_count = manager_configs.len();
         let mut managers = Vec::with_capacity(group_count);
         for (group_id, cfg) in manager_configs.into_iter().enumerate() {
-            let mgr = SingleTypeManager::from_config(group_id, cfg)?;
+            let mgr = create_manager(group_id, cfg)?;
             if enable_caching
                 && mgr.is_prefix_cacheable()
                 && !mgr.block_size().is_multiple_of(hash_block_size)
@@ -140,9 +140,8 @@ impl KVCacheCoordinator {
             })
             .collect();
 
-        let has_remove_skipped = managers.iter().any(SingleTypeManager::needs_remove_skipped);
-        let has_mamba_prefix_cached =
-            managers.iter().any(SingleTypeManager::is_mamba_prefix_cached);
+        let has_remove_skipped = managers.iter().any(|m| m.needs_remove_skipped());
+        let has_mamba_prefix_cached = managers.iter().any(|m| m.is_mamba_prefix_cached());
         let needs_prompt_metadata = retention_interval.is_some()
             || managers
                 .iter()
@@ -693,7 +692,7 @@ impl KVCacheCoordinator {
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
     ) -> PyResult<Option<ReqId>> {
-        let Some(req_id) = self.req_ids.remove(request_id) else {
+        let Some(req_id) = self.req_ids.get(request_id) else {
             return Ok(None);
         };
         if self.has_mamba_prefix_cached {
@@ -747,6 +746,8 @@ impl KVCacheCoordinator {
         for mgr in &mut self.managers {
             mgr.free(&mut self.pool, req_id)?;
         }
+        // Only unmap and recycle ReqId after all managers have succeeded.
+        self.req_ids.remove(request_id);
         Ok(())
     }
 
@@ -777,6 +778,8 @@ impl KVCacheCoordinator {
         for mgr in &mut self.managers {
             mgr.pop_blocks_for_free(req_id, &mut popped);
         }
+        // Only unmap and recycle ReqId after all managers have succeeded.
+        self.req_ids.remove(request_id);
         Ok(popped)
     }
 
@@ -818,7 +821,7 @@ impl KVCacheCoordinator {
     }
 
     pub(crate) fn num_cached_entries(&self, group_id: usize) -> usize {
-        self.managers.get(group_id).map_or(0, SingleTypeManager::num_cached_entries)
+        self.managers.get(group_id).map_or(0, |m| m.num_cached_entries())
     }
 
     pub(crate) fn estimate_cached_tokens(&self, request_id: &str) -> usize {
@@ -877,7 +880,7 @@ impl KVCacheCoordinator {
     pub(crate) fn take_pending_prefill_checkpoints(&mut self) -> Vec<PendingCheckpointGroup> {
         self.managers
             .iter_mut()
-            .filter_map(SingleTypeManager::take_pending_prefill_checkpoints)
+            .filter_map(|m| m.take_pending_prefill_checkpoints())
             .collect()
     }
 

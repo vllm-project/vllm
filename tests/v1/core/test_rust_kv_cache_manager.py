@@ -1635,3 +1635,181 @@ def test_rust_connector_unhashed_and_hashed_block_queries_parity():
             rs_mgr.empty_kv_cache_blocks.get_num_hashed_blocks_per_group()
             == py_mgr.empty_kv_cache_blocks.get_num_hashed_blocks_per_group()
         )
+
+
+def test_rust_native_block_proxy_is_read_only():
+    """Verify _NativeKVCacheBlock rejects metadata mutations instead of silently
+    swallowing writes."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+    cfg = _make_hybrid_kv_cache_config(bs, num_blocks=8, spec_types=["full"])
+    mgr = RustKVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=128,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    req = make_request("r0", list(range(32)), bs, sha256)
+    assert mgr.allocate_slots(req, 32) is not None
+    blk = mgr.get_blocks("r0").blocks[0][0]
+    assert blk.ref_cnt == 1
+    assert blk.block_hash is not None
+
+    with pytest.raises(AttributeError):
+        blk.ref_cnt = 99
+    with pytest.raises(AttributeError):
+        blk.block_hash = None
+    with pytest.raises(AttributeError):
+        blk.block_hash_num_tokens = 123
+    with pytest.raises(AttributeError):
+        blk.reset_hash()
+
+    assert blk.ref_cnt == 1
+    assert blk.block_hash is not None
+
+
+def test_rust_kv_cache_block_ids_add_preserves_metadata_lookup():
+    """Verify KVCacheBlockIds.__add__ and new_empty preserve live metadata
+    lookup for .blocks and unhashed/hashed queries."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+    cfg = _make_hybrid_kv_cache_config(bs, num_blocks=16, spec_types=["full"])
+    kwargs = dict(
+        kv_cache_config=cfg,
+        max_model_len=256,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    py_mgr, rs_mgr = KVCacheManager(**kwargs), RustKVCacheManager(**kwargs)
+
+    py_r1 = make_request("r1", list(range(32)), bs, sha256)
+    rs_r1 = make_request("r1", list(range(32)), bs, sha256)
+    py_r2 = make_request("r2", list(range(100, 132)), bs, sha256)
+    rs_r2 = make_request("r2", list(range(100, 132)), bs, sha256)
+
+    # r1 is cached (hashed), r2 uses delay_cache_blocks=True (unhashed).
+    assert py_mgr.allocate_slots(py_r1, 32) is not None
+    assert rs_mgr.allocate_slots(rs_r1, 32) is not None
+    assert py_mgr.allocate_slots(py_r2, 32, delay_cache_blocks=True) is not None
+    assert rs_mgr.allocate_slots(rs_r2, 32, delay_cache_blocks=True) is not None
+
+    py_sum = py_mgr.get_blocks("r1") + py_mgr.get_blocks("r2")
+    rs_sum = rs_mgr.get_blocks("r1") + rs_mgr.get_blocks("r2")
+
+    assert (
+        rs_sum.get_num_hashed_blocks_per_group()
+        == py_sum.get_num_hashed_blocks_per_group()
+        == (2,)
+    )
+    assert (
+        rs_sum.get_unhashed_block_ids_all_groups()
+        == py_sum.get_unhashed_block_ids_all_groups()
+    )
+    assert [b.ref_cnt for b in rs_sum.blocks[0]] == [
+        b.ref_cnt for b in py_sum.blocks[0]
+    ]
+    assert [b.block_hash is not None for b in rs_sum.blocks[0]] == [
+        True,
+        True,
+        False,
+        False,
+    ]
+
+    # Adding with empty_kv_cache_blocks / new_empty also preserves metadata.
+    rs_from_empty = rs_mgr.empty_kv_cache_blocks + rs_mgr.get_blocks("r1")
+    assert rs_from_empty.get_num_hashed_blocks_per_group() == (2,)
+    from vllm.v1.core.rust_kv_cache_manager import KVCacheBlockIds
+
+    rs_empty = rs_sum.new_empty()
+    assert isinstance(rs_empty, KVCacheBlockIds)
+    assert rs_empty._block_lookup is rs_mgr.block_pool.blocks
+
+
+def test_rust_reclaim_callback_reentrancy_parity():
+    """Verify reclaim_blocks callbacks can re-enter RustKVCacheManager (e.g.
+    freeing a victim request and reading usage) during allocate_slots without
+    raising a PyO3 BorrowMutError."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+    # 1 null block + 3 usable blocks: r0 takes 2, r1 needs 2 -> deficit of 1.
+    cfg = _make_hybrid_kv_cache_config(bs, num_blocks=4, spec_types=["full"])
+    kwargs = dict(
+        kv_cache_config=cfg,
+        max_model_len=128,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+
+    def run(mgr_cls):
+        mgr = mgr_cls(**kwargs)
+        victim = make_request("victim", list(range(32)), bs, sha256)
+        assert mgr.allocate_slots(victim, 32) is not None
+
+        reclaim_calls: list[tuple[str, int, int, float]] = []
+
+        def reclaim(req_id: str, deficit: int, avail: int) -> bool:
+            # Re-enter manager both read-only and mutably while inside allocate_slots.
+            usage_before = mgr.usage
+            mgr.free(victim)
+            reclaim_calls.append((req_id, deficit, avail, usage_before))
+            return True
+
+        mgr.reclaim_blocks = reclaim
+        incoming = make_request("incoming", list(range(100, 132)), bs, sha256)
+        allocated = mgr.allocate_slots(incoming, 32)
+        assert allocated is not None
+        return reclaim_calls, mgr.get_block_ids("incoming"), mgr.usage
+
+    py_res = run(KVCacheManager)
+    rs_res = run(RustKVCacheManager)
+    assert rs_res[0] == py_res[0]
+    assert len(rs_res[0]) == 1
+    assert rs_res[2] == pytest.approx(py_res[2])
+
+
+def test_rust_failed_free_does_not_recycle_req_id():
+    """Verify an error during free() does not prematurely recycle ReqId into
+    the freelist and corrupt subsequent requests."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+    cfg = _make_hybrid_kv_cache_config(bs, num_blocks=16, spec_types=["full", "mamba"])
+    mgr = RustKVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=256,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    initial_free = mgr._core.num_free_blocks
+
+    r1 = make_request("r1", list(range(32)), bs, sha256)
+    assert mgr.allocate_slots(r1, 32) is not None
+    r1_blocks_before = mgr.get_block_ids("r1")
+
+    # Pass an invalid (non-sized) block_hashes object so prepare_free fails
+    # before manager release.
+    with pytest.raises(TypeError):
+        mgr._core.free("r1", object(), 32, 32, 0, True)
+
+    # r1 must still be intact and its ReqId must NOT be recycled to r2.
+    assert mgr.get_block_ids("r1") == r1_blocks_before
+    r2 = make_request("r2", list(range(100, 132)), bs, sha256)
+    assert mgr.allocate_slots(r2, 32) is not None
+    assert mgr.get_block_ids("r1") == r1_blocks_before
+    assert mgr.get_block_ids("r2") != r1_blocks_before
+
+    # Retrying free on both requests releases every block cleanly.
+    mgr.free(r1)
+    mgr.free(r2)
+    assert mgr._core.num_free_blocks == initial_free

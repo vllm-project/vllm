@@ -13,17 +13,17 @@ use rustc_hash::FxHashMap;
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, reusable_prefix_length};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, StepOutputs,
-    adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
+    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, SingleTypeManager,
+    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
     cache_full_blocks_in_table, estimate_table_cached_tokens, lookup_groups_at,
     record_table_blocks_for_zeroing, remove_blocks_in_range_early_stop, scan_groups_forward,
     standard_blocks_to_allocate,
 };
 
 pub(crate) struct FullAttentionManager {
-    pub(crate) group_id: usize,
-    pub(crate) block_size: usize,
-    pub(crate) max_admission_blocks: usize,
+    group_id: usize,
+    block_size: usize,
+    max_admission_blocks: usize,
     requests: FxHashMap<ReqId, CachedBlockState>,
     partial_hits: FxHashMap<ReqId, (usize, u32)>,
 }
@@ -47,14 +47,37 @@ impl FullAttentionManager {
             partial_hits: FxHashMap::default(),
         })
     }
+}
 
-    pub(crate) fn find_longest_cache_hit_groups(
+impl SingleTypeManager for FullAttentionManager {
+    fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    fn is_prefix_cacheable(&self) -> bool {
+        true
+    }
+
+    fn is_full_attention_family(&self) -> bool {
+        true
+    }
+
+    fn needs_prompt_metadata(&self, enable_caching: bool, hash_block_size: usize) -> bool {
+        enable_caching && self.block_size != hash_block_size
+    }
+
+    fn lookup_key(&self) -> Option<LookupKey> {
+        Some(LookupKey::FullAttention(self.block_size))
+    }
+
+    fn find_longest_cache_hit_groups(
         &self,
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
         block_hashes: &Bound<'_, PyAny>,
         max_length: usize,
+        _num_request_tokens: Option<usize>,
         num_hashes: usize,
     ) -> PyResult<(Vec<BlockTable>, usize)> {
         let block_size = self.block_size;
@@ -113,9 +136,10 @@ impl FullAttentionManager {
         Ok((tables, hit_length))
     }
 
-    pub(crate) fn get_num_blocks_to_allocate(
+    fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
+        _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
     ) -> PyResult<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
@@ -135,11 +159,11 @@ impl FullAttentionManager {
         )
     }
 
-    pub(crate) fn has_cached_entry(&self, req_id: ReqId) -> bool {
+    fn has_cached_entry(&self, req_id: ReqId) -> bool {
         self.requests.get(&req_id).is_some_and(|r| r.has_cached_entry)
     }
 
-    pub(crate) fn add_local_computed_blocks(
+    fn add_local_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
         coord: &CoordConfig,
@@ -166,8 +190,7 @@ impl FullAttentionManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn allocate_external_computed_blocks(
+    fn allocate_external_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
@@ -175,6 +198,7 @@ impl FullAttentionManager {
         req_id: ReqId,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
+        _num_tokens_main_model: usize,
         skip_zeroing: bool,
     ) -> PyResult<()> {
         let state = self.requests.entry(req_id).or_default();
@@ -191,13 +215,16 @@ impl FullAttentionManager {
         )
     }
 
-    pub(crate) fn allocate_new_blocks(
+    fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
         coord: &CoordConfig,
         req_id: ReqId,
+        _request_id: &str,
         num_tokens: usize,
+        _num_tokens_main_model: usize,
+        _num_encoder_tokens: usize,
     ) -> PyResult<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         let mut allocated = Vec::new();
@@ -231,11 +258,13 @@ impl FullAttentionManager {
         Ok((!allocated.is_empty()).then(|| BlockTable::from_tail(0, allocated)))
     }
 
-    pub(crate) fn needs_caching(
+    fn needs_caching(
         &self,
         coord: &CoordConfig,
+        _num_groups: usize,
         req_id: ReqId,
         max_cacheable: usize,
+        _processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
     ) -> bool {
         let cached = self.requests.get(&req_id).map_or(0, |r| r.cached_blocks);
@@ -251,9 +280,10 @@ impl FullAttentionManager {
         false
     }
 
-    pub(crate) fn cache_blocks(
+    fn cache_blocks(
         &mut self,
         pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
     ) -> PyResult<()> {
@@ -298,7 +328,7 @@ impl FullAttentionManager {
         Ok(())
     }
 
-    pub(crate) fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
         self.partial_hits.remove(&req_id);
         if let Some(state) = self.requests.remove(&req_id) {
             pool.release(state.table.live_slice().iter().copied().rev())?;
@@ -306,35 +336,37 @@ impl FullAttentionManager {
         Ok(())
     }
 
-    pub(crate) fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
         self.partial_hits.remove(&req_id);
         if let Some(state) = self.requests.remove(&req_id) {
             out.extend_from_slice(state.table.live_slice());
         }
     }
 
-    pub(crate) fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
         self.requests.get(&req_id).map_or(&[], |r| r.table.blocks.as_slice())
     }
 
-    pub(crate) fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
+    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
         self.requests
             .get(&req_id)
             .filter(|r| r.has_cached_entry)
             .map(|r| r.cached_blocks)
     }
 
-    pub(crate) fn num_cached_entries(&self) -> usize {
+    fn num_cached_entries(&self) -> usize {
         self.requests.values().filter(|r| r.has_cached_entry).count()
     }
 
-    pub(crate) fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> usize {
-        self.requests
-            .get(&req_id)
-            .map_or(0, |r| estimate_table_cached_tokens(pool, &r.table))
+    fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
+        Some(
+            self.requests
+                .get(&req_id)
+                .map_or(0, |r| estimate_table_cached_tokens(pool, &r.table)),
+        )
     }
 
-    pub(crate) fn record_blocks_for_zeroing(
+    fn record_blocks_for_zeroing(
         &self,
         req_id: ReqId,
         start_token: usize,
@@ -356,8 +388,8 @@ impl FullAttentionManager {
 /// R-SWA manager: composes `FullAttentionManager` and adds prompt-to-window
 /// gap eviction on `remove_skipped_blocks`.
 pub(crate) struct RswaManager {
-    pub(crate) inner: FullAttentionManager,
-    pub(crate) rswa_window: usize,
+    inner: FullAttentionManager,
+    rswa_window: usize,
 }
 
 impl RswaManager {
@@ -377,10 +409,58 @@ impl RswaManager {
             rswa_window,
         })
     }
+}
 
-    pub(crate) fn remove_skipped_blocks(
+impl SingleTypeManager for RswaManager {
+    fn block_size(&self) -> usize {
+        self.inner.block_size()
+    }
+
+    fn is_prefix_cacheable(&self) -> bool {
+        true
+    }
+
+    fn is_full_attention_family(&self) -> bool {
+        true
+    }
+
+    fn needs_remove_skipped(&self) -> bool {
+        true
+    }
+
+    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
+        true
+    }
+
+    fn lookup_key(&self) -> Option<LookupKey> {
+        self.inner.lookup_key()
+    }
+
+    fn find_longest_cache_hit_groups(
+        &self,
+        pool: &BlockPool,
+        coord: &CoordConfig,
+        group_ids: &[usize],
+        block_hashes: &Bound<'_, PyAny>,
+        max_length: usize,
+        num_request_tokens: Option<usize>,
+        num_hashes: usize,
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
+        self.inner.find_longest_cache_hit_groups(
+            pool,
+            coord,
+            group_ids,
+            block_hashes,
+            max_length,
+            num_request_tokens,
+            num_hashes,
+        )
+    }
+
+    fn remove_skipped_blocks(
         &mut self,
         pool: &mut BlockPool,
+        _coord: &CoordConfig,
         req_id: ReqId,
         processed_tokens: usize,
         num_prompt_tokens: Option<usize>,
@@ -395,5 +475,145 @@ impl RswaManager {
         let first_gap = prompt_tokens.div_ceil(bs);
         let last_gap = prompt_tokens.max(processed_tokens.saturating_sub(self.rswa_window)) / bs;
         remove_blocks_in_range_early_stop(pool, &mut state.table, first_gap, last_gap)
+    }
+
+    fn get_num_blocks_to_allocate(
+        &self,
+        pool: &BlockPool,
+        coord: &CoordConfig,
+        p: &AllocCheckContext<'_>,
+    ) -> PyResult<usize> {
+        self.inner.get_num_blocks_to_allocate(pool, coord, p)
+    }
+
+    fn has_cached_entry(&self, req_id: ReqId) -> bool {
+        self.inner.has_cached_entry(req_id)
+    }
+
+    fn add_local_computed_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        computed: &BlockTable,
+        num_local_computed_tokens: usize,
+        num_external_computed_tokens: usize,
+    ) -> PyResult<()> {
+        self.inner.add_local_computed_blocks(
+            pool,
+            coord,
+            req_id,
+            computed,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+    }
+
+    fn allocate_external_computed_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        num_local_computed_tokens: usize,
+        num_external_computed_tokens: usize,
+        num_tokens_main_model: usize,
+        skip_zeroing: bool,
+    ) -> PyResult<()> {
+        self.inner.allocate_external_computed_blocks(
+            pool,
+            outputs,
+            coord,
+            req_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            num_tokens_main_model,
+            skip_zeroing,
+        )
+    }
+
+    fn allocate_new_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        request_id: &str,
+        num_tokens: usize,
+        num_tokens_main_model: usize,
+        num_encoder_tokens: usize,
+    ) -> PyResult<Option<BlockTable>> {
+        self.inner.allocate_new_blocks(
+            pool,
+            outputs,
+            coord,
+            req_id,
+            request_id,
+            num_tokens,
+            num_tokens_main_model,
+            num_encoder_tokens,
+        )
+    }
+
+    fn needs_caching(
+        &self,
+        coord: &CoordConfig,
+        num_groups: usize,
+        req_id: ReqId,
+        max_cacheable: usize,
+        processed_computed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> bool {
+        self.inner.needs_caching(
+            coord,
+            num_groups,
+            req_id,
+            max_cacheable,
+            processed_computed_tokens,
+            num_prompt_tokens,
+        )
+    }
+
+    fn cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        ctx: &CacheContext<'_>,
+    ) -> PyResult<()> {
+        self.inner.cache_blocks(pool, outputs, coord, ctx)
+    }
+
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+        self.inner.free(pool, req_id)
+    }
+
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
+        self.inner.pop_blocks_for_free(req_id, out);
+    }
+
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
+        self.inner.request_block_slice(req_id)
+    }
+
+    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
+        self.inner.get_num_cached_blocks(req_id)
+    }
+
+    fn num_cached_entries(&self) -> usize {
+        self.inner.num_cached_entries()
+    }
+
+    fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
+        self.inner.estimate_cached_tokens(pool, req_id)
+    }
+
+    fn record_blocks_for_zeroing(
+        &self,
+        req_id: ReqId,
+        start_token: usize,
+        outputs: &mut StepOutputs,
+    ) -> PyResult<()> {
+        self.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
     }
 }

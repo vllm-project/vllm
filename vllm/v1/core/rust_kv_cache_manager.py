@@ -220,13 +220,19 @@ class KVCacheBlockIds(KVCacheBlocks):
 
     def __add__(self, other: KVCacheBlocks) -> KVCacheBlocks:
         if isinstance(other, KVCacheBlockIds):
+            lookup = self._block_lookup
+            if lookup is None:
+                lookup = other._block_lookup
+            elif other._block_lookup is not None and lookup is not other._block_lookup:
+                return super().__add__(other)
             return KVCacheBlockIds(
                 tuple(
                     first + second
                     for first, second in zip(
                         self.get_block_ids(), other.get_block_ids(), strict=True
                     )
-                )
+                ),
+                block_lookup=lookup,
             )
         return super().__add__(other)
 
@@ -336,7 +342,10 @@ class KVCacheBlockIds(KVCacheBlocks):
         return super().get_num_hashed_blocks_per_group()
 
     def new_empty(self) -> KVCacheBlocks:
-        return KVCacheBlockIds(tuple(() for _ in self.get_block_ids_for_worker()))
+        return KVCacheBlockIds(
+            tuple(() for _ in self.get_block_ids_for_worker()),
+            block_lookup=self._block_lookup,
+        )
 
 
 class _ReqToBlocksProxy:
@@ -452,12 +461,16 @@ _DESCRIPTOR_CLASSES: dict[type[SingleTypeKVCacheManager], type[Any]] = {
 
 
 class _NativeKVCacheBlock(KVCacheBlock):
-    """Live view over a Rust block slot, allocated lazily only when inspected."""
+    """Read-only live view over a Rust block slot, allocated lazily when inspected."""
 
     __slots__ = ("_core",)
 
     def __init__(self, core: Any, block_id: int) -> None:
-        KVCacheBlock.__init__(self, block_id, is_null=block_id == 0)
+        self.block_id = block_id
+        self.pool = None
+        self.prev_free_block = None
+        self.next_free_block = None
+        self.is_null = block_id == 0
         self._core = core
 
     @property  # type: ignore[misc]
@@ -466,7 +479,7 @@ class _NativeKVCacheBlock(KVCacheBlock):
 
     @ref_cnt.setter
     def ref_cnt(self, _value: int) -> None:
-        return
+        raise AttributeError("Rust-backed KVCacheBlock.ref_cnt is read-only")
 
     @property  # type: ignore[misc]
     def block_hash(self) -> BlockHashWithGroupId | None:
@@ -477,8 +490,8 @@ class _NativeKVCacheBlock(KVCacheBlock):
         return make_block_hash_with_group_id(BlockHash(raw_hash), group_id)
 
     @block_hash.setter
-    def block_hash(self, _value: Any) -> None:
-        return
+    def block_hash(self, _value: BlockHashWithGroupId | None) -> None:
+        raise AttributeError("Rust-backed KVCacheBlock.block_hash is read-only")
 
     @property  # type: ignore[misc]
     def block_hash_num_tokens(self) -> int | None:
@@ -486,8 +499,10 @@ class _NativeKVCacheBlock(KVCacheBlock):
         return num_tokens if num_tokens > 0 else None
 
     @block_hash_num_tokens.setter
-    def block_hash_num_tokens(self, _value: Any) -> None:
-        return
+    def block_hash_num_tokens(self, _value: int | None) -> None:
+        raise AttributeError(
+            "Rust-backed KVCacheBlock.block_hash_num_tokens is read-only"
+        )
 
 
 class _LazyBlockList(Sequence[KVCacheBlock]):
@@ -817,7 +832,10 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         return super().get_num_hashed_blocks_per_group()
 
     def new_empty(self) -> KVCacheBlocks:
-        return KVCacheBlockIds(tuple(() for _ in range(self._view.num_groups())))
+        return KVCacheBlockIds(
+            tuple(() for _ in range(self._view.num_groups())),
+            block_lookup=self._block_lookup,
+        )
 
 
 class RustKVCacheManager:
@@ -947,6 +965,7 @@ class RustKVCacheManager:
             enable_caching=enable_caching,
             metrics_collector=metrics_collector,
         )
+        self.empty_kv_cache_blocks._block_lookup = self.block_pool.blocks
         coordinator_cls = (
             _HybridCoordinatorFacade
             if enable_caching and self._num_groups > 1

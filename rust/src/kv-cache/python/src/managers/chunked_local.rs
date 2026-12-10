@@ -13,17 +13,17 @@ use rustc_hash::FxHashMap;
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, StepOutputs,
-    adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
+    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, SingleTypeManager,
+    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
     cache_full_blocks_in_table, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
     remove_blocks_in_range_early_stop, scan_groups_forward, standard_blocks_to_allocate,
 };
 
 pub(crate) struct ChunkedLocalManager {
-    pub(crate) group_id: usize,
-    pub(crate) block_size: usize,
-    pub(crate) chunk_size: usize,
-    pub(crate) max_admission_blocks: usize,
+    group_id: usize,
+    block_size: usize,
+    chunk_size: usize,
+    max_admission_blocks: usize,
     requests: FxHashMap<ReqId, CachedBlockState>,
     partial_hits: FxHashMap<ReqId, (usize, u32)>,
 }
@@ -58,14 +58,36 @@ impl ChunkedLocalManager {
     fn skipped_tokens(&self, processed_tokens: usize) -> usize {
         processed_tokens / self.chunk_size * self.chunk_size
     }
+}
 
-    pub(crate) fn find_longest_cache_hit_groups(
+impl SingleTypeManager for ChunkedLocalManager {
+    fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    fn is_prefix_cacheable(&self) -> bool {
+        true
+    }
+
+    fn needs_remove_skipped(&self) -> bool {
+        true
+    }
+
+    fn lookup_key(&self) -> Option<LookupKey> {
+        Some(LookupKey::ChunkedLocal {
+            block_size: self.block_size,
+            chunk_size: self.chunk_size,
+        })
+    }
+
+    fn find_longest_cache_hit_groups(
         &self,
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
         block_hashes: &Bound<'_, PyAny>,
         max_length: usize,
+        _num_request_tokens: Option<usize>,
         num_hashes: usize,
     ) -> PyResult<(Vec<BlockTable>, usize)> {
         let block_size = self.block_size;
@@ -91,11 +113,13 @@ impl ChunkedLocalManager {
         Ok((tables, hit_tokens))
     }
 
-    pub(crate) fn remove_skipped_blocks(
+    fn remove_skipped_blocks(
         &mut self,
         pool: &mut BlockPool,
+        _coord: &CoordConfig,
         req_id: ReqId,
         processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
     ) -> PyResult<()> {
         let skipped = self.skipped_tokens(processed_tokens);
         if skipped == 0 {
@@ -107,9 +131,10 @@ impl ChunkedLocalManager {
         remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped / self.block_size)
     }
 
-    pub(crate) fn get_num_blocks_to_allocate(
+    fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
+        _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
     ) -> PyResult<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
@@ -130,11 +155,11 @@ impl ChunkedLocalManager {
         )
     }
 
-    pub(crate) fn has_cached_entry(&self, req_id: ReqId) -> bool {
+    fn has_cached_entry(&self, req_id: ReqId) -> bool {
         self.requests.get(&req_id).is_some_and(|r| r.has_cached_entry)
     }
 
-    pub(crate) fn add_local_computed_blocks(
+    fn add_local_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
         coord: &CoordConfig,
@@ -163,8 +188,7 @@ impl ChunkedLocalManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn allocate_external_computed_blocks(
+    fn allocate_external_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
@@ -172,6 +196,7 @@ impl ChunkedLocalManager {
         req_id: ReqId,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
+        _num_tokens_main_model: usize,
         skip_zeroing: bool,
     ) -> PyResult<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
@@ -190,13 +215,16 @@ impl ChunkedLocalManager {
         )
     }
 
-    pub(crate) fn allocate_new_blocks(
+    fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
         coord: &CoordConfig,
         req_id: ReqId,
+        _request_id: &str,
         num_tokens: usize,
+        _num_tokens_main_model: usize,
+        _num_encoder_tokens: usize,
     ) -> PyResult<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         let mut allocated = Vec::new();
@@ -230,14 +258,23 @@ impl ChunkedLocalManager {
         Ok((!allocated.is_empty()).then(|| BlockTable::from_tail(0, allocated)))
     }
 
-    pub(crate) fn needs_caching(&self, req_id: ReqId, max_cacheable: usize) -> bool {
+    fn needs_caching(
+        &self,
+        _coord: &CoordConfig,
+        _num_groups: usize,
+        req_id: ReqId,
+        max_cacheable: usize,
+        _processed_computed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
+    ) -> bool {
         let cached = self.requests.get(&req_id).map_or(0, |r| r.cached_blocks);
         cached < max_cacheable / self.block_size
     }
 
-    pub(crate) fn cache_blocks(
+    fn cache_blocks(
         &mut self,
         pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
     ) -> PyResult<()> {
@@ -258,7 +295,7 @@ impl ChunkedLocalManager {
         Ok(())
     }
 
-    pub(crate) fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
         self.partial_hits.remove(&req_id);
         if let Some(state) = self.requests.remove(&req_id) {
             pool.release(state.table.live_slice().iter().copied().rev())?;
@@ -266,35 +303,37 @@ impl ChunkedLocalManager {
         Ok(())
     }
 
-    pub(crate) fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
         self.partial_hits.remove(&req_id);
         if let Some(state) = self.requests.remove(&req_id) {
             out.extend_from_slice(state.table.live_slice());
         }
     }
 
-    pub(crate) fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
         self.requests.get(&req_id).map_or(&[], |r| r.table.blocks.as_slice())
     }
 
-    pub(crate) fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
+    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
         self.requests
             .get(&req_id)
             .filter(|r| r.has_cached_entry)
             .map(|r| r.cached_blocks)
     }
 
-    pub(crate) fn num_cached_entries(&self) -> usize {
+    fn num_cached_entries(&self) -> usize {
         self.requests.values().filter(|r| r.has_cached_entry).count()
     }
 
-    pub(crate) fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> usize {
-        self.requests
-            .get(&req_id)
-            .map_or(0, |r| estimate_table_cached_tokens(pool, &r.table))
+    fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
+        Some(
+            self.requests
+                .get(&req_id)
+                .map_or(0, |r| estimate_table_cached_tokens(pool, &r.table)),
+        )
     }
 
-    pub(crate) fn record_blocks_for_zeroing(
+    fn record_blocks_for_zeroing(
         &self,
         req_id: ReqId,
         start_token: usize,

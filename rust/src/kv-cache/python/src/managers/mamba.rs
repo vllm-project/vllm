@@ -15,10 +15,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, reusable_prefix_length};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CoordConfig, FreeContext, PendingCheckpointGroup, StepOutputs,
-    adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
-    cache_full_blocks_in_table, estimate_table_cached_tokens, lookup_groups_at,
-    remove_blocks_in_range_early_stop, standard_blocks_to_allocate,
+    AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, PendingCheckpointGroup,
+    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    apply_consumer_cow, cache_full_blocks_in_table, estimate_table_cached_tokens, lookup_groups_at,
+    remove_blocks_in_range_early_stop, standard_blocks_to_allocate, truncate_computed_table,
 };
 
 type MambaTipMap = FxHashMap<Box<[u8]>, Option<Box<[u8]>>>;
@@ -68,14 +68,14 @@ fn is_prefill_chunk(
 }
 
 pub(crate) struct MambaManager {
-    pub(crate) group_id: usize,
-    pub(crate) block_size: usize,
-    pub(crate) enable_prefix_caching: bool,
-    pub(crate) num_speculative_blocks: usize,
-    pub(crate) num_prefill_checkpoint_blocks: usize,
-    pub(crate) prefill_checkpoint_alignment: Option<usize>,
-    pub(crate) shared_prefix_checkpoint: bool,
-    pub(crate) max_admission_blocks: usize,
+    group_id: usize,
+    block_size: usize,
+    enable_prefix_caching: bool,
+    num_speculative_blocks: usize,
+    num_prefill_checkpoint_blocks: usize,
+    prefill_checkpoint_alignment: Option<usize>,
+    shared_prefix_checkpoint: bool,
+    max_admission_blocks: usize,
     requests: FxHashMap<ReqId, MambaReqState>,
     /// Per-group Mamba tip chains (`None` = root tip, `Some(b"")` = `_FALLBACK_TIP`,
     /// `Some(prev_hash)` = t-1 fallback hash).
@@ -201,13 +201,157 @@ impl MambaManager {
         }
     }
 
-    pub(crate) fn find_longest_cache_hit_groups(
+    fn cache_partial_tail(
+        &mut self,
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        ctx: &CacheContext<'_>,
+        num_prompt_tokens: usize,
+    ) -> PyResult<()> {
+        let hash_bs = coord.hash_block_size;
+        let num_cacheable_tokens = ctx.num_cacheable_tokens;
+        if num_cacheable_tokens == 0
+            || !num_cacheable_tokens.is_multiple_of(hash_bs)
+            || num_cacheable_tokens > ctx.hash_len * hash_bs
+        {
+            return Ok(());
+        }
+        let latest_prompt_boundary =
+            reusable_prefix_length(num_prompt_tokens, coord.num_hash_lookahead_tokens, hash_bs);
+        let is_allowed = num_cacheable_tokens == latest_prompt_boundary
+            || (self.shared_prefix_checkpoint
+                && num_cacheable_tokens == ctx.shared_prefix_boundary
+                && ctx.req_num_computed_tokens < num_cacheable_tokens
+                && num_cacheable_tokens <= num_prompt_tokens);
+        if !is_allowed {
+            return Ok(());
+        }
+        let block_idx = num_cacheable_tokens.div_ceil(self.block_size) - 1;
+        let Some(source_bid) = self.requests[&ctx.req_id]
+            .table
+            .get(block_idx)
+            .filter(|&bid| bid != 0 && pool.hash_num_tokens(bid) != num_cacheable_tokens)
+        else {
+            return Ok(());
+        };
+        let hash_idx = coord.token_hash_index(num_cacheable_tokens);
+        let block_hash = extract_hash_boxed(ctx.block_hashes, hash_idx)?;
+        let cache_key = CacheKey::new(self.group_id, block_hash.clone());
+        pool.cache_partial(source_bid, cache_key.clone(), num_cacheable_tokens)?;
+        self.cached_this_step.insert(cache_key);
+        let state = self.requests.get_mut(&ctx.req_id).expect("request exists");
+        Self::record_tip(state, num_cacheable_tokens, block_hash);
+        if !num_cacheable_tokens.is_multiple_of(self.block_size) {
+            state.partial_hit = Some((block_idx, source_bid));
+            state.cached_blocks = block_idx;
+            state.has_cached_entry = true;
+            state.producer_partial_tail = Some((source_bid, num_cacheable_tokens));
+        }
+        Ok(())
+    }
+
+    fn deprioritize_superseded_state(
+        &mut self,
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        ctx: &FreeContext<'_>,
+    ) -> PyResult<()> {
+        let Some(state) = self.requests.get_mut(&ctx.req_id) else {
+            return Ok(());
+        };
+        let hit_hash = state.req_hit.take();
+        let tip = state.req_tip.take();
+        if !ctx.is_finished_normally {
+            return Ok(());
+        }
+        let hash_bs = coord.hash_block_size;
+        let align = coord.cache_hit_alignment_tokens;
+        let j_tokens = ctx.shared_prefix_boundary / align * align;
+        let junction_hash = if j_tokens >= hash_bs
+            && let Some(bh) = ctx.block_hashes
+        {
+            let j_idx = j_tokens / hash_bs - 1;
+            (j_idx < ctx.hash_len).then(|| extract_hash_boxed(bh, j_idx)).transpose()?
+        } else {
+            None
+        };
+        if let Some(jh) = &junction_hash {
+            self.tips.remove(jh);
+        }
+        let Some((_, tip_hash)) = tip else {
+            return Ok(());
+        };
+        if hit_hash.as_ref() == Some(&tip_hash) || junction_hash.as_ref() == Some(&tip_hash) {
+            return Ok(());
+        }
+
+        let mut to_deprioritize: Option<u32> = None;
+        match hit_hash {
+            Some(hh) => match self.tips.get(&hh) {
+                None => {
+                    self.tips.insert(tip_hash, None);
+                }
+                Some(Some(val)) if val.is_empty() => {
+                    self.tips.remove(&hh);
+                    self.tips.insert(tip_hash, None);
+                }
+                Some(_) => {
+                    let prev = self.tips.insert(hh.clone(), Some(Box::new([]))).flatten();
+                    self.tips.insert(tip_hash, Some(hh));
+                    if let Some(prev_hash) = prev
+                        && self.tips.remove(&prev_hash).is_some()
+                    {
+                        to_deprioritize = pool.find_cached(&prev_hash, self.group_id);
+                    }
+                }
+            },
+            None => {
+                self.tips.insert(tip_hash, None);
+            }
+        }
+        if self.tips.len() > pool.num_blocks() {
+            self.tips.retain(|h, _| pool.find_cached(h, self.group_id).is_some());
+        }
+        if let Some(stale_bid) = to_deprioritize {
+            pool.deprioritize(&[stale_bid])?;
+        }
+        Ok(())
+    }
+}
+
+impl SingleTypeManager for MambaManager {
+    fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    fn is_prefix_cacheable(&self) -> bool {
+        self.enable_prefix_caching
+    }
+
+    fn is_mamba_prefix_cached(&self) -> bool {
+        self.enable_prefix_caching
+    }
+
+    fn needs_remove_skipped(&self) -> bool {
+        true
+    }
+
+    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
+        self.enable_prefix_caching
+    }
+
+    fn lookup_key(&self) -> Option<LookupKey> {
+        self.enable_prefix_caching.then_some(LookupKey::Mamba(self.block_size))
+    }
+
+    fn find_longest_cache_hit_groups(
         &self,
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
         block_hashes: &Bound<'_, PyAny>,
         max_length: usize,
+        _num_request_tokens: Option<usize>,
         num_hashes: usize,
     ) -> PyResult<(Vec<BlockTable>, usize)> {
         if !self.enable_prefix_caching {
@@ -245,7 +389,21 @@ impl MambaManager {
         Ok((group_ids.iter().map(|_| BlockTable::default()).collect(), 0))
     }
 
-    pub(crate) fn remove_skipped_blocks(
+    fn truncate_computed(
+        &self,
+        group: &BlockTable,
+        num_computed_tokens: usize,
+    ) -> PyResult<BlockTable> {
+        truncate_computed_table(
+            group,
+            self.block_size,
+            self.enable_prefix_caching,
+            true,
+            num_computed_tokens,
+        )
+    }
+
+    fn remove_skipped_blocks(
         &mut self,
         pool: &mut BlockPool,
         coord: &CoordConfig,
@@ -288,7 +446,7 @@ impl MambaManager {
 
         let skipped_tokens = Self::skipped_tokens(processed_tokens);
         if skipped_tokens > 0 {
-            let skipped_blocks = skipped_tokens / self.block_size;
+            let skipped_blocks = skipped_tokens / block_size;
             let resume_idx = state.decode_resume_block_idx;
             let start = state.num_retired_blocks;
             let end = skipped_blocks.min(state.table.total_len());
@@ -305,7 +463,7 @@ impl MambaManager {
             }
         }
 
-        let first_required_block = processed_tokens.div_ceil(self.block_size).saturating_sub(1);
+        let first_required_block = processed_tokens.div_ceil(block_size).saturating_sub(1);
         if let Some(block_idx) = state.last_state_block_idx
             && Some(block_idx) != state.decode_resume_block_idx
             && block_idx < first_required_block
@@ -319,7 +477,7 @@ impl MambaManager {
         Ok(())
     }
 
-    pub(crate) fn get_num_blocks_to_allocate(
+    fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
         coord: &CoordConfig,
@@ -367,9 +525,6 @@ impl MambaManager {
         let mut num_hit_blocks = p.computed_blocks.total_len() + table_len;
         let mut num_external_blocks = 0usize;
         if p.total_computed_tokens > p.num_local_computed_tokens && table_len == 0 {
-            // Adopting an external hit: blocks before its last state are nulled,
-            // and the block holding that state is taken on top of the chunk's
-            // own blocks, so it stays outside the per-step cap.
             skip_in_group = Self::skipped_tokens(p.total_computed_tokens) / self.block_size;
             let num_local_blocks = skip_in_group.max(p.computed_blocks.total_len());
             num_hit_blocks =
@@ -395,11 +550,11 @@ impl MambaManager {
             + pool.count_evictable(p.computed_blocks.live_from(skip_in_group))?)
     }
 
-    pub(crate) fn has_cached_entry(&self, req_id: ReqId) -> bool {
+    fn has_cached_entry(&self, req_id: ReqId) -> bool {
         self.requests.get(&req_id).is_some_and(|r| r.has_cached_entry)
     }
 
-    pub(crate) fn add_local_computed_blocks(
+    fn add_local_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
         coord: &CoordConfig,
@@ -439,13 +594,16 @@ impl MambaManager {
         Ok(())
     }
 
-    pub(crate) fn allocate_external_computed_blocks(
+    fn allocate_external_computed_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
         req_id: ReqId,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
+        _num_tokens_main_model: usize,
+        _skip_zeroing: bool,
     ) -> PyResult<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
         let state = self.requests.entry(req_id).or_default();
@@ -462,14 +620,16 @@ impl MambaManager {
         )
     }
 
-    pub(crate) fn allocate_new_blocks(
+    fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
         req_id: ReqId,
         request_id: &str,
         num_tokens: usize,
         num_tokens_main_model: usize,
+        _num_encoder_tokens: usize,
     ) -> PyResult<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         if !self.enable_prefix_caching {
@@ -606,8 +766,7 @@ impl MambaManager {
         Ok((!returned.is_empty()).then_some(returned))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_prefill_checkpoints(
+    fn prepare_prefill_checkpoints(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
@@ -674,7 +833,7 @@ impl MambaManager {
         Ok(())
     }
 
-    pub(crate) fn needs_caching(
+    fn needs_caching(
         &self,
         coord: &CoordConfig,
         num_groups: usize,
@@ -699,7 +858,7 @@ impl MambaManager {
         false
     }
 
-    pub(crate) fn cache_blocks(
+    fn cache_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
@@ -769,56 +928,7 @@ impl MambaManager {
         Ok(())
     }
 
-    fn cache_partial_tail(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        ctx: &CacheContext<'_>,
-        num_prompt_tokens: usize,
-    ) -> PyResult<()> {
-        let hash_bs = coord.hash_block_size;
-        let num_cacheable_tokens = ctx.num_cacheable_tokens;
-        if num_cacheable_tokens == 0
-            || !num_cacheable_tokens.is_multiple_of(hash_bs)
-            || num_cacheable_tokens > ctx.hash_len * hash_bs
-        {
-            return Ok(());
-        }
-        let latest_prompt_boundary =
-            reusable_prefix_length(num_prompt_tokens, coord.num_hash_lookahead_tokens, hash_bs);
-        let is_allowed = num_cacheable_tokens == latest_prompt_boundary
-            || (self.shared_prefix_checkpoint
-                && num_cacheable_tokens == ctx.shared_prefix_boundary
-                && ctx.req_num_computed_tokens < num_cacheable_tokens
-                && num_cacheable_tokens <= num_prompt_tokens);
-        if !is_allowed {
-            return Ok(());
-        }
-        let block_idx = num_cacheable_tokens.div_ceil(self.block_size) - 1;
-        let Some(source_bid) = self.requests[&ctx.req_id]
-            .table
-            .get(block_idx)
-            .filter(|&bid| bid != 0 && pool.hash_num_tokens(bid) != num_cacheable_tokens)
-        else {
-            return Ok(());
-        };
-        let hash_idx = coord.token_hash_index(num_cacheable_tokens);
-        let block_hash = extract_hash_boxed(ctx.block_hashes, hash_idx)?;
-        let cache_key = CacheKey::new(self.group_id, block_hash.clone());
-        pool.cache_partial(source_bid, cache_key.clone(), num_cacheable_tokens)?;
-        self.cached_this_step.insert(cache_key);
-        let state = self.requests.get_mut(&ctx.req_id).expect("request exists");
-        Self::record_tip(state, num_cacheable_tokens, block_hash);
-        if !num_cacheable_tokens.is_multiple_of(self.block_size) {
-            state.partial_hit = Some((block_idx, source_bid));
-            state.cached_blocks = block_idx;
-            state.has_cached_entry = true;
-            state.producer_partial_tail = Some((source_bid, num_cacheable_tokens));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn on_free_before_release(
+    fn on_free_before_release(
         &mut self,
         pool: &mut BlockPool,
         coord: &CoordConfig,
@@ -866,103 +976,35 @@ impl MambaManager {
         Ok(())
     }
 
-    fn deprioritize_superseded_state(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        ctx: &FreeContext<'_>,
-    ) -> PyResult<()> {
-        let Some(state) = self.requests.get_mut(&ctx.req_id) else {
-            return Ok(());
-        };
-        let hit_hash = state.req_hit.take();
-        let tip = state.req_tip.take();
-        if !ctx.is_finished_normally {
-            return Ok(());
-        }
-        let hash_bs = coord.hash_block_size;
-        let align = coord.cache_hit_alignment_tokens;
-        let j_tokens = ctx.shared_prefix_boundary / align * align;
-        let junction_hash = if j_tokens >= hash_bs
-            && let Some(bh) = ctx.block_hashes
-        {
-            let j_idx = j_tokens / hash_bs - 1;
-            (j_idx < ctx.hash_len).then(|| extract_hash_boxed(bh, j_idx)).transpose()?
-        } else {
-            None
-        };
-        if let Some(jh) = &junction_hash {
-            self.tips.remove(jh);
-        }
-        let Some((_, tip_hash)) = tip else {
-            return Ok(());
-        };
-        if hit_hash.as_ref() == Some(&tip_hash) || junction_hash.as_ref() == Some(&tip_hash) {
-            return Ok(());
-        }
-
-        let mut to_deprioritize: Option<u32> = None;
-        match hit_hash {
-            Some(hh) => match self.tips.get(&hh) {
-                None => {
-                    self.tips.insert(tip_hash, None);
-                }
-                Some(Some(val)) if val.is_empty() => {
-                    self.tips.remove(&hh);
-                    self.tips.insert(tip_hash, None);
-                }
-                Some(_) => {
-                    let prev = self.tips.insert(hh.clone(), Some(Box::new([]))).flatten();
-                    self.tips.insert(tip_hash, Some(hh));
-                    if let Some(prev_hash) = prev
-                        && self.tips.remove(&prev_hash).is_some()
-                    {
-                        to_deprioritize = pool.find_cached(&prev_hash, self.group_id);
-                    }
-                }
-            },
-            None => {
-                self.tips.insert(tip_hash, None);
-            }
-        }
-        if self.tips.len() > pool.num_blocks() {
-            self.tips.retain(|h, _| pool.find_cached(h, self.group_id).is_some());
-        }
-        if let Some(stale_bid) = to_deprioritize {
-            pool.deprioritize(&[stale_bid])?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
         if let Some(state) = self.requests.remove(&req_id) {
             pool.release(state.table.live_slice().iter().copied().rev())?;
         }
         Ok(())
     }
 
-    pub(crate) fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
         if let Some(state) = self.requests.remove(&req_id) {
             out.extend_from_slice(state.table.live_slice());
         }
     }
 
-    pub(crate) fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
         self.requests.get(&req_id).map_or(&[], |r| r.table.blocks.as_slice())
     }
 
-    pub(crate) fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
+    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
         self.requests
             .get(&req_id)
             .filter(|r| r.has_cached_entry)
             .map(|r| r.cached_blocks)
     }
 
-    pub(crate) fn num_cached_entries(&self) -> usize {
+    fn num_cached_entries(&self) -> usize {
         self.requests.values().filter(|r| r.has_cached_entry).count()
     }
 
-    pub(crate) fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
+    fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         if !self.enable_prefix_caching {
             return None;
         }
@@ -978,7 +1020,7 @@ impl MambaManager {
         Some(group_cached)
     }
 
-    pub(crate) fn new_step_starts(&mut self, pool: &mut BlockPool) -> PyResult<()> {
+    fn new_step_starts(&mut self, pool: &mut BlockPool) -> PyResult<()> {
         self.cached_this_step.clear();
         if !self.pending_prefill_checkpoints.is_empty() {
             let to_free: Vec<u32> =
@@ -988,7 +1030,7 @@ impl MambaManager {
         Ok(())
     }
 
-    pub(crate) fn on_prefix_cache_reset(&mut self) {
+    fn on_prefix_cache_reset(&mut self) {
         self.cached_this_step.clear();
         self.tips.clear();
         for state in self.requests.values_mut() {
@@ -997,7 +1039,7 @@ impl MambaManager {
         }
     }
 
-    pub(crate) fn take_pending_prefill_checkpoints(&mut self) -> Option<PendingCheckpointGroup> {
+    fn take_pending_prefill_checkpoints(&mut self) -> Option<PendingCheckpointGroup> {
         if self.pending_prefill_checkpoints.is_empty() {
             return None;
         }
@@ -1009,7 +1051,7 @@ impl MambaManager {
         Some((self.group_id, entries))
     }
 
-    pub(crate) fn finalize_partial_tail_offload(
+    fn finalize_partial_tail_offload(
         &mut self,
         req_id: ReqId,
         num_computed_tokens: usize,

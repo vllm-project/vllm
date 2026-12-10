@@ -174,8 +174,7 @@ impl KVCacheEngine {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn allocate_slots(
-        &mut self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         request: &Bound<'_, PyAny>,
         num_new_tokens: usize,
         num_new_computed_tokens: usize,
@@ -189,6 +188,7 @@ impl KVCacheEngine {
         has_scheduled_reqs: bool,
         skip_zeroing_group_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
         if num_new_tokens == 0 && num_external_computed_tokens == 0 && num_new_computed_tokens == 0
         {
             return Err(PyValueError::new_err(
@@ -196,22 +196,24 @@ impl KVCacheEngine {
             ));
         }
 
+        let mut engine = slf.borrow_mut();
+
         let req_id_obj = request.getattr(intern!(py, "request_id"))?;
         let request_id = req_id_obj.cast::<PyString>()?.to_str()?;
-        let mut req_id_opt = self.coordinator.req_ids.get(request_id);
+        let mut req_id_opt = engine.coordinator.req_ids.get(request_id);
         let req_num_computed_tokens: usize =
             request.getattr(intern!(py, "num_computed_tokens"))?.extract()?;
 
         let num_local_computed_tokens = req_num_computed_tokens + num_new_computed_tokens;
         let unclamped_total = num_local_computed_tokens + num_external_computed_tokens;
-        let clamped_total = unclamped_total.min(self.max_model_len);
+        let clamped_total = unclamped_total.min(engine.max_model_len);
         let num_tokens_main_model = clamped_total + num_new_tokens;
-        let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(self.max_model_len);
+        let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(engine.max_model_len);
 
-        let watermark_blocks = if self.watermark_blocks > 0 && has_scheduled_reqs {
+        let watermark_blocks = if engine.watermark_blocks > 0 && has_scheduled_reqs {
             let status: i64 = request.getattr(intern!(py, "status"))?.extract()?;
-            if status == self.watermark_statuses[0] || status == self.watermark_statuses[1] {
-                self.watermark_blocks
+            if status == engine.watermark_statuses[0] || status == engine.watermark_statuses[1] {
+                engine.watermark_blocks
             } else {
                 0
             }
@@ -219,7 +221,7 @@ impl KVCacheEngine {
             0
         };
 
-        let num_prompt_tokens = if self.coordinator.needs_prompt_metadata {
+        let num_prompt_tokens = if engine.coordinator.needs_prompt_metadata {
             Some(request.getattr(intern!(py, "num_prompt_tokens"))?.extract::<usize>()?)
         } else {
             None
@@ -235,7 +237,7 @@ impl KVCacheEngine {
             Ok(n)
         };
 
-        let prefill_end = if self.coordinator.has_mamba_prefix_cached
+        let prefill_end = if engine.coordinator.has_mamba_prefix_cached
             && (full_sequence_must_fit || num_tokens_main_model > unclamped_total + 1)
         {
             let req_num_tokens = get_req_num_tokens(&mut req_num_tokens_cache)?;
@@ -247,7 +249,7 @@ impl KVCacheEngine {
         let mut view_ref: Option<PyRef<'_, NativeBlockView>> = None;
         let mut owned_computed: Option<Vec<BlockTable>> = None;
         let has_explicit_computed = if let Some(blocks) = new_computed_blocks
-            && !blocks.is(&self.empty_kv_cache_blocks)
+            && !blocks.is(&engine.empty_kv_cache_blocks)
         {
             if let Ok(view_obj) = blocks.getattr(intern!(py, "_view"))
                 && let Ok(v) = view_obj.extract::<PyRef<'_, NativeBlockView>>()
@@ -271,32 +273,33 @@ impl KVCacheEngine {
         let mut full_shortfall: isize = 0;
         if full_sequence_must_fit {
             let full_num_tokens =
-                get_req_num_tokens(&mut req_num_tokens_cache)?.min(self.max_model_len);
-            let full_required = self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
-                req_id: req_id_opt,
-                num_tokens: full_num_tokens,
-                num_tokens_main_model: full_num_tokens,
-                num_encoder_tokens,
-                total_computed_tokens: clamped_total,
-                num_local_computed_tokens,
-                computed_groups: explicit_computed.unwrap_or(&self.coordinator.empty_groups),
-                prefill_end,
-                num_prompt_tokens,
-                apply_admission_cap: true,
-            })?;
+                get_req_num_tokens(&mut req_num_tokens_cache)?.min(engine.max_model_len);
+            let full_required =
+                engine.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
+                    req_id: req_id_opt,
+                    num_tokens: full_num_tokens,
+                    num_tokens_main_model: full_num_tokens,
+                    num_encoder_tokens,
+                    total_computed_tokens: clamped_total,
+                    num_local_computed_tokens,
+                    computed_groups: explicit_computed.unwrap_or(&engine.coordinator.empty_groups),
+                    prefill_end,
+                    num_prompt_tokens,
+                    apply_admission_cap: true,
+                })?;
             full_shortfall = (full_required + watermark_blocks) as isize
-                - self.coordinator.pool.num_free_blocks() as isize;
-            if full_shortfall > 0 && self.reclaim_callback.is_none() {
+                - engine.coordinator.pool.num_free_blocks() as isize;
+            if full_shortfall > 0 && engine.reclaim_callback.is_none() {
                 return Ok(py.None());
             }
         }
 
-        let processed_computed_tokens = if self.coordinator.has_remove_skipped {
+        let processed_computed_tokens = if engine.coordinator.has_remove_skipped {
             let num_in_flight: usize =
                 request.getattr(intern!(py, "num_in_flight_tokens"))?.extract()?;
             let processed = clamped_total.saturating_sub(num_in_flight);
             if let Some(req_id) = req_id_opt {
-                self.coordinator.remove_skipped_blocks_by_id(
+                engine.coordinator.remove_skipped_blocks_by_id(
                     req_id,
                     processed,
                     num_prompt_tokens,
@@ -307,36 +310,48 @@ impl KVCacheEngine {
             0
         };
 
-        let needed = self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
+        let needed = engine.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
             req_id: req_id_opt,
             num_tokens,
             num_tokens_main_model,
             num_encoder_tokens,
             total_computed_tokens: unclamped_total,
             num_local_computed_tokens,
-            computed_groups: explicit_computed.unwrap_or(&self.coordinator.empty_groups),
+            computed_groups: explicit_computed.unwrap_or(&engine.coordinator.empty_groups),
             prefill_end,
             num_prompt_tokens,
             apply_admission_cap: false,
         })?;
-        let available = self.coordinator.pool.num_free_blocks() as isize - reserved_blocks as isize;
+        let available =
+            engine.coordinator.pool.num_free_blocks() as isize - reserved_blocks as isize;
         let deficit = ((needed + watermark_blocks) as isize - available).max(full_shortfall);
         if deficit > 0 {
             let any_computed =
                 explicit_computed.is_some_and(|groups| groups.iter().any(|g| !g.is_empty()));
-            let reclaimed = if !any_computed
-                && let Some(cb) = self.reclaim_callback.as_ref().map(|c| c.clone_ref(py))
-            {
-                cb.bind(py)
-                    .call1((request_id, deficit, available - watermark_blocks as isize))?
-                    .is_truthy()?
-            } else {
-                false
+            let Some(cb) = (!any_computed)
+                .then(|| engine.reclaim_callback.as_ref().map(|c| c.clone_ref(py)))
+                .flatten()
+            else {
+                return Ok(py.None());
             };
+            let avail_after_watermark = available - watermark_blocks as isize;
+            // Release the mutable borrow before invoking Python so the reclaim
+            // callback can safely re-enter KVCacheEngine (e.g. free / evict).
+            drop(engine);
+            let reclaimed =
+                cb.bind(py).call1((request_id, deficit, avail_after_watermark))?.is_truthy()?;
             if !reclaimed {
                 return Ok(py.None());
             }
+            engine = slf.borrow_mut();
+            req_id_opt = engine.coordinator.req_ids.get(request_id);
         }
+
+        let KVCacheEngine {
+            coordinator,
+            outputs,
+            ..
+        } = &mut *engine;
 
         if has_explicit_computed || num_external_computed_tokens > 0 {
             let skip_zeroing: Vec<usize> = if num_external_computed_tokens > 0
@@ -346,8 +361,8 @@ impl KVCacheEngine {
             } else {
                 Vec::new()
             };
-            req_id_opt = Some(self.coordinator.allocate_new_computed_blocks(
-                &mut self.outputs,
+            req_id_opt = Some(coordinator.allocate_new_computed_blocks(
+                outputs,
                 req_id_opt,
                 request_id,
                 explicit_computed,
@@ -358,8 +373,8 @@ impl KVCacheEngine {
             )?);
         }
 
-        let (req_id, new_groups) = self.coordinator.allocate_new_blocks(
-            &mut self.outputs,
+        let (req_id, new_groups) = coordinator.allocate_new_blocks(
+            outputs,
             req_id_opt,
             request_id,
             num_tokens,
@@ -368,20 +383,20 @@ impl KVCacheEngine {
         )?;
 
         if delay_cache_blocks {
-            return self.wrap_alloc_result(py, new_groups);
+            return engine.wrap_alloc_result(py, new_groups);
         }
 
         let mut block_hashes_cache: Option<Bound<'_, PyAny>> = None;
-        if self.coordinator.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
-            let block_hashes = if self.coordinator.config.enable_caching {
+        if coordinator.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
+            let block_hashes = if coordinator.config.enable_caching {
                 let bh = request.getattr(intern!(py, "block_hashes"))?;
                 block_hashes_cache = Some(bh);
                 block_hashes_cache.as_ref()
             } else {
                 None
             };
-            self.coordinator.prepare_prefill_checkpoints(
-                &mut self.outputs,
+            coordinator.prepare_prefill_checkpoints(
+                outputs,
                 req_id,
                 request_id,
                 block_hashes,
@@ -392,8 +407,8 @@ impl KVCacheEngine {
             )?;
         }
 
-        if self.coordinator.config.enable_caching
-            && self.coordinator.needs_caching(
+        if coordinator.config.enable_caching
+            && coordinator.needs_caching(
                 req_id,
                 num_tokens_main_model,
                 processed_computed_tokens,
@@ -410,15 +425,15 @@ impl KVCacheEngine {
                         block_hashes_cache.insert(bh)
                     }
                 };
-                let shared_prefix_boundary = if self.coordinator.has_mamba_prefix_cached
-                    || self.coordinator.config.retention_interval.is_some()
+                let shared_prefix_boundary = if coordinator.has_mamba_prefix_cached
+                    || coordinator.config.retention_interval.is_some()
                 {
                     request.getattr(intern!(py, "shared_prefix_boundary"))?.extract()?
                 } else {
                     0
                 };
-                self.coordinator.cache_blocks_by_id(
-                    &mut self.outputs,
+                coordinator.cache_blocks_by_id(
+                    outputs,
                     req_id,
                     request_id,
                     block_hashes,
@@ -429,7 +444,7 @@ impl KVCacheEngine {
                 )?;
             }
         }
-        self.wrap_alloc_result(py, new_groups)
+        engine.wrap_alloc_result(py, new_groups)
     }
 
     #[pyo3(signature = (
