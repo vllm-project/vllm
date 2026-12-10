@@ -165,6 +165,25 @@ def test_mixed_allocator_page_capacity(fi_backend, head_size, layout_name):
         assert raw[page:].eq(1).all()
 
 
+@pytest.mark.parametrize("pages,heads", [(1, 2), (3, 1), (1, 1)])
+def test_staged_packed_v_words_preserve_singleton_views(pages, heads):
+    from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import _packed_v_words
+
+    raw = torch.randint(256, (2 + pages * 16384,), dtype=torch.uint8)
+    strides = (1 if pages == 1 else 16384, 1 if heads == 1 else 4096, 64, 1)
+    v = raw.as_strided((pages, heads, 64, 64), strides, 2)
+    words = _packed_v_words(v)
+    assert words is not None and words.data_ptr() == v.data_ptr()
+    assert torch.equal(words.view(torch.uint8), v)
+    # Never round away an offset or stride that changes an actual address.
+    assert _packed_v_words(raw.as_strided(v.shape, v.stride(), 1)) is None
+    for axis in (0, 1):
+        if v.size(axis) > 1:
+            used = list(strides)
+            used[axis] -= 1
+            assert _packed_v_words(raw.as_strided(v.shape, used, 2)) is None
+
+
 def test_staged_prefill_budget_falls_back_before_allocation():
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
@@ -383,6 +402,8 @@ def test_wide_staged_prefill_uses_only_safe_host_bound():
     k = torch.zeros(2, 1, 64, 128, device=dev, dtype=fp8)
     v = torch.full((2, 1, 64, 64), 0x22, device=dev, dtype=torch.uint8)
     v[1].fill_(0x44)
+    v = v.squeeze(1).unsqueeze(-1).movedim(-1, 1)
+    assert v.stride(1) == 1
     sf = torch.ones(2, 1, 64, 8, device=dev, dtype=fp8)
     table = (
         torch.arange(2, device=dev, dtype=torch.int32)[:, None]

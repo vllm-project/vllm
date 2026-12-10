@@ -13,6 +13,25 @@ _MAX_STAGING_BYTES = 64 << 20
 logger = init_logger(__name__)
 
 
+def _packed_v_words(v: torch.Tensor) -> torch.Tensor | None:
+    page, head, token, lane = v.stride()
+    if (
+        v.dtype != torch.uint8
+        or lane != 1
+        or v.storage_offset() % 2
+        or token % 2
+        or (page % 2 and v.size(0) != 1)
+        or (head % 2 and v.size(1) != 1)
+    ):
+        return None
+    if page % 2 or head % 2:
+        # dtype views check unused strides too. Only singleton axes can be odd here.
+        v = v.as_strided(
+            v.shape, (0 if page % 2 else page, 0 if head % 2 else head, token, lane)
+        )
+    return v.view(torch.uint16)
+
+
 @triton.jit
 def _unpack_v(
     V,
@@ -118,6 +137,10 @@ def maybe_staged_prefill(
             table.shape[1],
             w,
         )
+    v16 = _packed_v_words(v)
+    if v16 is None:
+        return False
+
     from flashinfer import paged_fp8_k_nvfp4_v_fmha
     from flashinfer.prefill import trtllm_batch_context_with_kv_cache
 
@@ -149,7 +172,6 @@ def maybe_staged_prefill(
     )
     expanded[0].zero_()
     maps = torch.empty((b, 2, w), device=q.device, dtype=torch.int32)
-    v16 = v.view(torch.uint16)
     _unpack_v[(b * w, h, triton.cdiv(p * d // 4, 256))](
         v16,
         sf.view(torch.uint8),
