@@ -571,16 +571,34 @@ def parse_chat_message_content_part(
 _CLAUDE_CODE_BILLING_HEADER = "x-anthropic-billing-header"
 
 
-def _strip_claude_code_billing_header(
-    parts: Iterable[ChatCompletionContentPartParam],
-) -> list[ChatCompletionContentPartParam]:
-    """Drop Claude Code's attribution header line from system text parts.
+def strip_claude_code_billing_header(
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """Drop Claude Code's attribution header line from system messages.
 
     Its `cch` value changes on every request, so a prompt that keeps it
     misses the prefix cache from the header on. Gateways that translate
     Anthropic requests to chat completions keep it; `/v1/messages` drops
-    the same block.
+    the same block. This runs on the request's messages, which some
+    renderers encode directly.
     """
+    out: list[ChatCompletionMessageParam] = []
+    for message in messages:
+        content = message.get("content")
+        if message["role"] != "system" or content is None:
+            out.append(message)
+        elif isinstance(content, str):
+            parts = _strip_billing_header_parts([content])
+            out.append({**message, "content": parts[0] if parts else []})
+        else:
+            parts = _strip_billing_header_parts(content)
+            out.append({**message, "content": parts})  # type: ignore[typeddict-item]
+    return out
+
+
+def _strip_billing_header_parts(
+    parts: Iterable[ChatCompletionContentPartParam],
+) -> list[ChatCompletionContentPartParam]:
     out: list[ChatCompletionContentPartParam] = []
     for part in parts:
         if isinstance(part, str):
@@ -641,8 +659,6 @@ def parse_chat_message_content(
         content = []
     elif isinstance(content, str):
         content = [ChatCompletionContentPartTextParam(type="text", text=content)]
-    if role == "system":
-        content = _strip_claude_code_billing_header(content)  # type: ignore[arg-type]
     result = parse_chat_message_content_parts(
         role,
         content,
