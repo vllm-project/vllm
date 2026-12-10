@@ -275,6 +275,8 @@ stride_bse = "stride_bse"
 shs = "shs"
 shw = "shw"
 opf = "opf"
+# Muse Spark fused decoder layer: AMDGPU buffer `offen`
+offen = "offen"
 certifi = "certifi"
 MoNE = "MoNE"
 mone = "mone"
