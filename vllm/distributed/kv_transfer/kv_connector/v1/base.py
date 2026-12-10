@@ -185,9 +185,9 @@ class KVConnectorWorkerMetadata(ABC):
 
 
 def connector_kv_events_enabled(vllm_config: "VllmConfig") -> bool:
-    """Whether the KV connector configured in ``vllm_config`` publishes KV cache
-    events: they are enabled in ``kv_events_config`` and the connector does not
-    set ``"enable_kv_events": false`` in its ``kv_connector_extra_config``.
+    """Whether the KV connector configured in `vllm_config` publishes KV cache
+    events: they are enabled in `kv_events_config` and the connector does not
+    set `"enable_kv_events": false` in its `kv_connector_extra_config`.
     """
     kv_events_config = vllm_config.kv_events_config
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -202,11 +202,11 @@ def connector_kv_events_enabled(vllm_config: "VllmConfig") -> bool:
 def take_connector_kv_events(
     connector: "KVConnectorBase_V1", publish: bool
 ) -> Iterable["KVCacheEvent"]:
-    """Take ``connector``'s KV cache events, discarding them unless ``publish``.
+    """Take `connector`'s KV cache events, discarding them unless `publish`.
     The connector is drained either way so that its events do not accumulate.
     """
     events = connector.take_events()
-    if publish or not events:
+    if publish:
         return events
     deque(events, maxlen=0)
     return ()

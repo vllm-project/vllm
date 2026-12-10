@@ -368,8 +368,9 @@ def test_take_events_honors_per_child_kv_events_switch(
         ),
     )
     kept, dropped = iter(["kept"]), iter(["dropped"])
-    mc._connectors[0].take_events.return_value = kept
-    mc._connectors[1].take_events.return_value = dropped
+    first, second = cast(list[MagicMock], mc._connectors)
+    first.take_events.return_value = kept
+    second.take_events.return_value = dropped
 
     assert list(mc.take_events()) == expected
     # Unpublished events are still drained from the connector.
