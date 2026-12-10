@@ -13,6 +13,7 @@ digit-token vocab id).
 
 import math
 
+import openai
 import pytest
 
 from tests.utils import RemoteOpenAIServer
@@ -116,6 +117,24 @@ def test_requests_reject_explicit_token_ids_with_beam_search():
             logprob_token_ids=[5000],
             use_beam_search=True,
         )
+
+
+@pytest.mark.asyncio
+async def test_beam_search_rejects_prompt_logprobs(server):
+    """Beam search never computes prompt logprobs, so it must not return null."""
+    beam = {"use_beam_search": True, "prompt_logprobs": 0}
+    async with server.get_async_client() as client:
+        with pytest.raises(openai.BadRequestError):
+            await client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=[{"role": "user", "content": "Hello"}],
+                max_tokens=1,
+                extra_body=beam,
+            )
+        with pytest.raises(openai.BadRequestError):
+            await client.completions.create(
+                model=MODEL_NAME, prompt="Hello", max_tokens=1, extra_body=beam
+            )
 
 
 @pytest.mark.asyncio

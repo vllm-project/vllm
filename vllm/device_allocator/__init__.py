@@ -18,7 +18,7 @@ HandleType: TypeAlias = tuple[int, int, int, list[int] | int]
 DEFERRABLE_TAGS: tuple[str, ...] = ("weights", "kv_cache")
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class AllocationData:
     handle: HandleType
     tag: str
@@ -30,17 +30,21 @@ def discardable_allocations(
     allocator_and_pools: Mapping[str, Iterable[tuple[Any, Any]]],
     tensors: Collection[int],
 ) -> set[int]:
-    """Weights allocations whose live tensors all start at these addresses."""
-    if not tensors:
-        return set()
+    """Weights rewritten on wake, and graph pool allocations holding no live tensor."""
+
+    def discardable(tag: str, block: Mapping[str, Any]) -> bool:
+        if tag == "cudagraph":
+            return block["state"] == "inactive"
+        return bool(tensors) and (
+            block["state"] == "inactive" or block["address"] in tensors
+        )
+
     return {
         allocation["address"]
-        for pool, _ in allocator_and_pools.get("weights", ())
+        for tag in ("weights", "cudagraph")
+        for pool, _ in allocator_and_pools.get(tag, ())
         for allocation in pool.snapshot()
-        if all(
-            block["state"] == "inactive" or block["address"] in tensors
-            for block in allocation["blocks"]
-        )
+        if all(discardable(tag, block) for block in allocation["blocks"])
     }
 
 

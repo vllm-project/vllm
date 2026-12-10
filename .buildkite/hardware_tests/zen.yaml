@@ -44,16 +44,9 @@ steps:
   - tests/kernels/quantization/test_zen_da8w4.py
   commands:
     - |
-      # The zen5 agent env does not provide REGISTRY/REPO, so pass the public-ECR
-      # coordinates the zen-cpu-image-build step pushed to (anonymous pull). Keep
-      # the repo mapping in sync with ci_config.yaml (main vs premerge).
-      export REGISTRY="public.ecr.aws/q9t5s3a7"
-      if [[ "$$BUILDKITE_BRANCH" == "main" ]]; then
-        export REPO="vllm-ci-postmerge-repo"
-      else
-        export REPO="vllm-ci-test-repo"
-      fi
-      bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
+      # The pipeline generator substitutes the registry and repo below; the zen5
+      # agent environment has neither.
+      REGISTRY=$REGISTRY REPO=$REPO bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
       pytest -x -v -s tests/model_executor/test_cpu_unquantized_gemm_dispatch.py"
 
 - label: Zen-CPU-Platform-Detection Tests
@@ -79,6 +72,7 @@ steps:
   - requirements/build/cpu.txt
   - requirements/test/cpu.txt
   - cmake/cpu_extension.cmake
+  - vllm/_cpu_ops.py
   - vllm/model_executor/layers/utils.py
   - vllm/model_executor/kernels/linear/zentorch_utils.py
   - vllm/model_executor/kernels/linear/scaled_mm/zentorch.py
@@ -97,14 +91,7 @@ steps:
   - tests/kernels/quantization/test_zen_da8w4.py
   commands:
     - |
-      # The zen5 agent env does not provide REGISTRY/REPO, so pass the public-ECR
-      # coordinates the zen-cpu-image-build step pushed to (anonymous pull). Keep
-      # the repo mapping in sync with ci_config.yaml (main vs premerge).
-      export REGISTRY="public.ecr.aws/q9t5s3a7"
-      if [[ "$$BUILDKITE_BRANCH" == "main" ]]; then
-        export REPO="vllm-ci-postmerge-repo"
-      else
-        export REPO="vllm-ci-test-repo"
-      fi
-      bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
+      # The pipeline generator substitutes the registry and repo below; the zen5
+      # agent environment has neither.
+      REGISTRY=$REGISTRY REPO=$REPO bash .buildkite/scripts/hardware_ci/run-zen-cpu-test.sh 20m "
       pytest -x -v -s tests/test_zen_cpu_platform_detection.py"

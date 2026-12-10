@@ -20,14 +20,17 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
     selective_state_update,
 )
+from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheLayout,
     MambaSpec,
 )
@@ -44,6 +47,14 @@ try:
     HAS_FLASHINFER = True
 except ImportError:
     HAS_FLASHINFER = False
+
+DEVICE = current_platform.device_type
+# The ring trackers' state in a ReplaySSM page: (conv, ssm, x, B, dt, trackers).
+TRACKERS_IDX = 5
+requires_gpu = pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="requires CUDA or XPU",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -69,22 +80,28 @@ def _kv_cache_config_with_ssu(
     return KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["l0"], kv_cache_spec=spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"l0": MambaManager.layer_config(spec)})
+        ],
     )
 
 
-def _cuda_ints(values):
-    return torch.tensor(values, dtype=torch.int32, device="cuda")
+def _device_ints(values):
+    return torch.tensor(values, dtype=torch.int32, device=DEVICE)
 
 
-def _replayssm_mixer(kv_cache, ring_start, committed, A):
+def _replayssm_mixer(kv_cache, A, ring_start=None, committed=None):
+    # The trackers page state holds each slot's (ring_start, num_committed).
+    if ring_start is not None:
+        kv_cache[TRACKERS_IDX][:, 0].copy_(ring_start)
+        kv_cache[TRACKERS_IDX][:, 1].copy_(committed)
     return SimpleNamespace(
         kv_cache=kv_cache,
-        _replayssm_ring_start=ring_start,
-        _replayssm_prev_num_accepted=committed,
+        prefix="mixer",
         replayssm_buffer_len=16,
         A=A,
         mamba_config=MambaConfig(backend=MambaBackendEnum.FLASHINFER),
+        use_flashinfer_replayssm=True,
     )
 
 
@@ -122,21 +139,22 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
             (heads, dim),
             (heads, dim, dstate),
             (heads, ring_len, dim),
-            (heads, ring_len),
             (1, ring_len, dstate),
+            (heads, ring_len),
+            (2,),
         ),
         dtypes=(
             torch.bfloat16,
             ssm_dtype,
             torch.bfloat16,
-            torch.float32,
             torch.bfloat16,
+            torch.float32,
+            torch.int32,
         ),
-        mamba_cache_mode="align",
-        state_alignment=16,
         block_stride_alignment=16,
     )
-    spec = replace(spec, page_size_padded=spec.page_size_bytes + 128)
+    # Hybrid models pad the Mamba page to the attention page, a multiple of 16.
+    spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     vllm_config = SimpleNamespace(
         cache_config=CacheConfig(),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -149,8 +167,16 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
     ]
     config = get_kv_cache_config_from_groups(
         vllm_config,
-        [KVCacheGroupSpec(names, spec) for names in layer_names],
-        slots * (2 * spec.page_size_bytes + 24),
+        [
+            KVCacheGroup.from_layers(
+                {
+                    name: MambaManager.layer_config(spec, enable_prefix_caching=True)
+                    for name in names
+                }
+            )
+            for names in layer_names
+        ],
+        num_blocks=slots,
     )
     pages = allocate_kv_cache(config, torch.device("cuda"), layout)
     caches = {}
@@ -158,14 +184,13 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
         layer = SimpleNamespace(
             get_state_shape=lambda: spec.shapes,
             get_state_dtype=lambda: spec.dtypes,
-            state_alignment=16,
         )
         MambaBase.bind_kv_cache(layer, page)
         caches[name] = layer.kv_cache
-    rings = {name: states[2:] for name, states in caches.items()}
+    rings = {name: states[2:TRACKERS_IDX] for name, states in caches.items()}
     for name, states in caches.items():
         states[1].normal_(std=0.1)
-        x, dt, B = rings[name]
+        x, B, dt = rings[name]
         x.normal_()
         dt.fill_(0.01)
         B.normal_()
@@ -184,7 +209,7 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
     ring_before = {
         name: [tensor.clone() for tensor in tensors] for name, tensors in rings.items()
     }
-    A = -torch.ones(heads, device="cuda")
+    A = -torch.ones(heads, device=DEVICE)
     null = NULL_BLOCK_ID
     block_tables = [
         [[null, 3], [null, 5], [4, 4], [null, null], [null, null]],
@@ -200,27 +225,42 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
         }
         for offset in (0, 6, 12)
     ]
+    # Groups alias pages but own disjoint slots (the null slot agrees), so each
+    # group's history goes into every one of its layers' in-page trackers.
+    for states in caches.values():
+        states[TRACKERS_IDX].zero_()
     grouped = []
     for names, table, history in zip(layer_names, block_tables, histories, strict=True):
-        starts, committed = [0] * slots, [0] * slots
-        for slot, (start, count) in history.items():
-            starts[slot], committed[slot] = start, count
-        starts, committed = _cuda_ints(starts), _cuda_ints(committed)
-        mixers = [
-            _replayssm_mixer(caches[name], starts, committed, A) for name in names
-        ]
-        grouped.append((mixers, spec, _cuda_ints(table)))
-    context = ReplaySSMModelContext.create(grouped, max_num_reqs=6)
+        mixers = [_replayssm_mixer(caches[name], A) for name in names]
+        for mixer in mixers:
+            trackers = mixer.kv_cache[TRACKERS_IDX]
+            for slot, (start, count) in history.items():
+                trackers[slot] = torch.tensor([start, count])
+        grouped.append((mixers, spec, _device_ints(table)))
+    context = ReplaySSMModelContext.create(
+        grouped, max_num_reqs=6, materialize_prefixes=True
+    )
     # Row 0 crosses token 16, but only later groups have a destination.
     # Row 1 rejects all drafts and stops at 15.
     # Row 2 uses in-place replay; row 3 has null slots in every group.
     # Row 4 is a padded request, and row 5 is unused buffer capacity.
-    mapping = _cuda_ints([2, 0, 1, 3, -1])
+    mapping = _device_ints([2, 0, 1, 3, -1])
+    src_cols, dst_cols = [0, 1, 1, 1], [1, 0, 0, 0]
+    # The align pre-copy runs first: it copies a continuing source page,
+    # trackers included, to its new slot in every layer.
+    for (mixers, _, _), table in zip(grouped, block_tables, strict=True):
+        for batch_idx, req_idx in enumerate([2, 0, 1, 3]):
+            src = table[batch_idx][src_cols[req_idx]]
+            dst = table[batch_idx][dst_cols[req_idx]]
+            if null not in (src, dst) and src != dst:
+                for mixer in mixers:
+                    trackers = mixer.kv_cache[TRACKERS_IDX]
+                    trackers[dst] = trackers[src]
     # Groups use different slots but preserve equal logical replay histories.
     context.reset_new_slots(
         idx_mapping=mapping,
-        src_cols=_cuda_ints([0, 1, 1, 1]),
-        dst_cols=_cuda_ints([1, 0, 0, 0]),
+        src_cols=_device_ints([0, 1, 1, 1]),
+        dst_cols=_device_ints([1, 0, 0, 0]),
         num_reqs=5,
     )
     reset_histories = [
@@ -228,26 +268,28 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
         {**histories[1], 8: histories[1][9], 11: (0, 0)},
         {**histories[2], 14: histories[2][15], 17: (0, 0)},
     ]
-    for (mixers, _, _), expected in zip(grouped, reset_histories, strict=True):
-        assert mixers[0]._replayssm_ring_start.tolist() == [
-            expected.get(slot, (0, 0))[0] for slot in range(slots)
-        ]
-        assert mixers[0]._replayssm_prev_num_accepted.tolist() == [
-            expected.get(slot, (0, 0))[1] for slot in range(slots)
-        ]
+    for (mixers, _, _), table, expected in zip(
+        grouped, block_tables, reset_histories, strict=True
+    ):
+        group_slots = {slot for row in table for slot in row} | set(expected)
+        for mixer in mixers:
+            for slot in group_slots:
+                assert mixer.kv_cache[TRACKERS_IDX][slot].tolist() == list(
+                    expected.get(slot, (0, 0))
+                ), (slot, mixer)
     metadata = dict(
         idx_mapping=mapping,
-        query_metadata=_cuda_ints([0, 4, 8, 12, 16, 20])
+        query_metadata=_device_ints([0, 4, 8, 12, 16, 20])
         if post_step
-        else _cuda_ints([4] * 5),
+        else _device_ints([4] * 5),
         query_metadata_is_cumulative=post_step,
-        num_computed_tokens=_cuda_ints([15, 17, 17, 17])
+        num_computed_tokens=_device_ints([15, 17, 17, 17])
         if post_step
-        else _cuda_ints([14] * 4),
+        else _device_ints([14] * 4),
         num_computed_is_post_step=post_step,
-        num_accepted_tokens=_cuda_ints([1, 3, 3, 3]),
-        is_prefilling=torch.zeros(5, dtype=torch.bool, device="cuda"),
-        live_cols=_cuda_ints([1] * 4),
+        num_accepted_tokens=_device_ints([1, 3, 3, 3]),
+        is_prefilling=torch.zeros(5, dtype=torch.bool, device=DEVICE),
+        live_cols=_device_ints([1] * 4),
         num_reqs=5,
     )
     context.postprocess(**metadata)
@@ -265,8 +307,8 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
     for names, (mixers, _, _), table in zip(
         layer_names, grouped, block_tables, strict=True
     ):
-        starts = mixers[0]._replayssm_ring_start
-        committed = mixers[0]._replayssm_prev_num_accepted
+        starts = mixers[0].kv_cache[TRACKERS_IDX][:, 0]
+        committed = mixers[0].kv_cache[TRACKERS_IDX][:, 1]
         for row, (start, flush) in plans.items():
             dst, src = table[row]
             if dst == null:
@@ -276,7 +318,7 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
                 continue
             for name in names:
                 destinations.setdefault(caches[name][1].data_ptr(), set()).add(dst)
-                x, dt, B = rings[name]
+                x, B, dt = rings[name]
                 expected = original[name][src].float().clone()
                 for offset in range(flush):
                     pos = (start + offset) % ring_len
@@ -314,29 +356,29 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
         torch.testing.assert_close(states[1], before_shrink[name], atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@requires_gpu
 @pytest.mark.parametrize("post_step", [False, True], ids=["v1", "v2"])
 def test_replayssm_skips_canonical_self_copy_but_resets_prefill_trackers(post_step):
     """Skip prefill self-copies, reset trackers, and preserve in-place MTP replay."""
     mixer = _replayssm_mixer(
         kv_cache=(
-            torch.empty(0, device="cuda"),
-            torch.empty(6, 1, 1, 1, device="cuda"),
-            torch.empty(6, 1, 20, 1, device="cuda"),
-            torch.empty(6, 1, 20, device="cuda"),
-            torch.empty(6, 1, 20, 1, device="cuda"),
+            torch.empty(0, device=DEVICE),
+            torch.empty(6, 1, 1, 4, device=DEVICE),
+            torch.empty(6, 1, 20, 1, device=DEVICE),
+            torch.empty(6, 1, 20, 1, device=DEVICE),
+            torch.empty(6, 1, 20, device=DEVICE),
+            torch.empty(6, 2, dtype=torch.int32, device=DEVICE),
         ),
-        ring_start=_cuda_ints([3] * 6),
-        committed=_cuda_ints([2] * 6),
-        A=torch.empty(1, device="cuda"),
+        A=torch.empty(1, device=DEVICE),
+        ring_start=_device_ints([3] * 6),
+        committed=_device_ints([2] * 6),
     )
     spec = MambaSpec(
         block_size=16,
         shapes=tuple(tensor.shape[1:] for tensor in mixer.kv_cache),
         dtypes=tuple(tensor.dtype for tensor in mixer.kv_cache),
-        mamba_cache_mode="align",
     )
-    table = _cuda_ints(
+    table = _device_ints(
         [
             [0, 1, 2],
             [3, 4, 5],
@@ -344,19 +386,24 @@ def test_replayssm_skips_canonical_self_copy_but_resets_prefill_trackers(post_st
             [NULL_BLOCK_ID] * 3,
         ]
     )
-    context = ReplaySSMModelContext.create([([mixer], spec, table)], max_num_reqs=4)
+    context = ReplaySSMModelContext.create(
+        [([mixer], spec, table)], max_num_reqs=4, materialize_prefixes=True
+    )
     # Reordered rows: canonical prefill in slot 2; in-place MTP replay in slot 4;
     # padded slot; padded request.
     _postprocess_replayssm_kernel[(4, 1)](
-        _cuda_ints([1, 2, 0, -1]),
-        _cuda_ints([0, 48, 52, 68, 68]) if post_step else _cuda_ints([48, 4, 16, 0]),
-        _cuda_ints([16, 48, 32]) if post_step else _cuda_ints([0, 0, 28]),
-        _cuda_ints([1, 1, 4]),
-        torch.tensor([True, False, True, True], device="cuda"),
-        _cuda_ints([0, 2, 1]),
+        _device_ints([1, 2, 0, -1]),
+        _device_ints([0, 48, 52, 68, 68])
+        if post_step
+        else _device_ints([48, 4, 16, 0]),
+        _device_ints([16, 48, 32]) if post_step else _device_ints([0, 0, 28]),
+        _device_ints([1, 1, 4]),
+        torch.tensor([True, False, True, True], device=DEVICE),
+        _device_ints([0, 2, 1]),
         context.block_table_ptrs,
-        context.ring_start_ptrs,
-        context.num_committed_ptrs,
+        context.tracker_ptrs,
+        context.tracker_slot_strides,
+        context.layer_offsets,
         context.src_slots_ptrs,
         context.dst_slots_ptrs,
         context.plan_ring_start,
@@ -386,8 +433,8 @@ def test_replayssm_skips_canonical_self_copy_but_resets_prefill_trackers(post_st
     assert context.active_request_indices.tolist() == [1, -1, -1, -1]
     assert context.src_slots[0, 1].item() == 4
     assert context.dst_slots[0, 1].item() == 4
-    assert mixer._replayssm_ring_start.tolist() == [3, 0, 0, 3, 0, 3]
-    assert mixer._replayssm_prev_num_accepted.tolist() == [2, 0, 0, 2, 0, 2]
+    assert mixer.kv_cache[TRACKERS_IDX][:, 0].tolist() == [3, 0, 0, 3, 0, 3]
+    assert mixer.kv_cache[TRACKERS_IDX][:, 1].tolist() == [2, 0, 0, 2, 0, 2]
 
 
 def test_default_backend_is_triton():
@@ -496,13 +543,13 @@ def test_flashinfer_import_error():
         FlashInferSSUBackend(MambaConfig())
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@requires_gpu
 def test_triton_basic_call():
     set_random_seed(0)
     initialize_mamba_ssu_backend(
         MambaConfig(backend=MambaBackendEnum.TRITON), _kv_cache_config_with_ssu()
     )
-    device = "cuda"
+    device = DEVICE
     batch_size = 2
     dim = 64
     dstate = 16
@@ -556,46 +603,55 @@ def test_replayssm_physical_ring_shape(
     assert shapes == (
         *base_shapes,
         (8, expected_ring_len, 4),
-        (8, expected_ring_len),
         (2, expected_ring_len, 16),
+        (8, expected_ring_len),
+        (2,),
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@requires_gpu
 @pytest.mark.parametrize("post_step", [False, True])
 def test_replayssm_postprocess_commits_staged_transition(post_step):
     """Keep group histories equal across checkpoints without touching other slots."""
-    ring_start = [_cuda_ints([11, 3, 7, 13]), _cuda_ints([11, 7, 3, 13])]
-    committed = [_cuda_ints([9, 2, 9, 17]), _cuda_ints([9, 9, 2, 17])]
-    cache = (
-        torch.empty(4, 1, device="cuda"),
-        torch.empty(4, 1, 1, 1, device="cuda"),
-        torch.empty(4, 1, 20, 1, device="cuda"),
-        torch.empty(4, 1, 20, device="cuda"),
-        torch.empty(4, 1, 20, 1, device="cuda"),
-    )
+    ring_start = [_device_ints([11, 3, 7, 13]), _device_ints([11, 7, 3, 13])]
+    committed = [_device_ints([9, 2, 9, 17]), _device_ints([9, 9, 2, 17])]
+    # One page set per group: each holds its group's in-page trackers.
+    caches = [
+        (
+            torch.empty(4, 1, device=DEVICE),
+            torch.empty(4, 1, 1, 4, device=DEVICE),
+            torch.empty(4, 1, 20, 1, device=DEVICE),
+            torch.empty(4, 1, 20, 1, device=DEVICE),
+            torch.empty(4, 1, 20, device=DEVICE),
+            torch.empty(4, 2, dtype=torch.int32, device=DEVICE),
+        )
+        for _ in range(2)
+    ]
     spec = MambaSpec(
         block_size=256,
-        shapes=tuple(tensor.shape[1:] for tensor in cache),
-        dtypes=tuple(tensor.dtype for tensor in cache),
-        mamba_cache_mode="none",
+        shapes=tuple(tensor.shape[1:] for tensor in caches[0]),
+        dtypes=tuple(tensor.dtype for tensor in caches[0]),
     )
     # Neighboring request rows provide valid canary IDs, making erroneous
     # column reads deterministically corrupt another slot rather than crash.
     block_tables = [
-        torch.full((256, 1), 3, dtype=torch.int32, device="cuda") for _ in range(2)
+        torch.full((256, 1), 3, dtype=torch.int32, device=DEVICE) for _ in range(2)
     ]
     grouped = []
     for group_idx, table in enumerate(block_tables):
         table[0, 0] = group_idx + 1
         mixer = _replayssm_mixer(
-            cache,
+            caches[group_idx],
+            torch.empty(1, device=DEVICE),
             ring_start[group_idx],
             committed[group_idx],
-            torch.empty(1, device="cuda"),
         )
         grouped.append(([mixer], spec, table))
-    context = ReplaySSMModelContext.create(grouped, max_num_reqs=1)
+    context = ReplaySSMModelContext.create(
+        grouped, max_num_reqs=1, materialize_prefixes=False
+    )
+    ring_start = [cache[5][:, 0] for cache in caches]
+    committed = [cache[5][:, 1] for cache in caches]
     computed = 50_000
     history_tokens = checkpoint_tokens = 0
     # Reset a later prefill chunk, then reject, partially accept, and fully accept.
@@ -608,15 +664,17 @@ def test_replayssm_postprocess_commits_staged_transition(post_step):
             history_tokens += accepted
         computed_after = computed + (query_len if prefilling else accepted)
         context.postprocess(
-            idx_mapping=_cuda_ints([0]) if post_step else None,
-            query_metadata=_cuda_ints([0, query_len])
+            idx_mapping=_device_ints([0]) if post_step else None,
+            query_metadata=_device_ints([0, query_len])
             if post_step
-            else _cuda_ints([query_len]),
+            else _device_ints([query_len]),
             query_metadata_is_cumulative=post_step,
-            num_computed_tokens=_cuda_ints([computed_after if post_step else computed]),
+            num_computed_tokens=_device_ints(
+                [computed_after if post_step else computed]
+            ),
             num_computed_is_post_step=post_step,
-            num_accepted_tokens=_cuda_ints([accepted]),
-            is_prefilling=torch.tensor([prefilling], device="cuda"),
+            num_accepted_tokens=_device_ints([accepted]),
+            is_prefilling=torch.tensor([prefilling], device=DEVICE),
             live_cols=None,
             num_reqs=1,
         )
@@ -667,24 +725,27 @@ def test_replayssm_mixer_selects_mtp_layout(
     mixer.ssm_state_size = 8
     mixer.num_spec = 3
     mixer.use_replayssm = True
-    mixer.use_flashinfer_replayssm = True
+    mixer.use_flashinfer_replayssm = mixer.use_replayssm_trackers = True
     mixer.replayssm_buffer_len = 16
     mixer.mamba_config = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
-    mixer.cache_config = SimpleNamespace(mamba_block_size=16, mamba_cache_mode="none")
+    mixer.cache_config = SimpleNamespace(
+        mamba_block_size=16, enable_prefix_caching=False
+    )
     mixer.conv_weights = torch.empty(0)
     mixer.conv1d = SimpleNamespace(bias=None)
     mixer.activation = "silu"
     mixer.A = torch.empty(2)
     mixer.dt_bias = torch.empty(2)
     mixer.D = torch.empty(2)
-    mixer._replayssm_ring_start = torch.zeros(3, dtype=torch.int32)
-    mixer._replayssm_prev_num_accepted = torch.zeros(3, dtype=torch.int32)
+    mixer._replayssm_rand_seed = None
+    mixer._replayssm_rand_seeds = None
     mixer.kv_cache = (
         torch.empty(3, 1),
         torch.empty(3, 2, 4, 8),
         torch.empty(3, 2, 20, 4),
-        torch.empty(3, 2, 20),
         torch.empty(3, 1, 20, 8),
+        torch.empty(3, 2, 20),
+        torch.zeros(3, 2, dtype=torch.int32),
     )
 
     num_decode_tokens = query_start_loc[-1]
@@ -754,4 +815,4 @@ def test_replayssm_ring_shape_extends_groups_for_head_shards():
         backend=MambaBackendEnum.TRITON,
     )
 
-    assert shapes == (*base_shapes, (2, 16, 64), (2, 16), (1, 16, 128))
+    assert shapes == (*base_shapes, (2, 16, 64), (1, 16, 128), (2, 16), (2,))
