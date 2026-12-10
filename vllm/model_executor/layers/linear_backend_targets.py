@@ -32,9 +32,9 @@ _model_packed_modules: ContextVar[Mapping[str, list[str]] | None] = ContextVar(
 
 @contextmanager
 def model_packed_modules_scope(model_class: type) -> Generator[None]:
-    """Match fused layers built in this scope by the shards `model_class`
-    declares. A draft model's own quant config has no packed modules mapping,
-    and an unquantized model has no quant config."""
+    """Let quantized fused layers built in this scope match by the shards
+    `model_class` declares when their quant config has no packed modules
+    mapping, as a draft model's own quant config does not."""
     token = _model_packed_modules.set(
         getattr(model_class, "packed_modules_mapping", None)
     )
@@ -65,6 +65,17 @@ def matching_name(prefix: str) -> str:
     return f"{DRAFT_MODEL_PREFIX}.{prefix}"
 
 
+def _shard_mapping(
+    packed_modules_mapping: Mapping[str, list[str]] | None,
+) -> Mapping[str, list[str]]:
+    """The shards of fused layers. An unquantized layer (None) matches by its
+    own name only. A quant config without a mapping (a drafter's own) falls
+    back to the mapping of the model class being built."""
+    if packed_modules_mapping is None:
+        return MappingProxyType({})
+    return packed_modules_mapping or _model_packed_modules.get() or MappingProxyType({})
+
+
 def resolve_layer_linear_backend(
     prefix: str,
     packed_modules_mapping: Mapping[str, list[str]] | None = None,
@@ -73,9 +84,9 @@ def resolve_layer_linear_backend(
     if no pattern matches it.
 
     As with `quantization_config.targets`, a pattern on a fused layer's name
-    wins. Otherwise every shard (from `packed_modules_mapping`, or the model
-    class's mapping while it is built) must match exactly one pattern, and all
-    shards the same backend.
+    wins. Otherwise every shard (from `packed_modules_mapping`, the layer's
+    quant config mapping, None for an unquantized layer) must match exactly one
+    pattern, and all shards the same backend.
     """
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.quantization.utils.config_utils import (
@@ -90,7 +101,7 @@ def resolve_layer_linear_backend(
     per_shard = find_matching_patterns(
         name,
         targets,
-        packed_modules_mapping or _model_packed_modules.get() or MappingProxyType({}),
+        _shard_mapping(packed_modules_mapping),
         use_fnmatch=True,
     )
     if all(not matches for matches in per_shard):

@@ -502,6 +502,7 @@ def test_drafter_fused_layers_match_by_the_model_class_shards(use_config, monkey
         def __init__(self, *, vllm_config, prefix=""):
             super().__init__()
             self.backend = resolve_layer_linear_backend(_QKV, {})
+            self.unquantized = resolve_layer_linear_backend(_QKV, None)
 
     vllm_config = SimpleNamespace(quant_config=None)
     model_config = SimpleNamespace()
@@ -511,3 +512,5 @@ def test_drafter_fused_layers_match_by_the_model_class_shards(use_config, monkey
             vllm_config, model_class=Drafter, model_config=model_config
         )
     assert drafter.backend == "cutlass"
+    # An unquantized layer (no quant config mapping) matches by its name only.
+    assert drafter.unquantized is None

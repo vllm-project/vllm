@@ -86,11 +86,13 @@ vllm serve <model>   --linear-backend '{"*": "b12x", "draft_model.*": "auto"}'
 Draft model layers are matched under a `draft_model.` prefix, so a pattern can
 tell them apart from target layers of the same name. A drafter's quantized copy
 of the target LM head is matched as `draft_model.` plus the head's name, for
-example `draft_model.lm_head`. A layer that matches more than one pattern is an
+example `draft_model.lm_head`. A draft layer built without a name is matched
+as `draft_model.`, so only `draft_model.*` covers it. A layer that matches more than one pattern is an
 error. The patterns set `kernel_config.linear_backend_targets`.
 
-- A fused layer (such as `qkv_proj`) matches by its own name, or by its
-  shards' names when every shard matches a pattern with the same backend.
+- A fused layer (such as `qkv_proj`) matches by its own name. In a quantized
+  model it can also match by its shards' names when every shard matches a
+  pattern with the same backend. Matching only some shards is an error.
 - Patterns apply to the kernels of linear layers, quantized or not, and of LM
   heads that use a linear quantization method. An LM head left as a plain
   embedding weight (no quantization method) keeps automatic selection.
