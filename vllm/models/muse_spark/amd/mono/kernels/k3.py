@@ -518,7 +518,7 @@ def build(key: Build):
     # Any ER_NR CTAs can route; these sit past the SWA fragment's split CTAs.
     ER_CTA, ER_NR = 200, S // WAVES
     assert ER_CTA + ER_NR <= BLOCKS
-    ER_SLEEP = 64  # s_sleep between h_raw flag re-polls while the routers work
+    ER_SLEEP = 127  # s_sleep between h_raw flag re-polls while the routers work
     PF_DN = 2  # down tasks in flight
     # gate_up: the two 16-row halves of a task in separate MFMA passes
     GUSPLIT = S == 16
