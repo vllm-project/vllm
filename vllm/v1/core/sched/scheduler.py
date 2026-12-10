@@ -1199,7 +1199,9 @@ class Scheduler(SchedulerInterface):
                         # Resident KV can retain a discarded streaming token's
                         # hash. Recomputing KV must use the current token sequence.
                         request.block_hashes.clear()
-                        request.update_block_hashes()
+                    # Re-hashes the request if the KV epoch changed after it
+                    # was hashed, so it can't hit KV from other weights.
+                    request.update_block_hashes()
                     did_prefix_cache_lookup = True
                     max_cache_hit_length = (
                         self.aux_output_connector.max_cache_hit(request)

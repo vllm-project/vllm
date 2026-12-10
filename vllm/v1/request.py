@@ -243,6 +243,9 @@ class Request:
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
         self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
+        # The KV epoch `block_hashes` chain from (see `KVEpoch`). Frontend
+        # hashes chain from NONE_HASH, i.e. no epoch.
+        self.kv_epoch: str | None = None
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.

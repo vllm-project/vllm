@@ -154,6 +154,7 @@ fn stored_to_proto(stored: BlockStored) -> pb::BlockStored {
         lookahead_token_ids: (stored.lookahead_token_ids.unwrap_or_default().into_iter())
             .map(|ids| pb::TokenIds { ids })
             .collect(),
+        kv_epoch: stored.kv_epoch,
     }
 }
 

@@ -99,6 +99,11 @@ class BlockStored(KVCacheEvent):
     None when lookahead hashing is disabled.
     """
     lookahead_token_ids: list[list[int]] | None = None
+    """KV epoch the block hashes chain from, usually the weight version. The
+    first block's parent hash is `hash((NONE_HASH, "kv_epoch", kv_epoch))`
+    rather than NONE_HASH. None means no epoch was set.
+    """
+    kv_epoch: str | None = None
 
     def __hash__(self) -> int:
         return hash(
@@ -119,6 +124,7 @@ class BlockStored(KVCacheEvent):
                 tuple(map(tuple, self.lookahead_token_ids))
                 if self.lookahead_token_ids is not None
                 else None,
+                self.kv_epoch,
             )
         )
 
