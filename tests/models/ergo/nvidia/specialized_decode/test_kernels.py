@@ -235,7 +235,7 @@ def _write_kv(kv, bt, kv_seq):
     kv[bt[0, pos // page].long(), 0, pos % page] = kv_seq
 
 
-def _run_global(q, kv, bt, kv_seq, seq_len, ncl=15, v_scale=0.25):
+def _run_global(q, kv, bt, kv_seq, seq_len, num_clusters=15, v_scale=0.25):
     """Launch the kernel twice; check against FP32 and that the rerun (after
     the workspace counters reset themselves) is bitwise equal. Returns the FP32
     reference."""
@@ -245,7 +245,9 @@ def _run_global(q, kv, bt, kv_seq, seq_len, ncl=15, v_scale=0.25):
     seq_lens = torch.tensor([seq_len], dtype=torch.int32, device=q.device)
     outs = [torch.full_like(q, float("nan")) for _ in range(2)]
     for out in outs:
-        ga.ergo_global_attn(q, kv, bt, seq_lens, out, scale, k_scale, v_scale, ncl)
+        ga.ergo_global_attn(
+            q, kv, bt, seq_lens, out, scale, k_scale, v_scale, num_clusters
+        )
     ref = _global_ref(q, kv_seq, seq_len, scale, k_scale, v_scale)
     _check_global(outs[0], ref, seq_len)
     assert torch.equal(outs[0], outs[1])
@@ -291,7 +293,7 @@ def test_global_attention_uncached_block_table():
     # 129 tiles per CTA on one cluster: past the SMEM block-table cache.
     q, kv, bt, kv_seq = _global_case(9, 131073, 0)
     _write_kv(kv, bt, kv_seq)
-    _run_global(q, kv, bt, kv_seq, 131073, ncl=1)
+    _run_global(q, kv, bt, kv_seq, 131073, num_clusters=1)
 
 
 def test_global_attention_rescale():
@@ -302,7 +304,7 @@ def test_global_attention_rescale():
     # Score of key 200 ~ 0.5 * 4 * sum|q| / sqrt(128) ~ 18, others ~ N(0, 0.7).
     kv_seq[200, :128] = 4.0
     _write_kv(kv, bt, kv_seq)
-    _run_global(q.abs(), kv, bt, kv_seq, 2048, ncl=1)
+    _run_global(q.abs(), kv, bt, kv_seq, 2048, num_clusters=1)
 
 
 def test_global_attention_graph():
