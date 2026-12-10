@@ -40,7 +40,8 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_managed_engine::ManagedEngineConfig;
 use vllm_managed_engine::cli::{
-    ManagedEngineArgs, parse_human_readable_int, repartition_managed_engine_args,
+    ManagedEngineArgs, normalize_python_long_flag_name, parse_human_readable_int,
+    repartition_managed_engine_args,
 };
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
@@ -559,6 +560,37 @@ pub struct SharedRuntimeArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub exclude_tools_when_tool_choice_none: bool,
+
+    /// Whether to honor `kv_transfer_params.prompt_token_ids` without a KV
+    /// transfer connector. Disabled by default, so aggregated servers render
+    /// `messages` instead. Only enable this for callers trusted to supply ids
+    /// matching the model tokenizer and rendered prompt.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    #[serde(default)]
+    pub enable_prompt_token_ids: bool,
+
+    /// Whether `--kv-transfer-config` names a connector other than a local
+    /// offload one, which implies a prefill stage that forwards prompt ids.
+    /// Read from the Python bootstrap's config, or in managed-engine mode from
+    /// the arguments forwarded to Python.
+    #[arg(skip)]
+    #[serde(
+        default,
+        rename = "kv_transfer_config",
+        deserialize_with = "deserialize_prompt_id_reuse_connector"
+    )]
+    pub has_prompt_id_reuse_connector: bool,
+
+    /// Whether `--kv-offloading-size` is set, which makes the engine replace
+    /// any `--kv-transfer-config` connector with an offload-only one. Read
+    /// like [`Self::has_prompt_id_reuse_connector`].
+    #[arg(skip)]
+    #[serde(
+        default,
+        rename = "kv_offloading_size",
+        deserialize_with = "deserialize_is_set"
+    )]
+    pub has_kv_offloading_size: bool,
 
     /// The maximum number of input items allowed per prompt for each
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
@@ -1297,6 +1329,8 @@ impl SharedRuntimeArgs {
                 // Like Python, a name that is no logging level logs no bodies.
                 Some(name) => name.parse().ok(),
             },
+            trust_forwarded_prompt_token_ids: self.enable_prompt_token_ids
+                || (self.has_prompt_id_reuse_connector && !self.has_kv_offloading_size),
         }
     }
 
@@ -1514,6 +1548,97 @@ fn from_json_str<T: DeserializeOwned>(value: &str) -> Result<T, String> {
     Ok(value)
 }
 
+/// KV connectors that only offload the local cache, so they don't imply a
+/// prefill stage that rendered the prompt. Matches Python's
+/// `_OFFLOAD_ONLY_CONNECTORS`.
+const OFFLOAD_ONLY_KV_CONNECTORS: [&str; 4] = [
+    "HiSparseConnector",
+    "LMCacheMPConnector",
+    "OffloadingConnector",
+    "SimpleCPUOffloadConnector",
+];
+
+/// Whether a KV transfer config may reuse forwarded prompt ids, like Python's
+/// `_has_prompt_token_id_reuse_connector`: any connector but an offload-only
+/// one, or a `MultiConnector` with at least one such child.
+fn reuses_prompt_token_ids(kv_transfer_config: &Value) -> bool {
+    match kv_transfer_config["kv_connector"].as_str() {
+        Some("MultiConnector") => kv_transfer_config["kv_connector_extra_config"]["connectors"]
+            .as_array()
+            .is_some_and(|connectors| {
+                connectors
+                    .iter()
+                    .filter_map(|child| child["kv_connector"].as_str())
+                    .any(|name| !OFFLOAD_ONLY_KV_CONNECTORS.contains(&name))
+            }),
+        Some(name) => !OFFLOAD_ONLY_KV_CONNECTORS.contains(&name),
+        None => false,
+    }
+}
+
+fn deserialize_prompt_id_reuse_connector<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .is_some_and(|config| reuses_prompt_token_ids(&config)))
+}
+
+fn deserialize_is_set<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(!Option::<Value>::deserialize(deserializer)?.is_none_or(|value| value.is_null()))
+}
+
+/// Whether forwarded Python arguments set `flag`.
+fn forwards_python_arg(python_args: &[String], flag: &str) -> bool {
+    python_args.iter().any(|arg| {
+        arg.strip_prefix(flag)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
+/// The `--kv-transfer-config` that forwarded Python arguments set, if any.
+///
+/// Like Python's `FlexibleArgumentParser`, dotted fields such as
+/// `--kv-transfer-config.kv_connector X` merge into one object that replaces
+/// any whole-JSON value, and values that are not JSON are strings.
+fn forwarded_kv_transfer_config(python_args: &[String]) -> Option<Value> {
+    let mut whole = None;
+    let mut dotted = Value::Null;
+    let mut args = python_args.iter();
+    while let Some(arg) = args.next() {
+        let Some(rest) = arg.strip_prefix("--kv-transfer-config") else {
+            continue;
+        };
+        let (path, value) = match rest.split_once('=') {
+            Some((path, value)) => (path, Some(value)),
+            None => (rest, None),
+        };
+        if !path.is_empty() && !path.starts_with('.') {
+            continue;
+        }
+        let Some(value) = value.or_else(|| args.next().map(String::as_str)) else {
+            break;
+        };
+        let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value));
+        match path.strip_prefix('.') {
+            None => whole = Some(value),
+            Some(path) => {
+                let field = path.split('.').fold(&mut dotted, |object, key| {
+                    if !object.is_object() {
+                        *object = Value::Object(Default::default());
+                    }
+                    &mut object[key]
+                });
+                *field = value;
+            }
+        }
+    }
+    if dotted.is_null() {
+        whole
+    } else {
+        Some(dotted)
+    }
+}
+
 fn parse_json<T: DeserializeOwned>(value: &str) -> Result<T, String> {
     from_json_str(value).map_err(|e| format!("invalid JSON object: {e}"))
 }
@@ -1729,7 +1854,18 @@ impl ServeArgs {
             port,
         });
 
-        self.runtime.server_config(listener_mode, grpc_listener_mode)
+        let mut runtime = self.runtime.clone();
+        // Arguments after an explicit `--` reach here unnormalized.
+        let python_args: Vec<_> = self
+            .managed_engine
+            .python_args
+            .iter()
+            .map(|arg| normalize_python_long_flag_name(arg).unwrap_or_else(|| arg.clone()))
+            .collect();
+        runtime.has_prompt_id_reuse_connector = forwarded_kv_transfer_config(&python_args)
+            .is_some_and(|config| reuses_prompt_token_ids(&config));
+        runtime.has_kv_offloading_size = forwards_python_arg(&python_args, "--kv-offloading-size");
+        runtime.server_config(listener_mode, grpc_listener_mode)
     }
 
     /// The context limit for `--remote-generation-url`. Without an engine to

@@ -23,6 +23,9 @@ use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_requ
 use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
+use crate::routes::forwarded_prompt_token_ids::{
+    reuse_forwarded_prompt_token_ids, take_forwarded_prompt_token_ids,
+};
 use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
@@ -203,7 +206,7 @@ pub(crate) struct LoweredChatRender {
 
 pub(crate) async fn lower_chat_render_request<S: RenderContext>(
     state: &S,
-    body: ChatCompletionRequest,
+    mut body: ChatCompletionRequest,
     headers: &HeaderMap,
 ) -> Result<LoweredChatRender, ApiError> {
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
@@ -213,7 +216,16 @@ pub(crate) async fn lower_chat_render_request<S: RenderContext>(
     let request_context =
         resolve_request_context(headers, "chatcmpl-", body.request_id.as_deref())?;
 
-    let chat_request = lower_chat_request(body, &lora_resolution, request_context)?;
+    let forwarded_prompt_token_ids =
+        take_forwarded_prompt_token_ids(body.kv_transfer_params.as_mut());
+    let echo = body.echo;
+    let mut chat_request = lower_chat_request(body, &lora_resolution, request_context)?;
+    reuse_forwarded_prompt_token_ids(
+        &mut chat_request,
+        forwarded_prompt_token_ids,
+        echo,
+        state.trust_forwarded_prompt_token_ids(),
+    )?;
     validate_max_output_tokens(
         "max_completion_tokens",
         chat_request.sampling_params.max_tokens,
@@ -294,14 +306,22 @@ pub(crate) async fn render_messages<S: RenderContext>(
     body: Result<Json<MessagesRenderRequest>, JsonRejection>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
     let Json(MessagesRenderRequest {
-        request,
+        mut request,
         mm_payload,
         return_mm_kwargs,
     }) = body?;
     let model = request.model().to_string();
     let lora_resolution = state.resolve_model(Some(&model)).await;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
-    let chat_request = prepare_messages_request(request, &lora_resolution, request_context)?;
+    let forwarded_prompt_token_ids =
+        take_forwarded_prompt_token_ids(request.kv_transfer_params.as_mut());
+    let mut chat_request = prepare_messages_request(request, &lora_resolution, request_context)?;
+    reuse_forwarded_prompt_token_ids(
+        &mut chat_request,
+        forwarded_prompt_token_ids,
+        false,
+        state.trust_forwarded_prompt_token_ids(),
+    )?;
     validate_max_output_tokens(
         "max_tokens",
         chat_request.sampling_params.max_tokens,

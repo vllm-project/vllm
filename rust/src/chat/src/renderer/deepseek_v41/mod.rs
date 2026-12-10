@@ -44,15 +44,19 @@ impl DeepSeekV41ChatRenderer {
             Self::new(ctx.default_chat_template_kwargs).with_tokenizer(ctx.tokenizer)?,
         ))
     }
+
+    fn reasoning(&self, request: &ChatRequest) -> Result<ReasoningControl> {
+        deepseek::resolve_reasoning(
+            ReasoningControl::resolve(request, &self.default_template_kwargs)?,
+            DsDialect::V41,
+        )
+    }
 }
 
 impl ChatRenderer for DeepSeekV41ChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
         request.validate()?;
-        let reasoning = deepseek::resolve_reasoning(
-            ReasoningControl::resolve(request, &self.default_template_kwargs)?,
-            DsDialect::V41,
-        )?;
+        let reasoning = self.reasoning(request)?;
         let (prompt, media_order) = deepseek::render_request_with_media_order(
             request,
             DsDialect::V41,
@@ -69,6 +73,10 @@ impl ChatRenderer for DeepSeekV41ChatRenderer {
 
     fn render_completion_suffix(&self, prompt: &str, suffix: &str) -> Option<String> {
         Some(deepseek::render_completion_suffix(prompt, suffix))
+    }
+
+    fn template_kwargs(&self, request: &ChatRequest) -> Result<HashMap<String, Value>> {
+        Ok(self.reasoning(request)?.template_kwargs(request))
     }
 }
 

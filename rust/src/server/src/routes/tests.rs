@@ -472,6 +472,7 @@ struct FakeChatBackend {
     parsers: ResolvedParsers,
     /// A tokenizer replacing [`fake_chat_tokenizer`].
     tokenizer: Option<Arc<TestTokenizer>>,
+    model_vocab_size: usize,
 }
 
 /// Synthetic BOS id used when `add_special_tokens` is true in tests.
@@ -545,6 +546,13 @@ impl FakeChatBackend {
         }
     }
 
+    fn with_model_vocab_size(self, model_vocab_size: usize) -> Self {
+        Self {
+            model_vocab_size,
+            ..self
+        }
+    }
+
     fn without_tokenizer() -> Self {
         Self {
             skip_tokenizer_init: true,
@@ -570,6 +578,7 @@ impl FakeChatBackend {
             chat_renderer: None,
             parsers,
             tokenizer: None,
+            model_vocab_size: usize::MAX,
         }
     }
 
@@ -626,6 +635,10 @@ impl TextBackend for FakeChatBackend {
         !self.skip_tokenizer_init
     }
 
+    fn model_vocab_size(&self) -> usize {
+        self.model_vocab_size
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -662,6 +675,13 @@ impl ChatBackend for FakeChatBackend {
 }
 
 impl ChatRenderer for FakeChatBackend {
+    fn template_kwargs(
+        &self,
+        request: &ChatRequest,
+    ) -> vllm_chat::Result<std::collections::HashMap<String, serde_json::Value>> {
+        Ok(request.chat_options.template_kwargs.clone())
+    }
+
     fn render(&self, request: &ChatRequest) -> vllm_chat::Result<vllm_chat::RenderedPrompt> {
         let placeholder = self
             .multimodal_model_info
@@ -2117,6 +2137,69 @@ fn add_lora_script(
     }
 }
 
+/// The render routes take forwarded prompt ids like the generation routes: a
+/// trusted server returns them as the token ids, and the returned
+/// `kv_transfer_params` never carries them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn scale_out_render_routes_take_forwarded_prompt_token_ids() {
+    let kv_transfer_params = json!({
+        "prompt_token_ids": [10, 20, 30],
+        "prompt_features": {"mm_hashes": []},
+        "do_remote_prefill": true
+    });
+    let chat_body = json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "kv_transfer_params": kv_transfer_params,
+    });
+    let messages_body = json!({
+        "model": "model",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hello"}],
+        "kv_transfer_params": kv_transfer_params,
+    });
+    for trusted in [true, false] {
+        let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+            b"engine-scale-out-render-forwarded-ids",
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let state = Arc::new(
+            AppState::new(vec!["model".to_string()], chat).with_api_server_options(
+                ApiServerOptions {
+                    trust_forwarded_prompt_token_ids: trusted,
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut app = build_router_with_gates(
+            state,
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+        for (path, body) in [
+            ("/v1/chat/completions/render", &chat_body),
+            ("/v1/messages/render", &messages_body),
+        ] {
+            let (status, json) = post_json(&mut app, path, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {json}");
+            assert_eq!(
+                json["token_ids"] == json!([10, 20, 30]),
+                trusted,
+                "{path}: {json}"
+            );
+            assert_eq!(
+                json["kv_transfer_params"],
+                json!({"do_remote_prefill": true}),
+                "{path}: {json}"
+            );
+        }
+    }
+}
+
 /// With scale-out enabled, the engine-backed server renders chat, completions,
 /// Messages and Responses with its own processors, so the engine's context window
 /// bounds the output budget; with scale-out disabled the routes answer 403.
@@ -3313,6 +3396,13 @@ async fn render_chat_classifies_renderer_errors_by_fault() {
     struct FailingRenderer(MakeError);
 
     impl ChatRenderer for FailingRenderer {
+        fn template_kwargs(
+            &self,
+            request: &ChatRequest,
+        ) -> vllm_chat::Result<std::collections::HashMap<String, serde_json::Value>> {
+            Ok(request.chat_options.template_kwargs.clone())
+        }
+
         fn render(&self, _request: &ChatRequest) -> vllm_chat::Result<vllm_chat::RenderedPrompt> {
             Err((self.0)())
         }
@@ -5255,6 +5345,245 @@ async fn skip_model_name_validation_serves_unknown_model_with_base_model() {
     assert_eq!(status, StatusCode::OK, "{json}");
 
     engine_task.await.expect("mock engine task");
+}
+
+async fn test_app_with_forwarded_prompt_token_ids(
+    backend: FakeChatBackend,
+    trusted: bool,
+    check_request: impl FnOnce(&EngineCoreRequest) + Send + 'static,
+) -> (axum::Router, MockEngineTask) {
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-openai-forwarded-prompt-ids",
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        check_request,
+        Arc::new(backend),
+    )
+    .await;
+    let app = build_router(Arc::new(
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_server_options(
+            ApiServerOptions {
+                trust_forwarded_prompt_token_ids: trusted,
+                ..Default::default()
+            },
+        ),
+    ));
+    (app, engine_task)
+}
+
+fn engine_kv_transfer_params(request: &EngineCoreRequest) -> Option<&serde_json::Value> {
+    request
+        .sampling_params
+        .as_ref()
+        .and_then(|params| params.extra_args.as_ref())
+        .and_then(|extra_args| extra_args.get("kv_transfer_params"))
+}
+
+/// A trusted server submits forwarded ids instead of rendering `messages`,
+/// keeps the reasoning parser kwargs, and strips the ids and their features
+/// from the transfer params the engine sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_submit_trusted_forwarded_prompt_token_ids() {
+    let (mut app, engine_task) =
+        test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), true, |request| {
+            assert_eq!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+            assert_eq!(
+                engine_kv_transfer_params(request),
+                Some(&json!({"do_remote_prefill": true}))
+            );
+            assert_eq!(
+                request
+                    .reasoning_parser_kwargs
+                    .as_ref()
+                    .map(|kwargs| &kwargs.chat_template_kwargs["enable_thinking"]),
+                Some(&json!(false))
+            );
+        })
+        .await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+            "kv_transfer_params": {
+                "prompt_token_ids": [10, 20, 30],
+                "prompt_features": {"mm_hashes": []},
+                "do_remote_prefill": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["usage"]["prompt_tokens"], 3, "{json}");
+    engine_task.await.expect("mock engine task");
+}
+
+/// The Responses and Messages routes reuse forwarded ids like chat completions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_and_messages_submit_trusted_forwarded_prompt_token_ids() {
+    let kv_transfer_params = json!({
+        "prompt_token_ids": [10, 20, 30],
+        "prompt_features": {"mm_hashes": []},
+        "do_remote_prefill": true
+    });
+    for (path, body) in [
+        (
+            "/v1/responses",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "hello",
+                "kv_transfer_params": kv_transfer_params,
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hello"}],
+                "kv_transfer_params": kv_transfer_params,
+            }),
+        ),
+    ] {
+        let (mut app, engine_task) =
+            test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), true, |request| {
+                assert_eq!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+                assert_eq!(
+                    engine_kv_transfer_params(request),
+                    Some(&json!({"do_remote_prefill": true}))
+                );
+            })
+            .await;
+
+        let (status, json) = post_json(&mut app, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {json}");
+        assert_eq!(json["usage"]["input_tokens"], 3, "{path}: {json}");
+        engine_task.await.expect("mock engine task");
+    }
+}
+
+/// Without a KV connector or `--enable-prompt-token-ids`, forwarded ids are
+/// dropped and `messages` are rendered, as in Python.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_render_messages_when_forwarded_ids_untrusted() {
+    let (mut app, engine_task) =
+        test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), false, |request| {
+            assert_ne!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+            assert_eq!(
+                engine_kv_transfer_params(request),
+                Some(&json!({"do_remote_prefill": true}))
+            );
+        })
+        .await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}],
+            "kv_transfer_params": {
+                "prompt_token_ids": [10, 20, 30],
+                "do_remote_prefill": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_ne!(json["usage"]["prompt_tokens"], 3, "{json}");
+    engine_task.await.expect("mock engine task");
+}
+
+/// `return_prompt_text` needs the rendered prompt, so even a trusted server
+/// renders it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_render_messages_for_prompt_text_with_forwarded_ids() {
+    let (mut app, engine_task) =
+        test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), true, |request| {
+            assert_ne!(decode_prompt_token_ids(request), Some(vec![10, 20, 30]));
+            assert_eq!(engine_kv_transfer_params(request), Some(&json!({})));
+        })
+        .await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}],
+            "return_prompt_text": true,
+            "kv_transfer_params": {"prompt_token_ids": [10, 20, 30]}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["prompt_text"].is_string(), "{json}");
+    engine_task.await.expect("mock engine task");
+}
+
+/// `kv_transfer_params` is untyped, so a trusted server checks the ids'
+/// shape before submitting them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_reject_malformed_forwarded_prompt_token_ids() {
+    let (mut app, _engine_task) =
+        test_app_with_forwarded_prompt_token_ids(FakeChatBackend::new(), true, |_| {}).await;
+    for ids in [
+        json!([]),
+        json!([-1]),
+        json!([1.5]),
+        json!([1.0]),
+        json!(["1"]),
+        json!([true]),
+        json!([u64::from(u32::MAX) + 1]),
+        json!("abc"),
+        json!(5),
+    ] {
+        let (status, json) = post_json(
+            &mut app,
+            "/v1/chat/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hello"}],
+                "kv_transfer_params": {"prompt_token_ids": ids}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ids} {json}");
+        assert_eq!(
+            json["error"]["param"], "kv_transfer_params.prompt_token_ids",
+            "{ids} {json}"
+        );
+    }
+}
+
+/// Forwarded ids skip tokenization, but not the vocabulary check every token
+/// prompt gets when lowering. The message and `param` name `prompt`, where
+/// Python's `param` is `kv_transfer_params.prompt_token_ids`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_completions_reject_out_of_vocab_forwarded_prompt_token_ids() {
+    let backend = FakeChatBackend::new().with_model_vocab_size(1000);
+    let (mut app, _engine_task) =
+        test_app_with_forwarded_prompt_token_ids(backend, true, |_| {}).await;
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}],
+            "kv_transfer_params": {"prompt_token_ids": [10, 1_000_000]}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    expect_test::expect![[r#"{"message":"token_id(s) [1000000] in prompt are out of vocabulary. Vocabulary size: 1000","type":"BadRequestError","param":"prompt","code":400}"#]].assert_eq(&json["error"].to_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8079,6 +8408,13 @@ async fn non_stream_chat_rejects_invalid_media_as_bad_request() {
 struct MediaDroppingChatRenderer;
 
 impl ChatRenderer for MediaDroppingChatRenderer {
+    fn template_kwargs(
+        &self,
+        request: &ChatRequest,
+    ) -> vllm_chat::Result<std::collections::HashMap<String, serde_json::Value>> {
+        Ok(request.chat_options.template_kwargs.clone())
+    }
+
     fn render(&self, request: &ChatRequest) -> vllm_chat::Result<vllm_chat::RenderedPrompt> {
         let mut prompt = String::new();
         for message in &request.messages {

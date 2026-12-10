@@ -1662,6 +1662,10 @@ mod tests {
     struct PadRenderer;
 
     impl ChatRenderer for PadRenderer {
+        fn template_kwargs(&self, _request: &ChatRequest) -> Result<HashMap<String, Value>> {
+            Ok(HashMap::new())
+        }
+
         fn render(&self, _request: &ChatRequest) -> Result<RenderedPrompt> {
             Ok(RenderedPrompt {
                 prompt: Prompt::Text("a<|image_pad|>b".to_string()),

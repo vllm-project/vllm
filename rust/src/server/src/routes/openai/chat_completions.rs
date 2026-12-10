@@ -34,6 +34,9 @@ use crate::error::{
     ApiError, bail_invalid_request, bail_server_error, chat_request_error, engine_error,
 };
 use crate::lora::LoraModelResolution;
+use crate::routes::forwarded_prompt_token_ids::{
+    reuse_forwarded_prompt_token_ids, take_forwarded_prompt_token_ids,
+};
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
     ChatCompletionStreamChoice, ChatCompletionStreamPrompt, ChatCompletionStreamResponse,
@@ -87,7 +90,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
+    let Json(mut body) = body?;
     let stream = body.stream;
     let request_context =
         resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
@@ -96,7 +99,16 @@ pub async fn chat_completions(
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
         .await;
 
-    let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    let forwarded_prompt_token_ids =
+        take_forwarded_prompt_token_ids(body.kv_transfer_params.as_mut());
+    let echo = body.echo;
+    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    reuse_forwarded_prompt_token_ids(
+        &mut prepared.chat_request,
+        forwarded_prompt_token_ids,
+        echo,
+        state.api_server_options.trust_forwarded_prompt_token_ids,
+    )?;
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(
         "max_completion_tokens",

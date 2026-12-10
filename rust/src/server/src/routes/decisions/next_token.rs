@@ -276,6 +276,7 @@ fn chat_request(
         session_id: None,
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,
+        forwarded_prompt_token_ids: None,
     }
 }
 

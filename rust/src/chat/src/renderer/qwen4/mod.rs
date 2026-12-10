@@ -53,4 +53,11 @@ impl ChatRenderer for Qwen4ChatRenderer {
             effective_template_kwargs: controls.effective_template_kwargs,
         })
     }
+
+    fn template_kwargs(&self, request: &ChatRequest) -> Result<HashMap<String, Value>> {
+        Ok(
+            encoding::Qwen4Controls::resolve(request, &self.default_template_kwargs)?
+                .effective_template_kwargs,
+        )
+    }
 }
