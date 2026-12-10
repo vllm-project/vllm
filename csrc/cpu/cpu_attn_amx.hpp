@@ -77,6 +77,10 @@ FORCE_INLINE float softmax_exp_and_store_bf16_row(const float* src,
                                                   int32_t cols,
                                                   float logit_scale,
                                                   float new_max_val) {
+  if (new_max_val == std::numeric_limits<float>::lowest()) {
+    std::memset(dst, 0, cols * sizeof(*dst));
+    return 0.0f;
+  }
   DEFINE_FAST_EXP
   const __m512 vscale_log2e = _mm512_set1_ps(logit_scale * 1.4426950408889634f);
   const __m512 vneg_max_log2e =
