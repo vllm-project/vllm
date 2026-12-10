@@ -746,7 +746,9 @@ __global__ void __launch_bounds__(32)
 // token, the sink table the first kSinks positions of a sequence. A lost
 // entry only means the token is read from the packed cache instead.
 // ---------------------------------------------------------------------------
+typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
 constexpr int kMaxWindowHits = 128;
+constexpr int kWinRows = 32;  // window rows staged in LDS at a time
 
 // One wave per token. The per-entry lock keeps two tokens that share an
 // entry in the same launch from leaving a mixed row behind.
@@ -791,8 +793,9 @@ __global__ void __launch_bounds__(32)
 }
 
 // Attention of one query row over its selected positions that sit in the
-// exact window, written as one more split of mid_o (in the rotated V space,
-// like the packed-cache splits). grid (num_q, hkv), block 256.
+// exact window, written as gridDim.z more splits of mid_o (in the rotated V
+// space, like the packed-cache splits): block z takes every gridDim.z-th
+// chunk of kWinRows hits. grid (num_q, hkv, window splits), block 256.
 template <typename T>
 __global__ void __launch_bounds__(256) window_attn_kernel(
     const T* __restrict__ query, const int* __restrict__ positions,
@@ -805,7 +808,9 @@ __global__ void __launch_bounds__(256) window_attn_kernel(
     int num_phys_blocks, int hq, int hkv, int64_t sq0, int64_t sq1, int64_t smo,
     int64_t smh, int64_t sms) {
   __shared__ int s_entry[kMaxWindowHits];
-  __shared__ float s_score[8][kMaxWindowHits];
+  __shared__ float s_q[8][D];  // query rows, pre-scaled by sm_scale * log2(e)
+  __shared__ float s_p[8][kWinRows];
+  __shared__ uint4 s_kv[kWinRows * (2 * D * sizeof(T) / sizeof(uint4) + 1)];
   __shared__ int s_count;
   const int qi = blockIdx.x, kvh = blockIdx.y;
   const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
@@ -815,65 +820,146 @@ __global__ void __launch_bounds__(256) window_attn_kernel(
   const int req = q_to_req[qi];
   const int p = positions[qi];
   if (req >= 0 && req < num_reqs) {
-    for (int j = tid; j < topk; j += 256) {
-      const int t = indices[qi * sidx + j];
-      const int d = p - t;
-      if (t < 0 || d < 0 || (d >= kWindow && t >= kSinks)) continue;
-      const int lb = t / block_size;
-      if (lb >= max_blocks) continue;
-      const int pb = block_table[req * max_blocks + lb];
-      if (pb < 0 || pb >= num_phys_blocks) continue;
-      const int slot = pb * block_size + (t - lb * block_size);
-      int e = -1;
-      if (d < kWindow && wtags[slot & wmask] == slot)
-        e = slot & wmask;
-      else if (t < kSinks && stags[slot & smask] == slot)
-        e = (slot & smask) | (1 << 30);
-      if (e < 0) continue;
-      const int k = atomicAdd(&s_count, 1);
-      if (k < kMaxWindowHits) s_entry[k] = e;
+    // All of a thread's index loads go out before any is used.
+    constexpr int kJ = 8;
+    for (int j0 = tid; j0 < topk; j0 += 256 * kJ) {
+      int tv[kJ];
+  #pragma unroll
+      for (int u = 0; u < kJ; ++u) {
+        const int j = j0 + 256 * u;
+        tv[u] = j < topk ? indices[qi * sidx + j] : -1;
+      }
+  #pragma unroll
+      for (int u = 0; u < kJ; ++u) {
+        const int t = tv[u];
+        const int d = p - t;
+        if (t < 0 || d < 0 || (d >= kWindow && t >= kSinks)) continue;
+        const int lb = t / block_size;
+        if (lb >= max_blocks) continue;
+        const int pb = block_table[req * max_blocks + lb];
+        if (pb < 0 || pb >= num_phys_blocks) continue;
+        const int slot = pb * block_size + (t - lb * block_size);
+        int e = -1;
+        if (d < kWindow && wtags[slot & wmask] == slot)
+          e = slot & wmask;
+        else if (t < kSinks && stags[slot & smask] == slot)
+          e = (slot & smask) | (1 << 30);
+        if (e < 0) continue;
+        const int k = atomicAdd(&s_count, 1);
+        if (k < kMaxWindowHits) s_entry[k] = e;
+      }
     }
   }
   __syncthreads();
   const int n = min(s_count, kMaxWindowHits);
+  // Hits in entry order, so every block of the row splits the same list (the
+  // atomics' order differs between blocks).
+  static_assert(kMaxWindowHits <= 256);
+  int e_mine = 0, rank = 0;
+  if (tid < n) {
+    e_mine = s_entry[tid];
+    for (int i = 0; i < n; ++i) {
+      const int e = s_entry[i];
+      rank += e < e_mine || (e == e_mine && i < tid);
+    }
+  }
+  __syncthreads();
+  if (tid < n) s_entry[rank] = e_mine;
+  __syncthreads();
   const float sl2 = sm_scale * 1.4426950408889634f;
-  for (int g = w; g < hpk; g += 8) {
-    const int head = kvh * hpk + g;
-    float q[DPL];
+  auto row_of = [&](int e) {
+    const T* tab = (e >> 30) ? stab : wtab;
+    return tab + ((int64_t)(e & ((1 << 30) - 1)) * hkv + kvh) * (2 * D);
+  };
+  // The hits' K and V rows go through LDS kWinRows at a time, loaded by the
+  // whole block at once. Each wave serves one query head: lane r scores row r
+  // (no cross-lane reduction per row), then the wave accumulates P @ V.
+  constexpr int kVec = 16 / sizeof(T);        // elements per 16-byte load
+  constexpr int kRow = 2 * D / kVec;          // 16-byte words per K|V row
+  constexpr int kLd = kWinRows * kRow / 256;  // loads per thread
+  static_assert(kVec == DPL && kWinRows == 32);
+  const int g = w;
+  const int head = kvh * hpk + g;
+  if (g < hpk) {
   #pragma unroll
     for (int d = 0; d < DPL; ++d)
-      q[d] = to_f<T>(query[qi * sq0 + head * sq1 + lane * DPL + d]);
-    auto row_of = [&](int e) {
-      const T* tab = (e >> 30) ? stab : wtab;
-      return tab + ((int64_t)(e & ((1 << 30) - 1)) * hkv + kvh) * (2 * D);
-    };
-    float m = -INFINITY;
-    for (int i = 0; i < n; ++i) {
-      const T* r = row_of(s_entry[i]);
-      float acc = 0.f;
+      s_q[w][lane * DPL + d] =
+          to_f<T>(query[qi * sq0 + head * sq1 + lane * DPL + d]) * sl2;
+  }
+  float m = -INFINITY, l = 0.f, o[DPL] = {0, 0, 0, 0, 0, 0, 0, 0};
+  // Rows of chunk c0 into registers; the next chunk's loads are in flight
+  // while the current one is computed.
+  // A native vector, not uint4: copying HIP_vector_type lowers to memcpy, which
+  // keeps the array in scratch.
+  u32x4 buf[kLd];
+  auto fetch = [&](int c0) {
+    const int nc = min(kWinRows, n - c0);
   #pragma unroll
-      for (int d = 0; d < DPL; ++d) acc += q[d] * to_f<T>(r[lane * DPL + d]);
-      acc = xor_sum<16>(acc) * sl2;
-      if (lane == 0) s_score[w][i] = acc;
-      m = fmaxf(m, acc);
+    for (int k = 0; k < kLd; ++k) {
+      const int i = tid + 256 * k;
+      if (i / kRow < nc)
+        buf[k] = *reinterpret_cast<const u32x4*>(
+            row_of(s_entry[c0 + i / kRow]) + (i % kRow) * kVec);
     }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-    float l = 0.f, o[DPL] = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int i = 0; i < n; ++i) {
-      const float pr = exp2f(s_score[w][i] - m);
-      l += pr;
-      const T* r = row_of(s_entry[i]) + D;
+  };
+  const int step = gridDim.z * kWinRows;
+  if (blockIdx.z * kWinRows < n) fetch(blockIdx.z * kWinRows);
+  for (int c0 = blockIdx.z * kWinRows; c0 < n; c0 += step) {
+    const int nc = min(kWinRows, n - c0);
+    __syncthreads();  // the previous chunk is consumed (and s_q written)
   #pragma unroll
-      for (int d = 0; d < DPL; ++d) o[d] += pr * to_f<T>(r[lane * DPL + d]);
+    for (int k = 0; k < kLd; ++k) {
+      const int i = tid + 256 * k;
+      if (i / kRow < nc)
+        *reinterpret_cast<u32x4*>(&s_kv[i / kRow * (kRow + 1) + i % kRow]) =
+            buf[k];
     }
+    __syncthreads();
+    if (c0 + step < n) fetch(c0 + step);
+    if (g < hpk) {
+      float sc = -INFINITY;
+      if (lane < nc) {
+        const uint4* kr = s_kv + lane * (kRow + 1);
+        float acc = 0.f;
+  #pragma unroll 8
+        for (int i = 0; i < D / kVec; ++i) {
+          const uint4 kw = kr[i];
+          const T* kt = reinterpret_cast<const T*>(&kw);
+          const float* qv = &s_q[w][i * kVec];
+  #pragma unroll
+          for (int d = 0; d < kVec; ++d) acc += qv[d] * to_f<T>(kt[d]);
+        }
+        sc = acc;
+      }
+      const float m_new = fmaxf(m, xor_max<16>(sc));
+      const float pr = lane < nc ? exp2f(sc - m_new) : 0.f;
+      const float a = exp2f(m - m_new);
+      l = l * a + xor_sum<16>(pr);
+  #pragma unroll
+      for (int d = 0; d < DPL; ++d) o[d] *= a;
+      s_p[w][lane] = pr;
+      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+      __builtin_amdgcn_wave_barrier();
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+  #pragma unroll 4
+      for (int r = 0; r < nc; ++r) {
+        const float p = s_p[w][r];
+        const uint4 vw = s_kv[r * (kRow + 1) + D / kVec + lane];
+        const T* vt = reinterpret_cast<const T*>(&vw);
+  #pragma unroll
+        for (int d = 0; d < DPL; ++d) o[d] += p * to_f<T>(vt[d]);
+      }
+      m = m_new;
+    }
+  }
+  if (g < hpk) {
     rotate_full(o, lane, v_signs);
-    float* op = mid_o + qi * smo + head * smh + (int64_t)split * sms;
+    float* op =
+        mid_o + qi * smo + head * smh + (int64_t)(split + blockIdx.z) * sms;
   #pragma unroll
     for (int d = 0; d < DPL; ++d) op[lane * DPL + d] = o[d];
     if (lane == 0) {
-      op[D] = n > 0 ? m : -INFINITY;
+      op[D] = m;
       op[D + 1] = l;
     }
   }
@@ -1113,19 +1199,21 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
   // mid_o to octave_window_attn.
   const bool win = positions.has_value();
   TORCH_CHECK(!win || (wtab && wtags && stab && stags && num_kv_splits >= 2));
+  // Splits of mid_o for the exact window (the rest are packed-cache splits).
+  const int wn = win ? std::min<int>(4, num_kv_splits - 1) : 0;
   const int wmask = win ? (int)wtags->size(0) - 1 : 0;
   const int smask = win ? (int)stags->size(0) - 1 : 0;
   TORCH_CHECK(
       !win || (((wmask + 1) & wmask) == 0 && ((smask + 1) & smask) == 0),
       "octave_decode_sparse: shadow tables must be powers of two");
-  int ns = octave_decode_wmma(
-      query, cache, block_table, q_to_req, q_to_req, mid_o, k_signs, sm_scale,
-      win ? num_kv_splits - 1 : num_kv_splits, fmt, indices,
-      win ? positions->data_ptr<int>() : nullptr,
-      win ? wtags->data_ptr<int>() : nullptr, wmask,
-      win ? stags->data_ptr<int>() : nullptr, smask, 4);
+  int ns =
+      octave_decode_wmma(query, cache, block_table, q_to_req, q_to_req, mid_o,
+                         k_signs, sm_scale, num_kv_splits - wn, fmt, indices,
+                         win ? positions->data_ptr<int>() : nullptr,
+                         win ? wtags->data_ptr<int>() : nullptr, wmask,
+                         win ? stags->data_ptr<int>() : nullptr, smask, 4);
   if (ns == 0) {  // no WMMA tier (e.g. CDNA): portable tier, one query per row
-    ns = win ? num_kv_splits - 1 : num_kv_splits;
+    ns = num_kv_splits - wn;
     const SparseArgs sp{indices.data_ptr<int>(),
                         indices.stride(0),
                         (int)indices.size(1),
@@ -1161,7 +1249,7 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
   }
   const int hq = query.size(1), hkv = cache.size(1);
   TORCH_CHECK(hq / hkv <= 8 && wtab->size(1) == hkv && wtab->size(2) == 2 * D);
-  dim3 grid(num_q, hkv);
+  dim3 grid(num_q, hkv, wn);
   #define SQ_WIN(T)                                                         \
     window_attn_kernel<T><<<grid, 256, 0, stream>>>(                        \
         (const T*)query.data_ptr(), positions->data_ptr<int>(),             \
@@ -1178,7 +1266,7 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
   else
     SQ_WIN(half);
   #undef SQ_WIN
-  launch_reduce(out, mid_o, v_signs, ns + 1, stream);
+  launch_reduce(out, mid_o, v_signs, ns + wn, stream);
 }
 
 void octave_window_store(torch::Tensor key, torch::Tensor value,
