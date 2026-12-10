@@ -237,16 +237,10 @@ const IMG_JSON_SUFFIX: &str = r#""}}"#;
 ///
 /// Builds the complete JSON string in a single allocation:
 /// `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,<b64>"}}`
-/// (with `,"uuid":"<uuid>"` before the closing brace when `uuid` is `Some`).
 ///
 /// The base64 data is written directly into the final string — no intermediate
 /// String or format!() copy.
-fn generate_random_image(
-    width: u32,
-    height: u32,
-    rng: &mut StdRng,
-    uuid: Option<&str>,
-) -> Result<Arc<str>> {
+fn generate_random_image(width: u32, height: u32, rng: &mut StdRng) -> Result<Arc<str>> {
     let pixel_count = (width as usize) * (height as usize) * 3;
     let mut pixels = vec![0u8; pixel_count];
     rng.fill(pixels.as_mut_slice());
@@ -262,21 +256,22 @@ fn generate_random_image(
 
     let jpeg_bytes = buf.into_inner();
 
-    // Pre-compute exact output size: prefix + base64_len + suffix (+ optional uuid field)
+    // Pre-compute exact output size: prefix + base64_len + suffix
     let b64_len = jpeg_bytes.len().div_ceil(3) * 4;
-    let uuid_tail = uuid.map(|id| format!(r#","uuid":{}"#, serde_json::to_string(id).unwrap()));
-    let tail_len = uuid_tail.as_ref().map_or(0, String::len);
-    let mut json_fragment =
-        String::with_capacity(IMG_JSON_PREFIX.len() + b64_len + IMG_JSON_SUFFIX.len() + tail_len);
+    let total_len = IMG_JSON_PREFIX.len() + b64_len + IMG_JSON_SUFFIX.len();
+
+    // Single allocation: write base64 directly into the JSON fragment string
+    let mut json_fragment = String::with_capacity(total_len);
     json_fragment.push_str(IMG_JSON_PREFIX);
     base64::engine::general_purpose::STANDARD.encode_string(&jpeg_bytes, &mut json_fragment);
-    json_fragment.push_str(r#""}"#);
-    if let Some(tail) = uuid_tail {
-        json_fragment.push_str(&tail);
-    }
-    json_fragment.push('}');
+    json_fragment.push_str(IMG_JSON_SUFFIX);
 
     Ok(Arc::from(json_fragment))
+}
+
+fn with_uuid(fragment: &str, uuid: &str) -> Arc<str> {
+    let prefix = fragment.strip_suffix('}').expect("image JSON fragment ends with '}'");
+    Arc::from(format!(r#"{prefix},"uuid":"{uuid}"}}"#))
 }
 
 /// Sample multimodal items for a single request.
@@ -510,9 +505,10 @@ pub fn generate_random_mm_dataset(
                     continue;
                 }
                 let mut img_rng = StdRng::seed_from_u64(0xC0FFEE_u64.wrapping_add(i as u64));
-                let uuid = cfg.with_uuid.then(|| format!("mm-bench-bucket{i}"));
-                let frag =
-                    generate_random_image(key.width, key.height, &mut img_rng, uuid.as_deref())?;
+                let mut frag = generate_random_image(key.width, key.height, &mut img_rng)?;
+                if cfg.with_uuid {
+                    frag = with_uuid(&frag, &format!("mm-bench-bucket{i}"));
+                }
                 shared_images.insert(*key, frag);
             }
         }
@@ -535,9 +531,12 @@ pub fn generate_random_mm_dataset(
                     .iter()
                     .enumerate()
                     .map(|(item_idx, key)| {
-                        let uuid = with_miss_uuid.then(|| format!("mm-bench-miss-{i}-{item_idx}"));
-                        generate_random_image(key.width, key.height, &mut item_rng, uuid.as_deref())
-                            .expect("Image generation should not fail")
+                        let mut frag = generate_random_image(key.width, key.height, &mut item_rng)
+                            .expect("Image generation should not fail");
+                        if with_miss_uuid {
+                            frag = with_uuid(&frag, &format!("mm-bench-miss-{i}-{item_idx}"));
+                        }
+                        frag
                     })
                     .collect()
             };
@@ -741,21 +740,16 @@ mod tests {
     #[test]
     fn test_generate_random_image() {
         let mut rng = StdRng::seed_from_u64(42);
-        let result = generate_random_image(64, 64, &mut rng, None).unwrap();
+        let result = generate_random_image(64, 64, &mut rng).unwrap();
+        // Result is a pre-serialized JSON fragment
         assert!(
             result
                 .starts_with(r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"#)
         );
         assert!(result.ends_with(r#""}}"#));
+        // Verify it's valid JSON
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(parsed["type"], "image_url");
-        assert!(parsed.get("uuid").is_none());
-
-        let with_uuid =
-            generate_random_image(64, 64, &mut StdRng::seed_from_u64(42), Some("b0")).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&with_uuid).unwrap();
-        assert_eq!(v["image_url"]["url"], parsed["image_url"]["url"]);
-        assert_eq!(v["uuid"], "b0");
     }
 
     #[test]

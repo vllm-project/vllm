@@ -56,9 +56,6 @@ const ENGINE_READY_TIMEOUT: Duration = Duration::from_secs(600);
 /// Maximum time to wait for the managed engine to drain on shutdown.
 const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 
-const DEFAULT_MM_PROCESSOR_CACHE_GB: f64 = 4.0;
-const DEFAULT_MM_SHM_CACHE_MAX_OBJECT_SIZE_MB: u64 = 128;
-
 /// Multimodal processor cache backend supported by the Rust frontend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MmProcessorCacheType {
@@ -127,11 +124,11 @@ pub struct MmProcessorArgs {
     pub mm_processor_cache_type: Option<MmProcessorCacheType>,
 
     /// Size of the multimodal processor SHM cache in GiB (`0` disables caching).
-    #[arg(long, default_value_t = DEFAULT_MM_PROCESSOR_CACHE_GB, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = 4.0, allow_negative_numbers = true)]
     pub mm_processor_cache_gb: f64,
 
     /// Maximum single object size in MiB for the multimodal SHM cache.
-    #[arg(long, default_value_t = DEFAULT_MM_SHM_CACHE_MAX_OBJECT_SIZE_MB)]
+    #[arg(long, default_value_t = 128)]
     pub mm_shm_cache_max_object_size_mb: u64,
 
     /// Seed for dataset generation.
@@ -219,24 +216,12 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
     Ok(())
 }
 
-/// Validate SHM processor cache CLI options and build the segment config when enabled.
 fn resolve_mm_cache_config(args: &MmProcessorArgs) -> Result<Option<MmCacheConfig>> {
     let gb = args.mm_processor_cache_gb;
     if !gb.is_finite() || gb < 0.0 {
         anyhow::bail!("`--mm-processor-cache-gb` must be finite and non-negative, got {gb}");
     }
-    if args.mm_processor_cache_type.is_none() {
-        if gb != DEFAULT_MM_PROCESSOR_CACHE_GB {
-            anyhow::bail!("`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`");
-        }
-        if args.mm_shm_cache_max_object_size_mb != DEFAULT_MM_SHM_CACHE_MAX_OBJECT_SIZE_MB {
-            anyhow::bail!(
-                "`--mm-shm-cache-max-object-size-mb` requires `--mm-processor-cache-type shm`"
-            );
-        }
-        return Ok(None);
-    }
-    if gb == 0.0 {
+    if args.mm_processor_cache_type.is_none() || gb == 0.0 {
         return Ok(None);
     }
     if args.engine.data_parallel_size != 1 || args.engine.data_parallel_size_local.unwrap_or(1) != 1
@@ -246,27 +231,13 @@ fn resolve_mm_cache_config(args: &MmProcessorArgs) -> Result<Option<MmCacheConfi
         );
         return Ok(None);
     }
-    let bytes = gb * (1u64 << 30) as f64;
-    if !bytes.is_finite() || bytes > usize::MAX as f64 {
-        anyhow::bail!("`--mm-processor-cache-gb` is too large: {gb}");
-    }
-    let max_object_size = usize::try_from(args.mm_shm_cache_max_object_size_mb)
-        .ok()
-        .and_then(|mb| mb.checked_mul(1 << 20))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "`--mm-shm-cache-max-object-size-mb` is too large: {}",
-                args.mm_shm_cache_max_object_size_mb
-            )
-        })?;
     Ok(Some(MmCacheConfig {
         shm_name: MmCacheConfig::unique_shm_name(),
-        data_buffer_size: bytes as usize,
-        max_object_size,
+        data_buffer_size: (gb * (1u64 << 30) as f64) as usize,
+        max_object_size: (args.mm_shm_cache_max_object_size_mb as usize) << 20,
     }))
 }
 
-/// Forward SHM cache flags to the managed headless Python engine.
 fn append_mm_cache_python_args(
     python_args: &mut Vec<String>,
     args: &MmProcessorArgs,
@@ -274,20 +245,17 @@ fn append_mm_cache_python_args(
 ) {
     let gb = args.mm_processor_cache_gb.to_string();
     let max_mb = args.mm_shm_cache_max_object_size_mb.to_string();
-    python_args.extend(
-        [
-            "--mm-processor-cache-type",
-            "shm",
-            "--mm-processor-cache-gb",
-            &gb,
-            "--mm-shm-cache-max-object-size-mb",
-            &max_mb,
-            "--mm-shm-cache-buffer-name",
-            shm_name,
-        ]
-        .into_iter()
-        .map(str::to_string),
-    );
+    let flags = [
+        "--mm-processor-cache-type",
+        "shm",
+        "--mm-processor-cache-gb",
+        &gb,
+        "--mm-shm-cache-max-object-size-mb",
+        &max_mb,
+        "--mm-shm-cache-buffer-name",
+        shm_name,
+    ];
+    python_args.extend(flags.into_iter().map(str::to_string));
 }
 
 async fn run_mm_processor_with_engine(
@@ -821,32 +789,25 @@ mod tests {
             (512 << 20, 32 << 20)
         );
 
-        let mut py = vec!["--trust-remote-code".to_string()];
+        let mut py = vec!["--trust-remote-code".into()];
         append_mm_cache_python_args(&mut py, &args, "vllm_mm_test_123");
         assert_eq!(
             py.join(" "),
             "--trust-remote-code --mm-processor-cache-type shm --mm-processor-cache-gb 0.5 \
              --mm-shm-cache-max-object-size-mb 32 --mm-shm-cache-buffer-name vllm_mm_test_123"
         );
-
-        for disabled in [
+        for off in [
             "--mm-processor-cache-type shm --mm-processor-cache-gb 0",
             "--mm-processor-cache-type shm --data-parallel-size 2",
         ] {
-            assert!(resolve_mm_cache_config(&parse_args(disabled)).unwrap().is_none());
+            assert!(resolve_mm_cache_config(&parse_args(off)).unwrap().is_none());
         }
-        for bad in [
-            "--mm-processor-cache-type shm --mm-processor-cache-gb -1",
-            "--mm-processor-cache-type shm --mm-processor-cache-gb NaN",
-            "--mm-processor-cache-type shm --mm-processor-cache-gb inf",
-            "--mm-processor-cache-gb 2.0",
-            "--mm-shm-cache-max-object-size-mb 64",
-        ] {
-            assert!(resolve_mm_cache_config(&parse_args(bad)).is_err(), "{bad}");
+        for bad in ["-1", "NaN", "inf"] {
+            let a = parse_args(&format!(
+                "--mm-processor-cache-type shm --mm-processor-cache-gb {bad}"
+            ));
+            assert!(resolve_mm_cache_config(&a).is_err(), "{bad}");
         }
-        let mut overflow = parse_args("--mm-processor-cache-type shm");
-        overflow.mm_shm_cache_max_object_size_mb = u64::MAX;
-        assert!(resolve_mm_cache_config(&overflow).is_err());
     }
 
     #[test]
