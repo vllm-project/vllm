@@ -18,13 +18,10 @@ use crate::error::Result;
 use crate::event::{AssistantBlockKind, ChatEvent, ChatTokenUsage};
 
 mod default;
-mod harmony;
 mod structural_tag;
 mod structured;
 
 pub use default::{DefaultChatOutputProcessor, ResolvedParsers};
-pub use harmony::HarmonyChatOutputProcessor;
-pub(crate) use harmony::validate_harmony_parser_overrides;
 pub(crate) use structural_tag::apply_output_grammar;
 
 /// Internal assistant event before final assembly.
@@ -45,6 +42,8 @@ pub(crate) enum AssistantEvent {
         token_count: Option<usize>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
+    /// Follows the content and tool-call deltas of its update, including
+    /// output a parser releases when the last update finishes the stream.
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,

@@ -428,7 +428,7 @@ class LoRAModelManager:
         raise NotImplementedError(
             "Pinning is not supported in LoRAModelManager. "
             "Use LRUCacheLoRAModelManager for pinning"
-        )  # type: ignore
+        )
 
     def _set_adapter_mapping(self, mapping: LoRAMapping) -> None:
         # Default to the main language model wrapper
@@ -525,7 +525,20 @@ class LoRAModelManager:
                 setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
-            if self.lora_config.target_modules is None:
+            if isinstance(module, MoERunner):
+                if not module.moe_config.is_lora_enabled:
+                    if (
+                        self.lora_config.target_modules is not None
+                        and self._match_target_modules(module_name)
+                    ):
+                        raise ValueError(
+                            f"LoRA targets {self.lora_config.target_modules} matched "
+                            f"{module_name!r} during wrapping. To target the whole "
+                            f"fused MoE layer, use {module.layer_name!r} or its "
+                            "module suffix in --lora-target-modules."
+                        )
+                    continue
+            elif self.lora_config.target_modules is None:
                 if not is_supported_lora_module(
                     module_name,
                     module,
@@ -684,8 +697,11 @@ class LoRAModelManager:
                     module,
                     self.supported_lora_modules,
                 )
-                or not self._match_target_modules(module_name)
                 or not isinstance(module, BaseLayerWithLoRA)
+                or (
+                    not isinstance(module, FusedMoEWithLoRA)
+                    and not self._match_target_modules(module_name)
+                )
                 or self._get_punica_wrapper(module_name) is None
             ):
                 continue
