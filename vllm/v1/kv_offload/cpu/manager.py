@@ -300,8 +300,8 @@ class CPUOffloadingManager(OffloadingManager):
             self._invalidate(invalidations.lease_keys)
         return RequestOffloadingContext()
 
-    @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def key_status(self, key: OffloadKey) -> LookupResult:
+        """HIT, HIT_PENDING or MISS for one key; this tier never retries."""
         chunk = self._policy.get(key)
         if chunk is None or chunk.invalidated:
             return LookupResult.MISS
@@ -310,13 +310,17 @@ class CPUOffloadingManager(OffloadingManager):
         return LookupResult.HIT
 
     @override
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        return [self.key_status(key) for key in keys]
+
+    @override
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         # No pins yet: a present key is committable, even while still pending.
-        if not keys or any(
-            self.lookup(key, req_context) is LookupResult.MISS for key in keys
-        ):
+        if not keys or any(self.key_status(key) is LookupResult.MISS for key in keys):
             return None
         return dict.fromkeys(keys, CacheHitSource.HOST)
 

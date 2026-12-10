@@ -3,7 +3,7 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 
 from typing_extensions import override
 
@@ -67,19 +67,28 @@ class FSOffloadingManager(OffloadingManager):
         return RequestOffloadingContext()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        if key in self._index:
-            self._index.move_to_end(key)
-            return LookupResult.HIT
-        if key in self._storing:
-            return LookupResult.HIT_PENDING
-        found = self._fs_lookup.lookup(key, req_context)
-        if found is None:
-            return LookupResult.RETRY
-        if not found:
-            return LookupResult.MISS
-        self._remember(key)
-        return LookupResult.HIT
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        unknown = [k for k in keys if k not in self._index and k not in self._storing]
+        probed = dict(zip(unknown, self._fs_lookup.lookup(unknown, req_context)))
+        results: list[LookupResult] = []
+        for key in keys:
+            if key in self._index:
+                self._index.move_to_end(key)
+                results.append(LookupResult.HIT)
+            elif key in self._storing:
+                results.append(LookupResult.HIT_PENDING)
+            elif (found := probed.get(key, True)) is None:
+                results.append(LookupResult.RETRY)
+            elif not found:
+                results.append(LookupResult.MISS)
+            else:
+                # Found on disk, or indexed until an earlier key of this call
+                # evicted it: the file is still there.
+                self._remember(key)
+                results.append(LookupResult.HIT)
+        return results
 
     @override
     def commit_hits(

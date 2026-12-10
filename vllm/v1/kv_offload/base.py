@@ -399,17 +399,22 @@ class OffloadingManager(ABC):
         return nullcontext()
 
     @abstractmethod
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        """Checks whether a single block is offloaded and ready to be read.
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        """Checks whether each block is offloaded and ready to be read.
+
+        Asking for a slice gives the same answers as asking for each key in
+        order. The caller decides which keys to ask about.
 
         Args:
-            key: the key identifying the block to lookup.
+            keys: the keys identifying the blocks to lookup.
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            HIT if the block is offloaded and ready, MISS if not found,
-            HIT_PENDING if found but not yet readable, or RETRY if the
-            lookup should be retried later.
+            One result per key, in order: HIT if the block is offloaded and
+            ready, MISS if not found, HIT_PENDING if found but not yet
+            readable, or RETRY if the lookup should be retried later.
 
         """
         pass
@@ -422,16 +427,17 @@ class OffloadingManager(ABC):
 
         The caller looks keys up first, then commits to the set it will read.
         Keys may still be HIT_PENDING; the caller loads them only once all
-        are readable.
+        are readable. A manager that must bring a present key into readable
+        memory starts that here, all or nothing: if it cannot do so for every
+        such key, it commits none of the set.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins (the tiering manager does; the CPU
-        manager does not yet) reserves the offloaded side only: an
+        allocated. A manager that pins reserves the offloaded side only: an
         unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
-        be handled as a release, not a no-op. A repeat call re-pins recorded
-        keys that are readable now.
+        its plan at finish or cache reset. An empty `keys` releases the plan,
+        so it must be handled as a release, not a no-op. A repeat call re-pins
+        recorded keys that are readable now.
 
         Args:
             keys: Every key the load will read.

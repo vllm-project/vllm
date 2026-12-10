@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -66,6 +66,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     OffloadKey,
     PrepareStoreOutput,
+    ReqContext,
     RequestOffloadingContext,
     StepEndContext,
     StepResult,
@@ -149,6 +150,20 @@ def to_key(int_hash: int) -> OffloadKey:
 
 def to_keys(int_hashes: Iterable[int]) -> list[OffloadKey]:
     return [to_key(i) for i in int_hashes]
+
+
+def per_key_lookup(
+    answer: LookupResult | Callable[[OffloadKey, ReqContext], LookupResult],
+) -> Callable[[Sequence[OffloadKey], ReqContext], list[LookupResult]]:
+    """Side effect for a mocked `manager.lookup` that answers key by key."""
+    if isinstance(answer, LookupResult):
+        return lambda keys, req_context: [answer] * len(keys)
+    return lambda keys, req_context: [answer(key, req_context) for key in keys]
+
+
+def looked_up_keys(lookup: MagicMock) -> list[OffloadKey]:
+    """Keys a mocked `manager.lookup` was asked about, in call order."""
+    return [key for lookup_call in lookup.call_args_list for key in lookup_call.args[0]]
 
 
 class MockLoadStoreSpec(LoadStoreSpec):
@@ -239,7 +254,7 @@ class MockOffloadingSpec(OffloadingSpec):
 
         self.manager = MagicMock(spec=OffloadingManager)
         self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
-        self.manager.lookup.return_value = LookupResult.MISS
+        self.manager.lookup.side_effect = per_key_lookup(LookupResult.MISS)
         self.manager.commit_hits.return_value = {}
         self.manager.prepare_store.return_value.keys_to_retry = []
         self.manager.on_schedule_end.return_value = False

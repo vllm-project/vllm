@@ -10,7 +10,7 @@ services such tiers between steps and the exclusion that makes it safe.
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -69,8 +69,10 @@ class _FakeTier(SecondaryTierManager):
         self.shutdown_saw_live_thread: bool | None = None
         self.on_serve = None
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return LookupResult.MISS
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        return [LookupResult.MISS] * len(keys)
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         pass
@@ -314,7 +316,7 @@ class _LookingUpTier(_FakeTier):
     def _look_up(self, parent: ParentManager) -> None:
         self.in_serve = True
         try:
-            parent.lookup(OffloadKey(b"\x01" * 8), ReqContext(req_id="peer"))
+            parent.lookup([OffloadKey(b"\x01" * 8)], ReqContext(req_id="peer"))
         finally:
             self.in_serve = False
 
@@ -362,25 +364,27 @@ def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
             assert quiet.polls == 0, "quiet tier was polled off-thread"
 
             # The next step's first lookup still does its poll.
-            manager.lookup(OffloadKey(b"\x02" * 8), _CTX)
+            manager.lookup([OffloadKey(b"\x02" * 8)], _CTX)
             assert quiet.polls == 1
     finally:
         manager.shutdown()
 
 
 class _HitTier(_FakeTier):
-    """Second tier whose lookup HITs, so the parent queues a promotion."""
+    """Second tier whose lookup HITs, so a parent claim queues a promotion."""
 
     tolerates_off_thread_polling: ClassVar[bool] = False
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return LookupResult.HIT
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> list[LookupResult]:
+        return [LookupResult.HIT] * len(keys)
 
 
 class _PromotingTier(_FakeTier):
     """Opted-in tier that serves a peer lookup through its parent.
 
-    The parent lookup excludes this tier and lands on _HitTier, so the
+    The parent claim excludes this tier and lands on _HitTier, so the
     tiering manager queues a promotion in _pending_load_submissions, which
     only on_schedule_end() flushes.
     """
@@ -396,8 +400,8 @@ class _PromotingTier(_FakeTier):
         key = OffloadKey(b"\x07" * 8)
         ctx = ReqContext(req_id="peer")
         parent.on_new_request(ctx)
-        assert parent.lookup(key, ctx) is LookupResult.HIT_PENDING
-        # Lookup already queued the promotion; the claim reports it pending.
+        assert parent.lookup([key], ctx)[0] is LookupResult.HIT_PENDING
+        # Discovery never promotes; the claim queues the promotion.
         claim = parent.claim_hits([key], ctx)
         assert claim.pending_keys == [key]
         self.promoted.set()
@@ -424,7 +428,7 @@ def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
     """With more than one secondary tier, a polled tier must keep the engine
     stepping even when idle.
 
-    A tier-poll round can serve a peer whose lookup promotes a chunk out of
+    A tier-poll round can serve a peer whose claim promotes a chunk out of
     another secondary tier. poll_tiers() never flushes promotions and only a
     scheduler step collects their completions, so if the engine parked it would
     never take that step and the load would strand. has_pending_work() is
