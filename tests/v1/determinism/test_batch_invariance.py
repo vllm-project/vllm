@@ -1178,7 +1178,10 @@ def test_triton_mla_prefix_caching_off_in_scheduler(executor: str):
     sp = SamplingParams(temperature=0.0, max_tokens=4)
     try:
         outputs = [llm.generate([prompt], sp, use_tqdm=False)[0] for _ in range(2)]
+        worker_prefix_caching = llm.collective_rpc("prefix_caching_enabled")
     finally:
         with contextlib.suppress(Exception):
             llm.llm_engine.engine_core.shutdown()
+    # The guard ran on the worker, and the scheduler served no cache hit.
+    assert worker_prefix_caching == [False]
     assert outputs[1].num_cached_tokens == 0
