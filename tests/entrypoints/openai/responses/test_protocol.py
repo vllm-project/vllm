@@ -3,6 +3,7 @@
 import jsonschema
 import pytest
 from openai.types.responses.response_output_message import ResponseOutputMessage
+from openai.types.responses.response_tool_search_call import ResponseToolSearchCall
 from openai_harmony import (
     Message,
 )
@@ -651,3 +652,68 @@ def test_loaded_tools_never_shadow_declared_names() -> None:
         ("function", "jira_search"),
         ("function", "gh__open_pr"),
     ]
+
+
+def test_responses_input_item_sdk_validation_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vllm.entrypoints.serve.utils.request_validation._MAX_SDK_VALIDATION_ENTRIES",
+        5,
+    )
+    text = {"type": "output_text", "text": "Hello"}
+    item = {"role": "assistant", "content": [text]}
+    request = ResponsesRequest.model_validate({"input": [item]})
+    assert isinstance(request.input, list)
+    assert isinstance(request.input[0], ResponseOutputMessage)
+
+    with pytest.raises(ValidationError) as exc_info:
+        ResponsesRequest.model_validate({"input": [{**item, "content": [text, text]}]})
+
+    assert any(
+        error["type"] == "sdk_validation_budget" for error in exc_info.value.errors()
+    )
+
+
+def test_tool_search_input_sdk_validation_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vllm.entrypoints.serve.utils.request_validation._MAX_SDK_VALIDATION_ENTRIES",
+        3,
+    )
+    item = {"type": "tool_search_call", "arguments": {"query": "notes"}}
+    request = ResponsesRequest.model_validate({"input": [item]})
+    assert isinstance(request.input, list)
+    assert isinstance(request.input[0], ResponseToolSearchCall)
+
+    with pytest.raises(ValidationError) as exc_info:
+        ResponsesRequest.model_validate({"input": [{**item, "id": "call1"}]})
+
+    assert exc_info.value.errors()[0]["type"] == "sdk_validation_budget"
+
+
+def test_responses_tool_sdk_validation_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "vllm.entrypoints.serve.utils.request_validation._MAX_SDK_VALIDATION_ENTRIES",
+        5,
+    )
+    tool = {
+        "type": "function",
+        "name": "lookup",
+        "parameters": {"type": "object"},
+        "strict": False,
+    }
+    request = ResponsesRequest.model_validate({"input": "Hello", "tools": [tool]})
+    assert request.tools[0].type == "function"
+
+    with pytest.raises(ValidationError) as exc_info:
+        ResponsesRequest.model_validate(
+            {"input": "Hello", "tools": [{**tool, "description": "Find a record"}]}
+        )
+
+    assert any(
+        error["type"] == "sdk_validation_budget" for error in exc_info.value.errors()
+    )

@@ -16,6 +16,7 @@ from pydantic import (
 import vllm.envs as envs
 from vllm.config.utils import replace
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.utils.request_validation import FailFastRequestMixin
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.sampling_params import StructuredOutputsParams
@@ -95,7 +96,7 @@ def resolve_return_mm_kwargs_alias(data: Any) -> Any:
     return data
 
 
-class SpeculativeDecodingMetrics(OpenAIBaseModel):
+class SpeculativeDecodingMetrics(FailFastRequestMixin, OpenAIBaseModel):
     """Per-request speculative-decoding acceptance metrics.
 
     Experimental, subject to change. Only populated for single-sequence requests
@@ -152,7 +153,7 @@ class LegacyStructuralTag(OpenAIBaseModel):
     end: str
 
 
-class LegacyStructuralTagResponseFormat(OpenAIBaseModel):
+class LegacyStructuralTagResponseFormat(FailFastRequestMixin, OpenAIBaseModel):
     type: Literal["structural_tag"]
     structures: list[LegacyStructuralTag]
     triggers: list[str]
