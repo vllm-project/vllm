@@ -1392,6 +1392,46 @@ def _window_tables(entries, hkv, dev, dtype=torch.float16):
     )
 
 
+@pytest.mark.skipif(ARCH != "cdna3", reason="Octave QSA prefill cache is CDNA-only")
+@pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
+def test_prefill_cache_matches_reference(cache_dtype):
+    """QSA prefill expands its requests' pages to BF16 in the original space:
+    rows match the reference dequantization, and the block table addresses
+    only the requests asked for."""
+    from vllm.models.qwen4_exp.amd.ops.qsa_octave import octave_prefill_cache
+
+    torch.manual_seed(5)
+    dev, fmt, hkv = "cuda", _format(cache_dtype), 2
+    signs = sq.sign_bits(HEAD).to(dev)
+    lens, max_blocks, nblk = [40, 700, 333], 64, 256
+    cache = torch.zeros(nblk, hkv, BLOCK, fmt.slot_bytes, dtype=torch.uint8, device=dev)
+    block_table = (
+        torch.randperm(nblk, device=dev)[: len(lens) * max_blocks]
+        .view(len(lens), max_blocks)
+        .int()
+    )
+    for r, n in enumerate(lens):
+        k = torch.randn(n, hkv, HEAD, device=dev).bfloat16()
+        pos = torch.arange(n, device=dev)
+        slots = block_table[r, pos // BLOCK].long() * BLOCK + pos % BLOCK
+        _store(k, torch.randn_like(k), cache, slots, signs, signs, fmt, None)
+    k, v, table = octave_prefill_cache(
+        cache, block_table, 1, 2, max(lens), fmt, signs, torch.bfloat16
+    )
+    assert (table[0] == -1).all()
+    for r in (1, 2):
+        pos = torch.arange(lens[r], device=dev)
+        ref_k, ref_v = sq.reference_dequantize(
+            _token_slots(
+                cache, block_table[r, pos // BLOCK].long() * BLOCK + pos % BLOCK
+            ),
+            fmt,
+        )
+        rows = table[r, pos // BLOCK].long() * BLOCK + pos % BLOCK
+        assert _rel(k.view(-1, hkv, HEAD)[rows], ref_k) < 1e-2
+        assert _rel(v.view(-1, hkv, HEAD)[rows], ref_v) < 1e-2
+
+
 @pytest.mark.skipif(
     ARCH not in ("rdna3", "rdna4", "cdna3"),
     reason="sparse decode needs RDNA3, RDNA4 or CDNA (portable tier)",
