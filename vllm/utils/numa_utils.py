@@ -536,6 +536,14 @@ def _probe_numactl_args(numactl_args: str) -> bool:
 
 def _resolve_numactl_args(numactl_args: str) -> str:
     """Drop a rejected memory policy, keeping CPU binding when possible."""
+    from shutil import which
+
+    if which("numactl") is None:
+        raise RuntimeError(
+            "numactl is required for NUMA binding but is not installed or "
+            "not available on PATH."
+        )
+
     cpu_only = " ".join(
         t
         for t in numactl_args.split()
@@ -580,18 +588,16 @@ def resolve_numa_bind(
     return bool(parallel_config.numa_bind)
 
 
-@contextmanager
-def configure_subprocess(
+def resolve_subprocess_binding(
     vllm_config: "VllmConfig",
     local_rank: int,
     dp_local_rank: int | None = None,
     process_kind: str = "worker",
-):
-    """Temporarily replace the multiprocessing executable with a numactl wrapper."""
+) -> str:
+    """Resolve binding in the unbound parent and update the worker config."""
     parallel_config = vllm_config.parallel_config
     if not resolve_numa_bind(parallel_config, local_rank, dp_local_rank):
-        yield
-        return
+        return ""
 
     if process_kind == "EngineCore":
         numactl_args = _get_numactl_enginecore_args(
@@ -606,16 +612,29 @@ def configure_subprocess(
             f"Unknown process_kind {process_kind!r}; expected 'worker' or 'EngineCore'."
         )
 
-    executable, debug_str = _get_numactl_executable()
     numactl_args = _resolve_numactl_args(numactl_args)
+    if not numactl_args and parallel_config._numa_bind_auto:
+        parallel_config.numa_bind = False
+        parallel_config.numa_bind_nodes = None
+        parallel_config._numa_bind_auto = False
+    return numactl_args
+
+
+@contextmanager
+def configure_subprocess(
+    vllm_config: "VllmConfig",
+    local_rank: int,
+    dp_local_rank: int | None = None,
+    process_kind: str = "worker",
+):
+    """Temporarily replace the multiprocessing executable with a numactl wrapper."""
+    numactl_args = resolve_subprocess_binding(
+        vllm_config, local_rank, dp_local_rank, process_kind
+    )
     if not numactl_args:
-        # No NUMA binding possible here; launch without the wrapper.
-        if parallel_config._numa_bind_auto:
-            parallel_config.numa_bind = False
-            parallel_config.numa_bind_nodes = None
-            parallel_config._numa_bind_auto = False
         yield
         return
+    executable, debug_str = _get_numactl_executable()
     if envs.VLLM_WORKER_MULTIPROC_METHOD == "spawn":
         logger.info(
             "Launching %s subprocess (local_rank=%s, dp_local_rank=%s) with numactl %s",
@@ -634,14 +653,6 @@ def configure_subprocess(
 
 def _get_numactl_executable() -> tuple[str, str]:
     """Return the fixed wrapper executable used to launch numactl."""
-    from shutil import which
-
-    if which("numactl") is None:
-        raise RuntimeError(
-            "numactl is required for NUMA binding but is not installed or "
-            "not available on PATH."
-        )
-
     script_path = Path(__file__).with_name("numa_wrapper.sh")
     return str(script_path), f"{script_path} via {_NUMACTL_ARGS_ENV}"
 

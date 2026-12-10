@@ -208,7 +208,7 @@ def _node_ip_from_resources(node_resources: dict) -> str | None:
 
 
 @contextlib.contextmanager
-def _configure_uniproc_startup_threads(
+def configure_uniproc_startup_threads(
     executor_class: type[Executor], local_engine_count: int
 ) -> Generator[None]:
     if (
@@ -323,7 +323,7 @@ class CoreEngineProcManager:
         # pickles process args at start() time, sequentially per rank.
         user_assigned_gpu_ids = vllm_config.parallel_config.assigned_physical_gpu_ids
         try:
-            with _configure_uniproc_startup_threads(executor_class, local_engine_count):
+            with configure_uniproc_startup_threads(executor_class, local_engine_count):
                 for proc, local_dp_rank in zip(self.processes, local_dp_ranks):
                     # Populate the logical-to-physical GPU mapping in DP for
                     # platforms that cannot rely on
