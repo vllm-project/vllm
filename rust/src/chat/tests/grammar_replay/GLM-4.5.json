@@ -14,15 +14,23 @@
                 "type": "sequence",
                 "elements": [
                   {
-                    "type": "tag",
-                    "begin": "\n<think>",
-                    "content": {
-                      "type": "any_text",
-                      "excludes": [],
-                      "max_tokens": null,
-                      "max_chars": null
-                    },
-                    "end": "</think>"
+                    "type": "const_string",
+                    "value": "\n"
+                  },
+                  {
+                    "type": "token",
+                    "token": "<think>"
+                  },
+                  {
+                    "type": "any_tokens",
+                    "exclude_tokens": [
+                      "</think>"
+                    ],
+                    "max_tokens": null
+                  },
+                  {
+                    "type": "token",
+                    "token": "</think>"
                   },
                   {
                     "type": "const_string",

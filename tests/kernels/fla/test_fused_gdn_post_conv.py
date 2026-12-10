@@ -19,6 +19,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp 
     fused_gdn_decode_post_conv_mtp_triton,
 )
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (
+    fused_post_conv_gating,
     fused_post_conv_prep,
 )
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
@@ -37,6 +38,7 @@ def reference_post_conv(
     V: int,
     apply_l2norm: bool = True,
     output_g_exp: bool = False,
+    beta_scale: float = 1.0,
 ):
     """Reference implementation using individual ops."""
     L = conv_output.shape[0]
@@ -63,7 +65,7 @@ def reference_post_conv(
     if output_g_exp:
         g = torch.exp(g)
 
-    beta_out = torch.sigmoid(b.float())
+    beta_out = torch.sigmoid(b.float()) * beta_scale
 
     return q, k, v, g, beta_out
 
@@ -71,18 +73,21 @@ def reference_post_conv(
 # Qwen3.5-35B config: H=16, HV=32, K=128, V=128
 # Qwen3.5-397B config: H=16, HV=64, K=128, V=128
 @pytest.mark.parametrize(
-    "H, HV, K, V",
+    "H, HV, K, V, beta_scale",
     [
-        (16, 32, 128, 128),  # 35B
-        (16, 64, 128, 128),  # 397B
-        (4, 8, 64, 64),  # small
+        (16, 32, 128, 128, 1.0),  # 35B
+        (16, 64, 128, 128, 1.0),  # 397B
+        (4, 8, 64, 64, 1.0),  # small
+        (30, 30, 96, 192, 2.0),  # OLMo Hybrid
     ],
 )
 @pytest.mark.parametrize("L", [1, 16, 128, 512, 2048])
 @pytest.mark.parametrize("apply_l2norm", [True, False])
 @pytest.mark.parametrize("output_g_exp", [True, False])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
-def test_fused_post_conv_correctness(H, HV, K, V, L, apply_l2norm, output_g_exp, dtype):
+def test_fused_post_conv_correctness(
+    H, HV, K, V, beta_scale, L, apply_l2norm, output_g_exp, dtype
+):
     """Test fused kernel matches reference for all configs."""
     torch.manual_seed(42)
     device = "cuda"
@@ -106,6 +111,7 @@ def test_fused_post_conv_correctness(H, HV, K, V, L, apply_l2norm, output_g_exp,
         V,
         apply_l2norm,
         output_g_exp,
+        beta_scale,
     )
 
     # Fused kernel
@@ -120,6 +126,7 @@ def test_fused_post_conv_correctness(H, HV, K, V, L, apply_l2norm, output_g_exp,
         head_v_dim=V,
         apply_l2norm=apply_l2norm,
         output_g_exp=output_g_exp,
+        beta_scale=beta_scale,
     )
 
     # Check shapes
@@ -262,6 +269,10 @@ def test_fused_post_conv_int64_token_offset():
 @pytest.mark.parametrize(
     "head_ratio,tp_size,query_lengths,state_dtype,norm_dtype",
     [
+        pytest.param(
+            3, 1, (4, 2, 0), torch.float16, torch.bfloat16, id="ratio3-fp16-ragged"
+        ),
+        pytest.param(4, 4, (9,), torch.float16, torch.float32, id="ratio4-fp16-max"),
         pytest.param(8, 16, (4, 4), torch.bfloat16, torch.bfloat16, id="tp16-bf16"),
         pytest.param(8, 4, (4, 4), torch.float32, torch.float32, id="tp4-fp32"),
         pytest.param(8, 16, (4, 2, 0), torch.bfloat16, torch.float32, id="tp16-ragged"),
@@ -319,6 +330,43 @@ def test_fused_post_conv_int64_token_offset():
             torch.bfloat16,
             torch.float32,
             id="ratio2-16reqs-ragged",
+        ),
+        # Enough requests for no V split: 16-bit state runs the separate kernel.
+        pytest.param(
+            3,
+            1,
+            (9,) + (4,) * 6 + (2, 0),
+            torch.float16,
+            torch.bfloat16,
+            id="ratio3-9reqs-fp16",
+        ),
+        # Largest window. One request splits V on SM90+, 16 requests do not.
+        pytest.param(2, 4, (16,), torch.float32, torch.bfloat16, id="tp4-t16-fp32"),
+        pytest.param(4, 4, (16, 9), torch.float16, torch.float32, id="tp4-t16-fp16"),
+        pytest.param(
+            2,
+            1,
+            (16,) * 13 + (9, 3, 0),
+            torch.float32,
+            torch.float32,
+            id="16reqs-t16-fp32",
+        ),
+        pytest.param(
+            2,
+            1,
+            (16,) * 13 + (9, 3, 0),
+            torch.bfloat16,
+            torch.bfloat16,
+            id="16reqs-t16-bf16",
+        ),
+        # >= 3 waves: exercises the 16-bit L2 prefetch path.
+        pytest.param(
+            2,
+            1,
+            (4,) * 64,
+            torch.bfloat16,
+            torch.bfloat16,
+            id="ratio2-64reqs-bf16",
         ),
     ],
 )
@@ -498,3 +546,38 @@ def test_fused_post_conv_prep_strided_ba_bitwise() -> None:
     )
     for r, g in zip(ref, got, strict=True):
         torch.testing.assert_close(g, r, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("beta_scale", [1.0, 2.0])
+def test_fused_post_conv_gating_matches_prep_bitwise(beta_scale: float) -> None:
+    """The gating-only kernel, used by prefill kernels that read q/k/v from
+    the conv output, must give the g and beta of `fused_post_conv_prep`."""
+    torch.manual_seed(0)
+    device = "cuda"
+    num_tokens = 200
+    H, HV, K, V = 2, 6, 128, 128
+
+    conv_output = torch.randn(
+        num_tokens, 2 * H * K + HV * V, dtype=torch.bfloat16, device=device
+    )
+    ba = torch.randn(num_tokens, 2 * HV, dtype=torch.bfloat16, device=device)
+    b, a = ba.chunk(2, dim=-1)
+    A_log = torch.randn(HV, dtype=torch.float32, device=device)
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=device)
+
+    *_, g_ref, beta_ref = fused_post_conv_prep(
+        conv_output=conv_output,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+        beta_scale=beta_scale,
+    )
+    g, beta = fused_post_conv_gating(a, b, A_log, dt_bias, beta_scale=beta_scale)
+
+    torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
+    torch.testing.assert_close(beta, beta_ref, rtol=0, atol=0)

@@ -6,15 +6,31 @@ underlying packing helpers, plus Cohere-specific serving helpers."""
 import struct
 from unittest.mock import Mock
 
-import numpy as np
 import pybase64 as base64
 import pytest
+import torch
 
 from vllm.config import ModelConfig, PoolerConfig
 from vllm.entrypoints.pooling.embed.protocol import (
     EmbeddingCompletionRequest,
     build_typed_embeddings,
 )
+from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers import TokenizeParams
+
+
+def _build_from_rows(rows, embedding_types):
+    outputs = [
+        PoolingRequestOutput(
+            request_id=str(i),
+            outputs=PoolingOutput(torch.tensor(row, dtype=torch.float64)),
+            prompt_token_ids=[],
+            num_cached_tokens=0,
+            finished=True,
+        )
+        for i, row in enumerate(rows)
+    ]
+    return build_typed_embeddings(outputs, embedding_types)
 
 
 @pytest.fixture
@@ -27,12 +43,12 @@ def sample_embeddings() -> list[list[float]]:
 
 class TestBuildTypedEmbeddingsFloat:
     def test_float_passthrough(self, sample_embeddings: list[list[float]]):
-        result = build_typed_embeddings(sample_embeddings, ["float"])
+        result = _build_from_rows(sample_embeddings, ["float"])
         assert result.float == sample_embeddings
         assert result.binary is None
 
     def test_empty_input(self):
-        result = build_typed_embeddings([], ["float"])
+        result = _build_from_rows([], ["float"])
         assert result.float == []
 
 
@@ -41,39 +57,39 @@ class TestBuildTypedEmbeddingsBinary:
         # 8 values: positive->1, negative->0 => bits: 10101010 = 0xAA = 170
         # signed: 170 - 128 = 42
         embs = [[1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]]
-        result = build_typed_embeddings(embs, ["binary"])
+        result = _build_from_rows(embs, ["binary"])
         assert result.binary is not None
         assert result.binary[0] == [42]
 
     def test_ubinary_packing(self):
         embs = [[1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]]
-        result = build_typed_embeddings(embs, ["ubinary"])
+        result = _build_from_rows(embs, ["ubinary"])
         assert result.ubinary is not None
         assert result.ubinary[0] == [170]  # 0b10101010
 
     def test_binary_all_positive(self):
         embs = [[0.1] * 8]
-        result = build_typed_embeddings(embs, ["binary"])
+        result = _build_from_rows(embs, ["binary"])
         assert result.binary is not None
         # all bits = 1 => 0xFF = 255, signed: 255 - 128 = 127
         assert result.binary[0] == [127]
 
     def test_binary_all_negative(self):
         embs = [[-0.1] * 8]
-        result = build_typed_embeddings(embs, ["binary"])
+        result = _build_from_rows(embs, ["binary"])
         assert result.binary is not None
         # all bits = 0, signed: 0 - 128 = -128
         assert result.binary[0] == [-128]
 
     def test_binary_dimension_is_eighth(self, sample_embeddings: list[list[float]]):
-        result = build_typed_embeddings(sample_embeddings, ["binary"])
+        result = _build_from_rows(sample_embeddings, ["binary"])
         assert result.binary is not None
         for orig, packed in zip(sample_embeddings, result.binary):
             assert len(packed) == len(orig) // 8
 
     def test_zero_treated_as_positive(self):
         embs = [[0.0] * 8]
-        result = build_typed_embeddings(embs, ["binary"])
+        result = _build_from_rows(embs, ["binary"])
         assert result.binary is not None
         # 0.0 >= 0 is True, so bit=1 for all => 127 (signed)
         assert result.binary[0] == [127]
@@ -84,7 +100,7 @@ class TestBuildTypedEmbeddingsBinary:
         `-0.0 >= 0` is True, so these bits must be set. An implementation
         reading the sign bit instead would pack -128 here.
         """
-        result = build_typed_embeddings([[-0.0] * 8], ["binary"])
+        result = _build_from_rows([[-0.0] * 8], ["binary"])
         assert result.binary is not None
         assert result.binary[0] == [127]
 
@@ -94,12 +110,12 @@ class TestBuildTypedEmbeddingsBinary:
         The smallest float64 denormal underflows to -0.0 in float32, where
         `>= 0` is True; narrowing the comparison would wrongly pack 127.
         """
-        result = build_typed_embeddings([[-5e-324] * 8], ["binary"])
+        result = _build_from_rows([[-5e-324] * 8], ["binary"])
         assert result.binary is not None
         assert result.binary[0] == [-128]
 
     def test_empty_input(self):
-        result = build_typed_embeddings([], ["binary", "ubinary"])
+        result = _build_from_rows([], ["binary", "ubinary"])
         assert result.binary == []
         assert result.ubinary == []
 
@@ -111,34 +127,34 @@ class TestBuildTypedEmbeddingsBinary:
         `binary`/`ubinary` values instead of reporting an error.
         """
         with pytest.raises(ValueError, match="2D batch"):
-            build_typed_embeddings(embs, ["binary"])
+            _build_from_rows(embs, ["binary"])
 
     def test_non_multiple_of_8_raises(self):
         embs = [[0.1] * 7]
         with pytest.raises(ValueError, match="multiple of 8"):
-            build_typed_embeddings(embs, ["binary"])
+            _build_from_rows(embs, ["binary"])
 
     def test_ubinary_non_multiple_of_8_raises(self):
         embs = [[0.1] * 10]
         with pytest.raises(ValueError, match="multiple of 8"):
-            build_typed_embeddings(embs, ["ubinary"])
+            _build_from_rows(embs, ["ubinary"])
 
 
 class TestBuildTypedEmbeddingsBase64:
-    def test_base64_roundtrip(self, sample_embeddings: list[list[float]]):
-        result = build_typed_embeddings(sample_embeddings, ["base64"])
+    @pytest.mark.parametrize(
+        "types",
+        [["base64"], ["base64", "base64"], ["base64", "float", "base64"]],
+    )
+    def test_base64_roundtrip(self, sample_embeddings: list[list[float]], types):
+        result = _build_from_rows(sample_embeddings, types)
+        assert result.model_dump(exclude_none=True).keys() == set(types)
         assert result.base64 is not None
-        assert len(result.base64) == 2
-
-        for orig, b64_str in zip(sample_embeddings, result.base64):
-            decoded = base64.b64decode(b64_str)
-            n = len(orig)
-            values = struct.unpack(f"<{n}f", decoded)
-            np.testing.assert_allclose(orig, values, rtol=1e-5)
+        for row, encoded in zip(sample_embeddings, result.base64, strict=True):
+            assert base64.b64decode(encoded) == struct.pack(f"<{len(row)}f", *row)
 
     def test_base64_byte_length(self):
         embs = [[0.1, 0.2, 0.3]]
-        result = build_typed_embeddings(embs, ["base64"])
+        result = _build_from_rows(embs, ["base64"])
         assert result.base64 is not None
         raw = base64.b64decode(result.base64[0])
         assert len(raw) == 3 * 4  # 3 floats * 4 bytes each
@@ -146,7 +162,7 @@ class TestBuildTypedEmbeddingsBase64:
 
 class TestBuildTypedEmbeddingsMultiple:
     def test_all_types_at_once(self, sample_embeddings: list[list[float]]):
-        result = build_typed_embeddings(
+        result = _build_from_rows(
             sample_embeddings,
             ["float", "binary", "ubinary", "base64"],
         )
@@ -156,14 +172,14 @@ class TestBuildTypedEmbeddingsMultiple:
         assert result.base64 is not None
 
     def test_subset_types(self, sample_embeddings: list[list[float]]):
-        result = build_typed_embeddings(sample_embeddings, ["float", "binary"])
+        result = _build_from_rows(sample_embeddings, ["float", "binary"])
         assert result.float is not None
         assert result.binary is not None
         assert result.ubinary is None
         assert result.base64 is None
 
     def test_unknown_type_ignored(self, sample_embeddings: list[list[float]]):
-        result = build_typed_embeddings(sample_embeddings, ["float", "unknown_type"])
+        result = _build_from_rows(sample_embeddings, ["float", "unknown_type"])
         assert result.float is not None
 
 
@@ -192,9 +208,10 @@ class TestMaxEmbedLenCapsInput:
 
     def test_non_chunked_max_embed_len_caps_input(self):
         cfg = _embedding_model_config(max_model_len=128, max_embed_len=64)
+        default_tok_params = TokenizeParams(max_total_tokens=cfg.max_model_len)
 
         tok_params = EmbeddingCompletionRequest(model="m", input="hi").build_tok_params(
-            cfg
+            cfg, default_tok_params
         )
 
         assert tok_params.max_input_tokens == 64
@@ -204,9 +221,10 @@ class TestMaxEmbedLenCapsInput:
         cfg = _embedding_model_config(
             max_model_len=128, max_embed_len=64, enable_chunked_processing=True
         )
+        default_tok_params = TokenizeParams(max_total_tokens=cfg.max_model_len)
 
         tok_params = EmbeddingCompletionRequest(model="m", input="hi").build_tok_params(
-            cfg
+            cfg, default_tok_params
         )
 
         assert tok_params.max_input_tokens == 64
@@ -214,9 +232,10 @@ class TestMaxEmbedLenCapsInput:
 
     def test_no_max_embed_len_falls_back_to_model_len(self):
         cfg = _embedding_model_config(max_model_len=128)
+        default_tok_params = TokenizeParams(max_total_tokens=cfg.max_model_len)
 
         tok_params = EmbeddingCompletionRequest(model="m", input="hi").build_tok_params(
-            cfg
+            cfg, default_tok_params
         )
 
         assert tok_params.max_input_tokens == 128
