@@ -242,7 +242,7 @@ def test_llm_w2s_and_static_scales_change_prefill(tmp_path, monkeypatch):
 def test_llm_loads_the_old_nrv_quant_algo_name(tmp_path, monkeypatch):
     """A checkpoint exported before the rename names the format NRV2: the same
     tensors load through the alias and give the same prompt logprobs."""
-    src, new, old = tmp_path / "src", tmp_path / "prq2", tmp_path / "prq2"
+    src, new, old = tmp_path / "src", tmp_path / "prq2", tmp_path / "nrv2"
     _tiny_nemotron_h(src)
     _prq_checkpoint(src, new, ["*.mixer.experts.0.up_proj", "*.mixer.shared_experts.*"])
     shutil.copytree(new, old)
