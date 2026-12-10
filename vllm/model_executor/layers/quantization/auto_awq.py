@@ -316,32 +316,21 @@ class AutoAWQConfig(QuantizationConfig):
             ):
                 return UnquantizedLinearMethod()
 
-            # On CPU, XPU and ROCm, use the Marlin linear method which uses
+            # On CPU and XPU, use the Marlin linear method which uses
             # choose_mp_linear_kernel to select the best available kernel
-            # (CPUWNA16LinearKernel on CPU, XPUwNa16LinearKernel on XPU, and
-            # the RDNA/Triton W4A16 kernels on ROCm). The AWQ checkpoint is
-            # converted to the standard GPTQ-like format in
-            # process_weights_after_loading before being handed to the kernel.
-            # ROCm skips this in batch invariant mode: the W4A16 kernels pick
-            # different code paths by batch size.
-            if (
-                current_platform.is_cpu()
-                or current_platform.is_xpu()
-                or (
-                    current_platform.is_rocm()
-                    and not envs.VLLM_BATCH_INVARIANT
-                    and check_marlin_supported(
-                        self.quant_type, self.group_size, self.zero_point
-                    )
-                )
-            ):
+            # (CPUWNA16LinearKernel on CPU, XPUwNa16LinearKernel on XPU).
+            # The AWQ checkpoint is converted to the standard GPTQ-like format
+            # in process_weights_after_loading before being handed to the kernel.
+            if current_platform.is_cpu() or current_platform.is_xpu():
                 return AutoAWQMarlinLinearMethod(self)
 
-            # Check if Marlin is supported and not using batch invariant mode
-            # (Marlin kernels are not batch invariant)
+            # On CUDA and ROCm, use it when Marlin-style kernels are supported
+            # and not in batch invariant mode (the kernels are not batch
+            # invariant). ROCm has no Marlin kernel; choose_mp_linear_kernel
+            # picks the RDNA/Triton W4A16 kernels there.
             use_marlin = (
                 not envs.VLLM_BATCH_INVARIANT
-                and current_platform.is_cuda()
+                and current_platform.is_cuda_alike()
                 and check_marlin_supported(
                     self.quant_type, self.group_size, self.zero_point
                 )

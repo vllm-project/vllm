@@ -239,7 +239,13 @@ def test_auto_awq_config_get_name():
     assert AutoAWQConfig.get_name() == "auto_awq"
 
 
-def _rocm_linear_quant_method(monkeypatch, group_size: int, zero_point: bool):
+def _rocm_linear_quant_method(
+    monkeypatch,
+    group_size: int,
+    zero_point: bool,
+    input_size: int = 1024,
+    input_size_per_partition: int | None = None,
+):
     """Resolve the AWQ linear method ROCm would pick for a given config."""
     from vllm.model_executor.layers.linear import LinearBase
     from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
@@ -256,8 +262,11 @@ def _rocm_linear_quant_method(monkeypatch, group_size: int, zero_point: bool):
         zero_point=zero_point,
         lm_head_quantized=False,
     )
-    # get_quant_method only type-checks the layer on this path.
+    # get_quant_method only reads the layer sizes on this path.
     layer = object.__new__(LinearBase)
+    layer.input_size = input_size
+    layer.input_size_per_partition = input_size_per_partition or input_size
+    layer.output_size = layer.output_size_per_partition = 2048
     return quant_config.get_quant_method(layer, prefix="model.layers.0.q_proj")
 
 
@@ -300,6 +309,33 @@ def test_rocm_symmetric_linear_falls_back(group_size: int, monkeypatch):
         f"Expected AutoAWQLinearMethod fallback on ROCm for group_size="
         f"{group_size} without zero points, got {type(quant_method)}"
     )
+
+
+def test_rocm_tp_straddling_group_falls_back(monkeypatch):
+    """ROCm takes the CUDA layer check: a group split across TP ranks falls back.
+
+    K=384 is a multiple of group_size=128, but at TP=2 each rank holds K=192.
+    """
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
+
+    quant_method = _rocm_linear_quant_method(
+        monkeypatch, 128, zero_point=True, input_size=384, input_size_per_partition=192
+    )
+
+    assert isinstance(quant_method, AutoAWQLinearMethod)
+
+
+def test_rocm_tp_aligned_partition_keeps_mp_kernel(monkeypatch):
+    """K=512 at TP=2 holds whole groups per rank, so it keeps the mp kernel."""
+    from vllm.model_executor.layers.quantization.auto_awq import (
+        AutoAWQMarlinLinearMethod,
+    )
+
+    quant_method = _rocm_linear_quant_method(
+        monkeypatch, 128, zero_point=True, input_size=1024, input_size_per_partition=512
+    )
+
+    assert isinstance(quant_method, AutoAWQMarlinLinearMethod)
 
 
 def test_rocm_batch_invariant_linear_falls_back(monkeypatch):
