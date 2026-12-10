@@ -26,9 +26,12 @@ from huggingface_hub.utils import httpx
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import envs
-from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_connector_may_load_foreign_kv,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorHandshakeMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector,
@@ -42,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeConnector,
     MooncakeConnectorMetadata,
     MooncakeConnectorWorker,
+    MooncakeHandshakeMetadata,
     MooncakeLeaseHeartbeat,
     MooncakeXferMetadata,
     MooncakeXferResponse,
@@ -57,6 +61,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     _contiguous_runs,
     _has_opaque_packed_row,
     _normalize_paired_block_order,
+    _parse_remote_worker_addrs,
     _pp_mismatch_hides_packed_layers,
     _validate_asymmetric_region_lengths,
     get_mooncake_bootstrap_addr,
@@ -1207,10 +1212,334 @@ def test_scheduler_request_finished():
     # Case: Aborted (No need to transfer, free blocks immediately)
     scheduler_connector._reqs_need_send.clear()
     request.status = RequestStatus.FINISHED_ABORTED
-    delay_free, _ = scheduler_connector.request_finished(request, block_ids=([12],))
+    delay_free, returned_params = scheduler_connector.request_finished(
+        request, block_ids=([12],)
+    )
     assert delay_free is False
+    assert returned_params is None
     assert len(scheduler_connector._reqs_need_send) == 0
     assert "id-1" in scheduler_connector._reqs_not_processed
+
+
+def test_handshake_metadata_and_opaque_kv_transfer_params_roundtrip():
+    """Producer collects worker ZMQ endpoints via native handshake metadata,
+    defaults transfer_id to request_id without mutating input params, and
+    returns opaque kv_transfer_params that consumer schedules directly."""
+
+    class _OtherHandshakeMetadata(KVConnectorHandshakeMetadata):
+        pass
+
+    p_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_producer"
+    )
+    p_scheduler = create_scheduler(p_config)
+    p_connector = p_scheduler.get_kv_connector()
+    assert isinstance(p_connector, MooncakeConnector)
+    p_sched = p_connector.connector_scheduler
+    assert p_sched is not None
+
+    # Populate multi-TP/PP handshake metadata; unrelated entries are ignored.
+    p_connector.set_xfer_handshake_metadata_pp_aware(
+        {
+            (1, 0): MooncakeHandshakeMetadata(worker_addr="tcp://10.0.0.1:41002"),
+            (0, 0): MooncakeHandshakeMetadata(worker_addr="tcp://10.0.0.1:41001"),
+            (0, 1): MooncakeHandshakeMetadata(worker_addr="tcp://10.0.0.2:41003"),
+            (1, 1): MooncakeHandshakeMetadata(worker_addr="tcp://10.0.0.2:41004"),
+            (0, 2): _OtherHandshakeMetadata(),
+        }
+    )
+
+    request = create_request(request_id=7, do_remote_decode=True)
+    assert request.kv_transfer_params is not None
+    original_params = dict(request.kv_transfer_params)
+    blocks = MagicMock()
+
+    # Allocation & preemption re-allocation never mutate input kv_transfer_params.
+    p_sched.update_state_after_alloc(request, blocks, num_external_tokens=0)
+    p_sched.update_state_after_alloc(request, blocks, num_external_tokens=0)
+    assert request.kv_transfer_params == original_params
+
+    alloc_meta = p_sched.build_connector_meta(
+        SimpleNamespace(kv_checksums_to_send=None)
+    )
+    assert alloc_meta.reqs_to_send[request.request_id] == (request.request_id, [])
+
+    # Empty blocks: release immediately and return None.
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    delay_free, returned = p_sched.request_finished(request, block_ids=([],))
+    assert (delay_free, returned) == (False, None)
+
+    # Completed prefill returns opaque kv_transfer_params without bootstrap addr.
+    delay_free, returned = p_sched.request_finished(request, block_ids=([10, 11],))
+    assert delay_free is True
+    assert returned == {
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "remote_engine_id": p_connector.engine_id,
+        "transfer_id": request.request_id,
+        "remote_worker_addrs": {
+            "0": {"0": "tcp://10.0.0.1:41001", "1": "tcp://10.0.0.1:41002"},
+            "1": {"0": "tcp://10.0.0.2:41003", "1": "tcp://10.0.0.2:41004"},
+        },
+    }
+    assert "remote_bootstrap_addr" not in returned
+    assert request.kv_transfer_params == original_params
+
+    # Forward returned kv_transfer_params verbatim to a consumer scheduler.
+    d_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"kv_lease_duration": 30.0},
+    )
+    d_scheduler = create_scheduler(d_config)
+    d_connector = d_scheduler.get_kv_connector()
+    assert isinstance(d_connector, MooncakeConnector)
+    d_sched = d_connector.connector_scheduler
+    assert d_sched is not None
+
+    d_request = create_request(request_id=8)
+    d_request.kv_transfer_params = dict(returned)
+    d_sched.on_new_request(d_request)
+    assert d_request.request_id in d_sched._lease_reqs
+
+    d_sched._last_heartbeat_time = 0.0
+    d_blocks = MagicMock()
+    d_blocks.get_unhashed_block_ids_all_groups.return_value = ([20, 21],)
+    d_sched.update_state_after_alloc(d_request, d_blocks, num_external_tokens=32)
+
+    d_meta = d_sched.build_connector_meta(SimpleNamespace())
+    expected_addrs = {
+        0: {0: "tcp://10.0.0.1:41001", 1: "tcp://10.0.0.1:41002"},
+        1: {0: "tcp://10.0.0.2:41003", 1: "tcp://10.0.0.2:41004"},
+    }
+    pull_meta = d_meta.reqs_to_recv[p_connector.engine_id][d_request.request_id]
+    assert pull_meta.transfer_id == request.request_id
+    assert pull_meta.remote_bootstrap_addr is None
+    assert pull_meta.remote_worker_addrs == expected_addrs
+    heartbeat = d_meta.lease_heartbeats[p_connector.engine_id]
+    assert heartbeat.remote_bootstrap_addr is None
+    assert heartbeat.remote_worker_addrs == expected_addrs
+    assert heartbeat.transfer_ids == [request.request_id]
+
+
+def test_scheduler_implicit_transfer_id_abort_and_missing_handshake_guards():
+    """Implicit transfer_id cleans up on abort, releases blocks if handshake
+    metadata was never registered, and consumer pre-alloc abort handles
+    remote_worker_addrs without remote_bootstrap_addr."""
+    p_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_producer"
+    )
+    p_sched = create_scheduler(p_config).get_kv_connector().connector_scheduler
+    assert p_sched is not None
+
+    # No handshake metadata registered + implicit transfer_id -> never strand
+    # blocks and cancel any worker placeholder allocated in update_state_after_alloc.
+    req = create_request(request_id=10, do_remote_decode=True)
+    p_sched.update_state_after_alloc(req, MagicMock(), num_external_tokens=0)
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    delay_free, returned = p_sched.request_finished(req, block_ids=([1, 2],))
+    assert (delay_free, returned) == (False, None)
+    assert req.request_id not in p_sched._reqs_need_send
+    assert req.request_id in p_sched._reqs_not_processed
+    p_sched._reqs_not_processed.clear()
+
+    # Abort cancels implicit transfer_id (= request_id).
+    req.status = RequestStatus.FINISHED_ABORTED
+    delay_free, returned = p_sched.request_finished(req, block_ids=([1, 2],))
+    assert (delay_free, returned) == (False, None)
+    assert req.request_id in p_sched._reqs_not_processed
+
+    # Consumer pre-alloc abort with remote_worker_addrs queues release-only pull.
+    d_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_consumer"
+    )
+    d_sched = create_scheduler(d_config).get_kv_connector().connector_scheduler
+    assert d_sched is not None
+
+    aborted_d = create_request(request_id=11)
+    aborted_d.kv_transfer_params = {
+        "do_remote_prefill": True,
+        "remote_engine_id": "p-engine",
+        "transfer_id": "id-10",
+        "remote_worker_addrs": {"0": {"0": "tcp://10.0.0.1:41001"}},
+    }
+    assert d_sched.request_finished(aborted_d, block_ids=([],)) == (False, None)
+    meta = d_sched.build_connector_meta(SimpleNamespace())
+    pull = meta.reqs_to_recv["p-engine"][aborted_d.request_id]
+    assert pull.local_block_ids == []
+    assert pull.remote_bootstrap_addr is None
+    assert pull.remote_worker_addrs == {0: {0: "tcp://10.0.0.1:41001"}}
+
+    # Consumer pre-alloc abort with malformed peer params must not crash build_meta.
+    malformed_d = create_request(request_id=12)
+    malformed_d.kv_transfer_params = {
+        "do_remote_prefill": True,
+        "remote_engine_id": "p-engine",
+        "transfer_id": "id-10",
+    }
+    assert d_sched.request_finished(malformed_d, block_ids=([],)) == (False, None)
+    assert d_sched.build_connector_meta(SimpleNamespace()).reqs_to_recv == {}
+
+
+def test_scheduler_layerwise_requires_explicit_transfer_id_and_returns_none():
+    """Layerwise mode keeps requiring an explicit transfer_id and returns None
+    from request_finished even when handshake metadata is populated."""
+    p_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"transfer_mode": "layerwise"},
+    )
+    p_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    p_connector = create_scheduler(p_config).get_kv_connector()
+    assert isinstance(p_connector, MooncakeConnector)
+    p_connector.set_xfer_handshake_metadata_pp_aware(
+        {(0, 0): MooncakeHandshakeMetadata(worker_addr="tcp://10.0.0.1:41001")}
+    )
+    p_sched = p_connector.connector_scheduler
+    assert p_sched is not None
+
+    req_missing = create_request(request_id=20, do_remote_decode=True)
+    assert req_missing.kv_transfer_params is not None
+    original_missing = dict(req_missing.kv_transfer_params)
+    p_sched.update_state_after_alloc(req_missing, MagicMock(), num_external_tokens=0)
+    assert req_missing.kv_transfer_params == original_missing
+    assert req_missing.request_id not in p_sched._prefill_requests
+
+    req_explicit = create_request(request_id=21, do_remote_decode=True)
+    assert req_explicit.kv_transfer_params is not None
+    req_explicit.kv_transfer_params["transfer_id"] = "layerwise-tx-1"
+    req_explicit.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    delay_free, returned = p_sched.request_finished(req_explicit, block_ids=([1, 2],))
+    assert delay_free is True
+    assert returned is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ({"0": {"0": "tcp://10.0.0.1:41001"}}, {0: {0: "tcp://10.0.0.1:41001"}}),
+        ({0: {0: "tcp://[::1]:41001"}}, {0: {0: "tcp://[::1]:41001"}}),
+        ({}, None),
+        (None, None),
+        ({"1": {"0": "tcp://10.0.0.1:41001"}}, None),
+        ({"0": {}}, None),
+        ({"0": {"0": ""}}, None),
+        ({"-1": {"0": "tcp://10.0.0.1:41001"}}, None),
+    ],
+)
+def test_parse_remote_worker_addrs(raw, expected):
+    assert _parse_remote_worker_addrs(raw) == expected
+
+
+@pytest.mark.asyncio
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector._load_transfer_engine",
+    return_value=FakeMooncakeWrapper,
+)
+async def test_consumer_worker_uses_remote_worker_addrs_without_bootstrap(
+    _mock_load_te,
+):
+    """Consumer worker populates _remote_agents directly from remote_worker_addrs
+    for both KV pulls and lease heartbeats without querying a bootstrap server."""
+    vllm_config = _make_worker_vllm_config(
+        "kv_consumer", kv_connector_extra_config={"kv_lease_duration": 30.0}
+    )
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        connector = MooncakeConnector(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            _make_test_kv_cache_config(),
+        )
+        worker = connector.connector_worker
+        assert worker is not None
+        assert connector.get_handshake_metadata() is None
+        try:
+            worker._query_bootstrap = AsyncMock()
+            worker.receive_kv = MagicMock()
+            worker._send_heartbeat_to_worker = AsyncMock()
+
+            worker_addrs = {0: {0: "tcp://10.0.0.1:41001"}}
+            pull_meta = PullReqMeta(
+                d_req_id="d-req-1",
+                transfer_id="p-req-1",
+                local_block_ids=[[1, 2]],
+                remote_engine_id="p-engine",
+                remote_worker_addrs=worker_addrs,
+            )
+            await worker._start_load_kv({"p-engine": {"d-req-1": pull_meta}})
+            worker._query_bootstrap.assert_not_called()
+            worker.receive_kv.assert_called_once_with(
+                "p-engine", {"d-req-1": pull_meta}
+            )
+            assert worker._remote_agents["p-engine"] == worker_addrs
+            assert worker._tp_size["p-engine"] == 1
+
+            # Changed worker_addrs for same engine_id refreshes cache & layout acks.
+            worker._acked_layout_peers.add("tcp://10.0.0.1:41001")
+            updated_addrs = {0: {0: "tcp://10.0.0.1:42001"}}
+            heartbeat = LeaseHeartbeat(
+                remote_bootstrap_addr=None,
+                transfer_ids=["p-req-1"],
+                remote_worker_addrs=updated_addrs,
+            )
+            await worker._send_lease_heartbeat("p-engine", heartbeat)
+            worker._query_bootstrap.assert_not_called()
+            assert worker._remote_agents["p-engine"] == updated_addrs
+            assert "tcp://10.0.0.1:41001" not in worker._acked_layout_peers
+            worker._send_heartbeat_to_worker.assert_awaited_once()
+            assert (
+                worker._send_heartbeat_to_worker.call_args[0][0]
+                == "tcp://10.0.0.1:42001"
+            )
+        finally:
+            worker.shutdown()
+
+
+def test_bootstrap_port_zero_disables_bootstrap_and_reports_handshake(monkeypatch):
+    """VLLM_MOONCAKE_BOOTSTRAP_PORT=0 disables embedded bootstrap in request
+    mode, rejects layerwise producers, and still reports worker ZMQ endpoints."""
+    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "0")
+    monkeypatch.setattr(
+        mooncake_connector, "_load_transfer_engine", lambda: FakeMooncakeWrapper
+    )
+
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        assert not should_launch_bootstrap_server(vllm_config)
+        with pytest.raises(ValueError, match="disabled"):
+            get_mooncake_bootstrap_addr(vllm_config)
+
+        connector = MooncakeConnector(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            _make_test_kv_cache_config(),
+        )
+        worker = connector.connector_worker
+        assert worker is not None
+        try:
+            assert not hasattr(worker, "bootstrap_server")
+            assert connector.get_handshake_metadata() is None
+            worker.hostname = "10.0.0.9"
+            worker.side_channel_port = 43210
+            assert connector.get_handshake_metadata() == MooncakeHandshakeMetadata(
+                worker_addr="tcp://10.0.0.9:43210"
+            )
+        finally:
+            worker.shutdown()
+
+    # Explicit bootstrap_server_address remains enabled even when port env is 0.
+    explicit_cfg = _make_bootstrap_vllm_config(bootstrap_server_address="10.0.0.5:8999")
+    assert get_mooncake_bootstrap_addr(explicit_cfg) == ("10.0.0.5", 8999)
+
+    # Layerwise producer fails fast when bootstrap is disabled.
+    lw_config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"transfer_mode": "layerwise"},
+    )
+    lw_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    with pytest.raises(ValueError, match="Layerwise P requires the Mooncake bootstrap"):
+        create_scheduler(lw_config)
 
 
 def test_scheduler_ships_kv_checksums_with_finished_blocks():

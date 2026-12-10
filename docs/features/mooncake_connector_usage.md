@@ -38,6 +38,40 @@ python examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py --p
 
 Now you can send requests to the proxy server through port 8000.
 
+### Using a stateless proxy (default `request` mode)
+
+In default `"request"` mode, you do not need a Mooncake-specific proxy or bootstrap queries. Any stateless router/proxy that follows vLLM's two-step disaggregated flow works directly:
+
+1. Send the prefill request to P with `max_tokens=1` and `kv_transfer_params={"do_remote_decode": True}` (no `transfer_id` is required).
+2. Forward the `kv_transfer_params` returned in P's response verbatim to D.
+
+```python
+prefill = prefill_client.post(
+    "/v1/completions",
+    json={
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": 1,
+        "kv_transfer_params": {"do_remote_decode": True},
+    },
+).json()
+
+decode = decode_client.post(
+    "/v1/completions",
+    json={
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": 128,
+        "kv_transfer_params": prefill["kv_transfer_params"],
+    },
+).json()
+```
+
+When using only stateless proxies in `"request"` mode, you can set `VLLM_MOONCAKE_BOOTSTRAP_PORT=0` on P to disable the embedded bootstrap server (for example, to run multiple prefill instances on one host without assigning separate bootstrap ports).
+
+!!! note
+    `"layerwise"` mode and concurrent proxies such as `mooncake_connector_proxy.py` dispatch to P and D at the same time and still require a running bootstrap server and an explicit `transfer_id`.
+
 ## Transfer modes
 
 `MooncakeConnector` uses `"transfer_mode": "request"` by default: P finishes prefill before transferring KV. Existing configurations keep this behavior.
@@ -65,6 +99,7 @@ For layerwise transfer, use a proxy that sends requests to P and D concurrently,
 | Transfer scheduling | Groups the request's KV across layers | Sends ready KV during prefill, with more scheduling and synchronization work |
 | Cached prefix | Transfers with the rest of the request's KV after prefill | Complete prefix blocks can transfer at step start |
 | Latency tradeoff | KV transfer follows prefill | KV transfer can overlap prefill; the benefit depends on compute time, transfer time, and scheduling overhead |
+| Proxy / bootstrap | Supports stateless `kv_transfer_params` forwarding (bootstrap server optional via `VLLM_MOONCAKE_BOOTSTRAP_PORT=0`) or concurrent bootstrap-based proxies | Requires a concurrent proxy with an explicit `transfer_id` and a running bootstrap server |
 
 In both modes, D starts decoding after all required KV transfers finish, and P keeps the source blocks until transfer completes.
 
@@ -143,11 +178,12 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
 
 ## Environment Variables
 
-- `VLLM_MOONCAKE_BOOTSTRAP_PORT`: Port for Mooncake bootstrap server
-    - Default: 8998
-    - Required only for prefiller instances
-    - For headless instances, must be the same as the master instance
-    - Each instance needs a unique port on its host; using the same port number across different hosts is fine
+- `VLLM_MOONCAKE_BOOTSTRAP_PORT`: Port for the embedded Mooncake bootstrap server (prefill instances only)
+    - Default: `8998`
+    - Set to `0` (when `bootstrap_server_address` is unset) to disable the embedded bootstrap server in `"request"` mode when using stateless proxies that forward P's returned `kv_transfer_params` verbatim — useful for running multiple prefill instances on one host without assigning separate bootstrap ports
+    - Required (`> 0`, or via `bootstrap_server_address`) for `"layerwise"` mode and for proxies that query the bootstrap server directly (such as `mooncake_connector_proxy.py`)
+    - For headless instances, must match the master instance
+    - When enabled with a positive port, each instance needs a unique port on its host; reusing the same port across different hosts is fine
 
 - `VLLM_MOONCAKE_CONNECTOR_TIMEOUT`: Per-request timeout (in seconds) for MooncakeConnector HTTP calls to the bootstrap server, including prefiller worker registration at startup and metadata queries. (Optional)
     - Default: 30.0
@@ -192,7 +228,7 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
     - In both request and layerwise modes, heartbeats renew only P's KV retention lease; they do not extend D's receive timeout.
     - When set, the decoder renews the lease every `kv_lease_duration / 6` seconds from the time the request arrives until its pull settles, and each renewal extends it to at least `kv_lease_duration * 2 / 3` seconds from then, as in [NixlConnector](../design/nixl_kv_cache_lease.md). Blocks of a decoder that crashed are freed within about `kv_lease_duration` seconds, while requests queued on a busy decoder keep their blocks.
     - Set the same value on prefill and decode instances. A decoder without it does not renew, so its requests that wait longer than the lease lose their prefilled KV; a prefiller without it rejects renewals, and the decoder logs a warning. Prefill instances from releases without this option log an error for each renewal they receive, so upgrade them before enabling it on decode instances.
-- **bootstrap_server_address**: Optional `"host:port"` of an already running Mooncake bootstrap server. All prefiller ranks register with this endpoint instead of launching an embedded server. The caller owns the server lifetime and must configure the proxy to use the same endpoint. The example proxy assumes the bootstrap server is on the prefiller API host; a different host requires a proxy that supplies that address in `remote_bootstrap_addr`. Omit this option to use the embedded server and `VLLM_MOONCAKE_BOOTSTRAP_PORT`.
+- **bootstrap_server_address**: Optional `"host:port"` of an already running Mooncake bootstrap server. All prefiller ranks register with this endpoint instead of launching an embedded server. Takes precedence over `VLLM_MOONCAKE_BOOTSTRAP_PORT=0`. The caller owns the server lifetime and must configure the proxy to use the same endpoint. The example proxy assumes the bootstrap server is on the prefiller API host; a different host requires a proxy that supplies that address in `remote_bootstrap_addr`. Omit this option to use the embedded server and `VLLM_MOONCAKE_BOOTSTRAP_PORT`.
 - **mamba_checkpoint_backoff**: For a prefix-cached Mamba (recurrent) model, stop the prefiller at the last Mamba prefix-cache checkpoint so the decoder caches that state. (default `false`)
     - Off, P stops at the plain backoff (`N - 1` for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.
     - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
