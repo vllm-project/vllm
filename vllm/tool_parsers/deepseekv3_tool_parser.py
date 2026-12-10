@@ -233,10 +233,27 @@ class DeepSeekV3ToolParser(ToolParser):
                         if diff is str
                         else diff
                     )
-                    if '"}' not in delta_text:
-                        return None
-                    end_loc = delta_text.rindex('"}')
-                    diff = delta_text[:end_loc] + '"}'
+                    # The closing tag can share a delta with the tail of the
+                    # arguments (stream_interval>1, spec decode). Recover the
+                    # unsent remainder from the full tool_call_portion instead of
+                    # requiring '"}' to appear in this delta, which drops tails
+                    # that never contain that substring (int values, newlines).
+                    full_args = None
+                    portion_match = self.stream_tool_call_portion_regex.match(
+                        tool_call_portion or ""
+                    )
+                    if portion_match:
+                        full_args = portion_match.group("function_arguments")
+                    already = self.streamed_args_for_tool[self.current_tool_id]
+                    if full_args is not None and full_args.startswith(already):
+                        diff = full_args[len(already) :]
+                        if not diff:
+                            return None
+                    else:
+                        if '"}' not in delta_text:
+                            return None
+                        end_loc = delta_text.rindex('"}')
+                        diff = delta_text[:end_loc] + '"}'
                     logger.debug(
                         "Finishing tool and found diff that had not "
                         "been streamed yet: %s",
