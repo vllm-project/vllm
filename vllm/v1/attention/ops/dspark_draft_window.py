@@ -11,7 +11,9 @@ middle is not reapplied. The column count is fixed so a CUDA graph can
 capture the gather.
 
 The window is `SpeculativeConfig.dspark_draft_window`. Turning it off (0)
-keeps the full-context draft cache, which grows linearly with the sequence.
+keeps the full-context draft cache, which grows linearly with the sequence. It
+is rejected with an UltraQuant target, see `validate_dspark_draft_window` in
+`vllm/v1/worker/gpu/spec_decode/dspark/utils.py`.
 """
 
 import math

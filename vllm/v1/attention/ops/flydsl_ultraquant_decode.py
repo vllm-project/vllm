@@ -872,10 +872,6 @@ def flydsl_ultraquant_decode_attention(
     tile_groups_per_partition = int(triton.next_power_of_2(_tgpp_required))
 
     # ---- Pooled buffers ---------------------------------------------------
-    # Captured graphs share this pool across batch sizes and layers. Replay
-    # stays exact when graphs are interleaved (tests/kernels/ultraquant/
-    # test_flydsl_graph_replay.py), and a 66% peak-KV stress run was clean, so
-    # the pool is not cleared at capture.
     pool_bufs = _SEGM_POOL.get(
         B,
         Hk,
@@ -912,10 +908,8 @@ def flydsl_ultraquant_decode_attention(
     _q_fp8 = pool_bufs["q_fp8"]
     _q_rot_out = pool_bufs["q_rot"]
 
-    # Verify (width > 1) rotates Q in a separate prologue kernel, once per
-    # step. The in-kernel WHT repeats in every partition and costs about 13%
-    # of verify time. The prologue output is bit-identical to the in-kernel
-    # rotation (checked on 6 x 4000 tokens).
+    # Verify (width > 1) rotates Q once in the prologue: the in-kernel WHT
+    # would repeat in every partition.
     _inkernel_qrot = (
         _FUSE_QROT_INKERNEL
         and num_verify_tokens == 1

@@ -85,6 +85,21 @@ def test_non_gfx9_ultraquant_target_keeps_platform_default(monkeypatch):
     assert backend is None
 
 
+def test_explicit_zero_window_is_rejected_with_ultraquant_target():
+    # Full-context draft pages do not fit the UltraQuant hybrid page and corrupt
+    # the target's KV, so an explicit 0 fails at model init.
+    with pytest.raises(ValueError, match="dspark_draft_window=0"):
+        dspark_utils.validate_dspark_draft_window(0, "ultraquant_4bit")
+
+
+@pytest.mark.parametrize(
+    ("window", "cache_dtype"),
+    [(None, "ultraquant_4bit"), (2048, "ultraquant_4bit"), (0, "auto")],
+)
+def test_allowed_window_passes_validation(window, cache_dtype):
+    dspark_utils.validate_dspark_draft_window(window, cache_dtype)
+
+
 def test_explicit_draft_backend_is_kept():
     backend = _resolve_dspark_attention_backend(
         _draft("qwen3"),
@@ -133,9 +148,10 @@ def test_fp8_target_draft_inherits_the_target_cache_dtype():
     assert _resolve_draft_kv_cache_dtype(None, "fp8", False) is None
 
 
-def _vllm_config(backend, window=None) -> SimpleNamespace:
+def _vllm_config(backend, window=None, cache_dtype="auto") -> SimpleNamespace:
     return SimpleNamespace(
         attention_config=SimpleNamespace(backend=backend),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         speculative_config=SimpleNamespace(dspark_draft_window=window),
     )
 

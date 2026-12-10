@@ -132,10 +132,30 @@ def _get_dspark_parallel_config(
     )
 
 
+def validate_dspark_draft_window(
+    dspark_draft_window: int | None, target_kv_cache_dtype: str | None
+) -> None:
+    """Refuse a full-context draft behind an UltraQuant target.
+
+    A full-context draft page is 3136 tokens of bf16 and does not fit the
+    UltraQuant hybrid page, so it corrupts the target's KV cache.
+    """
+    if dspark_draft_window == 0 and target_kv_cache_dtype == "ultraquant_4bit":
+        raise ValueError(
+            "dspark_draft_window=0 is not supported with an ultraquant_4bit "
+            "target. Leave dspark_draft_window unset (2048) or set a positive "
+            "window."
+        )
+
+
 def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
+    validate_dspark_draft_window(
+        getattr(speculative_config, "dspark_draft_window", None),
+        vllm_config.cache_config.cache_dtype,
+    )
 
     from vllm.compilation.backends import set_model_tag
     from vllm.model_executor.model_loader import get_model

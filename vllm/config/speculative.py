@@ -721,9 +721,9 @@ class SpeculativeConfig:
     (784 tokens for Qwen3.8-27B beside an UltraQuant target). When unset it is
     2048 whenever the draft runs such a backend, which is the default for an
     UltraQuant target with AITER MHA; other backends ignore it. 0 turns the
-    window off: the draft attends to the full context and its KV cache grows
-    linearly with the sequence. Target verification always sees the full
-    context."""
+    window off, which is rejected with an `ultraquant_4bit` target: a
+    full-context draft page does not fit the UltraQuant hybrid page. Target
+    verification always sees the full context."""
 
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
