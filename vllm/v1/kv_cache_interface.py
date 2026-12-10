@@ -1145,7 +1145,7 @@ class KVCachePlacement:
     layers: dict[str, tuple[KVCacheRegion, ...]]
     """Each layer's page, as one region per gapless byte run: one unless the
     layout puts its heads apart (LHBNC, BHLNC). A padded page is one run,
-    padding included."""
+    padding included. Layers sharing another layer's KV cache are absent."""
 
     def segment_of(self, region: KVCacheRegion) -> KVCacheRegion:
         """The segment whose block slots hold `region`."""
@@ -1219,16 +1219,16 @@ def _page_runs(
 @dataclass(frozen=True, eq=False)
 class KVMemory:
     """The memory a worker's KV cache is in, and where each layer's pages are
-    in it."""
+    in it. Its addresses stay fixed until shutdown, across sleep and wake-up."""
 
     pools: tuple[torch.Tensor, ...]
     """Each block pool's allocation, by pool ID: the bytes that placement
     offsets start from."""
 
     backing: tuple[tuple[torch.Tensor, ...], ...]
-    """Each block pool's separately backed byte ranges, by pool ID, which hold
-    every region of the pool between them: what a transport registers, one
-    memory region each."""
+    """Each block pool's separately backed byte ranges, by pool ID: what a
+    transport registers, one memory region each. Each of the pool's segments
+    lies in one range."""
 
     placement: KVCachePlacement
 
