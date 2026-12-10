@@ -324,6 +324,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             })]);
