@@ -445,6 +445,7 @@ def test_parallel_config_hash_ignores_timeouts_and_recovery_policy():
     base_hash = hash_config(ParallelConfig())
     assert hash_config(ParallelConfig(distributed_timeout_seconds=42)) == base_hash
     assert hash_config(ParallelConfig(cpu_distributed_timeout_seconds=30)) == base_hash
+    assert hash_config(ParallelConfig(all2all_timeout_seconds=5)) == base_hash
     assert (
         hash_config(
             ParallelConfig(
