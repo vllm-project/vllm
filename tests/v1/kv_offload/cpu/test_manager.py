@@ -321,6 +321,37 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
     assert manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
 
 
+def test_drain_store_does_not_evict_the_requests_own_prefix():
+    """A drain extends the request's stored prefix, so it must not evict that
+    prefix to make room: without it the stored suffix cannot be hit."""
+    manager = make_cpu_manager(num_chunks=3, cache_policy="lru")
+    ctx = make_req_context("drain")
+
+    manager.prepare_store(
+        to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    manager.complete_store(to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # One chunk is free; storing two needs an eviction, and the only
+    # evictable chunks are this request's own prefix.
+    assert (
+        manager.prepare_store(
+            to_keys([3, 4]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+        )
+        is None
+    )
+    assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
+    assert manager.lookup(to_key(2), ctx) is LookupResult.HIT
+
+    # Outside a drain the same store may evict the request's own chunks.
+    output = manager.prepare_store(
+        to_keys([3, 4]), ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert output.evicted_keys == to_keys([1])
+    assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
+
+
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
     """The CPU manager reserves nothing: it refuses a set with a missing key
     and reports every committed key as a host hit."""
