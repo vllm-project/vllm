@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.exceptions import VLLMValidationError
@@ -11,13 +12,65 @@ if TYPE_CHECKING:
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
 
 
-@dataclass(slots=True)
+class LiteralChatTemplate(str):
+    """Resolved Jinja source that should not be looked up by name."""
+
+
+@dataclass(init=False, slots=True)
 class ChatTemplateConfig:
-    chat_template: str | None = None
-    chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
-    trust_request_chat_template: bool = False
-    default_chat_template_kwargs: dict[str, Any] | None = None
-    reasoning_effort_map: dict[str, str] | None = None
+    chat_template: str | None
+    chat_template_content_format: "ChatTemplateContentFormatOption"
+    trust_request_chat_template: bool
+    default_chat_template_kwargs: dict[str, Any] | None
+    reasoning_effort_map: dict[str, str] | None
+
+    def __init__(
+        self,
+        chat_template: Path | str | None = None,
+        chat_template_content_format: "ChatTemplateContentFormatOption" = "auto",
+        trust_request_chat_template: bool = False,
+        default_chat_template_kwargs: dict[str, Any] | None = None,
+        reasoning_effort_map: dict[str, str] | None = None,
+    ) -> None:
+        self.chat_template = (
+            LiteralChatTemplate(chat_template.read_text(encoding="utf-8"))
+            if isinstance(chat_template, Path)
+            else chat_template
+        )
+        self.chat_template_content_format = chat_template_content_format
+        self.trust_request_chat_template = trust_request_chat_template
+        self.default_chat_template_kwargs = default_chat_template_kwargs
+        self.reasoning_effort_map = reasoning_effort_map
+
+    @classmethod
+    def resolve_offline_chat_template_config(
+        cls,
+        config: "ChatTemplateConfig | None",
+        *,
+        legacy_chat_template: Path | str | None = None,
+    ) -> "ChatTemplateConfig | None":
+        """Resolve the startup template config for `LLM`."""
+        if legacy_chat_template is not None:
+            if config is None:
+                config = cls(chat_template=legacy_chat_template)
+            elif config.chat_template is None:
+                config = replace(
+                    config, chat_template=cls(legacy_chat_template).chat_template
+                )
+
+        if config is None:
+            return None
+        return replace(config, chat_template=config.resolve_offline_template())
+
+    def resolve_offline_template(self) -> str | None:
+        """Resolve a startup template source for `LLM`."""
+        if isinstance(self.chat_template, LiteralChatTemplate):
+            return self.chat_template
+
+        from vllm.renderers.chat_utils.chat_template import load_chat_template
+
+        template = load_chat_template(self.chat_template)
+        return LiteralChatTemplate(template) if template is not None else None
 
     def resolve_reasoning_effort(self, effort: str | None) -> str | None:
         return map_reasoning_effort(effort, self.reasoning_effort_map)

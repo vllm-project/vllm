@@ -139,15 +139,20 @@ class TestChatTemplateConfigToChatParams:
 class TestValidateChatTemplateUntrusted:
     """Without trust, a request-supplied template must be rejected.
 
-    The default `ChatTemplateConfig` (and `None`) must fail closed, and
+    The default `ChatTemplateConfig` must fail closed, and
     the rejection must carry `--trust-request-chat-template` in its
     message so operators know how to fix it.
     """
 
-    def test_config_none_raises(self, make_renderer) -> None:
-        # Real `__init__` leaves `chat_template_config = None`; a request
-        # template must not slip through in that state.
+    @pytest.mark.parametrize("reset_config", [False, True])
+    def test_default_config_raises(self, make_renderer, reset_config) -> None:
         renderer = make_renderer()
+        if reset_config:
+            renderer.set_chat_template_config(
+                _make_config(trust_request_chat_template=True)
+            )
+            renderer.set_chat_template_config(None)
+        assert renderer.chat_template_config == ChatTemplateConfig()
         with pytest.raises(VLLMValidationError, match="trust-request-chat-template"):
             _call_validate_chat_template(renderer, "template.jinja", None)
 

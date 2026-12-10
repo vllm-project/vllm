@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Iterable, Sequence
+from copy import copy
 from typing import Any
 
 from tqdm import tqdm
@@ -424,16 +425,24 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
+        config = self.renderer.chat_template_config
+        if chat_template_content_format == "auto":
+            chat_template_content_format = config.chat_template_content_format
+        # Keep explicit values for keys with no default to inherit.
+        chat_template_kwargs = (chat_template_kwargs or {}) | merge_kwargs(
+            config.default_chat_template_kwargs, chat_template_kwargs
+        )
+
         # When thinking is enabled or tools are provided, and the model
         # uses special tokens for structured output (e.g. Gemma4's
         # <|channel>, <|tool_call>, <|"|>), automatically set
         # skip_special_tokens=False so these tokens are preserved in
         # output.text for downstream parsing.
-        needs_parsing = (
-            chat_template_kwargs and chat_template_kwargs.get("enable_thinking")
-        ) or tools
+        needs_parsing = chat_template_kwargs.get("enable_thinking") or (
+            tools if tools is not None else chat_template_kwargs.get("tools")
+        )
         if needs_parsing:
-            self._adjust_params_for_parsing(seq_params)
+            seq_params = self._adjust_params_for_parsing(seq_params)
 
         return self._render_and_add_requests(
             prompts=(
@@ -461,7 +470,7 @@ class OfflineInferenceMixin:
 
     def _adjust_params_for_parsing(
         self, params: Sequence[SamplingParams | PoolingParams]
-    ) -> None:
+    ) -> Sequence[SamplingParams | PoolingParams]:
         """Set `skip_special_tokens=False` when the model encodes
         structured output syntax as special tokens.
 
@@ -502,9 +511,15 @@ class OfflineInferenceMixin:
                 if tok in vocab
             )
             if needs_special:
-                for sp in params:
-                    if isinstance(sp, SamplingParams) and sp.skip_special_tokens:
-                        sp.skip_special_tokens = False
+                adjusted = list(params)
+                for index, param in enumerate(adjusted):
+                    if isinstance(param, SamplingParams) and param.skip_special_tokens:
+                        param = copy(param)
+                        param.skip_special_tokens = False
+                        adjusted[index] = param
+                return adjusted
+
+        return params
 
     def _render_and_run_requests(
         self,
