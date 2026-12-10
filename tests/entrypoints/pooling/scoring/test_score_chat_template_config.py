@@ -5,14 +5,12 @@ import json
 
 import numpy as np
 
-from tests.utils import create_new_process_for_each_test
 from vllm import PoolingParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 
 MODEL_NAME = "vllm/Qwen3-Reranker-0.6B-seq-cls"
 
 
-@create_new_process_for_each_test("spawn")
 def test_score_uses_constructor_template_config(vllm_runner):
     query = "What is the capital of France?"
     document = "The capital of France is Paris."
@@ -39,6 +37,9 @@ def test_score_uses_constructor_template_config(vllm_runner):
         assert scored.prompt_token_ids == runner.llm.get_tokenizer().encode(
             expected_prompt, add_special_tokens=False
         )
+        runner.llm.chat_template = (
+            "Updated {{ prefix | join(' ') }} {{ messages | tojson }}"
+        )
         (scored,) = runner.llm.score(
             query,
             document,
@@ -49,5 +50,6 @@ def test_score_uses_constructor_template_config(vllm_runner):
             use_tqdm=False,
         )
         assert scored.prompt_token_ids == runner.llm.get_tokenizer().encode(
-            expected_prompt.replace("Rerank", "1 2", 1), add_special_tokens=False
+            "Updated " + expected_prompt.replace("Rerank", "1 2", 1),
+            add_special_tokens=False,
         )

@@ -131,48 +131,86 @@ class TestChatTemplateConfigToChatParams:
         assert _make_config().to_chat_params().chat_template is None
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "error_type", "message"),
-    [
-        (
-            {"chat_template": {"default": "Hello"}},
-            VLLMValidationError,
-            "not a valid chat template type",
-        ),
-        ({"chat_template": "auto"}, VLLMValidationError, "Please use None"),
-        (
-            {"chat_template_content_format": "opneai"},
-            ValueError,
-            "chat_template_content_format",
-        ),
-        ({"reasoning_effort_map": {"ultra": "max"}}, ValueError, "unknown efforts"),
-        (
-            {"reasoning_effort_map": [("medium", "high")]},
-            ValueError,
-            "mapping reasoning efforts to strings",
-        ),
-        (
-            {"reasoning_effort_map": {1: "high", "ultra": "max"}},
-            ValueError,
-            "mapping reasoning efforts to strings",
-        ),
-        (
-            {"reasoning_effort_map": {"medium": 1}},
-            ValueError,
-            "mapping reasoning efforts to strings",
-        ),
-    ],
-)
-def test_chat_template_config_rejects_invalid_defaults(kwargs, error_type, message):
-    with pytest.raises(error_type, match=message):
-        ChatTemplateConfig(**kwargs)
+# ============================================================================
+# ChatTemplateConfig validation and offline resolution
+# ============================================================================
 
 
-def test_chat_template_config_rejects_missing_template_file(tmp_path: Path):
-    template = tmp_path / "missing.jinja"
-    with pytest.raises(FileNotFoundError) as exc:
-        ChatTemplateConfig(chat_template=template)
-    assert exc.value.filename == str(template)
+class TestChatTemplateConfigSource:
+    """`None` leaves the template unset, and explicit paths must be readable."""
+
+    @pytest.mark.parametrize(
+        ("template", "message"),
+        [
+            ({"default": "Hello"}, "not a valid chat template type"),
+            ("auto", "Please use None"),
+        ],
+        ids=["mapping", "auto"],
+    )
+    def test_invalid_template_raises(self, template: object, message: str) -> None:
+        with pytest.raises(VLLMValidationError, match=message):
+            _make_config(chat_template=template)
+
+    def test_missing_template_file_raises_with_filename(self, tmp_path: Path) -> None:
+        template = tmp_path / "missing.jinja"
+        with pytest.raises(FileNotFoundError) as exc:
+            _make_config(chat_template=template)
+        assert exc.value.filename == str(template)
+
+
+class TestChatTemplateConfigContentFormat:
+    """An explicit request format wins, and `auto` inherits the configured format."""
+
+    def test_auto_without_configured_format_stays_auto(self) -> None:
+        assert _make_config().resolve_content_format("auto") == "auto"
+
+    def test_auto_with_configured_format_inherits_it(self) -> None:
+        config = _make_config(chat_template_content_format="string")
+        assert config.resolve_content_format("auto") == "string"
+
+    def test_explicit_format_overrides_configured_format(self) -> None:
+        config = _make_config(chat_template_content_format="string")
+        assert config.resolve_content_format("openai") == "openai"
+
+    def test_unknown_configured_format_raises(self) -> None:
+        with pytest.raises(ValueError, match="chat_template_content_format"):
+            _make_config(chat_template_content_format="opneai")
+
+
+class TestChatTemplateConfigReasoningEffortMap:
+    """Validate key and value types before checking the supported effort names."""
+
+    @pytest.mark.parametrize(
+        "effort_map",
+        [[("medium", "high")], {1: "high", "ultra": "max"}, {"medium": 1}],
+        ids=["list", "mixed_key_types", "non_string_value"],
+    )
+    def test_malformed_effort_map_raises(self, effort_map: object) -> None:
+        with pytest.raises(ValueError, match="mapping reasoning efforts to strings"):
+            _make_config(reasoning_effort_map=effort_map)
+
+    def test_unknown_effort_key_raises(self) -> None:
+        with pytest.raises(ValueError, match="unknown efforts"):
+            _make_config(reasoning_effort_map={"ultra": "max"})
+
+
+class TestResolveOfflineChatTemplateConfig:
+    """The legacy template fills an unset template in the constructor config."""
+
+    @pytest.mark.parametrize(
+        ("configured_template", "expected"),
+        [(None, "{{ legacy }}"), ("{{ configured }}", "{{ configured }}")],
+        ids=["legacy_fallback", "config_wins"],
+    )
+    def test_legacy_template_only_fills_unset_config_template(
+        self, configured_template: str | None, expected: str
+    ) -> None:
+        config = _make_config(chat_template=configured_template)
+        resolved = ChatTemplateConfig.resolve_offline_chat_template_config(
+            config, legacy_chat_template="{{ legacy }}"
+        )
+        assert resolved is not None
+        assert resolved.chat_template == expected
 
 
 # ============================================================================
@@ -381,7 +419,7 @@ class TestResolveChatParamsContentFormat:
 
 
 class TestResolveChatParamsTemplateKwargs:
-    """Priority: `request.chat_template_kwargs > template_kwargs > config`."""
+    """Request kwargs override resolver kwargs and config defaults when set."""
 
     def test_template_kwargs_merged_into_defaults(self, make_renderer) -> None:
         renderer = make_renderer(
@@ -414,6 +452,24 @@ class TestResolveChatParamsTemplateKwargs:
             template_kwargs={"foo": "resolver"},
         )
         assert resolved.chat_template_kwargs["foo"] == "request"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [(None, True), (False, False)],
+        ids=["none_inherits", "false_overrides"],
+    )
+    def test_request_thinking_flag_overrides_default_when_set(
+        self, make_renderer, value: bool | None, expected: bool
+    ) -> None:
+        renderer = make_renderer(
+            chat_template_config=_make_config(
+                default_chat_template_kwargs={"enable_thinking": True}
+            )
+        )
+        resolved = _call_resolve(
+            renderer, _make_chat_params(chat_template_kwargs={"enable_thinking": value})
+        )
+        assert resolved.chat_template_kwargs["enable_thinking"] is expected
 
 
 class TestResolveChatParamsMMProcessorKwargs:

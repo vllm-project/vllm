@@ -189,11 +189,11 @@ class OfflineInferenceMixin:
 
         """
         renderer = self.renderer
+        if chat_template is None:
+            chat_template = self.chat_template
 
         chat_params = ChatParams(
-            chat_template=(
-                self.chat_template if chat_template is None else chat_template
-            ),
+            chat_template=chat_template,
             chat_template_content_format=chat_template_content_format,
             chat_template_kwargs=merge_kwargs(
                 chat_template_kwargs,

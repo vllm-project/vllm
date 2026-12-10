@@ -17,7 +17,7 @@ from vllm.outputs import (
     ScoringRequestOutput,
 )
 from vllm.pooling_params import PoolingParams
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
+from vllm.renderers.chat_utils import ChatTemplateConfig, ChatTemplateContentFormatOption
 from vllm.tasks import SCORE_TYPE_MAP, PoolingTask, SupportedTask
 
 from .base.io_processor import PoolingIOProcessor
@@ -47,16 +47,19 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         if self.pooling_task is not None:
             logger.info("Supported pooling task: %s", self.pooling_task)
 
-        self.chat_template_config = self.renderer.chat_template_config
         self.pooling_io_processors = init_pooling_io_processors(
             supported_tasks=self.supported_tasks,
             vllm_config=self.llm_engine.vllm_config,
             renderer=self.renderer,
-            chat_template_config=self.chat_template_config,
+            chat_template_config=None,
         )
 
         # Use thread pool executor to accelerate preprocessing.
         self._executor = self.renderer._executor
+
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return self.renderer.chat_template_config
 
     def encode(
         self,
