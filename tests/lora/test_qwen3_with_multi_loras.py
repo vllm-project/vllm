@@ -7,16 +7,16 @@
 
 import pytest
 
-from tests.utils import multi_gpu_test
+from tests.utils import create_new_process_for_each_test, multi_gpu_only
 from vllm import SamplingParams
 from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
 
 MODEL_PATH = "Qwen/Qwen3-0.6B"
 LORA_NAME_PATH_MAP = {
-    "Alice": "vllm-project/self_cognition_Alice",
-    "Bob": "vllm-project/self_cognition_Bob",
-    "Cat": "vllm-project/self_cognition_Bob",  # same as Bob
+    "Alice": "vllm/self_cognition_Alice",
+    "Bob": "vllm/self_cognition_Bob",
+    "Cat": "vllm/self_cognition_Bob",  # same as Bob
 }
 
 LORA_NAME_ID_MAP = {}
@@ -52,7 +52,9 @@ def make_add_lora_request(name: str, path: str):
     )
 
 
-@multi_gpu_test(num_gpus=2)
+# Keep the GPU-count guard, but avoid multi_gpu_test's default fork on CUDA.
+@multi_gpu_only(num_gpus=2)
+@create_new_process_for_each_test(method="spawn")
 def test_multi_loras_with_tp_sync(vllm_runner):
     with vllm_runner(
         MODEL_PATH,
@@ -174,9 +176,15 @@ def test_multiple_lora_requests(vllm_runner):
             LoRARequest(LORA_NAME + str(idx), idx + 1, LORA_NAME_PATH_MAP[LORA_NAME])
             for idx in range(len(PROMPTS))
         ]
-        # Multiple SamplingParams should be matched with each prompt
-        outputs = runner.llm.generate(PROMPTS, lora_request=lora_request)
+        # Each prompt has its own LoRA request and should return prompt logprobs.
+        outputs = runner.llm.generate(
+            PROMPTS, SamplingParams(prompt_logprobs=0), lora_request=lora_request
+        )
         assert len(PROMPTS) == len(outputs)
+        for output, request in zip(outputs, lora_request):
+            assert output.lora_request == request
+            prompt_logprobs = output.prompt_logprobs
+            assert prompt_logprobs is not None and any(prompt_logprobs)
 
         # Exception raised, if the size of params does not match the size of prompts
         with pytest.raises(VLLMValidationError):

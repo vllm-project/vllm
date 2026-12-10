@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorWorkerMetadata
     from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
     from vllm.distributed.kv_events import KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
         KVConnectorWorkerMetadata,
     )
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from vllm.v1.metrics.stats import SchedulerIterationDetails
 else:
     AuxRequestOutput = object
+    KVChecksumRecord = object
     KVConnectorStats = object
     KVConnectorWorkerMetadata = object
     KVConnectorKVEvents = object
@@ -46,15 +48,44 @@ class LogprobsLists(NamedTuple):
     # different for each request.
     cu_num_generated_tokens: list[int] | None = None
 
-    def slice_request(self, req_idx: int, num_positions: int):
-        if self.cu_num_generated_tokens is not None:
-            req_idx = self.cu_num_generated_tokens[req_idx]
-        end_idx = req_idx + num_positions
+    def slice_request(self, req_idx: int, num_positions: int | None = None):
+        cu = self.cu_num_generated_tokens
+        start_idx = req_idx if cu is None else cu[req_idx]
+        if num_positions is not None:
+            end_idx = start_idx + num_positions
+        else:
+            assert cu is not None
+            end_idx = cu[req_idx + 1] if req_idx + 1 < len(cu) else len(self.logprobs)
         return LogprobsLists(
-            self.logprob_token_ids[req_idx:end_idx],
-            self.logprobs[req_idx:end_idx],
-            self.sampled_token_ranks[req_idx:end_idx],
+            self.logprob_token_ids[start_idx:end_idx],
+            self.logprobs[start_idx:end_idx],
+            self.sampled_token_ranks[start_idx:end_idx],
             None,
+        )
+
+    def gather_requests(
+        self, requests: list[tuple[int, int, int]], num_outputs: int
+    ) -> "LogprobsLists":
+        """Gather `requests`, `(output_idx, req_idx, num_positions)` in output
+        order, into one batch for `num_outputs` outputs, with each output's
+        first row in `cu_num_generated_tokens`; unlisted outputs get no rows."""
+        cu = self.cu_num_generated_tokens
+        rows: list[int] = []
+        starts: list[int] = []
+        for output_idx, req_idx, num_positions in requests:
+            starts.extend([len(rows)] * (output_idx + 1 - len(starts)))
+            start = req_idx if cu is None else cu[req_idx]
+            if num_positions == 1:
+                rows.append(start)
+            else:
+                rows.extend(range(start, start + num_positions))
+        starts.extend([len(rows)] * (num_outputs - len(starts)))
+        idx = np.array(rows, dtype=np.intp)
+        return LogprobsLists(
+            self.logprob_token_ids[idx],
+            self.logprobs[idx],
+            self.sampled_token_ranks[idx],
+            starts,
         )
 
 
@@ -237,6 +268,8 @@ class KVConnectorOutput:
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
+    # KV checksum records produced this step, concatenated across workers.
+    kv_checksums: list[KVChecksumRecord] | None = None
 
     def is_empty(self):
         return (
@@ -248,6 +281,7 @@ class KVConnectorOutput:
             and not self.failed_recving
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
+            and not self.kv_checksums
         )
 
 
@@ -319,6 +353,7 @@ class ModelRunnerOutput:
     num_verified_tokens_per_req: list[int] | None = None
 
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
+    aux_dropped_objects: list[str] | None = None
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
@@ -364,6 +399,9 @@ class ModelRunnerOutput:
             output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.ec_connector_output = ec_connector_output
         return output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.kv_connector_output
 
 
 # ModelRunnerOutput wrapper for async scheduling.
