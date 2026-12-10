@@ -365,51 +365,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     WITH_SOABI)
 endif()
 
-#
-# Legacy _C extension (ROCm only — CUDA ops migrated to _C_stable_libtorch)
-#
-
-if(VLLM_GPU_LANG STREQUAL "HIP")
-  set(VLLM_OCTAVE_RDNA4_ARCHES)
-  foreach(_arch IN LISTS VLLM_GPU_ARCHES)
-    if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
-      list(APPEND VLLM_OCTAVE_RDNA4_ARCHES ${_arch})
-    endif()
-  endforeach()
-
-  if(VLLM_OCTAVE_RDNA4_ARCHES)
-    message(STATUS "Enabling C extension.")
-    define_extension_target(
-      _C
-      DESTINATION vllm
-      LANGUAGE ${VLLM_GPU_LANG}
-      SOURCES "csrc/attention/octave_rdna4/torch_bindings.cpp"
-      COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-      ARCHITECTURES ${VLLM_GPU_ARCHES}
-      USE_SABI 3
-      WITH_SOABI)
-
-    # Compile the native HIP kernels only for RDNA4 in multi-arch builds.
-    add_library(octave_rdna4 OBJECT
-      "csrc/attention/octave_rdna4/geometry.hip"
-      "csrc/attention/octave_rdna4/decode.hip"
-      "csrc/attention/octave_rdna4/prefill.hip"
-      "csrc/attention/octave_rdna4/prefix.hip")
-    set_target_properties(octave_rdna4 PROPERTIES
-      HIP_STANDARD 20
-      HIP_STANDARD_REQUIRED ON
-      HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
-      POSITION_INDEPENDENT_CODE ON)
-    target_link_libraries(_C PRIVATE octave_rdna4)
-    message(STATUS
-      "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
-  else()
-    # _C holds only the RDNA4 Octave ops. setup.py still requests the target
-    # on ROCm, so keep an empty one when they aren't built.
-    add_custom_target(_C)
-  endif()
-endif() # _C HIP endif
-
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   #
   # _C_stable_libtorch extension (ops registered via STABLE_TORCH_LIBRARY)
@@ -935,6 +890,19 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         "csrc/attention/octave_decode_mfma_cdna.cu"
       )
     endif()
+
+    # RDNA4 Octave ops: bindings here, kernels in the octave_rdna4 object
+    # library below.
+    set(VLLM_OCTAVE_RDNA4_ARCHES)
+    foreach(_arch IN LISTS VLLM_GPU_ARCHES)
+      if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
+        list(APPEND VLLM_OCTAVE_RDNA4_ARCHES ${_arch})
+      endif()
+    endforeach()
+    if(VLLM_OCTAVE_RDNA4_ARCHES)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/attention/octave_rdna4/torch_bindings.cpp")
+    endif()
   endif()
 
   message(STATUS "Enabling C_stable extension.")
@@ -955,6 +923,22 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     set_source_files_properties(
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/attention/octave_decode_mfma_cdna.hip"
       PROPERTIES COMPILE_FLAGS "-mllvm -amdgpu-mfma-vgpr-form")
+  endif()
+  if(VLLM_OCTAVE_RDNA4_ARCHES)
+    # Compile the native HIP kernels only for RDNA4 in multi-arch builds.
+    add_library(octave_rdna4 OBJECT
+      "csrc/attention/octave_rdna4/geometry.hip"
+      "csrc/attention/octave_rdna4/decode.hip"
+      "csrc/attention/octave_rdna4/prefill.hip"
+      "csrc/attention/octave_rdna4/prefix.hip")
+    set_target_properties(octave_rdna4 PROPERTIES
+      HIP_STANDARD 20
+      HIP_STANDARD_REQUIRED ON
+      HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
+      POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(_C_stable_libtorch PRIVATE octave_rdna4)
+    message(STATUS
+      "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
 
   # Set TORCH_TARGET_VERSION for stable ABI compatibility.

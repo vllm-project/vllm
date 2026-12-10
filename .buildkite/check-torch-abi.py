@@ -13,9 +13,8 @@ from torch_abi_audit.report import ExtensionReport, PackageReport
 # Temporary allowlist of extensions not yet on the stable ABI.
 # Shrink and remove over time.
 ALLOWED_UNSTABLE_LIBRARIES: tuple[str, ...] = (
-    # ROCm-only legacy extensions. Most ROCm ops have moved to
-    # _C_stable_libtorch, but these two modules still bind libtorch directly.
-    "_C.abi3.so",
+    # ROCm-only legacy extension. Most ROCm ops have moved to
+    # _C_stable_libtorch, but this module still binds libtorch directly.
     "_rocm_C.abi3.so",
 )
 
