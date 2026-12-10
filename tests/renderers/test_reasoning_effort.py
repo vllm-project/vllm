@@ -176,9 +176,9 @@ class TestMappingPrecedence:
         renderer.set_chat_template_config(
             ChatTemplateConfig(reasoning_effort_map={"low": "none"})
         )
-        assert _resolve_reasoning_kwargs(renderer, kwargs={"reasoning_effort": "low"}) == {
-            "reasoning_effort": "low"
-        }
+        assert _resolve_reasoning_kwargs(
+            renderer, kwargs={"reasoning_effort": "low"}
+        ) == {"reasoning_effort": "low"}
 
     def test_effort_mapped_to_auto_preserves_template_effort(self, renderer):
         renderer.set_chat_template_config(
