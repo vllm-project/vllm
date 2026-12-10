@@ -125,6 +125,7 @@ logger = init_logger(__name__)
 _INVALID_PEER_MIN_BACKOFF_S = 1.0
 _INVALID_PEER_MAX_BACKOFF_S = 60.0
 _MAX_HYBRID_BLOCK_SPLIT = 128
+_MAX_REMOTE_HANDSHAKE_RANKS = 1024
 
 
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
@@ -1058,6 +1059,24 @@ class NixlBaseConnectorWorker:
         notif_agents_only: bool = False,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
+        for name, size in (
+            ("TP", remote_tp_size),
+            ("DCP", remote_dcp_size),
+            ("PP", remote_pp_size),
+        ):
+            if type(size) is not int or size < 1:
+                raise ValueError(f"Remote NIXL {name} size must be a positive integer.")
+
+        if remote_dcp_size not in (1, remote_tp_size):
+            raise ValueError("Remote NIXL DCP size must be 1 or equal to the TP size.")
+
+        # Each remote PP stage can require a handshake with every remote TP rank.
+        if remote_tp_size > _MAX_REMOTE_HANDSHAKE_RANKS // remote_pp_size:
+            raise ValueError(
+                "Remote NIXL TP and PP sizes exceed the maximum of "
+                f"{_MAX_REMOTE_HANDSHAKE_RANKS} handshake ranks."
+            )
+
         if self._is_csa_linear:
             assert self.transfer_topo is not None
             validate_csa_linear_tp_layout(
