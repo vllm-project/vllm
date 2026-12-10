@@ -67,7 +67,10 @@ class FlashInferCuteDSLSm90Experts(mk.FusedMoEExpertsModular):
         )
         self.topk = moe_config.experts_per_token
         self.local_num_experts = moe_config.num_local_experts
-        self.local_expert_offset = 0
+        experts_per_rank, remainder = divmod(moe_config.num_experts, moe_config.ep_size)
+        self.local_expert_offset = moe_config.ep_rank * experts_per_rank + min(
+            moe_config.ep_rank, remainder
+        )
 
     @staticmethod
     def is_supported_config(

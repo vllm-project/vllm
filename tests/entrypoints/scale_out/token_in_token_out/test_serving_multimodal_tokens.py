@@ -24,6 +24,7 @@ import torch
 from PIL import Image
 from safetensors.torch import save as save_safetensors
 
+import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     decode_mm_kwargs_item,
@@ -91,17 +92,21 @@ def server(s3_store):
         "--enforce-eager",
         "--no-enable-prefix-caching",
         "--enable-scale-out",
-        "--mm-tensor-refs-config",
-        json.dumps(
-            {
-                "s3_allowed_uri_prefix": f"s3://{S3_BUCKET}/{S3_PREFIX}",
-                # Room for about three 224x224 items, so a leaked
-                # reservation blocks later requests.
-                "max_request_bytes": 1024**2,
-                "max_reserved_bytes": 2 * 1024**2,
-            }
-        ),
     ]
+    # The Rust frontend does not implement kwargs_refs and refuses the flag.
+    if not envs.VLLM_USE_RUST_FRONTEND:
+        args += [
+            "--mm-tensor-refs-config",
+            json.dumps(
+                {
+                    "s3_allowed_uri_prefix": f"s3://{S3_BUCKET}/{S3_PREFIX}",
+                    # Room for about three 224x224 items, so a leaked
+                    # reservation blocks later requests.
+                    "max_request_bytes": 1024**2,
+                    "max_reserved_bytes": 2 * 1024**2,
+                }
+            ),
+        ]
     env = {
         "S3_ENDPOINT_URL": s3_store[0],
         "AWS_ACCESS_KEY_ID": "test",
@@ -124,6 +129,40 @@ async def client(server: RemoteOpenAIServer):
         headers=headers,
     ) as c:
         yield c
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_remote_prefill_requires_kv_consumer(client, test_image):
+    render_resp = await client.post(
+        RENDER_ENDPOINT,
+        json={
+            "model": MODEL_NAME,
+            "mm_payload": "metadata",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": encode_image_url(test_image, format="PNG")
+                            },
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    render_resp.raise_for_status()
+    response = await client.post(
+        GEN_ENDPOINT,
+        json={
+            **render_resp.json(),
+            "kv_transfer_params": {"do_remote_prefill": True},
+        },
+    )
+    assert response.status_code == 400
+    assert "KV consumer" in response.json()["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -369,8 +408,18 @@ async def test_content_parts_before_features_is_rejected(client, test_image):
         },
     )
     assert gen_resp.status_code == 400
-    assert "Failed to apply prompt replacement" in gen_resp.text
-    assert "after the last features range" in gen_resp.text
+    # The frontends word the error differently; both say the placeholder
+    # could not be matched and name where the last features range ends.
+    assert (
+        "Failed to apply prompt replacement" in gen_resp.text
+        or "was not found in tokenized prompt" in gen_resp.text
+    )
+    end = max(
+        r["offset"] + r["length"]
+        for rs in features["mm_placeholders"].values()
+        for r in rs[1:]
+    )
+    assert f"offset {end}" in gen_resp.text
 
 
 @pytest.mark.asyncio
@@ -446,7 +495,7 @@ def _upload_processed_image(
 async def test_kwargs_refs_generate_like_inline_kwargs_data(
     client, s3_store, test_image
 ):
-    """Tensors loaded from S3 must generate the same tokens as inline ones.
+    """S3 tensors with layout metadata must generate the same tokens as inline ones.
 
     The referenced item gets a new `mm_hash` so the encoder runs on the
     loaded tensors instead of reusing the inline request's output. The
@@ -456,6 +505,7 @@ async def test_kwargs_refs_generate_like_inline_kwargs_data(
         client, encode_image_url(test_image, format="PNG")
     )
     features = render_data["features"]
+    assert features["mm_metadata"]["image"][0] is not None
     reference = _upload_processed_image(s3_store, render_data)
 
     outputs = []
@@ -465,6 +515,7 @@ async def test_kwargs_refs_generate_like_inline_kwargs_data(
             "mm_hashes": {"image": [f"ref-{uuid.uuid4().hex}"]},
             "mm_placeholders": features["mm_placeholders"],
             "kwargs_refs": {"image": [reference]},
+            "mm_metadata": features["mm_metadata"],
         },
     ):
         gen_resp = await client.post(
