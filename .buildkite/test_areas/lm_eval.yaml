@@ -1611,6 +1611,72 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
+# Single-GPU RDNA hosts on AMD DevLab Dispatch, the same steps as the
+# (Strix Halo) and (R9700) GPQA entries in test-amd.yaml. Strix Halo has 128 GB
+# of unified memory, so it shares the Spark config; the 32 GB R9700 has its own.
+# Optional and gating when run, like the MI300/MI355 GPQA mirrors.
+- label: ":amd: (Strix Halo) GPQA Eval (GPT-OSS)"
+  key: gpqa-eval-gpt-oss-gfx1151-amd
+  optional: true
+  dind: false
+  device: gfx1151
+  timeout_in_minutes: 90
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: &gpqa-rdna-deps
+  - csrc/
+  - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/
+  - vllm/model_executor/model_loader/
+  - vllm/v1/attention/backends/
+  - vllm/v1/attention/selector.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/evals/gpt_oss/
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (Strix Halo) GPQA Eval (GPT-OSS) (AITER)"
+  key: gpqa-eval-gpt-oss-aiter-gfx1151-amd
+  optional: true
+  dind: false
+  device: gfx1151
+  timeout_in_minutes: 90
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *gpqa-rdna-deps
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
+
+- label: ":amd: (R9700) GPQA Eval (GPT-OSS)"
+  key: gpqa-eval-gpt-oss-gfx1201-amd
+  optional: true
+  dind: false
+  device: gfx1201
+  timeout_in_minutes: 90
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *gpqa-rdna-deps
+  commands:
+  - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (R9700) GPQA Eval (GPT-OSS) (AITER)"
+  key: gpqa-eval-gpt-oss-aiter-gfx1201-amd
+  optional: true
+  dind: false
+  device: gfx1201
+  timeout_in_minutes: 90
+  working_dir: "/vllm-workspace/"
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *gpqa-rdna-deps
+  commands:
+  - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
 - label: ":nvidia: (DGX Spark) [Nightly] GSM8K Eval (NVFP4 Models)"
   key: gsm8k-eval-nvfp4-dgx-spark
   automatic_shard: true
