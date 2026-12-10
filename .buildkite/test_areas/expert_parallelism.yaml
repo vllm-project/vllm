@@ -14,6 +14,11 @@ steps:
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
   - tests/distributed/test_eplb_extension_hooks.py
+  - tests/v1/worker/test_expert_load_stats.py
+  - tests/model_executor/test_routed_experts_capture.py
+  - vllm/distributed/eplb/eplb_state.py
+  - vllm/distributed/expert_load.py
+  - vllm/v1/worker/expert_load_stats.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
   commands:
@@ -21,6 +26,8 @@ steps:
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
+  - pytest -v -s tests/v1/worker/test_expert_load_stats.py
+  - pytest -v -s tests/model_executor/test_routed_experts_capture.py
   mirror:
     amd:
       automatic_shard: true

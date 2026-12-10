@@ -94,6 +94,7 @@ def _store_topk(
     num_logical,
     map_stride,
     num_physical,
+    token_offset,
     topk_ids_stride_m: tl.constexpr,
     topk_ids_stride_k: tl.constexpr,
     topk_weights_stride_m: tl.constexpr,
@@ -139,6 +140,7 @@ def _store_topk(
             num_physical,
             record_enabled,
             num_unpadded_tokens,
+            token_offset=token_offset,
         )
     tl.store(
         topk_idx_out
@@ -184,6 +186,7 @@ def _prepare_megamoe_inputs_kernel(
     num_logical,
     map_stride,
     num_physical,
+    token_offset,
     hidden_stride_m: tl.constexpr,
     hidden_stride_k: tl.constexpr,
     x_stride_m: tl.constexpr,
@@ -297,6 +300,7 @@ def _prepare_megamoe_inputs_kernel(
             num_logical,
             map_stride,
             num_physical,
+            token_offset,
             topk_ids_stride_m,
             topk_ids_stride_k,
             topk_weights_stride_m,
@@ -333,6 +337,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
     num_logical,
     map_stride,
     num_physical,
+    token_offset,
     w2_global_scale,
     l2_alpha,
     hidden_stride_m: tl.constexpr,
@@ -394,6 +399,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
             num_logical,
             map_stride,
             num_physical,
+            token_offset,
             topk_ids_stride_m,
             topk_ids_stride_k,
             topk_weights_stride_m,
@@ -507,10 +513,10 @@ def _resolve_hidden_quant(hidden_quant: QuantKey, block_k: int) -> tuple[int, bo
     return group_shape.col, scale.dtype in _E8M0_SCALE_DTYPES
 
 
-def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
+def _eplb_kernel_args(eplb_state: EplbLayerState | None, token_offset: int) -> tuple:
     """Replica-map and load-recording kernel args; inert without EPLB."""
     if eplb_state is None or eplb_state.logical_to_physical_map is None:
-        return (None,) * 5 + (0,) * 3
+        return (None,) * 5 + (0,) * 4
     mapping = eplb_state.logical_to_physical_map
     replicas = eplb_state.logical_replica_count
     load = eplb_state.expert_load_view
@@ -527,6 +533,7 @@ def _eplb_kernel_args(eplb_state: EplbLayerState | None) -> tuple:
         mapping.shape[0],
         mapping.stride(0),
         load.numel(),
+        token_offset,
     )
 
 
@@ -543,6 +550,7 @@ def prepare_megamoe_inputs(
     shared_block_m: int | None = None,
     hidden_quant: QuantKey | None = kMxfp8Dynamic,
     eplb_state: EplbLayerState | None = None,
+    token_offset: int = 0,
 ) -> None:
     """Quantize hidden states and repack top-k routing for DeepGEMM MegaMoE.
 
@@ -559,6 +567,7 @@ def prepare_megamoe_inputs(
         shared_x_sf: Optional output buffer for shared-expert scale factors.
             Must be given together with `shared_block_m`.
         shared_block_m: Block M used to lay out `shared_x_sf`.
+        token_offset: Row offset of this sequence shard within the batch slice.
         hidden_quant: Hidden-state quantization scheme. E8M0 scales are packed
             four per int32 into `x_sf`; fp32 scales are stored as their bits.
             `None` copies the hidden states into `x` unquantized.
@@ -630,7 +639,7 @@ def prepare_megamoe_inputs(
         is_padding,
         topk_idx_out,
         topk_weights_out,
-        *_eplb_kernel_args(eplb_state),
+        *_eplb_kernel_args(eplb_state, token_offset),
         hidden_states.stride(0),
         hidden_states.stride(1),
         x.stride(0),
@@ -679,6 +688,7 @@ def prepare_megamoe_nvfp4_inputs(
     l2_alpha: torch.Tensor | None = None,
     l2_activation_scale: float = 1.0,
     eplb_state: EplbLayerState | None = None,
+    token_offset: int = 0,
 ) -> None:
     """Stage DeepGEMM NVFP4 MegaMoE inputs (`kNvfp4DynamicToken`).
 
@@ -706,6 +716,7 @@ def prepare_megamoe_nvfp4_inputs(
             local tokens, as other ranks' tokens still reach these experts.
         l2_activation_scale: Global scale the kernel quantizes L2 inputs with.
         eplb_state: Optional EPLB layer state; maps ids to replicas and records load.
+        token_offset: Row offset of this sequence shard within the batch slice.
 
     """
     num_tokens, hidden_size = hidden_states.shape
@@ -757,7 +768,7 @@ def prepare_megamoe_nvfp4_inputs(
         is_padding,
         topk_idx_out,
         topk_weights_out,
-        *_eplb_kernel_args(eplb_state),
+        *_eplb_kernel_args(eplb_state, token_offset),
         w2_global_scale,
         l2_alpha,
         hidden_states.stride(0),

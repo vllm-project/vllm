@@ -618,6 +618,7 @@ class KimiMoE(nn.Module):
                     beta=activation_situ_linear_beta or 0.0,
                 ),
                 weight_format=MEGA_MOE_MXFP4,
+                expert_load_sp_size=self.tp_size if use_sequence_parallel else 1,
                 prefix=f"{prefix}.experts",
             )
         else:

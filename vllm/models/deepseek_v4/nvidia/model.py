@@ -391,6 +391,7 @@ class DeepseekV4MoE(nn.Module):
             num_local_experts=self.n_local_physical_experts,
             experts_start_idx=self.physical_expert_start,
             num_logical_experts=self.n_logical_experts,
+            expert_load_sp_size=self.tp_size if self.use_sequence_parallel else 1,
             top_k=self.n_activated_experts,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,

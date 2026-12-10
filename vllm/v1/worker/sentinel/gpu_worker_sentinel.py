@@ -48,6 +48,52 @@ logger = init_logger(__name__)
 FT_BACKEND_SET = frozenset({"deepep_low_latency", "nixl_ep", "mooncake_ep"})
 
 
+def _synchronize_expert_load_stats_iterations(
+    model_runner: object,
+    store: TCPStore,
+    recovery_round: str,
+    dead_ep_ranks: set[int],
+    timeout: timedelta | None,
+) -> list[int] | None:
+    if getattr(model_runner, "eep_eplb_suppressed", False):
+        return None
+    stats = getattr(model_runner, "expert_load_stats", None)
+    if stats is None:
+        return None
+
+    resume_iterations = [tracker.iteration for tracker in stats.trackers]
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for index, tracker in enumerate(stats.trackers):
+        ep_group = tracker.ep_group
+        ranks = tuple(ep_group.ranks) if ep_group is not None else (index,)
+        groups.setdefault(ranks, []).append(index)
+
+    for ranks, indices in groups.items():
+        tracker = stats.trackers[indices[0]]
+        ep_group = tracker.ep_group
+        if ep_group is None or ep_group.world_size == 1:
+            continue
+        alive_ranks = [
+            rank for rank in range(ep_group.world_size) if rank not in dead_ep_ranks
+        ]
+        if ep_group.rank_in_group not in alive_ranks:
+            raise RuntimeError("Sentinel retry included a failed EP rank")
+
+        group_key = "_".join(map(str, ranks))
+        prefix = f"ft_stats_clock_{recovery_round}_{group_key}"
+        local_iteration = max(stats.trackers[index].iteration for index in indices)
+        store.set(f"{prefix}_{ep_group.rank_in_group}", str(local_iteration).encode())
+        keys = [f"{prefix}_{rank}" for rank in alive_ranks]
+        if timeout is None:
+            store.wait(keys)
+        else:
+            store.wait(keys, timeout)
+        resume_iteration = max(int(store.get(key)) for key in keys)
+        for index in indices:
+            resume_iterations[index] = resume_iteration
+    return resume_iterations
+
+
 def _reinit_cpu_group(
     group: "GroupCoordinator",
     store: TCPStore,
@@ -143,8 +189,22 @@ class WorkerSentinel:
         dp_group_size = params["dp_group_size"]
         round_key = params["recovery_round"]
         store = get_cached_tcp_store_client(master_ip, params["recovery_store_port"])
+        dead_ep_ranks = compute_dead_ep_ranks(
+            params["dead_dp_ranks"],
+            self.worker.parallel_config.tensor_parallel_size,
+            self.worker.parallel_config.prefill_context_parallel_size,
+        )
+        stats_resume_iterations = _synchronize_expert_load_stats_iterations(
+            self.worker.model_runner,
+            store,
+            str(round_key),
+            dead_ep_ranks,
+            self.worker.parallel_config.cpu_distributed_timeout,
+        )
         self._clean_worker_state()
-        reset_eplb_async_state(self.worker.model_runner)
+        reset_eplb_async_state(
+            self.worker.model_runner, stats_resume_iterations=stats_resume_iterations
+        )
         if self.worker.parallel_config.data_parallel_size > 1:
             get_ep_all2all_manager().clean_buffers()
             world_size = self.worker.parallel_config.world_size

@@ -8,7 +8,8 @@ from typing import Any
 import torch
 
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import CompilationConfig, CompilationMode
+from vllm.config import CompilationConfig, CompilationMode, EPLBConfig
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.platforms import current_platform
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
@@ -28,9 +29,19 @@ class FakeMemoryProfiler:
 class FakeEplbState:
     instances: list["FakeEplbState"] = []
 
-    def __init__(self, parallel_config: Any, device: torch.device):
+    def __init__(
+        self,
+        parallel_config: Any,
+        device: torch.device,
+        trace_window_size: int = 0,
+        track_stats: bool = False,
+        expert_load_state: Any = None,
+    ):
         self.parallel_config = parallel_config
         self.device = device
+        self.trace_window_size = trace_window_size
+        self.track_stats = track_stats
+        self.expert_load_state = expert_load_state
         self.add_model_calls: list[tuple[Any, Any, str | None]] = []
         self.step_calls: list[tuple[bool, bool, bool]] = []
         self.async_started = False
@@ -48,7 +59,20 @@ class FakeEplbState:
     ) -> None:
         self.add_model_calls.append((model, model_config, model_name))
 
-    def step(self, is_dummy: bool, is_profile: bool, *, log_stats: bool) -> None:
+    def _update_layer_should_record(
+        self, *, log_stats: bool, stats_record: bool
+    ) -> None:
+        pass
+
+    def step(
+        self,
+        is_dummy: bool,
+        is_profile: bool,
+        *,
+        log_stats: bool,
+        stats_record: bool = False,
+        stats_trace: bool = False,
+    ) -> None:
         self.step_calls.append((is_dummy, is_profile, log_stats))
 
     def start_async_loop(self) -> None:
@@ -63,6 +87,7 @@ class FakeEplbState:
 
 def _make_runner(**overrides: Any) -> Any:
     runner: Any = mrv2.GPUModelRunner.__new__(mrv2.GPUModelRunner)
+    runner._summary_job_owner = mrv2._SummaryJobOwner()
     runner.device = torch.device("cpu")
     runner.model_config = SimpleNamespace(model="test-model", logits_processors=None)
     runner.req_states = SimpleNamespace(
@@ -79,13 +104,15 @@ def _make_runner(**overrides: Any) -> Any:
         enable_eplb=True,
         enable_elastic_ep=False,
         enable_batch_sharded_sampling=False,
-        eplb_config=SimpleNamespace(log_balancedness=True),
+        eplb_config=EPLBConfig(log_balancedness=True),
     )
     runner.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
     runner.vllm_config = SimpleNamespace(
         compilation_config=runner.compilation_config,
         load_config=runner.load_config,
         model_config=runner.model_config,
+        parallel_config=runner.parallel_config,
+        expert_load_stats_config=ExpertLoadStatsConfig(),
         num_spec_tokens_for_verification=0,
     )
     runner.lora_config = None
@@ -107,7 +134,12 @@ def _make_runner(**overrides: Any) -> Any:
         post_forward=lambda *_, **__: None,
         add_kv_checksums=lambda output: output,
     )
-    runner.eplb = eplb.EPLBController(runner.parallel_config, runner.device)
+    runner.eplb = eplb.EPLBController(
+        runner.parallel_config,
+        runner.device,
+        summary_job_owner=runner._summary_job_owner,
+    )
+    runner.expert_load_stats = None
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)
     runner.pooling_runner = None
     runner.execute_model_state = None
@@ -157,6 +189,7 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
     assert runner.eplb_state is not None
     assert runner.eplb_state.add_model_calls == [(model, runner.model_config, None)]
     assert runner.eplb_state.async_started is True
+    assert runner.expert_load_stats is None
 
 
 def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
@@ -185,6 +218,7 @@ def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
     # A scaling-up worker registers so it can join the EPLB communicator.
     assert runner.eplb_state.add_model_calls == [(model, runner.model_config, None)]
     assert runner.eplb_state.async_started is False
+    assert runner.expert_load_stats is None
 
 
 def test_v2_setup_eplb_from_mapping_updates_state_in_place():
@@ -218,6 +252,9 @@ def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
 
         def set_eplb_state(self, state) -> None:
             self.eplb_state = state
+
+        def set_expert_load_stats(self, stats) -> None:
+            self.expert_load_stats = stats
 
         def free_unused_weights(self, target_model) -> None:
             return None

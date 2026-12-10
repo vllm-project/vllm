@@ -16,6 +16,7 @@ import pytest_asyncio
 import requests
 
 from tests.utils import RemoteOpenAIServer
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
@@ -119,6 +120,61 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
 
     assert not store.values
     assert coordinator.prepared_scale is None
+
+
+@pytest.mark.asyncio
+async def test_external_elastic_ep_prepare_accepts_singleton_explicit_stats(
+    monkeypatch,
+):
+    parallel = SimpleNamespace(
+        data_parallel_rank=0,
+        elastic_ep_max_dp_size=4,
+        enable_expert_parallel=True,
+        enable_elastic_ep=True,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        data_parallel_master_ip="127.0.0.1",
+        _coord_store_port=12345,
+        eplb_config=SimpleNamespace(num_redundant_experts=2),
+    )
+    config = SimpleNamespace(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True),
+        parallel_config=parallel,
+        model_config=SimpleNamespace(get_num_experts=lambda: 2),
+    )
+    client = SimpleNamespace(vllm_config=config)
+    coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
+    control_store, reconfig_store = DictStore({}), DictStore({})
+    bootstrap = SimpleNamespace(
+        new_data_parallel_size=1,
+        new_data_parallel_master_ip="127.0.0.1",
+        coord_store_port=12346,
+    )
+
+    async def call_utility_async(*args):
+        return None
+
+    async def wait_for_ready(*args):
+        return None
+
+    client.call_utility_async = call_utility_async
+    monkeypatch.setattr(
+        "vllm.distributed.utils.get_cached_tcp_store_client",
+        lambda *args: control_store,
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "_prepare_reconfig_bootstrap",
+        lambda *args: ("singleton", bootstrap),
+    )
+    monkeypatch.setattr(coordinator, "_get_reconfig_store", lambda: reconfig_store)
+    monkeypatch.setattr(coordinator, "_wait_for_ready_ranks", wait_for_ready)
+
+    await coordinator.prepare(2, 1)
+
+    assert coordinator.prepared_scale is not None
+    assert coordinator.prepared_scale.bootstrap.new_data_parallel_size == 1
+    assert control_store.get(coordinator.key("singleton", "prepared")) == b"1"
 
 
 @pytest.mark.asyncio
