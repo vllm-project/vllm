@@ -8,12 +8,10 @@ order, so they can exchange KV cache blocks. The identity covers the target mode
 only: draft model KV is checked by the connectors that transfer it.
 """
 
-import json
 from dataclasses import dataclass
-from typing import Any
 
 from vllm.config import VllmConfig
-from vllm.config.utils import hash_factors
+from vllm.config.utils import hash_factors, normalize_value
 from vllm.model_executor.model_loader.checkpoint_digest import path_checkpoint_digest
 
 # Compile factors that do not change the KV bytes. Fields added to the configs
@@ -85,21 +83,20 @@ class KVIdentity:
 
 
 def kv_config_factors(vllm_config: VllmConfig) -> dict[str, object]:
-    model_factors = vllm_config.model_config.compile_factors()
+    model_config = vllm_config.model_config
+    model_factors = model_config.compile_factors()
     cache_factors = vllm_config.cache_config.compile_factors()
     attention_factors = vllm_config.attention_config.compile_factors()
-    model: dict[str, Any] = {
+    model = {
         k: v for k, v in model_factors.items() if k not in MODEL_FACTORS_OUTSIDE_KV
     }
-    # Serialized HF configs record the running Transformers version, which does not
-    # change the KV. They are JSON, or key-value pairs if JSON cannot serialize them.
+    # Every HF config value counts, defaults included, except the running
+    # Transformers version and the path the config was loaded from.
     for key in ("hf_config", "hf_text_config"):
-        serialized = model[key]
-        values = (
-            json.loads(serialized) if isinstance(serialized, str) else dict(serialized)
-        )
-        values.pop("transformers_version", None)
-        model[key] = values
+        values = getattr(model_config, key).to_dict()
+        values.pop("transformers_version")
+        values.pop("_name_or_path", None)
+        model[key] = normalize_value(values)
     return {
         "model": model,
         "cache": {
