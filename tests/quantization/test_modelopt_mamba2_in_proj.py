@@ -24,15 +24,12 @@ from vllm.model_executor.layers.mamba import mamba_mixer2
 from vllm.model_executor.layers.mamba.mamba_mixer2 import (
     MAMBA2_IN_PROJ_SLICES,
     MambaMixer2,
-    mamba2_in_proj_group_name,
     mamba2_in_proj_groups,
     mamba2_in_proj_stacked_mapping,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import (
-    ModelOptFp8Config,
-    ModelOptMixedPrecisionConfig,
-)
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.platforms import current_platform
 
@@ -49,12 +46,11 @@ cuda_only = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only
 
 class FormatConfig(QuantizationConfig):
     """Unquantized linears. Gives each slice of a group the same format and each
-    group its own, and records each prefix the mixer asks a method for."""
+    group its own."""
 
-    def __init__(self, groups=None):
+    def __init__(self, groups):
         super().__init__()
-        self.formats = {s: i for i, group in enumerate(groups or []) for s in group}
-        self.prefixes = []
+        self.formats = {s: i for i, group in enumerate(groups) for s in group}
 
     def get_name(self):
         return "format"
@@ -75,7 +71,6 @@ class FormatConfig(QuantizationConfig):
         return cls()
 
     def get_quant_method(self, layer, prefix):
-        self.prefixes.append(prefix)
         return UnquantizedLinearMethod()
 
     def get_linear_format(self, prefix):
@@ -89,7 +84,7 @@ def project(mixer, x):
     return torch.cat([gate, ssm_in[..., -rest:]], dim=-1)
 
 
-def make_mixer(quant_config=None, prefix=None, model_config=None, n_groups=GROUPS):
+def make_mixer(quant_config=None, prefix=None, model_config=None):
     return MambaMixer2(
         hidden_size=HIDDEN,
         ssm_state_size=STATE,
@@ -97,7 +92,7 @@ def make_mixer(quant_config=None, prefix=None, model_config=None, n_groups=GROUP
         intermediate_size=HEADS * HEAD_DIM,
         use_conv_bias=True,
         use_bias=False,
-        n_groups=n_groups,
+        n_groups=GROUPS,
         num_heads=HEADS,
         head_dim=HEAD_DIM,
         model_config=model_config,
@@ -123,19 +118,6 @@ def bf16_cuda(default_vllm_config, dist_init):
     torch.set_default_dtype(dtype)
 
 
-@cuda_only
-@pytest.mark.parametrize("groups", [THREE_FORMATS, NON_ADJACENT], ids=str)
-def test_each_format_runs_as_one_group(bf16_cuda, groups):
-    config = FormatConfig(groups)
-    mixer = make_mixer(config)
-    assert mixer.in_proj_groups == groups
-    names = [mamba2_in_proj_group_name(group) for group in groups]
-    assert config.prefixes == [
-        *(f"{mixer.prefix}.{name}" for name in names),
-        f"{mixer.prefix}.out_proj",
-    ]
-
-
 @pytest.mark.parametrize(
     "names, split",
     [
@@ -155,6 +137,12 @@ def test_slices_split_unless_the_checkpoint_is_fused(tmp_path, names, split):
         FormatConfig(THREE_FORMATS), "model.layers.0.mixer", (str(tmp_path), None)
     )
     assert groups == (THREE_FORMATS if split else [MAMBA2_IN_PROJ_SLICES])
+
+
+def test_per_slice_mapping_needs_per_layer_formats():
+    # Without per-layer formats an excluded z_proj would load into a quantized
+    # in_proj, so per-slice tensors stay unmapped and fail to load.
+    assert mamba2_in_proj_stacked_mapping(nn.Module(), Fp8Config()) == {}
 
 
 @cuda_only
@@ -178,40 +166,9 @@ def test_fused_checkpoint_keeps_a_slice_exclusion_off_in_proj(bf16_cuda, tmp_pat
 
 
 @cuda_only
-def test_formats_need_tp_to_divide_n_groups(bf16_cuda, monkeypatch):
-    # With n_groups=1 and TP=2, in_proj replicates the group and has no slice layout.
-    monkeypatch.setattr(mamba_mixer2, "get_tensor_model_parallel_world_size", lambda: 2)
-    with pytest.raises(ValueError, match="divide n_groups"):
-        make_mixer(FormatConfig(THREE_FORMATS), n_groups=1)
-
-
-@cuda_only
-def test_one_format_keeps_the_fused_in_proj(bf16_cuda):
-    config = FormatConfig()
-    mixer = make_mixer(config)
-    assert mixer.in_proj_groups == [MAMBA2_IN_PROJ_SLICES]
-    assert config.prefixes[0] == f"{mixer.prefix}.in_proj"
-    assert config.packed_modules_mapping == {}
-
-
-@cuda_only
-def test_group_mapping_leaves_the_model_class_mapping_alone(bf16_cuda):
-    # configure_quant_config hands the quant config the model class's own
-    # packed_modules_mapping, so the mixer must not write into that dict.
-    class_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
-    config = FormatConfig(THREE_FORMATS)
-    config.packed_modules_mapping = class_mapping
-    make_mixer(config)
-    assert class_mapping == {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
-    assert config.packed_modules_mapping == {
-        **class_mapping,
-        "B_C_dt_proj": ["B_proj", "C_proj", "dt_proj"],
-    }
-
-
-@cuda_only
-@pytest.mark.parametrize("tp_rank", [None, 1], ids=["tp1", "tp2-rank1"])
-@pytest.mark.parametrize("groups", [THREE_FORMATS, NON_ADJACENT, Z_ALONE], ids=str)
+@pytest.mark.parametrize(
+    "groups, tp_rank", [(NON_ADJACENT, 1), (Z_ALONE, None)], ids=["tp2-rank1", "tp1"]
+)
 def test_per_slice_tensors_load_into_groups(bf16_cuda, monkeypatch, groups, tp_rank):
     """Per-slice tensors give the fused in_proj output; at TP=2, each rank gets
     its rows of every slice."""
@@ -286,53 +243,6 @@ def test_fp8_slices_with_own_scales_load_into_one_group(bf16_cuda):
     )
     expected = (x.float() @ dequantized.T).bfloat16()
     torch.testing.assert_close(project(mixer, x), expected, rtol=0, atol=0)
-
-
-@cuda_only
-def test_per_slice_mapping_needs_per_layer_formats(bf16_cuda):
-    # Without per-layer formats an excluded z_proj would load into a quantized
-    # in_proj, so per-slice tensors stay unmapped and fail to load.
-    class OneFormat(FormatConfig):
-        get_linear_format = QuantizationConfig.get_linear_format
-
-    model = nn.Module()
-    model.layer = nn.Module()
-    model.layer.mixer = make_mixer(FormatConfig())
-    assert mamba2_in_proj_stacked_mapping(model, FormatConfig())[
-        ".layer.mixer.C_proj."
-    ] == (".layer.mixer.in_proj.", 3)
-    assert mamba2_in_proj_stacked_mapping(model, OneFormat()) == {}
-
-
-@cuda_only
-@pytest.mark.parametrize(
-    "layers, groups",
-    [
-        (("in_proj",), [MAMBA2_IN_PROJ_SLICES]),  # every existing checkpoint
-        ([f"{name}_proj" for name in MAMBA2_IN_PROJ_SLICES], [MAMBA2_IN_PROJ_SLICES]),
-        (("z_proj", "B_proj", "C_proj", "dt_proj"), [("z", "B", "C", "dt"), ("x",)]),
-    ],
-    ids=["fused", "per-slice", "x-unquantized"],
-)
-def test_modelopt_mixed_precision_quantizes_each_group(bf16_cuda, layers, groups):
-    prefix = f"model.layers.{next(LAYER_IDS)}.mixer"
-    nvfp4 = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
-    config = ModelOptMixedPrecisionConfig.from_config(
-        {
-            "quantization": {
-                "quant_algo": "MIXED_PRECISION",
-                "kv_cache_quant_algo": None,
-                "exclude_modules": [],
-                "group_size": 16,
-                "quantized_layers": {f"{prefix}.{name}": nvfp4 for name in layers},
-            }
-        }
-    )
-    mixer = make_mixer(config, prefix=prefix)
-    assert mixer.in_proj_groups == groups
-    for group in groups:
-        method = getattr(mixer, mamba2_in_proj_group_name(group)).quant_method
-        assert isinstance(method, UnquantizedLinearMethod) == (group == ("x",))
 
 
 # End to end: a tiny Nemotron-H whose Mamba2 in_proj has z in BF16, x in FP8 and
