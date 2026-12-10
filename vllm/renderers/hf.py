@@ -60,6 +60,7 @@ from vllm.transformers_utils.chat_templates import (
 from vllm.transformers_utils.processor import cached_get_processor
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
+from vllm.utils.sparse_utils import TensorDecodeBudget
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
@@ -85,7 +86,7 @@ if TYPE_CHECKING:
         ConversationMessage,
     )
 
-    from .inputs import DictPrompt
+    from .inputs import DictPrompt, SingletonTokPrompt
     from .params import ChatParams, TokenizeParams
 
 logger = init_logger(__name__)
@@ -244,12 +245,33 @@ def _build_mixed_prompt_embeds(
     token_ids: list[int],
     prompt_embeds_tensors: Sequence[torch.Tensor],
     positions: list[tuple[int, int]],
+    budget: TensorDecodeBudget | None = None,
 ) -> tuple[torch.Tensor, list[bool]]:
     """Build the full-length `prompt_embeds` tensor and the `is_token_ids`
     mask aligned to `token_ids`."""
     total_len = len(token_ids)
     hidden_size = prompt_embeds_tensors[0].shape[1]
     dtype = prompt_embeds_tensors[0].dtype
+
+    max_bytes = envs.VLLM_MAX_EMBED_DECODE_BYTES
+    if max_bytes > 0:
+        tensor_bytes = sum(
+            tensor.untyped_storage().nbytes() for tensor in prompt_embeds_tensors
+        )
+        combined_bytes = (
+            total_len * hidden_size * torch.empty((), dtype=dtype).element_size()
+        )
+        total_bytes = tensor_bytes + combined_bytes
+        if budget is not None:
+            budget.reserve(combined_bytes, parameter="prompt_embeds")
+        elif total_bytes > max_bytes:
+            raise VLLMValidationError(
+                f"`prompt_embeds` parts and the combined prompt would allocate "
+                f"{total_bytes} bytes, exceeding the {max_bytes} byte request "
+                "limit. Set VLLM_MAX_EMBED_DECODE_BYTES to increase this limit.",
+                parameter="prompt_embeds",
+                value=total_bytes,
+            )
 
     full_embeds = torch.zeros(total_len, hidden_size, dtype=dtype)
     is_token_ids = torch.ones(total_len, dtype=torch.bool)
@@ -1194,6 +1216,36 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         if getattr(self.model_config, "enable_prompt_embeds", False):
             _ensure_prompt_embeds_placeholder_token(tokenizer)
 
+    @override
+    def _render_messages_with_budget(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+        prompt_embeds_budget: TensorDecodeBudget,
+        tok_params: TokenizeParams,
+    ) -> tuple[list[ConversationMessage], DictPrompt]:
+        return self.render_messages(
+            messages,
+            params,
+            prompt_embeds_budget=prompt_embeds_budget,
+            tokenize_params=tok_params,
+        )
+
+    @override
+    async def _render_messages_async_with_budget(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+        prompt_embeds_budget: TensorDecodeBudget,
+        tok_params: TokenizeParams,
+    ) -> tuple[list[ConversationMessage], DictPrompt]:
+        return await self.render_messages_async(
+            messages,
+            params,
+            prompt_embeds_budget=prompt_embeds_budget,
+            tokenize_params=tok_params,
+        )
+
     def _replace_executor(self) -> None:
         """Replace the inner render pool after a stuck worker.
 
@@ -1249,8 +1301,13 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        *,
+        prompt_embeds_budget: TensorDecodeBudget | None = None,
+        tokenize_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         model_config = self.model_config
+        if prompt_embeds_budget is None:
+            prompt_embeds_budget = TensorDecodeBudget()
         tokenizer = self.get_tokenizer()
 
         prompt_embeds_placeholder_token_id: int | None = None
@@ -1265,6 +1322,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             content_format=self._resolve_content_format(params),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            prompt_embeds_budget=prompt_embeds_budget,
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1347,13 +1405,20 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             if params.mm_processor_kwargs:
                 cast(dict, prompt)["mm_processor_kwargs"] = params.mm_processor_kwargs
         elif prompt_embeds_tensors:
-            # Pure mode: no other MM data, mutate prompt to EmbedsPrompt shape.
             assert prompt_embeds_placeholder_token_id is not None
-            self._apply_prompt_embeds_to_prompt(
-                prompt,
-                prompt_embeds_tensors,
-                prompt_embeds_placeholder_token_id,
-            )
+            if tokenize_params is None:
+                self._apply_prompt_embeds_to_prompt(
+                    prompt,
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                    prompt_embeds_budget,
+                )
+            else:
+                cast(dict, prompt)["_deferred_prompt_embeds"] = (
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                    prompt_embeds_budget,
+                )
 
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -1366,8 +1431,13 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        *,
+        prompt_embeds_budget: TensorDecodeBudget | None = None,
+        tokenize_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         model_config = self.model_config
+        if prompt_embeds_budget is None:
+            prompt_embeds_budget = TensorDecodeBudget()
         tokenizer = self.get_tokenizer()
 
         prompt_embeds_placeholder_token_id: int | None = None
@@ -1382,6 +1452,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             content_format=self._resolve_content_format(params),
             media_io_kwargs=params.media_io_kwargs,
             mm_processor_kwargs=params.mm_processor_kwargs,
+            prompt_embeds_budget=prompt_embeds_budget,
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
@@ -1462,11 +1533,19 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 cast(dict, prompt)["mm_processor_kwargs"] = params.mm_processor_kwargs
         elif prompt_embeds_tensors:
             assert prompt_embeds_placeholder_token_id is not None
-            self._apply_prompt_embeds_to_prompt(
-                prompt,
-                prompt_embeds_tensors,
-                prompt_embeds_placeholder_token_id,
-            )
+            if tokenize_params is None:
+                self._apply_prompt_embeds_to_prompt(
+                    prompt,
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                    prompt_embeds_budget,
+                )
+            else:
+                cast(dict, prompt)["_deferred_prompt_embeds"] = (
+                    prompt_embeds_tensors,
+                    prompt_embeds_placeholder_token_id,
+                    prompt_embeds_budget,
+                )
 
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -1540,11 +1619,121 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
 
         return engine_input
 
+    def _process_singleton(
+        self,
+        prompt: SingletonTokPrompt,
+        *,
+        skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
+    ) -> Any:
+        self._expand_deferred_prompt_embeds(prompt, tok_params)
+        return super()._process_singleton(
+            prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
+
+    async def _process_singleton_async(
+        self,
+        prompt: SingletonTokPrompt,
+        *,
+        skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
+    ) -> Any:
+        self._expand_deferred_prompt_embeds(prompt, tok_params)
+        return await super()._process_singleton_async(
+            prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
+
+    def _expand_deferred_prompt_embeds(
+        self,
+        prompt: SingletonTokPrompt,
+        tok_params: TokenizeParams | None,
+    ) -> None:
+        prompt_embeds_info = cast(dict, prompt).pop("_deferred_prompt_embeds", None)
+        if prompt_embeds_info is None:
+            return
+
+        tensors, placeholder_token_id, budget = prompt_embeds_info
+        token_ids = cast(list[int] | None, prompt.get("prompt_token_ids"))
+        if token_ids is None:
+            raise RuntimeError(_MISSING_PROMPT_TOKEN_IDS_ERROR)
+
+        num_placeholders = token_ids.count(placeholder_token_id)
+        if num_placeholders == 0:
+            return
+        if num_placeholders > len(tensors):
+            raise ValueError(
+                f"Expected at most {len(tensors)} prompt_embeds placeholder "
+                f"tokens in the rendered prompt, found {num_placeholders}."
+            )
+
+        if num_placeholders < len(tensors):
+            side = (tok_params.truncation_side if tok_params else None) or (
+                self.tokenizer.truncation_side
+            )
+            tensors = (
+                tensors[-num_placeholders:]
+                if side == "left"
+                else tensors[:num_placeholders]
+            )
+
+        if tok_params is not None and tok_params.truncate_prompt_tokens is not None:
+            expanded_length = (
+                len(token_ids)
+                - num_placeholders
+                + sum(tensor.shape[0] for tensor in tensors)
+            )
+            truncation = tok_params._truncation_slice(self.tokenizer, expanded_length)
+            if truncation is not None:
+                keep_start, keep_stop, _ = truncation.indices(expanded_length)
+                new_token_ids: list[int] = []
+                new_tensors: list[torch.Tensor] = []
+                tensor_index = 0
+                expanded_offset = 0
+                for token_id in token_ids:
+                    if token_id != placeholder_token_id:
+                        if keep_start <= expanded_offset < keep_stop:
+                            new_token_ids.append(token_id)
+                        expanded_offset += 1
+                        continue
+
+                    tensor = tensors[tensor_index]
+                    tensor_index += 1
+                    span_end = expanded_offset + tensor.shape[0]
+                    span_start = max(expanded_offset, keep_start)
+                    span_stop = min(span_end, keep_stop)
+                    if span_start < span_stop:
+                        new_token_ids.append(token_id)
+                        new_tensors.append(
+                            tensor[
+                                span_start - expanded_offset : span_stop
+                                - expanded_offset
+                            ]
+                        )
+                    expanded_offset = span_end
+
+                token_ids[:] = new_token_ids
+                tensors = new_tensors
+
+        if tok_params is not None:
+            tok_params.validate_token_count(
+                len(token_ids)
+                - token_ids.count(placeholder_token_id)
+                + sum(tensor.shape[0] for tensor in tensors)
+            )
+
+        if not tensors:
+            return
+
+        self._apply_prompt_embeds_to_prompt(
+            prompt, list(tensors), placeholder_token_id, budget
+        )
+
     @staticmethod
     def _apply_prompt_embeds_to_prompt(
         prompt: DictPrompt,
         prompt_embeds_tensors: list[torch.Tensor],
         placeholder_token_id: int,
+        budget: TensorDecodeBudget | None = None,
     ) -> None:
         """Mutate `prompt` from `TokensPrompt` to `EmbedsPrompt` shape.
 
@@ -1578,7 +1767,10 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         embeds_prompt = cast(EmbedsPrompt, prompt)
         embeds_prompt["prompt_token_ids"] = expanded
         full_embeds, is_token_ids_mask = _build_mixed_prompt_embeds(
-            expanded, prompt_embeds_tensors, positions
+            expanded,
+            prompt_embeds_tensors,
+            positions,
+            budget,
         )
         embeds_prompt["prompt_embeds"] = full_embeds
         embeds_prompt["prompt_is_token_ids"] = is_token_ids_mask

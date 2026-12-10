@@ -611,27 +611,27 @@ class TokenizeParams:
 
     def _token_len_check(self, tokenizer: TokenizerLike | None, tokens: _S) -> _S:
         """Apply length checks to prompt tokens if necessary."""
-        max_input_tokens = self.max_input_tokens
-        if max_input_tokens is None:
-            return tokens
-
-        if len(tokens) > max_input_tokens:
-            token_count = len(tokens)
-            # The tokenizer may have truncated the prompt to
-            # max_input_tokens + 1 (see get_encode_kwargs), so the
-            # actual prompt length could be larger.
-            qualifier = "at least " if token_count == max_input_tokens + 1 else ""
-            raise VLLMValidationError(
-                f"This model's maximum context length is "
-                f"{self.max_total_tokens} tokens. However, your prompt "
-                f"contains {qualifier}{token_count} input tokens, which "
-                f"exceeds this limit even without any output tokens. "
-                f"Please reduce the length of the input prompt.",
-                parameter="input_tokens",
-                value=token_count,
-            )
-
+        self.validate_token_count(len(tokens))
         return tokens
+
+    def validate_token_count(self, token_count: int) -> None:
+        """Validate a prompt length without materializing its token sequence."""
+        max_input_tokens = self.max_input_tokens
+        if max_input_tokens is None or token_count <= max_input_tokens:
+            return
+
+        # Tokenizers may cap the returned sequence at max_input_tokens + 1,
+        # so the actual prompt length could be larger.
+        qualifier = "at least " if token_count == max_input_tokens + 1 else ""
+        raise VLLMValidationError(
+            f"This model's maximum context length is "
+            f"{self.max_total_tokens} tokens. However, your prompt "
+            f"contains {qualifier}{token_count} input tokens, which "
+            f"exceeds this limit even without any output tokens. "
+            f"Please reduce the length of the input prompt.",
+            parameter="input_tokens",
+            value=token_count,
+        )
 
     def _validate_tokens(self, tokenizer: TokenizerLike | None, tokens: _S) -> _S:
         """Apply all validators to a token sequence."""

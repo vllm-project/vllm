@@ -39,6 +39,7 @@ from vllm.transformers_utils.processor import get_video_processor_cls_name
 from vllm.utils import random_uuid
 from vllm.utils.collection_utils import is_list_of, is_list_of_numbers
 from vllm.utils.import_utils import LazyLoader
+from vllm.utils.sparse_utils import TensorDecodeBudget
 
 from ...connections import MediaRequestDownloadBudget
 from .content_parser import (
@@ -58,6 +59,7 @@ class MediaRequestBudgets:
     download: MediaRequestDownloadBudget = field(
         default_factory=MediaRequestDownloadBudget
     )
+    prompt_embeds: TensorDecodeBudget = field(default_factory=TensorDecodeBudget)
 
 
 _media_request_budgets: ContextVar[MediaRequestBudgets | None] = ContextVar(
@@ -73,6 +75,12 @@ def use_media_request_budgets(budgets: MediaRequestBudgets) -> Generator[None]:
         yield
     finally:
         _media_request_budgets.reset(token)
+
+
+def get_prompt_embeds_budget() -> TensorDecodeBudget | None:
+    """Return the prompt-embedding budget for the active request, if any."""
+    budgets = _media_request_budgets.get()
+    return budgets.prompt_embeds if budgets is not None else None
 
 
 if TYPE_CHECKING:
@@ -251,6 +259,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         self,
         model_config: ModelConfig,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        prompt_embeds_budget: TensorDecodeBudget | None = None,
     ):
         super().__init__()
 
@@ -263,6 +272,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         budgets = _media_request_budgets.get() or MediaRequestBudgets()
         self.decoded_budget = budgets.decoded
         self.download_budget = budgets.download
+        self.prompt_embeds_budget = prompt_embeds_budget or budgets.prompt_embeds
 
     @cached_property
     def use_unified_vision_chunk_modality(self) -> bool:
@@ -586,24 +596,27 @@ class AsyncMultiModalItemTracker(BaseMultiModalItemTracker[_AsyncMultiModalItem]
         item_groups = list(self._items_by_modality.items())
         # Break the parser <-> tracker reference cycle once items are snapshotted.
         self._items_by_modality.clear()
-        items = [item for _, group in item_groups for item in group]
-        results = await asyncio.gather(
-            *(item() for item in items), return_exceptions=True
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                # Gathering with return_exceptions=True lets every task finish
-                # (or itself fail) before we raise, instead of abandoning
-                # still-in-flight fetches (real network/thread-pool work) the
-                # moment the first one fails.
-                raise result
 
+        async def resolve_group(modality: str, group: list[_AsyncMultiModalItem]):
+            if modality == "prompt_embeds":
+                return [await item() for item in group]
+
+            return await asyncio.gather(
+                *(item() for item in group), return_exceptions=True
+            )
+
+        results_by_group = await asyncio.gather(
+            *(resolve_group(modality, group) for modality, group in item_groups),
+            return_exceptions=True,
+        )
         resolved_items_by_modality: dict[str, list[Any]] = {}
-        result_idx = 0
-        for modality, group in item_groups:
-            next_result_idx = result_idx + len(group)
-            resolved_items_by_modality[modality] = results[result_idx:next_result_idx]
-            result_idx = next_result_idx
+        for (modality, _), results in zip(item_groups, results_by_group):
+            if isinstance(results, BaseException):
+                raise results
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            resolved_items_by_modality[modality] = results
 
         mm_processor = (
             self.mm_processor if self._model_config.is_multimodal_model else None
