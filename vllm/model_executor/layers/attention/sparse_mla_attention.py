@@ -674,6 +674,12 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             or use_shardq
         ):
             return SparseMLAPrefillRoute.SPARSE_MQA
+        # The MHA routes gather cached context in the cache's own format,
+        # which packed latent rows do not have.
+        if chunked_context is not None and getattr(
+            self.kv_cache_spec, "cache_dtype_str", None
+        ) in ("mxfp4_mla", "octave3_mla"):
+            return SparseMLAPrefillRoute.SPARSE_MQA
         if prefill_max_seq_len <= self.topk_tokens:
             # Dense MHA cannot be used under PCP+DCP.
             if self.use_pcp and self.dcp_world_size > 1:

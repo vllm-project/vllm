@@ -280,7 +280,8 @@ def _use_rocm_sparse_triton(
     """
     return (
         not kv_cache_dtype.startswith("fp8")
-        and head_size == kv_lora_rank
+        # Packed latent rows (with or without rope dims) only have Triton reads.
+        and (head_size == kv_lora_rank or kv_cache_dtype in _PACKED_LATENT_DTYPES)
         and (num_prefills > 0 or num_decodes > 0)
     )
 
@@ -660,16 +661,26 @@ _OCTAVE3_SLOT_MAPS: dict[tuple[torch.device, int], torch.Tensor] = {}
 # Expand a prefill step's requests to BF16 once from one prefill token per this
 # many context tokens: each query reads topk rows for every head.
 _OCTAVE3_EXPAND_ROWS_PER_TOKEN = 256
+# Cap on the BF16 expansion (rows of 1152 bytes at 576 dims): above it the
+# prefill tokens read the packed rows in place instead.
+_OCTAVE3_EXPAND_MAX_ROWS = 1 << 20
+
+
+def _octave3_expand_pays(prefill_tokens: int, rows: int) -> bool:
+    return (
+        prefill_tokens * _OCTAVE3_EXPAND_ROWS_PER_TOKEN >= rows
+        and rows <= _OCTAVE3_EXPAND_MAX_ROWS
+    )
 
 
 def _octave3_prefill_rows(
     kv: torch.Tensor,
     md: "ROCMAiterMLASparseMetadata",
-    latent_dim: int,
+    head_size: int,
     block_stride_rows: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """BF16 rows of the step's prefill requests and the ragged indices remapped
-    to them: ([rows, 1, latent], indices). Only the prefill tokens' entries of
+    to them: ([rows, 1, head_size], indices). Only the prefill tokens' entries of
     the returned indices are meaningful."""
     from vllm.v1.attention.ops.octave_mla.read import expand_octave3_rows
 
@@ -677,11 +688,13 @@ def _octave3_prefill_rows(
     bs = md.block_size
     # Every position below the step's longest sequence, per prefill request:
     # flat row block * block_stride_rows + offset (flat_kv_row_view).
-    pos = torch.arange(md.max_seq_len, device=kv.device)
+    # At least 16 rows: Triton specializes a row count of 1 to a constant,
+    # which AITER's gluon sparse MLA cannot take.
+    pos = torch.arange(max(md.max_seq_len, 16), device=kv.device)
     table = md.block_table[md.num_decodes : md.num_decodes + md.num_prefills]
     page = (pos // bs).clamp(max=table.shape[1] - 1)
     slots = (table.long()[:, page] * block_stride_rows + pos % bs).reshape(-1)
-    rows = expand_octave3_rows(kv.view(num_slots, -1), slots, latent_dim)
+    rows = expand_octave3_rows(kv.view(num_slots, -1), slots, head_size)
     key = (kv.device, num_slots)
     slot_map = _OCTAVE3_SLOT_MAPS.get(key)
     if slot_map is None:
@@ -695,7 +708,7 @@ def _octave3_prefill_rows(
     )
     idx = md.paged_kv_indices
     remapped = torch.where(idx >= 0, slot_map[idx.clamp(0, num_slots - 1)], -1)
-    return rows.view(-1, 1, latent_dim), remapped
+    return rows.view(-1, 1, head_size), remapped
 
 
 _PACKED_LATENT_DTYPES = {
@@ -1505,7 +1518,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 f"{kv_cache_dtype} needs kv_lora_rank to be a power of two >= 128, "
                 f"got {rank}"
             )
-        if kv_cache_dtype in _PACKED_LATENT_DTYPES and self.qk_rope_head_dim != 0:
+        if kv_cache_dtype == "mxfp4_mla" and self.qk_rope_head_dim != 0:
             raise ValueError(
                 f"{kv_cache_dtype} stores only the latent, so it needs a rope-free "
                 f"(NoPE) model; got qk_rope_head_dim={self.qk_rope_head_dim}"
@@ -1613,6 +1626,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
         if kv_cache.numel() == 0:
             return
+        if kv_cache_dtype == "octave3_mla":
+            store_octave3_mla(kv_c_normed, slot_mapping.flatten(), kv_cache, k_pe)
+            return
         assert k_pe.numel() == 0, (
             f"{kv_cache_dtype} expects a rope-free latent, got k_pe with "
             f"{k_pe.numel()} elements"
@@ -1692,7 +1708,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     q.shape[1],
                 ).reshape(-1)
             packed = _PACKED_LATENT_DTYPES.get(self.kv_cache_dtype)
-            row_width = packed[0](self.kv_lora_rank) if packed else q.shape[-1]
+            row_width = (
+                packed[0](self.kv_lora_rank + self.qk_rope_head_dim)
+                if packed
+                else q.shape[-1]
+            )
             kv = kv_c_and_k_pe_cache.view(-1, 1, row_width)
             if kv_indptr is None:
                 kv_indptr = attn_metadata.paged_kv_indptr
@@ -1729,8 +1749,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 expand = (
                     self.kv_cache_dtype == "octave3_mla"
                     and attn_metadata.num_prefills > 0
-                    and (num_tokens - nd) * _OCTAVE3_EXPAND_ROWS_PER_TOKEN
-                    >= attn_metadata.num_prefills * attn_metadata.max_seq_len
+                    and _octave3_expand_pays(
+                        num_tokens - nd,
+                        attn_metadata.num_prefills * attn_metadata.max_seq_len,
+                    )
                     and not torch.cuda.is_current_stream_capturing()
                     and kv_indices is attn_metadata.paged_kv_indices
                 )
@@ -1747,11 +1769,29 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 ]
                 if expand:
                     rows, remapped = _octave3_prefill_rows(
-                        kv, attn_metadata, self.kv_lora_rank, self._block_stride_rows
+                        kv,
+                        attn_metadata,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                        self._block_stride_rows,
                     )
                     parts.append((nd, num_tokens, rows, "auto", remapped))
                 for lo, hi, part_kv, part_dtype, part_indices in parts:
                     if lo == hi:
+                        continue
+                    if part_dtype == "auto" and self.qk_rope_head_dim and expand:
+                        # Expanded 576-wide BF16 rows: AITER's sparse MLA reads
+                        # latent + rope natively (the generic kernel pads to 1024).
+                        rocm_aiter_ops.triton_sparse_mla_fwd(
+                            q[lo:hi],
+                            part_kv.view(-1, 1, 1, q.shape[-1]),
+                            output[lo:hi],
+                            self.scale,
+                            kv_indptr[lo : hi + 1],
+                            part_indices,
+                            kv_lora_rank=self.kv_lora_rank,
+                            qk_rope_head_dim=self.qk_rope_head_dim,
+                            has_invalid=True,
+                        )
                         continue
                     rocm_sparse_attn_prefill(
                         q=q[lo:hi],
