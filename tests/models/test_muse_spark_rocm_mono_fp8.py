@@ -41,6 +41,7 @@ from vllm.models.muse_spark.amd.mono.kernels.k3 import (  # noqa: E402
     EL,
     HID,
     INTER,
+    POST_EPS,
     PRE_EPS,
     QKVG_ROWS,
     QROWS,
@@ -51,12 +52,15 @@ from vllm.models.muse_spark.amd.mono.kernels.k3 import (  # noqa: E402
 
 EPOCH, LAYER = 5, 7
 TAG = (EPOCH & 0x1FFFFFF) * 64 + LAYER + 1
-SENTINEL = 0x3F013F02  # a finite bf16 pair, finite as fp32 too
 # Peer regions that hold plain data; the others are (value, tag) word pairs.
 PLAIN = {
     "k3": {"hraw"},
     "k5": {"op", "xin", "hraw", "moep", "moem", "yt", "xn", "sg"},
 }
+# Peer regions whose values are fp32 sums of squares, not bf16 pairs: compared as
+# fp32 (`pushes32`), since read as bf16 pairs about 1 / 256 of the words decode
+# to inf / nan whatever their size.
+SUMSQ = {"k3": {"ssx"}, "k5": set()}
 
 
 class Rank:
@@ -153,6 +157,11 @@ class Rank:
             if name not in PLAIN[kind]:
                 tagged[off // 4 : (off + nbytes) // 4] = True
         self.tagged = tagged
+        sumsq = torch.zeros(nw, dtype=torch.bool, device=dev)
+        for name in SUMSQ[kind]:
+            off, nbytes = self.play[name]
+            sumsq[off // 4 : (off + nbytes) // 4] = True
+        self.sumsq = sumsq
         self.odd = (torch.arange(nw, device=dev) % 2) == 1
         self.launchers = {
             (fp8, kv8): self._build(fp8, kv8)
@@ -167,20 +176,19 @@ class Rank:
         )
         return self.mod.build(key)
 
-    def _prefill(self, own: torch.Tensor | None) -> torch.Tensor:
-        """Discovery (own None): every slot a sentinel; else seeded data in the
-        other ranks' slots and zeros (no tag) in this rank's own."""
+    def _prefill(self, own: torch.Tensor | None, seed: int = 7) -> torch.Tensor:
+        """Seeded data in every slot, tagged; with `own`, zeros (no tag) in this
+        rank's own slots. Discovery (own None) sees the same data as the real
+        launch, so the routing, and every slot whose index depends on it (the
+        16-row in-stream combine's per-pick pushes), is the same in both."""
         shape = self.peer.shape
-        if own is None:
-            words = torch.full(shape, SENTINEL, dtype=torch.int32, device="cuda")
-        else:
-            g = torch.Generator(device="cuda").manual_seed(7)
+        g = torch.Generator(device="cuda").manual_seed(seed)
 
-            def half():
-                v = torch.rand(shape, device="cuda", generator=g) * 1.5 + 0.25
-                return v.bfloat16().view(torch.int16).to(torch.int32) & 0xFFFF
+        def half():
+            v = torch.rand(shape, device="cuda", generator=g) * 1.5 + 0.25
+            return v.bfloat16().view(torch.int16).to(torch.int32) & 0xFFFF
 
-            words = (half() << 16) | half()
+        words = (half() << 16) | half()
         words[:, self.tagged & self.odd] = TAG
         if own is not None:
             words[own] = 0
@@ -188,10 +196,14 @@ class Rank:
         return words
 
     def launch(
-        self, fp8: bool, own: torch.Tensor | None = None, kv_fp8: bool = False
+        self,
+        fp8: bool,
+        own: torch.Tensor | None = None,
+        kv_fp8: bool = False,
+        seed: int = 7,
     ) -> dict:
         S, dev = self.S, "cuda"
-        before = self._prefill(own)
+        before = self._prefill(own, seed)
         self.scratch.zero_()
         self.health.zero_()
         cache = self.kv_cache8 if kv_fp8 else self.kv_cache
@@ -313,8 +325,13 @@ class Rank:
 
     def pushes(self, res: dict, own: torch.Tensor) -> torch.Tensor:
         """This rank's own peer values (tags dropped) as bf16 pairs."""
-        mask = own & ~(self.tagged & self.odd)[None, :]
+        mask = own & ~(self.tagged & self.odd)[None, :] & ~self.sumsq[None, :]
         return res["peer"][mask].contiguous().view(torch.bfloat16)
+
+    def pushes32(self, res: dict, own: torch.Tensor) -> torch.Tensor:
+        """This rank's own fp32 peer values (the sum-of-squares regions)."""
+        mask = own & ~(self.tagged & self.odd)[None, :] & self.sumsq[None, :]
+        return res["peer"][mask].contiguous().view(torch.float32)
 
 
 def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -347,6 +364,8 @@ def test_fp8_dense_launch_matches_bf16_on_dequantized_weights(S, next_rope) -> N
         assert ref[name].float().norm() > 0, name
         assert _rel(fp8[name], ref[name]) < 1e-3, name
     assert _rel(r.pushes(fp8, own), r.pushes(ref, own)) < 1e-3
+    if r.sumsq.any():
+        assert _rel(r.pushes32(fp8, own), r.pushes32(ref, own)) < 1e-3
 
     # Each scale tensor is read: doubling every other row scale of one target
     # (the norms after each projection would cancel a uniform factor) moves the
@@ -405,6 +424,8 @@ def test_fp8_dense_k3_ep_ring1_runs_the_copies(S) -> None:
     for name in OUTPUTS["k3"]:
         assert _rel(fp8[name], ref[name]) < 1e-3, name
     assert _rel(r.pushes(fp8, own), r.pushes(ref, own)) < 1e-3
+    if r.sumsq.any():
+        assert _rel(r.pushes32(fp8, own), r.pushes32(ref, own)) < 1e-3
 
     w2 = r.replicas[2]
     saved = w2.clone()
@@ -474,7 +495,12 @@ def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
     h = (hraw * rstd * r.w_pren.float()).bfloat16().float()
 
     a_got = _scratch_pairs(r, "a", P, INTER)
-    z_got = _scratch_pairs(r, "z", P, DM)
+    if S == 16:  # the in-stream combine's own copy (peer region zx, this parity)
+        off = r.play["zx"][0] // 4 + (TAG & 1) * P * DM
+        words = res["peer"][r.rank, off : off + P * DM].view(P, DM // 2, 2)[..., 0]
+        z_got = words.contiguous().view(torch.bfloat16).view(P, DM)
+    else:
+        z_got = _scratch_pairs(r, "z", P, DM)
     w13, w13s, w2, w2s = r.experts
     for e in used:
         el = e - r.rank * EL
@@ -488,3 +514,163 @@ def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
         z = (y * r.w_post.float()).bfloat16()
         assert _rel(a_got[ps], a) < 1e-2, e
         assert _rel(z_got[ps], z) < 1e-2, e
+
+
+def _exec_plan(used: list[int], ring1: bool) -> dict[int, tuple[int, int, int]]:
+    """Each routed expert's (executing rank, exec slot u, slot count nu) by the
+    placement rule: with ring1 rank r runs y_r of rank r + 1's routed experts (its
+    highest-indexed ones), the y chosen for the smallest max load, then the
+    smallest y_7; without, y = 0. A rank's exec slots are its kept routed experts
+    in ascending order, then the copies it takes, ascending."""
+    n = [sum(1 for e in used if e // EL == r) for r in range(W)]
+    ys = [0] * W
+    if ring1:
+        tot, mx = sum(n), max(n)
+        lo = (tot + W - 1) // W
+        win = None
+        for lane in range(64):
+            m, t = lo + (lane >> 4), lane & 15
+            ok = t <= n[0] and m < mx
+            y = t
+            for r in range(W - 2, -1, -1):
+                y = max(n[r + 1] + y - m, 0)
+                ok = ok and y <= n[r + 1]
+            if ok and n[0] - t + y <= m:
+                win = lane
+                break
+        if win is not None:
+            ms, ys = lo + (win >> 4), [win & 15]
+            for r in range(W - 2, -1, -1):
+                ys.insert(0, max(n[r + 1] + ys[0] - ms, 0))
+    plan = {}
+    for r in range(W):
+        own = sorted(e for e in used if e // EL == r)
+        nxt = sorted(e for e in used if e // EL == (r + 1) % W)
+        kept = own[: len(own) - ys[(r - 1) % W]]
+        slots = kept + nxt[len(nxt) - ys[r] :] if ys[r] else kept
+        for u, e in enumerate(slots):
+            plan[e] = (r, u, len(slots))
+    return plan
+
+
+def _cta_count(u: int, nu: int) -> int:
+    """CTAs that run slot u's 256 tasks when CTA b runs tasks [b nu, b nu + nu)."""
+    return (u * 256 + 255) // nu - u * 256 // nu + 1
+
+
+# (ring1, the rank under test, its hot experts): every token takes the same 8.
+#  moves: 3 / 2 / 1 / 0 experts on the ranks, so ring1 moves some and splits
+#    them over fewer than 256 CTAs; the rank under test runs a copy only.
+#  three_slots: 4 experts on each of ranks 3 and 4; the rank under test runs 3
+#    slots, so CTAs straddle two experts (the expert-boundary ss push, the second
+#    expert's last task, the overflow reload of 32 picks into 16 rows).
+#  plain: no ring1, 3 experts on the rank under test.
+_INSTREAM_CASES = {
+    "moves": (
+        1,
+        3,
+        [4 * EL, 4 * EL + 5, 4 * EL + 9, 6 * EL + 1, 6 * EL + 7]
+        + [q * EL + 3 for q in (0, 1, 2)],
+    ),
+    "three_slots": (
+        1,
+        3,
+        [3 * EL + k for k in (2, 6, 11, 20)] + [4 * EL + k for k in (1, 4, 9, 30)],
+    ),
+    "plain": (
+        0,
+        3,
+        [3 * EL + k for k in (2, 6, 11)]
+        + [5 * EL + 3, 5 * EL + 8]
+        + [q * EL + 1 for q in (0, 1, 7)],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_INSTREAM_CASES))
+def test_k3_in_stream_combine_matches_the_reference(case) -> None:
+    """16 rows: every rank combines whole rows from the z rows and sum-of-squares
+    partials that the down loops of the expert's executing rank push to it.
+
+    The push side, for the picks this rank executes: the launch writes their z
+    rows and partials (all 256 column blocks; the nc partials of the CTAs that
+    ran the expert) into all 8 peer buffers, identical in each, tagged, and the
+    partials sum to the z rows' sum of squares. The combine: part_out (the
+    combined row) against a reference built from this rank's buffer: per pick
+    rstd over its nc partials, bf16(z rstd) times the routing weight, summed over
+    the token's 8 picks in slot order, one bf16 rounding.
+
+    Tolerance of the combine: the kernel adds the partials in another order and
+    uses the hardware reciprocal square root, so rstd differs from the float64
+    reference by a few fp32 ulp (~1e-6 relative), which moves bf16(z rstd) by
+    one bf16 ulp only within ~1e-6 of a rounding midpoint: ~3e-4 of the terms
+    (2^-8 ulp spacing), ~2.4e-3 of the elements (8 terms each). A flipped term
+    moves the sum by at most one ulp of that term; terms can cancel (this rank's
+    z rows have both signs), so the bound is per element: 2 ulp of the largest
+    term plus the final rounding's ulp. At most 2% of the elements may differ
+    (~8x the expected rate). A wrong count, slot, index or missing push moves
+    most elements or breaks the push checks."""
+    ring1, rank, hot = _INSTREAM_CASES[case]
+    S = 16
+    r = Rank("k3", S, rank, True, ring1=ring1)
+    # the hot experts' biases 1.5 apart (above the sigmoid's range): the same
+    # pick order whatever the logits, so discovery, which may read this rank's own
+    # logit slots before they land, routes like the measured launch
+    r.bias.copy_(torch.linspace(0, 0.01, E, device=r.bias.device))
+    r.bias[hot] += 4.0 + 1.5 * torch.arange(len(hot), device=r.bias.device)
+    # Discovery sees a written slot only where the value changes, and a z pair can
+    # equal its seeded bf16 pair (~1 in 10^6 words here). Two discoveries on
+    # different seeds (the routing above does not depend on them) cover those.
+    own = r.own_slots(r.launch(False)) | r.own_slots(r.launch(False, seed=8))
+    res = r.launch(False, own)
+    assert res["timed_out"] == 0
+    P = S * TOPK
+
+    route = r.scratch[r.slay["route"][0] // 4 :]
+    rid = route[:P].long().tolist()
+    rw = route[P : 2 * P].view(torch.float32)
+    assert sorted(set(rid)) == sorted(hot)
+    plan = _exec_plan(sorted(hot), bool(ring1))
+    nc = {e: _cta_count(u, nu) for e, (_, u, nu) in plan.items()}
+    mine = [e for e, (er, _, _) in plan.items() if er == rank]
+    if case == "moves":
+        assert min(nc.values()) < 256 and any(e // EL != rank for e in mine)
+    else:
+        nu = len(mine)
+        assert nu == 3 and 256 % nu != 0  # CTAs straddle two experts
+
+    par = TAG & 1
+    zoff, soff = r.play["zx"][0] // 4, r.play["ssx"][0] // 4
+    zs, sz = slice(zoff, zoff + 2 * P * DM), (W, 2, P, DM // 2, 2)
+    ss_, s2 = slice(soff, soff + 2 * P * 512), (W, 2, P, 256, 2)
+    zw, zown = res["peer"][:, zs].view(sz)[:, par], own[:, zs].view(sz)[:, par]
+    sw, sown = res["peer"][:, ss_].view(s2)[:, par], own[:, ss_].view(s2)[:, par]
+    z = zw[rank, :, :, 0].contiguous().view(torch.bfloat16).view(P, DM).double()
+    ss = sw[rank, :, :, 0].contiguous().view(torch.float32).double()
+
+    # the push side: this rank's executed picks, in every peer buffer
+    for p in range(P):
+        if rid[p] not in mine:
+            continue
+        k = nc[rid[p]]
+        assert zown[:, p].all() and sown[:, p, :k].all(), p
+        assert (zw[:, p] == zw[rank, p]).all() and (
+            sw[:, p, :k] == sw[rank, p, :k]
+        ).all()
+        assert (zw[:, p, :, 1] == TAG).all() and (sw[:, p, :k, 1] == TAG).all()
+        torch.testing.assert_close(
+            ss[p, :k].sum(), z[p].square().sum(), rtol=1e-5, atol=0
+        )
+
+    want = torch.zeros(S, DM, dtype=torch.float32, device=z.device)
+    term = torch.zeros(S, DM, dtype=torch.float32, device=z.device)
+    for p in range(P):
+        rstd = torch.rsqrt(ss[p, : nc[rid[p]]].sum() / DM + POST_EPS)
+        t = (z[p] * rstd).bfloat16().float() * rw[p]
+        want[p // TOPK] += t
+        term[p // TOPK] = torch.maximum(term[p // TOPK], t.abs())
+    want = want.bfloat16().float()
+    got = res["part"].float()
+    ulp = lambda x: torch.pow(2.0, torch.floor(torch.log2(x.clamp_min(1e-30))) - 7)  # noqa: E731
+    assert ((got - want).abs() <= 2 * ulp(term) + ulp(want.abs())).all()
+    assert (got != want).float().mean().item() <= 0.02
