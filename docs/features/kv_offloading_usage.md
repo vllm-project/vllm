@@ -88,9 +88,6 @@ On CUDA, the native single CPU tier supports `/checkpoint/prepare` and
 `/checkpoint/restore` when the engine uses `--enable-sleep-mode`.
 Follow the [Process Checkpoint APIs](../serving/online_serving/README.md#process-checkpoint-apis)
 to prepare, poll readiness, capture with an external orchestrator, and restore.
-This support depends on the connector lifecycle hooks in
-[vLLM #64371](https://github.com/vllm-project/vllm/pull/64371); use a build
-containing both changes.
 
 ```bash
 curl -X POST http://localhost:8000/checkpoint/prepare
@@ -105,10 +102,14 @@ mappings and transfer handlers before distributed communicators stop. The
 snapshot therefore does not include deleted CPU offload files.
 
 Restore recreates an empty CPU tier and its transfer handlers after the
-communicators resume. Previously offloaded prefixes are recomputed. With
-`async_init: true`, serving resumes without offloading until all workers report
-that the new host mappings are pinned. Multi-tier and HiSparse configurations
-are not supported by these checkpoint hooks.
+communicators resume. Previously offloaded prefixes are recomputed. Set
+`async_init: true` for checkpoint flows: serving then resumes without offloading
+until all workers report that the new host mappings are pinned, whereas
+synchronous setup pre-faults and pins the whole tier inside `/checkpoint/restore`.
+
+`/checkpoint/prepare` is refused for multi-tier and HiSparse configurations, and
+when `OffloadingConnector` runs inside a `MultiConnector` (for example together
+with `NixlConnector`).
 
 Ordinary sleep with `reset_connector=False` retains the CPU cache; it does not
 use the process-checkpoint release path.

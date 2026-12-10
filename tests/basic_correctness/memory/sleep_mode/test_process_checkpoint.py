@@ -19,6 +19,13 @@ import vllm
 import vllm.platforms
 import vllm.v1.engine
 from vllm import LLM, SamplingParams
+from vllm.distributed import kv_transfer
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.v1.engine import core_client
+
+from ....utils import multi_gpu_marks
 
 
 def _graph_identity(worker):
@@ -154,12 +161,29 @@ def _get_cpu_offload_mappings(worker: object) -> list[str]:
     ]
 
 
+def _is_cpu_tier_ready(worker: object) -> bool:
+    """Report whether this worker's CPU tier takes transfers.
+
+    Args:
+        worker: The worker supplied by collective_rpc.
+
+    Returns:
+        Whether the tier's host mappings are set up.
+
+    """
+    connector = kv_transfer.get_kv_transfer_group()
+    assert isinstance(connector, OffloadingConnector)
+    assert connector.connector_worker is not None
+    tier = connector.connector_worker.worker
+    return tier is not None and tier.is_ready()
+
+
 @pytest.mark.skipif(
     not vllm.platforms.current_platform.is_cuda(),
     reason="CPU-tier process checkpoints require CUDA",
 )
 @pytest.mark.parametrize("async_init", [False, True])
-@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("tp", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))])
 def test_checkpoint_releases_native_cpu_tier(
     async_init: bool, tp: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -196,6 +220,7 @@ def test_checkpoint_releases_native_cpu_tier(
     reference = llm.generate(prompt, params, use_tqdm=False)[0].outputs[0]
     assert all(llm.collective_rpc(_get_cpu_offload_mappings))
     core = llm.llm_engine.engine_core
+    assert isinstance(core, core_client.SyncMPClient)
     try:
         for _ in range(3):
             assert core.call_utility("checkpoint_prepare", "abort") is None
@@ -210,11 +235,15 @@ def test_checkpoint_releases_native_cpu_tier(
             assert not any(llm.collective_rpc(_get_cpu_offload_mappings))
             core.call_utility("checkpoint_restore")
             assert all(llm.collective_rpc(_get_cpu_offload_mappings))
+            # With async_init a request that finishes before pinning stores nothing.
+            while not all(llm.collective_rpc(_is_cpu_tier_ready)):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
             actual = llm.generate(prompt, params, use_tqdm=False)[0].outputs[0]
             assert actual.token_ids == reference.token_ids
             assert llm.reset_prefix_cache(reset_connector=False)
             cached = llm.generate(prompt, params, use_tqdm=False)[0]
             assert cached.outputs[0].token_ids == reference.token_ids
-            assert cached.num_cached_tokens > 0
+            assert (cached.num_cached_tokens or 0) > 0
     finally:
         core.shutdown()

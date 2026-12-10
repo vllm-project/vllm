@@ -188,6 +188,31 @@ def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
     assert worker._mmap_region is None
 
 
+@pytest.mark.parametrize("still_mapped", [False, True])
+def test_release_for_checkpoint_fails_while_the_region_is_mapped(
+    still_mapped: bool,
+) -> None:
+    """cleanup() keeps a mapping a native user still exports; a capture must not
+    go ahead with it."""
+    worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
+    worker._setup_thread = None
+    worker._store_handler = MagicMock()
+    worker._load_handler = MagicMock()
+    worker._expedited_load_handler = MagicMock()
+    region = MagicMock(mmap_path="/dev/shm/vllm_offload_test.mmap")
+    region.mmap_obj = object() if still_mapped else None
+    worker._mmap_region = region
+
+    if still_mapped:
+        with pytest.raises(RuntimeError, match="still mapped"):
+            worker.release_for_checkpoint()
+    else:
+        worker.release_for_checkpoint()
+
+    region.cleanup.assert_called_once_with()
+    assert worker._mmap_region is None
+
+
 @pytest.mark.parametrize("failing_handler", ["store", "load"])
 def test_worker_logs_handler_error_and_cleans_region(
     caplog_vllm, monkeypatch: pytest.MonkeyPatch, failing_handler

@@ -50,6 +50,7 @@ def _all_workers_barrier() -> None:
 
 
 class CPUOffloadingSpec(OffloadingSpec):
+    supports_checkpoint = True
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
 

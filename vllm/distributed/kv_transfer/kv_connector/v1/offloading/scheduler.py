@@ -2163,11 +2163,9 @@ class OffloadingConnectorScheduler:
         self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def checkpoint_restore(self) -> None:
-        """Retire drained reset jobs and wait for the new CPU tier's readiness."""
-        self._current_batch_jobs_to_flush.clear()
-        self._reset_fence.clear()
-        self._reset_fence_since = 0.0
-        self.manager.on_reset_flushed()
+        """Wait for the rebuilt tier's readiness before offloading again."""
+        # Prepare only finishes once no push work, and so no reset job, is left.
+        assert not self._reset_fence
         self._ready_ranks.clear()
         self._offloading_enabled = not self._async_init
 

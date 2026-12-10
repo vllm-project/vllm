@@ -107,6 +107,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    # Secondary tiers keep state the CPU tier's rebuild does not recreate.
+    supports_checkpoint = False
 
     @classmethod
     @override

@@ -48,7 +48,6 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.kv_offload.cpu import spec as cpu_spec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -121,21 +120,22 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def supports_checkpoint(cls, vllm_config: VllmConfig) -> bool:
-        """Return whether the configured CPU tier can be recreated empty.
+        """Return whether the configured tier can be recreated empty.
 
         Args:
             vllm_config: The engine configuration.
 
         Returns:
-            Whether the native CPU spec owns all host cache mappings.
+            Whether the configured spec supports process checkpoints.
 
         """
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
         return (
             vllm.platforms.current_platform.is_cuda()
-            and OffloadingSpecFactory.get_spec_cls(transfer.kv_connector_extra_config)
-            is cpu_spec.CPUOffloadingSpec
+            and OffloadingSpecFactory.get_spec_cls(
+                transfer.kv_connector_extra_config
+            ).supports_checkpoint
             and vllm_config.attention_config.hisparse_config is None
         )
 

@@ -397,6 +397,41 @@ def test_failed_sync_load_raises():
         worker.get_finished(set())
 
 
+def test_checkpoint_prepare_releases_the_tier():
+    worker, spec = _make_worker(_kv_cache_config(1))
+    spec.supports_checkpoint = True
+    tier = worker.worker
+
+    worker.checkpoint_prepare()
+
+    tier.release_for_checkpoint.assert_called_once_with()
+    assert worker.worker is None
+
+
+def test_checkpoint_restore_rebuilds_the_spec_from_the_current_config(monkeypatch):
+    """A restore gets a new engine id, which names the rebuilt tier's region."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+        worker as worker_module,
+    )
+
+    worker, startup_spec = _make_worker(_kv_cache_config(1))
+    worker.worker = None
+    restored_spec = MagicMock(spec=OffloadingSpec, async_init=True)
+    build_config = MagicMock(return_value="current config")
+    create_spec = MagicMock(return_value=restored_spec)
+    monkeypatch.setattr(worker_module, "build_offloading_config", build_config)
+    monkeypatch.setattr(worker_module.OffloadingSpecFactory, "create_spec", create_spec)
+
+    worker.checkpoint_restore()
+
+    build_config.assert_called_once_with(worker.vllm_config, worker.kv_cache_config)
+    create_spec.assert_called_once_with("current config")
+    assert worker.spec is restored_spec
+    assert worker.worker is restored_spec.get_worker.return_value
+    startup_spec.get_worker.assert_not_called()
+    assert worker._report_ready
+
+
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
         OffloadingConnectorWorker,
