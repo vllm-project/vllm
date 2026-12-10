@@ -1130,6 +1130,7 @@ class MoRIIOConnectorScheduler:
         port=None,
         num_skip_blocks: int | list[int] = 0,
     ):
+        assert host is not None
         path = make_zmq_path("tcp", host, port)
         if path not in self.paths:
             ctx = zmq.Context.instance()
