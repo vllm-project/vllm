@@ -4,7 +4,6 @@
 import json
 
 import numpy as np
-import pytest
 
 from tests.utils import create_new_process_for_each_test
 from vllm import PoolingParams
@@ -44,9 +43,7 @@ def test_score_uses_constructor_template_config(vllm_runner):
             query,
             document,
             pooling_params=PoolingParams(
-                extra_kwargs={
-                    "chat_template_kwargs": {"prefix": np.array([1, 2])}
-                }
+                extra_kwargs={"chat_template_kwargs": {"prefix": np.array([1, 2])}}
             ),
             tokenization_kwargs={"add_special_tokens": False},
             use_tqdm=False,
