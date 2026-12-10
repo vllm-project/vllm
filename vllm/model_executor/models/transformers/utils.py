@@ -33,6 +33,7 @@ from typing import (
     get_origin,
 )
 
+import regex as re
 import torch
 from torch import nn
 from transformers import AutoModel
@@ -117,6 +118,14 @@ Style = Literal[
     "colwise_gather_output",
     "rowwise_split_input",
 ]
+
+
+def get_tp_style(tp_plan: dict[str, Style], name: str) -> Style:
+    """The tensor parallel style of the linear `name` in `tp_plan`.
+
+    Linears the plan doesn't cover are replicated: some weight loaders expect all
+    linear layers to inherit `LinearBase`, so they are not left as `nn.Linear`."""
+    return next((s for p, s in tp_plan.items() if re.match(p, name)), "replicate")
 
 
 def replace_linear_class(
