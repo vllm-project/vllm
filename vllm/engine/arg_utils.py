@@ -3077,7 +3077,6 @@ class EngineArgs:
             and not is_gb10
         ):
             # For GPUs like H100 and H200, use larger offline defaults.
-            # For GPUs like H100 and MI300x, use larger offline defaults.
             default_max_num_batched_tokens = {
                 UsageContext.LLM_CLASS: 16384,
                 UsageContext.OPENAI_API_SERVER: 8192,
