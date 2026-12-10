@@ -8,8 +8,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::from_fn;
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,6 +20,7 @@ use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
+use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
 use crate::routes::health::HealthGenerateParams;
@@ -42,6 +44,7 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
+        .route("/metrics", get(super::metrics::scrape))
         .route("/v1/models", get(list_models))
         .route(
             "/v1/chat/completions/render",
@@ -57,7 +60,8 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
             post(render_responses::<RenderState>),
         )
         .with_state(state)
-        .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
+        .layer(request_body_layer(Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))
+        .layer(from_fn(crate::middleware::track_http_metrics))
 }
 
 async fn health() -> StatusCode {

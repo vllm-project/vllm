@@ -421,7 +421,8 @@ class OffloadingManager(ABC):
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
-        The caller commits only keys `lookup` reported HIT.
+        Keys may still be HIT_PENDING; the caller loads them only once all
+        are readable.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
@@ -473,6 +474,7 @@ class OffloadingManager(ABC):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
         The given blocks will be protected from eviction until
@@ -482,6 +484,9 @@ class OffloadingManager(ABC):
             keys: the keys identifying the blocks.
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
+            drain: whether the store continues a finished request's tail. A
+                manager that evicts should not evict the request's own chunks
+                for it: the suffix cannot be hit without the prefix.
 
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,
