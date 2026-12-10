@@ -70,8 +70,6 @@ class DMTPSpeculator(DFlash2Speculator):
         super().__init__(vllm_config, device)
         if self.num_speculative_steps != DMTP_NUM_SPECULATIVE_TOKENS:
             raise ValueError("DMTP requires num_speculative_tokens=7.")
-        if vllm_config.scheduler_config.async_scheduling:
-            raise ValueError("DMTP requires --no-async-scheduling.")
         if self.dp_size > 1 or self.dcp_size > 1:
             raise ValueError("DMTP does not support data/context parallelism yet.")
         # One T1 / h_MTP per draft block; sized for padded graph batches too.
