@@ -2347,6 +2347,11 @@ class EngineCoreProc(EngineCore):
 
             # Register sockets with poller.
             poller = zmq.Poller()
+            if coord_socket is not None:
+                # Wait for coordinator READY before registering on front-end sockets.
+                assert coord_socket.recv() == b"READY"
+                poller.register(coord_socket, zmq.POLLIN)
+
             ready_response = self._make_ready_response()
             ready_payload = msgspec.msgpack.encode(ready_response)
             for input_socket in input_sockets:
@@ -2355,11 +2360,6 @@ class EngineCoreProc(EngineCore):
                 # back to us.
                 input_socket.send(ready_payload)
                 poller.register(input_socket, zmq.POLLIN)
-
-            if coord_socket is not None:
-                # Wait for ready message from coordinator.
-                assert coord_socket.recv() == b"READY"
-                poller.register(coord_socket, zmq.POLLIN)
 
             ready_event.set()
             del ready_event
