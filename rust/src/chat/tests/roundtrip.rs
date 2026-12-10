@@ -66,8 +66,8 @@ struct RoundtripCase {
     /// every case runs the variants without one. The variants answered with
     /// content need a template that renders a final turn without tool calls
     /// back to its completion (some templates drop its reasoning or its stop
-    /// suffix); the variant answered with calls needs a tool grammar, which
-    /// holds the calls next to the schema.
+    /// suffix); the `auto` variants need a tool grammar, which holds the calls
+    /// next to the schema (without one the request is refused).
     with_schema: &'static [ToolCallMixVariant],
 }
 
@@ -284,12 +284,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The MiniMax M3 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The MiniMax M3 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -345,12 +342,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The GLM-4.5 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The GLM-4.5 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -392,7 +386,10 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: true,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // The Gemma 4 parser builds no tool grammar, so `auto` with a
+            // schema is refused, and a final turn without tool calls does not
+            // render back to its completion (no `<|tool_response>` suffix).
+            with_schema: &[],
         }
     }
 
@@ -454,12 +451,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so the schema excludes the
-            // calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Muse parser builds no tool grammar, so `auto` with a schema
+            // is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -476,12 +470,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so the schema excludes the
-            // calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Muse parser builds no tool grammar, so `auto` with a schema
+            // is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -513,12 +504,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Seed-OSS tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Seed-OSS tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -589,7 +577,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Compact,
             sort_json_keys: true,
-            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+            // Inkling builds no tool grammar and frames no answer, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -620,12 +610,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The v11+ Mistral tool parser builds no tool grammar, so the
-            // schema excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The v11+ Mistral tool parser builds no tool grammar, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 }
