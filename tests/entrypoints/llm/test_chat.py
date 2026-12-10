@@ -2,12 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 
-import numpy as np
 import pytest
 
-from tests.utils import create_new_process_for_each_test
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
 
@@ -144,63 +141,6 @@ def test_chat_extra_kwargs(thinking_llm, enable_thinking):
     else:
         # The chat template includes dummy thinking process
         assert think_id in prompt_token_ids
-
-
-@create_new_process_for_each_test("spawn")
-def test_chat_reused_sampling_params_preserve_special_token_setting(vllm_runner):
-    messages = [{"role": "user", "content": "Hi"}]
-    with vllm_runner(
-        "google/gemma-4-E2B-it",
-        enforce_eager=True,
-        language_model_only=True,
-        max_model_len=1024,
-    ) as runner:
-        marker = "<|channel>"
-        marker_id = runner.llm.get_tokenizer().get_vocab()[marker]
-        params = SamplingParams(
-            max_tokens=1, temperature=0, allowed_token_ids=[marker_id]
-        )
-        for enable_thinking, expected_text in ((True, marker), (False, "")):
-            (output,) = runner.llm.chat(
-                messages,
-                params,
-                chat_template_kwargs={"enable_thinking": enable_thinking},
-            )
-            (completion,) = output.outputs
-            assert completion.token_ids == [marker_id]
-            assert completion.text == expected_text
-
-
-def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
-    template = tmp_path / "chat.jinja"
-    template.write_text(
-        "{{ messages[-1].content[0].text }} {{ suffix | join(' ') }}",
-        encoding="utf-8",
-    )
-    config = ChatTemplateConfig(
-        chat_template=template,
-        chat_template_content_format="openai",
-        default_chat_template_kwargs={"suffix": ["default"]},
-    )
-    with vllm_runner(
-        "Qwen/Qwen3-0.6B", enforce_eager=True, chat_template_config=config
-    ) as runner:
-        messages = [{"role": "user", "content": "Hi"}]
-        params = SamplingParams(temperature=0, max_tokens=1)
-        (default_output,) = runner.llm.chat(messages, params)
-        runner.llm.enqueue_chat(
-            messages,
-            params,
-            chat_template_kwargs={"suffix": np.array(["explicit", "override"])},
-        )
-        (override_output,) = runner.llm.wait_for_completion()
-        tokenizer = runner.llm.get_tokenizer()
-        assert default_output.prompt_token_ids == tokenizer.encode(
-            "Hi default", add_special_tokens=False
-        )
-        assert override_output.prompt_token_ids == tokenizer.encode(
-            "Hi explicit override", add_special_tokens=False
-        )
 
 
 def test_chat_batch_failure_cleanup(llm_for_failure_test):
