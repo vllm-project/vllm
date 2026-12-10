@@ -412,6 +412,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
     ) -> AsyncGenerator[str, None]:
         num_choices = 1 if request.n is None else request.n
+        # Echo-only requests still sample one token internally; the response
+        # drops it, so usage and token_ids must drop it too.
+        echo_only = bool(request.echo and request.max_tokens == 0)
         next_text_offsets = [0] * num_choices * num_prompts
         previous_num_tokens = [0] * num_choices * num_prompts
         previous_texts = [""] * num_choices * num_prompts
@@ -564,7 +567,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     else:
                         logprobs = None
 
-                    previous_num_tokens[i] += len(output.token_ids)
+                    if not echo_only:
+                        previous_num_tokens[i] += len(output.token_ids)
                     stop_reason = output.stop_reason
 
                     if self.enable_log_outputs and self.request_logger:
@@ -603,7 +607,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                 stop_reason=stop_reason,
                                 prompt_token_ids=prompt_token_ids_to_return,
                                 token_ids=(
-                                    as_list(output.token_ids)
+                                    ([] if echo_only else as_list(output.token_ids))
                                     if request.return_token_ids
                                     else None
                                 ),
@@ -726,6 +730,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
         prompt_echo_masks: list[list[bool] | None] | None = None,
     ) -> CompletionResponse:
         choices: list[CompletionResponseChoice] = []
+        # Echo-only requests still sample one token internally; it is not part
+        # of the response, so it must not be reported either.
+        echo_only = bool(request.echo and request.max_tokens == 0)
         num_prompt_tokens = 0
         num_generated_tokens = 0
         kv_transfer_params = None
@@ -813,7 +820,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         prompt_token_ids if request.return_token_ids else None
                     ),
                     token_ids=(
-                        as_list(output.token_ids) if request.return_token_ids else None
+                        ([] if echo_only else as_list(output.token_ids))
+                        if request.return_token_ids
+                        else None
                     ),
                     routed_experts=routed_experts_b64,
                     weight_versions=(
@@ -824,7 +833,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 )
                 choices.append(choice_data)
 
-                num_generated_tokens += len(output.token_ids)
+                if not echo_only:
+                    num_generated_tokens += len(output.token_ids)
 
             num_prompt_tokens += len(prompt_token_ids)
 
