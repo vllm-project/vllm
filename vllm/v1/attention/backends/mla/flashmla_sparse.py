@@ -449,7 +449,6 @@ class FlashMLASparseMetadataBuilder(
             )
         else:
             threshold = {16: 128, 32: 128, 64: 256, 128: 256}.get(num_q_heads, 256)
-        self.use_hisparse = vllm_config.attention_config.hisparse_config is not None
         # Varlen decodes are safe under DCP: causality comes from the
         # indexer's top-k indices, not from the kernel metadata.
         self._init_reorder_batch_threshold(
@@ -483,9 +482,8 @@ class FlashMLASparseMetadataBuilder(
         # PCP+DCP attends prefill rows over the DCP-gathered KV, which only the
         # separate prefill/decode path can do.
         self.pcp_dcp_kv_gather = self.use_pcp and self.dcp_world_size > 1
-        self.fp8_use_mixed_batch = use_fp8_mixed_batch(
-            self.num_heads, self.use_hisparse, self.pcp_dcp_kv_gather
-        )
+        layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        self.fp8_use_mixed_batch = layer.impl.fp8_use_mixed_batch
 
         if self.pcp_dcp_kv_gather and cache_config.cache_dtype != "fp8_ds_mla":
             raise NotImplementedError(
@@ -812,12 +810,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
     def _compute_fp8_mixed_batch(
         self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
     ) -> bool:
-        """Return this layer's fp8 mixed-batch decision.
-
-        Overrides must match the metadata builder's decision: the impl uses
-        this value to reserve the prefill or mixed-batch workspace.
-        `sliding_window` is only read by model overrides.
-        """
+        """Return this layer's fp8 mixed-batch decision. The metadata builder
+        reads the result. `sliding_window` is only read by model overrides."""
         return use_fp8_mixed_batch(
             num_heads,
             vllm_config.attention_config.hisparse_config is not None,
@@ -911,7 +905,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 parallel_config.prefill_context_parallel_size > 1
                 and parallel_config.decode_context_parallel_size > 1
             )
-            # Same decision as the metadata builder.
             self.fp8_use_mixed_batch = self._compute_fp8_mixed_batch(
                 num_heads, vllm_config, sliding_window
             )

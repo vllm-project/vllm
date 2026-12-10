@@ -13,8 +13,6 @@ from vllm.models.hy_v4_flash.nvidia import swa as flash_swa
 def _fake_base_init(self, kv_cache_spec, layer_names, vllm_config, device):
     # The real base builder needs an engine. Set the fields the HY4 Flash
     # builder reads.
-    self.use_hisparse = vllm_config.attention_config.hisparse_config is not None
-    self.fp8_use_mixed_batch = False
     self.topk_tokens_tensor = torch.zeros(1, dtype=torch.int32)
 
 
@@ -62,17 +60,6 @@ def test_hy4_flash_impl_routing(use_hisparse, sliding_window, expected):
         impl._compute_fp8_mixed_batch(4, _config(use_hisparse), sliding_window)
         is expected
     )
-
-
-def test_hy4_flash_builder_reads_the_impl_routing(monkeypatch):
-    monkeypatch.setattr(
-        flash_swa.FlashMLASparseMetadataBuilder, "__init__", _fake_base_init
-    )
-    # The impl value is the opposite of what the old builder decided here, so
-    # this fails if the builder stops reading it.
-    vllm_config = _config(use_hisparse=True, fp8_use_mixed_batch=True)
-    builder = flash_swa.FlashSparseMetadataBuilder(None, ["layer"], vllm_config, "cpu")
-    assert builder.fp8_use_mixed_batch is True
 
 
 def test_hy4_flash_backend_wiring():
@@ -124,7 +111,4 @@ def test_hy4_flash_spec_routing_with_hisparse_fp8(
         with pytest.raises(NotImplementedError, match="speculative decoding"):
             flash_swa.FlashSparseMetadataBuilder(None, ["layer"], vllm_config, "cpu")
     else:
-        builder = flash_swa.FlashSparseMetadataBuilder(
-            None, ["layer"], vllm_config, "cpu"
-        )
-        assert builder.fp8_use_mixed_batch is mixed
+        flash_swa.FlashSparseMetadataBuilder(None, ["layer"], vllm_config, "cpu")

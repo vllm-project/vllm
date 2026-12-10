@@ -329,6 +329,7 @@ def _run_sparse_backend_vs_sdpa(
 
     # The sparse builder clones the layer's dense-MHA prefill backend from
     # static_forward_context; register a mock layer carrying one.
+    from vllm.v1.attention.backends.mla.flashmla_sparse import use_fp8_mixed_batch
     from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
 
     prefill_backend = get_mla_prefill_backend(vllm_config)(
@@ -342,7 +343,11 @@ def _run_sparse_backend_vs_sdpa(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            prefill_backend=prefill_backend, get_attn_backend=lambda: backend_cls
+            prefill_backend=prefill_backend,
+            impl=SimpleNamespace(
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False)
+            ),
+            get_attn_backend=lambda: backend_cls,
         )
     )
 

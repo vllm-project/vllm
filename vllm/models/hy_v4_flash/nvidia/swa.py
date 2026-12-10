@@ -50,7 +50,6 @@ class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
-        fp8_use_mixed_batch = layer.impl.fp8_use_mixed_batch
         # HiSparse keeps the reorder threshold at one token; a spec config
         # raises it and can produce decodes of different lengths. The fp8
         # host gather needs one query length per decode.
@@ -58,14 +57,13 @@ class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
             vllm_config.attention_config.hisparse_config is not None
             and vllm_config.num_speculative_tokens > 0
             and layer.impl.kv_cache_dtype == "fp8_ds_mla"
-            and not fp8_use_mixed_batch
+            and not layer.impl.fp8_use_mixed_batch
         ):
             raise NotImplementedError(
                 "HiSparse with fp8_ds_mla does not support speculative "
                 "decoding; run without speculative decoding or use bf16 KV."
             )
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.fp8_use_mixed_batch = fp8_use_mixed_batch
         assert layer.topk_buffer_width is not None
         self.topk_tokens = layer.topk_buffer_width
         self.topk_tokens_tensor.fill_(self.topk_tokens)
