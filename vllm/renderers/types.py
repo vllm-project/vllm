@@ -37,9 +37,7 @@ class ChatTemplateConfig:
         self.trust_request_chat_template = trust_request_chat_template
         self.default_chat_template_kwargs = default_chat_template_kwargs
         self.reasoning_effort_map = reasoning_effort_map
-        self.__post_init__(chat_template)
 
-    def __post_init__(self, chat_template: Path | str | None) -> None:
         if isinstance(chat_template, Path):
             from vllm.renderers.chat_utils.chat_template import load_chat_template
 
@@ -80,13 +78,14 @@ class ChatTemplateConfig:
         legacy_chat_template: Path | str | None = None,
     ) -> "ChatTemplateConfig | None":
         """Resolve the startup template config for `LLM`."""
-        if legacy_chat_template is not None:
-            if config is None:
-                config = cls(chat_template=legacy_chat_template)
-            elif config.chat_template is None:
-                config = replace(
-                    config, chat_template=cls(legacy_chat_template).chat_template
-                )
+        if legacy_chat_template is not None and (
+            config is None or config.chat_template is None
+        ):
+            from vllm.renderers.chat_utils.chat_template import load_chat_template
+
+            template = load_chat_template(legacy_chat_template)
+            assert template is not None
+            return replace(config or cls(), chat_template=LiteralChatTemplate(template))
 
         if config is None:
             return None
@@ -99,7 +98,7 @@ class ChatTemplateConfig:
 
         from vllm.renderers.chat_utils.chat_template import load_chat_template
 
-        template = load_chat_template(self.chat_template)
+        template = load_chat_template(self.chat_template, allow_plain_text=True)
         return LiteralChatTemplate(template) if template is not None else None
 
     def resolve_content_format(
