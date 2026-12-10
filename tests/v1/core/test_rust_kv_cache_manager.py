@@ -35,7 +35,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     CrossAttentionManager,
     DFlashSlidingWindowManager,
-    HiSparseSourceManager,
     MambaManager,
     RSWAManager,
     SinkFullAttentionManager,
@@ -1477,13 +1476,11 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
         kv_cache_groups=[
             new_kv_cache_group(
                 ["host"],
-                HiSparseSourceManager.layer_config(
-                    AttentionSpec(
-                        block_size=16,
-                        num_kv_heads=1,
-                        head_size=16,
-                        dtype=torch.float32,
-                    )
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.float32,
                 ),
                 host_resident=True,
             )
