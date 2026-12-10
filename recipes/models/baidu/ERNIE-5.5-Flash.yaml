@@ -58,9 +58,6 @@ model:
     - "131072"
   base_env:
     VLLM_ENGINE_READY_TIMEOUT_S: "3600"
-  # The Rust frontend does not register the ernie5 parsers or the ERNIE chat
-  # renderer, and aborts at startup for the chat checkpoints.
-  rust_frontend: unsupported
 
 features:
   spec_decoding:
@@ -388,8 +385,8 @@ troubleshooting:
     body: |
       The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) has no `ernie5`
       reasoning or tool-call parser and does not run the ERNIE chat renderer,
-      so it fails at startup for ERNIE-5.5-Flash-Preview. Use the default
-      Python frontend; the recipe disables the Rust option.
+      so it refuses to start for ERNIE-5.5-Flash-Preview. Use the Python
+      frontend.
   - title: "Architecture Ernie5_5_MoeForCausalLM is not supported"
     body: |
       The vLLM-ERNIE plugin is not installed, or `VLLM_PLUGINS` excludes it.
