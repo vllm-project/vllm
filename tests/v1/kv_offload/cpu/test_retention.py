@@ -124,9 +124,15 @@ def _env(actions: list[KvHintAction], protocol_version: str = "0.1") -> KvHintsE
     return KvHintsEnvelope(protocol_version, f"m{next(_IDS)}", actions)
 
 
-def _ctx(*actions: KvHintAction, keys: Sequence[OffloadKey] = ()) -> ReqContext:
+def _ctx(
+    *actions: KvHintAction,
+    keys: Sequence[OffloadKey] = (),
+    session_id: str | None = None,
+) -> ReqContext:
     ctx = ReqContext(
-        f"r{next(_IDS)}", kv_hints=_env(list(actions)) if actions else None
+        f"r{next(_IDS)}",
+        kv_hints=_env(list(actions)) if actions else None,
+        session_id=session_id,
     )
     for i, key in enumerate(keys):
         ctx.set_offload_key_position(key, 16 * (i + 1))
@@ -179,7 +185,7 @@ def _reuse(
 
 def test_parse_skips_invalid_actions() -> None:
     bad_proto = _env([_act("cpu.retain", lease_id="L1")], "0.2")
-    assert parse_cpu_actions(bad_proto) == CPUActions()
+    assert parse_cpu_actions(bad_proto, None) == CPUActions()
 
     retain = "cpu.retain"
     max_len = hints_module.MAX_LEASE_ID_LEN
@@ -205,7 +211,7 @@ def test_parse_skips_invalid_actions() -> None:
             _act(retain, lease_id="y" * max_len, ttl_s=5),
         ]
     )
-    assert parse_cpu_actions(envelope) == CPUActions(
+    assert parse_cpu_actions(envelope, None) == CPUActions(
         retains={"L1": 30.0, "y" * max_len: 5.0}
     )
 
@@ -215,13 +221,13 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
     retain_then_release = _env(
         [_act(retain, lease_id="L1"), _act(release, lease_id="L1")]
     )
-    assert parse_cpu_actions(retain_then_release) == CPUActions(releases=["L1"])
+    assert parse_cpu_actions(retain_then_release, None) == CPUActions(releases=["L1"])
 
     # A release before a retain does not cancel it; a null ttl_s uses the default.
     release_then_retain = _env(
         [_act(release, lease_id="L2"), _act(retain, lease_id="L2", ttl_s=None)]
     )
-    assert parse_cpu_actions(release_then_retain) == CPUActions(
+    assert parse_cpu_actions(release_then_retain, None) == CPUActions(
         releases=["L2"], retains={"L2": hints_module.DEFAULT_RETENTION_TTL_S}
     )
 
@@ -233,7 +239,9 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
             _act(retain, "a1", lease_id="L5", ttl_s=10),
         ]
     )
-    assert parse_cpu_actions(repeated) == CPUActions(retains={"L3": 100.0, "L4": 10.0})
+    assert parse_cpu_actions(repeated, None) == CPUActions(
+        retains={"L3": 100.0, "L4": 10.0}
+    )
 
     # An invalidate drops earlier retains of its lease, like a release.
     invalidates = _env(
@@ -243,9 +251,41 @@ def test_parse_resolves_envelope_order_ttl_and_duplicates() -> None:
             _act("cpu.invalidate", scope="request"),
         ]
     )
-    assert parse_cpu_actions(invalidates) == CPUActions(
+    assert parse_cpu_actions(invalidates, None) == CPUActions(
         invalidations=["L6"], invalidate_request=True
     )
+
+
+def test_parse_defaults_lease_id_to_session_id() -> None:
+    retain = _act("cpu.retain", ttl_s=30)
+    assert parse_cpu_actions(_env([retain]), "sess-1") == CPUActions(
+        retains={"sess-1": 30.0}
+    )
+    assert parse_cpu_actions(_env([_act("cpu.release")]), "sess-1") == CPUActions(
+        releases=["sess-1"]
+    )
+
+    # An explicit lease_id wins over the session.
+    explicit = _act("cpu.retain", lease_id="L1", ttl_s=30)
+    assert parse_cpu_actions(_env([explicit]), "sess-1") == CPUActions(
+        retains={"L1": 30.0}
+    )
+
+    # Nothing to fall back to: the action is skipped.
+    assert parse_cpu_actions(_env([retain]), None) == CPUActions()
+
+    # A malformed lease_id is rejected instead of falling back.
+    assert (
+        parse_cpu_actions(_env([_act("cpu.retain", lease_id=123)]), "sess-1")
+        == CPUActions()
+    )
+
+    # The session satisfies the same bounds as a lease id.
+    too_long = "s" * (hints_module.MAX_LEASE_ID_LEN + 1)
+    assert parse_cpu_actions(_env([retain]), too_long) == CPUActions()
+
+    # An invalidate still needs an explicit lease_id or scope.
+    assert parse_cpu_actions(_env([_act("cpu.invalidate")]), "sess-1") == CPUActions()
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
@@ -295,6 +335,22 @@ def test_release_applies_in_on_new_request(clock: _FakeClock, policy: str) -> No
 
     # The release lands before this request's own prepare_store evicts.
     assert _store(mgr, [k3], ctx=_ctx(_act("cpu.release", lease_id="L1"))) == [k1]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_retain_and_release_default_to_the_request_session_id(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
+    k1, k2, k3, k4 = _key(1), _key(2), _key(3), _key(4)
+    _store(mgr, [k1], ctx=_ctx(_act("cpu.retain"), session_id="sess-1"))
+    _store(mgr, [k2])
+
+    # k1 is retained under the session lease, so k2 goes first.
+    assert _store(mgr, [k3]) == [k2]
+
+    # A release without a lease_id releases the session lease.
+    assert _store(mgr, [k4], ctx=_ctx(_act("cpu.release"), session_id="sess-1")) == [k1]
 
 
 def test_release_cancels_retain_of_active_request(clock: _FakeClock) -> None:
@@ -846,6 +902,61 @@ def test_invalidated_loading_chunk_is_not_retained_when_offered(
     mgr.complete_load([k1], loader)
 
     # L2 does not cover k1, so a new k1 is still the LRU victim.
+    _store(mgr, [k1])
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k1]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_invalidated_loading_chunk_is_not_retained_on_finish(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="L1")
+
+    holder = _ctx(keys=[k1])
+    retainer = _ctx(_act("cpu.retain", lease_id="L2"), keys=[k1])
+    mgr.on_new_request(holder)
+    mgr.prepare_load([k1], holder)
+    mgr.on_new_request(retainer)
+    mgr.prepare_load([k1], retainer)
+    mgr.complete_load([k1], retainer)
+
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    # retainer finishes while holder still keeps the invalidated chunk in cache.
+    mgr.on_request_finished(retainer)
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+    mgr.complete_load([k1], holder)
+    mgr.on_request_finished(holder)
+
+    # L2 must not cover k1, so a re-stored k1 stays unretained and evicts first.
+    _store(mgr, [k1])
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k1]
+
+
+def test_invalidated_write_pending_chunk_is_not_retained_on_finish(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="L1")
+    assert _store(mgr, [k2, k3]) == [k1]  # evicts k1 while L1 still tracks it
+
+    writer = _ctx(_act("cpu.retain", lease_id="L2"), keys=[k1])
+    mgr.on_new_request(writer)
+    out = mgr.prepare_store([k1], writer, trigger=_TRIGGER)
+    assert out is not None and out.keys_to_store == [k1]
+
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    # writer finishes before its now-invalidated store completes.
+    mgr.on_request_finished(writer)
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+    assert mgr.complete_store(out.keys_to_store, writer, trigger=_TRIGGER) == [k1]
+
     _store(mgr, [k1])
     _store(mgr, [k2])
     assert _store(mgr, [k3]) == [k1]
