@@ -32,6 +32,7 @@ from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.spec_decode import tree as spec_tree_mod
 from vllm.v1.worker.gpu.spec_decode.autoregressive import (
     cudagraph_utils as spec_cudagraph_utils,
 )
@@ -678,6 +679,99 @@ def test_capture_default_model_state_clears_input_ids(monkeypatch, tmp_path):
         "inputs_embeds",
         "intermediate_tensors",
     ]
+
+
+@pytest.mark.parametrize("query_len", [1, 4])
+def test_capture_binds_runner_tree(monkeypatch, query_len):
+    device = torch.device("cpu")
+    tree = spec_tree_mod.DynamicTreeSpec.parse("dynamic:3:2")
+    topology = spec_tree_mod.TreeTopology.empty(4, 4, 2, 3, device)
+    outer_tree = spec_tree_mod.SpecTree.parse([(0,), (1,)])
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "prepare_inputs_to_capture", lambda *a, **kw: ({}, {})
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "set_forward_context", lambda *a, **kw: nullcontext()
+    )
+
+    def capture(self, create_forward_fn, progress_bar_desc):
+        desc = BatchExecutionDescriptor(
+            CUDAGraphMode.FULL, 4, 4 // query_len, query_len
+        )
+        create_forward_fn(desc)(CUDAGraphMode.FULL)
+
+    monkeypatch.setattr(gpu_cudagraph_utils.CudaGraphManager, "capture", capture)
+    manager = gpu_cudagraph_utils.ModelCudaGraphManager(
+        _create_vllm_config(),
+        device,
+        CUDAGraphMode.FULL,
+        {1: 4, 4: 1},
+        spec_tree=tree,
+        tree_topo_batch=topology,
+    )
+
+    def forward(**kwargs):
+        assert spec_tree_mod.verify_tree() is (tree if query_len == 4 else None)
+        assert spec_tree_mod.batch_topology() is (topology if query_len == 4 else None)
+        raise RuntimeError("capture failed")
+
+    with spec_tree_mod.verify_scope(outer_tree, None):
+        with pytest.raises(RuntimeError, match="capture failed"):
+            manager.capture(
+                forward,
+                MagicMock(),
+                InputBuffers(4, 4, device),
+                None,
+                MagicMock(),
+                [],
+                KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+            )
+        assert spec_tree_mod.verify_tree() is outer_tree
+        assert spec_tree_mod.batch_topology() is None
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.FULL_AND_PIECEWISE])
+def test_tree_verification_requires_unsplit_graph_of_exact_width(monkeypatch, mode):
+    monkeypatch.setattr(gpu_cudagraph_utils, "get_pp_group", MagicMock)
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    config = _create_vllm_config()
+    config.compilation_config.prefill_cudagraph_capture_token_sizes = [8, 16]
+    config.compilation_config.decode_cudagraph_capture_request_sizes = [2]
+    config.compilation_config.max_cudagraph_capture_size = 16
+    config.parallel_config = ParallelConfig(ubatch_size=2, dbo_decode_token_threshold=2)
+    manager = gpu_cudagraph_utils.ModelCudaGraphManager(
+        config,
+        torch.device("cpu"),
+        mode,
+        {1: 4, 4: 1},
+        spec_tree=spec_tree_mod.DynamicTreeSpec.parse("dynamic:3:2"),
+        ubatch_runner=MagicMock(),
+    )
+    manager._graphs_captured = True
+    full_descs = manager._capture_descs[CUDAGraphMode.FULL]
+    assert any(d.num_ubatches == 2 for d in full_descs)
+    assert not any(
+        d.num_ubatches > 1 and d.uniform_token_count == 4 for d in full_descs
+    )
+    # Ordinary prefill of identical total size may still replay the mixed graph.
+    assert manager.dispatch(2, 8, None, 0).cg_mode == mode.mixed_mode()
+    assert manager.dispatch(2, 8, 4, 0).cg_mode == CUDAGraphMode.NONE
+    desc = manager.dispatch(1, 4, 4, 0)
+    if mode.separate_routine():
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.uniform_token_count == 4
+    else:
+        assert desc.cg_mode == CUDAGraphMode.NONE
 
 
 _DECODE_QUERY_LEN = 3

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import json
+import weakref
 from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
@@ -84,6 +86,39 @@ def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
     assert arch == "Qwen4MoeForConditionalGeneration"
     qwen4_exp = import_module("vllm.models.qwen4_exp")
     assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+
+
+@pytest.mark.parametrize("first_index,pp", [(1, True), (48, False)])
+def test_warm_peers_are_local_to_each_qwen4_model(monkeypatch, first_index, pp):
+    """Local PP or offset MTP layers can share indices with another live model."""
+    from vllm.model_executor.models.utils import PPMissingLayer
+    from vllm.models.qwen4_exp.nvidia import model
+
+    monkeypatch.setattr(model, "_Q38_WARM", True)
+
+    class Decoder(model.Qwen4ExpDecoderLayer):
+        # Peer lookup needs a registered module and its absolute layer index.
+        def __init__(self, layer_idx):
+            torch.nn.Module.__init__(self)
+            self.layer_idx = layer_idx
+
+    def make_layers():
+        layers = torch.nn.ModuleList([PPMissingLayer()] if pp else [])
+        layers.extend([Decoder(first_index), Decoder(first_index + 1)])
+        model._bind_warm_layers(layers)
+        return layers
+
+    first, second = make_layers(), make_layers()
+    assert first[-2]._warm_peer(1) is first[-1]
+    assert second[-1]._warm_peer(-1) is second[-2]
+    assert first[-2]._warm_peer(-1) is first[-1]._warm_peer(1) is None
+    surviving_layer = second[-2]
+    released = weakref.ref(second[-1])
+    del second
+    gc.collect()
+    assert released() is None
+    assert surviving_layer._warm_peer(1) is None
+    assert first[-1]._warm_peer(-1) is first[-2]
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:

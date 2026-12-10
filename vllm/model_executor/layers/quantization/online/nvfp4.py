@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 from torch.nn import Module
 
 from vllm._custom_ops import scaled_fp4_quant
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import (
@@ -46,6 +49,8 @@ from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.offloader import UVAOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 NVFP4_BLOCK_SIZE = 16
@@ -148,6 +153,11 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
         )
         packed, scales, global_scale = _quantize_nvfp4(weight, amax)
 
+        if os.environ.get("Q38_DFP4") == "1" and packed.is_cuda:
+            self._prepare_sm120_draft_weights(
+                layer, weight, packed, scales, global_scale
+            )
+
         replace_parameter(layer, "weight", packed)
         replace_parameter(layer, "weight_scale", scales)
         replace_parameter(layer, "weight_global_scale", global_scale)
@@ -157,12 +167,62 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
 
         layer._already_called_process_weights_after_loading = True
 
+    @staticmethod
+    def _prepare_sm120_draft_weights(
+        layer, weight, packed, scales, global_scale
+    ) -> None:
+        from vllm.compilation import backends
+
+        previous = getattr(layer, "q38_f4", None)
+        if (
+            (backends.model_tag != "dflash_head" and previous is None)
+            or weight.dtype != torch.bfloat16
+            or not current_platform.is_device_capability(120)
+        ):
+            return
+        from vllm import q38_fp4gemv
+
+        n, k = weight.shape
+        if not q38_fp4gemv.eligible(1, n, k):
+            return
+        try:
+            q38_fp4gemv.preload(packed.device)
+        except torch.OutOfMemoryError:
+            raise
+        except (OSError, RuntimeError) as error:
+            logger.warning_once(
+                "SM120 draft GEMV unavailable, using native W4A16: %s", error
+            )
+            return
+        tensors = (*q38_fp4gemv.repack(packed, scales), global_scale.reshape(1).clone())
+        if previous is None:
+            layer.q38_f4 = (*tensors, n)
+        else:
+            # Captured decode graphs retain these buffer addresses on reload.
+            for dest, src in zip(previous[:3], tensors, strict=True):
+                dest.copy_(src)
+        layer.q38_f4_max_m = q38_fp4gemv.MAX_M
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        packed = getattr(layer, "q38_f4", None)
+        if (
+            packed is not None
+            and bias is None
+            and x.ndim == 2
+            and 1 <= x.shape[0] <= layer.q38_f4_max_m
+            and x.dtype == torch.bfloat16
+            and x.stride(1) == 1
+            and x.stride(0) % 8 == 0
+            and x.data_ptr() % 16 == 0
+        ):
+            from vllm import q38_fp4gemv
+
+            return q38_fp4gemv.gemv(x, *packed)
         return self.kernel.apply_weights(layer, x, bias)
 
 

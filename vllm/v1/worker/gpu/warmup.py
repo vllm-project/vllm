@@ -262,6 +262,10 @@ def run_mixed_prefill_decode_warmup(
     # The decode request verifies a full set of drafts, as in serving: some
     # backends allocate their largest decode workspace only to verify.
     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
+    if getattr(model_runner, "spec_tree", None) is not None:
+        # Tree verification requires every request to verify a complete tree.
+        # Decode one token alongside the prefills, as the scheduler would.
+        num_spec_steps = 0
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
     if spread_prefills:
@@ -852,7 +856,12 @@ def _warmup_kernels(
         if num_reqs >= 2:
             # Mixed spec / non-spec: GDN and KDA reclassify the non-spec decode
             # as a prefill and split the batch into spec/non-spec token indices.
-            decode_steps.append(([0, 1], [use_spec_decode, False]))
+            # Tree verification is batch-wide. Warm two complete trees and
+            # the no-draft pair below for a tree-configured runner.
+            tree_verify = (
+                use_spec_decode and getattr(model_runner, "spec_tree", None) is not None
+            )
+            decode_steps.append(([0, 1], [use_spec_decode, tree_verify]))
             if use_spec_decode:
                 # Exercise the model paths that split a batch by whether each
                 # request received draft tokens.

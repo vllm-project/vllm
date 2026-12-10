@@ -123,6 +123,23 @@ class ModelState(ABC):
             supported_tasks.append("realtime")
         return tuple(supported_tasks)
 
+    def wait_for_tree_commit(self) -> None:
+        """Join any outstanding model-specific state writes before verification."""
+        return None
+
+    def commit_tree_path(
+        self,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        attn_metadata,
+        tree,
+        path: torch.Tensor,
+    ) -> None:
+        """Publish accepted node state in the order of the verified sequence."""
+        raise NotImplementedError(
+            "The model does not implement branching tree verification."
+        )
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         return None
 

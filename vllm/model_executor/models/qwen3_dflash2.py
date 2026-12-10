@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import atexit
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -21,6 +24,42 @@ from .qwen3_dflash import (
     DFlashQwen3Model,
 )
 from .utils import maybe_prefix
+
+# Select the calibrated candidate head or collect training rows in eager mode.
+_Q38_SPH4 = os.environ.get("Q38_SPH4", "")
+_Q38_DUMP_DRAFT_H = os.environ.get("Q38_DUMP_DRAFT_H", "")
+_q38_dump = {"buf": [], "rows": 0, "part": 0}
+
+
+def _q38_dump_flush():
+    if not _q38_dump["buf"]:
+        return
+    h = torch.cat([x for x, _ in _q38_dump["buf"]]).cpu()
+    tok = torch.cat([t for _, t in _q38_dump["buf"]]).cpu()
+    os.makedirs(_Q38_DUMP_DRAFT_H, exist_ok=True)
+    torch.save(
+        {"h": h, "tok": tok},
+        os.path.join(
+            _Q38_DUMP_DRAFT_H, f"part_{os.getpid()}_{_q38_dump['part']:05d}.pt"
+        ),
+    )
+    _q38_dump.update(buf=[], rows=0, part=_q38_dump["part"] + 1)
+
+
+def _q38_dump_draft(hidden_states, top_ids):
+    _q38_dump["buf"].append(
+        (
+            hidden_states.detach().to(torch.bfloat16).clone(),
+            top_ids[:, 0].to(torch.int32),
+        )
+    )
+    _q38_dump["rows"] += hidden_states.shape[0]
+    if _q38_dump["rows"] >= 4096:
+        _q38_dump_flush()
+
+
+if _Q38_DUMP_DRAFT_H:
+    atexit.register(_q38_dump_flush)
 
 
 @triton.jit
@@ -474,6 +513,7 @@ class CandidateSelector(nn.Module):
         top_k: int,
         params_dtype: torch.dtype,
         prefix: str,
+        quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__()
         self.top_k = top_k
@@ -488,7 +528,7 @@ class CandidateSelector(nn.Module):
             rank,
             bias=False,
             params_dtype=params_dtype,
-            quant_config=None,
+            quant_config=quant_config,
             prefix=maybe_prefix(prefix, "hidden_projection"),
             return_bias=False,
         )
@@ -540,6 +580,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 top_k=int(draft_config["selector_top_k"]),
                 params_dtype=vllm_config.model_config.dtype,
                 prefix=maybe_prefix(prefix, "candidate_selector"),
+                quant_config=self.quant_config,
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -567,6 +608,68 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.candidate_logits_processor.get_top_k_tokens(
-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
-        )
+        k = self.model.candidate_selector.top_k
+        sph = self._q38_sparse_head() if _Q38_SPH4 else None
+        if sph is not None:
+            ids, values = sph.top_k(hidden_states, k)
+            proc = self.candidate_logits_processor
+            if proc.scale != 1.0:
+                values = values * proc.scale
+            if proc.soft_cap is not None:
+                values = torch.tanh(values / proc.soft_cap) * proc.soft_cap
+        else:
+            ids, values = self.candidate_logits_processor.get_top_k_tokens(
+                self.lm_head, hidden_states, k
+            )
+        if _Q38_DUMP_DRAFT_H and not torch.cuda.is_current_stream_capturing():
+            _q38_dump_draft(hidden_states, ids)
+        return ids, values
+
+    def refresh_derived_weights(self) -> None:
+        """Repack an active SPH4 head after the target reloads its weights."""
+        sparse_head = getattr(self, "_q38_sph4_obj", None)
+        if sparse_head is not None:
+            vocab = self.candidate_logits_processor.vocab_size
+            sparse_head.refresh_weights(self.lm_head.weight[:vocab])
+
+    def _q38_sparse_head(self):
+        """Build calibrated candidates from the BF16 head during graph warmup."""
+        sph = getattr(self, "_q38_sph4_obj", None)
+        if sph is None:
+            from vllm.logger import init_logger
+            from vllm.q38_sparse_head4 import SparseNvfp4Head
+
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "Q38_SPH4: the sparse head must be built before CUDA graph capture"
+                )
+            if self.candidate_logits_processor.scale <= 0:
+                raise ValueError("SPH4 requires a positive logits scale.")
+            if self.lm_head.tp_size != 1:
+                raise ValueError("Q38_SPH4 requires an unsharded draft lm_head (TP=1).")
+            w = getattr(self.lm_head, "weight", None)
+            if (
+                not isinstance(w, torch.Tensor)
+                or w.dtype != torch.bfloat16
+                or w.dim() != 2
+            ):
+                raise RuntimeError(
+                    "Q38_SPH4 needs a shared BF16 lm_head. "
+                    "Disable draft_lm_head_quantization."
+                )
+            vocab = self.candidate_logits_processor.vocab_size
+            sph = self._q38_sph4_obj = SparseNvfp4Head(
+                w[:vocab], _Q38_SPH4, group=int(os.environ.get("Q38_SPH4_G", "32"))
+            )
+            init_logger(__name__).info(
+                "SPH4 calibration %s: rank %d, %d static + %d dynamic rows "
+                "(group %d), %.1f MB per call, meta %s",
+                _Q38_SPH4,
+                sph.rank,
+                sph.n_static,
+                sph.n_dyn,
+                sph.group,
+                sph.mbytes,
+                sph.meta,
+            )
+        return sph

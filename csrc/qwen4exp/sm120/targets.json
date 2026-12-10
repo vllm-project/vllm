@@ -1,0 +1,12 @@
+{
+  "q38_d2.cubin": {"source": "q38_d2.cu"},
+  "q38_fp4gemv.cubin": {"source": "q38_fp4gemv.cu"},
+  "q38_moe_persist.cubin": {"source": "q38_moe_persist.cu"},
+  "q38_ple_kv_v8.cubin": {"source": "q38_ple_kv_v8.cu"},
+  "q38_resgemv.cubin": {"source": "q38_resgemv.cu"},
+  "q38_resgemv_m16c.cubin": {"source": "q38_resgemv.cu", "defines": ["Q38_M16_MIN_BLOCKS_PER_SM=2"]},
+  "q38_resgemv_m16d.cubin": {"source": "q38_resgemv.cu", "defines": ["Q38_M16_MIN_BLOCKS_PER_SM=3"]},
+  "q38_reshc.cubin": {"source": "q38_reshc.cu"},
+  "q38_reshc_m16.cubin": {"source": "q38_reshc_m16.cu"},
+  "q38_reshc_m16z.cubin": {"source": "q38_reshc_m16z.cu"}
+}

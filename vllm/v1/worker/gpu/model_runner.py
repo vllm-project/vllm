@@ -173,7 +173,8 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
-from vllm.v1.worker.gpu.spec_decode import init_speculator
+from vllm.v1.worker.gpu.spec_decode import init_speculator, tree_log
+from vllm.v1.worker.gpu.spec_decode import tree as spec_tree_mod
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     maybe_create_adaptive_verification_manager,
@@ -187,6 +188,11 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     get_max_chunk_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.tree_sampler import (
+    TreeVerifier,
+    gather_accepted_rows,
+    tree_rejection_sample,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -330,6 +336,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
             )
+
+        self.spec_tree = spec_tree_mod.tree_from_config(self.vllm_config)
+        self.tree_verifier = None
+        if self.spec_tree is not None:
+            self.tree_verifier = TreeVerifier(
+                self.spec_tree, self.max_num_reqs, self.device
+            )
+            if (
+                self.speculator is not None
+                and self.tree_verifier.request_topology is not None
+            ):
+                self.speculator.tree_topo_req = self.tree_verifier.request_topology
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -825,6 +843,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            spec_tree=self.spec_tree,
+            tree_topo_batch=self.tree_verifier.batch_topology
+            if self.tree_verifier
+            else None,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -1800,12 +1822,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
-            sampler_output = self.rejection_sampler(
-                logits,
-                input_batch,
-                # Draft logits are needed for probabilistic rejection sampling.
-                self.speculator.draft_logits,
-            )
+            if self.tree_verifier is not None:
+                sampler_output = tree_rejection_sample(
+                    logits,
+                    input_batch,
+                    self.tree_verifier.tree,
+                    self.tree_verifier.tensors,
+                    self.req_states.prefill_len.gpu,
+                    self.tree_verifier.path,
+                    self.tree_verifier.last_plus1,
+                )
+            else:
+                sampler_output = self.rejection_sampler(
+                    logits,
+                    input_batch,
+                    # Draft logits are needed for probabilistic rejection sampling.
+                    self.speculator.draft_logits,
+                )
+            if tree_log.TREE_LOG:
+                tree_log.log_verify(self, input_batch, sampler_output)
 
         if shard_metadata is not None:
             # Gather the sharded sampler outputs from the TP ranks into a single
@@ -1856,6 +1891,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.draft_tokens,
         )
 
+        if self.tree_verifier is not None and self.tree_verifier.rows is not None:
+            # The hybrid (GDN / conv / PLE) state to continue from is the
+            # last accepted node's column
+            num_sampled = self.tree_verifier.last_plus1[: idx_mapping.shape[0]]
         self.model_state.postprocess_state(
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
         )
@@ -1942,6 +1981,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        branching_verify = False
+        if self.spec_tree is not None and not self.spec_tree.is_chain:
+            width = self.spec_tree.num_nodes
+            branching_verify = (
+                uniform_tok_count == width
+                if dummy_run
+                else any(scheduler_output.scheduled_spec_decode_tokens.values())
+            )
+            if not branching_verify and uniform_tok_count == width:
+                # A plain batch must not replay a graph captured with tree attention.
+                uniform_tok_count = None
+        # A mixed DP dispatch can discard this rank's tree width, and a split
+        # microbatch rebases the request rows in the per-batch topology.
+        tree_needs_eager = branching_verify and (
+            self.dp_size > 1 or uniform_tok_count != self.spec_tree.num_nodes
+        )
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1950,11 +2006,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or tree_needs_eager,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                and not branching_verify
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
@@ -2192,57 +2250,64 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
-        # Run model.
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
-            # Use explicit cudagraph replay for FULL mode.
-            # NOTE(woosuk): Here, we don't need to pass the input tensors,
-            # because they are already copied to the CUDA graph input buffers.
-            assert self.cudagraph_manager is not None
-            self.kv_connector.pre_forward(
-                scheduler_output, input_batch, attn_metadata=attn_metadata
-            )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
-        else:
-            # For piecewise and eager mode, just call model().
-            batch_descriptor = BatchDescriptor(
-                num_tokens=input_batch.num_tokens_after_padding,
-                num_active_loras=batch_desc.num_active_loras,
-            )
-
-            with set_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=input_batch.num_tokens_after_padding,
-                cudagraph_runtime_mode=batch_desc.cg_mode,
-                num_tokens_across_dp=dp_sync_state
-                and dp_sync_state.num_tokens_across_dp,
-                batch_descriptor=batch_descriptor,
-                ubatch_slices=ubatch_slices,
-                slot_mapping=slot_mappings_by_layer,
-                skip_compiled=skip_compiled,
-                is_padding=input_batch.is_padding,
-            ):
+        if self.spec_tree is not None:
+            self.model_state.wait_for_tree_commit()
+        with (
+            self.tree_verifier.forward(input_batch, model_inputs["positions"])
+            if self.tree_verifier is not None
+            else spec_tree_mod.verify_scope(None)
+        ):
+            # Run model.
+            if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                # Use explicit cudagraph replay for FULL mode.
+                # NOTE(woosuk): Here, we don't need to pass the input tensors,
+                # because they are already copied to the CUDA graph input buffers.
+                assert self.cudagraph_manager is not None
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
                 )
-                if ubatch_state is not None:
-                    assert self.ubatch_runner is not None
-                    model_output = self.ubatch_runner.run(
-                        self.model, model_inputs, ubatch_state
-                    )
-                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
-                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
-                    # PIECEWISE after the cudagraph manager exists.
-                    assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
-                    )
-                else:
-                    # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            else:
+                # For piecewise and eager mode, just call model().
+                batch_descriptor = BatchDescriptor(
+                    num_tokens=input_batch.num_tokens_after_padding,
+                    num_active_loras=batch_desc.num_active_loras,
+                )
 
-        self.kv_connector.finish_forward()
+                with set_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
+                    num_tokens=input_batch.num_tokens_after_padding,
+                    cudagraph_runtime_mode=batch_desc.cg_mode,
+                    num_tokens_across_dp=dp_sync_state
+                    and dp_sync_state.num_tokens_across_dp,
+                    batch_descriptor=batch_descriptor,
+                    ubatch_slices=ubatch_slices,
+                    slot_mapping=slot_mappings_by_layer,
+                    skip_compiled=skip_compiled,
+                    is_padding=input_batch.is_padding,
+                ):
+                    self.kv_connector.pre_forward(
+                        scheduler_output, input_batch, attn_metadata=attn_metadata
+                    )
+                    if ubatch_state is not None:
+                        assert self.ubatch_runner is not None
+                        model_output = self.ubatch_runner.run(
+                            self.model, model_inputs, ubatch_state
+                        )
+                    elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                        # Run the PIECEWISE graph (compiled PW cudagraph or breakable
+                        # cudagraph, chosen inside run_pw_graph). cg_mode is only
+                        # PIECEWISE after the cudagraph manager exists.
+                        assert self.cudagraph_manager is not None
+                        model_output = self.cudagraph_manager.run_pw_graph(
+                            self.model, model_inputs
+                        )
+                    else:
+                        # Eager (NONE): call the raw model directly.
+                        model_output = self.model(**model_inputs)
+
+            self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2357,6 +2422,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        if (
+            self.tree_verifier is not None
+            and self.tree_verifier.rows is not None
+            and not self.spec_tree.is_chain
+        ):
+            self.model_state.commit_tree_path(
+                input_batch,
+                num_sampled,
+                attn_metadata,
+                self.spec_tree,
+                self.tree_verifier.path,
+            )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2460,6 +2537,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            if self.tree_verifier is not None and self.tree_verifier.rows is not None:
+                # Rows j <= a of each tree-verify request <- node path[j]
+                # (hidden states and tokens;
+                # and the target features a DFlash drafter reads)
+                for t in (
+                    spec_hidden_states,
+                    input_batch.input_ids,
+                    *(aux_hidden_states or ()),
+                ):
+                    gather_accepted_rows(
+                        t,
+                        input_batch.query_start_loc,
+                        self.tree_verifier.path,
+                        num_sampled,
+                        self.tree_verifier.rows,
+                        input_batch.num_reqs,
+                        self.tree_verifier.tree.max_depth,
+                    )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
