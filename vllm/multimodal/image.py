@@ -5,6 +5,7 @@ import contextlib
 import struct
 from typing import Any
 
+import numpy as np
 import torch
 from PIL import Image, ImageOps
 
@@ -113,11 +114,29 @@ def _has_transparency(image: Image.Image) -> bool:
     return "transparency" in getattr(image, "info", {})
 
 
+_UNSIGNED_16_BIT_MODES = frozenset({"I;16", "I;16L", "I;16B", "I;16N"})
+
+
+def _reduce_16_bit_gray(image: Image.Image) -> Image.Image:
+    """Keep the high byte of 16-bit grayscale samples, which Pillow would
+    otherwise clip at 255 when converting to an 8-bit mode."""
+    samples = np.asarray(image)
+    gray = (samples >> 8).astype(np.uint8)
+    transparency = image.info.get("transparency")
+    if not isinstance(transparency, int):
+        return Image.fromarray(gray)
+    alpha = np.where(samples == transparency, 0, 255).astype(np.uint8)
+    return Image.fromarray(np.stack([gray, alpha], axis=-1))
+
+
 def convert_image_mode(
     image: Image.Image,
     to_mode: str,
     background_color: tuple[int, int, int] | list[int] = (255, 255, 255),
 ) -> Image.Image:
+    if image.mode in _UNSIGNED_16_BIT_MODES and to_mode in ("L", "LA", "RGB", "RGBA"):
+        image = _reduce_16_bit_gray(image)
+
     if to_mode == "RGB" and _has_transparency(image):
         if image.mode != "RGBA":
             image = image.convert("RGBA")

@@ -143,6 +143,38 @@ def test_l_mode_no_trns_to_rgb():
     assert converted.getpixel((0, 0)) == (128, 128, 128)
 
 
+def _gray_16_bit_gradient() -> np.ndarray:
+    return np.tile(np.linspace(0, 65535, 256), (4, 1)).astype(np.uint16)
+
+
+@pytest.mark.parametrize("to_mode", ["RGB", "L"])
+def test_16_bit_grayscale_keeps_its_range(to_mode):
+    """16-bit grayscale samples are reduced to 8 bits, not clipped at 255."""
+    samples = _gray_16_bit_gradient()
+    img = Image.fromarray(samples)
+    assert img.mode == "I;16"
+
+    converted = np.asarray(convert_image_mode(img, to_mode))
+    if to_mode == "RGB":
+        assert converted.shape[-1] == 3
+        converted = converted[..., 0]
+    np.testing.assert_array_equal(converted, (samples >> 8).astype(np.uint8))
+
+
+def test_16_bit_grayscale_png_transparency_to_rgb():
+    """A tRNS value in a 16-bit grayscale PNG marks transparent pixels."""
+    samples = _gray_16_bit_gradient()
+    buffer = BytesIO()
+    Image.fromarray(samples).save(buffer, "PNG", transparency=int(samples[0, -1]))
+    img = Image.open(BytesIO(buffer.getvalue()))
+    assert img.mode == "I;16"
+
+    converted = np.asarray(convert_image_mode(img, "RGB", (0, 0, 0)))[..., 0]
+    expected = (samples >> 8).astype(np.uint8)
+    expected[samples == samples[0, -1]] = 0
+    np.testing.assert_array_equal(converted, expected)
+
+
 def test_exif_transpose_normalizes_orientation():
     """Image with EXIF orientation 3 (180-degree rotation) should be
     normalized so pixel data matches visual display."""
