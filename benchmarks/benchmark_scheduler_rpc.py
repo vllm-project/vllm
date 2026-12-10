@@ -9,7 +9,6 @@ The two chunk sizes match the comparison in RFC #72875. No model or GPU is
 needed. The packed block tables model the wire format proposed in #72882.
 """
 
-import pickle
 from dataclasses import replace
 
 import numpy as np
@@ -114,10 +113,7 @@ def send_and_check(rpc: tuple, chunk_size_mib: int) -> str:
 
 
 def main() -> None:
-    print(
-        f"{'Tokens':>7} {'Batch':>5} {'Payload':<14} {'Pickle MiB':>10} "
-        f"{'16 MiB':>8} {'64 MiB':>8}"
-    )
+    print(f"{'Tokens':>7} {'Batch':>5} {'Payload':<14} {'16 MiB':>8} {'64 MiB':>8}")
     for num_tokens, batch_size in WORKLOADS:
         output = make_output(num_tokens, batch_size)
         for label, encode_blocks in (
@@ -133,12 +129,8 @@ def main() -> None:
                 ],
             )
             rpc = (1, "execute_model", (payload,), {}, 0)
-            size_mib = len(pickle.dumps(rpc, protocol=pickle.HIGHEST_PROTOCOL)) / MIB
             small, large = (send_and_check(rpc, size) for size in CHUNK_SIZES_MIB)
-            print(
-                f"{num_tokens:7,d} {batch_size:5d} {label:<14} {size_mib:10.3f} "
-                f"{small:>8} {large:>8}"
-            )
+            print(f"{num_tokens:7,d} {batch_size:5d} {label:<14} {small:>8} {large:>8}")
 
 
 if __name__ == "__main__":
