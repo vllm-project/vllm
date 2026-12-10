@@ -35,7 +35,8 @@ use tracing_futures::Instrument as _;
 use vllm_chat::{ChatEvent, ChatEventStream, ChatEventStreamTrait, ChatTokenUsage, FinishReason};
 use vllm_llm::RequestTimestamps;
 
-use self::convert::{build_response, build_usage, prepare_responses_request};
+pub(crate) use self::convert::prepare_responses_request;
+use self::convert::{build_response, build_usage};
 use self::streaming::{OutputItemStreamer, ResponseStreamEvent, SequencedEvent};
 use self::types::{
     IncompleteDetails, ResponseError, ResponseItemStatus, ResponseOutputItem, ResponsesRequest,

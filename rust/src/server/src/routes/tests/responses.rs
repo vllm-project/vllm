@@ -1669,3 +1669,102 @@ async fn responses_store_dependent_features_are_rejected() {
     engine_task.await.expect("mock engine task");
     assert_eq!(json["status"], "completed");
 }
+
+/// `/v1/responses/render` returns the tokens `/v1/responses` prefills for the
+/// same body: instructions, reasoning effort, tools, function call history and
+/// template kwargs all go through the route's own conversion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_render_matches_the_prompt_responses_prefills() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let body = json!({"max_output_tokens": 2048, "stream": true,
+        "instructions": "Be precise.",
+        "reasoning": {"effort": "high"},
+        "chat_template_kwargs": {"prompt_prefix": "history:"},
+        "tools": [weather_function_tool()], "tool_choice": "none",
+        "input": [{"role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather",
+                "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "sunny"}]});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    render_body["request_id"] = json!("render");
+    let (status, rendered) = post_json(&mut render_app, "/v1/responses/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["request_id"], "resp_render");
+    assert_eq!(rendered["model"], "render-model");
+    assert_eq!(rendered["stream"], true);
+    assert!(rendered.get("stream_options").is_none(), "{rendered}");
+    assert_eq!(rendered["sampling_params"]["max_tokens"], 2048);
+    let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+    assert_eq!(
+        rendered_ids,
+        token_ids(
+            "history:high|true|system::Be precise.;user::Hi;assistant::;get_weather(call_1);tool::sunny;call_1;"
+        )
+    );
+
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), rendered_ids),
+    )
+    .await;
+    let mut served_body = body;
+    served_body["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+    let (status, response) = post_json(&mut app, "/v1/responses", served_body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+/// Like Python's stateless render endpoint, `previous_response_id` is a 400.
+#[tokio::test]
+async fn responses_render_rejects_previous_response_id() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "previous_response_id": "resp_1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "previous_response_id");
+}
+
+/// Responses render carries the request-level fields into the generate
+/// request, with the transfer params hoisted out of `vllm_xargs`, like
+/// Python's `render_responses_request`.
+#[tokio::test]
+async fn responses_render_carries_request_fields() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "max_output_tokens": 12,
+            "stream": true, "cache_salt": "request-salt", "priority": 3,
+            "kv_transfer_params": {"do_remote_prefill": true},
+            "ec_transfer_params": {"remote": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["model"], "render-model");
+    assert_eq!(json["stream"], true);
+    assert_eq!(json["sampling_params"]["max_tokens"], 12);
+    assert_eq!(json["cache_salt"], "request-salt");
+    assert_eq!(json["priority"], 3);
+    assert_eq!(
+        json["kv_transfer_params"],
+        json!({"do_remote_prefill": true})
+    );
+    assert_eq!(json["ec_transfer_params"], json!({"remote": true}));
+    assert!(
+        json["sampling_params"].get("vllm_xargs").is_none(),
+        "{json}"
+    );
+}
