@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import shutil
 from contextlib import nullcontext
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
@@ -11,10 +12,12 @@ from unittest.mock import MagicMock
 
 import msgspec
 import pytest
+import regex as re
 import torch
 import zmq
 
 import vllm.platforms as platforms
+from tests.utils import RemoteOpenAIServer
 from vllm.config import ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
@@ -33,6 +36,37 @@ from vllm.v1.engine.utils import (
 from vllm.v1.executor import UniProcExecutor, multiproc_executor
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+def test_api_server_reports_insufficient_shared_memory(capfd: pytest.CaptureFixture):
+    """The server's final startup error includes EngineCore's allocation failure."""
+    # One broadcast ring slot exceeds the mount's total capacity, so the
+    # startup check fails before allocating shared memory.
+    chunk_mib = shutil.disk_usage("/dev/shm").total // 2**20 + 1
+    with pytest.raises(RuntimeError, match="Server exited unexpectedly"):
+        RemoteOpenAIServer(
+            "vllm/tiny-random-LlamaForCausalLM",
+            [
+                "--distributed-executor-backend",
+                "mp",
+                "--api-server-count",
+                "1",
+                "--load-format",
+                "dummy",
+            ],
+            env_dict={
+                "VLLM_MQ_MAX_CHUNK_BYTES_MB": str(chunk_mib),
+                "VLLM_USE_RUST_FRONTEND": "0",
+            },
+        )
+
+    assert re.search(
+        r"^RuntimeError: Engine core initialization failed for engine 0: "
+        r"Insufficient space in /dev/shm for shared-memory allocation: "
+        r"\d+ MiB required, \d+ MiB free\. .*--shm-size",
+        capfd.readouterr().err,
+        re.MULTILINE,
+    )
 
 
 def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
