@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use thiserror_ext::{AsReport as _, Construct, Macro};
@@ -43,6 +43,8 @@ pub enum ApiError {
     },
     /// The requested operation conflicts with current server state.
     Conflict { message: String },
+    /// The request body, encoded or decoded, exceeds the configured limit.
+    PayloadTooLarge { message: String },
     /// The request is well-formed but names content that cannot be used,
     /// such as a media URL whose host cannot be reached.
     UnprocessableEntity {
@@ -62,6 +64,7 @@ impl ApiError {
             Self::InvalidRequest { .. } => StatusCode::BAD_REQUEST,
             Self::ModelNotFound { .. } | Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
+            Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnprocessableEntity { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ServerError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::JsonParseError { .. } | Self::InvalidQuery { .. } => StatusCode::BAD_REQUEST,
@@ -97,9 +100,10 @@ impl ApiError {
             Self::JsonParseError { message, param } | Self::InvalidQuery { message, param } => {
                 ("Bad Request", message.clone(), param.clone())
             }
-            // Python has no error class for 409; like its `HTTPException`
-            // handler, name the status.
+            // Python has no error class for 409 or 413; like its
+            // `HTTPException` handler, name the status.
             Self::Conflict { message } => ("Conflict", message.clone(), None),
+            Self::PayloadTooLarge { message } => ("Payload Too Large", message.clone(), None),
             Self::UnprocessableEntity { message, param } => (
                 "UnprocessableEntityError",
                 message.clone(),
@@ -134,6 +138,9 @@ fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
 
 impl From<JsonRejection> for ApiError {
     fn from(error: JsonRejection) -> Self {
+        if exceeds_body_limit(&error) {
+            return Self::payload_too_large(error.body_text());
+        }
         // Axum deserializes JSON bodies through `serde_path_to_error`. Report
         // the failing path as `body.<path>` on schema/type mismatches (like
         // FastAPI's `loc`), while keeping syntax/EOF/content-type errors unset.
@@ -151,6 +158,24 @@ impl From<QueryRejection> for ApiError {
         let param = serde_rejection_param::<serde::de::value::Error>("query", &error);
         Self::invalid_query(error.body_text(), param)
     }
+}
+
+/// Whether buffering the body hit the request body limit.
+///
+/// Axum classifies an overrun of the decoded body (`DefaultBodyLimit`) itself.
+/// An overrun of the body on the wire (`request_body_layer`) reaches it through
+/// the decoder as an unknown body error, with the `LengthLimitError` further
+/// down the source chain.
+fn exceeds_body_limit(error: &JsonRejection) -> bool {
+    matches!(
+        error,
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_)
+        ))
+    ) || std::iter::successors(Some(error as &dyn std::error::Error), |error| {
+        error.source()
+    })
+    .any(|error| error.is::<http_body_util::LengthLimitError>())
 }
 
 /// Extract a FastAPI-style `<prefix>.<path>` parameter name from an Axum
@@ -286,6 +311,7 @@ mod tests {
             ApiError::not_found("No adapter found for /not/an/adapter"),
             ApiError::json_parse_error("expected value at line 1 column 1", None),
             ApiError::conflict("A profiling session is already active."),
+            ApiError::payload_too_large("Failed to buffer the request body: length limit exceeded"),
             ApiError::unprocessable_entity("media fetch failed", None),
             ApiError::server_error("Internal server error"),
             ApiError::service_unavailable("Generation is paused."),
@@ -300,6 +326,7 @@ mod tests {
             {"error":{"message":"No adapter found for /not/an/adapter","type":"NotFoundError","param":null,"code":404}}
             {"error":{"message":"expected value at line 1 column 1","type":"Bad Request","param":null,"code":400}}
             {"error":{"message":"A profiling session is already active.","type":"Conflict","param":null,"code":409}}
+            {"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}
             {"error":{"message":"media fetch failed","type":"UnprocessableEntityError","param":null,"code":422}}
             {"error":{"message":"Internal server error","type":"InternalServerError","param":null,"code":500}}
             {"error":{"message":"Generation is paused.","type":"ServiceUnavailableError","param":null,"code":503}}"#]].assert_eq(&rendered);
