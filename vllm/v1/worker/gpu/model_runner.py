@@ -1980,8 +1980,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics or (
-                self.observability_config.enable_logging_iteration_details
-                and scheduler_output.iteration_details is not None
+                scheduler_output.iteration_details is not None
+                and self.vllm_config.gpu_iteration_timing
             ):
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             input_batch = self.prepare_inputs(
