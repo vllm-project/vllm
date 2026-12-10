@@ -179,10 +179,8 @@ class ErgoGlobalAttnKernel:
     ) -> None:
         thread_idx, _, _ = cute.arch.thread_idx()
         cta_idx, _, _ = cute.arch.block_idx()
-        # ptxas already treats this as warp-uniform (no BSSY around the role
-        # branches); warp_idx() with make_warp_uniform measured 0.1-0.2 us slower.
-        warp = thread_idx >> 5
-        lane = thread_idx & 31
+        warp = cute.arch.warp_idx()
+        lane = cute.arch.lane_idx()
 
         seq_len = seq_lens[0]
         total_tiles = (seq_len + TILE - 1) // TILE
@@ -377,6 +375,7 @@ class ErgoGlobalAttnKernel:
         results through SMEM."""
         thread_idx, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
+        # Not warp_idx(): its make_warp_uniform cost 3 registers and ~0.3 us here.
         warp = thread_idx >> 5
         lane = thread_idx & 31
         # Trigger first: the next kernel's prologue overlaps the whole merge
