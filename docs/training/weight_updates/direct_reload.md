@@ -38,21 +38,18 @@ refuses, the server refuses to start or the engine init fails.
 
 Any model whose layers, quant methods and kernels follow the
 [reload contract](../../contributing/model/weight_reload.md) is expected to
-reload directly; please report one that doesn't. The families below have
+reload directly; if one doesn't, please
+[open a bug report](https://github.com/vllm-project/vllm/issues/new?template=400-bug-report.yml)
+with the model, quantization, `VLLM_RELOAD_MODE`, and the refit test output
+or error. The families below have
 passed the refit test: they reloaded new weights, in chunks, into an engine
 with captured CUDA graphs, and every tensor matched a fresh start on those
 weights with no tensor moved. A model not listed is untested, not
 unsupported; to test yours, see
 [How to Test](../../contributing/model/weight_reload.md#how-to-test).
 
-- ✅︎ in the CI column: the family has a case in
-  [test_reload_refit.py](../../../tests/model_executor/model_loader/test_reload_refit.py),
-  run by one of the `(B200) Model Loading and Weight Reload` (per PR),
-  `(B200) [Nightly] Weight Reload Refit Extra Cases` and `(2xB200) [Nightly]
-  Weight Reload Refit` Buildkite steps. Its case list is the source of truth for the
-  checkpoints, quantizations and parallel layouts tested.
-- Blank: the same test passed on main once, on full checkpoints or on
-  checkpoints cut to a few layers, but nothing guards it.
+✅︎ in the CI column means the family is tested in CI by
+[test_reload_refit.py](../../../tests/model_executor/model_loader/test_reload_refit.py).
 
 ### Supported
 
