@@ -380,38 +380,25 @@ def test_failures_stay_with_completions(monkeypatch: pytest.MonkeyPatch):
     assert report.invalid_block_ids == {7}
 
 
-@pytest.mark.parametrize(
-    "polls,has_sync_kv_loads",
-    [(True, True), (False, False)],
-    ids=["sync-loads", "no-polling"],
-)
-def test_step_output_names_the_report_it_goes_with(
+@pytest.mark.parametrize("polls", [True, False], ids=["polling", "no-polling"])
+@pytest.mark.parametrize("has_sync_kv_loads", [True, False], ids=["sync", "async"])
+def test_only_sync_load_results_name_their_step(
     monkeypatch: pytest.MonkeyPatch, polls: bool, has_sync_kv_loads: bool
 ):
-    """The results of a step's sync loads, and all results of a connector that
-    does not poll, are applied with that step's output."""
+    """The results of a step's sync loads are applied with that step's output,
+    whether or not the connector polls; other results are not bound to a step."""
     connector, channel = _connector_with_channel(monkeypatch, polls=polls)
     backend = _backend(connector)
     backend.get_block_ids_with_load_errors.return_value = {7}
     connector.pre_forward(
         _scheduler_output(has_sync_kv_loads, has_pending_kv_transfers=True)
     )
-    assert connector.next_poll_time() is None
 
     kv_output = connector.post_forward(set())
-    assert kv_output is not None and kv_output.kv_report_fence == {0: 1}
-    [report] = channel.take(kv_output.kv_report_fence)
+    assert kv_output is not None
+    assert kv_output.kv_report_fence == ({0: 1} if has_sync_kv_loads else None)
+    [report] = channel.take({0: 1})
     assert report.invalid_block_ids == {7}
-
-
-def test_no_forward_output_names_its_report(monkeypatch: pytest.MonkeyPatch):
-    connector, channel = _connector_with_channel(
-        monkeypatch, KVConnectorTransferResults(finished_recving={"a"}), polls=False
-    )
-    output = connector.no_forward(_scheduler_output(False))
-    assert output.kv_connector_output is not None
-    [report] = channel.take(output.kv_connector_output.kv_report_fence)
-    assert report.finished_recving == {"a"}
 
 
 def test_consecutive_sync_load_steps_name_their_own_reports(

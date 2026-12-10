@@ -244,11 +244,9 @@ class ActiveKVConnector(KVConnector):
             self._num_steps += 1
             report, output = output, KVConnectorOutput()
             if not report.is_empty():
-                # Results of this step's sync loads, or of a connector that
-                # does not poll, are applied with this step's output.
-                step_bound = has_sync_loads or not self._polls
-                self._channel.send(report, step_bound)
-                if step_bound:
+                # Results of this step's sync loads are applied with its output.
+                self._channel.send(report, has_sync_loads)
+                if has_sync_loads:
                     self._last_bound_step = self._num_steps
             output.kv_report_fence = self._channel.fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
