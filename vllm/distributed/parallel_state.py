@@ -1205,8 +1205,14 @@ class GroupCoordinator:
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
 
         if self.use_cpu_custom_send_recv:
+            from vllm.distributed.device_communicators.cpu_communicator import (
+                CpuCommunicator,
+            )
+
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
+            # use_cpu_custom_send_recv is only set for a CpuCommunicator
+            assert isinstance(self.device_communicator, CpuCommunicator)
             # custom device communicator path is synchronous
             self.device_communicator.send_tensor_dict(tensor_dict, dst)
             return []
@@ -1318,8 +1324,14 @@ class GroupCoordinator:
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         if self.use_cpu_custom_send_recv:
+            from vllm.distributed.device_communicators.cpu_communicator import (
+                CpuCommunicator,
+            )
+
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
+            # use_cpu_custom_send_recv is only set for a CpuCommunicator
+            assert isinstance(self.device_communicator, CpuCommunicator)
             # custom device communicator path is synchronous
             sync_tensor_dict = self.device_communicator.recv_tensor_dict(src)
             return sync_tensor_dict, [], []
@@ -2490,8 +2502,10 @@ def ensure_model_parallel_initialized(
     or ensure tensor-parallel and pipeline-parallel sizes are equal to expected
     values if the model parallel groups are initialized.
     """
+    from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
     world_group = get_world_group()
-    if hasattr(world_group, "backend"):
+    if isinstance(world_group, StatelessGroupCoordinator):
         backend = backend or world_group.backend
     else:
         backend = backend or torch.distributed.get_backend(world_group.device_group)
