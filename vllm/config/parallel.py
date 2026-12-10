@@ -724,6 +724,12 @@ class ParallelConfig:
     _allow_auto_resolve_cp_interleave_size: bool = True
     """Whether NIXL or MoRIIO may select the interleave size automatically."""
 
+    _cp_interleave_group_block_size: int | None = None
+    """Smallest block size of the KV cache groups DCP shards, recorded when the
+    interleave is resolved from them; the interleave must divide it. It differs
+    from `CacheConfig.block_size` for models that size their own blocks (e.g.
+    packed block-outermost rows)."""
+
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
     and not overridden for dense models."""

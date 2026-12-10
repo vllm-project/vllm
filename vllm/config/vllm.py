@@ -3939,12 +3939,12 @@ class VllmConfig:
         kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
         if not kv_cache_groups:
             return
-        if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
-            return
-
         # Get the kernel block_size, but don't use resolve_kv_cache_block_size to avoid
         # scaling by dcp_size (we need the local block_size here).
         local_block_size = min(g.block_size for g in kv_cache_groups)
+        self.parallel_config._cp_interleave_group_block_size = local_block_size
+        if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
+            return
         if self.parallel_config.cp_kv_cache_interleave_size != local_block_size:
             interleave = self.parallel_config.cp_kv_cache_interleave_size
             self.parallel_config.cp_kv_cache_interleave_size = local_block_size
@@ -3964,10 +3964,13 @@ class VllmConfig:
         Called after Platform.update_block_size_for_backend() has
         finalised block_size.
         """
-        block_size = self.cache_config.block_size
-
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
-        # interleave is already the local block size here.
+        # interleave is already the local block size here, checked against the
+        # blocks of the groups DCP shards when it recorded them.
+        block_size = (
+            self.parallel_config._cp_interleave_group_block_size
+            or self.cache_config.block_size
+        )
         if self.parallel_config.decode_context_parallel_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
