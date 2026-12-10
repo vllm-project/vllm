@@ -333,33 +333,38 @@ class ErgoGlobalAttnKernel:
                 scale_log2,
                 softmax_mbars,
             )
+            # The softmax warps read O last: dealloc once all have loaded it.
+            tcgen05.fence_before_thread_sync()
+            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=softmax_threads)
+            if warp == Int32(0):
+                tcgen05.fence_after_thread_sync()
+                tcgen05.dealloc()
+            # The staged rows to this CTA's workspace block [dim | lse, row]: every
+            # softmax thread stores consecutive 16 B chunks.
+            words = SLOT_F * self.q_rows
+            src = cute.make_tensor(
+                cute.recast_ptr(ring.iterator, dtype=Float32), cute.make_layout(words)
+            )
+            dst = cute.make_tensor(
+                cute.recast_ptr(workspace.iterator, dtype=Float32)
+                + cute.assume(cta_idx * words, divby=4),
+                cute.make_layout(words),
+            )
+            copy = cute.make_copy_atom(
+                CopyUniversalOp(), Float32, num_bits_per_copy=128
+            )
+            for i in cutlass.range_constexpr(
+                (words // 4 + softmax_threads - 1) // softmax_threads
+            ):
+                idx = thread_idx + i * softmax_threads
+                if idx < words // 4:
+                    tmp = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+                    cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
+                    cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
 
         # The merge kernel waits for this grid to finish anyway; triggering
         # before the main loop measured no faster.
         cute.arch.griddepcontrol_launch_dependents()
-        tcgen05.fence_before_thread_sync()
-        cute.arch.barrier()
-        if warp == Int32(MMA_WARP):
-            tcgen05.fence_after_thread_sync()
-            tcgen05.dealloc()
-        # The staged rows to this CTA's workspace block [dim | lse, row]: every
-        # thread stores consecutive 16 B chunks.
-        words = SLOT_F * self.q_rows
-        src = cute.make_tensor(
-            cute.recast_ptr(ring.iterator, dtype=Float32), cute.make_layout(words)
-        )
-        dst = cute.make_tensor(
-            cute.recast_ptr(workspace.iterator, dtype=Float32)
-            + cute.assume(cta_idx * words, divby=4),
-            cute.make_layout(words),
-        )
-        copy = cute.make_copy_atom(CopyUniversalOp(), Float32, num_bits_per_copy=128)
-        for i in cutlass.range_constexpr((words // 4 + THREADS - 1) // THREADS):
-            idx = thread_idx + i * THREADS
-            if idx < words // 4:
-                tmp = cute.make_rmem_tensor(cute.make_layout(4), Float32)
-                cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
-                cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
 
     # --- Merge kernel: one CTA per (token, head) row ----------------------------------
 
