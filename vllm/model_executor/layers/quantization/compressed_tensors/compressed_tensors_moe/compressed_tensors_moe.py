@@ -87,8 +87,7 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
             )
 
             return CompressedTensorsW4A4Mxfp4MoEMethod(
-                layer.moe_config,
-                activation_key=kMxfp4Dynamic if input_quant is not None else None,
+                layer.moe_config, activation_key=kMxfp4Dynamic
             )
 
         if quant_config._is_mxfp8(weight_quant):
