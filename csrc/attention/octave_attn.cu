@@ -279,6 +279,24 @@ __global__ void __launch_bounds__(32)
 constexpr int WAVES = 4;
 constexpr int CHUNK = 32 * WAVES;
 
+// Exact-window extent (see the shadow tables below).
+constexpr int kWindow = 64;
+constexpr int kSinks = 4;
+
+// Sparse decode on the portable tier: query row qi attends to the logical
+// positions idx[qi * sidx + j], j < topk (negative entries skipped), minus the
+// exact-window positions attended by window_attn_kernel. idx == nullptr: dense.
+struct SparseArgs {
+  const int* idx = nullptr;
+  int64_t sidx = 0;
+  int topk = 0;
+  const int* qpos = nullptr;
+  const int* wtags = nullptr;
+  int wmask = 0;
+  const int* stags = nullptr;
+  int smask = 0;
+};
+
 template <int VB, bool KC, int G, int QG, typename QT>
 __global__ void __launch_bounds__(128)
     decode_kernel(const QT* __restrict__ Q, const uint8_t* __restrict__ cache,
@@ -289,7 +307,7 @@ __global__ void __launch_bounds__(128)
                   int num_q, int block_size, int max_blocks, int num_reqs,
                   int num_phys_blocks, int num_splits, int64_t sq0, int64_t sq1,
                   int64_t scb, int64_t sch, int64_t sct, int64_t smo,
-                  int64_t smh, int64_t sms) {
+                  int64_t smh, int64_t sms, SparseArgs sp) {
   using F = Format<VB, KC>;
   constexpr int ROWS = QG * G;
   constexpr int QW = D / 4;  // int8 query words per row
@@ -324,7 +342,7 @@ __global__ void __launch_bounds__(128)
   int kv_max = 0;
   #pragma unroll
   for (int j = 0; j < QG; ++j) {
-    int kl = (req_ok && j < nq) ? q_to_klen[qi + j] : 0;
+    int kl = (req_ok && j < nq) ? (sp.idx ? sp.topk : q_to_klen[qi + j]) : 0;
     kl = min(max(kl, 0), max_kv);
     klen[j] = kl;
     kv_max = max(kv_max, kl);
@@ -400,13 +418,36 @@ __global__ void __launch_bounds__(128)
   for (int base = start; base < end; base += CHUNK) {
     // ---- scores: lane = token ----
     const int tok = base + wave * 32 + lane;
-    const bool valid = tok < end;
+    bool valid = tok < end;
+    int pos = tok, pb = 0;
     if (valid) {
-      const int lb = tok / block_size;
-      int pb = block_table[req * max_blocks + lb];
-      if (pb < 0 || pb >= num_phys_blocks) pb = 0;
+      if (sp.idx) {
+        pos = sp.idx[qi * sp.sidx + tok];
+        valid = pos >= 0 && pos < max_kv;
+      }
+      if (valid) {
+        pb = block_table[req * max_blocks + pos / block_size];
+        if (pb < 0 || pb >= num_phys_blocks) {
+          valid = sp.idx == nullptr;  // dense keeps reading block 0
+          pb = 0;
+        }
+      }
+      if (valid && sp.wtags) {
+        const int slot = pb * block_size + pos % block_size;
+        const int d = sp.qpos[qi] - pos;
+        if ((d >= 0 && d < kWindow && sp.wtags[slot & sp.wmask] == slot) ||
+            (pos < kSinks && sp.stags[slot & sp.smask] == slot))
+          valid = false;
+      }
+      if (!valid) {  // masked: the PV loop still reads this slot (p == 0)
+        tok_ptr[wave * 32 + lane] = cache;
+        tok_vs[wave * 32 + lane] = 0.f;
+      }
+    }
+    if (valid) {
+      const int lb = pos / block_size;
       const uint8_t* p =
-          cache + pb * scb + kvh * sch + (int64_t)(tok - lb * block_size) * sct;
+          cache + pb * scb + kvh * sch + (int64_t)(pos - lb * block_size) * sct;
       tok_ptr[wave * 32 + lane] = p;
 
       constexpr int KW = F::OFF_V / 4;  // K code words
@@ -705,8 +746,6 @@ __global__ void __launch_bounds__(32)
 // token, the sink table the first kSinks positions of a sequence. A lost
 // entry only means the token is read from the packed cache instead.
 // ---------------------------------------------------------------------------
-constexpr int kWindow = 64;
-constexpr int kSinks = 4;
 constexpr int kMaxWindowHits = 128;
 
 // One wave per token. The per-entry lock keeps two tokens that share an
@@ -916,7 +955,7 @@ static void launch_decode(torch::Tensor& query, torch::Tensor& cache,
                           torch::Tensor& block_table, torch::Tensor& q_to_req,
                           torch::Tensor& q_to_klen, torch::Tensor& mid_o,
                           torch::Tensor& k_signs, float sm_scale_log2, int ns,
-                          hipStream_t stream) {
+                          hipStream_t stream, SparseArgs sp = {}) {
   const int num_q = query.size(0);
   dim3 grid(num_q, cache.size(1), ns);
   decode_kernel<VB, KC, G, QG, QT><<<grid, 128, 0, stream>>>(
@@ -926,7 +965,7 @@ static void launch_decode(torch::Tensor& query, torch::Tensor& cache,
       k_signs.data_ptr<int>(), sm_scale_log2, num_q, cache.size(2),
       block_table.size(1), block_table.size(0), cache.size(0), ns,
       query.stride(0), query.stride(1), cache.stride(0), cache.stride(1),
-      cache.stride(2), mid_o.stride(0), mid_o.stride(1), mid_o.stride(2));
+      cache.stride(2), mid_o.stride(0), mid_o.stride(1), mid_o.stride(2), sp);
 }
 
 template <int VB, bool KC, typename QT>
@@ -934,12 +973,13 @@ static void dispatch_decode(int g, int qg, torch::Tensor& query,
                             torch::Tensor& cache, torch::Tensor& block_table,
                             torch::Tensor& q_to_req, torch::Tensor& q_to_klen,
                             torch::Tensor& mid_o, torch::Tensor& k_signs,
-                            float sl2, int ns, hipStream_t stream) {
+                            float sl2, int ns, hipStream_t stream,
+                            SparseArgs sp = {}) {
   #define SQ_DEC(GG, QQ)                                                     \
     if (g == GG && qg == QQ) {                                               \
       launch_decode<VB, KC, GG, QQ, QT>(query, cache, block_table, q_to_req, \
                                         q_to_klen, mid_o, k_signs, sl2, ns,  \
-                                        stream);                             \
+                                        stream, sp);                         \
       return;                                                                \
     }
   SQ_DEC(1, 1);
@@ -1045,7 +1085,8 @@ void octave_decode(torch::Tensor out, torch::Tensor query, torch::Tensor cache,
 }
 
 // Sparse decode: query row i attends to the logical positions indices[i, :]
-// of request q_to_req[i] (negative entries are skipped). WMMA tier only.
+// of request q_to_req[i] (negative entries are skipped). WMMA tier, else the
+// portable tier.
 void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
                           torch::Tensor cache, torch::Tensor block_table,
                           torch::Tensor q_to_req, torch::Tensor indices,
@@ -1077,15 +1118,43 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
   TORCH_CHECK(
       !win || (((wmask + 1) & wmask) == 0 && ((smask + 1) & smask) == 0),
       "octave_decode_sparse: shadow tables must be powers of two");
-  const int ns = octave_decode_wmma(
+  int ns = octave_decode_wmma(
       query, cache, block_table, q_to_req, q_to_req, mid_o, k_signs, sm_scale,
       win ? num_kv_splits - 1 : num_kv_splits, fmt, indices,
       win ? positions->data_ptr<int>() : nullptr,
       win ? wtags->data_ptr<int>() : nullptr, wmask,
       win ? stags->data_ptr<int>() : nullptr, smask, 4);
-  TORCH_CHECK(ns > 0,
-              "octave_decode_sparse: needs the WMMA tier (gfx1100 or gfx1151, "
-              "head size 256, GQA group <= 8)");
+  if (ns == 0) {  // no WMMA tier (e.g. CDNA): portable tier, one query per row
+    ns = win ? num_kv_splits - 1 : num_kv_splits;
+    const SparseArgs sp{indices.data_ptr<int>(),
+                        indices.stride(0),
+                        (int)indices.size(1),
+                        win ? positions->data_ptr<int>() : nullptr,
+                        win ? wtags->data_ptr<int>() : nullptr,
+                        wmask,
+                        win ? stags->data_ptr<int>() : nullptr,
+                        smask};
+    const int g = query.size(1) / cache.size(1);
+    const float sl2 = (float)sm_scale * 1.4426950408889634f;
+    const bool bf = query.dtype() == at::kBFloat16;
+  #define SQ_SP(B, KC)                                                        \
+    if (bf)                                                                   \
+      dispatch_decode<B, KC, __hip_bfloat16>(g, 1, query, cache, block_table, \
+                                             q_to_req, q_to_req, mid_o,       \
+                                             k_signs, sl2, ns, stream, sp);   \
+    else                                                                      \
+      dispatch_decode<B, KC, half>(g, 1, query, cache, block_table, q_to_req, \
+                                   q_to_req, mid_o, k_signs, sl2, ns, stream, \
+                                   sp)
+    if (fmt == 4) {
+      SQ_SP(4, false);
+    } else if (fmt == 3) {
+      SQ_SP(3, false);
+    } else {
+      SQ_SP(3, true);
+    }
+  #undef SQ_SP
+  }
   if (!win) {
     launch_reduce(out, mid_o, v_signs, ns, stream);
     return;
