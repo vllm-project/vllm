@@ -16,7 +16,86 @@ _XPUWNA16_SUPPORTED_QUANT_TYPES = (scalar_types.uint4, scalar_types.uint4b8)
 logger = init_logger(__name__)
 
 
+def prepare_xpu_w4a16_nt_weights(
+    layer: torch.nn.Module,
+    w_q_name: str,
+    w_zp_name: str,
+) -> None:
+    """Prepare packed GPTQ int4 weights in contiguous "NT" layout for oneDNN.
+
+    Keeps the logical `(K // 8, N)` shape expected by `int4_gemm_w4a16` with
+    column-major strides `(1, K // 8)`, and installs the fixed symmetric
+    zero-point `8` on the weights' device.
+    """
+    qweight_data = getattr(layer, w_q_name).data
+    qweight_ct = qweight_data.t().contiguous()
+    replace_parameter(layer, w_q_name, qweight_ct.t())
+    replace_parameter(
+        layer,
+        w_zp_name,
+        torch.tensor([8], dtype=torch.int8, device=qweight_data.device),
+    )
+
+
+def apply_xpu_w4a16_gemm(
+    x: torch.Tensor,
+    w_q_nt: torch.Tensor,
+    w_s: torch.Tensor,
+    w_zp: torch.Tensor | None,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute oneDNN `int4_gemm_w4a16` and restore leading dimensions."""
+    out_shape = x.shape[:-1] + (w_q_nt.shape[1],)
+    reshaped_x = x.reshape(-1, x.shape[-1])
+    out = torch.ops._xpu_C.int4_gemm_w4a16(
+        reshaped_x,
+        w_q_nt,
+        bias,
+        w_s,
+        w_zp,
+        group_size,
+        None,  # Retained by the external XPU op ABI.
+    )
+    return out.reshape(out_shape)
+
+
+def apply_xpu_w4a8_gemm(
+    x: torch.Tensor,
+    w_q_nt: torch.Tensor,
+    w_s: torch.Tensor,
+    w_zp: torch.Tensor | None,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+    *,
+    x_scale_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Execute oneDNN `int4_gemm_w4a8` with dynamic int8 activation quant."""
+    out_shape = x.shape[:-1] + (w_q_nt.shape[1],)
+    reshaped_x = x.reshape(-1, x.shape[-1])  # [M, K]
+    from vllm._xpu_ops import xpu_ops as ops
+
+    quant_x, x_scale, x_zero = ops.dynamic_per_token_int8_quant_ref(reshaped_x, True, 8)
+    if x_scale_dtype is not None:
+        x_scale = x_scale.to(x_scale_dtype)
+
+    out = torch.ops._xpu_C.int4_gemm_w4a8(
+        quant_x,
+        x_scale,
+        x_zero,
+        w_q_nt,
+        w_s,
+        w_zp,
+        group_size,
+        None,  # Retained by the external XPU op ABI.
+        bias,
+    )
+    return out.to(x.dtype).reshape(out_shape)
+
+
 class XPUwNa16LinearKernel(MPLinearKernel):
+    preserve_nt_layout: bool = False
+
     @classmethod
     def get_min_capability(cls) -> int:
         return -1
@@ -64,6 +143,14 @@ class XPUwNa16LinearKernel(MPLinearKernel):
         if self.w_zp_name is None:
             self.w_zp_name = "w_zp"
 
+        if self.preserve_nt_layout:
+            prepare_xpu_w4a16_nt_weights(
+                layer,
+                w_q_name=self.w_q_name,
+                w_zp_name=self.w_zp_name,
+            )
+            return
+
         need_transpose = False
         qweight_shape = getattr(layer, self.w_q_name).shape
         scale_shape = getattr(layer, self.w_s_name).shape
@@ -89,7 +176,8 @@ class XPUwNa16LinearKernel(MPLinearKernel):
                 getattr(layer, self.w_zp_name).data.t().contiguous()
             )
         else:
-            weight_zero_point = torch.Tensor([8]).to(torch.int8).to("xpu")
+            device = getattr(layer, self.w_q_name).device
+            weight_zero_point = torch.tensor([8], dtype=torch.int8, device=device)
             replace_parameter(layer, self.w_zp_name, weight_zero_point)
 
     def apply_weights(
@@ -98,18 +186,16 @@ class XPUwNa16LinearKernel(MPLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        reshaped_x = x.reshape(-1, x.shape[-1])
         w_q, w_s, w_zp = self._get_weight_params(layer)
-        out = torch.ops._xpu_C.int4_gemm_w4a16(
-            reshaped_x,
-            w_q.t(),
-            bias if bias is not None else None,
-            w_s,
-            w_zp,
-            self.config.group_size,
-            None,  # Retained by the external XPU op ABI.
+        w_q_nt = w_q if self.preserve_nt_layout else w_q.t()
+        return apply_xpu_w4a16_gemm(
+            x=x,
+            w_q_nt=w_q_nt,
+            w_s=w_s,
+            w_zp=w_zp,
+            group_size=self.config.group_size,
+            bias=bias,
         )
-        return out
 
 
 class XPUW4A8IntLinearKernel(MPLinearKernel):
@@ -118,6 +204,9 @@ class XPUW4A8IntLinearKernel(MPLinearKernel):
     Weights are symmetric group-quantized int4 packed as uint4.
     Activations are dynamically quantized per-token to symmetric int8.
     """
+
+    prepacked_nt_layout: bool = False
+    x_scale_dtype: torch.dtype | None = None
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -170,15 +259,23 @@ class XPUW4A8IntLinearKernel(MPLinearKernel):
         return packed
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.weight_scale.data = layer.weight_scale.data.t().contiguous()
+        if self.w_zp_name is None:
+            self.w_zp_name = "weight_zero_point"
 
-        device = layer.weight_packed.device
+        if self.prepacked_nt_layout:
+            return
+
+        w_s = getattr(layer, self.w_s_name)
+        w_s.data = w_s.data.t().contiguous()
+
+        w_q_param = getattr(layer, self.w_q_name)
+        device = w_q_param.device
         # TODO: support asymmetric quantization
         weight_zero_point = torch.tensor([8], dtype=torch.int8, device=device)
-        replace_parameter(layer, "weight_zero_point", weight_zero_point)
+        replace_parameter(layer, self.w_zp_name, weight_zero_point)
 
         # weight_packed is [out, in] int8, signed int4 values in [-8, 7]
-        w = layer.weight_packed.data  # [out, in]
+        w = w_q_param.data  # [out, in]
 
         # TODO: implement asym case
         packed = self._pack_int4_weight(w)  # [out, in/8] packed uint4
@@ -195,25 +292,14 @@ class XPUW4A8IntLinearKernel(MPLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        reshaped_x = x.reshape(-1, x.shape[-1])  # [M, K]
-        from vllm._xpu_ops import xpu_ops as ops
-
-        # TODO: static and asymmetric quantization case
-        # Common code for CompressedTensorsW4A8Int does not read act symmetry data
-        quant_x, x_scale, x_zero = ops.dynamic_per_token_int8_quant_ref(
-            reshaped_x, True, 8
+        w_q, w_s, w_zp = self._get_weight_params(layer)
+        w_q_nt = w_q if self.prepacked_nt_layout else w_q.t()
+        return apply_xpu_w4a8_gemm(
+            x=x,
+            w_q_nt=w_q_nt,
+            w_s=w_s,
+            w_zp=w_zp,
+            group_size=self.config.group_size,
+            bias=bias,
+            x_scale_dtype=self.x_scale_dtype,
         )
-
-        out = torch.ops._xpu_C.int4_gemm_w4a8(
-            quant_x,
-            x_scale,
-            x_zero,
-            layer.weight_packed.t(),
-            layer.weight_scale,
-            layer.weight_zero_point,
-            self.config.group_size,
-            None,  # Retained by the external XPU op ABI.
-            bias,
-        )
-
-        return out.to(x.dtype)
