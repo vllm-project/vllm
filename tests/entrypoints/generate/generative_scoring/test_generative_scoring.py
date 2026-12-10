@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import Request
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.generative_scoring.serving import (
@@ -37,12 +38,12 @@ MODEL_NAME = "Qwen/Qwen3-0.6B"
 BASE_MODEL_PATHS = [BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME)]
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "any"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockModelConfig:
     task = "generate"
     runner_type = "generate"
@@ -139,6 +140,7 @@ class TestProtocolModels:
         assert req_str.apply_softmax is True  # default
         assert req_str.item_first is False  # default
         assert req_str.add_special_tokens is True  # default
+        assert req_str.cache_salt is None
 
         # Test request with pre-tokenized inputs and custom options
         req_tok = GenerativeScoringRequest(
@@ -206,7 +208,7 @@ class TestProbabilityComputation:
             max_lp = max(label_logprobs.values())
             exp_vals = {k: math.exp(v - max_lp) for k, v in label_logprobs.items()}
             sum_exp = sum(exp_vals.values())
-            for tid, lp in label_logprobs.items():
+            for tid in label_logprobs:
                 assert abs(probs[tid] - exp_vals[tid] / sum_exp) < 1e-9
         else:
             for tid, lp in label_logprobs.items():
@@ -296,16 +298,26 @@ class TestGeneration:
     """Tests for the full generation flow with mocked engine."""
 
     @pytest.mark.asyncio
-    async def test_successful_generation(self):
-        """Test successful score generation returns valid response."""
+    @pytest.mark.parametrize("cache_salt", [None, "tenant-a"])
+    @pytest.mark.parametrize(
+        "query,items",
+        [
+            ("Is this city the capital of France? ", ["Paris", "London"]),
+            ([100, 101], [[200, 201], [300, 301]]),
+        ],
+        ids=["text", "token_ids"],
+    )
+    async def test_successful_generation(self, cache_salt, query, items):
+        """Test scoring succeeds and preserves cache_salt for every item."""
         mock_engine = _create_mock_engine()
         serving = _create_serving(mock_engine)
 
         mock_logprobs = {1234: -0.5, 5678: -2.0, 100: -3.0}
         mock_output = _create_mock_request_output(mock_logprobs)
-        state = SimpleNamespace(sampling_params=None)
+        state = SimpleNamespace(sampling_params=None, prompts=[])
 
         async def mock_generate(*args, **kwargs):
+            state.prompts.append(args[0])
             state.sampling_params = args[1]
             yield mock_output
 
@@ -313,18 +325,81 @@ class TestGeneration:
 
         request = GenerativeScoringRequest(
             model=MODEL_NAME,
-            query="Is Paris the capital?",
-            items=["Yes", "No"],
+            query=query,
+            items=items,
             label_token_ids=[1234, 5678],
+            cache_salt=cache_salt,
         )
         result = await serving.create_generative_scoring(request, None)
 
         assert isinstance(result, GenerativeScoringResponse)
         assert state.sampling_params is not None
         assert state.sampling_params.watermarking is False
+        assert len(state.prompts) == len(items)
+        for prompt in state.prompts:
+            if cache_salt is None:
+                assert "cache_salt" not in prompt
+            else:
+                assert prompt["cache_salt"] == cache_salt
         assert len(result.data) == 2
         for item_result in result.data:
             assert 0.0 <= item_result.score <= 1.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("header,expected_rank", [(None, None), ("3", 3)])
+    async def test_data_parallel_rank_reaches_every_item(self, header, expected_rank):
+        """The X-data-parallel-rank header pins every item's read to that rank."""
+        mock_engine = _create_mock_engine()
+        serving = _create_serving(mock_engine)
+        ranks = []
+
+        async def mock_generate(*args, data_parallel_rank=None, **kwargs):
+            ranks.append(data_parallel_rank)
+            yield _create_mock_request_output({1234: -0.5, 5678: -2.0})
+
+        mock_engine.generate = mock_generate
+        request = GenerativeScoringRequest(
+            model=MODEL_NAME,
+            query=[100, 101],
+            items=[[200], [300]],
+            label_token_ids=[1234, 5678],
+        )
+        headers = [] if header is None else [(b"x-data-parallel-rank", header.encode())]
+        result = await serving.create_generative_scoring(
+            request, Request({"type": "http", "headers": headers})
+        )
+
+        assert isinstance(result, GenerativeScoringResponse)
+        assert ranks == [expected_rank] * 2
+
+    @pytest.mark.asyncio
+    async def test_missing_read_returns_server_error_without_traceback(
+        self, monkeypatch
+    ):
+        mock_engine = _create_mock_engine()
+        serving = _create_serving(mock_engine)
+
+        async def mock_generate(*args, **kwargs):
+            if False:
+                yield None
+
+        mock_engine.generate = mock_generate
+        log_exception = MagicMock()
+        monkeypatch.setattr(
+            "vllm.entrypoints.generate.generative_scoring.serving.logger.exception",
+            log_exception,
+        )
+        request = GenerativeScoringRequest(
+            model=MODEL_NAME,
+            query=[100],
+            items=[[200]],
+            label_token_ids=[1234, 5678],
+        )
+        result = await serving.create_generative_scoring(request, None)
+
+        assert isinstance(result, ErrorResponse)
+        assert result.error.code == 500
+        log_exception.assert_not_called()
 
 
 if __name__ == "__main__":

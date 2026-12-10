@@ -27,7 +27,7 @@ class SkinnyGemmConfig:
 
 
 def row_stride_ok(a: torch.Tensor, config: SkinnyGemmConfig) -> bool:
-    """Whether the vectorized A loads stay aligned for a row-major ``a``.
+    """Whether the vectorized A loads stay aligned for a row-major `a`.
 
     The kernel reads A through its layout, so column slices of a wider buffer
     are supported without a copy.
@@ -123,6 +123,8 @@ class ShapeDynamicSkinnyGemm:
         import cutlass.cute as cute
         from quack.compile_utils import make_fake_tensor
 
+        from vllm.platforms import current_platform
+
         from ._skinny_gemm import CuteSkinnyGemm
 
         element_type = self._cutlass_dtype(dtype)
@@ -153,6 +155,7 @@ class ShapeDynamicSkinnyGemm:
             k_unroll=config.k_unroll,
             has_residual=has_residual,
             use_pdl=self._use_pdl(),
+            use_elect_one=current_platform.has_device_capability(90),
             static_k=config.static_k,
         )
         self._compiled[(dtype, config, has_residual)] = cute.compile(

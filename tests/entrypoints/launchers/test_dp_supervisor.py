@@ -82,11 +82,13 @@ def _make_unit_args(**overrides) -> argparse.Namespace:
         "node_rank": 1,
         "tensor_parallel_size": 1,
         "pipeline_parallel_size": 1,
+        "prefill_context_parallel_size": 1,
+        "numa_bind_nodes": None,
+        "numa_bind_cpus": None,
         "uvicorn_log_level": "info",
         "shutdown_timeout": 5.0,
         "disable_uvicorn_access_log": False,
         "disable_access_log_for_endpoints": None,
-        "log_config_file": None,
     }
     base.update(overrides)
     return argparse.Namespace(**base)
@@ -120,11 +122,13 @@ def _make_args(**overrides) -> argparse.Namespace:
         node_rank=0,
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        numa_bind_nodes=None,
+        numa_bind_cpus=None,
         uvicorn_log_level="warning",
         shutdown_timeout=0.0,
         disable_uvicorn_access_log=False,
         disable_access_log_for_endpoints=None,
-        log_config_file=None,
     )
     base.update(overrides)
     return argparse.Namespace(**base)
@@ -178,6 +182,61 @@ def test_build_multi_port_external_lb_child_args_sets_external_rank_server():
     assert child_args.data_parallel_hybrid_lb is False
     assert child_args.data_parallel_multi_port_external_lb is False
     assert child_args.api_server_count == 1
+
+
+@pytest.mark.parametrize(
+    ("parallelism", "expected_nodes", "expected_cpus"),
+    [
+        ({}, [1], ["8-11"]),
+        ({"tensor_parallel_size": 2}, [2, 2], ["16-19", "20-23"]),
+        ({"pipeline_parallel_size": 2}, [2, 2], ["16-19", "20-23"]),
+        ({"prefill_context_parallel_size": 2}, [2, 2], ["16-19", "20-23"]),
+    ],
+)
+def test_build_multi_port_external_lb_child_args_preserves_gpu_numa_bindings(
+    parallelism, expected_nodes, expected_cpus
+):
+    args = _make_unit_args(
+        data_parallel_size=16,
+        data_parallel_start_rank=8,
+        numa_bind_nodes=[0, 0, 1, 1, 2, 2, 3, 3],
+        numa_bind_cpus=[f"{i * 4}-{i * 4 + 3}" for i in range(8)],
+        **parallelism,
+    )
+    child_args = _build_vllm_dp_server_args(args, local_rank=2)
+
+    assert child_args.numa_bind_nodes == expected_nodes
+    assert child_args.numa_bind_cpus == expected_cpus
+    assert args.numa_bind_nodes == [0, 0, 1, 1, 2, 2, 3, 3]
+
+
+def test_gpu_numa_bindings_follow_device_ids_order():
+    args = _make_unit_args(
+        device_ids=[2, 3, 0, 1],
+        numa_bind_nodes=[1, 1, 0, 0],
+        numa_bind_cpus=["8-11", "12-15", "0-3", "4-7"],
+    )
+    child = _build_vllm_dp_server_args(args, local_rank=2)
+
+    assert child.device_ids == [0]
+    assert child.numa_bind_nodes == [0]
+    assert child.numa_bind_cpus == ["0-3"]
+
+
+@pytest.mark.parametrize(
+    ("bindings", "flag"),
+    [
+        ({"numa_bind_nodes": [0] * 7}, "--numa-bind-nodes"),
+        ({"numa_bind_cpus": ["0-3"] * 7}, "--numa-bind-cpus"),
+    ],
+)
+def test_validate_multi_port_external_lb_args_rejects_incomplete_numa_bindings(
+    bindings, flag
+):
+    args = _make_unit_args(tensor_parallel_size=2, **bindings)
+
+    with pytest.raises(ValueError, match=f"{flag} has 7 entries for 8 local GPUs"):
+        validate_multi_port_external_lb_args(args)
 
 
 def test_run_vllm_dp_server_uses_python_server_by_default(monkeypatch):
@@ -251,9 +310,11 @@ async def test_shutdown_children_uses_engine_process_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ):
     supervisor = DPSupervisor(_make_unit_args(shutdown_timeout=0.0))
-    supervisor._processes = [
-        SimpleNamespace(name="APIServer_DPRank_4", pid=None, is_alive=lambda: False)
-    ]
+    monkeypatch.setattr(
+        supervisor,
+        "_processes",
+        [SimpleNamespace(name="APIServer_DPRank_4", pid=None, is_alive=lambda: False)],
+    )
     calls = []
     timeout_calls = []
 
@@ -285,12 +346,18 @@ async def test_handles_child_exit(
     monkeypatch: pytest.MonkeyPatch,
 ):
     supervisor = DPSupervisor(_make_unit_args())
-    supervisor._processes = [
-        SimpleNamespace(
-            name="APIServer_DPRank_4", exitcode=None, is_alive=lambda: True
-        ),
-        SimpleNamespace(name="APIServer_DPRank_5", exitcode=17, is_alive=lambda: False),
-    ]
+    monkeypatch.setattr(
+        supervisor,
+        "_processes",
+        [
+            SimpleNamespace(
+                name="APIServer_DPRank_4", exitcode=None, is_alive=lambda: True
+            ),
+            SimpleNamespace(
+                name="APIServer_DPRank_5", exitcode=17, is_alive=lambda: False
+            ),
+        ],
+    )
 
     async def fake_probe(*_args, **_kwargs) -> bool:
         return True

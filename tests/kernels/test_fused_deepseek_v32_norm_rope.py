@@ -32,6 +32,7 @@ import torch
 
 from vllm.models.deepseek_v32.common import kernels as K
 from vllm.platforms import current_platform
+from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 FP8 = torch.float8_e4m3fn
 FP8_MAX = 448.0
@@ -77,6 +78,91 @@ def make_cos_sin(max_pos: int, rot_dim: int, device) -> torch.Tensor:
     return torch.cat([freqs.cos(), freqs.sin()], dim=-1)
 
 
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla"])
+@pytest.mark.parametrize("interleave", [False, True])
+def test_local_query_rows_preserve_full_cache_writes(cache_dtype, interleave):
+    """SP's gathered cache inputs must preserve the fused writer's values."""
+    torch.manual_seed(63956)
+    tokens = 129
+    device = "cuda"
+    q = torch.randn(tokens, 256, device=device, dtype=torch.bfloat16)
+    kv = torch.randn(tokens, 512, device=device, dtype=torch.bfloat16)
+    pe = torch.randn(tokens, 64, device=device, dtype=torch.bfloat16)
+    ik = torch.randn(tokens, 128, device=device, dtype=torch.bfloat16)
+    qw = torch.ones(256, device=device, dtype=torch.bfloat16)
+    kvw = torch.ones(512, device=device, dtype=torch.bfloat16)
+    ikw = torch.ones(128, device=device, dtype=torch.float32)
+    ikb = torch.zeros_like(ikw)
+    positions = torch.arange(tokens, device=device)
+    slots = positions.flip(0)
+    cos_sin = make_cos_sin(tokens, 64, device)
+    topk = torch.empty(tokens, 2048, device=device, dtype=torch.int32)
+    storage_dtype = torch.bfloat16 if cache_dtype == "auto" else torch.uint8
+    width = 576 if cache_dtype == "auto" else 656
+    fused_cache = torch.zeros(3, 64, width, device=device, dtype=storage_dtype)
+    fused_index = torch.zeros(3, 64, 132, device=device, dtype=torch.uint8)
+    scale = torch.ones(1, device=device, dtype=torch.float32)
+    reference_q = K.fused_norm_rope(
+        positions,
+        q,
+        qw,
+        EPS,
+        kv,
+        kvw,
+        EPS,
+        pe,
+        cos_sin,
+        ik,
+        ikw,
+        ikb,
+        EPS,
+        cos_sin,
+        topk,
+        slot_mapping=slots,
+        indexer_slot_mapping=slots,
+        mla_kv_cache=fused_cache,
+        mla_kv_cache_dtype=cache_dtype,
+        mla_k_scale=scale,
+        indexer_k_cache=fused_index,
+        index_rope_interleave=interleave,
+    )
+    packed = torch.cat((kv, pe, ik), dim=-1)
+    actual_cache = torch.zeros_like(fused_cache)
+    actual_index = torch.zeros_like(fused_index)
+    # Full backing storage exposes accidental writes beyond local Q rows.
+    query_storage = torch.full_like(q, 123)
+    local_tokens = 65
+    actual_q = K.fused_norm_rope(
+        positions,
+        q[:local_tokens],
+        qw,
+        EPS,
+        packed[:, :512],
+        kvw,
+        EPS,
+        packed[:, 512:576],
+        cos_sin,
+        packed[:, 576:],
+        ikw,
+        ikb,
+        EPS,
+        cos_sin,
+        topk,
+        slot_mapping=slots,
+        indexer_slot_mapping=slots,
+        mla_kv_cache=actual_cache,
+        mla_kv_cache_dtype=cache_dtype,
+        mla_k_scale=scale,
+        indexer_k_cache=actual_index,
+        index_rope_interleave=interleave,
+        q_c_out=query_storage[:local_tokens],
+    )
+    torch.testing.assert_close(actual_q, reference_q[:local_tokens], rtol=0, atol=0)
+    assert torch.all(query_storage[local_tokens:] == 123)
+    torch.testing.assert_close(actual_cache, fused_cache, rtol=0, atol=0)
+    torch.testing.assert_close(actual_index, fused_index, rtol=0, atol=0)
+
+
 def rms_norm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """RMSNorm matching kernels._rms_norm (fp32, eps inside rsqrt). Returns fp32."""
     xf = x.float()
@@ -94,9 +180,9 @@ def layer_norm(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor) -> torch.Tenso
 def rope(
     x: torch.Tensor, pos: torch.Tensor, cos_sin: torch.Tensor, interleave: bool
 ) -> torch.Tensor:
-    """Apply RoPE to the first ``rot_dim`` elements of x's last dim.
+    """Apply RoPE to the first `rot_dim` elements of x's last dim.
 
-    x: [..., head_dim] fp32. ``cos_sin`` is [max_pos, rot_dim]. ``interleave``
+    x: [..., head_dim] fp32. `cos_sin` is [max_pos, rot_dim]. `interleave`
     selects adjacent-pair (GLM) vs split-half NeoX (DeepSeek-V3.2) layout.
     """
     rot = cos_sin.shape[-1]
@@ -114,6 +200,16 @@ def rope(
         r[..., :half] = x1 * cos - x2 * sin
         r[..., half:] = x2 * cos + x1 * sin
     return out
+
+
+def indexer_scales(scale_bytes: torch.Tensor) -> torch.Tensor:
+    """Per-token fp32 scales from the indexer cache's 4 scale bytes per token."""
+    if not mqa_logits_use_mx_scales():
+        return scale_bytes.view(torch.float32)
+    # MX scales: the power-of-two scale's exponent as 4 equal UE8M0 bytes.
+    ue8m0 = scale_bytes.view(-1, 4)
+    assert (ue8m0 == ue8m0[:, :1]).all(), "MX scale bytes differ within a token"
+    return (ue8m0[:, 0].to(torch.int32) << 23).view(torch.float32)
 
 
 def ue8m0_quant(vals: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -185,9 +281,14 @@ def test_fused_norm_rope(
     bs = max_pos  # single block covering all tokens
     mla_dim = cfg.kv_lora + cfg.rope_dim
     mla_fp8 = mla_dtype == "fp8"
+    unit_scale = (
+        mla_fp8 and cfg == MODEL_CONFIGS[0] and num_tokens == 4 and index_interleave
+    )
     if mla_fp8:
         mla_cache = torch.zeros(1, bs, mla_dim, device=dev, dtype=torch.uint8)
-        mla_k_scale = torch.tensor([0.3], device=dev, dtype=torch.float32)
+        mla_k_scale = torch.tensor(
+            [1.0 if unit_scale else 0.3], device=dev, dtype=torch.float32
+        )
     else:
         mla_cache = torch.zeros(1, bs, mla_dim, device=dev, dtype=torch.bfloat16)
         mla_k_scale = None
@@ -217,6 +318,7 @@ def test_fused_norm_rope(
         mla_kv_cache=mla_cache,
         mla_kv_cache_dtype=mla_dtype,
         mla_k_scale=mla_k_scale,
+        skip_scale=unit_scale,
         has_indexer=True,
         index_rope_interleave=index_interleave,
     )
@@ -243,7 +345,7 @@ def test_fused_norm_rope(
     q_ref, s_ref = ue8m0_quant(ik_ref)
     flat = idx_cache[0].reshape(-1)
     vals = flat[: bs * cfg.index_head_dim].view(FP8).reshape(bs, cfg.index_head_dim)
-    scales = flat[bs * cfg.index_head_dim :].view(torch.float32)
+    scales = indexer_scales(flat[bs * cfg.index_head_dim :])
     assert_fp8(vals[:num_tokens], q_ref, "indexer-K fp8")
     torch.testing.assert_close(scales[:num_tokens], s_ref, rtol=0, atol=0)
 
@@ -318,7 +420,7 @@ def test_fused_norm_rope_packed_indexer_block_stride(cfg: ModelConfig):
         .view(FP8)
         .view(block_size, cfg.index_head_dim)
     )
-    scales = packed[block_size * cfg.index_head_dim :].view(torch.float32)
+    scales = indexer_scales(packed[block_size * cfg.index_head_dim :])
     assert_fp8(values, q_ref, "packed indexer-K fp8")
     torch.testing.assert_close(scales, s_ref, rtol=0, atol=0)
     assert (backing[block_size * idx_row : packed_block_stride] == 0).all()
@@ -625,13 +727,13 @@ def nvfp4_sf_byte(s: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.skipif(
-    not current_platform.is_device_capability(100),
-    reason="nvfp4_ds_mla requires SM100 (Blackwell)",
+    not (current_platform.is_device_capability_family(100)),
+    reason="nvfp4_ds_mla requires SM100 family",
 )
 @pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
 @pytest.mark.parametrize("num_tokens", [1, 4, 17, 512])
 def test_fused_norm_rope_nvfp4_ds_mla(num_tokens: int, cfg: ModelConfig):
-    """nvfp4_ds_mla MLA cache layout (FlashMLA sparse, SM100 only).
+    """nvfp4_ds_mla MLA cache layout (FlashMLA sparse, SM100 family).
 
     Per-token 352-byte entry: 256 B of 512 e2m1 NoPE packed 2/byte (low nibble
     = even element) | 64 B unscaled e4m3 RoPE | 32 B byte-permuted e4m3 tile

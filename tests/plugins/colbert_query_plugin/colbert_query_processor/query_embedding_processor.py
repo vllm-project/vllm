@@ -90,14 +90,14 @@ class ColBERTQueryEmbeddingProcessor(
             if isinstance(item, str):
                 yield tokenizer.encode(item, add_special_tokens=False)
             else:
-                yield list(cast(list[int], item))
+                yield list(item)
 
     def _build_query_prompt(
         self,
         tokenizer,
         content_ids: list[int],
     ) -> TokensPrompt:
-        """[CLS] [QueryMarker] <tokens> [SEP] [MASK]... up to QUERY_MAXLEN."""
+        """`[CLS] [QueryMarker] <tokens> [SEP] [MASK]...` up to `QUERY_MAXLEN`."""
         query_marker_id, _ = self._resolve_marker_ids(tokenizer)
         mask_token_id = tokenizer.mask_token_id
         if mask_token_id is None:
@@ -121,7 +121,7 @@ class ColBERTQueryEmbeddingProcessor(
         tokenizer,
         content_ids: list[int],
     ) -> TokensPrompt:
-        """[CLS] [DocumentMarker] <tokens> [SEP]."""
+        """`[CLS] [DocumentMarker] <tokens> [SEP]`."""
         _, document_marker_id = self._resolve_marker_ids(tokenizer)
 
         content_ids = content_ids[: self.max_model_len - 3]

@@ -8,11 +8,16 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
+from vllm.distributed import get_etp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.checkpoint import (
+    MambaPrefillCheckpointExporter,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
@@ -21,8 +26,14 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
 )
+from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_reduce_scatter,
+    sp_shard,
+)
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
@@ -32,6 +43,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from ..common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
 )
 from ..common.ops.ple import ple_conv, ple_gate, ple_ngram_ids
@@ -116,7 +128,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
     @classmethod
     def _nth_prime_after(cls, start: int, count: int) -> int:
-        """Return the ``count``-th prime strictly greater than ``start``."""
+        """Return the `count`-th prime strictly greater than `start`."""
         prime = int(start)
         for _ in range(count):
             candidate = prime + 1
@@ -176,15 +188,15 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ple_dense_layer_id: int,
         max_total_tokens: int,
         prefix: str,
-        layer_name: str,
         *,
         data_parallel_rank: int = 0,
         quant_config: QuantizationConfig | None = None,
         params_dtype: torch.dtype | None = None,
+        use_sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
+        self.use_sequence_parallel = use_sequence_parallel
         self.embedding_dim = embedding_dim
-        self.layer_name = layer_name
         self.ngram_size = int(config.ngram_size)
         self.heads_per_ngram = int(config.heads_per_ngram)
         self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
@@ -232,7 +244,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             persistent=True,
         )
         divisor = int(config.make_ngram_vocab_size_divisible_by)
-        padded_vocab_size = ((total_vocab_size + divisor - 1) // divisor) * divisor
+        padded_vocab_size = round_up(total_vocab_size, divisor)
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
         embedding_prefix = f"{prefix}.ngram_embedding"
@@ -241,11 +253,21 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embedding_prefix,
             getattr(config, "ple_embedding_dtype", None),
         )
+        if isinstance(embedding_quant_method, Qwen4ExpPLENvFp4EmbeddingMethod):
+            raise NotImplementedError(
+                "NVFP4 Qwen4Exp PLE tables are not supported on ROCm yet; use a "
+                "checkpoint with a BF16 or FP8 PLE table."
+            )
         engram_config = get_current_vllm_config().engram_config
         embedding_cls = (
             Qwen4ExpPLEPinnedHostEmbedding
             if engram_config is not None and engram_config.cpu_offload
             else Qwen4ExpPLEDeviceEmbedding
+        )
+        # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
+        self.use_reduce_scatter = (
+            self.use_sequence_parallel
+            and get_etp_group().world_size == get_tp_group().world_size
         )
         self.ngram_embedding = embedding_cls(
             padded_vocab_size,
@@ -257,16 +279,31 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             num_ngram_heads=self.ngram_heads,
             max_total_tokens=max_total_tokens,
             data_parallel_rank=data_parallel_rank,
+            reduce_results=not self.use_reduce_scatter,
         )
         logger.info(
-            "Initialized AMD PLE embedding %s: quantization_method=%s, "
+            "Initialized AMD PLE embedding %s: "
+            "quantization_config=%s, quantization_method=%s, "
             "weight_dtype=%s, weight_device=%s, pinned=%s",
             embedding_prefix,
+            type(quant_config).__name__,
             type(embedding_quant_method).__name__,
             self.ngram_embedding.weight.dtype,
             self.ngram_embedding.weight.device,
             self.ngram_embedding.weight.is_pinned(),
         )
+
+    def _sp_shard_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """Shard embedding token rows, optionally reducing vocabulary contributions."""
+        # Each embedding element has one vocabulary owner, including FP8 bytes.
+        output_dtype = embeddings.dtype
+        if is_fp8(embeddings):
+            embeddings = embeddings.view(torch.int8)
+        if self.use_reduce_scatter:
+            embeddings = sp_reduce_scatter(embeddings)
+        else:
+            embeddings = sp_shard(embeddings)
+        return embeddings.view(output_dtype)
 
     def forward(
         self,
@@ -274,39 +311,25 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
-        input_ids = input_ids.reshape(-1)
-        ngram_ids = input_ids.new_empty(
-            (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
-        )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids(
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            ngram_ids,
-            self.layer_name,
+        """Return full embeddings or a token shard after combining vocabulary owners."""
+        ngram_ids = ple_ngram_ids(
+            input_ids=input_ids.reshape(-1),
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            layer_multipliers=self.layer_multipliers,
+            ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
+            ngram_heads_offsets=self.ngram_heads_offsets,
+            eos_token_id=self.eos_token_id,
+            heads_per_ngram=self.heads_per_ngram,
         )
         embedding = self.ngram_embedding
         if embedding.supports_prefetch:
-            output = ngram_ids.new_empty(
-                (ngram_ids.shape[0], self.embedding_dim),
-                dtype=embedding.weight.dtype,
-            )
-            torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding_pinned(
-                ngram_ids,
-                output,
-                self.layer_name,
-            )
+            output = embedding.sync_lookup(ngram_ids).flatten(-2)
+        else:
+            output = embedding(ngram_ids).flatten(-2)
+        if not self.use_sequence_parallel:
             return output
-        output = ngram_ids.new_empty(
-            (ngram_ids.shape[0], self.embedding_dim),
-            dtype=embedding.params_dtype,
-        )
-        torch.ops.vllm.qwen4_exp_amd_ple_ngram_embedding(
-            ngram_ids,
-            output,
-            self.layer_name,
-        )
-        return output
+        return self._sp_shard_embeddings(output)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load hash buffers and checkpoint-split embedding rows."""
@@ -382,8 +405,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         layer_idx: int = 0,
         ple_dense_layer_id: int | None = None,
         prefix: str = "",
+        use_sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
+        self.use_sequence_parallel = use_sequence_parallel
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
@@ -402,6 +427,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         self.conv_kernel_size = int(config.ple_conv_kernel_size)
         self.short_conv_dilation = int(config.ngram_size)
         self.conv_state_len = (self.conv_kernel_size - 1) * self.short_conv_dilation
+        # The conv window ending at a checkpoint is a copy of its last inputs.
+        self._checkpoint_exporter = MambaPrefillCheckpointExporter(
+            state_len=self.conv_state_len
+        )
         self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.activation = "silu"
         self.ple_embedding: nn.Module = Qwen4ExpNGramEmbedding(
@@ -410,12 +439,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.ple_dense_layer_id,
             vllm_config.scheduler_config.max_num_batched_tokens,
             f"{prefix}.ple_embedding",
-            prefix,
             data_parallel_rank=vllm_config.parallel_config.data_parallel_rank,
             quant_config=quant_config,
             params_dtype=model_config.dtype,
+            use_sequence_parallel=self.use_sequence_parallel,
         )
-        # The PLE cache is TP-replicated, so this merged projection is too.
+        # Projection weights stay replicated even when their token rows are sharded.
         self.kv_proj = MergedColumnParallelLinear(
             int(config.ple_embed_dim),
             [self.hc_hidden_size, self.hidden_size],
@@ -476,11 +505,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             num_spec=self.num_spec_tokens,
         )
 
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return 1
+
     def _short_conv_dilated_dispatch(
         self,
         inputs: torch.Tensor,
         residual: torch.Tensor,
-        outer_residual: torch.Tensor,
+        outer_residual: torch.Tensor | None,
         metadata: PleShortConvAttentionMetadata,
         conv_state: torch.Tensor,
         conv_weights: torch.Tensor,
@@ -495,7 +527,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         has_non_spec = has_prefill or has_decode
         inputs = inputs[: metadata.num_actual_tokens]
         residual = residual[: metadata.num_actual_tokens]
-        outer_residual = outer_residual[: metadata.num_actual_tokens]
+        if outer_residual is not None:
+            outer_residual = outer_residual[: metadata.num_actual_tokens]
 
         spec_token_indices = None
         non_spec_token_indices = None
@@ -547,11 +580,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 residual_d, residual_p = torch.split(
                     residual, [num_decode_tokens, num_prefill_tokens], dim=0
                 )
-                outer_residual_d, outer_residual_p = torch.split(
-                    outer_residual,
-                    [num_decode_tokens, num_prefill_tokens],
-                    dim=0,
-                )
+                outer_residual_d: torch.Tensor | None = None
+                outer_residual_p: torch.Tensor | None = None
+                if outer_residual is not None:
+                    outer_residual_d, outer_residual_p = torch.split(
+                        outer_residual,
+                        [num_decode_tokens, num_prefill_tokens],
+                        dim=0,
+                    )
                 token_indices_d = None
                 token_indices_p = None
             else:
@@ -599,6 +635,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 has_initial_states=has_initial_states,
                 token_indices=token_indices_p,
             )
+            if metadata.checkpoint is not None:
+                assert metadata.non_spec_query_start_loc is not None
+                self._checkpoint_exporter.export(
+                    metadata.checkpoint,
+                    raw_qkv=inputs,
+                    conv_state=conv_state,
+                    cu_seqlens=metadata.non_spec_query_start_loc,
+                    token_indices=non_spec_token_indices,
+                )
         else:
             num_decode_rows = (
                 non_spec_token_indices.numel()
@@ -618,18 +663,21 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 token_indices=non_spec_token_indices,
             )
 
+    @eager_break_during_capture
     def _short_conv(
         self,
         inputs: torch.Tensor,
         residual: torch.Tensor,
-        outer_residual: torch.Tensor,
+        outer_residual: torch.Tensor | None,
     ) -> None:
+        """Update convolution state, optionally fusing both residual additions."""
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         # Profiling omits all metadata or this Mamba entry. Short convolution
         # is a no-op there, but preserve the outer residual addition.
         if attn_metadata is None:
-            residual.add_(outer_residual)
+            if outer_residual is not None:
+                residual.add_(outer_residual)
             return
 
         if not isinstance(attn_metadata, dict):
@@ -640,7 +688,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
 
         layer_attn_metadata = attn_metadata.get(self.prefix)
         if layer_attn_metadata is None:
-            residual.add_(outer_residual)
+            if outer_residual is not None:
+                residual.add_(outer_residual)
             return
         if not isinstance(layer_attn_metadata, PleShortConvAttentionMetadata):
             raise TypeError(
@@ -681,7 +730,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
-        if input_ids.shape[0] != hidden_states.shape[0]:
+        if (
+            not self.use_sequence_parallel
+            and input_ids.shape[0] != hidden_states.shape[0]
+        ):
             raise ValueError(
                 "PLE expects input_ids and hidden_states to have the same "
                 f"token length, got {input_ids.shape[0]} and "
@@ -702,118 +754,20 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             self.norm_conv.weight,
             self.norm_key.eps,
         )
-        # The short-conv op is a piecewise-graph splitting op: state routing
-        # reads runtime request metadata. It accumulates the convolution and
-        # the outer residual into gated_output.
-        torch.ops.vllm.qwen4_exp_ple_short_conv(
-            conv_input,
-            gated_output,
-            hidden_states,
-            self.prefix,
-        )
+        # Short conv breaks the captured graph: state routing reads runtime
+        # request metadata. It accumulates the convolution and the outer
+        # residual into gated_output.
+        if self.use_sequence_parallel:
+            # Only convolution needs full tokens. Add residuals on local shards.
+            conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
+            # Metadata may omit padding tokens or all tokens during profiling.
+            conv_output = torch.zeros_like(conv_input)
+            self._short_conv(conv_input, conv_output, None)
+            gated_output.add_(sp_shard(conv_output))
+            gated_output.add_(hidden_states)
+        else:
+            self._short_conv(conv_input, gated_output, hidden_states)
         return gated_output
-
-
-def qwen4_exp_amd_ple_ngram_ids(
-    input_ids: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    ngram_context: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    """Hash the current request layout into n-gram embedding indices.
-
-    The launch sizes its request binary search from the request count, which
-    is symbolic under Dynamo, so it runs outside Inductor's FX graph.
-    """
-    layer = get_forward_context().no_compile_layers[layer_name]
-    if not isinstance(layer, Qwen4ExpPLELayer):
-        raise TypeError(f"{layer_name} is not a Qwen4Exp PLE owner")
-    embedding = layer.ple_embedding
-    ple_ngram_ids(
-        input_ids=input_ids,
-        query_start_loc=query_start_loc,
-        ngram_context=ngram_context,
-        layer_multipliers=embedding.layer_multipliers,
-        ngram_heads_vocab_sizes=embedding.ngram_heads_vocab_sizes,
-        ngram_heads_offsets=embedding.ngram_heads_offsets,
-        eos_token_id=embedding.eos_token_id,
-        heads_per_ngram=embedding.heads_per_ngram,
-        output=output,
-    )
-
-
-def qwen4_exp_amd_ple_ngram_embedding(
-    ngram_ids: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    """Run the large PLE embedding lookup outside Inductor's FX graph.
-
-    Keeping the embedding weight in ``static_forward_context`` prevents AOT
-    compile-time autotuning from materializing a synthetic copy of the weight.
-    """
-    layer = get_forward_context().no_compile_layers[layer_name]
-    if not isinstance(layer, Qwen4ExpPLELayer):
-        raise TypeError(f"{layer_name} is not a Qwen4Exp PLE owner")
-    result = layer.ple_embedding.ngram_embedding(ngram_ids).flatten(-2)
-    output.copy_(result)
-
-
-def qwen4_exp_amd_ple_ngram_embedding_pinned(
-    ngram_ids: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    """Run the pinned PLE UVA lookup outside Inductor's FX graph.
-
-    Same rationale as the device-path escape: keeping the large embedding weight
-    out of the graph prevents AOT compile-time autotuning from materializing a
-    synthetic copy of the weight.
-    """
-    layer = get_forward_context().no_compile_layers[layer_name]
-    if not isinstance(layer, Qwen4ExpPLELayer):
-        raise TypeError(f"{layer_name} is not a Qwen4Exp PLE owner")
-    result = layer.ple_embedding.ngram_embedding.sync_lookup(ngram_ids).flatten(-2)
-    output.copy_(result)
-
-
-def qwen4_exp_ple_short_conv(
-    inputs: torch.Tensor,
-    residual: torch.Tensor,
-    outer_residual: torch.Tensor,
-    layer_name: str,
-) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
-    layer._short_conv(inputs, residual, outer_residual)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_ids",
-    op_func=qwen4_exp_amd_ple_ngram_ids,
-    mutates_args=["output"],
-)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_embedding",
-    op_func=qwen4_exp_amd_ple_ngram_embedding,
-    mutates_args=["output"],
-)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_amd_ple_ngram_embedding_pinned",
-    op_func=qwen4_exp_amd_ple_ngram_embedding_pinned,
-    mutates_args=["output"],
-)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_ple_short_conv",
-    op_func=qwen4_exp_ple_short_conv,
-    mutates_args=["residual"],
-)
 
 
 __all__ = [
