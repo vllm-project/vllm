@@ -41,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_postprocess_blksize_on_receive,
     pair_shards,
     serialize_layer_meta_tensors,
+    token_major,
     transfer_block_positions,
     view_block_size_ratio,
 )
@@ -113,6 +114,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import _LAYER_DIM_N
 from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
@@ -127,6 +129,11 @@ logger = init_logger(__name__)
 _INVALID_PEER_MIN_BACKOFF_S = 1.0
 _INVALID_PEER_MAX_BACKOFF_S = 60.0
 _MAX_HYBRID_BLOCK_SPLIT = 128
+
+
+def _unit_split(unit_splits: Sequence[int], group: int) -> int:
+    """A cache group's entry of `EngineTransferInfo.dcp_unit_splits`."""
+    return unit_splits[group] if unit_splits else 1
 
 
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
@@ -310,6 +317,7 @@ class NixlBaseConnectorWorker:
         remote_dcp_size: int,
         receiving: bool,
         remote_cp_interleave_size: int = 0,
+        unit_splits: Sequence[int] = (),
     ) -> list[dict[int, list[tuple[int, int, int]]]]:
         """What each `(local region, cache group)` moves with each remote
         rank, from both sides' `slice_for_tp_transfer` views:
@@ -317,7 +325,8 @@ class NixlBaseConnectorWorker:
             ranges[k][remote_rank] = [(local_offset, remote_offset, num_bytes)]
 
         in bytes from the start of a transfer block on each side. A rank that
-        moves none of a region is left out.
+        moves none of a region is left out. A cache group's remote transfer
+        blocks are cut into its `unit_splits` (`_dcp_transfer_units`).
         """
         assert self.transfer_topo is not None
         topo = self.transfer_topo
@@ -335,6 +344,15 @@ class NixlBaseConnectorWorker:
                 raise ValueError(f"The remote advertised no views of {name!r}.")
             views, contiguous = self._layer_views[name]
             remote_views = remote_views_by_layer[name]
+            if (split := _unit_split(unit_splits, group)) > 1:
+                # A unit of a token-major block: its first tokens. The block
+                # stride stays, as the descs step by unit (`_prep_descs`).
+                remote_views = {
+                    component: view.narrow(
+                        _LAYER_DIM_N, 0, view.shape[_LAYER_DIM_N] // split
+                    )
+                    for component, view in remote_views.items()
+                }
 
             # Block size and layout: the transfer block. The receiver decides
             # where bytes land; a sender pairs the views of its cache with the
@@ -1945,9 +1963,11 @@ class NixlBaseConnectorWorker:
         remote_agent_name: str,
         block_size_ratio: int,
         stage: _RemoteStage,
+        unit_splits: Sequence[int] = (),
     ) -> None:
         """Prepare the local and remote desc lists moving each region pair's
-        byte ranges, one strided desc per range and block. Byte ranges of a
+        byte ranges, one strided desc per range and transfer block, a cache
+        group's remote ones cut into its `unit_splits`. Byte ranges of a
         cache group that are contiguous on both sides are merged into a single
         desc (e.g. adjacent TP shards, or layers laid out back to back in a
         block)."""
@@ -1985,7 +2005,8 @@ class NixlBaseConnectorWorker:
                 _is_ssm_spec(self._group_spec_types[group])
                 or group in self._slot_groups
             )
-            units = (1, 1) if whole else (block_size_ratio, remote_split)
+            split = _unit_split(unit_splits, group)
+            units = (1, 1) if whole else (block_size_ratio * split, remote_split * split)
             addr, _, *blocks = local_regions[local]
             remote_addr, _, *remote_blocks = remote_regions[remote]
             mem_types = self.region_mem_types[local], remote_mem_types[remote]
@@ -2169,6 +2190,126 @@ class NixlBaseConnectorWorker:
                 }
         self._remote_block_splits[meta.engine_id] = split
 
+    def _dcp_transfer_units(
+        self,
+        meta: NixlAgentMetadata,
+        remote_dcp_size: int,
+        remote_cp_interleave_size: int,
+    ) -> tuple[int, ...]:
+        """`EngineTransferInfo.dcp_unit_splits`: how a pull pairs the caches
+        DCP splits with a remote's, by their position in a request.
+
+        DCP rank `r` of a side holds token `t` when
+        `t // interleave % dcp_size == r`: chunks of `interleave` tokens in
+        turn, in a row in its blocks. A run of tokens that lies in one chunk on
+        each side is held in a row by one rank of each, so it moves as one run
+        of bytes of a token-major block. Remote transfer blocks are cut into
+        such runs only when the chunks are smaller: each cut multiplies the
+        descs of a cache group.
+
+        Two sides that lay out a request alike pair rank to rank and block to
+        block, as does a push.
+        """
+        if self._TRANSFER_MODE != "pull" or max(self.dcp_size, remote_dcp_size) == 1:
+            return ()
+        assert self.transfer_topo is not None
+        remote_per_logical = max(meta.physical_blocks_per_group, default=1)
+        local = (
+            self.dcp_size,
+            self.transfer_topo.cp_interleave_size,
+            self.block_size,
+            self._physical_blocks_per_logical_kv_block,
+        )
+        remote = (
+            remote_dcp_size,
+            remote_cp_interleave_size,
+            meta.block_size,
+            remote_per_logical,
+        )
+        if local == remote:
+            return ()
+        # Chunks must not straddle blocks, as `VllmConfig.validate_block_size`
+        # requires of ours.
+        remote_block = meta.block_size * remote_per_logical
+        if remote_dcp_size > 1 and remote_block % remote_cp_interleave_size:
+            raise NotImplementedError(
+                "The remote cp_kv_cache_interleave_size "
+                f"{remote_cp_interleave_size} does not divide its logical "
+                f"block size {remote_block}."
+            )
+        chunks = tuple(interleave for dcp, interleave, *_ in (local, remote) if dcp > 1)
+        unit = math.gcd(meta.block_size, *chunks)
+        split = meta.block_size // unit
+        remote_whole = set(meta.dcp_replicated_groups)
+        remote_groups = self.remote_group_ids[meta.engine_id]
+        splits = tuple(
+            split if group.dcp_sharded and remote_groups[g] not in remote_whole else 1
+            for g, group in enumerate(self.kv_cache_config.transfer_groups)
+        )
+        if max(splits) == 1:
+            return splits
+        hint = (
+            f"use cp_kv_cache_interleave_size multiples of the {meta.block_size}-"
+            "token transfer block on both sides"
+        )
+        # The units a transfer block of each side is cut into (a remote one
+        # already cut to pair with ours, `_split_remote_blocks`).
+        if max(self.block_size, meta.block_size) // unit > _MAX_HYBRID_BLOCK_SPLIT:
+            raise NotImplementedError(
+                f"Pairing by DCP chunks of {chunks} tokens cuts kernel blocks "
+                f"into {unit}-token units, more than {_MAX_HYBRID_BLOCK_SPLIT} "
+                f"to a block: {hint}."
+            )
+        remote_split = self._remote_block_splits.get(meta.engine_id, 1)
+        remote_block_lens = {
+            name: block_len // remote_split
+            for names, block_len in zip(meta.region_members, meta.block_lens)
+            for name in names
+        }
+        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        for name, region in self._region_by_layer.items():
+            if splits[group_by_layer[name]] == 1 or name not in meta.layer_meta_tensors:
+                continue
+            remote_views = deserialize_layer_meta_tensors(meta.layer_meta_tensors[name])
+            spec = self._layer_specs[name]
+            if getattr(spec, "cache_role", None) is SparseCacheRole.INDEXER:
+                # An indexer kernel page holds its values, then their scales:
+                # a unit of whole pages is still one run of bytes.
+                (layer,) = get_layers_from_vllm_config(
+                    self.vllm_config, cast(type[Any], AttentionLayerBase), [name]
+                ).values()
+                pages = [
+                    size
+                    for size in layer.get_attn_backend().get_supported_kernel_block_sizes(
+                        spec
+                    )
+                    if isinstance(size, int)
+                ]
+                if not pages or unit % min(pages):
+                    raise NotImplementedError(
+                        f"Pulling {name!r} in {unit}-token units of DCP chunks: "
+                        "an indexer page holds its scales apart from its values, "
+                        f"so a unit must be whole pages; {hint}."
+                    )
+                continue
+            if not token_major(
+                self._layer_views[name][0], self.block_len_per_layer[region]
+            ) or not token_major(remote_views, remote_block_lens[name]):
+                raise NotImplementedError(
+                    f"Pulling {name!r} in {unit}-token units of DCP chunks: its "
+                    "blocks do not hold their tokens one after another on both "
+                    f"sides, so a unit is not one run of bytes; {hint}."
+                )
+        logger.info_once(
+            "Pulling DCP-sharded caches in %d-token units of DCP chunks of %s "
+            "tokens: %dx the descs of whole %d-token transfer blocks.",
+            unit,
+            chunks,
+            split,
+            meta.block_size,
+        )
+        return splits
+
     def add_remote_agent(
         self,
         nixl_agent_meta: NixlAgentMetadata,
@@ -2288,6 +2429,9 @@ class NixlBaseConnectorWorker:
                 if self._TRANSFER_MODE == "pull" and remote_dcp_size > 1
                 else transfer_topo.cp_interleave_size
             )
+        unit_splits = self._dcp_transfer_units(
+            nixl_agent_meta, remote_dcp_size, remote_cp_interleave_size
+        )
         transfer_info = EngineTransferInfo(
             remote_tp_size=remote_tp_size,
             remote_block_size=nixl_agent_meta.block_size,
@@ -2298,6 +2442,7 @@ class NixlBaseConnectorWorker:
             remote_dcp_replicated_groups=frozenset(
                 nixl_agent_meta.dcp_replicated_groups
             ),
+            dcp_unit_splits=unit_splits,
         )
         # This list is indexed by *remote* group: readers zip it positionally
         # against the remote's block ids, so it must never be rewritten in
@@ -2348,6 +2493,7 @@ class NixlBaseConnectorWorker:
                 remote_dcp_size,
                 receiving=self._TRANSFER_MODE == "pull",
                 remote_cp_interleave_size=remote_cp_interleave_size,
+                unit_splits=unit_splits,
             )
             # Every stage adds the ranks its cache groups move with.
             source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
@@ -2361,6 +2507,7 @@ class NixlBaseConnectorWorker:
             remote_agent_name,
             block_size_ratio,
             stage,
+            unit_splits,
         )
         return remote_agent_name
 
@@ -2730,13 +2877,28 @@ class NixlBaseConnectorWorker:
                 remote_info.remote_physical_blocks_per_logical
                 != self._physical_blocks_per_logical_kv_block
             )
-            if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
+            # Another DCP layout: blocks may be read in part or not at all.
+            splits = remote_info.dcp_unit_splits
+            if (
+                block_size_ratio > 1
+                or self.enable_permute_local_kv
+                or hetero_ppl
+                or splits
+            ):
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
                 for g, local_group in enumerate(meta.local_physical_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
-                    # Slot blocks pair one to one (`_pair_blocks`).
+                    # Transfer blocks to a kernel block of ours
+                    # (`_pair_blocks`): slot blocks pair one to one.
                     ratio = 1 if g in self._slot_groups else block_size_ratio
+                    # MLA never needs the block-size/layout conversion, but
+                    # its clipped blocks still need zeroing. DCP units alone
+                    # need none: they are runs of tokens of a single head.
+                    convert = not self.use_mla and (
+                        ratio > 1 or self.enable_permute_local_kv
+                    )
+                    ratio *= _unit_split(splits, g)
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.
                     covered_sub_blocks = (
@@ -2749,7 +2911,7 @@ class NixlBaseConnectorWorker:
                             )
                         )
                     )
-                    block_ids_for_blocksize_post_process[ratio].append(
+                    block_ids_for_blocksize_post_process[ratio, convert].append(
                         (g, local_group, covered_sub_blocks)
                     )
             # post processing for heterogeneous attention
@@ -2758,17 +2920,10 @@ class NixlBaseConnectorWorker:
                     meta.local_physical_block_ids[0]
                 )
         for (
-            block_size_ratio,
-            block_ids_list,
-        ) in block_ids_for_blocksize_post_process.items():
-            # MLA never needs the block-size/layout conversion, but its
-            # clipped blocks still need zeroing.
-            convert = not self.use_mla and (
-                block_size_ratio > 1 or self.enable_permute_local_kv
-            )
-            self.post_process_device_kv_on_receive(
-                block_size_ratio, block_ids_list, convert
-            )
+            ratio,
+            convert,
+        ), block_ids_list in block_ids_for_blocksize_post_process.items():
+            self.post_process_device_kv_on_receive(ratio, block_ids_list, convert)
 
         for block_ids in block_ids_for_heterogeneous_attn_post_process:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
@@ -3338,8 +3493,9 @@ class NixlBaseConnectorWorker:
     ) -> tuple[list[int], list[int], range]:
         """Pair the transfer blocks a cache group holds of a request with
         those a remote rank holds of it: those at the same position in the
-        request. A transfer block is a remote kernel block, and a kernel
-        block of ours is `block_size_ratio` of them.
+        request. A transfer block is a remote kernel block, or a unit of one
+        when DCP chunks are smaller (`_dcp_transfer_units`), and a kernel
+        block of ours is `block_size_ratio` times as many.
 
         `local_block_ids` start `num_computed_blocks` into this rank's
         blocks of the request. Without that count the lists are not shared
@@ -3359,21 +3515,26 @@ class NixlBaseConnectorWorker:
         """
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(engine_id)
+        split = _unit_split(remote_info.dcp_unit_splits, group)
         ratio = self.transfer_topo.block_size_ratio(remote_info.remote_block_size)
-        unit_tokens = remote_info.remote_block_size
+        unit = remote_info.remote_block_size // split
         if group in self._slot_groups:
             # Slot blocks hold the same tokens on both sides: one to one.
             ratio = 1
-            unit_tokens = self.kv_cache_config.transfer_groups[group].block_size
+            unit = self.kv_cache_config.transfer_groups[group].block_size
+        ratio *= split
         per_block = self._physical_blocks_per_group[group] * ratio
-        remote_per_block = self._remote_physical_blocks_per_group[engine_id][
-            remote_group
-        ]
+        remote_per_block = (
+            self._remote_physical_blocks_per_group[engine_id][remote_group] * split
+        )
+        # Transfer blocks a DCP rank of each side holds in a row: a block,
+        # or a chunk when pairing by DCP chunks.
+        chunk_blocks, remote_chunk_blocks = per_block, remote_per_block
         local = expand_block_ids(local_block_ids, ratio)
-        remote = np.asarray(remote_block_ids, dtype=np.int64)
+        remote = expand_block_ids(remote_block_ids, split)
         end = None
         if num_tokens is not None:
-            end = cdiv(num_tokens, unit_tokens)
+            end = cdiv(num_tokens, unit)
         if num_computed_blocks is None:
             remote_dcp_size, remote_dcp_rank = 1, 0
             positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
@@ -3383,21 +3544,28 @@ class NixlBaseConnectorWorker:
         else:
             remote_dcp_size = remote_info.remote_dcp_size
             remote_dcp_rank = remote_rank % remote_dcp_size
+            if remote_info.dcp_unit_splits:
+                if self.dcp_size > 1:
+                    chunk_blocks = self.transfer_topo.cp_interleave_size // unit
+                if remote_dcp_size > 1:
+                    remote_chunk_blocks = remote_info.remote_cp_interleave_size // unit
             positions = transfer_block_positions(
                 len(local),
                 per_block,
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
                 num_computed_blocks=num_computed_blocks,
+                chunk_blocks=chunk_blocks,
             )
             remote_positions = transfer_block_positions(
                 len(remote),
                 remote_per_block,
                 dcp_size=remote_dcp_size,
                 dcp_rank=remote_dcp_rank,
+                chunk_blocks=remote_chunk_blocks,
             )
         # Ours that the remote rank holds too, and its own, within the request.
-        wanted = positions // remote_per_block % remote_dcp_size == remote_dcp_rank
+        wanted = positions // remote_chunk_blocks % remote_dcp_size == remote_dcp_rank
         available = np.ones(len(remote), dtype=bool)
         if end is not None:
             wanted &= positions < end

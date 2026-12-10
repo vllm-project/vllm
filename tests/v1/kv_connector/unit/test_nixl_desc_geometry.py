@@ -1938,9 +1938,9 @@ def test_mismatched_mla_kernel_page_rejected_for_mla_hybrid():
 
 
 @pytest.mark.cpu_test
-def test_dcp_rejects_different_logical_block_sizes_without_whole_blocks():
-    """Pairing different block sizes under DCP needs each DCP rank to hold
-    whole blocks, which a remote advertising interleave 1 does not."""
+def test_dcp_rejects_an_interleave_that_straddles_blocks():
+    """Pairing under DCP needs each DCP rank's chunks of a request to lie in
+    its blocks, which a remote advertising interleave 3 does not."""
     worker = _make_mla_hybrid_worker(
         local_block_size=12, kernel_block_size=4, num_logical_blocks=8
     ).worker
@@ -1956,7 +1956,7 @@ def test_dcp_rejects_different_logical_block_sizes_without_whole_blocks():
             remote_tp_rank=0,
             remote_tp_size=2,
             remote_dcp_size=2,
-            remote_cp_interleave_size=1,
+            remote_cp_interleave_size=3,
         )
 
 

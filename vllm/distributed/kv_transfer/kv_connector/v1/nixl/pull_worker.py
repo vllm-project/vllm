@@ -256,6 +256,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             or remote_info.remote_physical_blocks_per_logical
             != self._physical_blocks_per_logical_kv_block
         )
+        # Blocks of ours that the remote may hold in part (other block sizes)
+        # or not at all (another DCP layout): the receive post-process zeroes
+        # what no read covers, so the reads stop at the last token.
+        clipped = different_block_sizes or bool(remote_info.dcp_unit_splits)
         local_block_ids = meta.local_physical_block_ids
         num_groups = len(meta.local_block_ids)
 
@@ -265,18 +269,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 for g in range(num_groups)
             ]
 
-        if local_block_ids and different_block_sizes and meta.remote.num_tokens is None:
+        if local_block_ids and clipped and meta.remote.num_tokens is None:
             # P's block size is only known after the handshake, so this is the
             # earliest point to reject a pull the blocks can't be paired for.
             logger.error_once(
                 "Declining remote reads from engine %s: remote_num_tokens is "
-                "required when P/D block sizes differ (local block_size=%s, "
-                "remote block_size=%s, local/remote physical_per_logical=%s/%s).",
+                "required when P/D block sizes or DCP layouts differ (local "
+                "block_size=%s, remote block_size=%s, local/remote "
+                "physical_per_logical=%s/%s, local/remote (DCP size, "
+                "interleave)=%s/%s).",
                 engine_id,
                 self.block_size,
                 remote_info.remote_block_size,
                 self._physical_blocks_per_logical_kv_block,
                 remote_info.remote_physical_blocks_per_logical,
+                (self.dcp_size, self.transfer_topo.cp_interleave_size),
+                (remote_info.remote_dcp_size, remote_info.remote_cp_interleave_size),
             )
             self._handle_failed_transfer(
                 req_id, None, self._recv_failures, record_failed_transfer=False
@@ -322,7 +330,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             paired: list[set[int]] = [set() for _ in range(num_groups)]
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
-            num_tokens = meta.remote.num_tokens if different_block_sizes else None
+            num_tokens = meta.remote.num_tokens if clipped else None
 
             def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
                 """Our blocks of a cache group and the remote rank's blocks
@@ -367,9 +375,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     covered[group] = range(len(paired[group]))
                 # Only a DCP-replicated group is read whole. Otherwise the
                 # remote rank may lack blocks we hold: a DCP rank allocates
-                # past the last token, and with different block sizes the
-                # receive post-process zeroes what no read covers. Counted in
-                # transfer blocks, as block sizes may differ.
+                # past the last token, and unless the two lay out blocks alike
+                # the receive post-process zeroes what no read covers. Counted
+                # in transfer blocks, as block sizes may differ.
                 assert not (replicated and covered[group].start), (
                     f"Group {group}: decode needs {covered[group].stop} blocks "
                     f"of the prefill's size, prefill sent {len(remote)}"
@@ -394,7 +402,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         ),
                     )
                 reads[rank] = (local_ids, remote_ids)
-            if different_block_sizes:
+            if clipped:
                 meta.covered_sub_blocks = covered
 
         # D may have to perform multiple reads from different remote ranks.

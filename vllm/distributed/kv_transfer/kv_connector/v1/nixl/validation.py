@@ -186,16 +186,6 @@ def validate_remote_agent_handshake(
     if worker._TRANSFER_MODE == "push" and worker.dcp_size > 1 and local != remote:
         # A push pairs the blocks of a request in order.
         raise NotImplementedError("DCP requires matching P/D logical block sizes")
-    # A pull pairs blocks by their position in the request, so unless both
-    # sides lay out a request alike, a DCP rank must hold whole blocks.
-    for side, (dcp, interleave, block) in (("local", local), ("remote", remote)):
-        if dcp > 1 and interleave != block and local != remote:
-            raise NotImplementedError(
-                "NIXL between different (DCP size, interleave, logical block "
-                f"size) layouts, local {local} and remote {remote}, requires "
-                f"the {side} cp_kv_cache_interleave_size to be its logical "
-                f"block size {block} (the default)."
-            )
     # A cache group every DCP rank holds whole on one side and DCP splits on
     # the other pairs only if the splitting side has DCP 1 (a draft at DCP 1).
     remote_whole = set(nixl_agent_meta.dcp_replicated_groups)

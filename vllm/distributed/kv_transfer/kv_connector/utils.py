@@ -687,23 +687,43 @@ def transfer_block_positions(
     dcp_size: int = 1,
     dcp_rank: int = 0,
     num_computed_blocks: int = 0,
+    chunk_blocks: int = 0,
 ) -> np.ndarray:
     """Where in a request the transfer blocks of a rank sit, in the order of
     its block ids.
 
-    A DCP rank holds every `dcp_size`-th block of a request from its
-    `dcp_rank`-th, every block without DCP; its ids start after the
-    `num_computed_blocks` of them already in its prefix cache. A block is
-    `transfer_blocks_per_block` transfer blocks. With DCP 2 and two transfer
-    blocks to a block, rank 1 holds:
+    A DCP rank holds every `dcp_size`-th run of `chunk_blocks` transfer
+    blocks (a whole block if 0) of a request from its `dcp_rank`-th, every
+    transfer block without DCP; its ids start after the `num_computed_blocks`
+    blocks already in its prefix cache. A block is `transfer_blocks_per_block`
+    transfer blocks. With DCP 2 and two transfer blocks to a block, rank 1
+    holds:
 
-        block of the request    |  0  |  1  |  2  |  3  |  4  |  5  |
-        block of rank 1               |  0  |     |  1  |     |  2  |
-        position                      | 2 3 |     | 6 7 |     |10 11|
+        position in the request    | 0 | 1 | 2 | 3 | 4 | 5 |
+        of rank 1, chunk_blocks 2          | 0 | 1 |
+        of rank 1, chunk_blocks 1      | 0 |   | 1 |   | 2 |
     """
-    num_blocks = cdiv(num_transfer_blocks, transfer_blocks_per_block)
-    block = dcp_rank + (num_computed_blocks + np.arange(num_blocks)) * dcp_size
-    return expand_block_ids(block, transfer_blocks_per_block)[:num_transfer_blocks]
+    chunk = chunk_blocks or transfer_blocks_per_block
+    held = num_computed_blocks * transfer_blocks_per_block + np.arange(
+        num_transfer_blocks
+    )
+    return (held // chunk * dcp_size + dcp_rank) * chunk + held % chunk
+
+
+def token_major(views: dict[str, torch.Tensor], block_len: int) -> bool:
+    """Whether a block of `block_len` bytes holds its tokens one after
+    another from its start, from its `KVCacheSpec.slice_for_tp_transfer`
+    views: a single head (e.g. MLA's latent) whose token rows fill the block.
+    A run of its tokens is then one run of its bytes."""
+    if len(views) != 1:
+        return False
+    (view,) = views.values()
+    return (
+        view.ndim == 4
+        and view.storage_offset() == 0
+        and view.shape[_LAYER_DIM_H] == 1
+        and view.shape[_LAYER_DIM_N] * view.stride(_LAYER_DIM_N) == block_len
+    )
 
 
 @functools.cache
@@ -850,6 +870,13 @@ class EngineTransferInfo:
 
     remote_dcp_replicated_groups: frozenset[int] = frozenset()
     """Remote cache groups every remote DCP rank holds whole."""
+
+    dcp_unit_splits: tuple[int, ...] = ()
+    """Set when a pull pairs the caches DCP splits by DCP chunks, the two
+    sides laying out a request differently: per local cache group, the units
+    each remote transfer block is cut into so that a unit lies in one chunk
+    on both sides (1: whole). Empty when the two lay out a request alike or
+    neither has DCP."""
 
 
 # ---- Transfer topology ----

@@ -2578,7 +2578,9 @@ def recv_worker():
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.block_size_ratio.return_value = 1
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
-        remote_block_size=16, remote_physical_blocks_per_logical=1
+        remote_block_size=16,
+        remote_physical_blocks_per_logical=1,
+        dcp_unit_splits=(),
     )
     worker._physical_blocks_per_logical_kv_block = 1
     worker._physical_blocks_per_group = [1]
