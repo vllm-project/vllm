@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -18,6 +20,7 @@ namespace cpu_micro_gemm {
 
 inline int64_t acl_bf16_small_m_k_block(const dnnl::matmul::primitive_desc& pd,
                                         int64_t m, int64_t n, int64_t k) {
+  // Target large-K projections and let ACL handle smaller K.
   if (m < 1 || m > 4 || n < 8 || n % 8 || k <= 4096 || k % 4 ||
       n > std::numeric_limits<unsigned int>::max() ||
       k > std::numeric_limits<unsigned int>::max() ||
@@ -55,12 +58,14 @@ inline int64_t acl_bf16_small_m_k_block(const dnnl::matmul::primitive_desc& pd,
     return 0;
   }
   const auto selected = kernel->get_config();
+  const int64_t k_block = selected.inner_block_size;
   if (selected.method != arm_gemm::GemmMethod::GEMM_INTERLEAVED ||
       selected.filter != "a64_ffinterleaved_bf16fp32_mmla_8x12" ||
-      selected.weight_format != config.weight_format) {
+      selected.weight_format != config.weight_format || k_block <= 0 ||
+      k_block % 4 != 0) {
     return 0;
   }
-  return selected.inner_block_size;
+  return k_block;
 }
 
 template <int RowPairs>
