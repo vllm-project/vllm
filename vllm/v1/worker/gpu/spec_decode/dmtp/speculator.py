@@ -70,10 +70,6 @@ class DMTPSpeculator(DFlash2Speculator):
         super().__init__(vllm_config, device)
         if self.num_speculative_steps != DMTP_NUM_SPECULATIVE_TOKENS:
             raise ValueError("DMTP requires num_speculative_tokens=7.")
-        if vllm_config.cache_config.enable_prefix_caching:
-            # Not validated yet: a cached block's last native row pairs with
-            # the token that followed it in the request that filled the block.
-            raise ValueError("DMTP requires --no-enable-prefix-caching.")
         if vllm_config.scheduler_config.async_scheduling:
             raise ValueError("DMTP requires --no-async-scheduling.")
         if self.dp_size > 1 or self.dcp_size > 1:
