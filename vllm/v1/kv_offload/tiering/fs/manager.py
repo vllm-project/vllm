@@ -80,10 +80,6 @@ class _JobRecord:
             # Cascade jobs are materialized at construction
             self.is_materialized = True
 
-    @property
-    def job_id(self):
-        return self.job.job_id
-
 
 class FileSystemTierManager(SecondaryTierManager):
     """Pure-Python disk-backed secondary tier.
