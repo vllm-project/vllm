@@ -77,11 +77,11 @@ class Ling3Parser(Glm47MoeParser):
         return super().extract_reasoning(model_output, request)
 
 
-class Ling3ParserReasoningAdapter(ParserEngineReasoningAdapter):
+class Ling3ParserReasoningAdapter(ParserEngineReasoningAdapter[Ling3Parser]):
     _parser_engine_cls = Ling3Parser
 
 
-class Ling3ParserToolAdapter(ParserEngineToolAdapter):
+class Ling3ParserToolAdapter(ParserEngineToolAdapter[Ling3Parser]):
     _parser_engine_cls = Ling3Parser
 
 

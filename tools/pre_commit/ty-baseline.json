@@ -517,32 +517,6 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/unit_tests/llm/offline_mode/test_offline_mode.py": [
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "possibly-missing-submodule",
-        "startColumn": 16,
-        "endColumn": 34,
-        "lineCount": 1
-      }
-    ],
     "tests/entrypoints/unit_tests/openai/responses/test_serving_responses.py": [
       {
         "rule": "missing-attribute",
@@ -3698,6 +3672,12 @@
         "rule": "unknown-argument",
         "startColumn": 8,
         "endColumn": 63,
+        "lineCount": 1
+      },
+      {
+        "rule": "unsupported-base",
+        "startColumn": 53,
+        "endColumn": 64,
         "lineCount": 1
       },
       {
