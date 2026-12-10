@@ -155,13 +155,13 @@ A loaded monitor still costs memory and time when no request asks for scores:
 the decoder returns each tapped layer's residual for every scheduled token on
 every step. Each tap adds activation memory, which grows with
 `max_num_batched_tokens` and leaves less KV cache, and the monitor lowers
-throughput slightly. A tap on a residual that a DFlash or EAGLE-3 drafter
-already reads adds no such memory: the decoder returns it once, for both. The
-engine logs at startup which layers the monitor and the drafter read, numbered
-like `layer.N.input`; a DFlash checkpoint's `target_layer_ids` count layer
-outputs instead, so its layer 17 is `layer.18.input`. Memory profiling at
-startup also scores a full batch, so the KV cache leaves room for scoring every
-request at once.
+throughput slightly. A tap on a residual that a DFlash, DSpark or EAGLE-3
+drafter already reads adds no such memory: the decoder returns it once, for
+both. The engine logs at startup which layers the monitor and the drafter read,
+numbered like `layer.N.input`; a DFlash or dense DSpark checkpoint's
+`target_layer_ids` count layer outputs instead, so its layer 17 is
+`layer.18.input`. Memory profiling at startup also scores a full batch, so the
+KV cache leaves room for scoring every request at once.
 
 If a step's scores for a request are missing or malformed, the request ends
 with an error and that step's tokens are not returned.
@@ -171,10 +171,11 @@ with an error and that step's tokens are not returned.
 Startup fails for:
 
 - pipeline parallelism
-- speculators other than DFlash and EAGLE-3 that use aux hidden states: DSpark,
+- speculators other than DFlash, DSpark and EAGLE-3 that use aux hidden states:
   hidden state extraction, speculators that extend DFlash (DFlash2, DSpine,
-  LiLiCorr and XPress, which run with `method: "dflash"`), and custom
-  speculative methods, even ones that extend DFlash or EAGLE-3
+  LiLiCorr and XPress, which run with `method: "dflash"`), the Inkling2 DSpark
+  speculator, which extends DSpark, and custom speculative methods, even ones
+  that extend DFlash, DSpark or EAGLE-3
 - adaptive verification (`enable_adaptive_verification`)
 - KV transfer (disaggregated prefill), which is not validated with a monitor
   yet. The prefill instance samples one token, which vLLM's example proxies
@@ -190,15 +191,17 @@ activation monitor, and on the token-in/token-out generate API.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are
-supported. Of the speculators that read aux hidden states, two are validated
-and supported, with fixed or per-batch-size draft lengths:
+supported. Of the speculators that read aux hidden states, three are validated
+and supported:
 
 - DFlash (`method: "dflash"`) with a `DFlashDraftModel` draft, such as
-  `z-lab/Qwen3-4B-DFlash-b16`
-- EAGLE-3 (`method: "eagle3"`), such as `AngelSlim/Qwen3-1.7B_eagle3`, whether
-  the draft lists its layers in `eagle_aux_hidden_state_layer_ids` or reads
-  the target model's default layers
+  `z-lab/Qwen3-4B-DFlash-b16`, with fixed or per-batch-size draft lengths
+- DSpark (`method: "dspark"`) with a `Qwen3DSparkModel` draft, such as
+  `deepseek-ai/dspark_qwen3_4b_block7`, with a fixed draft length
+- EAGLE-3 (`method: "eagle3"`), such as `AngelSlim/Qwen3-1.7B_eagle3`, with
+  fixed or per-batch-size draft lengths, whether the draft lists its layers in
+  `eagle_aux_hidden_state_layer_ids` or reads the target model's default layers
 
-Other drafts that run the plain DFlash speculator, such as
-`DFlashLagunaForCausalLM`, share the aux hidden states the same way and also
-start, but have not been validated with a monitor.
+Other drafts that run the plain DFlash or DSpark speculator, such as
+`DFlashLagunaForCausalLM` or the DeepSeek-V4 DSpark draft, share the aux hidden
+states the same way and also start, but have not been validated with a monitor.

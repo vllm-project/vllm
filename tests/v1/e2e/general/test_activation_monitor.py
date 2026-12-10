@@ -208,6 +208,16 @@ def test_scores_match_residual_stream(vllm_runner, probe, llm_kwargs):
             0.8,
             id="dflash_dynamic",
         ),
+        pytest.param(
+            "Qwen/Qwen3-4B",
+            {
+                "method": "dspark",
+                "model": "deepseek-ai/dspark_qwen3_4b_block7",
+                "num_speculative_tokens": 7,
+            },
+            0.8,
+            id="dspark",
+        ),
     ],
 )
 def test_monitor_leaves_speculative_decoding_unchanged(

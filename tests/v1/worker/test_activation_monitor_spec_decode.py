@@ -56,8 +56,8 @@ def _speculative_config(
     **kwargs,
 ):
     """A real speculative config over a tiny Qwen3 target, built offline.
-    The DFlash and EAGLE-3 drafters both read aux layers 1 and 3. `draft_kind`
-    is the kind of draft checkpoint, by default the method's."""
+    The DFlash, DSpark and EAGLE-3 drafters all read aux layers 1 and 3.
+    `draft_kind` is the kind of draft checkpoint, by default the method's."""
     draft_kind = draft_kind or method
     if draft_kind == "dflash":
         draft = Qwen3Config(architectures=[dflash_architecture], **_TINY_QWEN3)
@@ -115,6 +115,7 @@ def _monitor_config(tmp_path):
     [
         ("dflash", {}),
         ("dflash", {"num_speculative_tokens_per_batch_size": _DYNAMIC_DRAFTS}),
+        ("dspark", {}),
         ("eagle3", {}),
         ("eagle3", {"num_speculative_tokens_per_batch_size": _DYNAMIC_DRAFTS}),
     ],
@@ -148,8 +149,6 @@ def _extends_dflash(architecture, config_name):
             "adaptive verification",
             id="eagle3-adaptive-verification",
         ),
-        # Reads aux hidden states like DFlash, but is not validated.
-        pytest.param("dspark", {}, "support only DFlash and EAGLE-3", id="dspark"),
         # Speculators that extend DFlash run with method "dflash", but read
         # and use the aux hidden states in their own ways.
         _extends_dflash("DFlash2DraftModel", "DFlash2SpeculatorConfig"),
@@ -191,14 +190,15 @@ def _target_model(model_config):
 @pytest.mark.parametrize(
     ("method", "eagle3_layers", "layers"),
     [
-        # DFlash's target_layer_ids count layer outputs.
+        # DFlash's and DSpark's target_layer_ids count layer outputs.
         ("dflash", None, (1, 3)),
+        ("dspark", None, (1, 3)),
         # As the draft config lists them.
         ("eagle3", (3, 1), (3, 1)),
         # The target's (2, num_layers // 2, num_layers - 3).
         ("eagle3", None, (2, 2, 1)),
     ],
-    ids=["dflash", "eagle3", "eagle3-default-layers"],
+    ids=["dflash", "dspark", "eagle3", "eagle3-default-layers"],
 )
 def test_resolve_drafter_aux_layers(tmp_path, dist_init, method, eagle3_layers, layers):
     """The layers a drafter reads, which its setup and the monitor's both
@@ -252,8 +252,8 @@ def _aux_hidden_states(layers, num_tokens=4):
 
 @pytest.mark.parametrize(
     ("method", "eagle3_layers"),
-    [("dflash", None), ("eagle3", (3, 1)), ("eagle3", None)],
-    ids=["dflash", "eagle3", "eagle3-default-layers"],
+    [("dflash", None), ("dspark", None), ("eagle3", (3, 1)), ("eagle3", None)],
+    ids=["dflash", "dspark", "eagle3", "eagle3-default-layers"],
 )
 def test_drafter_and_monitor_share_residual_taps(
     tmp_path, dist_init, gpu_platform, method, eagle3_layers
