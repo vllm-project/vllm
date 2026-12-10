@@ -1074,7 +1074,9 @@ def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
 
 @skip_unsupported
 @pytest.mark.timeout(600)
-def test_processed_logprobs_bitwise_alone_vs_batched_unaligned_vocab():
+# "float32" runs the lm_head in FP32, as RL does to match the trainer.
+@pytest.mark.parametrize("head_dtype", ["model", "float32"])
+def test_processed_logprobs_bitwise_alone_vs_batched_unaligned_vocab(head_dtype):
     """A request sampled alone must return the processed logprobs it gets in a
     batch. GPT-2's vocab (50257) is not a multiple of 16, so the sampler gets a
     view of the padded lm_head output whose rows are wider than the vocab."""
@@ -1089,6 +1091,7 @@ def test_processed_logprobs_bitwise_alone_vs_batched_unaligned_vocab():
     fillers = [prompt() for _ in range(4)]
     llm = LLM(
         model="openai-community/gpt2",
+        hf_overrides={"head_dtype": head_dtype},
         logprobs_mode="processed_logprobs",
         attention_config={"backend": "TRITON_ATTN"},
         max_model_len=1024,
