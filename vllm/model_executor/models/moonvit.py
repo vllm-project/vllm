@@ -57,6 +57,7 @@ from transformers.modeling_utils import PreTrainedModel
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -162,6 +163,7 @@ class MoonVisionPatchEmbed(nn.Module):
         patch_size: int | tuple[int, int] = (14, 14),
         pos_emb_height: int = 14,
         pos_emb_width: int = 14,
+        input_norm: nn.Module | None = None,
     ):
         super().__init__()
         assert isinstance(patch_size, (int, Sequence)), (
@@ -177,6 +179,7 @@ class MoonVisionPatchEmbed(nn.Module):
         self.proj = Conv2dLayer(
             in_dim, out_dim, kernel_size=patch_size, stride=patch_size
         )
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
         self.pos_emb = Learnable2DInterpPosEmb(
             height=pos_emb_height, width=pos_emb_width, dim=out_dim
@@ -201,6 +204,7 @@ class MoonVisionPatchEmbed(nn.Module):
             (L, Cout) tensor
 
         """
+        x = self.input_norm(x, self.proj.weight.dtype)
         x = self.proj(x).view(x.size(0), -1)
         if pos_embeds is not None:
             return x + pos_embeds
@@ -642,6 +646,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
         config: MoonViTConfig,
         prefix: str = "",
         *inputs,
+        input_norm: nn.Module | None = None,
         **kwargs,
     ):
         super().__init__(config, *inputs, **kwargs)
@@ -655,6 +660,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
             patch_size=config.patch_size,
             pos_emb_height=config.init_pos_emb_height,
             pos_emb_width=config.init_pos_emb_width,
+            input_norm=input_norm,
         )
 
         self.encoder = MoonVitEncoder(
