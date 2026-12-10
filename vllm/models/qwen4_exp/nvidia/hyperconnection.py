@@ -256,11 +256,7 @@ class GatedResidual(nn.Module):
                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
-            if (
-                current_platform.is_device_capability(120)
-                and self._use_hc_up_gate_mix_triton
-                and num_tokens > 32
-            ):
+            if self._use_hc_up_gate_mix_triton and num_tokens > 32:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         if not lora and sm90:
