@@ -666,13 +666,19 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return True
 
     def get_finished(self) -> list[TransferResult]:
-        # A fatal error may leave copies in flight; do not report their jobs
-        # as finished, or the scheduler could reuse blocks they still touch.
-        if self._fatal is not None:
+        # A fatal load may still write its destination blocks, so its jobs must
+        # stay unreported. A fatal store only leaves bytes in CPU memory, which
+        # the manager drops, so its jobs are reported failed to drain them.
+        if self._fatal is not None and not self.device_to_cpu:
             return []
         results: list[TransferResult] = []
         while self._transfers:
             transfer = self._transfers[0]
+            if self._fatal is not None:
+                self._transfers.popleft()
+                self._job_transfers.pop(transfer.job_id, None)
+                results.append(TransferResult(job_id=transfer.job_id, success=False))
+                continue
             try:
                 if not transfer.stream.done():
                     break
