@@ -650,9 +650,6 @@ class Base(
         - Vocab `nn.Embedding`s with vLLM's `VocabParallelEmbedding`
         - RMSNorm (detected from their dataflow) with vLLM's `RMSNorm`or `GemmaRMSNorm`
         - `nn.LayerNorm` with vLLM's `LayerNorm`
-
-        Towers (multimodal encoders) the tensor parallel plan doesn't cover are
-        replicated, because they may not be written for tensor parallelism.
         """
         tp_plan = self._tp_plan()
 
@@ -753,12 +750,6 @@ class Base(
 
             offloader.wrap_modules(build_layers())
 
-        replicated_towers = tuple(
-            f"{name}."
-            for name in self._tower_model_names
-            if not any(p.startswith(f"{name}.") for p in tp_plan)
-        )
-
         def _replace_tower(tower: nn.Module, prefix: str):
             """Replace a tower, offloading it whole once it is built."""
             for child_name, child_module in tower.named_children():
@@ -802,10 +793,7 @@ class Base(
                 for fuser in child_module_fusers:
                     register_fusion(fuser, qual_name, child_module)
                     new_module = fuser.fuse(
-                        new_module,
-                        qual_name,
-                        self.vllm_config,
-                        disable_tp=qual_name.startswith(replicated_towers),
+                        new_module, qual_name, self.vllm_config, tp_plan=tp_plan
                     )
                     logger.info_once(fuser.info(child_name))
                 _recursive_replace(new_module, prefix=qual_name)

@@ -29,6 +29,7 @@ from vllm.model_executor.models.transformers.fx_utils import (
 )
 from vllm.model_executor.models.transformers.layers import get_act_and_mul_fn
 from vllm.model_executor.models.transformers.utils import (
+    Style,
     log_replacement,
     replace_linear_class,
 )
@@ -76,6 +77,10 @@ class GLUFuser(MergedColumnParallelFuser):
     @property
     def up_name(self) -> str:
         return self.linear_names[1]
+
+    @property
+    def closing_name(self) -> str | None:
+        return self.down_name
 
     @classmethod
     def _is_act_of_gate(cls, node: fx.Node, module: nn.Module) -> bool:
@@ -201,20 +206,19 @@ class GLUFuser(MergedColumnParallelFuser):
         prefix: str,
         vllm_config: "VllmConfig",
         *,
-        disable_tp: bool = False,
+        tp_plan: dict[str, Style] | None = None,
     ) -> None:
-        super().update_attrs(module, prefix, vllm_config, disable_tp=disable_tp)
+        super().update_attrs(module, prefix, vllm_config, tp_plan=tp_plan)
         act_fn = self._get_act_and_mul(module.get_submodule(self.act_name))
         if self.fuses_act_quant:
             act_fn = ActAndMulQuant(act_fn)
         setattr(module, self.act_name, act_fn)
-        # If there is a down projection, it is rowwise unless TP is disabled
+        # If there is a down projection, we know it must be rowwise.
         if self.down_name is not None:
             down_prefix = maybe_prefix(prefix, self.down_name)
             down = module.get_submodule(self.down_name)
-            style = "replicate" if disable_tp else "rowwise"
             new_down = replace_linear_class(
-                down, style, vllm_config.quant_config, prefix=down_prefix
+                down, "rowwise", vllm_config.quant_config, prefix=down_prefix
             )
             setattr(module, self.down_name, new_down)
             log_replacement(down_prefix, down, new_down)

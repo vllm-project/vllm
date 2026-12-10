@@ -258,13 +258,11 @@ class MLAFuser(StackedFuser):
         prefix: str,
         vllm_config: "VllmConfig",
         *,
-        disable_tp: bool = False,
+        tp_plan: dict[str, Style] | None = None,
     ):
         quant_config = vllm_config.quant_config
 
         def replace_linear_by_name(name: str, style: Style):
-            if disable_tp:
-                style = "replicate"
             linear = module.get_submodule(name)
             replacement = replace_linear_class(
                 linear, style, quant_config, prefix=maybe_prefix(prefix, name)

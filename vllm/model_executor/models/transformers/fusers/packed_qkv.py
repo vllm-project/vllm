@@ -18,6 +18,7 @@ from vllm.model_executor.models.transformers.fusers.base import (
     RewriteFuser,
     fused_head_size,
     local_output_sizes,
+    shard_merged,
 )
 from vllm.model_executor.models.transformers.fx_utils import (
     compile_forward,
@@ -30,6 +31,7 @@ from vllm.model_executor.models.transformers.fx_utils import (
     upstream_linear,
 )
 from vllm.model_executor.models.transformers.utils import (
+    Style,
     log_replacement,
     replace_linear_class,
 )
@@ -223,7 +225,7 @@ class PackedQKVFuser(RewriteFuser):
         prefix: str,
         vllm_config: "VllmConfig",
         *,
-        disable_tp: bool = False,
+        tp_plan: dict[str, Style] | None = None,
     ) -> None:
         quant_config = vllm_config.quant_config
         head_size = fused_head_size(module, vllm_config)
@@ -238,15 +240,16 @@ class PackedQKVFuser(RewriteFuser):
             quant_config=quant_config,
             prefix=qkv_prefix,
             return_bias=False,
-            disable_tp=disable_tp,
+            disable_tp=not shard_merged(prefix, [self.qkv_name], self.o_name, tp_plan),
         )
         setattr(module, self.qkv_name, merged)
         log_replacement(qkv_prefix, qkv, merged)
-        # If there is an output projection, it is rowwise unless TP is disabled
+        # If there is an output projection, we know it must be rowwise.
         if self.o_name is not None:
             o_prefix = maybe_prefix(prefix, self.o_name)
             o_proj = module.get_submodule(self.o_name)
-            style = "replicate" if disable_tp else "rowwise"
-            new_o = replace_linear_class(o_proj, style, quant_config, prefix=o_prefix)
+            new_o = replace_linear_class(
+                o_proj, "rowwise", quant_config, prefix=o_prefix
+            )
             setattr(module, self.o_name, new_o)
             log_replacement(o_prefix, o_proj, new_o)

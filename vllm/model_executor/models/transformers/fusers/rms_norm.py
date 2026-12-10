@@ -29,6 +29,7 @@ from vllm.model_executor.models.transformers.layers import (
     GemmaRMSNorm,
     RMSNorm,
 )
+from vllm.model_executor.models.transformers.utils import Style
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -292,7 +293,7 @@ class RMSNormFuser(BaseFuser):
         prefix: str,
         vllm_config: "VllmConfig",
         *,
-        disable_tp: bool = False,
+        tp_plan: dict[str, Style] | None = None,
     ) -> nn.Module:
         """Fuse the matched RMSNorm pattern into a vLLM fused RMSNorm CustomOp."""
         weight = getattr(module, "weight", None)
