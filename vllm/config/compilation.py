@@ -251,6 +251,12 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
     },
 }
 
+# trtllm (set explicitly; the auto fallback is not covered): fused two-shot is
+# slower than unfused at SM100 TP8 decode sizes.
+FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
+    100: {8: 1},
+}
+
 
 @config
 class PassConfig:
@@ -335,7 +341,11 @@ class PassConfig:
         capability = current_platform.get_device_capability()
         if capability is None:
             return {}
-        return FI_ALLREDUCE_FUSION_MAX_SIZE_MB.get(capability.to_int(), {})
+        sizes = FI_ALLREDUCE_FUSION_MAX_SIZE_MB.get(capability.to_int(), {})
+        if envs.VLLM_FLASHINFER_ALLREDUCE_BACKEND == "trtllm":
+            overrides = FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB
+            sizes = sizes | overrides.get(capability.to_int(), {})
+        return sizes
 
     def compile_factors(self) -> CompileFactors:
         """Produces a hash unique to the pass configuration.
