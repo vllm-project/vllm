@@ -35,9 +35,19 @@ def set_eagle3_aux_hidden_state_layers(
 def resolve_eagle3_aux_layers(
     model: SupportsEagle3, spec_config: SpeculativeConfig
 ) -> tuple[int, ...]:
-    """The target layers whose aux hidden states the drafter reads: those its
-    draft config lists, as listed, else the target model's defaults. The
-    decoder returns them in forward order, once each."""
+    """Returns the target layers whose aux hidden states the drafter reads.
+
+    The decoder returns them in forward order, once each.
+
+    Args:
+        model: The target model.
+        spec_config: The speculative decoding config.
+
+    Returns:
+        The layers the draft config lists, in its order, else the target
+        model's defaults.
+
+    """
     aux_layers = get_eagle3_aux_layers_from_config(spec_config)
     if aux_layers:
         logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)

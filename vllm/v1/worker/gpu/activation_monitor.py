@@ -40,8 +40,16 @@ class ActivationMonitorRunner:
     def set_aux_layers(
         self, model: SupportsEagle3, spec_config: SpeculativeConfig | None
     ) -> None:
-        """Make the decoder return the probe's layers and, for a drafter that
-        reads aux hidden states, the drafter's, once each in layer order."""
+        """Sets the aux hidden state layers the decoder returns.
+
+        These are the probe's layers and, for a drafter that reads aux hidden
+        states, the drafter's, once each in layer order.
+
+        Args:
+            model: The target model.
+            spec_config: The speculative decoding config, if any.
+
+        """
         layers = self.monitor.aux_layers
         drafter: list[int] | None = None
         if spec_config is not None and spec_config.uses_aux_hidden_states:
@@ -108,8 +116,16 @@ class ActivationMonitorRunner:
     def drafter_aux_hidden_states(
         self, aux_hidden_states: list[torch.Tensor] | None
     ) -> list[torch.Tensor] | None:
-        """The drafter's layers among the decoder's aux hidden states, as it
-        reads them without a monitor, or None for a drafter that reads none."""
+        """Returns the drafter's layers among the decoder's aux hidden states.
+
+        Args:
+            aux_hidden_states: The aux hidden states the decoder returned.
+
+        Returns:
+            The drafter's layers, as it reads them without a monitor, or None
+            for a drafter that reads none.
+
+        """
         if self.drafter_aux_indices is None or aux_hidden_states is None:
             return None
         return [aux_hidden_states[i] for i in self.drafter_aux_indices]
