@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
+import functools
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -713,6 +714,73 @@ def _hc_combine_norm_kernel(
     tl.store(y_ptr + row * stride_y + offs, y, mask_inner)
 
 
+@functools.cache
+def _has_hc_combine_norm_sm120_op() -> bool:
+    return current_platform.is_device_capability_family(120) and hasattr(
+        torch.ops._C, "qwen4_exp_hc_combine_norm_2048_sm120"
+    )
+
+
+def _can_use_hc_combine_norm_sm120(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection_logits: torch.Tensor | None,
+    shared: torch.Tensor | None,
+    shared_gate: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    out: torch.Tensor,
+    y: torch.Tensor,
+    hc_count: int,
+    hc_dim: int,
+    num_tokens: int,
+) -> bool:
+    if not (
+        envs.VLLM_QWEN4_EXP_HC_COMBINE_NORM_CUDA
+        and not envs.VLLM_BATCH_INVARIANT
+        and _has_hc_combine_norm_sm120_op()
+    ):
+        return False
+    if hc_count != 4 or hc_dim != 2048 or residual.ndim != 2:
+        return False
+    if (
+        residual.dtype != torch.bfloat16
+        or block_output.dtype != torch.bfloat16
+        or norm_weight.dtype != torch.bfloat16
+        or not norm_weight.is_contiguous()
+        or norm_weight.numel() not in (2048, 8192)
+    ):
+        return False
+    if injection_logits is not None and (
+        injection_logits.ndim != 2
+        or injection_logits.dtype != torch.bfloat16
+        or injection_logits.stride(1) != 1
+    ):
+        return False
+    if shared is not None and (
+        shared.dtype != torch.bfloat16
+        or shared.stride(1) != 1
+        or shared.stride(0) % 8 != 0
+        or (shared.data_ptr() & 15) != 0
+        or shared_gate is None
+        or shared_gate.dtype != torch.bfloat16
+        or shared_gate.ndim != 2
+        or shared_gate.shape != (num_tokens, 1)
+        or not shared_gate.is_contiguous()
+    ):
+        return False
+    return (
+        residual.stride(1) == 1
+        and block_output.stride(1) == 1
+        and residual.stride(0) % 8 == 0
+        and block_output.stride(0) % 8 == 0
+        and (residual.data_ptr() & 15) == 0
+        and (block_output.data_ptr() & 15) == 0
+        and (norm_weight.data_ptr() & 15) == 0
+        and (out.data_ptr() & 15) == 0
+        and (y.data_ptr() & 15) == 0
+    )
+
+
 def hc_combine_norm(
     residual: torch.Tensor,
     block_output: BlockOutput,
@@ -738,6 +806,32 @@ def hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
+    if _can_use_hc_combine_norm_sm120(
+        residual,
+        block_output,
+        injection_logits,
+        shared,
+        shared_gate,
+        norm_weight,
+        out,
+        y,
+        hc_count,
+        hc_dim,
+        N,
+    ):
+        torch.ops._C.qwen4_exp_hc_combine_norm_2048_sm120(
+            block_output,
+            residual,
+            injection_logits,
+            shared,
+            shared_gate,
+            norm_weight,
+            out,
+            y,
+            float(eps),
+            current_platform.is_arch_support_pdl(),
+        )
+        return out, y
     BLOCK_SIZE = triton.next_power_of_2(hc_dim)
     # Tuned on GB200 for H=2048/2560. Batch invariance pins num_warps because
     # it changes the RMS reduction order.

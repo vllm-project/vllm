@@ -373,6 +373,7 @@ if TYPE_CHECKING:
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
+    VLLM_QWEN4_EXP_HC_COMBINE_NORM_CUDA: bool = False
 
 
 def get_default_cache_root():
@@ -2540,6 +2541,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Opt-in SM120 2-CTA/token CUDA kernel for Qwen4Exp hc_combine_norm
+    # (hc_count=4, hc_dim=2048).
+    "VLLM_QWEN4_EXP_HC_COMBINE_NORM_CUDA": lambda: bool(
+        int(os.getenv("VLLM_QWEN4_EXP_HC_COMBINE_NORM_CUDA", "0"))
+    ),
 }
 
 

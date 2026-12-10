@@ -910,6 +910,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
   )
 
+  # Qwen4Exp SM120 2-CTA/token fused HC combine + grouped Gemma RMSNorm.
+  optional_cuda_sources(qwen4_exp_hc_combine_norm_sm120
+    ARCHS ${SM120_ARCHS}
+    SRCS "csrc/qwen4_exp/hc_combine_norm_sm120.cu"
+    DEFINES VLLM_ENABLE_QWEN4_EXP_HC_COMBINE_NORM_SM120=1
+  )
+
   optional_cuda_sources(hadacore
     ARCHS 8.0+PTX 9.0+PTX
     SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"

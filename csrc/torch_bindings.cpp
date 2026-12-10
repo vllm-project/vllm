@@ -673,6 +673,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor w_down) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_QWEN4_EXP_HC_COMBINE_NORM_SM120
+  // Impl registration is in csrc/qwen4_exp/hc_combine_norm_sm120.cu.
+  ops.def(
+      "qwen4_exp_hc_combine_norm_2048_sm120("
+      "Tensor block, Tensor res, Tensor? inj, Tensor? shared, Tensor? gate, "
+      "Tensor w, Tensor! out, Tensor! y, float eps, bool use_pdl) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.def(
       "kimi_k3_attn_res("
