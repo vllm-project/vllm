@@ -17,7 +17,6 @@ from multiprocessing.queues import Queue
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     TypeVar,
     Union,
     overload,
@@ -46,7 +45,7 @@ logger = init_logger(__name__)
 T = TypeVar("T")
 
 
-class ConstantList(Generic[T], Sequence):
+class ConstantList(Sequence[T]):
     def __init__(self, x: list[T]) -> None:
         self._x = x
 
@@ -455,11 +454,15 @@ class RustFrontendProcessManager:
         # `--log-level` and `--logging-config` default to
         # argparse.SUPPRESS, so get_non_default_args() never sees them;
         # cli/main.py has already merged them into `args.logging_config`.
+        # Logging is process-level, so it goes on the command line rather than
+        # in `--args-json`: the Rust frontend logs with it while it reads the
+        # frontend arguments.
         if logging_config := getattr(args, "logging_config", None):
-            args_dict["logging_config"] = {
+            rust_logging_config = {
                 "log_level": logging_config.log_level,
                 "formatter": logging_config.formatter,
             }
+            cmd.extend(["--logging-config", json.dumps(rust_logging_config)])
             if (
                 not logging_config.configure_logging
                 or logging_config.pylogging_config_file

@@ -8,6 +8,7 @@ import string
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 from tokenizers import AddedToken, Tokenizer, models
@@ -15,6 +16,7 @@ from transformers import TokenizersBackend
 
 from tests.tokenizers_.test_deepseek_v4 import FakeHfTokenizer
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.renderers import BaseRenderer
 from vllm.renderers.chat_utils import BaseMultiModalItemTracker
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
 from vllm.renderers.params import ChatParams
@@ -234,7 +236,10 @@ def test_top_level_effort_overrides_template_effort():
         reasoning_effort="low",
         chat_template_kwargs={"reasoning_effort": 100},
     )
-    kwargs = request.build_chat_params(None, "auto").get_apply_chat_template_kwargs()
+    params = BaseRenderer.resolve_chat_params(
+        MagicMock(chat_template_config=None), request.build_chat_params()
+    )
+    kwargs = params.get_apply_chat_template_kwargs()
     assert "Reasoning Effort: 50 " in render(request.messages, **kwargs)
 
 
@@ -516,7 +521,7 @@ def test_continue_final_message_through_chat_request():
         ],
         continue_final_message=True,
     )
-    kwargs = request.build_chat_params(None, "auto").get_apply_chat_template_kwargs()
+    kwargs = request.build_chat_params().get_apply_chat_template_kwargs()
     assert render(request.messages, **kwargs).endswith("The answer is ")
 
 

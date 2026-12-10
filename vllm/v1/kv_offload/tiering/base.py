@@ -6,8 +6,8 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
 
 
-# Type alias for job IDs used in async transfer tracking
+# Type alias for job IDs used in async transfer tracking.
 JobId = int
 
 TIER_LABEL = "tier"
@@ -82,16 +82,71 @@ class TieringOffloadingMetrics:
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
 
 
-@dataclass(slots=True)
-class TransferJob:
-    """Metadata for an in-flight async transfer job."""
+class TransferJob(ABC):
+    """Handle to an async transfer between the primary tier and a secondary
+    tier.
+    """
 
-    job_id: JobId
-    keys: Collection[OffloadKey]
-    chunk_ids: np.ndarray
-    is_promotion: bool
-    req_context: ReqContext
-    submit_time: float = field(default_factory=time.monotonic)
+    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+        self.job_id = job_id
+        self.req_context = req_context
+        self.is_promotion = is_promotion
+        self.submit_time = time.monotonic()
+
+    @abstractmethod
+    def materialize(self) -> bool:
+        """Materialize transfer keys and chunk-ids for this TransferJob.
+
+        materialize() may only be called once and only by the tiers, when
+        they wish to access the keys and chunk_ids for this TransferJob.
+
+        Callers not running under the manager lock should take the manager lock.
+        (for an example look at fs/manager.py)
+
+        Returns:
+            True if the job is materialized after the call (acquisition
+            succeeded, or the job was materialized at construction); False
+            if acquisition failed, in which case keys/chunk_ids stay
+            unavailable (they raise ValueError).
+
+        """
+
+    @property
+    @abstractmethod
+    def keys(self) -> Collection[OffloadKey]:
+        """Transfer keys. Raise ValueError if not materialized."""
+        pass
+
+    @property
+    @abstractmethod
+    def chunk_ids(self) -> np.ndarray:
+        """Transfer chunk_ids. Raise ValueError if not materialized."""
+        pass
+
+
+class ClaimResult(NamedTuple):
+    """Outcome of `ParentManager.claim_hits()` over a set of keys.
+
+    A claim pins the chunks it can serve and reports the rest, so a caller
+    never has to retry a rejected key on its own.
+
+    Attributes:
+        job: The transfer job covering the keys pinned by this claim, or None if
+            no key could be pinned.
+        pending_keys: Keys that are present but not yet readable, or whose
+            asynchronous lookup has not converged. The caller keeps waiting
+            for these and claims them once readable.
+        missing_keys: Keys that are absent, or that would need a promotion the
+            claim is not allowed to start.
+        rejected_keys: Keys that are present but could not be promoted now,
+            e.g. because the primary tier had no room.
+
+    """
+
+    job: TransferJob | None
+    pending_keys: list[OffloadKey]
+    missing_keys: list[OffloadKey]
+    rejected_keys: list[OffloadKey]
 
 
 @dataclass(slots=True)
@@ -116,6 +171,17 @@ class JobResult:
     deferred_release: threading.Event | None = None
 
 
+@dataclass(frozen=True)
+class ParentContext:
+    """Handles into the composing manager, shared by all its secondary tiers."""
+
+    # Held while calling back into the parent, e.g. when a tier worker thread
+    # materializes a promotion's deferred CPU allocation.
+    lock: threading.Lock
+    # The primary tier's KV buffer.
+    kv_view: memoryview
+
+
 class ParentManager(ABC):
     """Interface for secondary tiers to call back into the tiering manager.
 
@@ -127,13 +193,13 @@ class ParentManager(ABC):
         1. on_new_request(req_context)  — set up per-request state
         2. lookup(key, req_context)     — check chunk availability
            (repeat per chunk)
-        3. create_store_job(keys, req_context) — pin chunks and get a
-           job handle
+        3. claim_hits(keys, req_context) — claim chunks and get a job
         4. on_request_finished(req_context) — clean up per-request state
 
     Steps 2-3 may be interleaved. Step 4 must be called even if no
     chunks were found, to avoid leaking async lookup state (e.g. in
-    the fs tier's AsyncLookupManager).
+    the fs tier's AsyncLookupManager). A caller that wants a secondary
+    copy promoted claims it through `claim_hits()`.
     """
 
     @abstractmethod
@@ -143,11 +209,35 @@ class ParentManager(ABC):
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult: ...
 
     @abstractmethod
-    def create_store_job(
+    def claim_hits(
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
-    ) -> TransferJob: ...
+        *,
+        promote: bool = True,
+    ) -> ClaimResult:
+        """Claim chunks in the primary tier for a peer transfer.
+
+        `HIT` keys are pinned and included in the job. `HIT_PENDING` keys are
+        reported pending. With `promote`, a key held only by a secondary tier
+        is queued for promotion and reported pending (its primary slot is
+        claimed when the promotion materializes), or rejected once the
+        request's promotion budget is spent; without `promote`, such a key is
+        missing. A `RETRY` key is reported pending for a later claim.
+
+        A caller does not claim again a key its earlier claim still pins.
+
+        Args:
+            keys: Chunks to claim.
+            req_context: Per-request context.
+            promote: Whether a secondary-only key may be promoted.
+
+        Returns:
+            The job pinning the claimed keys (None if nothing was pinned),
+            and the keys reported pending, missing and rejected.
+
+        """
+        ...
 
     @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
@@ -185,6 +275,16 @@ class SecondaryTierManager(ABC):
     # ``medium`` unless a subclass sets it; ``None`` medium means unknown.
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.EXTERNAL_UNSPECIFIED
 
+    # Opt-in tiers must defer primary-memory access until workers finish pinning.
+    allows_deferred_primary: ClassVar[bool] = False
+
+    def start_background_init(self) -> None:
+        """Start deferred registration after all CPU workers finish pinning."""
+        return
+
+    def is_ready(self) -> bool:
+        return True
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if "cache_hit_source" not in cls.__dict__ and cls.medium is not None:
@@ -211,14 +311,14 @@ class SecondaryTierManager(ABC):
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
+        parent_ctx: "ParentContext",
         tier_type: str,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
-        primary_kv_view: Memoryview of the primary tier's CPU KV cache.
+        parent_ctx: Handles into the composing TieringOffloadingManager.
         tier_type: Tier type identifier, set by SecondaryTierFactory
             from the registered tier type.
         backpressure_detector: Optional `BackpressureDetector`.
@@ -228,15 +328,18 @@ class SecondaryTierManager(ABC):
 
         """
         self._offloading_spec = offloading_spec
-        self._primary_kv_view: memoryview = primary_kv_view
-        assert primary_kv_view.strides is not None, (
+        self._primary_kv_view: memoryview = parent_ctx.kv_view
+        assert self._primary_kv_view.strides is not None, (
             "primary_kv_view.strides cannot be None"
         )
-        self._block_size_bytes: int = primary_kv_view.strides[0]
+        self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
         self.locality: Locality | None = None
         self._bp_detector = backpressure_detector
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
+        # Held while calling back into the manager, e.g. when a tier worker
+        # thread materializes a promotion's deferred CPU allocation.
+        self.manager_lock: threading.Lock = parent_ctx.lock
 
     @property
     def block_size_bytes(self) -> int:
@@ -256,8 +359,9 @@ class SecondaryTierManager(ABC):
 
         Returns:
             HIT if the chunk is present and ready,
+            HIT_PENDING if it is present but not yet readable,
             MISS if not found,
-            or RETRY if the chunk is being transferred (retry later).
+            or RETRY if the lookup has not converged (retry later).
 
         """
         pass
@@ -272,8 +376,9 @@ class SecondaryTierManager(ABC):
         calling thread.
 
         Preconditions (guaranteed by the framework):
-          - `job_metadata.chunk_ids` are valid primary-tier slots, pinned
-            (ref-counted) for the duration of the transfer.
+          - the job's chunk_ids (see `TransferJob.materialize()`) are valid
+            primary-tier slots, pinned (ref-counted) for the duration of the
+            transfer.
 
         The implementation is responsible for:
           1. Filtering out chunks already present in this tier
@@ -300,8 +405,11 @@ class SecondaryTierManager(ABC):
         on the calling thread.
 
         Preconditions (guaranteed by the framework):
-          - `job_metadata.chunk_ids` are allocated primary-tier slots
-            ready to receive data.
+          - The job's chunk_ids are not allocated by the caller.
+            Implementations must call job_metadata.materialize() to
+            materialize the keys and chunk_ids. materialize() may fail
+            (primary allocation failure), in which case no transfer happens
+            and the tier must report success.
 
         The implementation must copy data from this tier into the
         primary-tier slots identified by `chunk_ids`.
