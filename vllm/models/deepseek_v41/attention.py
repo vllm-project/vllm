@@ -95,7 +95,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_kv_quant_mode,
 )
-from vllm.v1.worker.ubatching import dbo_ubatch_rows
+from vllm.v1.worker.ubatching import dbo_ubatch_rows_property
 
 logger = init_logger(__name__)
 
@@ -298,15 +298,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     # path to pre-reserve that workspace.
     PREFILL_CHUNK_SIZE: ClassVar[int] = 4
 
-    @property
-    def topk_indices_buffer(self) -> torch.Tensor | None:
-        """The calling DBO microbatch's rows of the shared top-k buffer."""
-        buffer = self._topk_indices_buffer
-        return None if buffer is None else dbo_ubatch_rows(buffer)
-
-    @topk_indices_buffer.setter
-    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
-        self._topk_indices_buffer = buffer
+    ubatch_rows: ClassVar[bool] = True
+    topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
 
     # ---- attention-interface contract, declared by the platform subclass ----
 
@@ -1465,15 +1458,8 @@ class DeepseekV4Indexer(nn.Module):
     )
     attn_cls: ClassVar[type[SparseAttnIndexer]] = SparseAttnIndexer
 
-    @property
-    def topk_indices_buffer(self) -> torch.Tensor | None:
-        """The calling DBO microbatch's rows of the shared top-k buffer."""
-        buffer = self._topk_indices_buffer
-        return None if buffer is None else dbo_ubatch_rows(buffer)
-
-    @topk_indices_buffer.setter
-    def topk_indices_buffer(self, buffer: torch.Tensor | None) -> None:
-        self._topk_indices_buffer = buffer
+    ubatch_rows: ClassVar[bool] = True
+    topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
 
     def __init__(
         self,

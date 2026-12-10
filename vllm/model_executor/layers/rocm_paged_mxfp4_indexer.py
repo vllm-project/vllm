@@ -17,7 +17,7 @@ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_sparse_attn_indexer,
     rocm_mxfp4_sparse_mqa_indexer,
 )
-from vllm.v1.worker.ubatching import dbo_ubatch_rows
+from vllm.v1.worker.ubatching import dbo_ubatch_rows_property
 
 
 class RocmSparseAttnIndexer(SparseAttnIndexer):
@@ -101,23 +101,8 @@ class RocmSparseMQAIndexer(nn.Module):
         self.candidate_block_size = candidate_block_size
         self.num_candidate_cols = candidate_blocks.shape[1] * candidate_block_size
 
-    @property
-    def topk_indices_buffer(self) -> torch.Tensor:
-        buffer = self._topk_indices_buffer
-        return dbo_ubatch_rows(buffer) if self.ubatch_rows else buffer
-
-    @topk_indices_buffer.setter
-    def topk_indices_buffer(self, buffer: torch.Tensor) -> None:
-        self._topk_indices_buffer = buffer
-
-    @property
-    def candidate_blocks(self) -> torch.Tensor:
-        blocks = self._candidate_blocks
-        return dbo_ubatch_rows(blocks) if self.ubatch_rows else blocks
-
-    @candidate_blocks.setter
-    def candidate_blocks(self, blocks: torch.Tensor) -> None:
-        self._candidate_blocks = blocks
+    topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
+    candidate_blocks = dbo_ubatch_rows_property("candidate_blocks")
 
     def forward(
         self,
