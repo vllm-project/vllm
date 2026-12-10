@@ -24,8 +24,8 @@ class _CaptureKwargs:
 
 
 def _render_cli_args(*argv: str) -> Namespace:
-    """Parse ``argv`` the way ``vllm launch render`` does, so new serve flags
-    carry their defaults instead of needing a hand-maintained ``Namespace``."""
+    """Parse `argv` the way `vllm launch render` does, so new serve flags
+    carry their defaults instead of needing a hand-maintained `Namespace`."""
     args = make_arg_parser(FlexibleArgumentParser()).parse_args(list(argv))
     if args.model_tag is not None:
         args.model = args.model_tag
@@ -48,10 +48,19 @@ async def test_render_app_state_uses_config_resolved_reasoning_parser(monkeypatc
     class _Derenderer(_CaptureKwargs):
         captured = []
 
+    class _BaseRenderer:
+        def set_chat_template_config(self, config):
+            pass
+
+        def set_mm_request_policy(self, policy):
+            pass
+
     async def _noop_async(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(app_state_mod, "renderer_from_config", lambda cfg: object())
+    monkeypatch.setattr(
+        app_state_mod, "renderer_from_config", lambda cfg: _BaseRenderer()
+    )
     monkeypatch.setattr(app_state_mod, "OnlineRenderer", _Renderer)
     monkeypatch.setattr(app_state_mod, "OnlineDerenderer", _Derenderer)
     monkeypatch.setattr(app_state_mod, "ServingTokenization", lambda *a, **kw: object())

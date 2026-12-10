@@ -17,6 +17,7 @@ from torch.multiprocessing import spawn
 from tests.utils import (
     ensure_current_vllm_config,
     init_test_distributed_environment,
+    multi_gpu_marks,
     multi_gpu_test,
 )
 from vllm.distributed import get_tp_group
@@ -25,7 +26,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from vllm.models.kimi_k3.amd import latent_moe_runner
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
-from vllm.models.kimi_k3.amd.linear import KimiRoutedOutputTransform
+from vllm.models.kimi_k3.amd.linear import KimiMoE, KimiRoutedOutputTransform
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
@@ -83,12 +84,12 @@ def _tail_runner(
 ) -> ROCmLatentMoERunner:
     """A runner carrying only what the tail reads, so no engine is needed.
 
-    ``_maybe_reduce_final_output`` is left as the real base-class method, so the
+    `_maybe_reduce_final_output` is left as the real base-class method, so the
     all-reduce that stitches the shards is the real collective.
 
-    ``tp_world`` is the size of the TP process group, which is what the hidden
+    `tp_world` is the size of the TP process group, which is what the hidden
     dim is split by. Under expert parallelism the MoE config reports
-    ``tp_size=1``/``ep_size=tp_world`` for that same group, so ``use_ep`` pins
+    `tp_size=1`/`ep_size=tp_world` for that same group, so `use_ep` pins
     that the final reduce still fires.
     """
     runner = object.__new__(ROCmLatentMoERunner)
@@ -160,7 +161,7 @@ def _check_matches_replicated_under_ep(
 ) -> None:
     """The served config: the routed experts are expert-parallel, so the MoE
     config reports no tensor parallelism at all for a group that still splits
-    the hidden dim ``tp_world`` ways."""
+    the hidden dim `tp_world` ways."""
     _check_matches_replicated(device, tp_world, rank, use_ep=True)
 
 
@@ -233,12 +234,81 @@ def _check_writes_only_its_own_shard(
     torch.testing.assert_close(local[:, end:], before[:, end:], atol=0, rtol=0)
 
 
+def _kimi_k3_moe(prefix: str, tp_world: int, num_experts: int = 896) -> KimiMoE:
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizeMethodBase,
+    )
+    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+
+    config = KimiLinearConfig(
+        hidden_size=HIDDEN_SIZE,
+        hidden_act="situ",
+        activation_situ_beta=4.0,
+        activation_situ_linear_beta=25.0,
+        moe_intermediate_size=384 * tp_world,
+        num_experts=num_experts,
+        num_experts_per_token=16,
+        num_shared_experts=2,
+        routed_expert_hidden_size=LATENT_SIZE,
+        latent_moe_use_norm=True,
+        rms_norm_eps=EPS,
+    )
+    torch.manual_seed(0)
+    moe = KimiMoE(config, prefix=prefix)
+    for name, param in moe.named_parameters():
+        if param.dim() == 1:
+            param.data.fill_(1.0 if "norm" in name else 0.0)
+        else:
+            param.data.normal_(0.0, param.shape[-1] ** -0.5)
+    for module in moe.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, QuantizeMethodBase):
+            quant_method.process_weights_after_loading(module)
+    return moe
+
+
+def _check_merged_front_matches_unmerged(
+    device: torch.device, tp_world: int, rank: int
+) -> None:
+    from vllm.config import get_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    vllm_config = get_current_vllm_config()
+    init_workspace_manager(device.index)
+    torch.set_default_dtype(DTYPE)
+    with (
+        set_forward_context(None, vllm_config),
+        torch.device(device),
+        torch.inference_mode(),
+    ):
+        moe = _kimi_k3_moe("model.layers.0.mlp", tp_world)
+        xs = {}
+        for num_tokens in (64, 512, 4096, 8192):
+            torch.manual_seed(num_tokens)
+            xs[num_tokens] = torch.randn(num_tokens, HIDDEN_SIZE)
+        unmerged = {num_tokens: moe(x) for num_tokens, x in xs.items()}
+        finalize_model_weights(moe)
+        assert moe.merged_front_weight is not None
+        for num_tokens, x in xs.items():
+            ref = unmerged[num_tokens]
+            torch.testing.assert_close(
+                moe(x), ref, atol=2**-6 * ref.abs().max().item(), rtol=0
+            )
+
+        other = _kimi_k3_moe("model.layers.1.mlp", tp_world, num_experts=384)
+        finalize_model_weights(other)
+        assert other.merged_front_weight is None
+
+
 _CHECKS = {
     "matches_replicated": _check_matches_replicated,
     "matches_replicated_ep": _check_matches_replicated_under_ep,
     "presharded_matches_replicated": _check_presharded_matches_replicated,
     "unfused_gathers": _check_unfused_tail_gathers_full_hidden,
     "own_shard_only": _check_writes_only_its_own_shard,
+    "merged_front_matches_unmerged": _check_merged_front_matches_unmerged,
 }
 
 
@@ -331,10 +401,10 @@ def test_forward_shards_only_when_the_tail_is_valid(
 
 @pytest.fixture
 def build_runner(monkeypatch: pytest.MonkeyPatch):
-    """Construct through the real subclass ``__init__``, stubbing only the base.
+    """Construct through the real subclass `__init__`, stubbing only the base.
 
-    ``tp_world`` is the size of the TP process group and is varied independently
-    of ``moe_config.tp_size``, because under expert parallelism those two are
+    `tp_world` is the size of the TP process group and is varied independently
+    of `moe_config.tp_size`, because under expert parallelism those two are
     different numbers for the same eight ranks.
     """
     world = {"size": 8}
@@ -379,7 +449,7 @@ def build_runner(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_shards_under_the_kimi_k3_serving_config(build_runner) -> None:
-    """``--tensor-parallel-size 8``, MoE experts tensor-parallel."""
+    """`--tensor-parallel-size 8`, MoE experts tensor-parallel."""
     runner = build_runner(tp_world=8, tp_size=8, ep_size=1)
 
     assert runner._tail_shardable
@@ -389,9 +459,9 @@ def test_shards_under_the_kimi_k3_serving_config(build_runner) -> None:
 def test_shards_under_the_kimi_k3_serving_config_with_expert_parallel(
     build_runner,
 ) -> None:
-    """``--tensor-parallel-size 8 --enable-expert-parallel``, what is served.
+    """`--tensor-parallel-size 8 --enable-expert-parallel`, what is served.
 
-    EP reports ``moe_config.tp_size == 1`` because each rank owns whole experts,
+    EP reports `moe_config.tp_size == 1` because each rank owns whole experts,
     but the hidden dim is still split across all eight TP ranks, so the tail
     must shard exactly as it does without EP.
     """
@@ -404,7 +474,7 @@ def test_shards_under_the_kimi_k3_serving_config_with_expert_parallel(
 def test_shards_by_the_process_group_not_the_dp_flattened_tp_size(
     build_runner,
 ) -> None:
-    """Without EP, ``moe_config.tp_size`` is flattened across DP: TP=2 x DP=2
+    """Without EP, `moe_config.tp_size` is flattened across DP: TP=2 x DP=2
     reports 4 for a TP process group of 2.
 
     Only those 2 ranks share a hidden dim and take part in the final
@@ -434,11 +504,27 @@ def test_falls_back_when_the_config_breaks_the_shard(
 ) -> None:
     """Each of these makes the sharded tail wrong, not merely slower.
 
-    ``dp-without-tp`` is DP=4 with no TP: the hidden dim is not split at all,
+    `dp-without-tp` is DP=4 with no TP: the hidden dim is not split at all,
     so there is nothing to shard and no all-reduce to stitch shards back
-    together, however large ``moe_config.tp_size`` claims to be.
+    together, however large `moe_config.tp_size` claims to be.
     """
     runner = build_runner(**override)
 
     assert not runner._tail_shardable
     assert runner._up_proj_shard_size == 0
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(n, marks=multi_gpu_marks(num_gpus=n)) for n in (2, 4, 8)]
+)
+def test_merged_front_matches_unmerged(
+    tp_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("The merged MoE front needs gfx950")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "0")
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
+    _run_ranks("merged_front_matches_unmerged", tp_size)

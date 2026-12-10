@@ -256,10 +256,6 @@ class HummingConfig(QuantizationConfig):
             return config
         return None
 
-    def get_layer_input_schema(self, config: dict[str, Any], prefix: str):
-        config = self.get_layer_input_config(config, prefix)
-        return None if config is None else _hm.BaseInputSchema.from_config(config)
-
     def get_quant_config_for_layer(
         self, prefix: str, layer_type: str
     ) -> "HummingLayerQuantizationConfig | None":
@@ -418,7 +414,7 @@ class HummingLinearMethod(LinearMethodBase):
                     for name, _ in list(layer.named_parameters()):
                         if name != "bias":
                             delattr(layer, name)
-                    self.__class__ = UnquantizedLinearMethod  # type: ignore
+                    self.__class__ = UnquantizedLinearMethod
                     tensor = torch.empty(
                         (
                             layer.output_partition_sizes_sum,
@@ -646,6 +642,9 @@ class HummingMoEMethod(FusedMoEMethodBase):
             input_schema=self.force_input_schema or self.input_schema,
             param_dtype=moe.in_dtype,
             allow_fallback=quant_config.allow_input_schema_fallback,
+            # Keep the BF16 fallback on SM100-SM119 (see the MoE weight
+            # processing call site in utils/humming/moe.py).
+            allow_fp8_sm100=False,
         )
         activation_key = input_schema_to_quant_key(runtime_input_schema, moe.in_dtype)
 
