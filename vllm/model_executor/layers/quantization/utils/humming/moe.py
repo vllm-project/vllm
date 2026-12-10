@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
     kernel_parameters,
+    mark_requantization_sources,
     replace_layer_parameters,
 )
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
@@ -491,8 +492,14 @@ def _process_single_sublayer(
             tensors[name] = source_tensors[name]
 
         current_weight_schema = force_weight_schema
+        source_names = [
+            pname
+            for pname in layer._parameters
+            if pname.startswith(f"{sublayer_name}_") and not pname.endswith("_bias")
+        ]
+        mark_requantization_sources(layer, source_names)
         _replace_layer_parameters(layer, sublayer_name, tensors, preserve_bias=True)
-        del tensors
+        del source_tensors, tensors
 
     # Step 3: Prepare layer metadata and transform weights
     current_input_schema = humming_schema.check_and_fallback_input_schema(
