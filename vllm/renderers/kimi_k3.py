@@ -91,11 +91,12 @@ def _k3_text_parts(content: list[Any]) -> list[dict[str, str]] | None:
     return parts
 
 
-def _keep_k3_content_parts(
+def _prepare_k3_conversation(
     messages: list[ChatCompletionMessageParam],
     conversation: list[ConversationMessage],
+    tool_attrs: dict[int, tuple[str, int]],
 ) -> None:
-    """Pass message content to K3's encoder as part lists.
+    """Restore K3's content parts and add the encoder's private tool attributes.
 
     The encoder renders and tokenizes each part in order with no separator.
     Parsing joins the text parts of a tool message with newlines, so those are
@@ -118,25 +119,32 @@ def _keep_k3_content_parts(
                 for part in content
             ]
 
+    for index, (name, call_index) in tool_attrs.items():
+        tool_message = cast(dict[str, Any], conversation[index])
+        tool_message["tool"] = name
+        tool_message["index"] = call_index
 
-def _normalize_k3_tool_messages(
-    conversation: list[ConversationMessage],
-) -> list[dict[str, Any]]:
-    """Reorder tool-result messages to match assistant tool_call order.
+
+def _order_k3_tool_messages(
+    messages: list[ChatCompletionMessageParam],
+) -> tuple[list[ChatCompletionMessageParam], dict[int, tuple[str, int]]]:
+    """Order messages before the media tracker binds images and UUIDs to slots.
 
     Supports matching by `tool_call_id` or by the synthetic
     `"{tool}:{zero_based_index}"` alias. When any tool message in a
     block cannot be resolved, the whole block is left in its original
     order (graceful fallback).
 
-    Returns a new list; caller-owned message dicts are not mutated.
+    Private XTML attributes are added to the parsed messages, so unresolved
+    calls cannot acquire them from arbitrary request fields.
     """
-    normalized: list[dict[str, Any]] = []
+    ordered: list[ChatCompletionMessageParam] = []
+    tool_attrs: dict[int, tuple[str, int]] = {}
     i = 0
 
-    while i < len(conversation):
-        message = conversation[i]
-        normalized.append(dict(message))
+    while i < len(messages):
+        message = messages[i]
+        ordered.append(message)
         i += 1
 
         if message.get("role") != "assistant":
@@ -146,9 +154,18 @@ def _normalize_k3_tool_messages(
         if not tool_calls:
             continue
 
+        # OpenAI permits an iterable here. Parsing must see the calls too.
+        if not isinstance(tool_calls, list):
+            tool_calls = list(tool_calls)
+            ordered[-1] = cast(
+                ChatCompletionMessageParam, {**message, "tool_calls": tool_calls}
+            )
+
         # Build the lookup table from the assistant's tool_calls.
         targets_by_id: dict[str, tuple[int, str]] = {}
         for position, tool_call in enumerate(tool_calls):
+            if not isinstance(tool_call, dict):
+                continue  # The common chat parser validates malformed calls.
             function = tool_call.get("function")
             if not isinstance(function, dict):
                 continue
@@ -165,14 +182,14 @@ def _normalize_k3_tool_messages(
 
         # Collect consecutive tool messages.
         block_start = i
-        while i < len(conversation) and conversation[i].get("role") == "tool":
+        while i < len(messages) and messages[i].get("role") == "tool":
             i += 1
         if i == block_start:
             continue
 
         # Try to resolve every tool message in the block.
-        resolved: list[tuple[int, int, dict[str, Any]]] = []
-        for order, tool_message in enumerate(conversation[block_start:i]):
+        resolved: list[tuple[int, str, ChatCompletionMessageParam]] = []
+        for tool_message in messages[block_start:i]:
             tool_call_id = tool_message.get("tool_call_id")
             resolved_target = (
                 targets_by_id.get(str(tool_call_id))
@@ -180,19 +197,17 @@ def _normalize_k3_tool_messages(
                 else None
             )
             if resolved_target is None:
-                normalized.extend(dict(item) for item in conversation[block_start:i])
+                ordered.extend(messages[block_start:i])
                 break
 
             position, name = resolved_target
-            enriched = dict(tool_message)
-            enriched["tool"] = name
-            enriched["index"] = position + 1
-            resolved.append((position, order, enriched))
+            resolved.append((position, name, tool_message))
         else:
-            resolved.sort(key=lambda item: (item[0], item[1]))
-            normalized.extend(item for _, _, item in resolved)
+            for position, name, item in sorted(resolved, key=lambda entry: entry[0]):
+                tool_attrs[len(ordered)] = (name, position + 1)
+                ordered.append(item)
 
-    return normalized
+    return ordered, tool_attrs
 
 
 class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
@@ -219,7 +234,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
 
     def _apply_chat_template(
         self,
-        conversation: list[dict[str, Any]],
+        conversation: list[ConversationMessage],
         params: ChatParams,
     ) -> list[int]:
         tokenizer = self.get_tokenizer()
@@ -249,7 +264,11 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
-        return tokenizer.apply_chat_template(conversation, **kwargs)
+        try:
+            return tokenizer.apply_chat_template(conversation, **kwargs)
+        except AssertionError as e:
+            # The checkpoint's encoder asserts on request values it rejects.
+            raise VLLMValidationError(str(e)) from e
 
     def _tokenize_prompt(
         self,
@@ -273,6 +292,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             self.model_config,
@@ -281,23 +301,21 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        _keep_k3_content_parts(messages, conversation)
-        rendered_conversation = _normalize_k3_tool_messages(conversation)
-        prompt = parse_dec_only_prompt(
-            self._apply_chat_template(rendered_conversation, params)
-        )
+        _prepare_k3_conversation(messages, conversation, tool_attrs)
+        prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
             prompt["multi_modal_uuids"] = mm_uuids
 
-        return cast(list[ConversationMessage], rendered_conversation), prompt
+        return conversation, prompt
 
     async def render_messages_async(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             self.model_config,
@@ -306,13 +324,12 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        _keep_k3_content_parts(messages, conversation)
-        rendered_conversation = _normalize_k3_tool_messages(conversation)
-        token_ids = await self._apply_chat_template_async(rendered_conversation, params)
+        _prepare_k3_conversation(messages, conversation, tool_attrs)
+        token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
             prompt["multi_modal_uuids"] = mm_uuids
 
-        return cast(list[ConversationMessage], rendered_conversation), prompt
+        return conversation, prompt
