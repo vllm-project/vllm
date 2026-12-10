@@ -80,6 +80,14 @@ def _allocate_dma_descriptors(size: int) -> _DMADescriptors:
     )
 
 
+def _max_slot_mapping_staging_rows(vllm_config: VllmConfig, max_num_reqs: int) -> int:
+    """Rows retained while target and draft forwards share one mirror phase."""
+    max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    return 2 * max_num_batched_tokens + max_num_reqs * (
+        vllm_config.num_lookahead_tokens + 1
+    )
+
+
 _METRICS_INTERVAL = 2000
 
 
@@ -293,9 +301,8 @@ class HiSparseConnectorWorker:
         self.dma_stream = torch.Stream(device=device) if self.is_host_writer else None
         self._slot_mapping_staging = None
         if self.is_host_writer:
-            max_mirror_rows = (
-                self.vllm_config.scheduler_config.max_num_batched_tokens
-                + max_num_reqs * (self.vllm_config.num_lookahead_tokens + 1)
+            max_mirror_rows = _max_slot_mapping_staging_rows(
+                self.vllm_config, max_num_reqs
             )
             self._slot_mapping_staging = _SlotMappingStaging(
                 stream=torch.Stream(device=device),
