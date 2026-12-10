@@ -253,13 +253,16 @@ class KVOutputAggregator:
             if kv_output.mrope_position_deltas:
                 mrope_position_deltas.update(kv_output.mrope_position_deltas)
 
-        failed_recving = self._failed_recving_pending & finished_recving
-        self._failed_recving_pending -= failed_recving
-
-        # select output of the worker specified by output_rank
+        # Async loads wait for every worker's completion vote. Synchronous
+        # loads feed this forward, so its batch already crossed that boundary.
         output = outputs[output_rank]
-
         assert output is not None
+        failed_recving = self._failed_recving_pending & finished_recving
+        if self._failed_recving_pending:
+            failed_recving.update(
+                self._failed_recving_pending.intersection(output.req_ids)
+            )
+        self._failed_recving_pending -= failed_recving
         output.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending or None,
             finished_recving=finished_recving or None,

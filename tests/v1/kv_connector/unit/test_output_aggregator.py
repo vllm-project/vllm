@@ -75,6 +75,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
         kv_cache_events: KVConnectorKVEvents | None = None,
     ):
+        self.req_ids: list[str] = []
         self.kv_connector_output = KVConnectorOutput(
             finished_sending=finished_sending,
             finished_recving=finished_recving,
