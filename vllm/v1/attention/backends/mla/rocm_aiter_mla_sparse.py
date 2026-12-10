@@ -59,7 +59,6 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.mxfp4_mla.store import store_mxfp4_mla
-from vllm.v1.attention.ops.octave_mla import rotation as octave3_rotation
 from vllm.v1.attention.ops.octave_mla import row_bytes as octave3_row_bytes
 from vllm.v1.attention.ops.octave_mla.store import store_octave3_mla
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -1699,14 +1698,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 kv_indptr = attn_metadata.paged_kv_indptr
                 kv_indices = attn_metadata.paged_kv_indices
             assert kv_indptr is not None
-            # octave3_mla rows hold the rotated latent: attend in that space.
-            rot = (
-                octave3_rotation(self.kv_lora_rank, q.device, q.dtype)
-                if self.kv_cache_dtype == "octave3_mla"
-                else None
-            )
-            if rot is not None:
-                q = q @ rot
+            # octave3_mla: q and the output are already in the cache's
+            # rotated latent space (R is absorbed into W_UK / W_UV).
             decode_num_splits = (
                 rocm_sparse_decode_bf16_num_splits(
                     num_tokens,
@@ -1775,8 +1768,6 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                         ragged_indptr=kv_indptr[lo : hi + 1],
                         kv_cache_dtype=part_dtype,
                     )
-            if rot is not None:
-                output = output @ rot.T
             output = AiterMLAHelper.get_mla_unpadded_o(self.num_heads, output)
             return output, None
 
