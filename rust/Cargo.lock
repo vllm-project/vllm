@@ -5422,6 +5422,7 @@ dependencies = [
 name = "vllm-kv-cache"
 version = "0.1.0"
 dependencies = [
+ "expect-test",
  "rustc-hash 1.1.0",
  "thiserror 2.0.18",
  "thiserror-ext",

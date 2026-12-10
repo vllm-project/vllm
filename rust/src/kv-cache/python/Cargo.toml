@@ -6,7 +6,10 @@ license.workspace = true
 
 [lib]
 name = "_rust_kv_cache"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
+# Exercised from Python; a Rust test binary would have to link libpython.
+test = false
+doctest = false
 
 [dependencies]
 pyo3.workspace = true

@@ -584,3 +584,49 @@ impl BlockPool {
         std::mem::take(&mut self.triggered_reuse_ids)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use expect_test::expect;
+
+    use super::*;
+
+    fn pool(num_blocks: usize) -> BlockPool {
+        BlockPool::new(num_blocks, 1, true, false).unwrap()
+    }
+
+    #[test]
+    fn errors_name_the_failure() {
+        let mut pool = pool(3);
+        let out_of_range = pool.touch(&[7]).unwrap_err();
+        let blocks = pool.allocate_n(2).unwrap();
+        let exhausted = pool.allocate().unwrap_err();
+        pool.release_one(blocks[0]).unwrap();
+        let double_free = pool.release_one(blocks[0]).unwrap_err();
+        expect![[r#"
+            [
+                BlockIdOutOfRange {
+                    block_id: 7,
+                    num_blocks: 3,
+                },
+                NoFreeBlocks,
+                Invariant {
+                    message: "cannot free unreferenced block 1",
+                },
+            ]
+        "#]]
+        .assert_debug_eq(&[out_of_range, exhausted, double_free].map(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn freed_cached_block_stays_findable_until_reallocated() {
+        let mut pool = pool(2);
+        let block_id = pool.allocate().unwrap();
+        pool.cache(block_id, CacheKey::new(0, b"h0".as_slice().into()), 16).unwrap();
+        pool.release_one(block_id).unwrap();
+        assert_eq!(pool.find_cached(b"h0", 0), Some(block_id));
+
+        assert_eq!(pool.allocate().unwrap(), block_id);
+        assert_eq!(pool.find_cached(b"h0", 0), None);
+    }
+}
