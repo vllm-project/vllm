@@ -835,7 +835,7 @@ class SingleTypeKVCacheManager(ABC):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-        prefill_end: int | None = None,
+        prefill_end: int = 0,
     ) -> None:
         """Remove and free blocks no longer needed for attention computation.
 
@@ -851,9 +851,10 @@ class SingleTypeKVCacheManager(ABC):
             num_prompt_tokens: Optional prompt length for attention types (e.g.
                 R-SWA) that evict a middle gap rather than a head prefix. Ignored
                 by the default implementation.
-            prefill_end: Optional (re-)prefill end, as the scheduler splits
-                chunks against. Sliding window holds its decode-resume tail
-                only past it. Ignored by the default implementation.
+            prefill_end: The (re-)prefill end, as the scheduler splits chunks
+                against; <= 0 means not given. Sliding window holds its
+                decode-resume tail only past it. Ignored by the default
+                implementation.
 
         """
         del num_prompt_tokens, prefill_end
@@ -1061,7 +1062,7 @@ class RSWAManager(FullAttentionManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-        prefill_end: int | None = None,
+        prefill_end: int = 0,
     ) -> None:
         """Free gap blocks that are no longer needed for attention.
 
@@ -1471,12 +1472,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-        prefill_end: int | None = None,
+        prefill_end: int = 0,
     ) -> None:
         # Hold the decode-resume tail `cache_blocks_on_free` caches. Only once
         # the (re-)prefill is done, and only while the row plus the one block a
         # decode step may add stays within the admission cap.
-        if prefill_end is not None and processed_computed_tokens >= prefill_end:
+        if prefill_end > 0 and processed_computed_tokens >= prefill_end:
             tail = self._decode_resume_tail(processed_computed_tokens)
             cap = self.max_admission_blocks_per_request
             num_blocks = len(self.req_to_blocks.get(request_id, ()))
@@ -1493,7 +1494,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """Cache the held decode-resume tail so a next turn hits there."""
         # Only within the blocks `cache_blocks` already cached:
         # `num_computed_tokens` also counts external tokens whose async load
-        # may never have run (e.g. an abort while the load is in flight).
+        # failed (under the "fail" load-failure policy) or never ran (an
+        # abort before a deferred load starts).
         tail = self._decode_resume_tail(
             min(
                 request.num_computed_tokens - request.num_in_flight_tokens,
@@ -1847,7 +1849,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-        prefill_end: int | None = None,
+        prefill_end: int = 0,
     ) -> None:
         return
 
@@ -2333,7 +2335,7 @@ class MambaManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-        prefill_end: int | None = None,
+        prefill_end: int = 0,
     ) -> None:
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
             resume_idx = self._decode_resume_block_idx(

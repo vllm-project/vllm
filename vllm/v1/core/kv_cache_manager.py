@@ -723,7 +723,7 @@ class KVCacheManager:
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-        prefill_end: int | None = None,
+        prefill_end: int = 0,
     ) -> None:
         """Remove the blocks that are no longer needed from `blocks` and replace
         the removed blocks with null_block.
@@ -733,8 +733,8 @@ class KVCacheManager:
             processed_computed_tokens: Computed-token prefix length covering
                 fully processed and committed tokens only (safe to free).
             num_prompt_tokens: Optional prompt length for R-SWA gap eviction.
-            prefill_end: Optional (re-)prefill end for the sliding-window
-                decode-resume tail hold.
+            prefill_end: The (re-)prefill end for the sliding-window
+                decode-resume tail hold; <= 0 means not given.
 
         """
         self.coordinator.remove_skipped_blocks(
