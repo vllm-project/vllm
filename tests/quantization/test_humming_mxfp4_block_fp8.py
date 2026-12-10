@@ -151,6 +151,9 @@ def test_humming_activation_key_preserves_explicit_overrides(
     """Resolve checkpoint defaults before conversion, retain explicit formats,
     and reject explicit MXFP8 that Hopper's FP32-scale kernels cannot run."""
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+    from vllm.model_executor.layers.quantization.utils.humming import (
+        humming_moe_input_schema,
+    )
     from vllm.platforms import current_platform
 
     # Patch the class, not the instance: before pytest 9.2, undoing an instance
@@ -172,7 +175,7 @@ def test_humming_activation_key_preserves_explicit_overrides(
         activation_key, activation_override_is_set=override_is_set
     )
     assert resolved_key == expected_key
-    schema = mxfp4._humming_input_schema(resolved_key)
+    schema = humming_moe_input_schema(resolved_key)
     if expected_key is None:
         assert schema is None
         return
