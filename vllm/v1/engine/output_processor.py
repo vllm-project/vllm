@@ -260,14 +260,19 @@ class RequestState:
             deque() if stream_input else None
         )
 
-    def start_streaming_update(self, update: StreamingUpdate) -> None:
+    def apply_streaming_update(self, update: StreamingUpdate) -> None:
         self.streaming_input = not update.final
         self.pending_prompt_update = update
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
         self.is_prefilling = True
 
-    def extend_streaming_prompt(self, update: StreamingUpdate) -> None:
+    def finish_streaming_update(self, *, dropped: bool = False) -> None:
+        update = self.pending_prompt_update
+        self.pending_prompt_update = None
+        if update is None or dropped:
+            return
+
         # TODO also include relevant output tokens in new prompt here
         #     (match scheduler behavior).
         if update.prompt:
@@ -389,14 +394,7 @@ class RequestState:
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         error: RequestError | None = None,
-        *,
-        streaming_update_dropped: bool = False,
     ) -> RequestOutput | PoolingRequestOutput | None:
-        if (update := self.pending_prompt_update) is not None:
-            if not streaming_update_dropped:
-                self.extend_streaming_prompt(update)
-            self.pending_prompt_update = None
-
         finished = finish_reason is not None
         final_only = self.output_kind == RequestOutputKind.FINAL_ONLY
 
@@ -504,10 +502,19 @@ class RequestState:
             prompt_logprobs = self.logprobs_processor.prompt_logprobs
             prompt_token_id_logprobs = self.logprobs_processor.prompt_token_id_logprobs
 
+        prompt = self.prompt
+        update = self.pending_prompt_update
+        if update is not None and first_output.finish_reason == "abort":
+            # An abort may be previewed before the engine settles the active chunk.
+            if update.prompt:
+                prompt = (prompt or "") + update.prompt
+            if update.prompt_token_ids is not None:
+                prompt_token_ids = [*prompt_token_ids, *update.prompt_token_ids]
+
         return RequestOutput(
             request_id=external_req_id,  # request_id is what was provided externally
             lora_request=self.lora_request,
-            prompt=self.prompt,
+            prompt=prompt,
             prompt_token_ids=prompt_token_ids,
             prompt_logprobs=prompt_logprobs,
             prompt_token_id_logprobs=prompt_token_id_logprobs,
@@ -632,9 +639,14 @@ class OutputProcessor:
         scheduler's `num_computed_tokens` is not propagated to the API
         server until prefill completes.  See `SchedulerConfig` docs.
         """
-        return sum(
-            req.prompt_len for req in self.request_states.values() if req.is_prefilling
-        )
+        total = 0
+        for req in self.request_states.values():
+            if req.is_prefilling:
+                total += req.prompt_len
+                update = req.pending_prompt_update
+                if update is not None and update.prompt_token_ids is not None:
+                    total += len(update.prompt_token_ids)
+        return total
 
     def has_unfinished_requests(self) -> bool:
         return len(self.request_states) > 0
@@ -683,20 +695,22 @@ class OutputProcessor:
             if req_state is not None:
                 self.lora_states.request_finished(request_id, req_state.lora_name)
                 request_ids_to_abort.append(request_id)
-                # Produce final abort output.
-                if req_state.queue is not None and (
-                    request_output := req_state.make_request_output(
-                        new_token_ids=[],
-                        # Set pooling_output is not None to
-                        # correctly enter the abort pooling branch
-                        pooling_output=EMPTY_CPU_TENSOR
-                        if req_state.detokenizer is None
-                        else None,
-                        finish_reason=FinishReason.ABORT,
-                        stop_reason=None,
-                        kv_transfer_params=None,
-                        ec_transfer_params=None,
-                    )
+                if req_state.queue is None:
+                    continue
+                # Include the active chunk unless its drop has already been observed.
+                if req_state.pending_prompt_update is not None:
+                    req_state.finish_streaming_update()
+                if request_output := req_state.make_request_output(
+                    new_token_ids=[],
+                    # Set pooling_output is not None to
+                    # correctly enter the abort pooling branch
+                    pooling_output=EMPTY_CPU_TENSOR
+                    if req_state.detokenizer is None
+                    else None,
+                    finish_reason=FinishReason.ABORT,
+                    stop_reason=None,
+                    kv_transfer_params=None,
+                    ec_transfer_params=None,
                 ):
                     req_state.queue.put(request_output)
             elif parent := self.parent_requests.get(request_id):
@@ -768,7 +782,7 @@ class OutputProcessor:
 
         # Start the next turn immediately if the previous turn already finished.
         if req_state.input_chunk_queue is None:
-            req_state.start_streaming_update(update)
+            req_state.apply_streaming_update(update)
             req_state.input_chunk_queue = deque()
         else:
             # Queue the streaming update otherwise.
@@ -843,6 +857,10 @@ class OutputProcessor:
                 req_state.aux_objects = engine_core_output.aux_objects
 
             if req_state.is_prefilling:
+                if req_state.pending_prompt_update is not None:
+                    req_state.finish_streaming_update(
+                        dropped=engine_core_output.streaming_update_dropped
+                    )
                 req_state.observe_prefill(engine_core_output)
                 req_state.is_prefilling = False
 
@@ -903,7 +921,6 @@ class OutputProcessor:
                 kv_transfer_params,
                 ec_transfer_params,
                 error=request_error,
-                streaming_update_dropped=engine_core_output.streaming_update_dropped,
             ):
                 if streaming_chunk_boundary:
                     request_output.finished = False
@@ -920,7 +937,7 @@ class OutputProcessor:
                 if streaming_chunk_boundary:
                     if req_state.input_chunk_queue:
                         update = req_state.input_chunk_queue.popleft()
-                        req_state.start_streaming_update(update)
+                        req_state.apply_streaming_update(update)
                     else:
                         req_state.input_chunk_queue = None
                 else:

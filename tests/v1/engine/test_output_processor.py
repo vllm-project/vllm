@@ -1823,6 +1823,98 @@ def _add_streaming_request_with_queued_chunk(
     return queue
 
 
+def test_streaming_prompt_is_set_before_custom_output_construction():
+    prompts: list[list[int]] = []
+
+    class CustomRequestState(RequestState):
+        def apply_streaming_update(self, update):
+            # Strip the chunk prefix before forwarding the update.
+            assert update.prompt_token_ids is not None
+            update.prompt_token_ids = update.prompt_token_ids[1:]
+            super().apply_streaming_update(update)
+
+        def make_request_output(
+            self,
+            new_token_ids,
+            pooling_output,
+            finish_reason,
+            stop_reason,
+            kv_transfer_params=None,
+            ec_transfer_params=None,
+            error=None,
+        ):
+            assert self.prompt_token_ids is not None
+            prompts.append(list(self.prompt_token_ids))
+            return None
+
+    processor = OutputProcessor(None, collect_stats=False)
+    request = _make_streaming_input_request("stream-req", [1])
+    processor.request_states["stream-req"] = CustomRequestState.from_new_request(
+        tokenizer=None,
+        request=request,
+        prompt=None,
+        parent_req=None,
+        request_index=0,
+        queue=None,
+        collect_stats=False,
+        stream_interval=1,
+    )
+    for chunk in ([0, 2], [0, 3]):
+        processor.add_request(_make_streaming_input_request("stream-req", chunk), None)
+
+    processor.process_outputs(
+        [
+            EngineCoreOutput("stream-req", [4], finish_reason=FinishReason.STOP),
+            EngineCoreOutput(
+                "stream-req",
+                [],
+                finish_reason=FinishReason.LENGTH,
+                streaming_update_dropped=True,
+            ),
+            EngineCoreOutput("stream-req", [5]),
+            EngineCoreOutput("stream-req", [6], finish_reason=FinishReason.STOP),
+        ]
+    )
+    processor.add_request(_make_streaming_input_request("stream-req", [0, 4]), None)
+    processor.process_outputs([EngineCoreOutput("stream-req", [7])])
+    assert prompts == [[1], [1], [1, 3], [1, 3], [1, 3, 4]]
+
+
+def test_dropped_streaming_chunk_counts_toward_prefill_but_not_prompt():
+    processor = OutputProcessor(None, collect_stats=False)
+    queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
+    processor.process_outputs(
+        [EngineCoreOutput("stream-req", [4], finish_reason=FinishReason.STOP)]
+    )
+    queue.get_nowait()
+    assert processor.get_num_queued_tokens() == 5
+
+    # Downstream processors may preview an abort before committing it.
+    preview = processor.request_states["stream-req"].make_request_output(
+        new_token_ids=[],
+        pooling_output=None,
+        finish_reason=FinishReason.ABORT,
+        stop_reason=None,
+    )
+    assert isinstance(preview, RequestOutput)
+    assert preview.prompt_token_ids == [1, 2, 3, 7, 8]
+
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                "stream-req",
+                [],
+                finish_reason=FinishReason.LENGTH,
+                streaming_update_dropped=True,
+            )
+        ]
+    )
+    output = queue.get_nowait()
+    assert isinstance(output, RequestOutput)
+    assert output.prompt_token_ids == [1, 2, 3]
+    assert processor.get_num_queued_tokens() == 0
+
+
 @pytest.mark.parametrize("abort_next_chunk", [False, True])
 def test_streaming_input_stop_is_chunk_boundary(abort_next_chunk: bool):
     """STOP keeps the session alive for the next input chunk."""
