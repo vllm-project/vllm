@@ -13,7 +13,10 @@ on every rank:
 - no allocator block appeared or disappeared, and the peak stays bounded;
 - reloaded A decodes exactly as cold A, reloaded B close to fresh B.
 
-Unless a case names B, B is A perturbed by `_perturb`.
+Unless a case names B, B is A perturbed by `_perturb`. Every case runs
+through `load_weights`, and, unless the plan refuses its configuration, again
+as a load-plan engine reloads in-process: `plan_loads` at the first update,
+then `load_planned` for every chunk; its fallbacks must match the allowlist.
 """
 
 import asyncio
@@ -22,15 +25,18 @@ import gc
 import glob
 import hashlib
 import itertools
+import json
 import os
 import shutil
 import uuid
 from collections import deque
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import pytest
+import regex as re
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -40,7 +46,9 @@ from tests.models.utils import check_logprobs_close
 from tests.utils import wait_for_gpu_memory_to_clear
 from vllm import SamplingParams
 from vllm.config import set_current_vllm_config
+from vllm.distributed.weight_transfer.base import ParamMeta
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.model_executor.model_loader.reload import load_planned, plan_loads
 from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 from vllm.model_executor.model_loader.weight_checksum import _tensors
 from vllm.model_executor.model_loader.weight_utils import (
@@ -63,10 +71,12 @@ NOT_COMPARED = (
     ".num_unpadded_tokens_tensors",
     "._ckpt_",
     "._direct_reload",
+    "name_or_path",
     "._aot_",
     ".compiled",
     ".was_aot_compile_fn_loaded_from_disk",
     "._ocp_mx_scheme",
+    ".impl._workspace_buffer",  # attention backend scratch
 )
 SCALARS = (bool, int, float, str, type(None), enum.Enum)
 # engine and model configs (below, also any PreTrainedConfig): same in both
@@ -178,11 +188,18 @@ def _active_blocks() -> set[tuple[int, int]]:
     }
 
 
-def _stream_reload(worker, folder: str) -> dict:
+def _metadata(folder: str) -> list[ParamMeta]:
+    """What a trainer declares at init: every checkpoint tensor's name, dtype
+    and shape."""
+    weights = safetensors_weights_iterator(_safetensors(folder), use_tqdm_on_load=False)
+    return [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights]
+
+
+def _stream_reload(worker, folder: str, planned: bool) -> dict:
     """Reload `folder` through the worker's weight-update session; return the
     mode seen inside it, the allocator blocks it added or freed, and whether
     its peak stayed within a chunk plus twice the largest transformed
-    parameter (embeddings aren't)."""
+    parameter (embeddings aren't). `planned`: as a load-plan engine."""
     weights = safetensors_weights_iterator(_safetensors(folder), use_tqdm_on_load=False)
     model = worker.model_runner.get_model()
     largest_param = max(
@@ -200,12 +217,18 @@ def _stream_reload(worker, folder: str) -> dict:
     worker.start_weight_update()
     mode = "direct" if direct_reload_active(model) else "layerwise"
     with set_current_vllm_config(worker.vllm_config):
+        if planned and getattr(worker, "_refit_plan", None) is None:
+            # one plan for every update, as the NCCL engine with `use_load_plan`
+            worker._refit_plan = plan_loads(model, _metadata(folder))
+        load = model.load_weights
+        if planned:
+            load = partial(load_planned, model, worker._refit_plan)
         while batch := [
             (n, t.to(worker.device)) for n, t in itertools.islice(weights, BATCH_SIZE)
         ]:
             largest_batch = max(largest_batch, sum(t.nbytes for _, t in batch))
             # one call per transfer chunk, so no call sees the whole checkpoint
-            model.load_weights(iter(batch))
+            load(batch)
             torch.accelerator.synchronize()
             del batch  # one chunk in flight
     worker.finish_weight_update()
@@ -219,6 +242,22 @@ def _stream_reload(worker, folder: str) -> dict:
         "new_blocks": sorted(after - before),
         "freed_blocks": sorted(before - after),
         "peak_bounded": peak <= largest_batch + 2 * largest_param,
+    }
+
+
+def _fallbacks(worker) -> dict[str, str]:
+    """This rank's fallback names and why (`plan_loads` logs the rest)."""
+    entries = worker._refit_plan.entries.values()
+    return {e.name: e.reason for e in entries if e.writes is None}
+
+
+def _allowlisted(per_rank: list[dict[str, str]], allowed: dict) -> set:
+    """Every rank's fallbacks as (the allowlist pattern the name fully
+    matches, else the name; reason)."""
+    return {
+        (next((p for p in allowed if re.fullmatch(p, n)), n), r)
+        for fallbacks in per_rank
+        for n, r in fallbacks.items()
     }
 
 
@@ -237,6 +276,70 @@ def _download(model: str) -> str:
     folder = download_weights_from_hf(model, None, ["*.safetensors"])
     hf_api().snapshot_download(model, allow_patterns=CONFIG_FILES)
     return folder
+
+
+_LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_EXPERT = re.compile(r"\.experts\.(\d+)\.")
+# the cut families' routed-expert counts, and their stacked experts and
+# routers
+_EXPERT_KEYS = ("num_experts", "num_local_experts")
+_STACKED = re.compile(r".*\.mlp\.(experts\.[a-z_]+|router\.\w+|gate\.\w+)")
+
+
+def _reduce_config(cfg: dict, layers: int, experts: int) -> int:
+    """Cut the decoder's config to `layers` layers and `experts` routed
+    experts in place; return the original expert count."""
+    cfg = cfg.get("text_config", cfg)
+    if "layer_types" in cfg:
+        cfg["layer_types"] = cfg["layer_types"][:layers]
+    cfg["num_hidden_layers"] = layers
+    keys = [k for k in _EXPERT_KEYS if k in cfg]
+    if len(keys) != 1:
+        raise ValueError(f"expected one routed-expert count of {_EXPERT_KEYS}")
+    num_experts, cfg[keys[0]] = cfg[keys[0]], experts
+    return num_experts
+
+
+def _reduced(model: str, case: "RefitCase", out: Path) -> str:
+    """A checkpoint of `model` cut to its first `layers` decoder layers and
+    first `experts` routed experts (`case.reduce`), with real names, dtypes,
+    quantization and values; only the shards holding kept tensors are
+    downloaded."""
+    assert case.reduce is not None
+    layers, experts = case.reduce
+    src = hf_api().snapshot_download(model, allow_patterns=CONFIG_FILES)
+    cfg = json.loads(Path(src, "config.json").read_text())
+    num_experts = _reduce_config(cfg, layers, experts)
+
+    def keep(name: str) -> bool:
+        layer = _LAYER.search(name)
+        expert = _EXPERT.search(name)
+        return not (
+            (layer and int(layer.group(1)) >= layers)
+            or (expert and int(expert.group(1)) >= experts)
+        )
+
+    weight_map = json.loads(Path(src, "model.safetensors.index.json").read_text())
+    files = sorted({f for n, f in weight_map["weight_map"].items() if keep(n)})
+    src = hf_api().snapshot_download(model, allow_patterns=[*CONFIG_FILES, *files])
+    out.mkdir(parents=True)
+    for pattern in CONFIG_FILES:
+        for f in glob.glob(os.path.join(src, pattern)):
+            if not f.endswith(".index.json"):
+                shutil.copy(f, out)
+    (out / "config.json").write_text(json.dumps(cfg, indent=2))
+    tensors = {}
+    for file in files:
+        with safe_open(os.path.join(src, file), "pt") as f:
+            for n in filter(keep, f.keys()):
+                sl = f.get_slice(n)
+                shape = sl.get_shape()
+                if _STACKED.fullmatch(n) and shape and shape[0] == num_experts:
+                    tensors[n] = sl[:experts].contiguous()
+                else:
+                    tensors[n] = f.get_tensor(n)
+    save_file(tensors, out / "model.safetensors", metadata={"format": "pt"})
+    return str(out)
 
 
 def _counts(t: torch.Tensor) -> bool:
@@ -389,6 +492,11 @@ class RefitCase:
     # level-2 sleep before each reload, waking weights before and the KV
     # cache after it, as RL colocated with training does
     sleep: bool = False
+    # A cut to (decoder layers, routed experts) at test time, see `_reduced`
+    reduce: tuple[int, int] | None = None
+    # the planned run's fallbacks, name regex: reason
+    fallbacks: dict[str, str] = field(default_factory=dict)
+    unplannable: str = ""  # why `check_plannable` refuses it; skips the planned run
 
     @property
     def tp(self) -> int:
@@ -403,9 +511,14 @@ class RefitCase:
         return self.tp * self.dp
 
     @property
+    def checkpoint_key(self) -> tuple:
+        return (self.model, self.model_b, self.reduce)
+
+    @property
     def reference_key(self) -> tuple:
-        """Cases that differ only in sleep share a fresh-B reference."""
-        return (self.model, self.model_b, repr(self.parallel), repr(self.engine))
+        """Cases that differ only in sleep or delivery path share a fresh-B
+        reference."""
+        return (*self.checkpoint_key, repr(self.parallel), repr(self.engine))
 
     @property
     def id(self) -> str:
@@ -432,6 +545,13 @@ GPT_OSS = "openai/gpt-oss-20b"
 # pinned: the only TRT-LLM MXFP4 reload coverage, not left to the oracle
 TRTLLM_MOE = dict(kernel_config={**KERNEL_CONFIG, "moe_backend": "flashinfer_trtllm"})
 
+QWEN3_MOE = "Qwen/Qwen3-30B-A3B"
+CUT_TIMEOUT = pytest.mark.timeout(1800)  # the cut downloads before engines start
+CUT_QWEN3_MOE = dict(reduce=(2, 16), marks=(CUT_TIMEOUT,))  # top-8
+# cut to sliding and full attention, on the TRT-LLM MXFP4 MoE
+GPT_OSS_CUT = dict(reduce=(2, 8), engine=TRTLLM_MOE)
+NO_MM = {"limit_mm_per_prompt": {"image": 0, "video": 0}}
+
 REFIT_CASES = [
     # one GPU
     RefitCase("qwen3", "bf16", "Qwen/Qwen3-0.6B", marks=NIGHTLY),
@@ -442,17 +562,43 @@ REFIT_CASES = [
     RefitCase("deepseek-v3", "bf16", DEEPSEEK_V3, marks=NIGHTLY),
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8),
     RefitCase("deepseek-v3", "nvfp4a16", f"{DEEPSEEK_V3}-NVFP4A16", marks=NIGHTLY),
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE),  # padded MoE
-    # level 2 must keep the state post-load processing reruns from (e.g. the
-    # TRT-LLM MXFP4 permute indices)
-    RefitCase("gpt-oss", "mxfp4", GPT_OSS, engine=TRTLLM_MOE, sleep=True),
-    RefitCase("nemotron-h", "bf16", "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"),
-    # two GPUs
-    *(
-        RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, parallel)
-        for parallel in (TP2, TP2_EP, TP2_EP_EPLB, DP2_EP)
+    RefitCase(
+        "nemotron-h",
+        "bf16",
+        "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+        # the Mamba loader stores -exp(A_log) in place
+        fallbacks={r".*\.mixer\.A_log": "its loader reads the destination (aten.exp)"},
     ),
-    RefitCase("qwen3-moe", "fp8-block", "Qwen/Qwen3-30B-A3B-FP8", TP2_EP),
+    RefitCase("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", **CUT_QWEN3_MOE),
+    RefitCase(
+        "qwen3-moe",
+        "bf16",
+        QWEN3_MOE,
+        **dict(CUT_QWEN3_MOE, marks=(*NIGHTLY, CUT_TIMEOUT)),
+    ),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, **GPT_OSS_CUT),  # padded MoE
+    # level 2 must keep the state post-load processing reruns from (e.g. the
+    # TRT-LLM MXFP4 permute indices) and the plan's destination views
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, sleep=True, **GPT_OSS_CUT),
+    # Gated DeltaNet and full attention, FP8
+    RefitCase(
+        "qwen3.5-moe",
+        "fp8",
+        "Qwen/Qwen3.5-35B-A3B-FP8",
+        engine=NO_MM,
+        # the cut downloads 24 GB before the engines start
+        marks=(*NIGHTLY, CUT_TIMEOUT),
+        reduce=(4, 32),
+        # the GDN conv1d loader's `view` is not traced as one
+        fallbacks={r".*\.linear_attn\.conv1d\.weight": "applies view.default to it"},
+    ),
+    # two GPUs
+    RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2),
+    RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2_EP),
+    RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, DP2_EP),
+    RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2_EP_EPLB, unplannable="EPLB"),
+    RefitCase("qwen3-moe", "fp8-block", f"{QWEN3_MOE}-FP8", TP2_EP, **CUT_QWEN3_MOE),
+    RefitCase("gpt-oss", "mxfp4", GPT_OSS, TP2_EP, **GPT_OSS_CUT),
 ]
 
 
@@ -460,12 +606,15 @@ REFIT_CASES = [
 def checkpoints(tmp_path_factory):
     """A's and B's local folders for a case, and the checkpoint tensors equal
     in both; derived B is written once per model."""
-    cache: dict[tuple[str, str | None], tuple[str, str, list[str]]] = {}
+    cache: dict[tuple, tuple[str, str, list[str]]] = {}
 
     def get(case: RefitCase) -> tuple[str, str, list[str]]:
-        key = (case.model, case.model_b)
+        key = case.checkpoint_key
         if key not in cache:
-            a = _download(case.model)
+            if case.reduce is None:
+                a = _download(case.model)
+            else:
+                a = _reduced(case.model, case, tmp_path_factory.mktemp("reduced") / "a")
             if case.model_b is None:
                 b = str(tmp_path_factory.mktemp("derived") / "b")
                 unchanged = _derive_b(a, Path(b))
@@ -484,23 +633,34 @@ def references() -> dict:
     return {}
 
 
-def _gpu_marks(num_gpus: int) -> list:
-    return [pytest.mark.distributed(num_gpus=num_gpus)] if num_gpus > 1 else []
+def _marks(case: RefitCase, planned: bool) -> list:
+    marks = list(case.marks)
+    if case.num_gpus > 1:
+        marks.append(pytest.mark.distributed(num_gpus=case.num_gpus))
+    if planned and case.unplannable:
+        marks.append(pytest.mark.skip(reason=f"the plan refuses {case.unplannable}"))
+    return marks
 
 
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="CUDA graphs and device tensors"
 )
 @pytest.mark.parametrize(
-    "case",
+    "case,planned",
     [
-        pytest.param(c, id=c.id, marks=[*c.marks, *_gpu_marks(c.num_gpus)])
+        pytest.param(
+            c,
+            planned,
+            id=f"{c.id}-planned" if planned else c.id,
+            marks=_marks(c, planned),
+        )
         for c in REFIT_CASES
+        for planned in (False, True)
     ],
 )
 @pytest.mark.asyncio
 async def test_refit_equals_fresh(
-    case: RefitCase, checkpoints, references, monkeypatch
+    case: RefitCase, planned: bool, checkpoints, references, monkeypatch
 ):
     if current_platform.device_count() < case.num_gpus:
         message = f"needs {case.num_gpus} GPUs"
@@ -536,7 +696,9 @@ async def test_refit_equals_fresh(
                 await asyncio.wait_for(engine.sleep(level=2), TIMEOUT_S)
                 result[f"reload_{name}_slept"] = await engine.is_sleeping()
                 await asyncio.wait_for(engine.wake_up(tags=["weights"]), TIMEOUT_S)
-            result[f"reload_{name}"] = await _rpc(engine, _stream_reload, folder)
+            result[f"reload_{name}"] = await _rpc(
+                engine, _stream_reload, folder, planned
+            )
             if case.sleep:
                 result[f"reload_{name}_woke"] = await asyncio.wait_for(
                     engine.wake_up(tags=["kv_cache"]), TIMEOUT_S
@@ -546,6 +708,9 @@ async def test_refit_equals_fresh(
             differs[name] = list(map(_diff, expected, digests))
             result[f"reload_{name}_moved"] = list(map(_diff, ptrs, moved))
 
+        if planned:
+            per_rank = await _rpc(engine, _fallbacks)
+            result["fallbacks"] = _allowlisted(per_rank, case.fallbacks)
     for name, per_rank in differs.items():
         result[f"reload_{name}_differs"] = per_rank
     # one assert, so a failure reports everything
@@ -561,6 +726,7 @@ async def test_refit_equals_fresh(
             for key, value in (("", reload), ("_differs", {}), ("_moved", {}))
         },
         **{f"reload_{name}{key}": v for name in ("b", "a") for key, v in sleep.items()},
+        **({"fallbacks": set(case.fallbacks.items())} if planned else {}),
     }
     # same engine, same graphs: reloading A must reproduce its cold outputs
     assert tokens["a"] == cold_a_tokens
