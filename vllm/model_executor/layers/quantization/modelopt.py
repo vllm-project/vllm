@@ -3336,7 +3336,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.fmt = format_scheme or FormatScheme()
         self.wkey = SCHEME_FOR[spec.weight]
         self.akey = None if spec.activation is None else SCHEME_FOR[spec.activation]
-        # Only the fp8/mxfp8 kernels read input_dtype; nvfp4 ignores it. During
+        # The fp8/mxfp8 kernels and NVFP4 W4A16 read input_dtype. During
         # real serving model_config is always set; fall back defensively when
         # there is no config context (bare unit-test dispatch).
         model_config = getattr(get_current_vllm_config_or_none(), "model_config", None)

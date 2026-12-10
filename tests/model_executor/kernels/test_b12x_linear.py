@@ -980,14 +980,14 @@ def test_modelopt_nvfp4_passes_shape_and_activation_dtype(monkeypatch) -> None:
     so a forced BF16-only backend is rejected at selection for FP16 models."""
     from vllm.model_executor.layers.quantization import modelopt
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kNvfp4Dynamic,
+        kNvfp4Static,
     )
 
     seen: dict = {}
     monkeypatch.setattr(
         modelopt, "init_nvfp4_linear_kernel", lambda **kwargs: seen.update(kwargs)
     )
-    spec = types.SimpleNamespace(weight=kNvfp4Dynamic, activation=None)
+    spec = types.SimpleNamespace(weight=kNvfp4Static, activation=None)
     layer = types.SimpleNamespace(
         input_size_per_partition=4304, output_size_per_partition=1152
     )
