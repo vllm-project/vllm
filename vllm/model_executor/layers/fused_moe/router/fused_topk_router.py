@@ -16,6 +16,8 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 
+_Q38_TOPK = __import__("os").environ.get("Q38_TOPK", "0") == "1"
+
 
 def vllm_topk_softmax(
     topk_weights: torch.Tensor,
@@ -24,6 +26,25 @@ def vllm_topk_softmax(
     gating_output: torch.Tensor,
     renormalize: bool = False,
 ) -> tuple[torch.Tensor, ...]:
+    E = gating_output.shape[-1]
+    if (
+        _Q38_TOPK
+        and gating_output.dim() == 2
+        and gating_output.shape[0] <= 64
+        and gating_output.stride(1) == 1
+        and E & (E - 1) == 0
+    ):
+        from vllm.q38_topk_softmax import topk_softmax as _q38_topk_softmax
+
+        _q38_topk_softmax(
+            topk_weights,
+            topk_indices,
+            token_expert_indices,
+            gating_output,
+            renormalize,
+            get_moe_padding_mask(topk_indices.shape[0]),
+        )
+        return topk_weights, topk_indices
     ops.topk_softmax(
         topk_weights,
         topk_indices,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sample calibration prompts from public dataset revisions."""
+"""Reconstruct the original 440 calibration prompts from their published revisions."""
 
 import argparse
 import hashlib
@@ -38,53 +38,67 @@ SOURCES = {
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dataset", choices=SOURCES, default="gsm8k_train")
-    p.add_argument("--count", type=int, default=128)
-    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--raw-dir", type=Path, help="Use an existing local source mirror")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
-    repo, revision, directory, filename = SOURCES[args.dataset]
-    if args.raw_dir:
-        path = args.raw_dir / directory / filename
-    else:
-        from huggingface_hub import hf_hub_download
+    import pyarrow.parquet as pq
 
-        path = Path(
-            hf_hub_download(repo, filename, revision=revision, repo_type="dataset")
-        )
-    if path.suffix == ".parquet":
-        import pyarrow.parquet as pq
+    paths = {}
+    for name, (repo, revision, directory, filename) in SOURCES.items():
+        if args.raw_dir:
+            paths[name] = args.raw_dir / directory / filename
+        else:
+            from huggingface_hub import hf_hub_download
 
-        columns = (
-            ["question"] if args.dataset == "gsm8k_train" else ["instruction", "input"]
-        )
-        rows = pq.read_table(path, columns=columns).to_pylist()
-    else:
-        rows = json.loads(path.read_text())
-
-    if not 1 <= args.count <= len(rows):
-        p.error(f"--count must be between 1 and {len(rows)}")
-    selected = random.Random(args.seed).sample(rows, args.count)
+            paths[name] = Path(
+                hf_hub_download(
+                    repo_id=repo,
+                    revision=revision,
+                    filename=filename,
+                    repo_type="dataset",
+                )
+            )
+    rng = random.Random(7)
+    items = []
+    for name, count in (
+        ("alpaca", 160),
+        ("codealpaca", 120),
+        ("alpaca_zh", 80),
+        ("gsm8k_train", 80),
+    ):
+        path = paths[name]
+        if name == "gsm8k_train":
+            questions = pq.read_table(path, columns=["question"])[
+                "question"
+            ].to_pylist()
+            instruction = (
+                "\nPlease reason step by step, and put your final answer "
+                "within \\boxed{}."
+            )
+            prompts = [q + instruction for q in questions]
+        else:
+            corpus = (
+                pq.read_table(path, columns=["instruction", "input"]).to_pylist()
+                if name == "alpaca"
+                else json.loads(path.read_text())
+            )
+            prompts = [
+                r["instruction"] + ("\n\n" + r["input"] if r.get("input") else "")
+                for r in corpus
+            ]
+        items.extend((name, prompt) for prompt in rng.sample(prompts, count))
+    rng.shuffle(items)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as f:
-        for i, row in enumerate(selected):
-            if args.dataset == "gsm8k_train":
-                prompt = row["question"]
-            else:
-                prompt = row["instruction"]
-                if row.get("input"):
-                    prompt += "\n\n" + row["input"]
+        for i, (category, prompt) in enumerate(items):
             f.write(
                 json.dumps(
-                    {"id": i, "source": repo, "prompt": prompt},
+                    {"id": i, "category": category, "prompt": prompt},
                     ensure_ascii=False,
                 )
                 + "\n"
             )
-    print(
-        len(selected), hashlib.sha256(args.output.read_bytes()).hexdigest(), args.output
-    )
+    print(len(items), hashlib.sha256(args.output.read_bytes()).hexdigest(), args.output)
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ from vllm.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
-# The fused kernel stops winning past M ~ 64 on Qwen3.8-Next-Flash.
-MAX_FUSED_M = 48
+# Allow larger verification batches to use the highest split-K configuration.
+MAX_FUSED_M = int(__import__("os").environ.get("Q38_HC_DOWN_MAXM", "48"))
 
 # Split-K configs tuned on SM100f for Qwen3.8-Flash-Next (K=10240, N=324).
 _SM100F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {

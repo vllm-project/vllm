@@ -67,6 +67,11 @@ from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
     is_hip_gdn_available,
     is_hip_gdn_supported,
 )
+from vllm.model_executor.layers.mamba.ops.q38_conv_tree import (
+    causal_conv1d_update_tree,
+    tree_conv_parents,
+    tree_dynamic_topology,
+)
 from vllm.model_executor.layers.mamba.ops.replayssm_config import GDN_MAX_BUFFER_LEN
 from vllm.model_executor.layers.mamba.ops.scatter_states import (
     scatter_states,
@@ -109,6 +114,12 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionMetadata,
+)
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.gpu.spec_decode.tree import (
+    batch_topology,
+    tree_from_config,
+    verify_tree,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -274,6 +285,93 @@ FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # AITER's fused_gdn_decode_qkvz rejects FP16 state.
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
+_Q38_FUSED_GDN_MTP_TOKENS = (
+    64 if os.environ.get("Q38_GDN_MTP") == "q38" else MAX_FUSED_GDN_MTP_TOKENS
+)
+
+
+_Q38_WARM = __import__("os").environ.get("Q38_L2WARM", "0") == "1"
+_Q38_WARM_MAXM = int(__import__("os").environ.get("Q38_L2WARM_MAXM", "16"))
+
+
+_Q38_BA_MERGE = __import__("os").environ.get("Q38_BA_MERGE", "0") == "1"
+_Q38_ZSPLIT = __import__("os").environ.get("Q38_INPROJ_ZSPLIT", "0") == "1"
+
+
+def _q38_zsplit_rows(mod):
+    """Rows of the output gate z ([q, k, v, z] layout) to compute on a side
+    stream, 0 = no split.
+    """
+    if (
+        not _Q38_ZSPLIT
+        or mod.gqa_interleaved_layout
+        or not mod.enable_fused_gdn_spec_decode
+    ):
+        return 0
+    if __import__("os").environ.get("Q38_GDN_MTP", "") != "q38":
+        return 0
+    return mod.value_dim // mod.tp_size
+
+
+def _q38_zjoin(z=None):
+    """Join the side-stream z GEMV of `z` (or of every split so far) before
+    a non-waiting consumer.
+    """
+    if _Q38_ZSPLIT:
+        from vllm.q38_mxfp8_gemv import zsplit_join
+
+        zsplit_join(z)
+
+
+def _q38_inproj_ba(mod, x, zero=None):
+    """Fuse the MXFP8 and BF16 input projections when supported.
+    """
+    qkvz, ba = mod.in_proj_qkvz, mod.in_proj_ba
+    if (
+        x.dim() != 2 or x.shape[0] > 64 or not hasattr(qkvz, "q38_ws")
+    ):  # plans decide (M <= 64)
+        return None
+    wb = getattr(ba, "weight", None)
+    if (
+        wb is None
+        or wb.dim() != 2
+        or wb.dtype != x.dtype
+        or getattr(ba, "bias", None) is not None
+    ):
+        return None
+    if qkvz.weight.dtype != torch.float8_e4m3fn or wb.shape[1] != qkvz.weight.shape[1]:
+        return None
+    from vllm.q38_mxfp8_gemv import mxfp8_gemv_plus, plan_for
+
+    n, k = qkvz.weight.shape
+    cfg = plan_for(n, k).get(x.shape[0])
+    if cfg is None or cfg.get("split_k", 1) != 1:
+        return None
+    return mxfp8_gemv_plus(
+        x, qkvz.weight, qkvz.q38_ws, wb, zero=zero, zsplit=_q38_zsplit_rows(mod), **cfg
+    )
+
+
+_Q38_GLUE = __import__("os").environ.get("Q38_GLUE", "0") == "1"
+
+
+def _q38_zero_target(mod, x):
+    """The fused spec-decode core output buffer, zero-filled by the in_proj
+    launch (no memset kernel).
+    """
+    if not (
+        mod.enable_fused_gdn_spec_decode
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and mod.norm.weight.dtype in (torch.bfloat16, torch.float32)
+    ):
+        return None
+    return torch.empty(
+        (x.shape[0], mod.num_v_heads // mod.tp_size, mod.head_v_dim),
+        dtype=x.dtype,
+        device=x.device,
+    )
+
 
 def supports_fused_mtp_decode() -> bool:
     """ROCm runs the Triton port; elsewhere the CUDA op must be built."""
@@ -285,7 +383,20 @@ def supports_fused_mtp_decode() -> bool:
 def fused_mtp_decode_impl() -> Callable[..., torch.Tensor]:
     if current_platform.is_rocm():
         return fused_gdn_decode_post_conv_mtp_triton
+    _sel = __import__("os").environ.get("Q38_GDN_MTP", "")
+    if _sel == "q38":
+        from vllm.q38_gdn_mtp import gdn_mtp_decode
+
+        return gdn_mtp_decode
+    if _sel == "triton":
+        return fused_gdn_decode_post_conv_mtp_triton
     return ops.fused_gdn_decode_post_conv_mtp
+
+
+# In a tree verify the GDN core records (u, k, decay) per node instead
+# of storing every node's state; the model runner folds the accepted path after sampling
+# (q38_gdn_mtp.gdn_tree_commit)
+_Q38_TREE_GDN_RECORD = os.environ.get("Q38_TREE_GDN_RECORD", "0") == "1"
 
 
 def xpu_gdn_kernel_available() -> bool:
@@ -557,7 +668,13 @@ def fi_chunk_gated_delta_rule(
     use_cp: Literal["auto"] | bool = "auto",
     output: torch.Tensor | None = None,
     checkpoint_state_indices: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    output_state_indices: torch.Tensor | None = None,
 ):
+    """With `state_indices`, `initial_state` is the state pool: sequence `i`
+    reads row `state_indices[i]` and writes its final state in place, to row
+    `output_state_indices[i]` when given (then a read row of -1 is the zero
+    state)."""
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
     )
@@ -573,7 +690,10 @@ def fi_chunk_gated_delta_rule(
 
     g = g.squeeze(0).contiguous()
     beta = beta.squeeze(0).contiguous()
-    fi_state = initial_state.to(torch.float32)
+    if state_indices is None:
+        fi_state, output_state = initial_state.to(torch.float32), None
+    else:
+        fi_state = output_state = initial_state
     # Like FlashInfer's own API, g is the already-exponentiated gate;
     # fused_post_conv_prep emits it directly (output_g_exp=True).
     fi_g = g.to(torch.float32)
@@ -589,11 +709,14 @@ def fi_chunk_gated_delta_rule(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         output=output,
+        output_state=output_state,
         state_checkpoints=state_checkpoints,
         checkpoint_cu_starts=checkpoint_cu_starts,
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         use_cp=use_cp,
+        state_indices=state_indices,
         backend="flashinfer",
+        output_state_indices=output_state_indices,
         checkpoint_state_indices=checkpoint_state_indices,
     )
     # FlashInfer returns (output, state) when output_final_state=True,
@@ -876,6 +999,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         a_log_dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
+        self._tree_configured = tree_from_config(vllm_config) is not None
 
         self.beta_scale = (
             2.0 if getattr(config, "linear_allow_neg_eigval", False) else 1.0
@@ -1180,6 +1304,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         # Offsets on the grid emit at most one state per grid step of a batch.
         # Read lazily: the block size is final only after the model is built.
+        # FlashInfer stores them in the dtype of the cache it updates.
         return (
             (
                 cdiv(
@@ -1188,7 +1313,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ),
                 *state_shape,
             ),
-            torch.float32,
+            self.get_state_dtype()[1],
         )
 
     def _fused_gdn_decode_unsupported_reason(
@@ -1611,25 +1736,50 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 1: Input Projection
         # ============================================================
-        qkvz_in = hidden_states if qkvz_input is None else qkvz_input
-        if self._ba_stream is None:
-            mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
-            ba, _ = self.in_proj_ba(hidden_states)
+        # A prequantized activation must be consumed by its owning quant method.
+        _q38_zero = None
+        _q38_pair = None
+        if _Q38_BA_MERGE and qkvz_input is None:
+            if _Q38_GLUE:
+                _q38_zero = _q38_zero_target(self, hidden_states)
+            _q38_pair = _q38_inproj_ba(self, hidden_states, _q38_zero)
+        if _q38_pair is not None:
+            mixed_qkvz, ba = _q38_pair
         else:
-            # Hide the tiny ba GEMM on the aux stream. Only under CUDA graph
-            # capture: eagerly the stream switch costs more host time than it
-            # saves. ba is enqueued first (aux-first order); qkvz-first
-            # regressed block-FP8 qkvz from ~100 tokens.
-            start, done = self._ba_events
-            mixed_qkvz, (ba,) = execute_in_parallel(
-                lambda: self.in_proj_qkvz(qkvz_in)[0],
-                [lambda: self.in_proj_ba(hidden_states)[0]],
-                start,
-                [done],
-                [self._ba_stream],
-                enable=num_tokens <= _BA_PROJ_OVERLAP_MAX_TOKENS
-                and torch.cuda.is_current_stream_capturing(),
-            )
+            _q38_zero = None
+            qkvz_in = hidden_states if qkvz_input is None else qkvz_input
+            if self._ba_stream is None:
+                mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
+                ba, _ = self.in_proj_ba(hidden_states)
+            else:
+                # Hide the tiny ba GEMM on the aux stream. Only under CUDA graph
+                # capture: eagerly the stream switch costs more host time than it
+                # saves. ba is enqueued first (aux-first order); qkvz-first
+                # regressed block-FP8 qkvz from ~100 tokens.
+                start, done = self._ba_events
+                mixed_qkvz, (ba,) = execute_in_parallel(
+                    lambda: self.in_proj_qkvz(qkvz_in)[0],
+                    [lambda: self.in_proj_ba(hidden_states)[0]],
+                    start,
+                    [done],
+                    [self._ba_stream],
+                    enable=num_tokens <= _BA_PROJ_OVERLAP_MAX_TOKENS
+                    and torch.cuda.is_current_stream_capturing(),
+                )
+        if (
+            _Q38_WARM
+            and hidden_states.shape[0] <= _Q38_WARM_MAXM
+            and getattr(self, "_q38_plan", None) is not None
+        ):
+            from vllm.q38_l2warm import fork_warm
+
+            self._q38_side = fork_warm(self._q38_plan)
+            if getattr(
+                self, "_q38_e1", None
+            ):  # extra warms at the warm-up fork point
+                from vllm.q38_l2warm import fork_extra
+
+                self._q38_e1_sides = fork_extra(self._q38_e1)
 
         use_fused_gdn_spec_decode = (
             self.enable_fused_gdn_spec_decode
@@ -1637,11 +1787,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
         if use_fused_gdn_spec_decode:
-            # Uninitialized like the non-fused path below.
-            core_attn_out = torch.empty(
-                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
+            core_attn_out = (
+                _q38_zero
+                if _q38_zero is not None
+                else torch.empty(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
             )
             torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
                 mixed_qkvz,
@@ -1650,8 +1803,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 layer_name=_encode_layer_name(self.prefix),
             )
             output, _ = self.out_proj(core_attn_out.flatten(-2))
+            _q38_zjoin()
             return output
 
+        _q38_zjoin()
         if self.gqa_interleaved_layout:
             # Qwen3-Next: unpack the interleaved GQA layout
             query, key, value, z, b, a = self.fix_query_key_value_ordering(
@@ -1992,7 +2147,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         FlashInfer builds separate kernels for its context-parallel route (few
         sequences) and its regular route, each with and without checkpoint
         output. A single sequence under `use_cp="auto"` takes the CP route
-        wherever the heuristic can pick it; `use_cp=False` forces the other.
+        wherever the heuristic can pick it; `use_cp=False` forces the other,
+        which serving runs with and without separate write rows (see
+        _forward_flashinfer_prefill).
         """
         # g arrives in log space (from _warmup_prefill_kernels); FlashInfer
         # takes exp(g).
@@ -2008,9 +2165,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_configs += [(buffer, None), (buffer, slots)]
         cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int32)
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
-        for use_cp, (state_checkpoints, slots) in itertools.product(
-            ("auto", False), checkpoint_configs
+        # A one-slot pool, indexed like serving's int32 block-table slots.
+        state_indices = torch.zeros(1, device=q.device, dtype=torch.int32)
+        for use_cp, write_indices, (state_checkpoints, slots) in itertools.product(
+            ("auto", False), (None, state_indices), checkpoint_configs
         ):
+            # Write rows rule out CP, and checkpoint slots come with them.
+            if (use_cp and write_indices is not None) or (
+                write_indices is None and slots is not None
+            ):
+                continue
             has_checkpoint = state_checkpoints is not None
             fi_chunk_gated_delta_rule(
                 q=q,
@@ -2027,6 +2191,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_cu_starts=checkpoint_cu_starts if has_checkpoint else None,
                 checkpoint_every_n_tokens=q.shape[1] if has_checkpoint else 0,
                 checkpoint_state_indices=slots,
+                state_indices=state_indices,
+                output_state_indices=write_indices,
             )
 
     def _warm_flydsl_prefill(
@@ -2311,20 +2477,47 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if spec_sequence_masks is not None:
             # spec_state_indices_tensor is always set when spec_sequence_masks is set
             assert spec_state_indices_tensor is not None
-            mixed_qkv_spec = causal_conv1d_update(
-                mixed_qkv_spec,
-                conv_state,
-                conv_weights,
-                self.conv1d.bias,
-                self.activation,
-                conv_state_indices=spec_state_indices_tensor[:, 0][  # type: ignore[index]
-                    : attn_metadata.num_spec_decodes  # type: ignore[attr-defined]
-                ],
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
-                validate_data=False,
+            tree_configured = getattr(self, "_tree_configured", False)
+            if tree_configured and verify_tree() is not None:
+                # Only the fused spec-decode path runs draft trees (the engine
+                # keeps tree-verify batches pure)
+                raise NotImplementedError(
+                    "Tree verification requires the fused GDN path, a uniform batch "
+                    "and Q38_GDN_MTP=q38."
+                )
+            conv_parents = tree_conv_parents(
+                spec_state_indices_tensor.size(-1), tree_configured, None
             )
+            if conv_parents is not None:
+                # A tree is configured -> per-node conv column layout
+                mixed_qkv_spec = causal_conv1d_update_tree(
+                    mixed_qkv_spec,
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    state_indices=spec_state_indices_tensor[
+                        : attn_metadata.num_spec_decodes
+                    ],
+                    num_accepted_tokens=num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc,
+                    parents=conv_parents,
+                )
+            else:
+                mixed_qkv_spec = causal_conv1d_update(
+                    mixed_qkv_spec,
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=spec_state_indices_tensor[:, 0][  # type: ignore[index]
+                        : attn_metadata.num_spec_decodes  # type: ignore[attr-defined]
+                    ],
+                    num_accepted_tokens=num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc,
+                    max_query_len=spec_state_indices_tensor.size(-1),
+                    validate_data=False,
+                )
 
         # 1.2: Process the remaining part
         conv_input_non_spec = mixed_qkv_non_spec
@@ -2620,19 +2813,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 prefill_out = None
                 if spec_sequence_masks is None:
                     prefill_out = core_attn_out[num_decode_tokens:num_actual_tokens]
-                core_attn_out_non_spec, last_recurrent_state = (
-                    self._forward_flashinfer_prefill(
-                        query_non_spec,
-                        key_non_spec,
-                        value_non_spec,
-                        g_non_spec,
-                        beta_non_spec,
-                        attn_metadata,
-                        ssm_state=ssm_state,
-                        conv_state=conv_state,
-                        conv_input=conv_input_non_spec,
-                        output=prefill_out,
-                    )
+                core_attn_out_non_spec = self._forward_flashinfer_prefill(
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                    attn_metadata,
+                    ssm_state=ssm_state,
+                    conv_state=conv_state,
+                    conv_input=conv_input_non_spec,
+                    output=prefill_out,
                 )
                 prefill_in_place = prefill_out is not None
             elif fused_prefill is not None and attn_metadata.checkpoint is not None:
@@ -2713,8 +2904,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
                 )
                 prefill_in_place = prefill_out is not None
-            # Init cache
-            scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
+            # Init cache (FlashInfer updates it in place)
+            if self.gdn_prefill_backend != "flashinfer":
+                scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
             if self.use_replayssm and self._plans_replayssm_decode:
                 # Cached decode appends to the ring that prefill leaves empty.
                 self._replayssm_ring_start.index_fill_(
@@ -2792,63 +2984,68 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_state: torch.Tensor,
         conv_input: torch.Tensor | None,
         output: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """FlashInfer chunked prefill of the batch's prefill rows.
+    ) -> torch.Tensor:
+        """FlashInfer chunked prefill of the batch's prefill rows, which reads
+        and writes their recurrent states in place in `ssm_state`.
 
         Writes the output into `output` when given and exports the
-        batch's internal prefill checkpoints. Returns the output and the
-        rows' final states.
+        batch's internal prefill checkpoints. Returns the output.
         """
         has_initial_state = attn_metadata.prefill_has_initial_state
-        state_indices = attn_metadata.prefill_state_indices
         assert has_initial_state is not None
-        assert state_indices is not None
-        initial_state = gather_initial_states(
-            ssm_state, state_indices, has_initial_state
-        )
-        # The total bounds every sequence's length, and it is known on the host.
-        use_cp: Literal["auto"] | bool = (
-            "auto"
-            if attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
-            else False
-        )
+        assert attn_metadata.prefill_state_indices is not None
+        # FlashInfer takes contiguous slots, not a block-table column.
+        state_indices = attn_metadata.prefill_state_indices.contiguous()
         plan = attn_metadata.flashinfer_checkpoint_plan
-        if plan is None:
-            return fi_chunk_gated_delta_rule(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                initial_state=initial_state,
-                output_final_state=True,
-                cu_seqlens=attn_metadata.prefill_query_start_loc,
-                use_qk_l2norm_in_kernel=False,
-                use_cp=use_cp,
-                output=output,
-            )
-
-        (state_checkpoints,) = current_workspace_manager().get_simultaneous(
-            self._checkpoint_buffer_spec
+        # The CP route takes no separate write rows, and it pays off only for
+        # a few long sequences: FlashInfer takes it with fewer (sequence, head)
+        # tiles than SMs on every GPU, and never with checkpoint slots.
+        use_cp = (
+            attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            and attn_metadata.num_prefills * v.shape[-2]
+            < current_platform.num_compute_units(v.device.index)
+            and (plan is None or plan.slots is None)
         )
-        state_checkpoints = state_checkpoints[: plan.num_checkpoints]
-        core_out, final_state = fi_chunk_gated_delta_rule(
+        if use_cp:
+            # A fresh sequence reads its own slot: zero it first (the others
+            # zero the unused null slot).
+            ssm_state.index_fill_(
+                0,
+                torch.where(has_initial_state, NULL_BLOCK_ID, state_indices).long(),
+                0,
+            )
+            read_indices, write_indices = state_indices, None
+        else:
+            # A fresh sequence reads row -1, the zero state.
+            read_indices = torch.where(has_initial_state, state_indices, -1)
+            write_indices = state_indices
+        state_checkpoints = None
+        if plan is not None:
+            (state_checkpoints,) = current_workspace_manager().get_simultaneous(
+                self._checkpoint_buffer_spec
+            )
+            state_checkpoints = state_checkpoints[: plan.num_checkpoints]
+        core_out, _ = fi_chunk_gated_delta_rule(
             q=q,
             k=k,
             v=v,
             g=g,
             beta=beta,
-            initial_state=initial_state,
+            initial_state=ssm_state,
             output_final_state=True,
             cu_seqlens=attn_metadata.prefill_query_start_loc,
             use_qk_l2norm_in_kernel=False,
-            use_cp=use_cp,
+            use_cp="auto" if use_cp else False,
             output=output,
             state_checkpoints=state_checkpoints,
-            checkpoint_cu_starts=plan.cu_starts,
-            checkpoint_every_n_tokens=plan.every_n_tokens,
-            checkpoint_state_indices=plan.slots,
+            checkpoint_cu_starts=None if plan is None else plan.cu_starts,
+            checkpoint_every_n_tokens=0 if plan is None else plan.every_n_tokens,
+            checkpoint_state_indices=None if plan is None else plan.slots,
+            state_indices=read_indices,
+            output_state_indices=write_indices,
         )
+        if plan is None:
+            return core_out
         assert attn_metadata.checkpoint is not None
         assert attn_metadata.non_spec_query_start_loc is not None
         assert conv_input is not None
@@ -2861,7 +3058,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             cu_seqlens=attn_metadata.non_spec_query_start_loc,
             recurrent_rows=plan.rows,
         )
-        return core_out, final_state
+        return core_out
 
     def _forward_fused_prefill_with_checkpoints(
         self,
@@ -3222,19 +3419,72 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
-        mixed_qkv = causal_conv1d_update(
-            mixed_qkv[:num_actual_tokens],
-            conv_state,
-            conv_weights,
-            self.conv1d.bias,
-            self.activation,
-            conv_state_indices=state_indices[:num_requests, 0],
-            num_accepted_tokens=num_accepted_tokens[:num_requests],
-            query_start_loc=cu_seqlens[: num_requests + 1],
-            max_query_len=state_indices.size(1),
-            validate_data=False,
-            enable_pdl=True,
-        )
+        tree_configured = getattr(self, "_tree_configured", False)
+        tree = verify_tree() if tree_configured else None
+        q38_topo = tree_dynamic_topology(state_indices.size(1), tree, batch_topology())
+        if q38_topo is not None:
+            # Dynamic tree verify: every request's own topology, read at run
+            # time from the batch topology (row = the request's position in the batch =
+            # its index here: this path runs only batches whose requests are all spec
+            # decodes); same per-node column layout as a static tree
+            conv_parents = None
+            # The topology rows also let the chunk-form GDN kernel run dynamic
+            # trees (DDTree)
+            gdn_tree_kw = dict(
+                tree_parent=q38_topo.parent,
+                tree_anc=q38_topo.anc,
+                tree_depth=q38_topo.depth,
+            )
+        else:
+            conv_parents = tree_conv_parents(
+                state_indices.size(1), tree_configured, tree
+            )
+            gdn_tree_kw = dict(parents=None if tree is None else tuple(tree.parent))
+        if q38_topo is not None:
+            mixed_qkv = causal_conv1d_update_tree(
+                mixed_qkv[:num_actual_tokens],
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                state_indices=state_indices[:num_requests],
+                num_accepted_tokens=num_accepted_tokens[:num_requests],
+                query_start_loc=cu_seqlens[: num_requests + 1],
+                parents=None,
+                tree_parent=q38_topo.parent,
+                tree_anc=q38_topo.anc,
+                tree_depth=q38_topo.depth,
+            )
+        elif conv_parents is not None:
+            # while a tree is configured every spec step keeps the per-node
+            # conv column layout (column i = window ending at token / node i, offset 0);
+            # inside a tree verify the rows of a request are the tree's nodes
+            # (pre-order) and node i's recurrence continues its parent's state
+            mixed_qkv = causal_conv1d_update_tree(
+                mixed_qkv[:num_actual_tokens],
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                state_indices=state_indices[:num_requests],
+                num_accepted_tokens=num_accepted_tokens[:num_requests],
+                query_start_loc=cu_seqlens[: num_requests + 1],
+                parents=conv_parents,
+            )
+        else:
+            mixed_qkv = causal_conv1d_update(
+                mixed_qkv[:num_actual_tokens],
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=state_indices[:num_requests, 0],
+                num_accepted_tokens=num_accepted_tokens[:num_requests],
+                query_start_loc=cu_seqlens[: num_requests + 1],
+                max_query_len=state_indices.size(1),
+                validate_data=False,
+                enable_pdl=True,
+            )
         self._forward_core_decode_spec_post_conv_fused_norm(
             mixed_qkv=mixed_qkv,
             b=b[:num_actual_tokens],
@@ -3242,6 +3492,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             output_gate=output_gate[:num_actual_tokens],
             core_attn_out=core_attn_out[:num_actual_tokens],
             attn_metadata=attn_metadata,
+            **gdn_tree_kw,
         )
 
     def _forward_core_decode_spec_post_conv_fused_norm(
@@ -3252,6 +3503,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output_gate: torch.Tensor,
         core_attn_out: torch.Tensor,
         attn_metadata: GDNAttentionMetadata,
+        parents: tuple | None = None,
+        tree_parent: torch.Tensor | None = None,
+        tree_anc: torch.Tensor | None = None,
+        tree_depth: torch.Tensor | None = None,
     ) -> None:
         state_indices = attn_metadata.spec_state_indices_tensor
         cu_seqlens = attn_metadata.spec_query_start_loc
@@ -3261,10 +3516,55 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert num_accepted_tokens is not None
 
         num_requests = attn_metadata.num_spec_decodes
-        pdl_kwargs = (
-            {"enable_pdl": True} if current_platform.is_arch_support_pdl() else {}
-        )
-        fused_mtp_decode_impl()(
+        impl = fused_mtp_decode_impl()
+        tree_kw = {}
+        if parents is not None or tree_parent is not None:
+            # tree verify: only the q38 kernel (Q38_GDN_MTP=q38) runs a draft
+            # tree
+            if getattr(impl, "__name__", "") != "gdn_mtp_decode":
+                raise NotImplementedError(
+                    "tree speculative decoding needs the q38 GDN spec-decode core "
+                    "(Q38_GDN_MTP=q38)"
+                )
+            if parents is not None:
+                tree_kw["parents"] = parents
+            if tree_parent is not None:
+                # dynamic tree: per-request parents at run time (row = request index =
+                # position in the batch)
+                tree_kw["tree_parent"] = tree_parent
+                if tree_anc is not None and tree_depth is not None:
+                    tree_kw["tree_anc"] = tree_anc
+                    tree_kw["tree_depth"] = tree_depth
+            if _Q38_TREE_GDN_RECORD:
+                # This layer's record buffer (the model runner's commit
+                # folds it after sampling)
+                rec = getattr(self, "_q38_rec", None)
+                if rec is None:
+                    from vllm.q38_gdn_mtp import tree_record_buffer
+
+                    hv, v = core_attn_out.shape[-2:]
+                    k = self.kv_cache[1].shape[-1]
+                    rec = self._q38_rec = tree_record_buffer(
+                        (mixed_qkv.shape[-1] - hv * v) // (2 * k),
+                        hv,
+                        k,
+                        v,
+                        mixed_qkv.device,
+                    )
+                tree_kw["record"] = rec
+                # Every request of the batch is a full tree (a uniform
+                # spec-decode batch, as FULL cudagraphs are): the chunk-form tree kernel
+                # may run (Q38_GDN_TREE_CHUNK=1)
+                tree_kw["tree_full"] = (
+                    attn_metadata.num_spec_decode_tokens
+                    == num_requests * state_indices.size(1)
+                )
+        elif (
+            impl == ops.fused_gdn_decode_post_conv_mtp
+            and current_platform.is_arch_support_pdl()
+        ):
+            tree_kw["enable_pdl"] = True
+        impl(
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
@@ -3280,7 +3580,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             scale=self.head_k_dim**-0.5,
             norm_eps=self.layer_norm_epsilon,
             output_gate_activation=self.norm.activation,
-            **pdl_kwargs,
+            **tree_kw,
         )
 
     def _forward_core_fused_norm_packed(
@@ -3330,7 +3630,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.num_v_heads % self.num_k_heads == 0
             and self.num_v_heads // self.num_k_heads in (1, 2, 3, 4, 8)
             and state_indices is not None
-            and state_indices.size(1) <= MAX_FUSED_GDN_MTP_TOKENS
+            and state_indices.size(1) <= _Q38_FUSED_GDN_MTP_TOKENS
             and supports_fused_mtp_decode()
         )
 
@@ -3394,6 +3694,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 attn_metadata=attn_metadata,
             )
             return
+        _q38_zjoin(output_gate)
         self._forward_core(
             mixed_qkv=mixed_qkv,
             b=b,

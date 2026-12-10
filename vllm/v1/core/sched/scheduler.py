@@ -23,6 +23,7 @@ from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -346,6 +347,15 @@ class Scheduler(SchedulerInterface):
             )
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
+        self._tree_drafts_per_request = (
+            self.num_spec_tokens
+            if speculative_config is not None
+            and speculative_config.speculative_token_tree is not None
+            and vllm_config.model_config.hf_config.model_type
+            in ("qwen4_exp", "qwen4_exp_text")
+            else 0
+        )
+        self._tree_deferred_plain = False
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window
@@ -416,6 +426,9 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+        self.kv_checksum = KVChecksumScheduler.create(
+            self.vllm_config, self.kv_cache_manager, self.connector
+        )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -810,6 +823,17 @@ class Scheduler(SchedulerInterface):
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
+        tree_drafts = self._tree_drafts_per_request
+        plain_turn = self._tree_deferred_plain
+        deferred_plain = False
+        waiting_can_run = bool(
+            tree_drafts
+            and num_waiting
+            and not defer_prefills
+            and num_running + self.num_waiting_for_streaming_input
+            < self.max_num_active_reqs
+            and (self._pause_state == PauseState.UNPAUSED or self.kv_holding_waiting)
+        )
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
             num_running + num_waiting
         )
@@ -903,6 +927,43 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = self._reserve_prefill_lookahead(
                 request, request.num_computed_tokens, num_new_tokens
             )
+
+            if tree_drafts:
+                # The Qwen4Exp target switches attention and recurrent-state
+                # semantics for the entire forward. Each tree row must carry
+                # its one anchor plus every proposed node. Ordinary rows may
+                # include any number of committed inputs and no draft nodes.
+                committed = (
+                    request.num_tokens
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
+                full_tree = (
+                    committed == 1
+                    and len(request.spec_token_ids) == tree_drafts
+                    and num_new_tokens == tree_drafts + 1
+                    and not request.is_prefill_chunk
+                )
+                if scheduled_spec_decode_tokens and not full_tree:
+                    deferred_plain |= num_new_tokens > 0 and committed > 0
+                    req_index += 1
+                    continue
+                if (
+                    not full_tree
+                    or plain_turn
+                    or (num_scheduled_tokens and not scheduled_spec_decode_tokens)
+                ):
+                    if (
+                        full_tree
+                        and plain_turn
+                        and waiting_can_run
+                        and num_scheduled_tokens
+                    ):
+                        # Reserve room for admission. The first eligible decode
+                        # still advances if the queued request is blocked.
+                        req_index += 1
+                        continue
+                    num_new_tokens = min(num_new_tokens, max(0, committed))
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -1133,7 +1194,9 @@ class Scheduler(SchedulerInterface):
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
                 loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                    num_running >= self.max_num_active_reqs
+                    or token_budget <= 0
+                    or (tree_drafts and bool(scheduled_spec_decode_tokens))
                 )
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
@@ -1415,6 +1478,7 @@ class Scheduler(SchedulerInterface):
                     # Not for diffusion where draft tokens can't be padded.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        and not tree_drafts
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1594,6 +1658,10 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
+                    if load_kv_async and self.kv_checksum is not None:
+                        self.kv_checksum.add_recv(
+                            request, num_computed_tokens, num_external_computed_tokens
+                        )
                     defer_load = (
                         load_kv_async
                         and self.defer_async_loads
@@ -1766,6 +1834,11 @@ class Scheduler(SchedulerInterface):
         )
 
         # Check if the scheduling constraints are satisfied.
+        if tree_drafts:
+            self._tree_deferred_plain = bool(scheduled_spec_decode_tokens) and (
+                deferred_plain or waiting_can_run
+            )
+
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
 
@@ -1897,6 +1970,8 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
+            if self.kv_checksum is not None:
+                self.kv_checksum.on_scheduled(scheduler_output, self.requests)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
@@ -1922,6 +1997,7 @@ class Scheduler(SchedulerInterface):
 
         # Connector-only block state must not be dispatched to workers.
         scheduler_output.kv_connector_block_state = None
+        scheduler_output.kv_checksums_to_send = None
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
@@ -2585,6 +2661,9 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if kv_connector_output and self.kv_checksum is not None:
+            # Adds the loads that fail verification to failed_recving.
+            self.kv_checksum.update_from_output(kv_connector_output)
         if kv_connector_output and kv_connector_output.failed_recving:
             failed_kv_load_req_ids.update(
                 self._handle_failed_recving(kv_connector_output.failed_recving)
@@ -3907,6 +3986,8 @@ class Scheduler(SchedulerInterface):
                 **kv_xfer_params,
                 MROPE_POSITION_DELTA_KEY: request.mrope_position_delta,
             }
+        if self.kv_checksum is not None:
+            self.kv_checksum.request_finished(request, kv_xfer_params)
         return delay_free or partial_tail_delay, kv_xfer_params
 
     def _request_remaining_blocks(self, request: Request) -> int:

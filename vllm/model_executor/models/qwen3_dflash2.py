@@ -26,40 +26,40 @@ from .qwen3_dflash import (
 from .utils import maybe_prefix
 
 # Select the calibrated candidate head or collect training rows in eager mode.
-_SPARSE_HEAD_PATH = os.environ.get("VLLM_DFLASH_SPARSE_HEAD", "")
-_CALIBRATION_DIR = os.environ.get("VLLM_DFLASH_CALIBRATION_DIR", "")
-_calibration_buffer = {"buf": [], "rows": 0, "part": 0}
+_Q38_SPH4 = os.environ.get("Q38_SPH4", "")
+_Q38_DUMP_DRAFT_H = os.environ.get("Q38_DUMP_DRAFT_H", "")
+_q38_dump = {"buf": [], "rows": 0, "part": 0}
 
 
-def flush_dflash_calibration():
-    if not _calibration_buffer["buf"]:
+def _q38_dump_flush():
+    if not _q38_dump["buf"]:
         return
-    h = torch.cat([x for x, _ in _calibration_buffer["buf"]]).cpu()
-    tok = torch.cat([t for _, t in _calibration_buffer["buf"]]).cpu()
-    os.makedirs(_CALIBRATION_DIR, exist_ok=True)
+    h = torch.cat([x for x, _ in _q38_dump["buf"]]).cpu()
+    tok = torch.cat([t for _, t in _q38_dump["buf"]]).cpu()
+    os.makedirs(_Q38_DUMP_DRAFT_H, exist_ok=True)
     torch.save(
         {"h": h, "tok": tok},
         os.path.join(
-            _CALIBRATION_DIR, f"part_{os.getpid()}_{_calibration_buffer['part']:05d}.pt"
+            _Q38_DUMP_DRAFT_H, f"part_{os.getpid()}_{_q38_dump['part']:05d}.pt"
         ),
     )
-    _calibration_buffer.update(buf=[], rows=0, part=_calibration_buffer["part"] + 1)
+    _q38_dump.update(buf=[], rows=0, part=_q38_dump["part"] + 1)
 
 
-def _collect_dflash_calibration(hidden_states, top_ids):
-    _calibration_buffer["buf"].append(
+def _q38_dump_draft(hidden_states, top_ids):
+    _q38_dump["buf"].append(
         (
             hidden_states.detach().to(torch.bfloat16).clone(),
             top_ids[:, 0].to(torch.int32),
         )
     )
-    _calibration_buffer["rows"] += hidden_states.shape[0]
-    if _calibration_buffer["rows"] >= 4096:
-        flush_dflash_calibration()
+    _q38_dump["rows"] += hidden_states.shape[0]
+    if _q38_dump["rows"] >= 4096:
+        _q38_dump_flush()
 
 
-if _CALIBRATION_DIR:
-    atexit.register(flush_dflash_calibration)
+if _Q38_DUMP_DRAFT_H:
+    atexit.register(_q38_dump_flush)
 
 
 @triton.jit
@@ -609,7 +609,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         k = self.model.candidate_selector.top_k
-        sph = self._get_sparse_head() if _SPARSE_HEAD_PATH else None
+        sph = self._q38_sparse_head() if _Q38_SPH4 else None
         if sph is not None:
             ids, values = sph.top_k(hidden_states, k)
             proc = self.candidate_logits_processor
@@ -621,34 +621,32 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             ids, values = self.candidate_logits_processor.get_top_k_tokens(
                 self.lm_head, hidden_states, k
             )
-        if _CALIBRATION_DIR and not torch.cuda.is_current_stream_capturing():
-            _collect_dflash_calibration(hidden_states, ids)
+        if _Q38_DUMP_DRAFT_H and not torch.cuda.is_current_stream_capturing():
+            _q38_dump_draft(hidden_states, ids)
         return ids, values
 
     def refresh_derived_weights(self) -> None:
         """Repack an active SPH4 head after the target reloads its weights."""
-        sparse_head = getattr(self, "_sparse_head", None)
+        sparse_head = getattr(self, "_q38_sph4_obj", None)
         if sparse_head is not None:
             vocab = self.candidate_logits_processor.vocab_size
             sparse_head.refresh_weights(self.lm_head.weight[:vocab])
 
-    def _get_sparse_head(self):
+    def _q38_sparse_head(self):
         """Build calibrated candidates from the BF16 head during graph warmup."""
-        sph = getattr(self, "_sparse_head", None)
+        sph = getattr(self, "_q38_sph4_obj", None)
         if sph is None:
             from vllm.logger import init_logger
-            from vllm.model_executor.layers.dflash_sparse_head import SparseNvfp4Head
+            from vllm.q38_sparse_head4 import SparseNvfp4Head
 
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
-                    "Build the DFlash2 sparse head before CUDA graph capture."
+                    "Q38_SPH4: the sparse head must be built before CUDA graph capture"
                 )
             if self.candidate_logits_processor.scale <= 0:
                 raise ValueError("SPH4 requires a positive logits scale.")
             if self.lm_head.tp_size != 1:
-                raise ValueError(
-                    "The DFlash2 sparse head requires an unsharded lm_head (TP=1)."
-                )
+                raise ValueError("Q38_SPH4 requires an unsharded draft lm_head (TP=1).")
             w = getattr(self.lm_head, "weight", None)
             if (
                 not isinstance(w, torch.Tensor)
@@ -656,19 +654,22 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 or w.dim() != 2
             ):
                 raise RuntimeError(
-                    "The DFlash2 sparse head requires a shared BF16 lm_head. "
+                    "Q38_SPH4 needs a shared BF16 lm_head. "
                     "Disable draft_lm_head_quantization."
                 )
             vocab = self.candidate_logits_processor.vocab_size
-            sph = self._sparse_head = SparseNvfp4Head(
-                w[:vocab],
-                _SPARSE_HEAD_PATH,
-                group=int(os.environ.get("VLLM_DFLASH_SPARSE_GROUP", "32")),
+            sph = self._q38_sph4_obj = SparseNvfp4Head(
+                w[:vocab], _Q38_SPH4, group=int(os.environ.get("Q38_SPH4_G", "32"))
             )
             init_logger(__name__).info(
-                "DFlash2 sparse head: rank %d, %d static rows, %d dynamic rows",
+                "SPH4 calibration %s: rank %d, %d static + %d dynamic rows "
+                "(group %d), %.1f MB per call, meta %s",
+                _Q38_SPH4,
                 sph.rank,
                 sph.n_static,
                 sph.n_dyn,
+                sph.group,
+                sph.mbytes,
+                sph.meta,
             )
         return sph

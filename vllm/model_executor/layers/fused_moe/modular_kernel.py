@@ -711,6 +711,18 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("hash routing")
         elif moe_config.require_decomposed_backend and cls.is_monolithic():
             return False, _make_reason("routes adjusted after routing")
+        elif (
+            moe_config.require_partial_expert_execution
+            and cls.is_monolithic()
+            and not cls.supports_partial_expert_execution(moe_config)
+        ):
+            return False, _make_reason("partial expert execution")
+        elif (
+            moe_config.require_routing_replay_capture
+            and cls.is_monolithic()
+            and not cls.supports_routing_replay_capture()
+        ):
+            return False, _make_reason("routing replay capture")
         elif not cls._supports_routing_method(
             moe_config.routing_method, weight_key, executed_key
         ):
@@ -737,6 +749,26 @@ class FusedMoEExperts(ABC):
         ):
             return False, reason
         return True, None
+
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        """Whether monolithic routing can execute only a local expert range.
+
+        Route over `global_num_experts`, but access weights/scales only for
+        the configured local range. Selected experts outside that range add
+        zero without changing the original routing weights. An entirely
+        nonlocal selection must produce zero output, without dummy weights.
+        """
+        return False
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        """Whether the kernel can capture its selected logical expert IDs.
+
+        Monolithic kernels exposing `routing_replay_out` should override.
+        Captured IDs must include selections outside the local expert range.
+        """
+        return False
 
     @staticmethod
     @abstractmethod
@@ -1167,14 +1199,6 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
     def is_monolithic() -> bool:
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
-        """Whether this expert supports routing replay capture.
-
-        Subclasses backed by a kernel that exposes routed expert IDs
-        (e.g. FlashInfer's `routing_replay_out`) should override.
-        """
-        return False
-
     def supports_precomputed_routing(self) -> bool:
         """Whether `apply_precomputed_routing` is implemented."""
         return False
@@ -1227,6 +1251,22 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
 ################################################################################
 # Kernel
 ################################################################################
+
+
+_Q38_MOE_DEC = __import__("os").environ.get("Q38_MOE_DECODE", "0") == "1"
+_Q38_MTP_P21 = __import__("os").environ.get("Q38_MTP_P21", "0") == "1"
+_Q38_MOE_DEC_MAXM = min(
+    16, int(__import__("os").environ.get("Q38_MOE_DECODE_MAXM", "16"))
+)
+# The expert-compacted decode MoE (Q38_MOE_CMP=1) takes FlashInfer NVFP4 layers
+# up to Q38_MOE_CMP_MAXM rows
+if __import__("os").environ.get("Q38_MOE_CMP", "0") == "1":
+    _Q38_MOE_DEC_MAXM_FI = max(
+        _Q38_MOE_DEC_MAXM,
+        min(64, int(__import__("os").environ.get("Q38_MOE_CMP_MAXM", "64"))),
+    )
+else:
+    _Q38_MOE_DEC_MAXM_FI = _Q38_MOE_DEC_MAXM
 
 
 @final
@@ -1683,6 +1723,55 @@ class FusedMoEKernelModularImpl:
                 self.fused_experts.output_hidden_dim(hidden_states.size(-1)),
             )
         )
+
+        if (
+            _Q38_MOE_DEC
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] <= _Q38_MOE_DEC_MAXM_FI
+            and type(self.fused_experts).__name__ == "FlashInferExperts"
+            and getattr(self.fused_experts, "quant_dtype", None) == "nvfp4"
+            and expert_map is None
+            and not apply_router_weight_on_input
+            and activation == MoEActivation.SILU
+            and hidden_states.dtype == torch.bfloat16
+            and output.shape == hidden_states.shape
+        ):
+            from vllm.q38_nvfp4_moe import moe_decode_flashinfer
+
+            return moe_decode_flashinfer(
+                self.fused_experts,
+                hidden_states,
+                w1,
+                w2,
+                topk_ids,
+                topk_weights,
+                output,
+                shared_experts=shared_experts,
+            )
+
+        if (
+            _Q38_MTP_P21
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] <= _Q38_MOE_DEC_MAXM
+            and type(self.fused_experts).__name__ == "MarlinExperts"
+            and expert_map is None
+            and not apply_router_weight_on_input
+            and activation == MoEActivation.SILU
+            and hidden_states.dtype == torch.bfloat16
+            and output.shape == hidden_states.shape
+        ):
+            from vllm.q38_nvfp4_moe import moe_decode_raw
+
+            _q38_out = moe_decode_raw(
+                w1,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                output,
+                shared_experts=shared_experts,
+            )
+            if _q38_out is not None:
+                return _q38_out
 
         local_num_experts = w1.shape[0]
         if global_num_experts == -1:

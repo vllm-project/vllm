@@ -11,14 +11,14 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
-from settings import DRAFT_MODEL, DRAFT_REVISION, draft_block_length
+from settings import DRAFT_MODEL, DRAFT_REVISION
 
 
 class CalibrationWorker:
     def flush_dflash2_calibration(self):
-        from vllm.model_executor.models.qwen3_dflash2 import flush_dflash_calibration
+        from vllm.model_executor.models.qwen3_dflash2 import _q38_dump_flush
 
-        flush_dflash_calibration()
+        _q38_dump_flush()
 
 
 def collect(args):
@@ -26,22 +26,14 @@ def collect(args):
     args.dump_dir.mkdir(parents=True, exist_ok=True)
     if any(args.dump_dir.iterdir()):
         raise ValueError(f"Use a new empty dump directory: {args.dump_dir}")
-    os.environ["VLLM_DFLASH_CALIBRATION_DIR"] = str(args.dump_dir.resolve())
-    os.environ["VLLM_DFLASH_SPARSE_HEAD"] = ""
-    from transformers import PretrainedConfig
-
+    os.environ["Q38_DUMP_DRAFT_H"] = str(args.dump_dir.resolve())
+    os.environ["Q38_SPH4"] = ""
     from vllm import LLM, SamplingParams
 
     model = str(args.draft)
-    revision = DRAFT_REVISION if model == DRAFT_MODEL else None
-    config, _ = PretrainedConfig.get_config_dict(model, revision=revision)
-    spec = {
-        "method": "dflash",
-        "model": model,
-        "num_speculative_tokens": draft_block_length(config),
-    }
-    if revision:
-        spec["revision"] = revision
+    spec = {"method": "dflash", "model": model, "num_speculative_tokens": 7}
+    if model == DRAFT_MODEL:
+        spec["revision"] = DRAFT_REVISION
     llm = LLM(
         model=args.target,
         speculative_config=spec,
@@ -90,6 +82,8 @@ def collect(args):
             "Use the integrated source with the dense drafter."
         )
     receipt = {
+        "target": args.target,
+        "draft": model,
         "draft_revision": spec.get("revision"),
         "prompts": len(prompts),
         "completed": completed,
@@ -118,6 +112,7 @@ def load_head(target, device):
 
 @torch.inference_mode()
 def fit(args):
+    # Implements the factorization in the project's r20_sph4_fit.py.
     weight = load_head(args.target, args.device)
     vocab, hidden = weight.shape
     if not 0 < args.static < vocab or args.rank > hidden:
@@ -154,7 +149,7 @@ def fit(args):
         gram.addmm_(m.T, m)
     energy, basis = torch.linalg.eigh(gram)
     top_basis = basis[:, -args.rank :].flip(1)
-    # Break ties in top-16 frequency using the top-1 frequency.
+    # Use a stable row order when the primary and tiebreak counts match.
     order = torch.argsort(f16.double() * 1e9 + f1.double(), descending=True)
     ids = order[: args.static].to(torch.int32).sort().values
     meta = {
@@ -168,12 +163,7 @@ def fit(args):
     }
     collection = args.dump_dir / "collection.json"
     if collection.exists():
-        summary = json.loads(collection.read_text())
-        meta["collection"] = {
-            key: summary[key]
-            for key in ("prompts_sha256", "completed", "generated_tokens")
-            if key in summary
-        }
+        meta["collection"] = json.loads(collection.read_text())
     tensors = {
         "P": (lower @ top_basis).cpu().contiguous(),
         "V": (inverse_t @ top_basis).cpu().contiguous(),

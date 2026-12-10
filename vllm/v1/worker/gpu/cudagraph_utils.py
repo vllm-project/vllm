@@ -49,12 +49,14 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
     set_dummy_context,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.spec_decode import tree as spec_tree_mod
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
@@ -88,6 +90,9 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+
+    def dummy_num_reqs(self, max_num_reqs: int) -> int:
+        return self.num_reqs or min(self.num_tokens, max_num_reqs)
 
 
 def make_cudagraph_stats(
@@ -462,9 +467,9 @@ class CudaGraphManager:
 
         Args:
             create_forward_fn: Factory that prepares inputs (OUTSIDE graph) and
-                returns a forward_fn. For FULL and breakable PIECEWISE modes,
-                it is called again after warmup to prepare fresh attention
-                metadata for capture.
+                returns a forward_fn. For warmed FULL and breakable PIECEWISE
+                descriptors, it is called again after warmup to prepare fresh
+                attention metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
 
@@ -490,12 +495,19 @@ class CudaGraphManager:
                     # graphs; the total cost is extrapolated from their
                     # per-graph memory deltas.
                     descs = descs[: self._max_full_descs_to_capture]
+                to_warm = descs_to_warm(
+                    descs, self.compilation_config, self.max_num_reqs
+                )
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
                     # Prepare inputs and get forward function
                     forward_fn = create_forward_fn(desc)
-                    self._warmup_for_capture(forward_fn)
+                    if desc in to_warm:
+                        self._warmup_for_capture(forward_fn)
+                        if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
+                            # The eager forward consumed the prepared state.
+                            forward_fn = create_forward_fn(desc)
 
                     # Capture
                     logger.debug(
@@ -503,21 +515,23 @@ class CudaGraphManager:
                         desc.cg_mode.name,
                         desc,
                     )
-                    if (
-                        desc.cg_mode == CUDAGraphMode.PIECEWISE
-                        and not self.use_breakable_cg
-                    ):
+                    if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                         forward_fn(CUDAGraphMode.PIECEWISE)
                     else:
-                        # Capture with fresh attention state.
-                        forward_fn = create_forward_fn(desc)
-                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                            forward_fn(CUDAGraphMode.PIECEWISE)
-                            continue
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
                         graph = torch.cuda.CUDAGraph()
+                        # Optional CUDA graph diagnostic: Q38_GRAPH_DOT=<dir> +
+                        # Q38_GRAPH_DOT_N=<num_tokens,...>: DOT dump of the FULL
+                        # graphs of those sizes (edges incl. programmatic ones)
+                        _q38_dot = __import__("os").environ.get("Q38_GRAPH_DOT", "")
+                        if _q38_dot and str(desc.num_tokens) not in __import__(
+                            "os"
+                        ).environ.get("Q38_GRAPH_DOT_N", "").split(","):
+                            _q38_dot = ""
+                        if _q38_dot:
+                            graph.enable_debug_mode()
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
@@ -541,6 +555,11 @@ class CudaGraphManager:
                             free_after = torch.accelerator.get_memory_info()[0]
                             self._capture_mem_samples.append(free_before - free_after)
                         self.graphs[desc] = graph
+                        if _q38_dot:
+                            __import__("os").makedirs(_q38_dot, exist_ok=True)
+                            graph.debug_dump(
+                                f"{_q38_dot}/g{desc.num_tokens}_{desc.num_reqs}_{len(__import__('os').listdir(_q38_dot))}.dot"
+                            )
                         compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
@@ -643,7 +662,13 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        spec_tree: spec_tree_mod.SpecTree | spec_tree_mod.DynamicTreeSpec | None = None,
+        tree_topo_batch: spec_tree_mod.TreeTopology | None = None,
     ):
+        self._verify_tree = (
+            spec_tree if spec_tree is not None and not spec_tree.is_chain else None
+        )
+        self.tree_topo_batch = tree_topo_batch
         super().__init__(
             vllm_config,
             device,
@@ -662,6 +687,51 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.intermediate_tensor_rows: dict[
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
+
+    def _is_tree_width(self, query_len: int | None) -> bool:
+        return (
+            self._verify_tree is not None and query_len == self._verify_tree.num_nodes
+        )
+
+    def _maybe_ubatch_twin(
+        self, desc: BatchExecutionDescriptor
+    ) -> BatchExecutionDescriptor | None:
+        twin = super()._maybe_ubatch_twin(desc)
+        # Tree topology rows are indexed in the full, unsplit target batch.
+        if twin is not None and self._is_tree_width(twin.uniform_token_count):
+            return None
+        return twin
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs,
+            num_tokens,
+            uniform_token_count,
+            num_active_loras,
+            max_query_len,
+            num_ubatches,
+        )
+        # A token-keyed fallback graph captured ordinary attention/GDN kernels.
+        if self._is_tree_width(uniform_token_count) and (
+            desc.cg_mode != CUDAGraphMode.NONE
+            and desc.uniform_token_count != uniform_token_count
+        ):
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=desc.num_active_loras,
+                num_ubatches=num_ubatches,
+            )
+        return desc
 
     def capture(
         self,
@@ -752,7 +822,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
-            num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
+            num_reqs = desc.dummy_num_reqs(self.max_num_reqs)
 
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:
@@ -843,6 +913,14 @@ class ModelCudaGraphManager(CudaGraphManager):
             if pcp_manager is not None:
                 is_padding = pcp_manager.moe_is_padding(is_padding)
 
+            # Capture branching verification only for its per-request query width.
+            tree = (
+                self._verify_tree
+                if self._is_tree_width(desc.uniform_token_count)
+                else None
+            )
+            topology = self.tree_topo_batch if tree is not None else None
+
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
                 batch_descriptor = None
                 if cg_mode == CUDAGraphMode.PIECEWISE:
@@ -850,15 +928,18 @@ class ModelCudaGraphManager(CudaGraphManager):
                         num_tokens=num_tokens,
                         num_active_loras=desc.num_active_loras,
                     )
-                with set_forward_context(
-                    attn_metadata,
-                    self.vllm_config,
-                    num_tokens=num_tokens,
-                    cudagraph_runtime_mode=cg_mode,
-                    num_tokens_across_dp=num_tokens_across_dp,
-                    slot_mapping=slot_mappings,
-                    batch_descriptor=batch_descriptor,
-                    is_padding=is_padding,
+                with (
+                    spec_tree_mod.verify_scope(tree, topology),
+                    set_forward_context(
+                        attn_metadata,
+                        self.vllm_config,
+                        num_tokens=num_tokens,
+                        cudagraph_runtime_mode=cg_mode,
+                        num_tokens_across_dp=num_tokens_across_dp,
+                        slot_mapping=slot_mappings,
+                        batch_descriptor=batch_descriptor,
+                        is_padding=is_padding,
+                    ),
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside

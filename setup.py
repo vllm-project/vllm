@@ -1643,6 +1643,12 @@ if _build_custom_ops():
 package_data = {
     "vllm": [
         "py.typed",
+        *json.loads((ROOT_DIR / "csrc/qwen4exp/sm120/targets.json").read_text()),
+        "v1/worker/gpu/spec_decode/dflash2/libq38_*.so",
+        "v1/worker/gpu/spec_decode/dflash2/native_libs/libq38_*.so",
+        "v1/worker/gpu/spec_decode/dflash2/q38_*_repair.cubin",
+        "v1/worker/gpu/spec_decode/dflash2/q38_async_v8.cubin",
+        "v1/worker/gpu/spec_decode/dflash2/native_ddtree_build.json",
         "libs/*.so*",
         "model_executor/layers/fused_moe/configs/*.json",
         # Tuned kernel configs must be explicit: the setuptools-scm git
@@ -1651,6 +1657,8 @@ package_data = {
         # the wheel and forces fallback to default launch configs.
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
         "kernels/helion/configs/*/*.json",
+        # Expert placement plans (EPLB initial_placement)
+        "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",

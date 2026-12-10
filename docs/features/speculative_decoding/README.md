@@ -357,11 +357,12 @@ can occur due to following factors:
 
 For mitigation strategies, please refer to the FAQ entry *Can the output of a prompt vary across runs in vLLM?* in the [FAQs](../../usage/faq.md).
 
-## Qwen4Exp with linear DFlash2
+## Qwen4Exp with DFlash2 trees
 
-A Qwen4Exp target can verify proposals from a BF16 or NVFP4 DFlash2 drafter.
-The single-GPU example supports a separate quantized vocabulary head or a sparse
-vocabulary head calibrated on locally selected prompts.
+This single-GPU example serves a Qwen4Exp target with a DFlash2 drafter and
+greedy tree verification. Choose the draft weight format, vocabulary head,
+tree builder and verification width for the same OpenAI-compatible endpoint.
+It includes reproducible weight revisions, CUDA source and a service smoke test.
 See the [Qwen4Exp DFlash2 example](../../../examples/offline_inference/qwen4exp_dflash2/README.md).
 
 ## Known Feature Incompatibility

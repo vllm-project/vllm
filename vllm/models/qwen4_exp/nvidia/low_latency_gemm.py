@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4Exp decode GEMM selection on Hopper and Blackwell.
+"""Qwen4Exp decode GEMM selection on Ampere, Hopper, and Blackwell.
 
 Dispatch follows Kimi-K3 and uses the local `(N, K)` shape and token count.
 Plans contain measured CUDA graph capture sizes; other token counts use the
@@ -869,15 +869,131 @@ QWEN4_EXP_SM120_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
 }
 
 
+# A800 (SM80) plans for Qwen4-35B-A3B TP=1, selected by CUDA graph replay
+# measurements over M={1, 2, 3, 4, 6, 8, 12, 16}. Only points that beat
+# F.linear in both hot-cache and L2-flush measurements without aux-stream
+# contention against routed MoE experts are retained.
+QWEN4_EXP_SM80_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    # mlp.shared_expert_gate.
+    (1, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # linear_attn.in_proj_ba.
+    (64, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # mlp.gate router.
+    (256, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # shared_expert.gate_up_proj.
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, k_unroll=2, static_k=2048),
+    },
+    # shared_expert.down_proj (small M only to avoid aux-stream MoE contention).
+    (2048, 512): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=512),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=512),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=2, vector_width=4, static_k=512),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=4, static_k=512),
+    },
+    # mtp.fc.
+    (2048, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 2, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # GDN and QSA out_proj.
+    (2048, 4096): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=4096),
+    },
+    # self_attn.qkv_proj + index_qk.
+    (9856, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 2, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # linear_attn.in_proj_qkvz.
+    (12288, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 2, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    # hyper_connection_mixer.down.
+    (256, 8192): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=2, static_k=8192),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, static_k=8192),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=2, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, static_k=8192),
+    },
+    # lm_head.
+    (248320, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=2, static_k=2048),
+    },
+}
+
+
 QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], dict[int, SkinnyGemmConfig]]
 ] = {
     (10, 3): QWEN4_EXP_SM103_GEMM_PLANS,
     (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
     (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
+    (8, 0): QWEN4_EXP_SM80_GEMM_PLANS,
     (12, 0): QWEN4_EXP_SM120_GEMM_PLANS,
     (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
 }
+
+
+def _q38_load_sm120_plans() -> None:
+    import json
+    import os
+
+    path = os.environ.get("Q38_SKINNY_PLANS")
+    if not path:
+        return
+    plans = {shape: by_m.copy() for shape, by_m in QWEN4_EXP_SM120_GEMM_PLANS.items()}
+    with open(path) as stream:
+        profile = json.load(stream)
+    for nk, by_m in profile.items():
+        n, k = (int(v) for v in nk.split(":"))
+        plans.setdefault((n, k), {}).update(
+            {int(m): SkinnyGemmConfig(**cfg) for m, cfg in by_m.items()}
+        )
+    QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY[(12, 0)] = plans
+
+
+_q38_load_sm120_plans()
 
 
 def _is_packed_row_major(tensor: torch.Tensor) -> bool:
@@ -956,7 +1072,21 @@ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.
     ):
         bias = _zero_bias(weight.shape[0], weight.dtype, weight.device)
         return torch.nn.functional.linear(x, weight, bias)
+    if (
+        _Q38_D64_SKINNY
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.get_device_capability() == (12, 0)
+    ):
+        from vllm import q38_dense64
+
+        if q38_dense64.skinny_ok(
+            x, weight
+        ):  # M without a CuTe plan (3, 9..64), one weight read
+            return q38_dense64.skinny(x, weight)
     return torch.nn.functional.linear(x, weight)
+
+
+_Q38_D64_SKINNY = __import__("os").environ.get("Q38_D64_SKINNY", "0") == "1"
 
 
 def _qwen4_exp_low_latency_gemm_fake(
