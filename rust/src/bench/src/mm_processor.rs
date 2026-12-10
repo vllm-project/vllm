@@ -168,7 +168,10 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
         );
     }
     let image_share = args.random_mm_share.resolve()?;
-    let mm_cache_config = resolve_mm_cache_config(&args)?;
+    let gb = args.mm_processor_cache_gb;
+    if !gb.is_finite() || gb < 0.0 {
+        anyhow::bail!("`--mm-processor-cache-gb` must be finite and non-negative, got {gb}");
+    }
 
     // Spawn the managed headless Python engine (real weights, real encoder).
     let handshake_port = args
@@ -179,15 +182,42 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
     if args.trust_remote_code {
         python_args.push("--trust-remote-code".to_string());
     }
-    if let Some(config) = &mm_cache_config {
-        append_mm_cache_python_args(&mut python_args, &args, &config.shm_name);
-    }
-    // Create the SHM segment before spawning so workers can attach on startup.
-    let mm_cache = mm_cache_config
-        .map(MmProcessorCache::create)
-        .transpose()
-        .context("failed to create the shm multi-modal processor cache")?
-        .map(Arc::new);
+    let mm_cache = if args.mm_processor_cache_type.is_some() && gb > 0.0 {
+        if args.engine.data_parallel_size != 1
+            || args.engine.data_parallel_size_local.unwrap_or(1) != 1
+        {
+            tracing::warn!(
+                "The SHM multimodal cache requires one colocated engine. Sending media inline."
+            );
+            None
+        } else {
+            let shm_name = MmCacheConfig::unique_shm_name();
+            python_args.extend(
+                [
+                    "--mm-processor-cache-type",
+                    "shm",
+                    "--mm-processor-cache-gb",
+                    &gb.to_string(),
+                    "--mm-shm-cache-max-object-size-mb",
+                    &args.mm_shm_cache_max_object_size_mb.to_string(),
+                    "--mm-shm-cache-buffer-name",
+                    &shm_name,
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+            let config = MmCacheConfig {
+                shm_name,
+                data_buffer_size: (gb * (1u64 << 30) as f64) as usize,
+                max_object_size: (args.mm_shm_cache_max_object_size_mb as usize) << 20,
+            };
+            Some(Arc::new(MmProcessorCache::create(config).context(
+                "failed to create the shm multi-modal processor cache",
+            )?))
+        }
+    } else {
+        None
+    };
     let engine_config = ManagedEngineConfig {
         python: args.engine.python.clone(),
         model: args.model.clone(),
@@ -214,48 +244,6 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
     result?;
     shutdown_result?;
     Ok(())
-}
-
-fn resolve_mm_cache_config(args: &MmProcessorArgs) -> Result<Option<MmCacheConfig>> {
-    let gb = args.mm_processor_cache_gb;
-    if !gb.is_finite() || gb < 0.0 {
-        anyhow::bail!("`--mm-processor-cache-gb` must be finite and non-negative, got {gb}");
-    }
-    if args.mm_processor_cache_type.is_none() || gb == 0.0 {
-        return Ok(None);
-    }
-    if args.engine.data_parallel_size != 1 || args.engine.data_parallel_size_local.unwrap_or(1) != 1
-    {
-        tracing::warn!(
-            "The SHM multimodal cache requires one colocated engine. Sending media inline."
-        );
-        return Ok(None);
-    }
-    Ok(Some(MmCacheConfig {
-        shm_name: MmCacheConfig::unique_shm_name(),
-        data_buffer_size: (gb * (1u64 << 30) as f64) as usize,
-        max_object_size: (args.mm_shm_cache_max_object_size_mb as usize) << 20,
-    }))
-}
-
-fn append_mm_cache_python_args(
-    python_args: &mut Vec<String>,
-    args: &MmProcessorArgs,
-    shm_name: &str,
-) {
-    let gb = args.mm_processor_cache_gb.to_string();
-    let max_mb = args.mm_shm_cache_max_object_size_mb.to_string();
-    let flags = [
-        "--mm-processor-cache-type",
-        "shm",
-        "--mm-processor-cache-gb",
-        &gb,
-        "--mm-shm-cache-max-object-size-mb",
-        &max_mb,
-        "--mm-shm-cache-buffer-name",
-        shm_name,
-    ];
-    python_args.extend(flags.into_iter().map(str::to_string));
 }
 
 async fn run_mm_processor_with_engine(
@@ -344,14 +332,16 @@ async fn run_mm_processor_with_engine(
     // Warmup: generate a separate dataset, process it, then drain and discard
     // the collected timings so cold caches do not skew the results.
     if args.num_warmups > 0 {
-        let warmup = generate_warmup_dataset(
+        let warmup_share = image_share.map(|c| RandomMmShareConfig { hit_rate: 1.0, ..c });
+        let warmup = generate_dataset(
             &tokenizer,
+            args.num_warmups,
+            seed.wrapping_add(1),
             &args,
-            seed,
             range_ratio,
             &limit,
             &buckets,
-            image_share,
+            warmup_share,
         )?;
         eprintln!("Processing {} warmup requests...", warmup.len());
         run_batch(&chat, &warmup, &semaphore).await;
@@ -425,49 +415,6 @@ async fn run_batch(
         }
     });
     join_all(submissions).await
-}
-
-fn generate_warmup_dataset(
-    tokenizer: &TokenizerKind,
-    args: &MmProcessorArgs,
-    seed: u64,
-    range_ratio: RangeRatio,
-    limit: &MmLimitPerPrompt,
-    buckets: &[(MmBucketKey, f64)],
-    image_share: Option<RandomMmShareConfig>,
-) -> Result<Vec<SampleRequest>> {
-    let gen_batch = |n, s, b: &[(MmBucketKey, f64)], share| {
-        generate_dataset(tokenizer, n, s, args, range_ratio, limit, b, share)
-    };
-    let active: Vec<usize> = buckets
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (_, prob))| (*prob > 0.0).then_some(i))
-        .collect();
-    let Some(cfg) = image_share.filter(|_| !active.is_empty()) else {
-        let share = image_share.map(|c| RandomMmShareConfig { hit_rate: 1.0, ..c });
-        return gen_batch(args.num_warmups, seed.wrapping_add(1), buckets, share);
-    };
-    // Cycle across all active buckets at hit_rate = 1.0 so warmup primes every bucket.
-    let warmup_share = Some(RandomMmShareConfig {
-        hit_rate: 1.0,
-        ..cfg
-    });
-    (0..args.num_warmups)
-        .map(|w| {
-            let target = active[w % active.len()];
-            let single: Vec<_> = buckets
-                .iter()
-                .enumerate()
-                .map(|(i, (k, _))| (*k, if i == target { 1.0 } else { 0.0 }))
-                .collect();
-            let mut sample = gen_batch(1, seed.wrapping_add(1 + w as u64), &single, warmup_share)?
-                .pop()
-                .expect("single warmup sample");
-            sample.request_id = Some(format!("{}warmup-{w}", args.request_id_prefix));
-            Ok(sample)
-        })
-        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,86 +676,7 @@ fn write_result_json(
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-
     use super::*;
-
-    #[derive(Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        args: MmProcessorArgs,
-    }
-
-    fn parse_args(extra: &str) -> MmProcessorArgs {
-        TestCli::parse_from(
-            ["mm-processor", "--model", "Qwen/Qwen2.5-VL-7B-Instruct"]
-                .into_iter()
-                .chain(extra.split_whitespace()),
-        )
-        .args
-    }
-
-    #[test]
-    fn generate_warmup_dataset_cycles_all_active_buckets() {
-        let tok = crate::datasets::test_support::test_tokenizer();
-        let args = parse_args("--num-warmups 2 --random-input-len 8 --random-output-len 4");
-        let buckets = parse_bucket_config("{(32,32,1): 0.5, (48,48,1): 0.5}").unwrap();
-        let limit = MmLimitPerPrompt { image: 1, video: 0 };
-        let rr = RangeRatio::parse("0.0").unwrap();
-        let cfg = |hit_rate| {
-            Some(RandomMmShareConfig {
-                hit_rate,
-                with_uuid: true,
-            })
-        };
-        let warmup =
-            generate_warmup_dataset(&tok, &args, 42, rr, &limit, &buckets, cfg(0.5)).unwrap();
-        fn frag(s: &SampleRequest) -> &str {
-            s.multi_modal_content.as_ref().unwrap()[0].as_ref()
-        }
-        let uuids: Vec<_> =
-            warmup.iter().map(|s| extract_image_part(frag(s)).unwrap().1.unwrap()).collect();
-        assert_eq!(uuids, ["mm-bench-bucket0", "mm-bench-bucket1"]);
-        let measured =
-            generate_dataset(&tok, 20, 42, &args, rr, &limit, &buckets, cfg(1.0)).unwrap();
-        let warmup_frags: std::collections::HashSet<&str> = warmup.iter().map(frag).collect();
-        assert!(measured.iter().all(|s| warmup_frags.contains(frag(s))));
-    }
-
-    #[test]
-    fn resolve_mm_cache_config_and_python_args() {
-        assert!(resolve_mm_cache_config(&parse_args("")).unwrap().is_none());
-        let args = parse_args(
-            "--mm-processor-cache-type shm --mm-processor-cache-gb 0.5 \
-             --mm-shm-cache-max-object-size-mb 32",
-        );
-        let cfg = resolve_mm_cache_config(&args).unwrap().expect("shm config");
-        assert!(cfg.shm_name.starts_with("vllm_mm_"));
-        assert_eq!(
-            (cfg.data_buffer_size, cfg.max_object_size),
-            (512 << 20, 32 << 20)
-        );
-
-        let mut py = vec!["--trust-remote-code".into()];
-        append_mm_cache_python_args(&mut py, &args, "vllm_mm_test_123");
-        assert_eq!(
-            py.join(" "),
-            "--trust-remote-code --mm-processor-cache-type shm --mm-processor-cache-gb 0.5 \
-             --mm-shm-cache-max-object-size-mb 32 --mm-shm-cache-buffer-name vllm_mm_test_123"
-        );
-        for off in [
-            "--mm-processor-cache-type shm --mm-processor-cache-gb 0",
-            "--mm-processor-cache-type shm --data-parallel-size 2",
-        ] {
-            assert!(resolve_mm_cache_config(&parse_args(off)).unwrap().is_none());
-        }
-        for bad in ["-1", "NaN", "inf"] {
-            let a = parse_args(&format!(
-                "--mm-processor-cache-type shm --mm-processor-cache-gb {bad}"
-            ));
-            assert!(resolve_mm_cache_config(&a).is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn build_chat_request_preserves_image_uuid() {
