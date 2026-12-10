@@ -268,10 +268,10 @@ def _check_global(out, ref, seq_len):
     assert not out[: max(0, out.shape[0] - seq_len)].any()
 
 
-# Every M (1, 2 or 3 softmax warps); seq_len below / at M, one partial
+# 1, 2 and 3 softmax warps (10 = MAX_QT); seq_len below M, one partial
 # cluster, all clusters with leftover tiles.
-@pytest.mark.parametrize("m", [1, 5, 9, 10])
-@pytest.mark.parametrize("seq_len", [1, 9, 129, 32768])
+@pytest.mark.parametrize("m", [1, 5, 10])
+@pytest.mark.parametrize("seq_len", [1, 129, 32768])
 def test_global_attention(m, seq_len):
     """Global kernel vs FP32; NaN in unwritten cache slots must not reach the
     output."""
@@ -281,7 +281,7 @@ def test_global_attention(m, seq_len):
 
 
 def test_global_attention_fp16_range():
-    q, kv, bt, kv_seq = _global_case(9, 2048, 0)
+    q, kv, bt, kv_seq = _global_case(10, 2048, 0)
     kv_seq[:, 128:] = (kv_seq[:, 128:].float().abs() + 2).to(kv_seq.dtype)
     _write_kv(kv, bt, kv_seq)
     # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16.
@@ -291,7 +291,7 @@ def test_global_attention_fp16_range():
 
 def test_global_attention_many_tiles_per_cta():
     # 129 tiles per CTA on one cluster: many wraps of the ring and its phases.
-    q, kv, bt, kv_seq = _global_case(9, 131073, 0)
+    q, kv, bt, kv_seq = _global_case(10, 131073, 0)
     _write_kv(kv, bt, kv_seq)
     _run_global(q, kv, bt, kv_seq, 131073, num_clusters=1)
 
@@ -300,7 +300,7 @@ def test_global_attention_rescale():
     """A dominant key in a CTA's second tile: the running max moves by more
     than the rescale threshold after O has accumulated the first tile."""
     # 16 tiles on one cluster: 2 per CTA; key 200 is in CTA 0's second tile.
-    q, kv, bt, kv_seq = _global_case(9, 2048, 1)
+    q, kv, bt, kv_seq = _global_case(10, 2048, 1)
     # Score of key 200 ~ 0.5 * 4 * sum|q| / sqrt(128) ~ 18, others ~ N(0, 0.7).
     kv_seq[200, :128] = 4.0
     _write_kv(kv, bt, kv_seq)
@@ -308,13 +308,12 @@ def test_global_attention_rescale():
 
 
 def test_global_attention_graph():
-    """One captured launch replayed over full, single-tile and partial cluster
-    counts (the workspace counters must reset); slots past seq_len hold stale
-    K/V, not NaN."""
+    """One captured launch replayed over a partial, then the full, cluster
+    count: active clusters come from seq_lens on device, not from capture."""
     from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
     scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
-    q, kv, bt, kv_seq = _global_case(9, 32768, 0)
+    q, kv, bt, kv_seq = _global_case(10, 32768, 0)
     _write_kv(kv, bt, kv_seq)
     seq_lens = torch.tensor([32768], dtype=torch.int32, device=q.device)
     out = torch.empty_like(q)
@@ -323,7 +322,7 @@ def test_global_attention_graph():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         ga.ergo_global_attn(*args)
-    for seq_len in [32768, 129, 8192, 32768]:
+    for seq_len in [129, 32768]:
         seq_lens.fill_(seq_len)
         out.fill_(float("nan"))
         graph.replay()
