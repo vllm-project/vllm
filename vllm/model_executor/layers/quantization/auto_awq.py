@@ -326,8 +326,7 @@ class AutoAWQConfig(QuantizationConfig):
 
             # On CUDA and ROCm, use it when Marlin-style kernels are supported
             # and not in batch invariant mode (the kernels are not batch
-            # invariant). ROCm has no Marlin kernel; choose_mp_linear_kernel
-            # picks the RDNA/Triton W4A16 kernels there.
+            # invariant).
             use_marlin = (
                 not envs.VLLM_BATCH_INVARIANT
                 and current_platform.is_cuda_alike()
