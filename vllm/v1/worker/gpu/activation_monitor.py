@@ -39,8 +39,18 @@ class ActivationMonitorRunner:
     def check_aux_hidden_states(
         self, aux_hidden_states: list[torch.Tensor] | None
     ) -> None:
-        """Fail before serving, on the dummy runs, if the decoder skips a
-        requested layer; scoring would otherwise fail inside the engine."""
+        """Checks that the decoder returned one aux hidden state per layer.
+
+        Runs on the dummy runs, so that a decoder that skips a requested layer
+        fails before serving rather than inside the engine.
+
+        Args:
+            aux_hidden_states: The aux hidden states of a forward pass.
+
+        Raises:
+            ValueError: The decoder returned too few or too many.
+
+        """
         layers = list(self.monitor.aux_layers)
         returned = 0 if aux_hidden_states is None else len(aux_hidden_states)
         if returned != len(layers):
@@ -52,15 +62,26 @@ class ActivationMonitorRunner:
     def profile(
         self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
     ) -> None:
-        """Score every logits row of the profile run, so that memory profiling
-        covers a batch in which every request opted in."""
+        """Scores every logits row of the profile run.
+
+        Memory profiling then covers a batch in which every request opted in.
+        """
         self._score_rows(aux_hidden_states, input_batch)
 
     def score(
         self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
     ) -> tuple[torch.Tensor, np.ndarray] | None:
-        """Return `[num_logits, num_outputs]` scores and their host
-        `cu_num_logits`, or None when no request in the batch opted in."""
+        """Scores the logits rows of a step.
+
+        Args:
+            aux_hidden_states: The aux hidden states of every scheduled token.
+            input_batch: The step's batch.
+
+        Returns:
+            `[num_logits, num_outputs]` scores and their host `cu_num_logits`,
+            or None when no request in the batch opted in.
+
+        """
         if not self.scored_req_ids or not any(
             req_id in self.scored_req_ids for req_id in input_batch.req_ids
         ):
@@ -77,7 +98,7 @@ class ActivationMonitorRunner:
 def init_activation_monitor(
     model: nn.Module, vllm_config: VllmConfig, device: torch.device
 ) -> ActivationMonitorRunner:
-    """Load the probe and make the decoder return the residuals it reads.
+    """Loads the probe and makes the decoder return the residuals it reads.
 
     The residuals come back through the aux hidden state outputs that EAGLE-3
     uses, so CUDA graphs and torch.compile need no special handling.

@@ -294,6 +294,16 @@ class ActivationMonitorConfig:
             )
 
     def verify_with_speculative_config(self, spec_config: "SpeculativeConfig") -> None:
+        """Checks that the probe can run alongside the speculator.
+
+        Args:
+            spec_config: The speculative decoding config.
+
+        Raises:
+            NotImplementedError: Adaptive verification is enabled, or the
+                speculator reads aux hidden states.
+
+        """
         if spec_config.enable_adaptive_verification:
             # Trims logits rows on the device only, so the host cu_num_logits_np
             # that lays out the scores would be an upper bound.
