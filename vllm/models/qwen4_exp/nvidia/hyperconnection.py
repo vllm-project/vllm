@@ -47,6 +47,7 @@ from .ops.hc import (
     hc_combine_norm,
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
+    hc_down_silu_triton,
     hc_gate_mix,
     hc_silu,
     hc_up_gate_mix_small_m_supported,
@@ -128,6 +129,15 @@ class GatedResidual(nn.Module):
                 not envs.VLLM_BATCH_INVARIANT
                 and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
             )
+            self._use_hc_down_silu_triton = (
+                not envs.VLLM_BATCH_INVARIANT
+                and current_platform.is_device_capability_family(80)
+                and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
+            )
+            # Measured on A100, A10, L40S, L4 and RTX 3080: the Triton path is
+            # never slower than Linear + hc_silu up to these M, and cuBLAS wins
+            # at most M above them on the datacenter GPUs.
+            self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
         else:
             self._use_hc_down_silu_sm100 = False
             self.input_mix_weight_down = ReplicatedLinear(
@@ -166,6 +176,7 @@ class GatedResidual(nn.Module):
             current_platform.is_device_capability_family(100)
             or current_platform.is_device_capability(90)
             or current_platform.is_device_capability_family(120)
+            or current_platform.is_device_capability_family(80)
         ):
             # CuTe DSL is imported only where the kernel can run.
             from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
@@ -207,6 +218,16 @@ class GatedResidual(nn.Module):
                 self.hc_lowrank,
                 self.hc_count,
             )
+        if (
+            self._use_hc_down_silu_triton
+            and 1 <= num_tokens <= self._hc_down_triton_max_m
+        ):
+            return hc_down_silu_triton(
+                xn,
+                self.input_mix_weight_down_block_inject.weight,
+                self.hc_lowrank,
+                self.hc_count,
+            )
         down_and_injection = self.input_mix_weight_down_block_inject(xn)
         split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
         lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
@@ -221,6 +242,7 @@ class GatedResidual(nn.Module):
         sm100 = current_platform.is_device_capability_family(100)
         sm90 = current_platform.is_device_capability(90)
         sm120 = current_platform.is_device_capability_family(120)
+        sm80 = current_platform.is_device_capability_family(80)
 
         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
             if num_tokens <= 32:
@@ -241,6 +263,14 @@ class GatedResidual(nn.Module):
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             # #66791 built the Triton kernel for long prefill.
             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
+                return hc_up_gate_mix_triton(lowrank, xn, w_up)
+
+        if not lora and sm80:
+            if self._use_hc_up_gate_mix_small_m and num_tokens < 32:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            if self._use_hc_up_gate_mix_triton and num_tokens >= 32:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         gate = self.input_mix_weight_up(lowrank)  # [M, D]

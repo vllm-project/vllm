@@ -28,8 +28,8 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    # TODO: create another `optional` test group for slow tests
-    - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
+    # test_acceptance_length.py requires >=40GB VRAM and runs in acceptance-length-test-large-models on H100.
+    - pytest -v -s -m 'not slow_test' tests/v1/spec_decode --ignore=tests/v1/spec_decode/test_acceptance_length.py
   mirror:
     amd:
       label: ":amd: (MI300 DPX) V1 Spec Decode"
@@ -44,6 +44,9 @@ steps:
       - vllm/models/hy_v4/amd/attention.py
       - vllm/models/hy_v4/amd/dfly.py
       - vllm/models/hy_v4/amd/dfly_speculator.py
+      commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+      - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
 
 - label: ":nvidia: (H200 MIG 35GB) Spec Decode Eagle 1: DeepSeek + Qwen"
   key: spec-decode-eagle-1-deepseek-qwen
@@ -208,6 +211,7 @@ steps:
       - vllm/transformers_utils/configs/speculators/
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
+      - vllm/v1/worker/extensible_kv_cache.py
 
 - label: ":nvidia: (H200 MIG 35GB) Spec Decode MTP DeepSeek + MiMo + GLM"
   key: spec-decode-mtp-deepseek-mimo
@@ -611,11 +615,11 @@ steps:
       - vllm/model_executor/kernels/linear/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H100) [Nightly] Spec Decode AL XPress"
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL XPress"
   key: spec-decode-xpress-nightly
   automatic_shard: true
-  timeout_in_minutes: 30
-  device: h100
+  timeout_in_minutes: 45
+  device: h200_35gb
   optional: true
   source_file_dependencies:
     - vllm/v1/spec_decode/

@@ -19,7 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -66,10 +66,7 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
-from vllm.model_executor.models.interfaces import (
-    pp_tensors_are_sequence_sharded,
-    requires_raw_input_tokens,
-)
+from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -92,6 +89,7 @@ from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patc
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
     DraftTokenIds,
     ECConnectorOutput,
     ModelRunnerOutput,
@@ -477,12 +475,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder
             )
-            self.pp_handler.sequence_sharded = pp_tensors_are_sequence_sharded(
-                self.model
-            )
 
         self.decode_query_len = (
-            self.num_speculative_steps
+            self.vllm_config.num_spec_tokens_for_verification
             + self.model_state.num_new_sampled_tokens_per_step
         )
 
@@ -517,11 +512,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.req_states, self.is_pooling_model, config_processors
         )
         if self.is_last_pp_rank and not self.is_pooling_model:
-            # Speculative verification uses native top-k/top-p masking even
-            # when target-only sampling can use FlashInfer's fused sampler.
-            if current_platform.is_rocm() or (
-                current_platform.is_cuda() and self.speculative_config is not None
-            ):
+            # Speculative verification and seeded sampling use native top-k/top-p
+            # masking even when target-only sampling uses FlashInfer's fused sampler.
+            if current_platform.is_rocm() or current_platform.is_cuda():
                 from vllm.v1.sample.ops.topk_topp_sampler import (
                     register_top_k_top_p_warmups,
                 )
@@ -580,10 +573,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logprobs_mode=self.model_config.logprobs_mode,
             )
             self.structured_outputs_worker = StructuredOutputsWorker(
-                max_num_logits=self.max_num_reqs * self.decode_query_len,
-                vocab_size=self.vocab_size,
-                device=self.device,
-                mask_stride=self.decode_query_len,
+                vocab_size=self.vocab_size, mask_stride=self.decode_query_len
             )
 
         if self.is_pooling_model and self.is_last_pp_rank:
@@ -598,14 +588,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # for the max capture size so they can be sliced per batch.
             # Save as persistent member so runtime can copy received data
             # into the same addresses that the CUDA graphs captured.
-            self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
-                batch_size=self.max_num_tokens,
-                dtype=self.model_config.dtype,
-                device=self.device,
-            )
             assert self.pp_handler is not None
-            self.pp_handler.add_positions_buffer(
-                self.intermediate_tensors,
+            self.intermediate_tensors = self.pp_handler.allocate_intermediate_tensors(
+                self.model,
+                self.model_config.dtype,
                 self.max_num_tokens,
                 self.model_config.mrope_num_dims,
             )
@@ -635,7 +621,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return speculator.model
 
     @contextmanager
-    def draft_context(self) -> Iterator[None]:
+    def draft_context(self) -> Generator[None]:
         """Build and run the draft model in its own workspace lane and as the
         only pipeline stage: it runs whole on the last PP rank."""
         with use_workspace_lane(self._draft_workspace_lane), single_pp_stage():
@@ -672,7 +658,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @functools.cached_property
     def main_stream(self) -> torch.cuda.Stream:
-        # Cache the default CUDA stream to avoid lookup overhead.
+        # Cache the current CUDA stream to avoid lookup overhead.
         return torch.cuda.current_stream(self.device)
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
@@ -892,7 +878,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
-            self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+            self.kv_connector = get_kv_connector(
+                self.vllm_config,
+                self.kv_cache_config,
+                kv_caches_dict,
+                self.output_copy_stream,
+            )
 
             # AuxOutput connector requires resolved kv_cache_config.
             if self.vllm_config.aux_output_config.enabled:
@@ -926,6 +917,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
+        allow_skip_drafts: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -974,6 +966,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dummy_scheduler_output = SchedulerOutput.make_empty()
         dummy_scheduler_output.total_num_scheduled_tokens = num_tokens
         dummy_scheduler_output.num_scheduled_tokens = num_scheduled_tokens
+        dummy_scheduler_output.num_spec_tokens_to_schedule = self.num_speculative_steps
+        dummy_scheduler_output.skip_drafts = allow_skip_drafts
 
         # Disable any use of KVConnector for dummy runs.
         self.kv_connector.set_disabled(True)
@@ -1019,6 +1013,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         aux_hidden_states = self.execute_model_state.aux_hidden_states
         dp_sync_state = self.execute_model_state.dp_sync_state
+        num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
         self.execute_model_state = None
 
         self.step_timing.forward_end()
@@ -1054,13 +1049,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     ),
                     last_sampled=self.req_states.last_sampled_tokens,
                     next_prefill_tokens=self.req_states.next_prefill_tokens,
-                    temperature=self.sampler.sampling_states.temperature.gpu,
+                    temperature=self.sampler.sampling_states.draft_temperature.gpu,
                     seeds=self.sampler.sampling_states.seeds.gpu,
                     dp_sync_state=dp_sync_state,
                     dummy_run=True,
                     skip_attn_for_dummy_run=skip_attn,
                     mm_inputs=mm_inputs,
                     is_profile=is_profile,
+                    num_speculative_tokens=num_spec_tokens,
                 )
             self.step_timing.drafter_end()
 
@@ -1218,6 +1214,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        pp_handler=self.pp_handler,
                     )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -1310,11 +1307,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for mm_hash in scheduler_output.free_encoder_mm_hashes:
                 self.encoder_cache.free_encoder_cache(mm_hash)
 
-    def update_pp_decode_requests(self):
+    def update_pp_decode_requests(self, has_forward: bool = True):
         # For non-last PP ranks, update decode requests with sampler output from
         # the prior step in which they were scheduled (pp_size steps ago).
         if self.pp_handler is not None:
-            outputs = self.pp_handler.get_prev_sampled_outputs()
+            outputs = self.pp_handler.get_prev_sampled_outputs(has_forward)
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
 
@@ -1883,11 +1880,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
-    ) -> ModelRunnerOutput | IntermediateTensors | None:
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        # Drain transfers that still read pages this step may reuse.
+        self.kv_connector.handle_preemptions(scheduler_output)
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
-            self.update_pp_decode_requests()
+            has_forward = scheduler_output.total_num_scheduled_tokens > 0
+            self.update_pp_decode_requests(has_forward)
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
@@ -1905,9 +1905,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
-                return self._merge_ec_connector_no_forward(
+                output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
+                return self.kv_connector.add_kv_checksums(output)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -1962,15 +1963,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
-            return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+            output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+            return self.kv_connector.add_kv_checksums(output)
 
         cudagraph_stats = None
         if not dummy_run:
+            assert batch_req_state is not None
+            if self.adaptive_verification is not None and self.pcp_manager is None:
+                num_toks = self.adaptive_verification.refill_draft_budget(
+                    batch_desc,
+                    dp_sync_state,
+                    num_toks,
+                    decode_graph_eligible=batch_req_state.decode_graph_eligible,
+                )
+                batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
-            assert batch_req_state is not None
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
@@ -2158,30 +2168,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 model_inputs["input_ids"] = None
             model_inputs["inputs_embeds"] = None
 
-            # Prepare the intermediate tensors. CUDA graph padding can differ
-            # between pipeline stages, so copy only the unpadded tokens.
             assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
-            if not dummy_run:
-                num_tokens = input_batch.num_tokens
-                received = intermediate_tensors.tensors
-                for k, v in self.intermediate_tensors.tensors.items():
-                    t = received[k][:num_tokens]
-                    # Some PP transports receive into the persistent tensors.
-                    if t.data_ptr() != v.data_ptr():
-                        # A sequence-sharded tensor has fewer rows than tokens.
-                        v[: t.shape[0]].copy_(t)
-                assert self.pp_handler is not None
-                self.pp_handler.check_sequence_shard(
-                    intermediate_tensors,
-                    num_tokens,
-                    input_batch.num_tokens_after_padding,
+            assert self.pp_handler is not None
+            model_inputs["intermediate_tensors"] = (
+                self.pp_handler.prepare_intermediate_tensors(
+                    self.intermediate_tensors,
+                    None if dummy_run else intermediate_tensors,
+                    model_inputs["positions"],
+                    input_batch,
                 )
-                self.pp_handler.receive_positions(
-                    intermediate_tensors, model_inputs["positions"], num_tokens
-                )
-            n = input_batch.num_tokens_after_padding
-            model_inputs["intermediate_tensors"] = self.intermediate_tensors[:n]
+            )
             del intermediate_tensors
 
         # Update the EPLB meta.
@@ -2289,8 +2286,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         if not self.is_last_pp_rank:
-            # Non-last PP rank: return IntermediateTensors for sending. Send only
-            # the unpadded tokens; the next stage pads for its own CUDA graphs.
+            # Non-last PP rank: return IntermediateTensors for sending. The first
+            # num_tokens rows of each tensor hold all its unpadded tokens, also of
+            # a sequence-parallel shard, as PPHandler.copy_received expects; the
+            # next stage pads for its own CUDA graphs.
             assert output_intermediate_tensors is not None
             assert self.pp_handler is not None
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
@@ -2305,7 +2304,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @step_eplb_after()
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
-    ) -> AsyncOutput | ModelRunnerOutput | None:
+    ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -2344,7 +2343,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
             # The first PP rank holds the encoder cache, so pass its EC output on.
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            return self.kv_connector.add_kv_checksums(output)
 
         # Last rank: sample tokens
         assert hidden_states is not None
@@ -2388,7 +2388,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Prepare the model runner output.
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
-            sampled_token_ids=None,  # type: ignore
+            sampled_token_ids=None,
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
@@ -2471,7 +2471,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     num_rejected,
                     self.req_states.last_sampled_tokens,
                     self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.draft_temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
                     num_speculative_tokens=num_spec_tokens,
                     dp_sync_state=dp_sync_state,
@@ -2504,7 +2504,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
-        return async_output
+        if self.speculator is not None and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before the drafter's KV writes.
+            async_output.wait_for_stream(self.main_stream)
+
+        return self.kv_connector.add_kv_checksums(async_output)
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch
@@ -2528,7 +2532,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
-    def pool(self) -> AsyncPoolingOutput | ModelRunnerOutput | None:
+    def pool(self) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -2545,7 +2549,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not self.is_last_pp_rank:
             self.postprocess_num_computed_tokens(input_batch)
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            return self.kv_connector.add_kv_checksums(output)
 
         assert self.pooling_runner is not None
         pooler_output, finished_mask = self.pooling_runner.pool(
@@ -2567,7 +2572,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.postprocess_num_computed_tokens(input_batch)
-        return async_output
+        return self.kv_connector.add_kv_checksums(async_output)
 
     def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
         # Update the number of computed tokens.
