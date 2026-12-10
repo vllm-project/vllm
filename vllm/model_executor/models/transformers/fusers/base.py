@@ -117,7 +117,7 @@ class RewriteFuser(BaseFuser):
     def fuse(
         self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
     ) -> nn.Module:
-        """Fuse an already-validated `module` in place (see `Fusers.__getitem__`).
+        """Fuse an already-validated `module` in place (see `Fusers.select`).
 
         Builds the merged submodule and binds the compiled forward."""
         self.update_attrs(module, prefix, vllm_config)

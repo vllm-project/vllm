@@ -476,6 +476,79 @@ def test_distributed(
     )
 
 
+def replicate_first_mlp(config):
+    config.base_model_tp_plan = {
+        **{
+            k: v
+            for k, v in (config.base_model_tp_plan or {}).items()
+            if ".mlp." not in k
+        },
+        "layers.1.mlp.gate_proj": "colwise",
+        "layers.1.mlp.up_proj": "colwise",
+        "layers.1.mlp.down_proj": "rowwise",
+    }
+    return config
+
+
+def check_mixed_mlp_tp_projections(model):
+    replicated, sharded = model.model.layers
+    assert isinstance(replicated.mlp.gate_proj, ReplicatedLinear)
+    assert isinstance(replicated.mlp.up_proj, ReplicatedLinear)
+    assert isinstance(replicated.mlp.down_proj, ReplicatedLinear)
+    assert replicated.mlp.gate_proj.weight.shape == (256, 128)
+    assert isinstance(sharded.mlp.gate_up_proj, MergedColumnParallelLinear)
+    assert sharded.mlp.gate_up_proj.weight.shape == (256, 128)
+    return True
+
+
+@multi_gpu_test(num_gpus=2)
+def test_merged_projections_follow_tp_plan(vllm_runner, tmp_path, monkeypatch):
+    """Load real weights and retain full replicated MLPs alongside sharded MLPs."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from vllm import SamplingParams
+
+    # Use IEEE FP32 dot products for comparison with the CPU reference.
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=128,
+    )
+    reference = LlamaForCausalLM(config).eval()
+    reference.save_pretrained(tmp_path)
+    input_ids = [1, 4, 7, 9]
+    with torch.no_grad():
+        expected = reference(torch.tensor([input_ids])).logits[0, -1].log_softmax(-1)
+
+    with vllm_runner(
+        str(tmp_path),
+        model_impl="transformers",
+        tensor_parallel_size=2,
+        hf_overrides=replicate_first_mlp,
+        max_logprobs=128,
+        skip_tokenizer_init=True,
+        dtype="float32",
+        max_model_len=32,
+        max_num_seqs=1,
+        enforce_eager=True,
+        kv_cache_memory_bytes=64 * 1024 * 1024,
+    ) as runner:
+        assert runner.apply_model(check_mixed_mlp_tp_projections) == [True, True]
+        output = runner.llm.generate(
+            [{"prompt_token_ids": input_ids}],
+            SamplingParams(temperature=0, max_tokens=1, logprobs=128),
+        )[0].outputs[0]
+        actual = torch.tensor([output.logprobs[0][i].logprob for i in range(128)])
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize(
     "model, quantization_kwargs",
     [

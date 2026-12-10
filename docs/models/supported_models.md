@@ -33,6 +33,13 @@ If the Transformers model implementation follows all the steps in [writing a cus
     - Expert parallel
     - Pipeline parallel
 
+When a model declares a tensor parallel plan, sibling linear projections are
+merged into a column-parallel projection only if all of them use `colwise`.
+GLU fusion also requires its down projection, if present, to use `rowwise`.
+Other combinations are replaced individually according to the plan; unspecified
+projections are replicated. Models without a plan retain heuristic sharding
+during fusion.
+
 Checking if the modeling backend is Transformers is as simple as:
 
 ```python

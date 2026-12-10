@@ -1378,6 +1378,69 @@ def test_merged_name_is_unique_per_linear_names():
     assert ab_c.merged_name == dup.merged_name
 
 
+@pytest.mark.parametrize(
+    ("style", "expected_fused"),
+    [
+        ("colwise", True),
+        ("replicate", False),
+        ("rowwise", False),
+        ("colwise_gather_output", False),
+        (None, False),
+    ],
+)
+def test_merged_column_fuser_respects_tp_plan(
+    style, expected_fused, default_vllm_config
+):
+    """One incompatible or unspecified projection must prevent merged sharding."""
+    with torch.device("meta"):
+        module = FourParallelLinears()
+    tp_plan = {
+        f"model.parallel.{name}": "colwise" for name, _ in module.named_children()
+    }
+    if style is None:
+        del tp_plan["model.parallel.proj_a"]
+    else:
+        tp_plan["model.parallel.proj_a"] = style
+    fusers = Fusers(module, default_vllm_config, tp_plan=tp_plan)
+    selected = fusers.select(module, "model.parallel")
+    assert (
+        any(isinstance(f, MergedColumnParallelFuser) for f in selected)
+        is expected_fused
+    )
+
+
+def test_glu_fuser_uses_each_instances_tp_plan(default_vllm_config):
+    """A cached GLU pattern must not shard the replicated MLP of another layer."""
+    with torch.device("meta"):
+        model = nn.ModuleList([GLUMLP(), GLUMLP()])
+    tp_plan = {
+        f"model.{i}.{name}": style
+        for i, styles in enumerate(
+            [("replicate", "replicate", "replicate"), ("colwise", "colwise", "rowwise")]
+        )
+        for name, style in zip(("gate_proj", "up_proj", "down_proj"), styles)
+    }
+    fusers = Fusers(model, default_vllm_config, tp_plan=tp_plan)
+    assert not fusers.select(model[0], "model.0")
+    assert isinstance(fusers.select(model[1], "model.1")[0], GLUFuser)
+    assert not fusers.select(model[0], "model.0")
+
+
+@pytest.mark.parametrize("style", ["replicate", "rowwise_split_input", None])
+def test_glu_fuser_preserves_down_projection_tp_style(style, default_vllm_config):
+    """GLU fusion must not replace an incompatible down projection with rowwise."""
+    with torch.device("meta"):
+        module = GLUMLP()
+    tp_plan = {
+        "model.mlp.gate_proj": "colwise",
+        "model.mlp.up_proj": "colwise",
+    }
+    if style is not None:
+        tp_plan["model.mlp.down_proj"] = style
+    fusers = Fusers(module, default_vllm_config, tp_plan=tp_plan)
+    assert not any(isinstance(f, GLUFuser) for f in fusers.select(module, "model.mlp"))
+
+
 def test_heterogeneous_instances_fall_back_to_merged_column_fuser(
     default_vllm_config,
 ):
@@ -1397,8 +1460,10 @@ def test_heterogeneous_instances_fall_back_to_merged_column_fuser(
     assert any(isinstance(f, MergedColumnParallelFuser) for f in candidates)
 
     fusers = Fusers(container, default_vllm_config)
-    assert isinstance(fusers[container.compatible][0], QKVFuser)
-    assert isinstance(fusers[container.incompatible][0], MergedColumnParallelFuser)
+    assert isinstance(fusers.select(container.compatible)[0], QKVFuser)
+    assert isinstance(
+        fusers.select(container.incompatible)[0], MergedColumnParallelFuser
+    )
 
 
 @pytest.mark.parametrize("kv_heads", [1, 2])

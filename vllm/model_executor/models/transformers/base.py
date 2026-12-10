@@ -87,6 +87,7 @@ from vllm.model_executor.models.transformers.utils import (
     can_enable_torch_compile,
     decoder_mutates_inputs_embeds,
     get_feature_request_tip,
+    get_tp_style,
     has_bidirectional_attention,
     infer_dynamic_arg_dims,
     init_on_device_without_buffers,
@@ -714,7 +715,7 @@ class Base(
                 type(self.model).__name__,
             )
         # Decoder layers are detected as they are built, after their pre-replace hook
-        fusers = Fusers(root, self.vllm_config, skip=decoder_layers)
+        fusers = Fusers(root, self.vllm_config, skip=decoder_layers, tp_plan=tp_plan)
 
         def _materialise(module: nn.Module, prefix: str) -> nn.Module:
             """Initialise `module` as `__init__` would, so it can be offloaded early."""
@@ -774,12 +775,8 @@ class Base(
             qual_name = maybe_prefix(prefix, child_name)
             # Replace modules as needed
             if isinstance(child_module, nn.Linear):
-                generator = (p for p in tp_plan if re.match(p, qual_name))
-                pattern = next(generator, None)
-                # Some weight loaders expect all linear layers to inherit
-                # LinearBase, so we set a default style which causes any
-                # unspecified layers to be replaced with ReplicatedLinear
-                style = tp_plan.get(pattern, "replicate")
+                # Unspecified layers must still inherit LinearBase for weight loading.
+                style = get_tp_style(tp_plan, qual_name)
                 new_module = replace_linear_class(
                     child_module, style, self.quant_config, prefix=qual_name
                 )
@@ -791,7 +788,7 @@ class Base(
                 )
             elif isinstance(child_module, nn.LayerNorm):
                 new_module = replace_layernorm_class(child_module)
-            elif child_module_fusers := fusers[child_module]:
+            elif child_module_fusers := fusers.select(child_module, qual_name):
                 for fuser in child_module_fusers:
                     register_fusion(fuser, qual_name, child_module)
                     new_module = fuser.fuse(new_module, qual_name, self.vllm_config)

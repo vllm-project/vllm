@@ -29,10 +29,12 @@ from typing import (
     TypeAlias,
     TypeVar,
     Union,
+    cast,
     get_args,
     get_origin,
 )
 
+import regex as re
 import torch
 from torch import nn
 from transformers import AutoModel
@@ -117,6 +119,12 @@ Style = Literal[
     "colwise_gather_output",
     "rowwise_split_input",
 ]
+
+
+def get_tp_style(tp_plan: dict[str, str], prefix: str) -> Style:
+    """Resolve a projection's TP style, replicating unspecified projections."""
+    pattern = next((p for p in tp_plan if re.match(p, prefix)), None)
+    return cast(Style, tp_plan.get(pattern, "replicate"))
 
 
 def replace_linear_class(
