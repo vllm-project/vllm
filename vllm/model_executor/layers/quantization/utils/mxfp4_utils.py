@@ -5,13 +5,10 @@ from typing import Any
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kernels
 from vllm.utils.torch_utils import direct_register_custom_op
-
-logger = init_logger(__name__)
 
 
 def should_use_gfx1250_mx_scale_swizzle() -> bool:
@@ -63,7 +60,7 @@ def mx_scale_kwargs(scale):
     return {"weight_scale": scale}
 
 
-def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
+def _swizzle_mxfp4(quant_tensor, scale, num_warps=8, scale_kwidth=4):
     """Weight swizzle for mxfp4 moe, used for OAI mxfp4 kernel."""
     assert has_triton_kernels()
     if get_triton_kernels_version() == "3.8":
@@ -148,10 +145,18 @@ def _swizzle_mxfp4(quant_tensor, scale, num_warps=8):
         from aiter.ops.triton.utils.shuffle import shuffle_scale_moe
 
         assert (
-            scale.dim() == 3 and scale.shape[-1] % 32 == 0 and scale.shape[-2] % 4 == 0
-        ), f"GFX1250 scale swizzle needs (E,K_SCALE%4,N%32); got {tuple(scale.shape)}"
+            scale.dim() == 3
+            and scale.shape[-1] % 32 == 0
+            and scale.shape[-2] % scale_kwidth == 0
+        ), (
+            f"GFX1250 scale swizzle needs (E,K_SCALE%{scale_kwidth},N%32);"
+            f"got {tuple(scale.shape)}"
+        )
         scale = shuffle_scale_moe(
-            scale, arch="gfx1250", preshuffle_factor=32, scale_kwidth=4
+            scale,
+            arch="gfx1250",
+            preshuffle_factor=32,
+            scale_kwidth=scale_kwidth,
         )
 
     quant_tensor = convert_layout(
