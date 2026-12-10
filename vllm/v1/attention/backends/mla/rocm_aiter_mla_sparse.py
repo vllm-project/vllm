@@ -59,6 +59,9 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
 from vllm.v1.attention.ops.mxfp4_mla.store import store_mxfp4_mla
+from vllm.v1.attention.ops.octave_mla import rotation as octave3_rotation
+from vllm.v1.attention.ops.octave_mla import row_bytes as octave3_row_bytes
+from vllm.v1.attention.ops.octave_mla.store import store_octave3_mla
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     build_ragged_indices_from_dense,
     rocm_sparse_attn_decode_bf16,
@@ -651,6 +654,13 @@ def compact_topk_to_ragged(
     )
 
 
+# Packed latent KV dtypes: name -> (row_bytes(latent), store(kv_c, slots, cache)).
+_PACKED_LATENT_DTYPES = {
+    "mxfp4_mla": (mxfp4_row_bytes, store_mxfp4_mla),
+    "octave3_mla": (octave3_row_bytes, store_octave3_mla),
+}
+
+
 class ROCMAiterMLASparseBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -660,6 +670,7 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "mxfp4_mla",
+        "octave3_mla",
         "fp8_ds_mla",
     ]
 
@@ -1415,7 +1426,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         # Dense-MHA prefill gathers cache rows into a bf16 workspace and would
         # misread packed mxfp4_mla rows.
         self.supports_dense_mha_prefill = (  # type: ignore[misc]
-            sinks is None and kv_cache_dtype != "mxfp4_mla"
+            sinks is None and kv_cache_dtype not in _PACKED_LATENT_DTYPES
         )
         self.masked_mha_available = False
 
@@ -1442,16 +1453,19 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         self.qk_rope_head_dim: int = mla_args["qk_rope_head_dim"]
         rank = self.kv_lora_rank
-        if kv_cache_dtype == "mxfp4_mla" and (rank < 128 or rank & (rank - 1)):
+        if kv_cache_dtype in _PACKED_LATENT_DTYPES and (
+            rank < 128 or rank & (rank - 1)
+        ):
             # The read loads each packed row as int32 words into one
             # power-of-two tile.
             raise ValueError(
-                f"mxfp4_mla needs kv_lora_rank to be a power of two >= 128, got {rank}"
+                f"{kv_cache_dtype} needs kv_lora_rank to be a power of two >= 128, "
+                f"got {rank}"
             )
-        if kv_cache_dtype == "mxfp4_mla" and self.qk_rope_head_dim != 0:
+        if kv_cache_dtype in _PACKED_LATENT_DTYPES and self.qk_rope_head_dim != 0:
             raise ValueError(
-                "mxfp4_mla stores only the latent, so it needs a rope-free (NoPE) "
-                f"model; got qk_rope_head_dim={self.qk_rope_head_dim}"
+                f"{kv_cache_dtype} stores only the latent, so it needs a rope-free "
+                f"(NoPE) model; got qk_rope_head_dim={self.qk_rope_head_dim}"
             )
 
         self.pcp_dcp_kv_gather = self.pcp_world_size > 1 and self.dcp_world_size > 1
@@ -1544,7 +1558,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         k_scale: torch.Tensor,
         skip_scale: bool = False,
     ) -> None:
-        if kv_cache_dtype != "mxfp4_mla":
+        if kv_cache_dtype not in _PACKED_LATENT_DTYPES:
             return super().do_kv_cache_update(
                 kv_c_normed,
                 k_pe,
@@ -1557,10 +1571,12 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         if kv_cache.numel() == 0:
             return
         assert k_pe.numel() == 0, (
-            f"mxfp4_mla expects a rope-free latent, got k_pe with {k_pe.numel()} "
-            "elements"
+            f"{kv_cache_dtype} expects a rope-free latent, got k_pe with "
+            f"{k_pe.numel()} elements"
         )
-        store_mxfp4_mla(kv_c_normed, slot_mapping.flatten(), kv_cache)
+        _PACKED_LATENT_DTYPES[kv_cache_dtype][1](
+            kv_c_normed, slot_mapping.flatten(), kv_cache
+        )
 
     def record_logical_topk_ready(self) -> None:
         # Only the HiSparse top-k conversion waits on this event.
@@ -1632,12 +1648,21 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     self.sinks.reshape(1, self.num_heads, 1),
                     q.shape[1],
                 ).reshape(-1)
-            is_mxfp4 = self.kv_cache_dtype == "mxfp4_mla"
-            row_width = mxfp4_row_bytes(self.kv_lora_rank) if is_mxfp4 else q.shape[-1]
+            packed = _PACKED_LATENT_DTYPES.get(self.kv_cache_dtype)
+            row_width = packed[0](self.kv_lora_rank) if packed else q.shape[-1]
             kv = kv_c_and_k_pe_cache.view(-1, 1, row_width)
             if kv_indptr is None:
                 kv_indptr = attn_metadata.paged_kv_indptr
                 kv_indices = attn_metadata.paged_kv_indices
+            assert kv_indptr is not None
+            # octave3_mla rows hold the rotated latent: attend in that space.
+            rot = (
+                octave3_rotation(self.kv_lora_rank, q.device, q.dtype)
+                if self.kv_cache_dtype == "octave3_mla"
+                else None
+            )
+            if rot is not None:
+                q = q @ rot
             decode_num_splits = (
                 rocm_sparse_decode_bf16_num_splits(
                     num_tokens,
@@ -1678,6 +1703,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     ragged_indptr=kv_indptr,
                     kv_cache_dtype=self.kv_cache_dtype,
                 )
+            if rot is not None:
+                output = output @ rot.T
             output = AiterMLAHelper.get_mla_unpadded_o(self.num_heads, output)
             return output, None
 
