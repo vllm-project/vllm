@@ -6,7 +6,7 @@ set -euox pipefail
 # Check multiple indicators:
 if [ -e /dev/kfd ] || \
     [ -d /opt/rocm ] || \
-    command -v rocm-smi &> /dev/null || \
+    command -v amd-smi &> /dev/null || \
     [ -n "${ROCM_HOME:-}" ]; then
     IS_ROCM=1
 else

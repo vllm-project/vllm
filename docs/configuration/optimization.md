@@ -53,6 +53,14 @@ Set it below 1.0 only to leave memory for something vLLM doesn't measure:
 - **KV connectors that allocate their own device buffers**, which they do after the
   KV cache is sized (for example the HF3FS connector's copy buffers).
 
+Once the KV cache is sized, vLLM limits how much memory PyTorch's caching allocator
+may reserve, so that it releases cached blocks rather than taking the memory kept for
+other allocations. On ROCm, PyTorch also allocates from
+[expandable segments](https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+from then on, so that at that limit it can release free memory even from a block that
+is partly in use, instead of failing with fragmented memory. Set
+`PYTORCH_ALLOC_CONF=expandable_segments:False` to keep its default segments.
+
 On other platforms (TPU, XPU, CPU and others), and where vLLM falls back to
 estimate-based sizing, `gpu_memory_utilization` still sets the fraction of device memory
 vLLM uses for weights, activations and the KV cache: it defaults to 0.92, and a higher
@@ -105,8 +113,12 @@ You can tune the performance by adjusting `max_num_batched_tokens`:
 - If `max_num_batched_tokens` is the same as `max_model_len`, that's almost the equivalent to the V0 default scheduling policy (except that it still prioritizes decodes).
 
 !!! warning
-    When chunked prefill is disabled, `max_num_batched_tokens` must be greater than `max_model_len`.  
-    In that case, if `max_num_batched_tokens < max_model_len`, vLLM may crash at server start‑up.
+    When you disable chunked prefill, set `max_num_batched_tokens` to at least `max_model_len`.
+    The longest allowed prompt must fit in one scheduling step, including any limit set by
+    `max_num_scheduled_tokens` and the space reserved for speculative decoding.
+    Generation leaves room for one output token. If the engine discovers at startup that a
+    model has no KV cache, it disables chunked prefill and prefix caching and lowers the
+    effective context length when necessary to fit this budget.
 
 ```python
 from vllm import LLM

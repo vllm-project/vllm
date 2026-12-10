@@ -133,6 +133,28 @@ ignore-var-parameters = true
 [tool.ruff.format]
 docstring-code-format = true
 
+[tool.ty]
+baseline = "tools/pre_commit/ty-baseline.json"
+
+[tool.ty.src]
+include = ["vllm", "tests"]
+exclude = ["**/third_party/**"]
+
+[tool.ty.rules]
+# Minimize noise from optional/extra dependencies not installed in pre-commit environment
+import-not-found = "ignore"
+
+[[tool.ty.overrides]]
+# Tests deliberately pass mocks and stand-ins where real types are expected,
+# and a None where an attribute is expected fails the test anyway
+include = ["tests/**", "**/test_*.py"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+missing-union-attribute = "ignore"
+
+# Not run in CI, mirrors the ty config above for mypy users
 [tool.mypy]
 files = ["vllm", "tests"]
 exclude = ["/third_party/"]
@@ -143,8 +165,7 @@ follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 module = "tests.*"
-disable_error_code = ["arg-type", "assignment"]
-enable_error_code = ["method-assign"]
+disable_error_code = ["arg-type", "assignment", "union-attr"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -206,12 +227,6 @@ directory = "htmlcov"
 
 [tool.coverage.xml]
 output = "coverage.xml"
-
-[tool.ty.src]
-respect-ignore-files = true
-
-[tool.ty.environment]
-python = "./.venv"
 
 [tool.typos.files]
 # these files may be written in non english words
