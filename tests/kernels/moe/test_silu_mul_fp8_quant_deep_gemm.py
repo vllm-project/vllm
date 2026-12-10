@@ -34,6 +34,7 @@ pytestmark = pytest.mark.skipif(
 
 CASES = [
     (1, 1, 128, fp8_dtype),
+    (8, 1, 7168, fp8_dtype),
     (1, 4, 128 * 1, fp8_dtype),
     (2, 4, 128 * 2, fp8_dtype),
     (1, 4, 128 * 3, fp8_dtype),
