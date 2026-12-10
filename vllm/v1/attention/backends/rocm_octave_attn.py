@@ -20,6 +20,7 @@ from typing import ClassVar
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.platforms import current_platform
@@ -323,8 +324,13 @@ class RocmOctaveAttentionImpl(AttentionImpl):
                 "ROCM_OCTAVE kernels need ROCm, head_size=256 and 64 rotary "
                 f"dims; got head_size={head_size}, rotary dims={rope_dim}"
             )
-        # The MFMA decode takes up to 256 splits (octave_decode_mfma_cdna.cu).
-        self._split_cap = 256 if _kernel_tier() == "mfma" else None
+        # The MFMA decode takes up to VLLM_OCTAVE_MFMA_MAX_SPLITS splits
+        # (default 256, at most 1024; octave_decode_mfma_cdna.cu).
+        self._split_cap = (
+            max(1, min(envs.VLLM_OCTAVE_MFMA_MAX_SPLITS, 1024))
+            if _kernel_tier() == "mfma"
+            else None
+        )
 
         self.max_num_kv_splits = (
             vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph
