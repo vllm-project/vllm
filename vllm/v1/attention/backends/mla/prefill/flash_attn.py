@@ -647,6 +647,16 @@ class FlashAttnPrefillBackend(MLAPrefillBackend):
             attn_out, lse = attn_out[0], attn_out[1]
         if self._is_aiter_triton_fa and lse is not None:
             lse = lse.transpose(0, 1).contiguous()
+        elif (
+            not self._is_vllm_fa
+            and current_platform.is_rocm()
+            and lse is not None
+            and lse.shape == (q.shape[0], q.shape[1])
+        ):
+            # Upstream flash_attn on ROCm returns token-major LSE
+            # (query_tokens, heads), while MLA state merging expects
+            # head-major (heads, query_tokens).
+            lse = lse.transpose(0, 1).contiguous()
 
         # Upstream flash_attn on ROCm may return a head-major output.
         # merge_attn_states needs token-major partials, so normalize it here.
