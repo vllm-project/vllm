@@ -233,7 +233,14 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             "THINK_END": DSML_THINK_END,
             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
             "TOOL_END": DSML_TOOL_END,
-            "INVOKE_PREFIX": DSML_INVOKE_PREFIX,
+            "INVOKE_PREFIX": (
+                DSML_INVOKE_PREFIX,
+                # Accept the singular start marker only when it introduces an invoke.
+                *(
+                    f"<{_DSML}tool_call>{gap}{DSML_INVOKE_PREFIX}"
+                    for gap in ("", "\n", "\r\n", " ")
+                ),
+            ),
             "INVOKE_NAME_END": DSML_INVOKE_NAME_END,
             "INVOKE_END": DSML_INVOKE_END,
             "PARAM_START": DSML_PARAM_START,
