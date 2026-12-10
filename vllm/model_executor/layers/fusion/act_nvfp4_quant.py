@@ -197,7 +197,11 @@ direct_register_custom_op(
 
 
 def act_nvfp4_quant(
-    x: torch.Tensor, linear: LinearBase, act: str
+    x: torch.Tensor,
+    linear: LinearBase,
+    act: str,
+    *,
+    act_fn: torch.nn.Module | None = None,
 ) -> QuantizedActivation:
     """Fuse ReLU2 or exact GELU, selected by act ("relu2" or "gelu"), and block16
     NVFP4 with 128x4 swizzled scales."""
