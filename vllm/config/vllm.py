@@ -53,7 +53,7 @@ from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2309,6 +2309,17 @@ class VllmConfig:
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
         self._set_compile_ranges()
+
+        if (
+            self.parallel_config.all2all_timeout_seconds is not None
+            and self.parallel_config.all2all_backend not in ALL2ALL_TIMEOUT_BACKENDS
+        ):
+            raise ValueError(
+                "--all2all-timeout-seconds needs an all2all backend with a "
+                "configurable GPU timeout "
+                f"({', '.join(ALL2ALL_TIMEOUT_BACKENDS)}), but the backend in use is"
+                f" {self.parallel_config.all2all_backend!r}."
+            )
 
         if self.parallel_config.all2all_backend == "moonep":
             if (
