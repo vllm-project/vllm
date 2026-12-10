@@ -201,6 +201,21 @@ P99 ITL (ms):                            8.39
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
 
+!!! note
+    The benchmark client keeps idle connections open for reuse, while `vllm
+    serve` closes a connection that stays idle for `VLLM_HTTP_TIMEOUT_KEEP_ALIVE`
+    seconds (5 by default). A request that lands on a connection the server has
+    already closed is sent once more, provided no part of its response has
+    arrived yet, and the result then lists how many requests this happened to:
+
+    ```text
+    Requests retried on stale connections:      3
+    ```
+
+    The retry costs only the time the failed attempt took, but a large count
+    means the client is reusing connections the server no longer keeps: raise
+    `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` on the server.
+
 #### Understanding the Latency Metrics
 
 `vllm bench serve` measures latency at the benchmark client:
