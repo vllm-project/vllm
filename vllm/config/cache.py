@@ -174,6 +174,9 @@ def is_known_kv_cache_dtype(name: str) -> bool:
 
 
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
+MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
+QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
+"""SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
@@ -289,10 +292,11 @@ class CacheConfig:
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest
-    replay boundary and shared-prefix junctions. Positive values additionally
-    retain periodic checkpoints at the specified interval, which must be a
-    multiple of the scheduler block size. `None` retains checkpoints densely.
-    Applies only to sliding-window and Mamba cache groups."""
+    replay boundary and shared-prefix junctions. `None` retains checkpoints
+    densely. Positive values additionally retain periodic checkpoints at the
+    specified interval, which must be a multiple of the scheduler block size;
+    positive values apply only to sliding-window cache groups (Mamba and hybrid
+    Mamba models only allow `0` or `None`)."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -311,10 +315,14 @@ class CacheConfig:
     """The data type to use for the Mamba cache (both the conv as well as the
     ssm state). If set to 'auto', the data type will be inferred from the model
     config."""
-    mamba_ssm_cache_dtype: MambaDType = "auto"
+    mamba_ssm_cache_dtype: MambaSSMDType = "auto"
     """The data type to use for the Mamba cache (ssm state only, conv state will
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
-    for the ssm state will be determined by mamba_cache_dtype."""
+    for the ssm state will be determined by mamba_cache_dtype. 'int8' and 'fp8'
+    (E4M3FN) store one FP32 scale per state row; only Mamba2 decode and prefill
+    backends that declare these dtypes accept them (currently FlashInfer
+    ReplaySSM with Triton prefill). Decode writes honor the Mamba
+    stochastic-rounding settings; prefill uses nearest rounding."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the

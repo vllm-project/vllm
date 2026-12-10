@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import threading
 from contextlib import nullcontext
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import msgspec
 import pytest
@@ -17,6 +19,8 @@ import vllm.platforms as platforms
 from vllm.config import ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
+from vllm.v1.engine import EngineCoreReadyResponse
+from vllm.v1.engine import coordinator as coordinator_module
 from vllm.v1.engine import core as core_module
 from vllm.v1.engine import utils as engine_utils
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
@@ -31,6 +35,30 @@ from vllm.v1.engine.utils import (
 from vllm.v1.executor import UniProcExecutor, multiproc_executor
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
+    """The configured timeout bounds the wait, and expiry stops the child."""
+    context = MagicMock()
+    context.Pipe.return_value = (MagicMock(), MagicMock())
+    monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
+    # Nothing becomes ready, which is how an expired wait looks.
+    wait = MagicMock(return_value=[])
+    monkeypatch.setattr(connection, "wait", wait)
+    shutdown = MagicMock()
+    monkeypatch.setattr(coordinator_module, "shutdown", shutdown)
+    parallel_config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        data_parallel_coordinator_startup_timeout_seconds=300,
+    )
+
+    coordinator = coordinator_module.DPCoordinator(parallel_config)
+    with pytest.raises(RuntimeError, match="timeout=300 seconds"):
+        coordinator.wait_for_startup()
+
+    assert wait.call_args.kwargs["timeout"] == 300
+    shutdown.assert_called_once_with([context.Process.return_value])
 
 
 @pytest.mark.parametrize(
@@ -435,3 +463,77 @@ def test_wait_for_engine_startup_rejects_mismatched_engine_config():
 
     with pytest.raises(RuntimeError, match="Configuration mismatch detected"):
         _run_dp_startup_handshake(engine_hashes)
+
+
+def test_process_input_sockets_waits_for_dp_coordinator_ready():
+    """Input sockets must not receive the ready payload until the DP
+    coordinator replies READY, so bootstrapped frontends do not report ready
+    while DP startup is still blocked."""
+    identity = (0).to_bytes(2, "little")
+    expected_ready = EngineCoreReadyResponse(
+        max_model_len=128,
+        num_gpu_blocks=16,
+        block_size=16,
+        dp_stats_address=None,
+        dtype="bfloat16",
+        vllm_version="0.0.0",
+        world_size=1,
+        data_parallel_size=2,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+        data_parallel_rank=0,
+        max_num_seqs=16,
+        max_num_batched_tokens=128,
+        instance_id="test",
+        supports_lora=False,
+        max_loras=0,
+    )
+
+    proc = object.__new__(EngineCoreProc)
+    proc.tensor_ipc_receiver = None
+    proc._make_ready_response = lambda: expected_ready
+
+    server_ctx = zmq.Context()
+    input_router = server_ctx.socket(zmq.ROUTER)
+    coord_pub = server_ctx.socket(zmq.XPUB)
+    ready_event = Event()
+    thread_error: list[BaseException] = []
+
+    def run_input_sockets() -> None:
+        try:
+            proc.process_input_sockets([input_addr], coord_addr, identity, ready_event)
+        except BaseException as exc:
+            thread_error.append(exc)
+
+    try:
+        input_router.bind("tcp://127.0.0.1:0")
+        coord_pub.bind("tcp://127.0.0.1:0")
+        input_addr = input_router.getsockopt_string(zmq.LAST_ENDPOINT)
+        coord_addr = coord_pub.getsockopt_string(zmq.LAST_ENDPOINT)
+
+        thread = threading.Thread(target=run_input_sockets, daemon=True)
+        thread.start()
+
+        assert coord_pub.poll(timeout=5000) == zmq.POLLIN
+        assert coord_pub.recv() == b"\x01"
+
+        assert input_router.poll(timeout=200) == 0
+        assert not ready_event.is_set()
+
+        coord_pub.send(b"READY")
+
+        assert input_router.poll(timeout=5000) == zmq.POLLIN
+        recv_id, payload = input_router.recv_multipart()
+        assert recv_id == identity
+        assert (
+            msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
+            == expected_ready
+        )
+        assert ready_event.wait(timeout=5)
+    finally:
+        input_router.close(linger=0)
+        coord_pub.close(linger=0)
+        server_ctx.term()
+
+    assert not thread_error

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     )
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
     from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumScheduled
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
     from vllm.lora.request import LoRARequest
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 else:
     AuxOutputConnectorMetadata = object
     ECConnectorMetadata = object
+    KVChecksumScheduled = object
     KVConnectorMetadata = object
     KVCacheBlockCopy = object
     LoRARequest = object
@@ -308,6 +310,13 @@ class SchedulerOutput:
     # synchronously during this step (load_async=False).
     has_sync_kv_loads: bool = False
 
+    # Whether async KV loads or sends are in flight, so workers should poll
+    # the connector for finished transfers between steps.
+    has_pending_kv_transfers: bool = False
+
+    # KV blocks the workers checksum this step, when KV checksums are enabled.
+    kv_checksum_scheduled: KVChecksumScheduled | None = None
+
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 
@@ -321,8 +330,17 @@ class SchedulerOutput:
     # CoW copies to apply after zeroing new blocks and before forward.
     kv_cache_block_copies: list[KVCacheBlockCopy] | None = None
 
+    # Explicit per-Mamba-group prefill checkpoint exports:
+    # group_id -> {req_id: (query_offset, block_id)}.
+    # None when no request exports a prefill checkpoint in this step.
+    mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] | None = None
+
     # Scheduler-local; always None by the time this reaches a worker.
     kv_connector_block_state: KVConnectorBlockState | None = None
+
+    # KV checksums of producer requests finished since the last step, for
+    # connectors that send them in their own messages. Scheduler-local.
+    kv_checksums_to_send: dict[str, bytes] | None = None
 
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.

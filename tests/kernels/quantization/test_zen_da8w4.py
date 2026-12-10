@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the zentorch DA8W4 (W4A8) int4 linear and MoE paths on Zen CPUs.
+"""Tests for the zentorch DA8W4 (W4A8) int4 linear and MoE paths on Zen CPUs,
+plus the zentorch int8 (W8A8) scaled-mm weight-scale contract.
 
 The zentorch ops are mocked with reference implementations when zentorch is not
 installed, so the layout and dispatch contracts are covered in CI.
@@ -13,6 +14,12 @@ import torch
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.kernels.quant_utils import ref_dynamic_per_token_quant
+from vllm.model_executor.kernels.linear.int8.base import (
+    Int8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.int8.zentorch import (
+    ZentorchInt8LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearLayerConfig,
 )
@@ -137,6 +144,10 @@ def mock_zentorch_ops():
 
     lib_def = torch.library.Library("zentorch", "DEF")
     lib_def.define("zentorch_woq_repack_weight(Tensor unpacked_weight) -> Tensor")
+    lib_def.define(
+        "zentorch_woq_linear(Tensor input, Tensor weight, Tensor weight_scales, "
+        "Tensor? weight_zero_point, Tensor? bias) -> Tensor"
+    )
     lib_def.define(
         "zentorch_dynamic_qlinear(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? bias=None, *, "
@@ -305,6 +316,11 @@ def test_da8w4_apply_weights_matches_dequantized_reference(
 def test_da8w4_falls_back_to_w4a16_when_op_missing(monkeypatch):
     """Without zentorch_dynamic_qlinear the layer must not take the DA8W4 path."""
     monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mixed_precision.zentorch."
+        "current_platform.is_zen_cpu",
+        lambda: True,
+    )
+    monkeypatch.setattr(
         "vllm.model_executor.kernels.linear.mixed_precision.zentorch.has_zentorch_op",
         lambda ops: "zentorch_dynamic_qlinear" not in ops,
     )
@@ -386,6 +402,69 @@ def test_can_implement_group_size_must_divide_k(monkeypatch, group_size, expecte
     if not expected_ok:
         assert reason is not None
         assert "must divide input size" in reason
+
+
+# ---------------------------------------------------------------------------
+# Dense W8A8 (int8 scaled_mm)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trailing_one", [False, True])
+@pytest.mark.parametrize("scale_dtype", [torch.float32, torch.bfloat16])
+def test_zentorch_int8_weight_scale_is_f32(monkeypatch, trailing_one, scale_dtype):
+    """Per-channel scales are stored as fp32 (N,), matching the MoE experts."""
+    # process_weights_after_loading only rewrites parameters; is_supported()
+    # gates construction on the platform and the op, which it does not use.
+    monkeypatch.setattr(
+        ZentorchInt8LinearKernel,
+        "is_supported",
+        classmethod(lambda cls, compute_capability=None: (True, None)),
+    )
+    kernel = ZentorchInt8LinearKernel(
+        Int8LinearLayerConfig(
+            is_channelwise=True,
+            is_static_input_scheme=False,
+            input_symmetric=True,
+        ),
+        layer_param_names=[
+            "weight",
+            "weight_scale",
+            "input_scale",
+            "input_zero_point",
+            "azp_adj",
+        ],
+    )
+
+    n, k = 32, 16
+    # Small integers are exact in both fp32 and bf16.
+    values = torch.arange(1, n + 1, dtype=torch.float32)
+    scale = values.to(scale_dtype)
+    if trailing_one:
+        scale = scale.unsqueeze(-1)
+
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.randint(-128, 127, (n, k), dtype=torch.int8),
+            requires_grad=False,
+        ),
+    )
+    layer.register_parameter(
+        "weight_scale",
+        torch.nn.Parameter(scale, requires_grad=False),
+    )
+
+    kernel.process_weights_after_loading(layer)
+
+    weight_scale = layer.weight_scale
+    assert weight_scale.dtype == torch.float32
+    assert tuple(weight_scale.shape) == (n,)
+    assert weight_scale.is_contiguous()
+    torch.testing.assert_close(weight_scale, values)
+    assert layer.weight.dtype == torch.int8
+    assert tuple(layer.weight.shape) == (n, k)
+    assert layer.weight.is_contiguous()
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +767,10 @@ def test_zen_experts_score_every_routing_method_they_accept():
 
     # Laguna and MiniMax-M2 renormalize a biased sigmoid, not a softmax.
     assert zentorch_moe._ROUTING_SCORING[RoutingMethodType.MiniMax2] == (
+        "sigmoid",
+        True,
+    )
+    assert zentorch_moe._ROUTING_SCORING[RoutingMethodType.DeepSeekV3] == (
         "sigmoid",
         True,
     )
