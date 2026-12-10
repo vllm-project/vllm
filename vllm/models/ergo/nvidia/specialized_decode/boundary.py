@@ -54,6 +54,7 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.dual_norm i
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import (
     assert_not_capturing,
+    resolve_kernel,
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.mailbox import (
     SPIN_TIMEOUT_NS,
@@ -489,6 +490,29 @@ def _compile(
         Int32(capacity),
         current_cu_stream(),
     )
+
+
+@functools.cache
+def moe_resident_rows(tp: int, local_experts: int) -> int:
+    """Rows the MoE boundary keeps co-resident on an idle GPU (one 8-CTA
+    cluster per row). Its clusters publish their routed rows and spin on the
+    peers' clusters of the same rows, so a grid that needs a second wave could
+    wait on clusters a peer has not started. The same on every rank."""
+    compiled = _compile(tp, 0, 1, 2, 1e-6, 1e-6, 3 * tp * H, local_experts)
+    _, function = resolve_kernel(compiled, torch.accelerator.current_device_index())
+    config = cuda.CUlaunchConfig()
+    config.gridDimX, config.gridDimY, config.gridDimZ = 1, CLUSTER_N, 1
+    config.blockDimX, config.blockDimY, config.blockDimZ = THREADS, 1, 1
+    config.sharedMemBytes = SMEM_BYTES + FINALIZE_SMEM_BYTES
+    cluster = cuda.CUlaunchAttribute()
+    cluster.id = cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+    cluster.value.clusterDim.x, cluster.value.clusterDim.y = 1, CLUSTER_N
+    cluster.value.clusterDim.z = 1
+    config.attrs, config.numAttrs = [cluster], 1
+    status, clusters = cuda.cuOccupancyMaxActiveClusters(function, config)
+    if status != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"boundary occupancy query failed: {status}")
+    return int(clusters)
 
 
 class FusedBoundary:
