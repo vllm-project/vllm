@@ -790,11 +790,31 @@ class _PlannedEplbTestModel(_EplbTestModel):
         return self._initial
 
 
+class _FusedMoEPlannedEplbTestModel(_EplbTestModel):
+    """Two FusedMoE layers, each holding the plan row it loaded (or None)."""
+
+    def __init__(self, rows: list[np.ndarray | None]):
+        super().__init__(num_experts=4, num_redundant=2)
+        self.num_moe_layers = 2
+        self.expert_weights = [
+            [torch.zeros(self.num_local_physical_experts, 1)] for _ in range(2)
+        ]
+        self.moe_layers = [
+            SimpleNamespace(
+                eplb_state=EplbLayerState(),
+                routed_experts=SimpleNamespace(initial_placement=row),
+            )
+            for row in rows
+        ]
+
+
 def _add_planned_model(
     monkeypatch,
     initial: torch.Tensor | None,
     rebalance: bool = True,
     initial_placement: str | None = None,
+    model: _EplbTestModel | None = None,
+    model_name: str | None = None,
 ) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -827,7 +847,9 @@ def _add_planned_model(
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     state = EplbState(parallel_config, torch.device("cpu"))
     model_config = _EplbTestModelConfig("planned")
-    state.add_model(_PlannedEplbTestModel(initial), model_config)
+    state.add_model(
+        model or _PlannedEplbTestModel(initial), model_config, model_name=model_name
+    )
     model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
     return state, model_state
@@ -871,6 +893,31 @@ def test_initial_placement_needs_a_model_that_loads_it(monkeypatch):
     compute with the wrong experts."""
     with pytest.raises(ValueError, match="does not load its experts"):
         _add_planned_model(monkeypatch, None, initial_placement="plan.npz")
+
+
+def test_add_model_uses_fused_moe_layers_initial_placement(monkeypatch):
+    """A model without its own hook starts from the rows its FusedMoE layers
+    loaded."""
+    rows = [np.array([3, 0, 1, 2, 3, 1]), np.array([0, 2, 0, 1, 3, 0])]
+    model = _FusedMoEPlannedEplbTestModel(rows)
+    _, model_state = _add_planned_model(
+        monkeypatch, None, initial_placement="plan.npz", model=model
+    )
+    assert model_state.physical_to_logical_map.tolist() == [r.tolist() for r in rows]
+    assert model_state.logical_to_physical_map[1, 0].tolist() == [0, 2, 5]
+
+
+def test_draft_model_keeps_default_placement(monkeypatch):
+    """The target's plan never applies to a draft model, which loaded its
+    experts in the default placement."""
+    _, model_state = _add_planned_model(
+        monkeypatch,
+        None,
+        initial_placement="plan.npz",
+        model=_FusedMoEPlannedEplbTestModel([None, None]),
+        model_name="draft",
+    )
+    assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3, 0, 1]] * 2
 
 
 def test_initial_placement_needs_eplb():
@@ -921,6 +968,35 @@ def test_initial_placement_file_rows(tmp_path):
         plan.row(5, 3, 6, 2)
     assert initial_placement.resolve("plan.npz", (str(tmp_path),)) == path
     assert initial_placement.resolve("other.npz", (str(tmp_path),)) == "other.npz"
+
+
+def test_initial_placement_layer_row(tmp_path, monkeypatch):
+    """A MoE layer finds its row of the plan by its layer index."""
+    from vllm.distributed.eplb import initial_placement
+
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    path = str(tmp_path / "plan.npz")
+    p2l = np.array([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
+    np.savez(path, phys2log=p2l, layer_ids=np.array([5, 7]), world_size=2)
+
+    def config(plan: str | None) -> ParallelConfig:
+        return ParallelConfig(
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
+            enable_expert_parallel=True,
+            enable_eplb=True,
+            eplb_config=EPLBConfig(initial_placement=plan),
+        )
+
+    row = initial_placement.layer_row(
+        config(path), "model.layers.7.mlp.experts", 4, 6, 2
+    )
+    assert row is not None and row.tolist() == [0, 2, 0, 1, 3, 0]
+    assert initial_placement.layer_row(config(None), "not.a.layer", 4, 6, 2) is None
+    with pytest.raises(ValueError, match="missing"):
+        initial_placement.layer_row(config(path), "model.layers.6.mlp.experts", 4, 6, 2)
 
 
 def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):

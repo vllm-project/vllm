@@ -521,6 +521,9 @@ class DefaultModelLoader(BaseModelLoader):
             num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
             # The set comes from the config; skipping is only safe when the
             # model allocated exactly that layout.
+            from vllm.distributed.eplb.eplb_state import (
+                get_initial_physical_to_logical_map,
+            )
             from vllm.model_executor.models.interfaces import (
                 get_mixture_of_experts_model,
             )
@@ -539,11 +542,13 @@ class DefaultModelLoader(BaseModelLoader):
                     expected_layout,
                 )
                 return
+            assert moe_model is not None  # it has the expected layout
             self.local_expert_ids = compute_eplb_local_expert_ids(
                 num_experts,
                 num_redundant_experts,
                 ep_size,
                 ep_rank,
+                get_initial_physical_to_logical_map(moe_model),
             )
         else:
             self.local_expert_ids = compute_local_expert_ids(

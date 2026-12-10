@@ -9,6 +9,7 @@ majority of storage I/O for MoE models (experts typically account for
 """
 
 import regex as re
+import torch
 
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
 # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
@@ -72,6 +73,7 @@ def compute_eplb_local_expert_ids(
     num_redundant_experts: int,
     ep_size: int,
     ep_rank: int,
+    initial_map: torch.Tensor | None = None,
 ) -> set[int] | None:
     """Compute the logical expert ids *ep_rank* must load when EPLB is on.
 
@@ -80,6 +82,9 @@ def compute_eplb_local_expert_ids(
     map, so redundant slots can need experts from other ranks' shards.
     Rebalancing later moves weights GPU-to-GPU, so loading only has to
     satisfy the initial map.
+
+    `initial_map` is the model's per-layer initial placement
+    (`get_initial_physical_to_logical_map`); None: the default placement.
 
     Returns `None` when EP is not active (`ep_size <= 1`).
     """
@@ -95,10 +100,12 @@ def compute_eplb_local_expert_ids(
     )
     if local_physical is None:
         return None
-    initial_map = EplbState.build_initial_global_physical_to_logical_map(
+    if initial_map is not None:
+        return set(initial_map[:, sorted(local_physical)].unique().tolist())
+    default_map = EplbState.build_initial_global_physical_to_logical_map(
         num_experts, num_redundant_experts
     )
-    return {initial_map[p] for p in local_physical}
+    return {default_map[p] for p in local_physical}
 
 
 def should_skip_weight(

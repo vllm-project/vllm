@@ -8,7 +8,6 @@ from dataclasses import replace
 from itertools import islice
 from typing import Any
 
-import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -676,18 +675,6 @@ def _validate_aiter_mega_moe_config(
         raise NotImplementedError("AITER MegaMoE only supports fp4 experts.")
 
 
-def _initial_placement_row(
-    parallel_config, prefix: str, num_logical: int, num_physical: int, ep_size: int
-) -> np.ndarray | None:
-    """The layer's row of the EPLB initial placement, None without one."""
-    plan = parallel_config.eplb_config.initial_placement
-    if not parallel_config.enable_eplb or not plan:
-        return None
-    return initial_placement.load(initial_placement.resolve(plan)).row(
-        extract_layer_index(prefix), num_logical, num_physical, ep_size
-    )
-
-
 class DeepseekV4MoE(nn.Module):
     # None: use the padding vLLM added.
     experts_intermediate_pad: int | None = None
@@ -852,7 +839,7 @@ class DeepseekV4MoE(nn.Module):
                 vllm_config,
                 num_experts=self.n_physical_experts,
                 num_logical_experts=self.n_logical_experts,
-                phys2log=_initial_placement_row(
+                phys2log=initial_placement.layer_row(
                     parallel_config,
                     prefix,
                     self.n_logical_experts,

@@ -15,7 +15,6 @@ import torch
 from vllm.config.parallel import EPLBConfig
 from vllm.distributed.eplb import initial_placement
 from vllm.models.deepseek_v4.amd import mega_moe
-from vllm.models.deepseek_v4.amd.model import _initial_placement_row
 
 SHIPPED = os.path.join(initial_placement.PLANS_DIR, "expert_plan_S49.npz")
 # the expert load the shipped plan was fitted on, summed over the DP ranks
@@ -56,7 +55,7 @@ def _experts(
         cfg,
         num_experts=384 + redundant,
         num_logical_experts=384,
-        phys2log=_initial_placement_row(
+        phys2log=initial_placement.layer_row(
             parallel_config, prefix, 384, 384 + redundant, 8
         ),
         top_k=6,

@@ -217,6 +217,13 @@ class TestComputeEplbLocalExpertIds:
                     == expected
                 )
 
+    def test_initial_placement_loads_the_planned_experts(self):
+        # 4 logical + 2 redundant slots over EP=2; each rank loads the experts
+        # its 3 slots hold in any layer, not the default {0, 1, 2} / {3, 0, 1}.
+        initial = torch.tensor([[3, 0, 1, 2, 3, 1], [3, 0, 0, 1, 2, 1]])
+        assert compute_eplb_local_expert_ids(4, 2, 2, 0, initial) == {0, 1, 3}
+        assert compute_eplb_local_expert_ids(4, 2, 2, 1, initial) == {1, 2, 3}
+
     def test_full_coverage_no_starved_experts(self):
         # The union over ranks must cover every logical expert, and no rank
         # loads more logical experts than its physical slot count.

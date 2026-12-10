@@ -31,6 +31,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch.distributed import ProcessGroup, all_reduce
 
@@ -125,14 +126,25 @@ def get_initial_physical_to_logical_map(
 ) -> torch.Tensor | None:
     """The placement the model loaded its weights in, if it is not the default.
 
-    A model that loads its experts in a given placement (`initial_placement`)
-    defines `initial_physical_to_logical_map()`, returning a CPU int64 tensor
-    `[num_moe_layers, num_physical_experts]` with the logical expert of each
-    physical slot (slot `p` on EP rank `p // num_local_physical_experts`), or
-    None for the default placement.
+    A CPU int64 tensor `[num_moe_layers, num_physical_experts]` with the logical
+    expert of each physical slot (slot `p` on EP rank
+    `p // num_local_physical_experts`), or None for the default placement.
+    FusedMoE layers load their row of an `initial_placement` plan themselves;
+    a model with other MoE layers defines `initial_physical_to_logical_map()`.
     """
     fn = getattr(model, "initial_physical_to_logical_map", None)
-    initial = fn() if callable(fn) else None
+    if callable(fn):
+        initial = fn()
+    else:
+        rows = [
+            getattr(getattr(layer, "routed_experts", None), "initial_placement", None)
+            for layer in model.moe_layers
+        ]
+        initial = (
+            torch.from_numpy(np.stack(rows))
+            if rows and all(row is not None for row in rows)
+            else None
+        )
     if initial is None:
         return None
     initial = initial.to(device="cpu", dtype=torch.int64)
@@ -568,7 +580,12 @@ class EplbState:
         eplb_config = self.parallel_config.eplb_config
         self.is_async = eplb_config.use_async and eplb_config.rebalance
         initial_map = get_initial_physical_to_logical_map(model)
-        if initial_map is None and eplb_config.initial_placement is not None:
+        # The target's initial_placement never applies to a draft model.
+        if (
+            initial_map is None
+            and eplb_config.initial_placement is not None
+            and model_name is None
+        ):
             raise ValueError(
                 f"EPLB initial_placement is set, but {type(model).__name__} does "
                 "not load its experts in a given placement"
