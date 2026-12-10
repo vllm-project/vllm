@@ -645,40 +645,33 @@ def mean_kernel(
     N,  # size of reduction dim
     K,  # size after reduction dim
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
 ):
     """Kernel for computing mean along a single dimension.
-    Input is viewed as (M, N, K) where N is the dimension being reduced.
+    Input is viewed as (M, N, K) where N is the dimension being reduced; each
+    program reduces one row's BLOCK_SIZE_K adjacent outputs.
     """
-    # Program ID gives us which output element we're computing
-    pid = tl.program_id(0)
+    m_idx = tl.program_id(0)
+    k_idx = tl.program_id(1) * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+    k_mask = k_idx < K
 
-    # Compute output indices
-    m_idx = pid // K
-    k_idx = pid % K
-
-    # Bounds check
-    if m_idx >= M or k_idx >= K:
-        return
-
-    # Accumulate sum across reduction dimension
-    acc = 0.0
+    acc = tl.zeros([BLOCK_SIZE_K], dtype=tl.float32)
     for n_start in range(0, N, BLOCK_SIZE):
         n_offsets = n_start + tl.arange(0, BLOCK_SIZE)
-        mask = n_offsets < N
+        mask = (n_offsets < N)[:, None] & k_mask[None, :]
 
-        # Calculate input indices
         input_idx = (
-            m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
+            m_idx * input_stride0
+            + n_offsets[:, None] * input_stride1
+            + k_idx[None, :] * input_stride2
         )
 
-        # Load and accumulate
         vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
-        acc += tl.sum(vals)
+        acc += tl.sum(vals, axis=0)
 
-    # Compute mean and store
     mean_val = acc / N
     output_idx = m_idx * output_stride0 + k_idx * output_stride1
-    tl.store(output_ptr + output_idx, mean_val)
+    tl.store(output_ptr + output_idx, mean_val, mask=k_mask)
 
 
 def mean_dim(
@@ -750,9 +743,12 @@ def mean_dim(
     # Reshape output for kernel
     output_2d = output.reshape(M, 1, K).squeeze(1) if keepdim else output.reshape(M, K)
 
-    # Launch kernel
-    grid = (M * K,)
+    # Tile the output: one workgroup per output element overruns the grid limit
+    # from 2**24 on HIP, and gridDim.y caps at 65535 once K > 64 * 65535. The
+    # K-dependent cap keeps narrow reductions from wasting the tile (K == 1).
     BLOCK_SIZE = 1024
+    BLOCK_SIZE_K = min(64, max(1, triton.next_power_of_2(K)))
+    grid = (M, triton.cdiv(K, BLOCK_SIZE_K))
 
     mean_kernel[grid](
         input_3d,
@@ -766,6 +762,7 @@ def mean_dim(
         N,
         K,
         BLOCK_SIZE,
+        BLOCK_SIZE_K,
     )
 
     return output
