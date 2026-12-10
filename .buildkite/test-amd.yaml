@@ -1301,6 +1301,7 @@ steps:
   source_file_dependencies:
   - vllm/ir
   - vllm/kernels
+  - vllm/logging_utils/torch_tensor.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
   - tests/ir/
@@ -1592,6 +1593,7 @@ steps:
   - vllm/model_executor
   - vllm/models/deepseek_v32
   - vllm/preload/
+  - vllm/models/nemotron_h
   - tests/model_executor
   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
@@ -3725,8 +3727,7 @@ steps:
   - vllm/model_executor/models/utils.py
   - vllm/model_executor/models/qwen3_next.py
   - vllm/model_executor/models/qwen3_next_mtp.py
-  - vllm/model_executor/models/nemotron_h.py
-  - vllm/model_executor/models/nemotron_h_mtp.py
+  - vllm/models/nemotron_h/
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
@@ -5016,11 +5017,13 @@ steps:
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
 
-- label: ":amd: (MI355 DPX) Qwen4 Exp"
+# A monokernel launch keeps one workgroup on each of the 256 CUs, so this needs a
+# whole GPU.
+- label: ":amd: (MI355) Qwen4 Exp"
   timeout_in_minutes: 40
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
-  agent_pool: mi355_dpx
+  agent_pool: mi355_1
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
@@ -5386,12 +5389,12 @@ steps:
 
 #-------------------------------------------------------  mi355 · quantization  --------------------------------------------------------#
 
-- label: ":amd: (MI355) Quantization Shard %N"
+- label: ":amd: (MI355 DPX) Quantization Shard %N"
   timeout_in_minutes: 115
   parallelism: 4
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
-  agent_pool: mi355_1
+  agent_pool: mi355_dpx
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - csrc/
@@ -6326,6 +6329,8 @@ steps:
   - tests/models/test_deepseek_v4_aiter_mega_moe.py
   - tests/models/deepseek_v41/amd/
   - vllm/models/deepseek_v4/amd/
+  - vllm/distributed/eplb/initial_placement.py
+  - vllm/distributed/eplb/plans/
   - vllm/models/deepseek_v4/common/
   - vllm/models/deepseek_v41/amd/
   - vllm/model_executor/layers/fused_moe/
@@ -6342,6 +6347,7 @@ steps:
   - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
   - pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes_gpu.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
   dind: false
   working_dir: "/vllm-workspace/"
   agent_pool: mi355_1
@@ -6498,3 +6504,41 @@ steps:
   - tests/evals/gpt_oss/
   commands:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
+
+- label: ":amd: (Strix Halo) Attention"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - vllm/v1/attention
+  - vllm/model_executor/layers/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/
+  - tests/v1/attention/
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
+
+- label: ":amd: (R9700) Attention"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/attention/
+  - vllm/v1/attention
+  - vllm/model_executor/layers/attention
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/kernels/attention/
+  - tests/v1/attention/
+  commands:
+  - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
+  - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
