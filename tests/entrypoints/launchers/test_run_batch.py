@@ -704,7 +704,7 @@ async def test_batch_embedding_json_body_is_written_as_is():
     result = await run_batch_module.run_request(handler, request)
     line = result.to_json_line()
 
-    # orjson writes the float32 value as 0.000007177709 and NaN as null, as the
+    # meteorjson writes the float32 value as 0.000007177709 and NaN as null, as the
     # online server returns them. Parsing the body back would rewrite the first
     # and reject the second.
     assert bytes(response.body).decode() in line
