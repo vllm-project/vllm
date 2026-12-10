@@ -54,6 +54,12 @@ from vllm.v1.request import Request
 
 
 class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+    @property
+    def starts_sync_loads_before_state_prep(self) -> bool:
+        # start_load_kv() only reads the connector metadata, and sync loads
+        # finish on the host before it returns.
+        return True
+
     @cached_property
     def _bounding_group_ids(self) -> tuple[int, ...]:
         """Prefix-cacheable groups this connector does not offload.

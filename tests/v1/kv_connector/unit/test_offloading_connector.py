@@ -830,6 +830,62 @@ def test_mamba_cpu_offload_boundary(model: str, block_size: int, tp_size: int):
         del llm
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_mamba_hybrid_sync_load_from_cpu(monkeypatch):
+    """A CPU-tier hit loaded within the step (sync_load_budget_bytes) must
+    resume from the loaded recurrent state: the Mamba prefix-cache pre-copy
+    reads the hit block before the forward."""
+    # Run the worker in this process to count the sync loads it starts.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    num_sync_loads = 0
+    start_kv_transfers = OffloadingConnectorWorker.start_kv_transfers
+
+    def count_sync_loads(self, metadata):
+        nonlocal num_sync_loads
+        num_sync_loads += sum(entry.sync for entry in metadata.load_jobs.values())
+        start_kv_transfers(self, metadata)
+
+    monkeypatch.setattr(
+        OffloadingConnectorWorker, "start_kv_transfers", count_sync_loads
+    )
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 2 << 30,
+            "sync_load_budget_bytes": 1 << 30,
+        },
+    )
+    llm = LLM(
+        model="Qwen/Qwen3.5-0.8B",
+        max_model_len=4096,
+        gpu_memory_utilization=0.5,
+        kv_transfer_config=kv_transfer_config,
+        language_model_only=True,
+        enable_prefix_caching=True,
+    )
+    try:
+        # A predictable prompt keeps greedy argmax margins wide, so cold
+        # prefill and resume-from-cache agree despite rounding differences.
+        tokenizer = llm.get_tokenizer()
+        ids = tokenizer.encode("The cat sat on the mat. " * 300)[:2400]
+        prompt = TokensPrompt(prompt_token_ids=ids)
+        params = SamplingParams(max_tokens=32, temperature=0, ignore_eos=True)
+
+        cold = llm.generate([prompt], params, use_tqdm=False)[0]
+        _wait_for_prefix_cache_reset(llm)
+        hit = llm.generate([prompt], params, use_tqdm=False)[0]
+
+        # Loaded from the CPU tier within the step, with a suffix left to
+        # compute.
+        assert num_sync_loads > 0
+        assert hit.num_cached_tokens is not None
+        assert 0 < hit.num_cached_tokens < len(ids)
+        assert hit.outputs[0].token_ids == cold.outputs[0].token_ids
+    finally:
+        del llm
+
+
 def _poll_until(condition, timeout_s: float, what: str) -> None:
     deadline = time.monotonic() + timeout_s
     while not condition():
