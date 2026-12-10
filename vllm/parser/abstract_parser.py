@@ -336,8 +336,11 @@ def _xgrammar_supports(structured_outputs: StructuredOutputsParams) -> bool:
 
     try:
         # validate_xgrammar_grammar rewrites `choice` into `grammar` in place.
+        # Composed tool grammars do not carry `whitespace_pattern`.
         validate_xgrammar_grammar(
-            SamplingParams(structured_outputs=replace(structured_outputs))
+            SamplingParams(
+                structured_outputs=replace(structured_outputs, whitespace_pattern=None)
+            )
         )
     except (TypeError, ValueError, VLLMValidationError):
         return False

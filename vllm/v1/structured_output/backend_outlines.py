@@ -15,6 +15,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 from vllm.utils.import_utils import LazyLoader
 from vllm.v1.structured_output.backend_types import (
+    GrammarCompileOptions,
     StructuredOutputBackend,
     StructuredOutputGrammar,
     StructuredOutputOptions,
@@ -32,6 +33,12 @@ if TYPE_CHECKING:
 else:
     oc = LazyLoader("oc", globals(), "outlines_core")
     json_schema = LazyLoader("json_schema", globals(), "outlines_core.json_schema")
+
+
+def _group(pattern: str | None) -> str | None:
+    # outlines inserts the pattern ungrouped, so a top-level `|` would split
+    # the surrounding regex.
+    return None if pattern is None else f"(?:{pattern})"
 
 
 @dataclass
@@ -60,9 +67,13 @@ class OutlinesBackend(StructuredOutputBackend):
         request_type: StructuredOutputOptions,
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
+        options: GrammarCompileOptions | None = None,
     ) -> StructuredOutputGrammar:
         if request_type == StructuredOutputOptions.JSON:
-            regex = json_schema.build_regex_from_schema(grammar_spec)
+            pattern = options.whitespace_pattern if options else None
+            regex = json_schema.build_regex_from_schema(
+                grammar_spec, whitespace_pattern=_group(pattern)
+            )
         elif request_type == StructuredOutputOptions.REGEX:
             regex = grammar_spec
         elif request_type == StructuredOutputOptions.CHOICE:
@@ -207,7 +218,9 @@ def validate_structured_output_request_outlines(params: SamplingParams):
                     f"Error serializing structured outputs jsonschema: {e}"
                 ) from e
         try:
-            pattern = json_schema.build_regex_from_schema(schema)
+            pattern = json_schema.build_regex_from_schema(
+                schema, whitespace_pattern=_group(so_params.whitespace_pattern)
+            )
         except Exception as e:
             raise VLLMValidationError(
                 f"Failed to transform json schema into a regex: {e}"
