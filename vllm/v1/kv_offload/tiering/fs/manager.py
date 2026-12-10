@@ -221,13 +221,13 @@ class FileSystemTierManager(SecondaryTierManager):
         return LookupResult.HIT if result else LookupResult.MISS
 
     @override
-    def submit_store(self, transfer_job: TransferJob) -> None:
-        job_id = transfer_job.job_id
-        record = self._job_records[job_id] = _JobRecord(transfer_job)
+    def submit_store(self, job_metadata: TransferJob) -> None:
+        job_id = job_metadata.job_id
+        record = self._job_records[job_id] = _JobRecord(job_metadata)
 
-        keys = list(transfer_job.keys)
+        keys = list(job_metadata.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in transfer_job.chunk_ids]
+        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
             record.transferred_blocks = batch_store_block(
@@ -241,15 +241,15 @@ class FileSystemTierManager(SecondaryTierManager):
         self._pool.enqueue_store(job_id, 1, [store_task])
 
     @override
-    def submit_load(self, transfer_job: TransferJob) -> None:
-        job_id = transfer_job.job_id
-        record = self._job_records[job_id] = _JobRecord(transfer_job)
+    def submit_load(self, job_metadata: TransferJob) -> None:
+        job_id = job_metadata.job_id
+        record = self._job_records[job_id] = _JobRecord(job_metadata)
 
         def load_task() -> None:
             record.transferred_blocks = 0
 
             try:
-                record.is_materialized = self._materialize_under_lock(transfer_job)
+                record.is_materialized = self._materialize_under_lock(job_metadata)
             except Exception as exc:
                 # Allocation raised an error that must be propagated
                 # to the scheduler thread.
@@ -258,11 +258,11 @@ class FileSystemTierManager(SecondaryTierManager):
             if not record.is_materialized:
                 return
 
-            keys = list(transfer_job.keys)
+            keys = list(job_metadata.keys)
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
             paths = [self.file_mapper.get_file_name(k) for k in keys]
-            offsets = [int(cid) * self._block_size for cid in transfer_job.chunk_ids]
+            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
 
             try:
