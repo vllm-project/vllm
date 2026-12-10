@@ -1118,10 +1118,12 @@ steps:
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
     - vllm/v1/worker/gpu/sample
+    - vllm/utils/flashinfer.py
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - pytest -v -s tests/v1/determinism/test_sparse_mla_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py
