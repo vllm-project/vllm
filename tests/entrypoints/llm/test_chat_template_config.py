@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from tests.utils import create_new_process_for_each_test
+from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
@@ -41,23 +42,15 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
             "Hi explicit override", add_special_tokens=False
         )
 
-        literal_path = tmp_path / "literal.jinja"
-        literal_path.write_text("auto", encoding="utf-8")
-        literal_config = ChatTemplateConfig(chat_template=literal_path)
-        (literal_output,) = runner.llm.chat(
-            messages, params, chat_template=literal_config.chat_template
-        )
-        assert literal_output.prompt_token_ids == tokenizer.encode(
-            "auto", add_special_tokens=False
-        )
-
 
 @create_new_process_for_each_test("spawn")
-def test_chat_rejects_invalid_per_call_content_format(vllm_runner):
+def test_chat_rejects_invalid_template_options(vllm_runner):
     with vllm_runner("Qwen/Qwen3-0.6B", enforce_eager=True) as runner:
         messages = [{"role": "user", "content": "Hi"}]
         params = SamplingParams(temperature=0, max_tokens=1)
         for chat in (runner.llm.chat, runner.llm.enqueue_chat):
+            with pytest.raises(VLLMValidationError, match="Please use None"):
+                chat(messages, params, chat_template="auto")
             with pytest.raises(
                 ValueError, match="chat_template_content_format must be"
             ):

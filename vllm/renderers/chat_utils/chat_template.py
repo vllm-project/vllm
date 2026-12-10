@@ -17,12 +17,22 @@ def has_request_chat_template(
     )
 
 
-def validate_chat_template(chat_template: Path | str | None):
+def validate_chat_template(
+    chat_template: Path | str | None, *, check_path: bool = True
+) -> None:
     """Raises if the provided chat template appears invalid."""
     if chat_template is None:
         return
 
-    elif isinstance(chat_template, Path) and not chat_template.exists():
+    if isinstance(chat_template, str) and chat_template == "auto":
+        raise VLLMValidationError(
+            'chat_template cannot be "auto". Please use None.',
+            parameter="chat_template",
+        )
+    if not check_path and isinstance(chat_template, (Path, str)):
+        return
+
+    if isinstance(chat_template, Path) and not chat_template.exists():
         raise FileNotFoundError("the supplied chat template path doesn't exist")
 
     elif isinstance(chat_template, str):

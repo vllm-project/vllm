@@ -5,7 +5,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
 
-from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import ChatParams, ReasoningEffort, map_reasoning_effort
 
 if TYPE_CHECKING:
@@ -33,22 +32,21 @@ class ChatTemplateConfig:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> None:
+        from vllm.renderers.chat_utils.chat_template import (
+            load_chat_template,
+            validate_chat_template,
+        )
+
         self.chat_template_content_format = chat_template_content_format
         self.trust_request_chat_template = trust_request_chat_template
         self.default_chat_template_kwargs = default_chat_template_kwargs
         self.reasoning_effort_map = reasoning_effort_map
 
         if isinstance(chat_template, Path):
-            from vllm.renderers.chat_utils.chat_template import load_chat_template
-
             template = load_chat_template(chat_template)
             assert template is not None
             chat_template = LiteralChatTemplate(template)
-        elif chat_template is not None and not isinstance(chat_template, str):
-            raise VLLMValidationError(
-                f"{type(chat_template)} is not a valid chat template type",
-                parameter="chat_template",
-            )
+        validate_chat_template(chat_template, check_path=False)
         self.chat_template = chat_template
         self._validate_content_format(self.chat_template_content_format)
 
@@ -78,14 +76,13 @@ class ChatTemplateConfig:
         legacy_chat_template: Path | str | None = None,
     ) -> "ChatTemplateConfig | None":
         """Resolve the startup template config for `LLM`."""
-        if legacy_chat_template is not None and (
-            config is None or config.chat_template is None
-        ):
-            from vllm.renderers.chat_utils.chat_template import load_chat_template
-
-            template = load_chat_template(legacy_chat_template)
-            assert template is not None
-            return replace(config or cls(), chat_template=LiteralChatTemplate(template))
+        if legacy_chat_template is not None:
+            if config is None:
+                config = cls(chat_template=legacy_chat_template)
+            elif config.chat_template is None:
+                config = replace(
+                    config, chat_template=cls(legacy_chat_template).chat_template
+                )
 
         if config is None:
             return None
@@ -98,7 +95,7 @@ class ChatTemplateConfig:
 
         from vllm.renderers.chat_utils.chat_template import load_chat_template
 
-        template = load_chat_template(self.chat_template, allow_plain_text=True)
+        template = load_chat_template(self.chat_template)
         return LiteralChatTemplate(template) if template is not None else None
 
     def resolve_content_format(

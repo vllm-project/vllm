@@ -44,6 +44,7 @@ from vllm.renderers.chat_utils import (
     load_chat_template,
     parse_chat_messages,
     parse_chat_messages_async,
+    validate_chat_template,
 )
 from vllm.renderers.chat_utils.content_parser import (
     PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX,
@@ -331,6 +332,7 @@ def resolve_chat_template(
 ) -> str | None:
     # 1st priority: The given chat template
     if chat_template is not None:
+        validate_chat_template(chat_template, check_path=False)
         if isinstance(chat_template, LiteralChatTemplate):
             templates = getattr(tokenizer, "chat_template", None)
             if isinstance(templates, dict):
