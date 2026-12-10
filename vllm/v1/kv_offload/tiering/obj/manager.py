@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
+from typing_extensions import override
 
 from vllm.distributed.nixl_utils import NixlWrapper as nixl_agent
 from vllm.distributed.nixl_utils import nixl_agent_config
@@ -29,9 +30,14 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
     ScheduleEndContext,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
+from vllm.v1.kv_offload.tiering.hints import (
+    TierStoreAdmission,
+    resolve_tier_receives_stores,
+)
 from vllm.v1.kv_offload.tiering.obj.config import (
     AzureBlobStoreConfig,
     InfiniaStoreConfig,
@@ -159,6 +165,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
+        store_admission: TierStoreAdmission | str = TierStoreAdmission.ALL,
     ):
         """Args:
         offloading_spec: Offloading configuration.
@@ -178,6 +185,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             does both.
         client: Object store client: nixl-obj, nixl-azure-blob, or
             nixl-infinia.
+        store_admission: `all` (default) cascades every request unless it
+            carries an `obj.skip_store` KV hint; `hint_only` skips cascading
+            unless the request carries an `obj.store` KV hint.
 
         """
         super().__init__(
@@ -187,6 +197,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             backpressure_detector,
             access_mode=access_mode,
         )
+        self._store_admission = TierStoreAdmission.from_config(store_admission)
         self.locality = Locality(locality) if locality is not None else None
         if client not in _CLIENTS:
             raise ValueError(
@@ -357,6 +368,20 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             xfer_handle=xfer_handle,
             files_desc=files_desc,
             obj_handle=obj_handle,
+        )
+
+    @override
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+        base_ctx = super().on_new_request(req_context)
+        if not base_ctx.receives_stores:
+            return base_ctx
+        return SecondaryTierRequestContext(
+            receives_stores=resolve_tier_receives_stores(
+                req_context.kv_hints,
+                tier_type=self.tier_type,
+                admission=self._store_admission,
+                can_write=self.access_mode.can_write,
+            )
         )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
