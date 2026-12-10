@@ -225,6 +225,13 @@ def _get_ft_status(server) -> dict:
     return resp.json()
 
 
+def _assert_membership(statuses, removed_dp_ranks: list[int], dp_size: int) -> None:
+    """Each engine status reports the committed removed ranks and initial size."""
+    for status in statuses:
+        assert status["removed_dp_ranks"] == removed_dp_ranks, status
+        assert status["initial_dp_size"] == dp_size, status
+
+
 def _assert_serving_and_healthy(servers) -> None:
     """Wait until every engine is healthy, then serve one request per server."""
     healthy = _wait_for_engines(
@@ -595,6 +602,9 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive):
 
         # 1. All engines healthy and serving.
         _assert_serving_and_healthy(list(servers_by_rank.values()))
+        # No status push yet: each front end still reports its initial entry.
+        seeded = [_get_ft_status(s)["engines"][0] for s in servers_by_rank.values()]
+        _assert_membership(seeded, [], dp_size)
 
         # 2. Baseline accuracy while the full DP group is healthy.
         initial_accuracy = _run_gsm8k_eval(servers_by_rank[0], "Initial")
@@ -629,11 +639,13 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive):
             assert all(
                 s and s.get("fault_info") == "FaultTolerancePause" for s in paused
             ), paused
+            _assert_membership(dead + paused, [], dp_size)
         else:
             faulted = _drive_to_faulted(
                 servers_by_rank, match_values={"dead", "unhealthy"}
             )
             assert faulted[victim_rank]["status"] == "dead", faulted[victim_rank]
+            _assert_membership(faulted.values(), [], dp_size)
 
         # 4. DEAD engine rejects retry: recovery requires UNHEALTHY.
         _apply_ft(victim, "retry")
@@ -670,6 +682,9 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive):
                 f"survivor {rank} did not recover within {SCALE_DOWN_DEADLINE_S}s "
                 "-- expert reload or DP-group reinit likely failed"
             )
+        _assert_membership(recovered, [victim_rank], dp_size)
+        # The removed victim took no part in the round and keeps its older list.
+        _assert_membership(_get_ft_status(victim)["engines"], [], dp_size)
         # Verify all survivors actually serve.
         for server in survivors:
             completion = _complete(server.get_client())
