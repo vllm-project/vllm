@@ -48,8 +48,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ```
 
 The daemon itself must load from disk (or seed from a peer replica, see
-below); passing `--load-format ipc_cache` or `peer_cache` to `vllm preload`
-is an error.
+below); passing `--load-format ipc_cache` to `vllm preload` is an error.
 
 ## Local sharing backends
 
@@ -132,28 +131,43 @@ processed-weight contract and daemon-to-daemon copy movers.
 
 ## Qwen4Exp PLE offload
 
-To preload a private pinned PLE table, use the same Engram configuration for
-the daemon and engine.
+To preload pinned PLE tables — either private per rank or shared across
+co-located DP replicas (`dp_shared_memory=true`, the default for `DP > 1`) —
+use the same Engram configuration for the daemon and engine:
 
 ```bash
+# Single DP replica (private pinned PLE table)
 vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 \
     --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
 
 vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 4 --load-format ipc_cache \
     --engram-config '{"cpu_offload":true,"dp_shared_memory":false}'
+
+# Multiple co-located DP replicas (one shared pinned PLE table per TP shard per node)
+vllm preload --model Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
+
+vllm serve Qwen/Qwen3.8-Flash-Next --tensor-parallel-size 2 \
+    --data-parallel-size 2 --load-format ipc_cache \
+    --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
 ```
 
 The worker receives the GPU handles and pinned CPU storage descriptors in one
-`get_state` response. It maps and registers each memfd locally, then binds the
-PLE accelerator views to the imported tables. The mapping stays registered
-until the last tensor view releases its storage. The loader's existing
+`get_state` response. It maps and registers each descriptor locally, then binds
+the PLE accelerator views to the imported tables. When `dp_shared_memory=true`,
+co-located DP daemon ranks adopt the same shared backing file descriptor without
+copying, so all co-located DP daemons and serving DP workers map a single
+physical copy of each table per TP shard per node. Each worker's mapping stays
+registered until its last tensor view releases its storage, and restarting or
+stopping one DP worker does not affect sibling DP ranks. The loader's existing
 `fallback` setting applies to the whole model.
 
-Private pinned PLE uses `ipc_cache` with either local GPU sharing backend.
-Disk-backed tables need open checkpoint files, and DP-shared tables need their
-group mappings. Both require state outside the manifest. The memfd path
-guarantees pinned memory only. Qwen4Exp HiSparse and peer seeding of
-CPU-offloaded PLE tables are outside the supported configurations.
+Private pinned PLE (CUDA and ROCm) and DP-shared pinned PLE (CUDA) use
+`ipc_cache` with either local GPU sharing backend. Disk-backed tables
+(`disk_offload=true`), non-UVA host staging, Engram peer pools
+(`peer_group_size > 0`), Qwen4Exp HiSparse, and peer seeding of CPU-offloaded
+PLE tables are outside the supported configurations.
 
 ## Preloading the FlashInfer autotune cache
 
@@ -257,10 +271,10 @@ an ordinary weight cache daemon: it forms its own world group and rendezvous
 like any preload (the multi-node `--weight-cache-master-port` requirements
 apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
-is where the weights come from: the daemon's loader pulls the
-post-processed, TP-sharded weights directly from its rank-matched source
-daemon. The FlashInfer autotune table does not travel with the weights;
-instead each mirror daemon adopts it from the same source through the
+is where the weights come from: the daemon pulls the post-processed,
+TP-sharded weights directly from its rank-matched source daemon via
+`load_peer_model`. Each mirror daemon fetches the FlashInfer autotune table
+separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
 each daemon automatically seeds its warmup caches from its weights source,
@@ -394,11 +408,11 @@ daemons at a trusted deployment.
    their storage records through the selected sharing backend (CUDA IPC by
    default). It drops the model and startup runtime resources before accepting
    engine connections.
-2. An engine started with `--load-format ipc_cache` builds its model on the
-   meta device (no storage) and requests the storage entries and state metadata
-   from the daemon on its GPU. It rebuilds each entry into a `StorageRecord`,
-   constructs `WeightCacheState`, then uses the manifest to recreate all tensor
-   views.
+2. With `--load-format ipc_cache`, the engine uses `IpcWeightCacheLoader` to
+   build its model on the meta device (no storage) and request the storage
+   entries and state metadata from the daemon on its GPU. It rebuilds each
+   entry into a `StorageRecord`, constructs `WeightCacheState`, then uses the
+   manifest to recreate all tensor views.
 3. Before serving anything, the engine and daemon compare a fingerprint of the
    cached weights: checkpoint content (hashed from safetensors metadata, so
    identical weights in different directories still match), model
@@ -553,6 +567,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   CUTLASS block-FP8 kernel. Online `mxfp8` linear layers can reuse weights
   with an MXFP8 kernel that supports pre-processed weights, including
   FlashInfer CUTLASS on Blackwell.
+  Serialized AutoRound MXFP8 dense linear layers can also reuse weights with
+  an MXFP8 kernel that supports pre-processed weights. Select matching kernels
+  for the daemon and engine.
   The engine reuses the quantized weights and scales without running online
   quantization again. This does not enable online MoE quantization or
   conversion from an already quantized checkpoint.

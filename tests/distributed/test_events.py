@@ -19,8 +19,8 @@ DP_RANK = 0
 
 class EventSample(
     msgspec.Struct,
-    tag=True,  # type: ignore
-    array_like=True,  # type: ignore
+    tag=True,
+    array_like=True,
 ):
     """Test event for publisher testing."""
 
@@ -546,8 +546,11 @@ def test_ephemeral_publishers_report_bound_endpoints(monkeypatch, node_ip):
     )
     pubs = [EventPublisherFactory.create(config, rank) for rank in range(2)]
     try:
-        resolved = [pub.get_publisher_config() for pub in pubs]
-        endpoints = [e for c in resolved for e in (c.endpoint, c.replay_endpoint)]
+        endpoints = []
+        for pub in pubs:
+            resolved = pub.get_publisher_config()
+            assert resolved is not None
+            endpoints += [resolved.endpoint, resolved.replay_endpoint]
         hosts_ports = {split_zmq_path(e)[1:] for e in endpoints}
         assert {h for h, _ in hosts_ports} == {node_ip}
         assert len(hosts_ports) == 4 and "0" not in {p for _, p in hosts_ports}
@@ -587,3 +590,53 @@ def test_ephemeral_bind_needs_a_node_ip(monkeypatch, node_ip):
     )
     with pytest.raises(ValueError, match="VLLM_HOST_IP"):
         EventPublisherFactory.create(config, DP_RANK)
+
+
+def test_frontend_endpoint_carries_the_same_stream(random_port, tmp_path):
+    """The private address a Rust frontend asks for carries the same batches
+    and sequence numbers as the configured endpoint."""
+    from vllm.config.kv_events import KVEventsConfig
+
+    from .conftest import MockSubscriber
+
+    frontend_endpoint = f"ipc://{tmp_path}/kv"
+    config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        publisher="zmq",
+        endpoint=f"tcp://*:{random_port}",
+        topic="kv",
+    )
+    config._frontend_endpoint = frontend_endpoint
+    publisher = EventPublisherFactory.create(config, DP_RANK)
+    resolved = publisher.get_publisher_config()
+    assert isinstance(resolved, KVEventsConfig)
+    assert resolved._frontend_endpoint == frontend_endpoint
+
+    user = MockSubscriber(f"tcp://127.0.0.1:{random_port}", topic="kv")
+    frontend = MockSubscriber(frontend_endpoint, topic="kv")
+    try:
+        # PUB/SUB drops messages sent before the subscription lands.
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            publisher.publish(create_test_events(1))
+            if user.receive_one(timeout=100) and frontend.receive_one(timeout=100):
+                break
+        for _ in range(3):
+            publisher.publish(create_test_events(1))
+        for sub in (user, frontend):
+            while sub.receive_one(timeout=500) is not None:
+                pass
+        user_seqs = [seq for seq, _ in user.received_msgs]
+        frontend_seqs = [seq for seq, _ in frontend.received_msgs]
+        assert user_seqs[-4:] == frontend_seqs[-4:]
+    finally:
+        user.close()
+        frontend.close()
+        publisher.shutdown()
+    assert not (tmp_path / "kv").exists()
+
+    # With KV events off, the frontend's address is not bound.
+    config.enable_kv_cache_events = False
+    config._frontend_endpoint = f"ipc://{tmp_path}/kv-off"
+    assert isinstance(EventPublisherFactory.create(config, DP_RANK), NullEventPublisher)
+    assert not (tmp_path / "kv-off").exists()

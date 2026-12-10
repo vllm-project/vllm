@@ -268,10 +268,10 @@ class SparseDiskWeightTransferEngine(
         self._loaded = copy.version
 
     def shutdown(self) -> None:
-        from vllm.v1.kv_offload.cpu.host_register import host_unregister
-
-        for ptr in self._copy.registered if self._copy else ():
-            host_unregister(ptr)
+        copy = self._copy
+        if copy is not None:
+            for ptr in copy.registered:
+                copy.runtime.unregister_host(ptr)
         self._copy = None
 
 
@@ -284,7 +284,7 @@ class _HostCopy:
         from vllm.model_executor.model_loader import get_model_loader
         from vllm.model_executor.model_loader.reload import plan_loads
         from vllm.utils.platform_utils import is_pin_memory_available
-        from vllm.v1.kv_offload.cpu.host_register import host_register
+        from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
         started = time.perf_counter()
         self.version = version
@@ -322,10 +322,11 @@ class _HostCopy:
         self._index_geometry()
         # last, so that a failure above leaves no registration behind
         pin = device.type != "cpu" and is_pin_memory_available()
+        self.runtime = get_device_runtime()
         self.registered = [
             b.data_ptr()
             for b in self.buffers.values()
-            if pin and host_register(b.data_ptr(), b.nbytes)
+            if pin and self.runtime.register_host(b.data_ptr(), b.nbytes)
         ]
         logger.info(
             "Built the host copy of %d tensors (%.2f GiB, %s) in %.1f s",

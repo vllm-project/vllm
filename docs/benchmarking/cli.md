@@ -108,7 +108,7 @@ th {
 | HuggingFace-VisionArena | ✅ | ✅ | `lmarena-ai/VisionArena-Chat` |
 | HuggingFace-MMVU | ✅ | ✅ | `yale-nlp/MMVU` |
 | HuggingFace-InstructCoder | ✅ | ✅ | `likaixin/InstructCoder` |
-| HuggingFace-AIMO | ✅ | ✅ | `AI-MO/aimo-validation-aime`, `AI-MO/NuminaMath-1.5`, `AI-MO/NuminaMath-CoT` |
+| HuggingFace-AIMO | ✅ | ✅ | `project-numina/aimo-validation-aime`, `project-numina/NuminaMath-1.5`, `project-numina/NuminaMath-CoT` |
 | HuggingFace-Other | ✅ | ✅ | `lmms-lab/LLaVA-OneVision-Data`, `Aeala/ShareGPT_Vicuna_unfiltered` |
 | HuggingFace-MTBench | ✅ | ✅ | `philschmid/mt-bench` |
 | HuggingFace-HumanEval | ✅ | ✅ | `openai/openai_humaneval` |
@@ -134,6 +134,9 @@ Legend:
     ```bash
     --dataset-path /datasets/VisionArena-Chat/ --hf-name lmarena-ai/VisionArena-Chat
     ```
+
+For AIMO benchmark commands that use `AI-MO/` dataset IDs, replace the `AI-MO/`
+prefix with `project-numina/`.
 
 ## Examples
 
@@ -172,6 +175,7 @@ Total input tokens:                      1369
 Total generated tokens:                  2212
 Request throughput (req/s):              1.73
 Output token throughput (tok/s):         382.89
+Peak output token throughput (tok/s):    512.00
 Total token throughput (tok/s):          619.85
 ---------------Time to First Token----------------
 Mean TTFT (ms):                          71.54
@@ -235,6 +239,12 @@ over every output token.
 In this example, the benchmark observes two 40 ms ITL samples. The three tokens
 in the second streamed output do not create additional ITL samples, so mean ITL
 is 40 ms. TPOT is `(180 ms - 100 ms) / (5 - 1) = 20 ms/token`.
+
+**Peak output token throughput** is the maximum over fixed, non-overlapping
+one-second buckets, with each streamed output weighted by its request's mean
+tokens per output. When chunk sizes vary, such as under speculative decoding,
+this estimate may overestimate or underestimate the peak calculated using exact
+per-output token counts.
 
 #### Saving Server-Side Per-Request Metrics
 
@@ -655,13 +665,13 @@ vllm bench serve \
   --num-prompts 10
 ```
 
-`AI-MO/aimo-validation-aime`:
+`project-numina/aimo-validation-aime`:
 
 ``` bash
 vllm bench serve \
     --model Qwen/QwQ-32B \
     --dataset-name hf \
-    --dataset-path AI-MO/aimo-validation-aime \
+    --dataset-path project-numina/aimo-validation-aime \
     --num-prompts 10 \
     --seed 42
 ```
@@ -985,14 +995,14 @@ vllm bench throughput \
   --num-prompts 10
 ```
 
-`AI-MO/aimo-validation-aime`:
+`project-numina/aimo-validation-aime`:
 
 ```bash
 vllm bench throughput \
   --model Qwen/QwQ-32B \
   --backend vllm \
   --dataset-name hf \
-  --dataset-path AI-MO/aimo-validation-aime \
+  --dataset-path project-numina/aimo-validation-aime \
   --hf-split train \
   --num-prompts 10
 ```
