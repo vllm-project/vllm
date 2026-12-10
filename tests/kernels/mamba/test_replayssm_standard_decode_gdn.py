@@ -19,6 +19,11 @@ bf16 state is also supported. `g_cache` is always fp32.
 import pytest
 import torch
 
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+from vllm.model_executor.layers.mamba.ops.replayssm_config import (
+    GDN_DECODE_TIERS,
+    _is_blackwell,
+)
 from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gated_delta_rule_replayssm,
@@ -114,10 +119,24 @@ def _state_tolerances(
     if state_dtype == torch.bfloat16:
         # The baseline rounds state every token; ReplaySSM rounds at flushes.
         return 2e-2, 2e-2
-    # fp32 rings reconstruct with tf32x3 dots, so a TF32 regression fails here.
-    if act_dtype == torch.float32:
+    # An fp32 state gets fp32 rings and tf32x3 dots, so fp16 rings or a TF32
+    # regression fail here.
+    if state_dtype == torch.float32:
         return 1e-5, 1e-5
     return 1e-2, 2e-2
+
+
+_STATE_DTYPE_NAMES = {
+    torch.float32: "float32",
+    torch.bfloat16: "bfloat16",
+    torch.float16: "float16",
+}
+
+
+def _ring_dtype(state_dtype: torch.dtype, act_dtype: torch.dtype) -> torch.dtype:
+    return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+        act_dtype, "auto", _STATE_DTYPE_NAMES[state_dtype], use_replayssm=True
+    )[2]
 
 
 def _run_gdn_standard_decode(
@@ -138,7 +157,7 @@ def _run_gdn_standard_decode(
 ) -> None:
     """Drive `num_steps` decode steps; check the ReplaySSM kernel matches the
     baseline packed decode each step (and the checkpoint state at flushes).
-    State follows `state_dtype`; BF16 activations use FP16 ring storage.
+    State follows `state_dtype`; the rings use the serving ring dtype.
 
     With `forced_flush_prob`, each row also flushes with that probability
     before its ring is full, as prefix caching forces on block completion."""
@@ -180,7 +199,7 @@ def _run_gdn_standard_decode(
     state_cached = state0.clone()
     state_before = state0.clone()
 
-    cache_dtype = torch.float16 if act_dtype == torch.bfloat16 else act_dtype
+    cache_dtype = _ring_dtype(state_dtype, act_dtype)
     d_cache = torch.zeros(
         num_state_slots,
         num_v_heads,
@@ -344,6 +363,34 @@ def test_replayssm_standard_decode_gdn_forced_flush(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tier", range(4))
+def test_replayssm_standard_decode_gdn_batch_tiers(tier: int, state_dtype: torch.dtype):
+    """The launch config is picked by decode rows x value heads, per GPU family
+    and ring width; run the smallest batch of each tier at the Qwen3.5-4B
+    shape."""
+    num_v_heads = 32
+    tiers = GDN_DECODE_TIERS[(_is_blackwell(), state_dtype == torch.float32)]
+    if tier >= len(tiers):
+        pytest.skip(f"only {len(tiers)} tiers")
+    lower = tiers[tier - 1][0] if tier else 0
+    assert lower is not None
+    batch = lower // num_v_heads + 1
+    _run_gdn_standard_decode(
+        state_dtype=state_dtype,
+        act_dtype=torch.bfloat16,
+        batch=batch,
+        num_q_heads=16,
+        num_v_heads=num_v_heads,
+        head_k_dim=128,
+        head_v_dim=128,
+        max_cache_len=16,
+        num_steps=17,
+        n_pad=0,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
 @pytest.mark.parametrize("precision", _PRECISIONS)
 def test_replayssm_standard_decode_gdn_per_row_write_pos(
     precision: tuple[torch.dtype, torch.dtype],
@@ -379,7 +426,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
     )
     state_packed = state0.clone()
     state_cached = state0.clone()
-    cache_dtype = torch.float16 if act_dtype == torch.bfloat16 else act_dtype
+    cache_dtype = _ring_dtype(state_dtype, act_dtype)
     d_cache = torch.zeros(
         num_state_slots,
         num_v_heads,
