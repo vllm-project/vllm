@@ -103,6 +103,15 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        # Model-owned recurrent-state bookkeeping that commits each step right
+        # after sampling (GDP replay's trackers): each distinct
+        # `sampled_state_hook` of the model's layers.
+        hooks: dict[int, Any] = {}
+        for layer in vllm_config.compilation_config.static_forward_context.values():
+            hook = getattr(layer, "sampled_state_hook", None)
+            if hook is not None:
+                hooks[id(hook)] = hook
+        self._sampled_hooks = list(hooks.values())
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -392,7 +401,7 @@ class MambaHybridModelState(DefaultModelState):
                 )
 
         if num_reqs and not isinstance(num_sampled, int):
-            for hook in self._sampled_state_hooks():
+            for hook in getattr(self, "_sampled_hooks", ()):
                 hook.commit_sampled(num_sampled, num_reqs)
 
         if self.recoverssm is not None:
@@ -428,21 +437,6 @@ class MambaHybridModelState(DefaultModelState):
             idx_mapping,
             num_computed_tokens,
         )
-
-    def _sampled_state_hooks(self) -> list[Any]:
-        """Model-owned recurrent-state bookkeeping that commits a step right
-        after sampling: each distinct `sampled_state_hook` of the model's
-        layers (GDP replay's trackers), found once."""
-        hooks = getattr(self, "_sampled_hooks", None)
-        if hooks is None:
-            context = self.vllm_config.compilation_config.static_forward_context
-            found: dict[int, Any] = {}
-            for layer in context.values():
-                hook = getattr(layer, "sampled_state_hook", None)
-                if hook is not None:
-                    found[id(hook)] = hook
-            hooks = self._sampled_hooks = list(found.values())
-        return hooks
 
     def _publish_replayssm_trackers(
         self,

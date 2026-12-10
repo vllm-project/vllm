@@ -553,6 +553,27 @@ def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
     assert state._replayssm_query_start_loc is None
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_sampled_state_hooks_commit_right_after_sampling() -> None:
+    """Model-owned bookkeeping (GDP replay's trackers) commits each sampled
+    step with every batch row; a step that sampled nothing commits nothing."""
+    state = object.__new__(MambaHybridModelState)
+    state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32, device="cuda")
+    state.prefix_caching = False
+    state._use_replayssm_trackers = False
+    state.recoverssm = None
+    state._mamba_ctx = None
+    hook = Mock()
+    state._sampled_hooks = [hook]
+    idx_mapping = torch.tensor([2, 0, 1], dtype=torch.int32, device="cuda")
+    num_sampled = torch.tensor([3, 1, 0], dtype=torch.int32, device="cuda")
+
+    state.postprocess_state(idx_mapping, num_sampled)
+    state.postprocess_state(idx_mapping, 0)
+
+    hook.commit_sampled.assert_called_once_with(num_sampled, 3)
+
+
 def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:
     state = RecoverSSMState()
     metadata = Mock(spec=RecoverSSMMetadata)
