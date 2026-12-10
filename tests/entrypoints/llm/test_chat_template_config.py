@@ -53,18 +53,16 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
 
 
 @create_new_process_for_each_test("spawn")
-def test_chat_rejects_invalid_constructor_content_format(vllm_runner):
-    config = ChatTemplateConfig(
-        chat_template="{{ messages[0].content }}",
-        chat_template_content_format="opneai",  # type: ignore[arg-type]
-    )
-    with vllm_runner(
-        "Qwen/Qwen3-0.6B", enforce_eager=True, chat_template_config=config
-    ) as runner:
+def test_chat_rejects_invalid_per_call_content_format(vllm_runner):
+    with vllm_runner("Qwen/Qwen3-0.6B", enforce_eager=True) as runner:
         messages = [{"role": "user", "content": "Hi"}]
         params = SamplingParams(temperature=0, max_tokens=1)
         for chat in (runner.llm.chat, runner.llm.enqueue_chat):
             with pytest.raises(
                 ValueError, match="chat_template_content_format must be"
             ):
-                chat(messages, params)
+                chat(
+                    messages,
+                    params,
+                    chat_template_content_format="opneai",  # type: ignore[arg-type]
+                )

@@ -3,10 +3,10 @@
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers.params import ChatParams, map_reasoning_effort
+from vllm.renderers.params import ChatParams, ReasoningEffort, map_reasoning_effort
 
 if TYPE_CHECKING:
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
@@ -33,17 +33,44 @@ class ChatTemplateConfig:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> None:
+        self.chat_template_content_format = chat_template_content_format
+        self.trust_request_chat_template = trust_request_chat_template
+        self.default_chat_template_kwargs = default_chat_template_kwargs
+        self.reasoning_effort_map = reasoning_effort_map
+        self.__post_init__(chat_template)
+
+    def __post_init__(self, chat_template: Path | str | None) -> None:
         if isinstance(chat_template, Path):
             from vllm.renderers.chat_utils.chat_template import load_chat_template
 
             template = load_chat_template(chat_template)
             assert template is not None
             chat_template = LiteralChatTemplate(template)
+        elif chat_template is not None and not isinstance(chat_template, str):
+            raise VLLMValidationError(
+                f"{type(chat_template)} is not a valid chat template type",
+                parameter="chat_template",
+            )
         self.chat_template = chat_template
-        self.chat_template_content_format = chat_template_content_format
-        self.trust_request_chat_template = trust_request_chat_template
-        self.default_chat_template_kwargs = default_chat_template_kwargs
-        self.reasoning_effort_map = reasoning_effort_map
+        self._validate_content_format(self.chat_template_content_format)
+
+        effort_map = self.reasoning_effort_map
+        if effort_map is None:
+            return
+        if not isinstance(effort_map, dict) or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in effort_map.items()
+        ):
+            raise ValueError(
+                "Error: --reasoning-effort-map must be a JSON object mapping "
+                "reasoning efforts to strings."
+            )
+        efforts = get_args(ReasoningEffort)
+        if unknown := sorted(effort_map.keys() - set(efforts)):
+            raise ValueError(
+                f"Error: --reasoning-effort-map has unknown efforts {unknown}; "
+                f"keys must be one of {list(efforts)}."
+            )
 
     @classmethod
     def resolve_offline_chat_template_config(
@@ -80,11 +107,17 @@ class ChatTemplateConfig:
     ) -> "ChatTemplateContentFormatOption":
         if content_format == "auto":
             content_format = self.chat_template_content_format
+        self._validate_content_format(content_format)
+        return content_format
+
+    @staticmethod
+    def _validate_content_format(
+        content_format: "ChatTemplateContentFormatOption",
+    ) -> None:
         if content_format not in ("auto", "string", "openai"):
             raise ValueError(
                 "chat_template_content_format must be 'auto', 'string', or 'openai'."
             )
-        return content_format
 
     def resolve_reasoning_effort(self, effort: str | None) -> str | None:
         return map_reasoning_effort(effort, self.reasoning_effort_map)

@@ -131,6 +131,32 @@ class TestChatTemplateConfigToChatParams:
         assert _make_config().to_chat_params().chat_template is None
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "error_type", "message"),
+    [
+        (
+            {"chat_template": {"default": "Hello"}},
+            VLLMValidationError,
+            "not a valid chat template type",
+        ),
+        (
+            {"chat_template_content_format": "opneai"},
+            ValueError,
+            "chat_template_content_format",
+        ),
+        ({"reasoning_effort_map": {"ultra": "max"}}, ValueError, "unknown efforts"),
+        (
+            {"reasoning_effort_map": {"medium": 1}},
+            ValueError,
+            "mapping reasoning efforts to strings",
+        ),
+    ],
+)
+def test_chat_template_config_rejects_invalid_defaults(kwargs, error_type, message):
+    with pytest.raises(error_type, match=message):
+        ChatTemplateConfig(**kwargs)
+
+
 # ============================================================================
 # validate_chat_template
 # ============================================================================
