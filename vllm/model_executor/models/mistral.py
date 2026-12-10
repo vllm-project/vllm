@@ -24,7 +24,7 @@ from vllm.model_executor.models.llama import (
     LlamaModel,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.v1.attention.backend import AttentionType
+from vllm.v1.attention.backend import AttentionBackend, AttentionType
 
 from .utils import AutoWeightsLoader
 
@@ -88,6 +88,7 @@ class MistralAttention(LlamaAttention):
         cache_config: CacheConfig | None = None,
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
+        attn_backend: type[AttentionBackend] | None = None,
     ) -> None:
         super().__init__(
             config=config,
@@ -101,6 +102,7 @@ class MistralAttention(LlamaAttention):
             cache_config=cache_config,
             prefix=prefix,
             attn_type=attn_type,
+            attn_backend=attn_backend,
         )
 
         llama_4_scaling_config: dict[str, int | float | str] | None = getattr(
@@ -221,15 +223,21 @@ class MistralModel(LlamaModel):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
         t_cond: torch.Tensor | None = None,
+        **extra_layer_kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return super().forward(
-            input_ids, positions, intermediate_tensors, inputs_embeds, t_cond=t_cond
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            t_cond=t_cond,
+            **extra_layer_kwargs,
         )
 
 
 class MistralForCausalLM(LlamaForCausalLM):
     # Mistral: We don't support LoRA on the embedding layers.
-    embedding_modules: dict[str, str] = {}
+    embedding_modules = {}
 
     # Mistral/Llama models can also be loaded with --load-format mistral
     # from consolidated.safetensors checkpoints
@@ -277,10 +285,7 @@ class MistralForCausalLM(LlamaForCausalLM):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(
-            self,
-            skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
-        )
+        loader = AutoWeightsLoader(self)
         return loader.load_weights(
             self.maybe_remap_mistral(name, loaded_weight)
             for name, loaded_weight in weights

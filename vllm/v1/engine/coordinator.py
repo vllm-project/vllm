@@ -9,8 +9,8 @@ import weakref
 import msgspec.msgpack
 import zmq
 
-from vllm.config import ParallelConfig
-from vllm.logger import init_logger
+from vllm.config import LoggingConfig, ParallelConfig
+from vllm.logger import configure_logging, init_logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import get_mp_context, set_process_title
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
@@ -41,12 +41,9 @@ class DPCoordinator:
       DPEngineCoreProc._has_global_unfinished_reqs method.
 
     * Broadcasts the START_DP_WAVE message to engines to move them from paused
-      to running state when one engine receives a new request. This can happen
-      in two cases:
-      1) A front-end sending a new request while the engines are paused will
-         concurrently notify the coordinator.
-      2) An engine receiving a request for a stale request wave while in paused
-         state will notify the coordinator.
+      to running state when an idle engine receives a new request and notifies
+      the coordinator. Only the engines start waves: a front-end's view of the
+      running state can be stale, and a paused engine discards START_DP_WAVE.
 
     Engines will move into running state when receiving a new request or
     START_DP_WAVE message.
@@ -56,28 +53,11 @@ class DPCoordinator:
     request wave / running state changes.
     """
 
-    def _wait_for_zmq_addrs(self, zmq_addr_pipe) -> tuple[str, str, str]:
-        try:
-            timeout = 120
-            ready = multiprocessing.connection.wait(
-                [zmq_addr_pipe, self.proc.sentinel], timeout=timeout
-            )
-            if not ready:
-                raise RuntimeError(
-                    "DP Coordinator process failed to report ZMQ addresses "
-                    f"within timeout={timeout} seconds during startup."
-                )
-            try:
-                return zmq_addr_pipe.recv()
-            except EOFError:
-                raise RuntimeError(
-                    "DP Coordinator process failed during startup."
-                ) from None
-        finally:
-            zmq_addr_pipe.close()
-
     def __init__(
-        self, parallel_config: ParallelConfig, enable_wave_coordination: bool = True
+        self,
+        parallel_config: ParallelConfig,
+        enable_wave_coordination: bool = True,
+        logging_config: LoggingConfig | None = None,
     ):
         dp_size = parallel_config.data_parallel_size
         assert dp_size > 1, "Coordinator only used for data parallel"
@@ -108,21 +88,48 @@ class DPCoordinator:
                 "back_publish_address": back_publish_address,
                 "zmq_addr_pipe": child_zmq_addr_pipe,
                 "enable_wave_coordination": enable_wave_coordination,
+                "logging_config": logging_config,
             },
             daemon=True,
         )
         self.proc.start()
         child_zmq_addr_pipe.close()
-        (
-            front_publish_address,
-            back_output_address,
-            back_publish_address,
-        ) = self._wait_for_zmq_addrs(parent_zmq_addr_pipe)
-
-        self.stats_publish_address = front_publish_address
-        self.coord_in_address = back_publish_address
-        self.coord_out_address = back_output_address
+        self._zmq_addr_pipe = parent_zmq_addr_pipe
+        self._startup_timeout = (
+            parallel_config.data_parallel_coordinator_startup_timeout_seconds
+        )
+        self._coord_store: object | None = None
         self._finalizer = weakref.finalize(self, shutdown, [self.proc])
+
+    def wait_for_startup(self) -> None:
+        """Wait for the coordinator process to bind and report its addresses."""
+        try:
+            ready = multiprocessing.connection.wait(
+                [self._zmq_addr_pipe, self.proc.sentinel],
+                timeout=self._startup_timeout,
+            )
+            if not ready:
+                raise RuntimeError(
+                    "DP Coordinator process failed to report ZMQ addresses within "
+                    f"timeout={self._startup_timeout} seconds during startup. "
+                    "Set --data-parallel-coordinator-startup-timeout-seconds "
+                    "to adjust this wait."
+                )
+            try:
+                (
+                    self.stats_publish_address,
+                    self.coord_out_address,
+                    self.coord_in_address,
+                ) = self._zmq_addr_pipe.recv()
+            except EOFError:
+                raise RuntimeError(
+                    "DP Coordinator process failed during startup."
+                ) from None
+        except BaseException:
+            self._finalizer()
+            raise
+        finally:
+            self._zmq_addr_pipe.close()
 
     def get_stats_publish_address(self) -> str:
         return self.stats_publish_address
@@ -167,7 +174,11 @@ class DPCoordinatorProc:
         zmq_addr_pipe=None,
         min_stats_update_interval_ms: int = 100,
         enable_wave_coordination: bool = True,
+        logging_config: LoggingConfig | None = None,
     ):
+        if logging_config is not None:
+            configure_logging(logging_config)
+
         coordinator = DPCoordinatorProc(
             engine_count=engine_count,
             min_stats_update_interval_ms=min_stats_update_interval_ms,
@@ -344,25 +355,9 @@ class DPCoordinatorProc:
                             )
                         continue  # Skip normal engine notification processing
 
-                    # Wave coordination: handle new-request messages from front-end.
-                    # Only process these when wave coordination is enabled
-                    if self.enable_wave_coordination:
-                        # We received a message on the front-end XPUB socket,
-                        # from an API server sending a new request while the
-                        # engines are paused, so that we can wake the other
-                        # engines.
-                        engine_to_exclude, wave = decoded
-                        if not engines_running:
-                            if wave < current_wave:
-                                # If the wave number is stale, ensure the message
-                                # is handled by all the engines.
-                                engine_to_exclude = None
-
-                            engines_running = True
-                            wave_state_changed = True
-                            self._send_start_wave(
-                                publish_back, current_wave, engine_to_exclude
-                            )
+                    logger.error(
+                        "DP Coordinator received unexpected message from front-end"
+                    )
 
                 if output_back in events:
                     # We received a message from one of the engines.
@@ -401,7 +396,9 @@ class DPCoordinatorProc:
                             elif stats_wave != last_stats_wave or (
                                 stats_step != last_stats_step
                             ):
-                                logger.warning(
+                                # Stats from different engines can arrive out of
+                                # step order even when each engine reports in order.
+                                logger.debug(
                                     "Received stats for out-of-order "
                                     "step (%d, %d) from engine %d (expected "
                                     "> (%d, %d))",
@@ -437,13 +434,12 @@ class DPCoordinatorProc:
                             wave > current_wave
                             or (wave == current_wave and not engines_running)
                         ):
-                            # 3. The engine received request for a non-current wave
-                            # so we must ensure that other engines progress to the
-                            # next wave (race condition handling).
+                            # 3. An engine started a wave (e.g. an idle engine
+                            # received a request), so the others must join it.
                             logger.debug(
-                                "Starting wave %d after notification of "
-                                "stale wave request from engine.",
+                                "Starting wave %d on notification from engine %d.",
                                 wave,
+                                eng_index,
                             )
                             current_wave = wave
                             engines_running = True

@@ -301,10 +301,14 @@ def get_xpu_runtime_version():
 
 
 def get_pkg_version(run_lambda, pkg):
-    assert get_platform() == "linux"
+    # The packages queried below only exist on Linux (XPU/oneCCL via pip,
+    # Intel GPU stack via dpkg). On other platforms return None instead
+    # of crashing collect_env.
+    if get_platform() != "linux":
+        return None
 
-    if pkg == "vllm_xpu_kernels":
-        rc, out, _ = run_lambda("pip show vllm-xpu-kernels")
+    if pkg in ["vllm_xpu_kernels", "oneccl"]:
+        rc, out, _ = run_lambda(f"pip show {pkg}")
         if rc == 0:
             match = re.search(r"Version: (.*)", out)
             return match.group(1).strip() if match else None
@@ -314,7 +318,6 @@ def get_pkg_version(run_lambda, pkg):
         "igc": ["intel-igc-core", "libigc2", "libigc1"],
         "level_zero_loader": ["level-zero", "libze1"],
         "level_zero_driver": ["libze-intel-gpu1", "intel-level-zero-gpu"],
-        "oneccl": ["intel-oneapi-ccl", "oneccl"],
         "libigdgmm": ["libigdgmm12", "libigdgmm"],
     }
 
@@ -405,10 +408,16 @@ def get_intel_gpu_models():
 
 
 def get_oneapi_compiler_version(run_lambda):
-    """Return Intel oneAPI DPC++/C++ Compiler version via icpx."""
-    return run_and_parse_first_match(
-        run_lambda, "icpx --version", r"oneAPI DPC\+\+/C\+\+ Compiler (\S+)"
-    )
+    """Return Intel oneAPI DPC++/C++ Compiler version and build date via icpx."""
+    rc, out, _ = run_lambda("icpx --version")
+    if rc != 0:
+        return None
+    match = re.search(r"oneAPI DPC\+\+/C\+\+ Compiler (\S+) \([^)]*\.(\d{8})\)", out)
+    if match is None:
+        return run_and_parse_first_match(
+            run_lambda, "icpx --version", r"oneAPI DPC\+\+/C\+\+ Compiler (\S+)"
+        )
+    return f"{match.group(1)}({match.group(2)})"
 
 
 def get_sycl_version(run_lambda):
@@ -431,7 +440,7 @@ def get_vllm_version():
             return f"{__version__} (git sha: {git_sha}, date: {date})"
         else:
             # it's a dev build without local changes
-            git_sha = version_str[1:]  # type: ignore
+            git_sha = version_str[1:]
             return f"{__version__} (git sha: {git_sha})"
     return __version__
 
@@ -451,7 +460,7 @@ def get_gpu_topo(run_lambda):
     if get_platform() == "linux":
         output = run_and_read_all(run_lambda, "nvidia-smi topo -m")
         if output is None:
-            output = run_and_read_all(run_lambda, "rocm-smi --showtopo")
+            output = run_and_read_all(run_lambda, "amd-smi topology")
 
     return output
 

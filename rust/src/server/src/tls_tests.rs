@@ -5,10 +5,12 @@
 //! through the production listener/connection path, with a trivial router since TLS
 //! terminates below the app.
 
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::ConnectInfo;
 use axum::routing::get;
 use openssl::asn1::Asn1Time;
 use openssl::bn::{BigNum, MsbOption};
@@ -238,6 +240,7 @@ pub(crate) fn server_tls(certs: &TestCerts, cert_reqs: i32) -> TlsConfig {
         ca_certs: (cert_reqs != 0).then(|| certs.path("ca.pem")),
         cert_reqs,
         ciphers: None,
+        enable_ssl_refresh: false,
     }
 }
 
@@ -250,6 +253,7 @@ fn build_tls(certs: &TestCerts, cert: &str, key: Option<&str>) -> TlsConfig {
         ca_certs: None,
         cert_reqs: 0,
         ciphers: None,
+        enable_ssl_refresh: false,
     }
 }
 
@@ -280,7 +284,10 @@ async fn spawn_server_with_timeouts(
 
     let server_config =
         tls_config.map(|cfg| tls::build_server_config(&cfg).expect("build server config"));
-    let app = Router::new().route("/health", get(|| async { "ok" }));
+    let app = Router::new().route("/health", get(|| async { "ok" })).route(
+        "/peer",
+        get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+    );
     let shutdown = CancellationToken::new();
     let server_shutdown = shutdown.clone();
     tokio::spawn(async move {
@@ -360,10 +367,12 @@ async fn legacy_suite_handshake(certs: &TestCerts, addr: &str) -> std::io::Resul
     stream.as_mut().connect().await.map_err(std::io::Error::other)
 }
 
-async fn plain_get(addr: &str) -> std::io::Result<String> {
+async fn plain_get(addr: &str, path: &str) -> std::io::Result<String> {
     let mut tcp = TcpStream::connect(addr).await?;
-    tcp.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .await?;
+    tcp.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await?;
     let mut response = String::new();
     tcp.read_to_string(&mut response).await?;
     Ok(response)
@@ -431,6 +440,7 @@ async fn serves_full_certificate_chain() {
         ca_certs: None,
         cert_reqs: 0,
         ciphers: None,
+        enable_ssl_refresh: false,
     };
     let (addr, shutdown) = spawn_server(Some(tls)).await;
     let response = https_get(&certs, &addr, None).await.expect("chained https request");
@@ -515,8 +525,18 @@ async fn mtls_rejects_untrusted_client_certificate() {
 #[tokio::test]
 async fn plain_http_serves_when_tls_is_disabled() {
     let (addr, shutdown) = spawn_server(None).await;
-    let response = plain_get(&addr).await.expect("http request");
+    let response = plain_get(&addr, "/health").await.expect("http request");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    shutdown.cancel();
+}
+
+/// Handlers, such as the access log, see the TCP peer as `ConnectInfo`.
+#[tokio::test]
+async fn plain_http_exposes_tcp_peer_as_connect_info() {
+    let (addr, shutdown) = spawn_server(None).await;
+    let response = plain_get(&addr, "/peer").await.expect("http request");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\r\n\r\n127.0.0.1:"), "{response}");
     shutdown.cancel();
 }
 
@@ -831,6 +851,7 @@ async fn watcher_reloads_across_atomic_symlink_swap() {
         ca_certs: None,
         cert_reqs: 0,
         ciphers: None,
+        enable_ssl_refresh: false,
     };
     let cell = ReloadableTls::new(tls::build_server_config(&tls).expect("build context"));
     let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;

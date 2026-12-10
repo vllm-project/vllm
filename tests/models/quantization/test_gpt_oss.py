@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-End-to-end accuracy test for GPT-OSS model quantization.
+"""End-to-end accuracy test for GPT-OSS model quantization.
 
 Config:
     Task:   gsm8k_platinum
@@ -25,10 +24,13 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_api
 
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx950, on_gfx1250
 else:
 
     def on_gfx950() -> bool:
+        return False
+
+    def on_gfx1250() -> bool:
         return False
 
 
@@ -59,13 +61,13 @@ HF_HUB_AMD_ORG_ACCESS = all(
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class ModelCase:
     model_id: str
     tp: int
 
 
-@dataclass
+@dataclass(slots=True)
 class EvaluationConfig:
     model_name: str
 
@@ -77,7 +79,6 @@ class EvaluationConfig:
             "think_end_token": "200008",
             "tensor_parallel_size": tp_size,
             "dtype": "auto",
-            "gpu_memory_utilization": 0.95,
             "trust_remote_code": False,
             "enable_prefix_caching": False,
             "enforce_eager": False,
