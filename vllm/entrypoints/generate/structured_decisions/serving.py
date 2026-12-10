@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import Request
 
+from vllm.entrypoints.openai.decisions.protocol import InputTokensDetails
 from vllm.entrypoints.openai.decisions.question_types import (
     Question,
     StructuredDecisionError,
@@ -141,6 +142,10 @@ class ServingStructuredDecisions(BaseServingDecisions):
             answers=answers,
             usage=DecisionUsage(
                 input_tokens=sum(r.input_tokens for r in reads),
+                input_tokens_details=InputTokensDetails(
+                    cached_tokens=sum(r.cached_tokens for r in reads),
+                    cache_write_tokens=sum(r.cache_write_tokens for r in reads),
+                ),
                 output_tokens=sum(r.output_tokens for r in reads),
             ),
             diagnostics=diagnostics,
