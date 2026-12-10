@@ -849,3 +849,58 @@ def test_invalidated_loading_chunk_is_not_retained_when_offered(
     _store(mgr, [k1])
     _store(mgr, [k2])
     assert _store(mgr, [k3]) == [k1]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_invalidated_loading_chunk_is_not_retained_on_finish(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="L1")
+
+    holder = _ctx(keys=[k1])
+    retainer = _ctx(_act("cpu.retain", lease_id="L2"), keys=[k1])
+    mgr.on_new_request(holder)
+    mgr.prepare_load([k1], holder)
+    mgr.on_new_request(retainer)
+    mgr.prepare_load([k1], retainer)
+    mgr.complete_load([k1], retainer)
+
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    # retainer finishes while holder still keeps the invalidated chunk in cache.
+    mgr.on_request_finished(retainer)
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+    mgr.complete_load([k1], holder)
+    mgr.on_request_finished(holder)
+
+    # L2 must not cover k1, so a re-stored k1 stays unretained and evicts first.
+    _store(mgr, [k1])
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k1]
+
+
+def test_invalidated_write_pending_chunk_is_not_retained_on_finish(
+    clock: _FakeClock,
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1], retain="L1")
+    assert _store(mgr, [k2, k3]) == [k1]  # evicts k1 while L1 still tracks it
+
+    writer = _ctx(_act("cpu.retain", lease_id="L2"), keys=[k1])
+    mgr.on_new_request(writer)
+    out = mgr.prepare_store([k1], writer, trigger=_TRIGGER)
+    assert out is not None and out.keys_to_store == [k1]
+
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    # writer finishes before its now-invalidated store completes.
+    mgr.on_request_finished(writer)
+    assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+
+    assert mgr.complete_store(out.keys_to_store, writer, trigger=_TRIGGER) == [k1]
+
+    _store(mgr, [k1])
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k1]
