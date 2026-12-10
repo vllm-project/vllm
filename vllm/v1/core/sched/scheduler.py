@@ -1231,6 +1231,10 @@ class Scheduler(SchedulerInterface):
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
 
+                        if self.ec_connector is not None and request.mm_features:
+                            self.ec_connector.set_waiting_kv_lookup_blocked(
+                                request, ext_tokens is None
+                            )
                         if ext_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine

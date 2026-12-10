@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
-from tests.v1.core.utils import create_requests, create_scheduler
+from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.config import LoRAConfig
 from vllm.config.ec_transfer import ECTransferConfig
@@ -178,10 +178,16 @@ def test_ec_fifo_head_checks_current_lora_eligibility(monkeypatch, occupy_lora_s
 
 
 @pytest.mark.parametrize("read_completed", [True, False])
-def test_ec_lora_blocked_reservation_owner_yields_capacity(monkeypatch, read_completed):
+@pytest.mark.parametrize("blocker", ["lora", "kv-lookup"])
+def test_ec_blocked_reservation_owner_yields_capacity(
+    monkeypatch, read_completed, blocker
+):
     session = _FakeSession()
     scheduler = _create_ec_scheduler(
-        monkeypatch, session, lora_config=LoRAConfig(max_loras=1)
+        monkeypatch,
+        session,
+        lora_config=LoRAConfig(max_loras=1) if blocker == "lora" else None,
+        use_kv_connector=mock_kv(0, False) if blocker == "kv-lookup" else None,
     )
     owner, follower = create_requests(
         num_requests=2,
@@ -190,8 +196,18 @@ def test_ec_lora_blocked_reservation_owner_yields_capacity(monkeypatch, read_com
         mm_positions=[[PlaceholderRange(offset=0, length=n)] for n in (12, 8)],
     )
     (text_request,) = create_requests(num_requests=1, req_ids=["text"])
-    owner.lora_request = LoRARequest("a", 1, "/path/a")
-    follower.lora_request = text_request.lora_request = LoRARequest("b", 2, "/path/b")
+    lookup_pending = False
+
+    def lookup(request, _):
+        return (None, False) if lookup_pending and request is owner else (0, False)
+
+    if blocker == "lora":
+        owner.lora_request = LoRARequest("a", 1, "/path/a")
+        follower.lora_request = text_request.lora_request = LoRARequest(
+            "b", 2, "/path/b"
+        )
+    else:
+        monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", lookup)
     owner.ec_transfer_params = _params("owner", 12)
     follower.ec_transfer_params = _params("follower", 8)
     try:
@@ -200,9 +216,11 @@ def test_ec_lora_blocked_reservation_owner_yields_capacity(monkeypatch, read_com
         assert session.started == ["owner"]
         assert owner.status == RequestStatus.WAITING
 
-        # Occupy the adapter slot while the owner's READ is still pending.
-        scheduler.add_request(text_request)
-        assert text_request.request_id in scheduler.schedule().num_scheduled_tokens
+        if blocker == "lora":
+            scheduler.add_request(text_request)
+            assert text_request.request_id in scheduler.schedule().num_scheduled_tokens
+        else:
+            lookup_pending = True
         if read_completed:
             session._results.completed.add("owner")
 
@@ -218,6 +236,74 @@ def test_ec_lora_blocked_reservation_owner_yields_capacity(monkeypatch, read_com
         assert owner.status == RequestStatus.WAITING
     finally:
         scheduler.shutdown()
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_pending_kv_lookup_does_not_block_ec_follower(monkeypatch, policy):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(
+        monkeypatch,
+        session,
+        scheduling_policy=policy,
+        use_kv_connector=mock_kv(0, False),
+    )
+    names = ("holder", "head", "follower")
+    sizes = (12, 12, 4)
+    holder, head, follower = create_requests(
+        num_requests=3,
+        num_tokens=16,
+        mm_hashes_list=[[name] for name in names],
+        mm_positions=[[PlaceholderRange(offset=0, length=size)] for size in sizes],
+    )
+    for request, name, size in zip((holder, head, follower), names, sizes):
+        request.ec_transfer_params = _params(name, size)
+    follower.priority = -1
+    lookup_pending = False
+
+    def lookup(request, _):
+        return (None, False) if lookup_pending and request is head else (0, False)
+
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", lookup)
+    try:
+        scheduler.add_request(holder)
+        scheduler.add_request(head)
+        scheduler.schedule()
+        assert session.started == ["holder"]
+
+        lookup_pending = True
+        scheduler.add_request(follower)
+        scheduler.schedule()
+        if policy == "priority":
+            # The follower ran before the scheduler learned the head was blocked.
+            scheduler.schedule()
+        assert session.started == ["holder", "follower"]
+    finally:
+        scheduler.shutdown()
+
+
+def test_pending_kv_lookup_returns_to_original_ec_fifo_position(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    holder = _Request([_feature("holder", 12)], _params("holder", 12), "holder")
+    head = _Request([_feature("head", 12)], _params("head", 12), "head")
+    follower = _Request([_feature("follower", 12)], _params("follower", 12), "follower")
+    try:
+        assert not s.ensure_cache_available(holder, 0)
+        assert not s.ensure_cache_available(head, 0)
+        assert not s.ensure_cache_available(follower, 0)
+        session._results.completed.add("holder")
+        s.build_connector_meta(scheduler_output=None)
+        s.set_waiting_kv_lookup_blocked(head, True)
+        assert not s.ensure_cache_available(follower, 0)
+
+        s.request_finished(holder)
+        s.set_waiting_kv_lookup_blocked(head, False)
+        assert not s.ensure_cache_available(follower, 0)
+        assert not s.ensure_cache_available(head, 0)
+        assert session.started == ["holder", "head"]
+    finally:
+        s.shutdown()
 
 
 _N, _BS, _HID, _ES = 16, 64, 32, 2
@@ -606,7 +692,7 @@ def test_deferral_budget_is_per_request(monkeypatch):
     assert s.ensure_cache_available(new, 0) is False
     assert s.take_unavailable_requests() == set()
     assert s.request_finished(new) == (False, None)
-    assert set(s._deferred_since) == {("old", "h1")}
+    assert set(s._deferred_since["h1"]) == {"old"}
     assert s.ensure_cache_available(old, 0) is False
     assert s.take_unavailable_requests() == {"old"}
     assert "h1" not in s._in_flight
@@ -1115,7 +1201,8 @@ def test_reclaimed_owner_resolves_failure_before_capacity(
         s.shutdown()
 
 
-def test_completed_read_clears_wait_budget_before_capacity(monkeypatch):
+@pytest.mark.parametrize("hit", ["cpu-ready", "read-completed", "runner"])
+def test_resolved_input_clears_wait_budget_before_capacity(monkeypatch, hit):
     s = _consumer_sched(monkeypatch)
     session = _FakeSession()
     s._sessions["h", 1] = session
@@ -1130,25 +1217,33 @@ def test_completed_read_clears_wait_budget_before_capacity(monkeypatch):
     running.status = RequestStatus.RUNNING
     filler = _Request([_feature("filler", 4)], _params("filler", 4), "filler")
     filler.status = RequestStatus.RUNNING
+    runner_hits: dict[int, int] = {}
+    s.bind_encoder_cache_query(
+        lambda request, i: runner_hits.get(i) if request is owner else None
+    )
     try:
         assert not s.ensure_cache_available(owner, 0)
         assert not s.ensure_cache_available(running, 0)
         assert session.started == ["ready", "retry"]
 
-        # The completed READ is visible while the owner still cannot reserve.
-        session._results.completed.add("ready")
+        if hit == "runner":
+            session._results.retryable.add("ready")
+            runner_hits[0] = 4
+        else:
+            session._results.completed.add("ready")
         session._results.retryable.add("retry")
         s.build_connector_meta(scheduler_output=None)
         assert not s.ensure_cache_available(running, 0)
-        assert not s.ensure_cache_available(owner, 0)
+        if hit != "read-completed":
+            assert not s.ensure_cache_available(owner, 0)
         assert session.started == ["ready", "retry", "running"]
 
         # Another running request evicts the completed embedding. The other
         # input gets a runner hit, leaving only the evicted embedding to read.
         assert not s.ensure_cache_available(filler, 0)
-        s.bind_encoder_cache_query(
-            lambda req, i: 12 if req is owner and i == 1 else None
-        )
+        runner_hits.clear()
+        runner_hits[1] = 12
+        s.build_connector_meta(scheduler_output=None)
         now += sched_mod._ADMIT_DEFER_TIMEOUT_S + 1
         assert not s.ensure_cache_available(owner, 0)
         assert s.take_unavailable_requests() == set()

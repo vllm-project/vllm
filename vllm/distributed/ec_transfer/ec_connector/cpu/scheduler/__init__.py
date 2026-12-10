@@ -7,9 +7,11 @@ Owns the mmap region and the embedding cache, and handles the producer
 for the ECCPUConnector.
 """
 
+import heapq
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable
+from itertools import count
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -140,11 +142,16 @@ class ECCPUScheduler:
         self._step_completed: set[str] = set()
         self._enable_admission_reservations = enable_admission_reservations
         self._admission_claims: dict[Request, set[str]] = {}
-        self._capacity_waiters: OrderedDict[str, Request] = OrderedDict()
-        self._eligible_capacity_waiters: OrderedDict[str, Request] | None = None
+        self._capacity_waiters: OrderedDict[str, tuple[int, Request]] = OrderedDict()
+        self._capacity_waiter_sequence = count(1)
+        self._eligible_capacity_waiters: (
+            OrderedDict[str, tuple[int, Request]] | None
+        ) = None
+        self._restored_capacity_waiters: list[tuple[int, str]] = []
         self._waiting_lora_blocked: Callable[[Request], bool] | None = None
+        self._waiting_kv_lookup_blocked: set[str] = set()
         # Per-request clocks survive retries and are cleared on completion.
-        self._deferred_since: dict[tuple[str, str], float] = {}
+        self._deferred_since: dict[str, dict[str, float]] = {}
         # Requests needing a remote encoding that will not arrive. Drained by
         # take_unavailable_requests(); the scheduler aborts them.
         self._unrecoverable: set[str] = set()
@@ -409,17 +416,18 @@ class ECCPUScheduler:
             if pos.offset + pos.length <= num_computed_tokens or mm_hash in required:
                 continue
             remote = self._remote_announcement(request, mm_hash)
-            if remote is None or self._runner_has_encoding(request, input_id):
+            if remote is None:
+                continue
+            if self._runner_has_encoding(request, input_id):
+                self._clear_remote_wait(request.request_id, mm_hash)
                 continue
             entry = self._cache.get(mm_hash)
-            defer_key = (request.request_id, mm_hash)
             try:
                 if entry is not None and entry.ready:
-                    # A completed READ ends its wait even if reservation fails.
-                    self._deferred_since.pop(defer_key, None)
+                    self._clear_remote_wait(request.request_id, mm_hash)
                 else:
-                    # Only transfers that already started have a wait budget.
-                    since = self._deferred_since.get(defer_key)
+                    clocks = self._deferred_since.get(mm_hash)
+                    since = clocks.get(request.request_id) if clocks else None
                     if since is not None:
                         self._check_remote_failure(mm_hash, since, now)
                 if entry is not None:
@@ -484,9 +492,12 @@ class ECCPUScheduler:
         if not reserved and can_claim:
             if running:
                 reserved = self._reclaim_waiting_admissions(extra)
-            elif self._waiting_lora_blocked is not None:
+            elif (
+                self._waiting_lora_blocked is not None
+                or self._waiting_kv_lookup_blocked
+            ):
                 reserved = self._reclaim_waiting_admissions(
-                    extra, lora_blocked=self._waiting_lora_blocked
+                    extra, blocked=self._waiting_admission_blocked
                 )
         if reserved:
             claims.update(extra)
@@ -506,36 +517,72 @@ class ECCPUScheduler:
     ) -> None:
         self._waiting_lora_blocked = is_blocked
         self._eligible_capacity_waiters = None
+        self._restored_capacity_waiters.clear()
+
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        request_id = request.request_id
+        if blocked:
+            self._waiting_kv_lookup_blocked.add(request_id)
+        elif request_id in self._waiting_kv_lookup_blocked:
+            self._waiting_kv_lookup_blocked.remove(request_id)
+            waiters = self._eligible_capacity_waiters
+            item = self._capacity_waiters.get(request_id)
+            if item is not None and waiters is not None and request_id not in waiters:
+                # Restore at the original FIFO position without rebuilding the view.
+                heapq.heappush(self._restored_capacity_waiters, (item[0], request_id))
+
+    def _waiting_admission_blocked(self, request: "Request") -> bool:
+        return request.request_id in self._waiting_kv_lookup_blocked or (
+            self._waiting_lora_blocked is not None
+            and self._waiting_lora_blocked(request)
+        )
 
     def _first_capacity_waiter(self) -> str | None:
         eligible = self._eligible_capacity_waiters
         waiters = self._capacity_waiters if eligible is None else eligible
-        while waiters:
-            request_id, request = next(iter(waiters.items()))
+        restored = self._restored_capacity_waiters
+        while restored:
+            order, request_id = restored[0]
+            item = self._capacity_waiters.get(request_id)
             if (
-                self._waiting_lora_blocked is None
-                or request.status == RequestStatus.RUNNING
-                or not self._waiting_lora_blocked(request)
+                item is None
+                or item[0] != order
+                or self._waiting_admission_blocked(item[1])
+            ):
+                heapq.heappop(restored)
+            else:
+                break
+        while waiters:
+            request_id, (order, request) = next(iter(waiters.items()))
+            if restored and restored[0][0] < order:
+                return restored[0][1]
+            if (
+                request.status == RequestStatus.RUNNING
+                or not self._waiting_admission_blocked(request)
             ):
                 return request_id
-            # During the waiting phase adapters can only be added. A blocked
-            # waiter stays blocked this step, but keeps its place in the FIFO.
             if eligible is None:
                 eligible = waiters.copy()
                 self._eligible_capacity_waiters = waiters = eligible
             waiters.popitem(last=False)
-        return None
+        return restored[0][1] if restored else None
 
     def _enqueue_capacity_waiter(
         self, request: "Request", *, first: bool = False
     ) -> None:
         request_id = request.request_id
-        self._capacity_waiters[request_id] = request
+        waiters = self._capacity_waiters
+        if request_id in waiters and not first:
+            return
+        sequence = next(self._capacity_waiter_sequence)
+        order = -sequence if first else sequence
+        item = (order, request)
+        waiters[request_id] = item
         eligible = self._eligible_capacity_waiters
         if eligible is not None:
-            eligible[request_id] = request
+            eligible[request_id] = item
         if first:
-            self._capacity_waiters.move_to_end(request_id, last=False)
+            waiters.move_to_end(request_id, last=False)
             if eligible is not None:
                 eligible.move_to_end(request_id, last=False)
 
@@ -548,16 +595,16 @@ class ECCPUScheduler:
         self,
         extra: dict[str, int],
         *,
-        lora_blocked: Callable[["Request"], bool] | None = None,
+        blocked: Callable[["Request"], bool] | None = None,
     ) -> bool:
         # A running request may hold a scheduler slot a waiting owner needs.
-        # A waiting request can only reclaim from owners blocked by LoRA.
+        # A waiting request can only reclaim from owners blocked before EC admission.
         # Release logical claims while copies retain their physical pins.
         revoked: list[Request] = []
         reserved = False
         for owner in tuple(self._admission_claims):
             if owner.status == RequestStatus.RUNNING or (
-                lora_blocked is not None and not lora_blocked(owner)
+                blocked is not None and not blocked(owner)
             ):
                 continue
             self._release_admission(owner)
@@ -565,7 +612,7 @@ class ECCPUScheduler:
             if self._cache.reserve(extra):
                 reserved = True
                 break
-        if lora_blocked is None:
+        if blocked is None:
             for owner in reversed(revoked):
                 self._enqueue_capacity_waiter(owner, first=True)
         else:
@@ -612,21 +659,23 @@ class ECCPUScheduler:
         pos = feature.mm_position
         mm_hash = feature.identifier
         if pos.offset + pos.length <= num_computed_tokens:
-            self._deferred_since.pop((request.request_id, mm_hash), None)
+            self._clear_remote_wait(request.request_id, mm_hash)
             return True
         entry = self._cache.get(mm_hash)
         if entry is not None and entry.ready:
             # Local hit: upstream's update_state_after_alloc pins and
             # loads it through the same path as a natively cached entry.
-            self._deferred_since.pop((request.request_id, mm_hash), None)
+            self._clear_remote_wait(request.request_id, mm_hash)
             return True
         remote = self._remote_announcement(request, mm_hash)
         if remote is None:
             return True
         if self._runner_has_encoding(request, input_id):
-            self._deferred_since.pop((request.request_id, mm_hash), None)
+            self._clear_remote_wait(request.request_id, mm_hash)
             return True
-        since = self._deferred_since.setdefault((request.request_id, mm_hash), now)
+        since = self._deferred_since.setdefault(mm_hash, {}).setdefault(
+            request.request_id, now
+        )
         self._check_remote_failure(mm_hash, since, now)
         if mm_hash in self._in_flight or mm_hash in self._step_completed:
             return False
@@ -647,6 +696,13 @@ class ECCPUScheduler:
         if started:
             self._in_flight.add(mm_hash)
         return False
+
+    def _clear_remote_wait(self, request_id: str, mm_hash: str) -> None:
+        clocks = self._deferred_since.get(mm_hash)
+        if clocks is not None:
+            clocks.pop(request_id, None)
+            if not clocks:
+                del self._deferred_since[mm_hash]
 
     def _check_remote_failure(self, mm_hash: str, since: float, now: float) -> None:
         if now - since > _ADMIT_DEFER_TIMEOUT_S:
@@ -699,7 +755,7 @@ class ECCPUScheduler:
 
         """
         mm_hash = feature.identifier
-        self._deferred_since.pop((request.request_id, mm_hash), None)
+        self._clear_remote_wait(request.request_id, mm_hash)
         if self._metadata_resolver.has_encoder_input(feature):
             # Passthrough embeddings bypass the processor cache. SHM address
             # items therefore refer to media that the worker can encode.
@@ -802,6 +858,9 @@ class ECCPUScheduler:
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
             self._cache.mark_ready(mm_hash)
+            entry = self._cache.get(mm_hash)
+            if entry is not None and entry.ready:
+                self._deferred_since.pop(mm_hash, None)
             self._step_completed.add(mm_hash)
             logger.debug("EC consumer: NIXL xfer complete mm_hash=%s", mm_hash)
         for mm_hash in r.tombstoned:
@@ -1033,8 +1092,9 @@ class ECCPUScheduler:
         self, request: "Request"
     ) -> tuple[bool, "dict[str, Any] | None"]:
         self._release_admission(request)
+        self._waiting_kv_lookup_blocked.discard(request.request_id)
         for feature in request.mm_features:
-            self._deferred_since.pop((request.request_id, feature.identifier), None)
+            self._clear_remote_wait(request.request_id, feature.identifier)
             claim = self._publication_rows.get(feature.identifier)
             if claim is not None:
                 claim[1].discard(request.request_id)
@@ -1109,6 +1169,7 @@ class ECCPUScheduler:
         for request in list(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self._waiting_kv_lookup_blocked.clear()
         self.set_waiting_lora_blocked(None)
         self._cache.reset()
         # Publication pins have no in-flight copy to protect after invalidation.
@@ -1122,6 +1183,7 @@ class ECCPUScheduler:
         for request in tuple(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self._waiting_kv_lookup_blocked.clear()
         self.set_waiting_lora_blocked(None)
         self._pending_saves.clear()
         self._publication_pins.clear()

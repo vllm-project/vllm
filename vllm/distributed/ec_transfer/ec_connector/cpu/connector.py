@@ -106,6 +106,10 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         self.connector_scheduler.set_waiting_lora_blocked(is_blocked)
 
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_waiting_kv_lookup_blocked(request, blocked)
+
     def has_cache_item(self, identifier: str) -> bool:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_cache_item(identifier)
