@@ -1339,6 +1339,8 @@ def init_nvfp4_linear_kernel(
     use_a16: bool = False,
     act_dtype: torch.dtype | None = None,
     partition_weight_shape: tuple[int, int] | None = None,
+    *,
+    _ignore_linear_backend: bool = False,
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
@@ -1350,6 +1352,8 @@ def init_nvfp4_linear_kernel(
         partition_weight_shape: (in, out) features of this rank's weight
             shard, so that kernels with alignment limits are skipped for
             layers they cannot run. None if unknown.
+        _ignore_linear_backend: Select as if --linear-backend were "auto".
+            Used for a layer whose shape the requested backend cannot run.
 
     Returns:
         The kernel, or a placeholder for requantization sources, which have
@@ -1375,7 +1379,11 @@ def init_nvfp4_linear_kernel(
     # overrides --linear-backend.
     force_kernel: type[NvFp4LinearKernel] | None = None
     quantization = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
-    linear_backend = _get_linear_backend(quantization=quantization)
+    linear_backend = (
+        "auto"
+        if _ignore_linear_backend
+        else _get_linear_backend(quantization=quantization)
+    )
     if envs.VLLM_BATCH_INVARIANT:
         if use_a16:
             force_kernel, bi_backend = HummingNvFp4LinearKernel, "humming"
@@ -1436,10 +1444,10 @@ def init_nvfp4_linear_kernel(
         possible = [kernel for kernel in possible if kernel in a16_kernels]
 
     # Apply --linear-backend filtering when set.
-    filtered = _resolve_backend_kernels(
-        possible,
-        "NVFP4",
-        quantization=quantization,
+    filtered = (
+        prioritize_humming(possible, None)
+        if _ignore_linear_backend
+        else _resolve_backend_kernels(possible, "NVFP4", quantization=quantization)
     )
 
     activation_key = None if use_a16 else kNvfp4Dynamic
@@ -1457,7 +1465,8 @@ def init_nvfp4_linear_kernel(
         is not None
     ):
         # The requested backend runs this NVFP4 layer type, but not at this
-        # layer's shape.
+        # layer's shape. Select this layer exactly as --linear-backend auto
+        # would, including its per-architecture preferences.
         logger.warning_once(
             "--linear-backend=%s cannot implement the NVFP4 linear layer with "
             "weight shape %s (%s); using automatic selection for this layer.",
@@ -1465,11 +1474,12 @@ def init_nvfp4_linear_kernel(
             partition_weight_shape,
             "; ".join(failure_reasons),
         )
-        possible = prioritize_humming(possible, None)
-        kernel_cls, more_reasons = _first_usable_kernel(
-            possible, config, activation_key
+        return init_nvfp4_linear_kernel(
+            use_a16=use_a16,
+            act_dtype=act_dtype,
+            partition_weight_shape=partition_weight_shape,
+            _ignore_linear_backend=True,
         )
-        failure_reasons += more_reasons
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
             logger.warning_once(

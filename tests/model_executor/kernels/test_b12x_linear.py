@@ -922,6 +922,79 @@ def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
     assert isinstance(unaligned, MarlinNvFp4LinearKernel)
 
 
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [
+        (120, MarlinNvFp4LinearKernel),
+        (100, FlashInferCuteDslNvFp4W4A16LinearKernel),
+    ],
+)
+def test_forced_b12x_w4a16_fallback_matches_auto_policy(
+    monkeypatch, capability, expected
+) -> None:
+    """The fallback selects as --linear-backend auto would, not the first
+    usable registry entry: on SM120 that is Marlin even though CuTe-DSL is
+    registered first and could run the layer."""
+    import vllm.model_executor.kernels.linear as linear_mod
+    from vllm.platforms.interface import DeviceCapability
+
+    _force_b12x_w4a16(monkeypatch)
+    monkeypatch.setitem(
+        linear_mod._POSSIBLE_NVFP4_KERNELS,
+        PlatformEnum.CUDA,
+        [
+            B12xNvFp4LinearKernel,
+            B12xNvFp4W4A16LinearKernel,
+            FlashInferCuteDslNvFp4W4A16LinearKernel,
+            MarlinNvFp4LinearKernel,
+        ],
+    )
+    for name in ("is_supported", "can_implement"):
+        monkeypatch.setattr(
+            FlashInferCuteDslNvFp4W4A16LinearKernel,
+            name,
+            classmethod(lambda cls, *args, **kwargs: (True, None)),
+        )
+    monkeypatch.setattr(
+        linear_mod.current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(capability // 10, capability % 10),
+    )
+    monkeypatch.setattr(linear_mod, "prefers_humming", lambda cc=None: False)
+
+    kernel = init_nvfp4_linear_kernel(use_a16=True, partition_weight_shape=(4304, 1152))
+
+    assert type(kernel) is expected
+
+
+def test_modelopt_nvfp4_passes_shape_and_activation_dtype(monkeypatch) -> None:
+    """ModelOpt passes the shard shape and, for W4A16, the activation dtype,
+    so a forced BF16-only backend is rejected at selection for FP16 models."""
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+    )
+
+    seen: dict = {}
+    monkeypatch.setattr(
+        modelopt, "init_nvfp4_linear_kernel", lambda **kwargs: seen.update(kwargs)
+    )
+    spec = types.SimpleNamespace(weight=kNvfp4Dynamic, activation=None)
+    layer = types.SimpleNamespace(
+        input_size_per_partition=4304, output_size_per_partition=1152
+    )
+
+    modelopt.select_linear_kernel(
+        spec, layer, modelopt.RuntimeDtypes(torch.float16, torch.float16)
+    )
+
+    assert seen == {
+        "use_a16": True,
+        "act_dtype": torch.float16,
+        "partition_weight_shape": (4304, 1152),
+    }
+
+
 def test_forced_b12x_w4a16_still_rejects_fp16_with_shape(monkeypatch) -> None:
     """The shape fallback must not hide a dtype mismatch on the forced backend."""
     _force_b12x_w4a16(monkeypatch)
