@@ -3019,30 +3019,41 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
-    def _kda_flashkda_paged_prefill_importable() -> bool:
+    def _kda_flashkda_prefill_params() -> frozenset[str]:
         import inspect
 
         try:
             from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
         except ImportError:
-            return False
+            return frozenset()
+        return frozenset(inspect.signature(chunk_kimi_delta_attn).parameters)
+
+    @classmethod
+    def _kda_flashkda_paged_prefill_importable(cls) -> bool:
         # AITER releases before v0.1.23 export it without the paged
         # state_cache / out arguments.
-        return "state_cache" in inspect.signature(chunk_kimi_delta_attn).parameters
+        return "state_cache" in cls._kda_flashkda_prefill_params()
 
     @classmethod
     @if_aiter_supported
     def is_kda_flashkda_prefill_available(cls) -> bool:
-        """Whether AITER's FlashKDA prefill with paged state can run here.
-
-        Limited to gfx950, the only arch AITER's FlashKDA Gluon kernels target.
-        """
-        from vllm.platforms.rocm import on_gfx950
+        """Whether AITER's FlashKDA prefill with paged state can run here:
+        Gluon kernels on gfx950, Triton kernels on gfx942."""
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
         return (
             cls._AITER_ENABLED
-            and on_gfx950()
+            and (on_gfx950() or on_gfx942())
             and cls._kda_flashkda_paged_prefill_importable()
+        )
+
+    @classmethod
+    def kda_flashkda_prefill_writes_checkpoints(cls) -> bool:
+        """AITER FlashKDA exports prefill checkpoints only on its Gluon pass C."""
+        from vllm.platforms.rocm import on_gfx950
+
+        return (
+            on_gfx950() and "checkpoint_offsets" in cls._kda_flashkda_prefill_params()
         )
 
     @classmethod
@@ -6519,6 +6530,7 @@ class rocm_aiter_ops:
         state_indices: torch.Tensor,
         has_initial_state: torch.Tensor,
         out: torch.Tensor,
+        query_lens_cpu: list[int] | None = None,
     ) -> torch.Tensor:
         """Run AITER FlashKDA chunked prefill over a paged recurrent state.
 
@@ -6533,7 +6545,17 @@ class rocm_aiter_ops:
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
         logger.info_once("Dispatching AITER FlashKDA KDA prefill.")
-        # AITER reads cu_seqlens on the host to plan its chunks and segments.
+        extra = {}
+        if (
+            query_lens_cpu is not None
+            and len(query_lens_cpu) + 1 == cu_seqlens.numel()
+            and "cu_seqlens_cpu" in rocm_aiter_ops._kda_flashkda_prefill_params()
+        ):
+            # Host bounds: AITER plans from them and never reads cu_seqlens back.
+            extra["cu_seqlens_cpu"] = torch.tensor(
+                [0, *itertools.accumulate(query_lens_cpu)], dtype=torch.int32
+            )
+        # Otherwise AITER reads cu_seqlens on the host to plan its chunks.
         with gpu_sync_allowed():
             chunk_kimi_delta_attn(
                 q=q,
@@ -6557,6 +6579,7 @@ class rocm_aiter_ops:
                 state_cache=state_cache,
                 state_indices=state_indices,
                 has_initial_state=has_initial_state,
+                **extra,
             )
         return out
 

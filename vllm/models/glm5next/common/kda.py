@@ -173,8 +173,8 @@ def _resolve_kda_prefill_backend(
     flashinfer).
 
     On ROCm, `flashkda` runs AITER's FlashKDA kernels and resolves to
-    `aiter_flashkda`, which reserves no prefix-cache checkpoint blocks;
-    `auto` keeps Triton there."""
+    `aiter_flashkda`, which reserves no prefix-cache checkpoint blocks on
+    gfx950 (on gfx942 checkpoint steps run Triton); `auto` keeps Triton there."""
     if backend not in ("auto", "triton", "flashkda", "flashinfer"):
         raise ValueError(f"Unsupported KDA prefill backend: {backend}")
     if backend == "flashinfer":
@@ -193,7 +193,7 @@ def _resolve_kda_prefill_backend(
         if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
             reasons.append(
                 "AITER FlashKDA with paged state is unavailable (needs "
-                "VLLM_ROCM_USE_AITER=1, gfx950 and AITER >= v0.1.23)"
+                "VLLM_ROCM_USE_AITER=1, gfx942 or gfx950, and AITER >= v0.1.23)"
             )
         if head_dim != 128:
             reasons.append(f"head_dim is {head_dim}, not 128")
@@ -228,14 +228,30 @@ def _resolve_kda_prefill_backend(
     return "flashkda" if supported and backend != "triton" else "triton"
 
 
+def _kda_checkpoint_backend(backend: str) -> str:
+    """The backend that exports prefill checkpoints: where AITER FlashKDA
+    cannot (Triton kernels, gfx942), checkpoint steps run the Triton chunk path."""
+    if (
+        backend == "aiter_flashkda"
+        and not rocm_aiter_ops.kda_flashkda_prefill_writes_checkpoints()
+    ):
+        return "triton"
+    return backend
+
+
 def _aiter_flashkda_runs_prefill(backend: str, metadata: GDNAttentionMetadata) -> bool:
     """Whether AITER FlashKDA runs this step's chunked prefill. Steps that
-    carry speculative-decode tokens keep the Triton chunk path, as do all
-    steps of the other backends."""
+    carry speculative-decode tokens or a prefill checkpoint keep the Triton
+    chunk path, as do all steps of the other backends."""
     has_spec = (
         metadata.spec_sequence_masks is not None and metadata.num_spec_decodes > 0
     )
-    return backend == "aiter_flashkda" and metadata.num_prefills > 0 and not has_spec
+    return (
+        backend == "aiter_flashkda"
+        and metadata.num_prefills > 0
+        and not has_spec
+        and metadata.checkpoint is None
+    )
 
 
 def _resolve_kda_prefill_conv(
@@ -453,7 +469,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     kda_prefill_conv: str
 
     def get_cache_checkpoint_alignment(self) -> int | None:
-        return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
+        return kda_prefill_checkpoint_alignment(
+            _kda_checkpoint_backend(self.kda_prefill_backend)
+        )
 
     def get_state_dtype(
         self,
@@ -605,7 +623,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.kda_lower_bound,
             recurrent_state_dtype,
         )
-        if self.kda_prefill_backend == "triton":
+        if self.kda_prefill_backend in ("triton", "aiter_flashkda"):
             l2norm_fwd_block.register_warmup(
                 dtype=vllm_config.model_config.dtype,
                 dim=self.head_dim,
@@ -669,11 +687,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._flashinfer_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._checkpoint_exporter: FlashKDAPrefillCheckpointExporter | None = None
-        if kda_prefill_checkpoint_alignment(self.kda_prefill_backend) is not None:
+        checkpoint_backend = _kda_checkpoint_backend(self.kda_prefill_backend)
+        if kda_prefill_checkpoint_alignment(checkpoint_backend) is not None:
             self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
                 state_len=self.conv_size - 1
             )
-        if self.kda_prefill_backend == "triton":
+        if checkpoint_backend == "triton":
             self._triton_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
                 vllm_config,
                 self.local_num_heads,
@@ -1382,6 +1401,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     state_indices=prefill_state_indices,
                     has_initial_state=prefill_has_initial_state,
                     out=ns_out,
+                    query_lens_cpu=attn_metadata_narrowed.non_spec_query_lens_cpu,
                 )
             elif self.kda_prefill_backend == "flashinfer":
                 # In place on the state pool: no gather / scatter.

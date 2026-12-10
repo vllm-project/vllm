@@ -505,7 +505,7 @@ def test_aiter_flashkda_prefill_matches_triton(
     # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
     if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
-        pytest.skip("requires gfx950 and AITER FlashKDA with paged state")
+        pytest.skip("requires gfx942/gfx950 and AITER FlashKDA with paged state")
 
     torch.manual_seed(7)
     device = torch.device("cuda")
