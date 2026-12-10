@@ -644,6 +644,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewModel"]},
     ),
+    "JinaEmbeddingsV3Model": _HfExamplesInfo("jinaai/jina-embeddings-v3-hf"),
     "Lfm2BidirectionalModel": _HfExamplesInfo(
         "LiquidAI/LFM2.5-Embedding-350M",
     ),
@@ -1511,6 +1512,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "HybridAsrForConditionalGeneration": _HfExamplesInfo(
         "AI71ai/Sirocco-ASR-v1",
+    ),
+    "CohereAsrV2ForConditionalGeneration": _HfExamplesInfo(
+        "CohereLabs/cohere-transcribe-2.0-nano-vllm",
+        is_available_online=False,
     ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
