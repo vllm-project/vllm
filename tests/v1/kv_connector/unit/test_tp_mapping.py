@@ -256,6 +256,19 @@ def test_mla_dcp_source_ranks(
     assert _map(worker, remote_tp_size, remote_dcp_size) == expected_ranks
 
 
+@pytest.mark.parametrize("tp_rank", range(4))
+@pytest.mark.parametrize("remote_tp_size,remote_dcp_size", [(2, 2), (4, 4), (8, 8)])
+def test_mla_cache_dcp_does_not_shard_is_read_from_one_rank(
+    tp_rank, remote_tp_size, remote_dcp_size
+):
+    """Every DCP rank holds an MLA draft at DCP 1 whole, so a rank reads it
+    from one remote rank, by TP alone."""
+    worker = _worker(tp_rank, 4, _MLA, dcp_size=4)
+    name = next(iter(_MLA))
+    worker._layer_specs[name] = replace(worker._layer_specs[name], dcp_sharded=False)
+    assert len(_map(worker, remote_tp_size, remote_dcp_size)) == 1
+
+
 def test_push_to_another_dcp_size_is_refused():
     """A push pairs the two ranks' blocks of a request in order, which is wrong
     unless both sides share the blocks out alike. It handshakes as if the
@@ -296,10 +309,12 @@ def test_every_remote_rank_hears_from_the_ranks_it_waits_for(
     sources = [set(_map(w, *sizes)) for w in workers]
     assert set().union(*targets) == set(range(remote_tp_size))
     for worker, ranks, read in zip(workers, targets, sources):
-        consumers = worker.transfer_topo.dcp_consumer_count(*sizes)  # type: ignore[union-attr]
-        assert read <= ranks
-        assert all(consumers == sum(r in other for other in targets) for r in ranks)
-        assert all(consumers == sum(r in other for other in sources) for r in read)
+        topo = worker.transfer_topo
+        assert topo is not None and read <= ranks
+        consumers = topo.dcp_consumer_counts(*sizes)
+        for r in ranks:
+            assert consumers[r] == sum(r in other for other in targets)
+            assert r not in read or consumers[r] == sum(r in other for other in sources)
 
 
 @pytest.mark.parametrize("tp_size,dcp_size", _TP_AND_DCP_SIZES)

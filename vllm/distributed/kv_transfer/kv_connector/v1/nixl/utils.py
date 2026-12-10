@@ -16,7 +16,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheSpec,
     MambaSpec,
-    MLAAttentionSpec,
 )
 
 # Supported platforms and types of kv transfer buffer.
@@ -60,12 +59,12 @@ def get_representative_spec_type(group: KVCacheGroup) -> type[KVCacheSpec]:
 
 
 def get_dcp_replicated_group_ids(groups: Sequence[KVCacheGroup]) -> set[int]:
-    """MLA groups held whole on every DCP rank, e.g. a draft running at DCP=1
-    under a DCP target."""
+    """Attention groups held whole on every DCP rank, e.g. a draft running at
+    DCP=1 under a DCP target."""
     return {
         i
         for i, group in enumerate(groups)
-        if issubclass(get_representative_spec_type(group), MLAAttentionSpec)
+        if _is_attention_spec(get_representative_spec_type(group))
         and not group.dcp_sharded
     }
 

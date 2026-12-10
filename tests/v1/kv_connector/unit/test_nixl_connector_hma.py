@@ -135,6 +135,7 @@ def region_pull_worker():
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_tp_size=4,
         remote_dcp_size=1,
+        remote_dcp_replicated_groups=frozenset(),
         remote_block_size=64,
         remote_physical_blocks_per_logical=2,
     )
@@ -173,6 +174,7 @@ def test_region_pull_ignores_allocation_padding(
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_tp_size=4,
         remote_dcp_size=1,
+        remote_dcp_replicated_groups=frozenset(),
         remote_block_size=64,
         remote_physical_blocks_per_logical=remote_ratio,
     )
@@ -315,8 +317,8 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
 
 @pytest.mark.cpu_test
 def test_dcp_replicated_groups_follow_the_spec_not_its_type():
-    """Replicated MLA draft caches are found by `dcp_sharded`, whether or not
-    the draft layers are windowed."""
+    """Replicated attention caches are found by `dcp_sharded`, whether or not
+    the draft layers are windowed or MLA."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
         get_dcp_replicated_group_ids,
     )
@@ -331,12 +333,11 @@ def test_dcp_replicated_groups_follow_the_spec_not_its_type():
                 (MLAAttentionSpec(**common), window),
                 (MLAAttentionSpec(**common, dcp_sharded=False), None),
                 (MLAAttentionSpec(**common, dcp_sharded=False), window),
-                # Non-MLA replicated caches keep their existing transfer path.
                 (AttentionSpec(**common, dcp_sharded=False), None),
             ]
         )
     ]
-    assert get_dcp_replicated_group_ids(groups) == {2, 3}
+    assert get_dcp_replicated_group_ids(groups) == {2, 3, 4}
 
 
 @pytest.mark.cpu_test
@@ -346,7 +347,8 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     region_pull_worker, tp_rank, short_remote_draft
 ):
     """A DCP prefill keeps its sliding-window MLA draft whole on every rank:
-    read each target page from its DCP rank and the draft group from one rank."""
+    read each target page from its DCP rank, and the draft group from the rank
+    `_tp_byte_ranges` picks, counted back from the last token."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         RemoteMeta,
         ReqMeta,
@@ -364,7 +366,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     remote.remote_physical_blocks_per_logical = 1
     worker._remote_physical_blocks_per_group = {"P": [1, 1]}
     ranks = tuple(range(4))
-    worker.source_ranks["P"] = [ranks, ranks]
+    worker.source_ranks["P"] = [ranks, (tp_rank,)]
     remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
     _whole_block_descs(worker, ranks)
     worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}

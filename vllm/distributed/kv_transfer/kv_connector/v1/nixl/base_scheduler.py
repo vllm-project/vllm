@@ -300,6 +300,7 @@ class NixlBaseConnectorScheduler:
         tp_size = params.get("tp_size")
         dcp_size = params.get("dcp_size", 1)
         pp_size = params.get("pp_size", 1)
+        cp_interleave_size = params.get("cp_interleave_size", 0)
         if (
             remote_engine_id is None
             or remote_request_id is None
@@ -316,6 +317,7 @@ class NixlBaseConnectorScheduler:
                 tp_size=tp_size,
                 dcp_size=dcp_size,
                 pp_size=pp_size,
+                cp_interleave_size=cp_interleave_size,
             )
         info = self._heartbeat_by_engine[remote_engine_id]
         info.req_ids.add(remote_request_id)

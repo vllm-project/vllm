@@ -627,6 +627,7 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         remote_dcp_size: int = 1,
         remote_pp_size: int = 1,
         notif_agents_only: bool = False,
+        remote_cp_interleave_size: int = 0,
     ) -> tuple[dict[tuple[int, int], str], float]:
         # Mimic slow _nixl_handshake, as well as bypass zmq communication.
         time.sleep(self._hand_shake_latency)
@@ -5086,6 +5087,9 @@ def test_scheduler_advertises_transfer_topology(
         assert params["transfer_mode"] == mode
         assert params["tp_size"] == transfer_tp_size
         assert params["dcp_size"] == dcp_size
+        if mode == "pull":
+            interleave = config.parallel_config.cp_kv_cache_interleave_size
+            assert params["cp_interleave_size"] == interleave
     finally:
         scheduler.shutdown()
 

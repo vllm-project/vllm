@@ -1938,7 +1938,9 @@ def test_mismatched_mla_kernel_page_rejected_for_mla_hybrid():
 
 
 @pytest.mark.cpu_test
-def test_dcp_rejects_different_logical_block_sizes():
+def test_dcp_rejects_different_logical_block_sizes_without_whole_blocks():
+    """Pairing different block sizes under DCP needs each DCP rank to hold
+    whole blocks, which a remote advertising interleave 1 does not."""
     worker = _make_mla_hybrid_worker(
         local_block_size=12, kernel_block_size=4, num_logical_blocks=8
     ).worker
@@ -1948,9 +1950,13 @@ def test_dcp_rejects_different_logical_block_sizes():
         remote_kernel_block_size=4,
         remote_num_logical=12,
     )
-    with pytest.raises(NotImplementedError, match="matching P/D logical block sizes"):
+    with pytest.raises(NotImplementedError, match="remote cp_kv_cache_interleave"):
         worker.add_remote_agent(
-            meta_r, remote_tp_rank=0, remote_tp_size=2, remote_dcp_size=2
+            meta_r,
+            remote_tp_rank=0,
+            remote_tp_size=2,
+            remote_dcp_size=2,
+            remote_cp_interleave_size=1,
         )
 
 

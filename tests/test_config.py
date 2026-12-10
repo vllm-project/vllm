@@ -741,6 +741,7 @@ def test_pd_dcp_interleave_size_respects_explicit_settings(
             },
             manager_config=FullAttentionManager.config(),
             block_size=16,
+            dcp_sharded=True,
         )
     ]
     with caplog.at_level(logging.INFO):
@@ -823,6 +824,31 @@ def test_moriio_dcp_interleave_size_defaults_to_block_size(
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, kv_cache_groups)
 
     assert config.parallel_config.cp_kv_cache_interleave_size == expected
+
+
+def test_nixl_pull_dcp_interleave_size_defaults_to_dcp_sharded_block_size():
+    """Recurrent state and a draft DCP does not split have their own block
+    sizes: the NIXL interleave is the block of the groups DCP shares out."""
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_consumer"
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            _allow_auto_resolve_cp_interleave_size=True,
+            distributed_executor_backend="mp",
+        ),
+        speculative_config=None,
+    )
+    kv_cache_groups = [
+        SimpleNamespace(block_size=256, dcp_sharded=True),
+        SimpleNamespace(block_size=64, dcp_sharded=False),
+        SimpleNamespace(block_size=48, dcp_sharded=False),
+    ]
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(config, kv_cache_groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == 256
 
 
 def test_empty_kv_cache_groups_preserve_dcp_interleave_size():

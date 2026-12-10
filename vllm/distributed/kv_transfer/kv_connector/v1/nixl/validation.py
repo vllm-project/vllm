@@ -119,14 +119,6 @@ def validate_remote_agent_handshake(
     remote_info = worker.transfer_topo.get_engine_info(remote_engine_id)
     assert remote_info.remote_tp_size == remote_tp_size
     assert remote_info.remote_dcp_size == remote_dcp_size
-    # DCP sizes must divide one another; this is what keeps the
-    # read-slicing math in pull_worker a closed form.
-    assert (
-        worker.dcp_size % remote_dcp_size == 0 or remote_dcp_size % worker.dcp_size == 0
-    ), (
-        f"DCP sizes must divide one another: local={worker.dcp_size}, "
-        f"remote={remote_dcp_size} (engine {remote_engine_id})."
-    )
     if worker._TRANSFER_MODE == "push" and worker.dcp_size != remote_dcp_size:
         # Push pairs rank to rank and block to block, like no DCP; unequal
         # shard counts have no such pairing.
@@ -137,27 +129,41 @@ def validate_remote_agent_handshake(
     remote_physical_per_logical = max(
         nixl_agent_meta.physical_blocks_per_group, default=1
     )
-    # DCP shares out a request's logical blocks among ranks, and they are only
-    # paired with blocks of the same size.
-    if (worker.dcp_size > 1 or remote_dcp_size > 1) and (
-        worker.block_size * worker._physical_blocks_per_logical_kv_block
-        != nixl_agent_meta.block_size * remote_physical_per_logical
-    ):
+    # DCP rank r holds the tokens t with t // interleave % dcp_size == r.
+    local = (
+        worker.dcp_size,
+        worker.transfer_topo.cp_interleave_size,
+        worker.block_size * worker._physical_blocks_per_logical_kv_block,
+    )
+    remote = (
+        remote_dcp_size,
+        remote_info.remote_cp_interleave_size,
+        nixl_agent_meta.block_size * remote_physical_per_logical,
+    )
+    if worker._TRANSFER_MODE == "push" and worker.dcp_size > 1 and local != remote:
+        # A push pairs the blocks of a request in order.
         raise NotImplementedError("DCP requires matching P/D logical block sizes")
-    if worker._has_mamba and worker.dcp_size != remote_dcp_size:
-        raise RuntimeError(
-            "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
-            f"got local={worker.dcp_size}, remote={remote_dcp_size}."
-        )
-    if worker._dcp_replicated_groups and (
-        worker.dcp_size > 1 or (remote_dcp_size > 1 and worker._TRANSFER_MODE != "pull")
-    ):
-        raise NotImplementedError(
-            "NIXL with a DCP-replicated MLA draft cache only supports "
-            "pulling from a DCP prefill into a non-DCP decode: "
-            f"local DCP={worker.dcp_size}, remote DCP={remote_dcp_size}, "
-            f"transfer_mode={worker._TRANSFER_MODE}."
-        )
+    # A pull pairs blocks by their position in the request, so unless both
+    # sides lay out a request alike, a DCP rank must hold whole blocks.
+    for side, (dcp, interleave, block) in (("local", local), ("remote", remote)):
+        if dcp > 1 and interleave != block and local != remote:
+            raise NotImplementedError(
+                "NIXL between different (DCP size, interleave, logical block "
+                f"size) layouts, local {local} and remote {remote}, requires "
+                f"the {side} cp_kv_cache_interleave_size to be its logical "
+                f"block size {block} (the default)."
+            )
+    # A cache group every DCP rank holds whole on one side and DCP splits on
+    # the other pairs only if the splitting side has DCP 1 (a draft at DCP 1).
+    remote_whole = set(nixl_agent_meta.dcp_replicated_groups)
+    for group, remote_group in enumerate(worker.remote_group_ids[remote_engine_id]):
+        whole = group in worker._dcp_replicated_groups
+        splitting_dcp_size = remote_dcp_size if whole else worker.dcp_size
+        if whole != (remote_group in remote_whole) and splitting_dcp_size > 1:
+            raise NotImplementedError(
+                f"Cache group {group} is held whole by every DCP rank on one "
+                "side and split by DCP on the other."
+            )
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
     groups_match = worker._groups_match(remote_engine_id)
@@ -174,7 +180,7 @@ def validate_remote_agent_handshake(
         ) and worker._dcp_replicated_groups:
             raise NotImplementedError(
                 "Different NIXL cache-group layouts with DCP do not support "
-                "DCP-replicated MLA draft groups"
+                "cache groups every DCP rank holds whole"
             )
     if (
         (worker.dcp_size > 1 or remote_dcp_size > 1)
@@ -189,10 +195,13 @@ def validate_remote_agent_handshake(
             "logical and physical block sizes"
         )
     if (
-        worker._has_mamba
+        worker._TRANSFER_MODE != "pull"
+        and worker._has_mamba
         and remote_physical_per_logical != worker._physical_blocks_per_logical_kv_block
         and worker.vllm_config.cache_config.enable_prefix_caching
     ):
+        # A pull pairs attention blocks by their position before it pairs the
+        # state blocks (`_pair_blocks`); a push trims them from the start.
         raise RuntimeError(
             "Prefix caching with heterogeneous physical_blocks_per_logical "
             "is not supported for Mamba hybrid models. "

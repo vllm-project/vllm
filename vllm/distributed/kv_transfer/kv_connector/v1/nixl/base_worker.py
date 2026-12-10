@@ -304,6 +304,7 @@ class NixlBaseConnectorWorker:
         remote_tp_size: int,
         remote_dcp_size: int,
         receiving: bool,
+        remote_cp_interleave_size: int = 0,
     ) -> list[dict[int, list[tuple[int, int, int]]]]:
         """What each `(local region, cache group)` moves with each remote
         rank, from both sides' `slice_for_tp_transfer` views:
@@ -362,12 +363,14 @@ class NixlBaseConnectorWorker:
 
             # TP: pair our shards with those of the remote. DCP shares out a
             # request's blocks among ranks that hold the same shards, so a
-            # sender's ranks count by DCP group. It leaves recurrent state
-            # alone.
+            # sender's ranks count by DCP group. It leaves alone what either
+            # side's DCP ranks hold whole (recurrent state, a draft at DCP 1).
+            sharded = spec.dcp_sharded and (
+                nixl_agent_meta.layer_group_ids.get(name)
+                not in nixl_agent_meta.dcp_replicated_groups
+            )
             dcp_size, remote_dcp = (
-                (topo.dcp_size, remote_dcp_size)
-                if isinstance(spec, AttentionSpec)
-                else (1, 1)
+                (topo.dcp_size, remote_dcp_size) if sharded else (1, 1)
             )
             if not receiving and dcp_size != remote_dcp:
                 # A push pairs the two ranks' blocks of a request in order.
@@ -392,7 +395,7 @@ class NixlBaseConnectorWorker:
                 rank: pairs_by_group[rank // remote_group_size]
                 for rank in range(remote_tp_size)
                 if rank // remote_group_size in pairs_by_group
-                and topo.shares_blocks(rank, remote_dcp)
+                and topo.shares_blocks(rank, remote_dcp, remote_cp_interleave_size)
             }
 
             # Bytes: the runs of each pair that are contiguous on both sides,
@@ -1137,6 +1140,7 @@ class NixlBaseConnectorWorker:
         remote_dcp_size: int = 1,
         remote_pp_size: int = 1,
         notif_agents_only: bool = False,
+        remote_cp_interleave_size: int = 0,
     ) -> tuple[dict[tuple[int, int], str], float]:
         """Do a NIXL handshake with a remote instance."""
         if self._is_csa_linear:
@@ -1164,7 +1168,7 @@ class NixlBaseConnectorWorker:
         # this happens to be the same single rank_i.
         assert self.transfer_topo is not None
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
-            remote_tp_size, remote_dcp_size
+            remote_tp_size, remote_dcp_size, remote_cp_interleave_size
         )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         path = make_zmq_path("tcp", host, port)
@@ -1281,6 +1285,7 @@ class NixlBaseConnectorWorker:
                         metadata.dcp_size,
                         remote_pp_rank=remote_pp_rank,
                         remote_pp_size=remote_pp_size,
+                        remote_cp_interleave_size=remote_cp_interleave_size,
                     )
                 setup_agent_time = time.perf_counter()
                 logger.debug(
@@ -1448,6 +1453,7 @@ class NixlBaseConnectorWorker:
         dcp_size: int = 1,
         pp_size: int = 1,
         notif_agents_only: bool = False,
+        cp_interleave_size: int = 0,
     ) -> Future[tuple[dict[tuple[int, int], str], float]] | None:
         """Ensure a handshake is in-flight (or already done) for *engine_id*.
 
@@ -1473,6 +1479,7 @@ class NixlBaseConnectorWorker:
                 dcp_size,
                 pp_size,
                 notif_agents_only,
+                cp_interleave_size,
             )
             self._handshake_futures[engine_id] = fut
 
@@ -1521,6 +1528,7 @@ class NixlBaseConnectorWorker:
             meta.tp_size,
             meta.dcp_size,
             meta.pp_size,
+            cp_interleave_size=meta.cp_interleave_size,
         )
         if fut is None:
             # Already handshaked — only happens if caller does not pre-check.
@@ -1578,6 +1586,12 @@ class NixlBaseConnectorWorker:
             else self.model_config.get_total_num_kv_heads(),
             attn_backends=self.attn_backends,
             dcp_size=self.dcp_size,
+            cp_interleave_size=(
+                self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+            ),
+            has_dcp_unsharded_caches=any(
+                not g.dcp_sharded for g in self.kv_cache_config.transfer_groups
+            ),
             # SSM States come in tuples (ssm, conv)
             tensor_shape=next(iter(kv_caches.values())).shape
             if not self._has_mamba
@@ -1823,6 +1837,9 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            dcp_replicated_groups=sorted(
+                get_dcp_replicated_group_ids(self.kv_cache_config.transfer_groups)
+            ),
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2115,6 +2132,7 @@ class NixlBaseConnectorWorker:
         remote_dcp_size: int = 1,
         remote_pp_rank: int = 0,
         remote_pp_size: int = 1,
+        remote_cp_interleave_size: int = 0,
     ) -> str:
         """Add the remote NIXL agent and prepare the descriptors for reading cache
         blocks from remote.
@@ -2213,14 +2231,28 @@ class NixlBaseConnectorWorker:
         )
 
         ### Register remote engine in TransferTopology (idempotent).
+        remote_physical_per_logical = max(
+            nixl_agent_meta.physical_blocks_per_group, default=1
+        )
+        if not remote_cp_interleave_size:
+            # The remote did not advertise its interleave. A pull under DCP
+            # resolves it to the logical block (`VllmConfig`); a push pairs
+            # only layouts like ours.
+            remote_cp_interleave_size = (
+                nixl_agent_meta.block_size * remote_physical_per_logical
+                if self._TRANSFER_MODE == "pull" and remote_dcp_size > 1
+                else transfer_topo.cp_interleave_size
+            )
         transfer_info = EngineTransferInfo(
             remote_tp_size=remote_tp_size,
             remote_block_size=nixl_agent_meta.block_size,
             remote_block_len=nixl_agent_meta.block_lens[0],
-            remote_physical_blocks_per_logical=max(
-                nixl_agent_meta.physical_blocks_per_group, default=1
-            ),
+            remote_physical_blocks_per_logical=remote_physical_per_logical,
             remote_dcp_size=remote_dcp_size,
+            remote_cp_interleave_size=remote_cp_interleave_size,
+            remote_dcp_replicated_groups=frozenset(
+                nixl_agent_meta.dcp_replicated_groups
+            ),
         )
         # This list is indexed by *remote* group: readers zip it positionally
         # against the remote's block ids, so it must never be rewritten in
@@ -2270,6 +2302,7 @@ class NixlBaseConnectorWorker:
                 remote_tp_size,
                 remote_dcp_size,
                 receiving=self._TRANSFER_MODE == "pull",
+                remote_cp_interleave_size=remote_cp_interleave_size,
             )
             # Every stage adds the ranks its cache groups move with.
             source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
@@ -3194,6 +3227,7 @@ class NixlBaseConnectorWorker:
                     hb_info.dcp_size,
                     hb_info.pp_size,
                     self._hb_handshake_notif_only,
+                    cp_interleave_size=hb_info.cp_interleave_size,
                 )
                 is not None
             ):
@@ -3311,7 +3345,7 @@ class NixlBaseConnectorWorker:
                 dcp_rank=remote_dcp_rank,
             )
         # Ours that the remote rank holds too, and its own, within the request.
-        wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
+        wanted = positions // remote_per_block % remote_dcp_size == remote_dcp_rank
         available = np.ones(len(remote), dtype=bool)
         if end is not None:
             wanted &= positions < end
