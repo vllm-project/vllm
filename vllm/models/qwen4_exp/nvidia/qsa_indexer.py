@@ -236,6 +236,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
+        select_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -255,8 +256,13 @@ class QSAIndexer(nn.Module):
             # Preserve step-0 indices when later MTP steps reuse the buffer.
             if self.skip_topk and out is not None:
                 return out, None
+            out_rows = (
+                select_rows.shape[0]
+                if select_rows is not None
+                else projected_qk.shape[0]
+            )
             result = torch.full(
-                (projected_qk.shape[0], self.block_topk),
+                (out_rows, self.block_topk),
                 -1,
                 dtype=torch.int32,
                 device=projected_qk.device,
@@ -399,6 +405,36 @@ class QSAIndexer(nn.Module):
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
 
+        visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
+        if select_rows is not None:
+            num_sel = select_rows.shape[0]
+            if out is None:
+                out_sel = torch.empty(
+                    num_sel, self.block_topk, dtype=torch.int32, device=q.device
+                )
+            else:
+                if out.shape[0] < num_sel or out.shape[1] != self.block_topk:
+                    raise ValueError("QSA sliced selection output has an invalid shape")
+                out_sel = out[:num_sel]
+            sel = select_rows.long()
+            q_sel = q.index_select(0, sel)
+            vis_sel = visible_blocks.index_select(0, sel)
+            token_to_req = compressed_metadata.token_to_req[:num_tokens]
+            req_sel = token_to_req.index_select(0, sel)
+            table_sel = compressed_metadata.block_table.index_select(0, req_sel.long())
+            qsa_select_paged_decode(
+                q_sel,
+                compressed_key_cache,
+                table_sel,
+                vis_sel,
+                self.token_topk,
+                self.compress_ratio,
+                1,
+                out_sel,
+                self.topk_backend,
+            )
+            return out_sel, main_outputs
+
         if out is None:
             out = torch.empty(
                 num_tokens, self.block_topk, dtype=torch.int32, device=q.device
@@ -408,7 +444,6 @@ class QSAIndexer(nn.Module):
 
         num_decode_tokens = compressed_metadata.num_decode_tokens
         decode_query_len = compressed_metadata.decode_query_len
-        visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
         block_indices = out
         # Decode requests occupy the leading rows and share one query length.
         if num_decode_tokens:

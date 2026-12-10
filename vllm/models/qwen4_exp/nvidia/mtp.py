@@ -21,7 +21,12 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm import envs
-from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    VllmConfig,
+    replace,
+    set_current_vllm_config,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms_split
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -228,6 +233,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 topk_positions_buffer = torch.empty(max_tokens, dtype=torch.int64)
         self.topk_indices_buffer = topk_indices_buffer
         self.topk_positions_buffer = topk_positions_buffer
+        self._prefill_rows: torch.Tensor | None = None
+        self._sliced_prefill_rows: int = 0
         with set_current_vllm_config(draft_vllm_config, prefix=prefix):
             # residual_linear_shared fusion: fc_embedding projects the token
             # embedding, fc_hidden (shared across HC branches) projects the
@@ -302,6 +309,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             ):
                 yield attention
 
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        """Bind the speculator's `[max_num_reqs]` last-token row buffer."""
+        self._prefill_rows = rows
+
     def set_skip_topk(self, skip: bool) -> None:
         """Select on MTP step 0 and reuse its QSA indices on later steps."""
         for attention in self._iter_qsa_attentions():
@@ -309,6 +320,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
     def compact_topk_indices(self, row_indices: torch.Tensor) -> None:
         """Keep each request's target-aligned step-0 top-k row and its position."""
+        if self._sliced_prefill_rows > 0:
+            assert row_indices.numel() == self._sliced_prefill_rows
+            self._sliced_prefill_rows = 0
+            return
         num_rows = row_indices.numel()
         for buffer in (self.topk_indices_buffer, self.topk_positions_buffer):
             assert buffer is not None
@@ -386,6 +401,41 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             hidden_states = sp_shard(hidden_states)
             # The FC output is already complete and needs only a slice.
             prev_block_output = sp_shard(prev_block_output)
+        # In single-layer eager MTP prefill (step 0), caches are updated for all
+        # tokens, then attention and MoE run only on each request's last token.
+        select_rows: torch.Tensor | None = None
+        self._sliced_prefill_rows = 0
+        if (
+            spec_step_idx == 0
+            and self.num_mtp_layers == 1
+            and not self.use_hc_sequence_parallel
+            and self._prefill_rows is not None
+            and not torch.cuda.is_current_stream_capturing()
+            and is_forward_context_available()
+        ):
+            fwd_ctx = get_forward_context()
+            attn_meta = fwd_ctx.attn_metadata
+            if isinstance(attn_meta, list):
+                attn_meta = attn_meta[0]
+            layer0 = self.layers[0]
+            if (
+                fwd_ctx.cudagraph_runtime_mode == CUDAGraphMode.NONE
+                and layer0.layer_type == "indexed_attention"
+                and isinstance(attn_meta, dict)
+            ):
+                layer_attn = layer0.self_attn
+                qsa_meta = attn_meta.get(layer_attn.layer_name)
+                if (
+                    qsa_meta is not None
+                    and not layer_attn.indexer.skip_topk
+                    and layer_attn.index_group is None
+                    and qsa_meta.nvfp4_primts is None
+                    and 0 < qsa_meta.num_reqs < qsa_meta.num_actual_tokens
+                    and qsa_meta.num_reqs <= self._prefill_rows.shape[0]
+                ):
+                    select_rows = self._prefill_rows[: qsa_meta.num_reqs]
+                    self._sliced_prefill_rows = qsa_meta.num_reqs
+
         layer = self.layers[current_step_idx]
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
@@ -395,6 +445,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             input_ids=None,
             query_start_loc=None,
             ngram_context=None,
+            select_rows=select_rows,
         )
 
         # Finalize. Keep both:
@@ -417,6 +468,13 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             )
             sample_hidden_states = sample_hidden_states.contiguous()
             multi_hidden = multi_hidden.contiguous()
+        if select_rows is not None and sample_hidden_states.shape[0] != num_tokens:
+            sel = select_rows.long()
+            full_sample = sample_hidden_states.new_zeros(num_tokens, hidden_size)
+            full_multi = multi_hidden.new_zeros(num_tokens, hc_count * hidden_size)
+            full_sample.index_copy_(0, sel, sample_hidden_states)
+            full_multi.index_copy_(0, sel, multi_hidden)
+            return full_sample, full_multi
         return sample_hidden_states, multi_hidden
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
