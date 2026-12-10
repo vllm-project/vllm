@@ -5,6 +5,7 @@
 import copy
 import gc
 import weakref
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
@@ -47,6 +48,7 @@ from vllm.utils.hashing import sha256, sha256_cbor
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
+from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -6901,17 +6903,18 @@ def test_mamba_decode_retains_only_latest_common_boundary(
 @pytest.mark.parametrize(
     "attn_block_size,dcp,retention_interval,expected_blocks",
     [
-        (16, 1, 0, 2),
-        (16, 8, 0, 3),
-        (128, 1, 0, 3),
-        (16, 8, None, 2),
-        (128, 1, None, 2),
+        (16, 1, 0, 3),
+        (16, 8, 0, 4),
+        (128, 1, 0, 4),
+        (16, 8, None, 3),
+        (128, 1, None, 3),
     ],
 )
 def test_mamba_decode_common_boundary_capacity_reservation(
     attn_block_size, dcp, retention_interval, expected_blocks
 ):
-    """Only mismatched-grid sparse retention reserves the third Mamba state."""
+    """Only mismatched-grid sparse retention reserves an extra Mamba state
+    beyond the current, previous and retained checkpoint states."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -7733,3 +7736,546 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     # The prediction is exact: everything reserved was taken.
     assert pool.get_num_free_blocks() == 0
     pool.free_blocks(filler)
+
+
+_CKPT_BLOCK = 16
+_RECURRENT_GROUPS = (1, 2)  # e.g. GDN and PLE next to full attention
+
+
+def _make_checkpoint_manager(
+    detached: bool,
+    num_blocks: int = 200,
+    retention_interval: int | None = 0,
+    full_block_size: int = _CKPT_BLOCK,
+    **kwargs,
+) -> KVCacheManager:
+    """Full attention plus two recurrent groups, under sparse retention by
+    default; with `detached`, interior prompt checkpoints go to detached
+    blocks."""
+    config = _make_hybrid_kv_cache_config(
+        _CKPT_BLOCK, num_blocks, ["full", "mamba", "mamba"]
+    )
+    if full_block_size != _CKPT_BLOCK:
+        _replace_group(config, 0, block_size=full_block_size)
+    if detached:
+        for gid in _RECURRENT_GROUPS:
+            _replace_group(
+                config,
+                gid,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=_CKPT_BLOCK,
+            )
+    return make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=_CKPT_BLOCK,
+        retention_interval=retention_interval,
+        **kwargs,
+    )
+
+
+def _retained(manager: KVCacheManager, request_id: str) -> list:
+    """Each recurrent group's retained checkpoint block of the request."""
+    retained = []
+    for gid in _RECURRENT_GROUPS:
+        mgr = manager.coordinator.single_type_managers[gid]
+        assert isinstance(mgr, MambaManager)
+        entry = mgr._retained_checkpoints.get(request_id)
+        retained.append(None if entry is None else entry[1])
+    return retained
+
+
+def _assert_ref_cnts_balanced(manager: KVCacheManager) -> None:
+    """Every block is referenced exactly by its table slots plus the retained
+    checkpoint entries (at most one per request and group), and every other
+    block is free."""
+    expected: Counter[int] = Counter()
+    for mgr in manager.coordinator.single_type_managers:
+        for blocks in mgr.req_to_blocks.values():
+            expected.update(b.block_id for b in blocks if not b.is_null)
+        if isinstance(mgr, MambaManager):
+            expected.update(b.block_id for _, b in mgr._retained_checkpoints.values())
+    pool = manager.block_pool
+    for block in pool.blocks:
+        if not block.is_null:
+            assert block.ref_cnt == expected[block.block_id], block
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1 - len(expected)
+
+
+def _ckpt_step(
+    manager: KVCacheManager, request: Request, end: int, *prefix_hit
+) -> None:
+    """One scheduler step: allocate up to `end`, then release this step's
+    step-retained blocks as if the step already ran."""
+    manager.new_step_starts()
+    num_new = end - request.num_computed_tokens - (prefix_hit[0] if prefix_hit else 0)
+    assert manager.allocate_slots(request, num_new, *prefix_hit) is not None
+    _, retained = manager.take_mamba_prefill_checkpoints()
+    manager.block_pool.free_blocks(retained)
+    request.num_computed_tokens = end
+    _assert_ref_cnts_balanced(manager)
+
+
+def _ckpt_decode(manager: KVCacheManager, request: Request, num_steps: int) -> None:
+    for i in range(num_steps):
+        request.append_output_token_ids(1000 + i)
+        _ckpt_step(manager, request, request.num_computed_tokens + 1)
+
+
+def _checkpoint_blocks(
+    manager: KVCacheManager, request: Request, num_tokens: int
+) -> list[KVCacheBlock]:
+    """The recurrent groups' cached state blocks at `num_tokens`."""
+    blocks = manager.block_pool.get_cached_block(
+        request.block_hashes[num_tokens // _CKPT_BLOCK - 1], list(_RECURRENT_GROUPS)
+    )
+    assert blocks is not None
+    return blocks
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_mamba_running_request_retains_latest_prompt_checkpoint(detached):
+    """The replay-boundary checkpoint keeps one extra reference while its
+    request runs past it, although the request's own table slot is retired,
+    and is released, still cached, when the request finishes."""
+    manager = _make_checkpoint_manager(detached)
+    pool = manager.block_pool
+    num_free = pool.get_num_free_blocks()
+    prompt = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4  # 52
+    req0 = make_request("0", prompt, _CKPT_BLOCK, sha256)
+    # The checkpoint at 48 is the in-table state at a chunk end, or the
+    # detached state inside one 52-token chunk.
+    for end in (52,) if detached else (48, 52):
+        _ckpt_step(manager, req0, end)
+    # Decode far past the checkpoint; retirement has nulled its table slot.
+    _ckpt_decode(manager, req0, 3 * _CKPT_BLOCK)
+
+    checkpoints = _checkpoint_blocks(manager, req0, 48)
+    assert _retained(manager, "0") == checkpoints
+    assert all(block.ref_cnt == 1 for block in checkpoints)
+    req_blocks = manager.get_blocks("0").blocks
+    for gid, block in zip(_RECURRENT_GROUPS, checkpoints):
+        assert block not in req_blocks[gid]
+
+    req0.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req0)
+    assert all(block.ref_cnt == 0 for block in checkpoints)
+    assert _retained(manager, "0") == [None, None]
+    assert pool.get_num_free_blocks() == num_free
+    # Still cached, so the next turn hits it.
+    req1 = make_request("1", prompt + [9] * 20, _CKPT_BLOCK, sha256)
+    _, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    assert num_computed_tokens == 48
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_mamba_checkpoint_retention_keeps_block_retirement(detached, monkeypatch):
+    """The retained reference is independent of the request's block table:
+    after every step, retirement has nulled exactly the same table slots as
+    without retention."""
+
+    def run() -> tuple[list[list[list[bool]]], int]:
+        manager = _make_checkpoint_manager(detached)
+        prompt = [i for i in range(6) for _ in range(_CKPT_BLOCK)] + [6] * 4
+        req = make_request("0", prompt, _CKPT_BLOCK, sha256)
+        masks: list[list[list[bool]]] = []
+        num_retaining_steps = 0
+
+        def capture() -> None:
+            # Snapshot now: the table lists are mutated by later steps.
+            nonlocal num_retaining_steps
+            blocks = manager.get_blocks("0").blocks
+            masks.append(
+                [[b.is_null for b in blocks[gid]] for gid in _RECURRENT_GROUPS]
+            )
+            num_retaining_steps += any(b is not None for b in _retained(manager, "0"))
+
+        for end in (32, 64, 96, 100):
+            _ckpt_step(manager, req, end)
+            capture()
+        for _ in range(2 * _CKPT_BLOCK):
+            _ckpt_decode(manager, req, 1)
+            capture()
+        return masks, num_retaining_steps
+
+    with_retention, num_retaining_steps = run()
+    # Retention was active, and retirement changed the tables along the way.
+    assert num_retaining_steps > 0
+    assert len({str(mask) for mask in with_retention}) > 1
+    monkeypatch.setattr(MambaManager, "_retain_checkpoint", lambda *args: None)
+    without_retention, num_retaining_steps = run()
+    assert num_retaining_steps == 0
+    assert len(without_retention) == len(with_retention)
+    for step, (with_mask, without_mask) in enumerate(
+        zip(with_retention, without_retention)
+    ):
+        assert with_mask == without_mask, f"step {step}"
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_mamba_newer_prompt_checkpoint_replaces_retained_hit(detached):
+    """A next turn retains the checkpoint it hit through its multi-chunk
+    prefill and releases it once its own newer checkpoint is cached."""
+    manager = _make_checkpoint_manager(detached)
+    pool = manager.block_pool
+    prompt0 = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4
+    req0 = make_request("0", prompt0, _CKPT_BLOCK, sha256)
+    for end in (52,) if detached else (48, 52):
+        _ckpt_step(manager, req0, end)
+    req0.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req0)
+
+    prompt1 = prompt0 + [i for i in range(4, 7) for _ in range(_CKPT_BLOCK)]  # 100
+    req1 = make_request("1", prompt1, _CKPT_BLOCK, sha256)
+    computed, num_hit, _ = manager.get_computed_blocks(req1)
+    assert num_hit == 48
+    hit = _checkpoint_blocks(manager, req1, 48)
+    _ckpt_step(manager, req1, 64, num_hit, computed)
+    _ckpt_step(manager, req1, 80)
+    # Past the hit; its table slot is retired, it is still retained.
+    assert all(block.ref_cnt == 1 for block in hit)
+    assert _retained(manager, "1") == hit
+
+    # The last chunk caches the replay boundary at 96 (in-table: chunk end).
+    for end in (100,) if detached else (96, 100):
+        _ckpt_step(manager, req1, end)
+    _ckpt_decode(manager, req1, 2)
+    newer = _checkpoint_blocks(manager, req1, 96)
+    assert _retained(manager, "1") == newer
+    assert all(block.ref_cnt == 1 for block in newer)
+    assert all(block.ref_cnt == 0 and block.block_hash is not None for block in hit)
+
+    req1.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req1)
+    assert all(block.ref_cnt == 0 for block in newer)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+def test_mamba_external_restored_checkpoint_is_retained_once_cached():
+    """A block-aligned recurrent state restored from an external KV cache is
+    retained once its cache entry becomes valid (the load has finished), not
+    while the load is pending. Retirement releases the request's own
+    reference, the retained one keeps the checkpoint, a newer checkpoint
+    supersedes it, and finishing releases the rest."""
+    # Dense retention caches the restored state at 48; under sparse retention
+    # 48 is not a reachable boundary of this request and is never cached.
+    manager = _make_checkpoint_manager(detached=False, retention_interval=None)
+    pool = manager.block_pool
+    num_free = pool.get_num_free_blocks()
+    prompt = [i for i in range(6) for _ in range(_CKPT_BLOCK)] + [6] * 4  # 100
+    req = make_request("0", prompt, _CKPT_BLOCK, sha256)
+    assert manager.get_computed_blocks(req)[1] == 0
+
+    # Async external load of 48 tokens: blocks are allocated, caching waits.
+    manager.new_step_starts()
+    assert (
+        manager.allocate_slots(
+            req, 0, num_external_computed_tokens=48, delay_cache_blocks=True
+        )
+        is not None
+    )
+    restored = [manager.get_blocks("0").blocks[gid][2] for gid in _RECURRENT_GROUPS]
+    assert all(block.block_hash is None and block.ref_cnt == 1 for block in restored)
+    assert _retained(manager, "0") == [None, None]
+
+    # The load finished: the scheduler caches the loaded blocks.
+    req.num_computed_tokens = 48
+    manager.cache_blocks(req, 48)
+    _assert_ref_cnts_balanced(manager)
+    assert _checkpoint_blocks(manager, req, 48) == restored
+    assert _retained(manager, "0") == restored
+    assert all(block.ref_cnt == 2 for block in restored)
+
+    # Chunks ending inside blocks cache no newer checkpoint; the second one
+    # retires the restored slot, and the retained reference keeps it.
+    _ckpt_step(manager, req, 63)
+    assert all(block.ref_cnt == 2 for block in restored)
+    _ckpt_step(manager, req, 66)
+    req_blocks = manager.get_blocks("0").blocks
+    for gid, block in zip(_RECURRENT_GROUPS, restored):
+        assert block not in req_blocks[gid]
+    assert _retained(manager, "0") == restored
+    assert all(block.ref_cnt == 1 for block in restored)
+
+    # The prompt-end chunk caches the state at 96, which supersedes it.
+    _ckpt_step(manager, req, 96)
+    newer = _checkpoint_blocks(manager, req, 96)
+    assert _retained(manager, "0") == newer
+    assert all(block.ref_cnt == 0 for block in restored)
+    assert _checkpoint_blocks(manager, req, 48) == restored  # still cached
+
+    _ckpt_step(manager, req, 100)
+    _ckpt_decode(manager, req, 2)
+    req.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req)
+    assert _retained(manager, "0") == [None, None]
+    assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
+    assert pool.get_num_free_blocks() == num_free
+
+
+def test_mamba_detached_checkpoint_retained_next_to_step_reference():
+    """A drained detached checkpoint keeps its step-retained reference until
+    the step has run; the retained reference is an additional one, so
+    superseding a checkpoint never returns a block an in-flight step still
+    writes."""
+    manager = _make_checkpoint_manager(detached=True)
+    pool = manager.block_pool
+    prompt0 = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4
+    req0 = make_request("0", prompt0, _CKPT_BLOCK, sha256)
+    _ckpt_step(manager, req0, 52)
+    req0.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req0)
+
+    prompt1 = prompt0 + [i for i in range(4, 7) for _ in range(_CKPT_BLOCK)]  # 100
+    req1 = make_request("1", prompt1, _CKPT_BLOCK, sha256)
+    computed, num_hit, _ = manager.get_computed_blocks(req1)
+    hit = _checkpoint_blocks(manager, req1, 48)
+    _ckpt_step(manager, req1, 64, num_hit, computed)
+
+    # The step that writes the checkpoint at 96 is still in flight.
+    manager.new_step_starts()
+    assert manager.allocate_slots(req1, 100 - 64) is not None
+    # Not retained before it is drained: an un-drained one may be rolled back.
+    assert _retained(manager, "1") == hit
+    _, step_retained = manager.take_mamba_prefill_checkpoints()
+    newer = _checkpoint_blocks(manager, req1, 96)
+    assert sorted(b.block_id for b in step_retained) == sorted(
+        b.block_id for b in newer
+    )
+    assert _retained(manager, "1") == newer
+    assert all(block.ref_cnt == 2 for block in newer)
+    assert all(block.ref_cnt == 0 for block in hit)
+    # The step has run.
+    pool.free_blocks(step_retained)
+    req1.num_computed_tokens = 100
+    _assert_ref_cnts_balanced(manager)
+    assert all(block.ref_cnt == 1 for block in newer)
+
+    req1.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req1)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+def test_mamba_shared_retained_checkpoint_released_per_request():
+    """Two running requests hitting the same checkpoint each retain one
+    reference; one moving to a newer checkpoint releases only its own."""
+    manager = _make_checkpoint_manager(detached=True)
+    prompt0 = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4
+    req0 = make_request("0", prompt0, _CKPT_BLOCK, sha256)
+    _ckpt_step(manager, req0, 52)
+    req0.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req0)
+
+    reqs = []
+    for i, tail in enumerate(([5] * 52, [6] * 4)):
+        req = make_request(str(i + 1), prompt0[:48] + tail, _CKPT_BLOCK, sha256)
+        computed, num_hit, _ = manager.get_computed_blocks(req)
+        assert num_hit == 48
+        _ckpt_step(manager, req, min(64, len(req.all_token_ids)), num_hit, computed)
+        reqs.append(req)
+    shared = _checkpoint_blocks(manager, reqs[0], 48)
+    assert _retained(manager, "1") == _retained(manager, "2") == shared
+    # Both move on; retirement drops their table references to the hit.
+    _ckpt_step(manager, reqs[0], 80)
+    _ckpt_decode(manager, reqs[1], 2)
+    req_blocks = [manager.get_blocks(req.request_id).blocks for req in reqs]
+    assert not any(
+        block in blocks[gid]
+        for blocks in req_blocks
+        for gid, block in zip(_RECURRENT_GROUPS, shared)
+    )
+    assert all(block.ref_cnt == 2 for block in shared)
+
+    # req1 caches its checkpoint at 96 and drops its reference to the shared one.
+    _ckpt_step(manager, reqs[0], 100)
+    _ckpt_decode(manager, reqs[0], 2)
+    assert all(block.ref_cnt == 1 for block in shared)
+    assert _retained(manager, "2") == shared
+
+    for req in reqs:
+        req.status = RequestStatus.FINISHED_STOPPED
+        manager.free(req)
+        _assert_ref_cnts_balanced(manager)
+    assert all(block.ref_cnt == 0 for block in shared)
+    assert (
+        manager.block_pool.get_num_free_blocks()
+        == manager.block_pool.num_gpu_blocks - 1
+    )
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("before_step_ran", [False, True])
+@pytest.mark.parametrize("status", [RequestStatus.PREEMPTED, "abort"])
+def test_mamba_preemption_releases_retained_checkpoint(
+    detached, before_step_ran, status
+):
+    """Preemption and abort release the retained checkpoint with the
+    request's blocks, also in the step that allocated a detached checkpoint,
+    which is rolled back and never retained."""
+    manager = _make_checkpoint_manager(detached)
+    pool = manager.block_pool
+    num_free = pool.get_num_free_blocks()
+    prompt = [i for i in range(6) for _ in range(_CKPT_BLOCK)] + [6] * 4  # 100
+    req = make_request("0", prompt, _CKPT_BLOCK, sha256)
+    _ckpt_step(manager, req, 64)
+    # The checkpoint at 96: a detached one inside 64..100, or a chunk end.
+    end = 100 if detached else 96
+    if before_step_ran:
+        # Preempted before the step is drained and run.
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, end - 64) is not None
+    else:
+        _ckpt_step(manager, req, end)
+    expect_retained = not (detached and before_step_ran)
+    assert all(
+        (block is not None) == expect_retained for block in _retained(manager, "0")
+    )
+
+    req.status = (
+        RequestStatus.FINISHED_ABORTED if status == "abort" else RequestStatus.PREEMPTED
+    )
+    manager.free(req)
+    _, step_retained = manager.take_mamba_prefill_checkpoints()
+    assert step_retained == []
+    assert _retained(manager, "0") == [None, None]
+    assert pool.get_num_free_blocks() == num_free
+    assert all(block.ref_cnt == 0 for block in pool.blocks if not block.is_null)
+
+
+def test_mamba_unaligned_checkpoint_does_not_replace_retained():
+    """Only checkpoints at cache-hit-aligned positions are retained: a
+    detached checkpoint at 160 does not supersede the retained one at 128
+    when a hit must be 128-aligned."""
+    manager = _make_checkpoint_manager(
+        detached=True, retention_interval=None, full_block_size=128
+    )
+    assert all(
+        mgr.cache_hit_alignment_tokens == 128
+        for mgr in manager.coordinator.single_type_managers
+    )
+    req = make_request("0", list(range(200)), _CKPT_BLOCK, sha256)
+    _ckpt_step(manager, req, 144)
+    aligned = _checkpoint_blocks(manager, req, 128)
+    assert _retained(manager, "0") == aligned
+    # Dense retention caches a detached checkpoint at 160 in this chunk.
+    _ckpt_step(manager, req, 165)
+    unaligned = _checkpoint_blocks(manager, req, 160)
+    assert all(block.ref_cnt == 0 for block in unaligned)
+    assert _retained(manager, "0") == aligned
+    assert all(block.ref_cnt == 1 for block in aligned)
+
+    _ckpt_step(manager, req, 200)
+    _ckpt_decode(manager, req, 2)
+    assert _retained(manager, "0") == aligned
+    req.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == (
+        manager.block_pool.num_gpu_blocks - 1
+    )
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("hit_past_prompt", [False, True])
+def test_mamba_resumed_request_retains_only_prompt_checkpoints(
+    detached, hit_past_prompt
+):
+    """After preemption, neither a hit on a decode state nor a checkpoint the
+    resumed prefill caches past the original prompt is retained: they contain
+    generated output, and do not supersede the retained prompt checkpoint."""
+    manager = _make_checkpoint_manager(detached, retention_interval=None)
+    pool = manager.block_pool
+    prompt = [i for i in range(6) for _ in range(_CKPT_BLOCK)] + [6] * 4  # 100
+    req = make_request("0", prompt, _CKPT_BLOCK, sha256)
+    for end in (100,) if detached else (96, 100):
+        _ckpt_step(manager, req, end)
+    _ckpt_decode(manager, req, 35)
+    prompt_ckpt = _checkpoint_blocks(manager, req, 96)
+    assert _retained(manager, "0") == prompt_ckpt
+
+    req.status = RequestStatus.PREEMPTED
+    manager.free(req)
+    req.num_computed_tokens = 0
+    assert _retained(manager, "0") == [None, None]
+    if not hit_past_prompt:
+        # Drop the decode states so the resumed request hits the prompt one.
+        pool.evict_blocks(
+            {
+                block.block_id
+                for num_tokens in (112, 128)
+                for block in _checkpoint_blocks(manager, req, num_tokens)
+            }
+        )
+    computed, num_hit, _ = manager.get_computed_blocks(req)
+    assert num_hit == (128 if hit_past_prompt else 96)
+    req.status = RequestStatus.RUNNING
+    # The resumed prefill replays output up to 135 and caches its state at
+    # 128: the in-table state at a chunk end, or a detached one.
+    if not detached and not hit_past_prompt:
+        _ckpt_step(manager, req, 128, num_hit, computed)
+        _ckpt_step(manager, req, 135)
+    else:
+        _ckpt_step(manager, req, 135, num_hit, computed)
+    _ckpt_decode(manager, req, 2)
+    output_ckpt = _checkpoint_blocks(manager, req, 128)
+    assert all(block.ref_cnt <= 1 for block in output_ckpt)
+    expected = [None, None] if hit_past_prompt else prompt_ckpt
+    assert _retained(manager, "0") == expected
+
+    req.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+def test_mamba_retained_table_checkpoint_keeps_tail_first_eviction():
+    """A retained checkpoint still in the request's table is released next to
+    its table slot, so on free it is evicted before the earlier table block,
+    as without retention."""
+    manager = _make_checkpoint_manager(detached=False, retention_interval=None)
+    prompt = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4  # 52
+    req = make_request("0", prompt, _CKPT_BLOCK, sha256)
+    _ckpt_step(manager, req, 32)
+    _ckpt_step(manager, req, 48)
+    tables = [
+        [block for block in manager.get_blocks("0").blocks[gid] if not block.is_null]
+        for gid in _RECURRENT_GROUPS
+    ]
+    earlier = _checkpoint_blocks(manager, req, 32)
+    latest = _checkpoint_blocks(manager, req, 48)
+    assert tables == [list(pair) for pair in zip(earlier, latest)]
+    assert _retained(manager, "0") == latest
+
+    req.status = RequestStatus.FINISHED_ABORTED
+    manager.free(req)
+    queue = manager.block_pool.free_block_queue.get_all_free_blocks()
+    for old, new in zip(earlier, latest):
+        assert queue.index(new) < queue.index(old)
+
+
+def test_mamba_checkpoint_retention_records_no_cache_access():
+    """The retained reference is not a cache access: a checkpoint hit by two
+    later requests has exactly the one reuse gap between those hits."""
+    collector = KVCacheMetricsCollector(sample_rate=1.0)
+    manager = _make_checkpoint_manager(detached=False, metrics_collector=collector)
+    prompt0 = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4
+    req0 = make_request("0", prompt0, _CKPT_BLOCK, sha256)
+    for end in (48, 52):
+        _ckpt_step(manager, req0, end)
+    req0.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req0)
+    ckpt = _checkpoint_blocks(manager, req0, 48)
+
+    for i in range(2):
+        req = make_request(str(i + 1), prompt0[:48] + [9] * 20, _CKPT_BLOCK, sha256)
+        computed, num_hit, _ = manager.get_computed_blocks(req)
+        assert num_hit == 48
+        _ckpt_step(manager, req, 68, num_hit, computed)
+        assert _retained(manager, req.request_id) == ckpt
+        req.status = RequestStatus.FINISHED_STOPPED
+        manager.free(req)
+
+    collector.drain_events()
+    manager.block_pool.evict_blocks({block.block_id for block in ckpt})
+    events = collector.drain_events()
+    assert len(events) == len(ckpt)
+    assert all(len(event.reuse_gaps_seconds) == 1 for event in events)

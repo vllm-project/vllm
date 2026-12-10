@@ -525,6 +525,38 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     assert moved[0].block_hash_num_tokens == 6
 
 
+def test_mamba_partial_tail_is_not_retained_as_checkpoint():
+    """A sub-block partial tail is cached on the running state block, whose
+    cache entry the next step's CoW moves to a copy. The running request
+    retains only the durable block-end checkpoint before it."""
+    manager = make_full_mamba_manager(
+        dcp_world_size=1, hash_block_size=2, full_block_size=2, mamba_block_size=4
+    )
+    mamba = manager.coordinator.single_type_managers[1]
+    req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], 2, sha256)
+    assert manager.allocate_slots(req0, 4) is not None
+    req0.num_computed_tokens = 4
+    assert manager.allocate_slots(req0, 2) is not None
+    block_end, running = manager.get_blocks("0").blocks[1]
+    assert block_end.block_hash_num_tokens == 4
+    assert running.block_hash_num_tokens == 6
+    assert mamba._retained_checkpoints["0"] == (4, block_end)
+    assert block_end.ref_cnt == 2
+
+    req0.num_computed_tokens = 6
+    req0.append_output_token_ids([3])
+    assert manager.allocate_slots(req0, 1) is not None
+    _, cow_retained = manager.take_kv_cache_block_copies()
+    assert running.block_hash is None
+    assert mamba._retained_checkpoints["0"] == (4, block_end)
+
+    manager.block_pool.free_blocks(cow_retained)
+    manager.free(req0)
+    assert "0" not in mamba._retained_checkpoints
+    assert block_end.ref_cnt == 0 and block_end.block_hash_num_tokens == 4
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks[1:])
+
+
 def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     hash_block_size = 2
     mamba_block_size = 4
