@@ -69,6 +69,7 @@ from vllm.config import (
     UVAOffloadConfig,
     VllmConfig,
     WatchdogConfig,
+    WeightSharingConfig,
     WeightTransferConfig,
     get_attr_docs,
 )
@@ -837,6 +838,7 @@ class EngineArgs:
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
+    weight_sharing_config: WeightSharingConfig | None = LoadConfig.weight_sharing_config
 
     logits_processors: list[str | type[LogitsProcessor]] | None = (
         ModelConfig.logits_processors
@@ -905,6 +907,10 @@ class EngineArgs:
         if isinstance(self.weight_transfer_config, dict):
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
+            )
+        if isinstance(self.weight_sharing_config, dict):
+            self.weight_sharing_config = WeightSharingConfig(
+                **self.weight_sharing_config
             )
         if isinstance(self.fault_tolerance_config, dict):
             if not self.enable_fault_tolerance:
@@ -1110,6 +1116,10 @@ class EngineArgs:
         load_group.add_argument(
             "--shuffle-safetensors-files",
             **load_kwargs["shuffle_safetensors_files"],
+        )
+        load_group.add_argument(
+            "--weight-sharing-config",
+            **load_kwargs["weight_sharing_config"],
         )
 
         # Attention arguments
@@ -2152,6 +2162,7 @@ class EngineArgs:
             use_tqdm_on_load=self.use_tqdm_on_load,
             pt_load_map_location=self.pt_load_map_location,
             shuffle_safetensors_files=self.shuffle_safetensors_files,
+            weight_sharing_config=self.weight_sharing_config,
         )
 
     def create_speculative_config(

@@ -117,6 +117,7 @@ from vllm.distributed.device_communicators.flashinfer_all_reduce import (
 from vllm.logger import configure_logging, init_logger
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
+from vllm.model_executor.model_loader.weight_sharing_loader import load_peer_model
 from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
 from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
@@ -144,7 +145,6 @@ from vllm.preload.utils import (
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
-from vllm.preload.weight_seed.loader import load_peer_model
 from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S, WeightShardSeed
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.utils.mem_utils import format_gib

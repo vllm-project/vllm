@@ -4,11 +4,13 @@
 
 import contextlib
 import threading
-from dataclasses import asdict
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.preload.transport import Seedable
+from vllm.preload.protocol import WeightCacheKey, WeightCacheState
+from vllm.preload.transport import Seedable, SeedTransport
 from vllm.preload.weight_seed.core import (
     MOONCAKE_BACKEND,
     PEER_IPC_BACKEND,
@@ -22,10 +24,23 @@ from vllm.preload.weight_seed.utils import WeightsSeedPayload, validate_weights_
 
 if TYPE_CHECKING:
     from vllm.preload.daemon import WeightCacheDaemon
+    from vllm.preload.ipc_backends.base import IPCBackendBase
 
 logger = init_logger(__name__)
 
 WEIGHT_COPY_LEASE_TIMEOUT_S = 300.0
+
+
+@dataclass
+class WeightShard:
+    cache_key: WeightCacheKey
+    model: str
+    state: WeightCacheState | None = None
+    global_rank: int | None = None
+    role: str = "target"
+    device_index: int | None = None
+    backend: "IPCBackendBase | None" = None
+    d2d: SeedTransport | None = None
 
 
 class WeightShardSeed(Seedable):
@@ -33,7 +48,7 @@ class WeightShardSeed(Seedable):
 
     kind = "weights"
 
-    def __init__(self, daemon: "WeightCacheDaemon"):
+    def __init__(self, daemon: "WeightCacheDaemon | WeightShard"):
         # The daemon this rank serves and fetches for: the manifest, mover
         # seeds and fingerprint are all read from it.
         self._daemon = daemon
@@ -41,6 +56,10 @@ class WeightShardSeed(Seedable):
         self._active_copies = 0
         self._lease_lock = threading.Lock()
         self._release_pending = False
+
+    def _model(self) -> str:
+        d = self._daemon
+        return d.model if isinstance(d, WeightShard) else d.model_config.model
 
     @property
     def active_copies(self) -> int:
@@ -57,6 +76,21 @@ class WeightShardSeed(Seedable):
             )
             self._movers[backend] = mover
         return mover
+
+    def prepare(self, backend: SeedBackend) -> dict[str, Any]:
+        assert self._daemon.state is not None
+        with self._lease_lock:
+            return self._mover(backend).prepare_seed(self._daemon.state.storages)
+
+    def close(self) -> None:
+        with self._lease_lock:
+            self._release_pending, movers = True, list(self._movers.values())
+            self._movers.clear()
+        for mover in movers:
+            try:
+                mover.release()
+            except Exception as e:
+                logger.warning("Failed to release %s mover: %s", mover.name, e)
 
     def start_release(self) -> None:
         with self._lease_lock:
@@ -101,11 +135,15 @@ class WeightShardSeed(Seedable):
                 "mirror it over this daemon's Unix socket"
             )
 
-    def resolve(self, request: dict[str, Any]) -> WeightsSeedPayload | dict[str, bool]:
+    def resolve(self, request: dict[str, Any]) -> Any:
         """Describe this rank so a peer daemon can mirror it."""
         if request.get("acknowledge"):
             return self._acknowledge()
         daemon = self._daemon
+        if ("role" in request and str(request["role"]) != daemon.role) or (
+            "rank" in request and daemon.global_rank not in (None, int(request["rank"]))
+        ):
+            return None
         backend = parse_seed_backend(request.get("seed_backend", PEER_IPC_BACKEND))
         with self._lease_lock:
             if self._release_pending:
@@ -119,7 +157,7 @@ class WeightShardSeed(Seedable):
                 "cache_config": asdict(daemon.cache_key),
                 # Matched instead of the checkpoint fingerprint by a mirror
                 # without the safetensors to hash (see seed_mismatches).
-                "model": daemon.model_config.model,
+                "model": self._model(),
                 "manifest": state.manifest,
                 "aliases": state.aliases,
                 "attrs": state.attrs,
@@ -128,7 +166,9 @@ class WeightShardSeed(Seedable):
 
     def request_params(self, ctx: Any) -> dict[str, Any]:
         """Ask this daemon's source for the shard, over the fitting mover."""
-        source = self._daemon.d2d.source
+        if isinstance(ctx, Mapping):
+            return {"seed_backend": MOONCAKE_BACKEND, **ctx}
+        source = self._daemon.d2d.source if self._daemon.d2d is not None else None
         backend = PEER_IPC_BACKEND if isinstance(source, str) else MOONCAKE_BACKEND
         return {"seed_backend": backend}
 
@@ -136,9 +176,7 @@ class WeightShardSeed(Seedable):
         """Structural checks plus the shard fingerprint against this daemon."""
         daemon = self._daemon
         try:
-            return validate_weights_payload(
-                payload, daemon.cache_key, daemon.model_config.model
-            )
+            return validate_weights_payload(payload, daemon.cache_key, self._model())
         except Exception:
             with contextlib.suppress(Exception):
                 acknowledge_lease(daemon.d2d)

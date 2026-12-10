@@ -20,7 +20,7 @@ from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.kv_events import KVEventsConfig, PublisherConfig
 from vllm.config.kv_transfer import KVTransferConfig
-from vllm.config.load import LoadConfig
+from vllm.config.load import LoadConfig, WeightSharingConfig
 from vllm.config.logging import LoggingConfig
 from vllm.config.lora import LoRAConfig
 from vllm.config.mamba import MambaConfig
@@ -103,6 +103,7 @@ __all__ = [
     "KVTransferConfig",
     # From vllm.config.load
     "LoadConfig",
+    "WeightSharingConfig",
     # From vllm.config.logging
     "LoggingConfig",
     # From vllm.config.lora

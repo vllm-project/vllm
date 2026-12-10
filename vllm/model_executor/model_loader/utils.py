@@ -54,6 +54,13 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
+    if load_config is not None and load_config.load_format == "weight_sharing":
+        return replace(
+            load_config,
+            load_format="auto",
+            model_loader_extra_config={},
+            weight_sharing_config=None,
+        )
     if load_config is not None and load_config.load_format != "ipc_cache":
         return load_config
     kwargs = (
@@ -492,14 +499,18 @@ def _register_processed_tensors(
         module = modules.get(module_name)
         if module is None:
             raise RuntimeError(f"Cached tensor {name} has no matching module")
-        module._parameters.pop(leaf, None)
-        module._buffers.pop(leaf, None)
+        old = module._parameters.pop(leaf, None)
+        old_buf = module._buffers.pop(leaf, None)
         if is_param:
             obj: torch.Tensor = (
                 tensor
                 if isinstance(tensor, nn.Parameter)
                 else nn.Parameter(tensor, requires_grad=False)
             )
+            if (prev := old if old is not None else old_buf) is not None:
+                for attr, value in vars(prev).items():
+                    if not attr.startswith("_") and not hasattr(obj, attr):
+                        setattr(obj, attr, value)
             module.register_parameter(leaf, obj)
         else:
             obj = tensor

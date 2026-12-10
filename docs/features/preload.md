@@ -359,6 +359,25 @@ Mooncake RDMA and requires `--seed-token`.
     use it only on a trusted network and keep the token secret. Exporting IPC
     handles remains a local operation over the owner-verified Unix socket.
 
+## Copying weights from a running engine (`weight_sharing`)
+
+`--load-format weight_sharing` copies a running `vllm serve` engine's weights
+over Mooncake RDMA without a daemon. Setting `--weight-sharing-config.peers`
+auto-selects `weight_sharing` when `--load-format` is `auto`; engines export
+after warmup (`export=true`) on `port + (rank % ranks_per_node)`.
+
+```bash
+# Source engine
+vllm serve <model> -tp 8 --weight-sharing-config.export true --weight-sharing-config.token_file /run/secrets/tok
+# Target engine (pulls over RDMA, then exports to subsequent replicas)
+vllm serve <model> -tp 8 --weight-sharing-config.peers <source-host>:29700 --weight-sharing-config.token_file /run/secrets/tok
+```
+
+Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
+`token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`),
+`timeout_s` (`60.0`). EPLB / elastic EP unsupported; drafts load from disk.
+Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
+
 ## Sharing warmup caches through Mooncake (optional)
 
 For autotune tables, pluggable shared stores are an alternative to D2D seeding

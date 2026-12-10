@@ -30,6 +30,9 @@ from vllm.model_executor.model_loader.utils import (
     get_model_architecture,
     get_model_cls,
 )
+from vllm.model_executor.model_loader.weight_sharing_loader import (
+    WeightSharingLoader,
+)
 
 # Keep the original package-level import available to callers.
 IpcModelLoader = IpcWeightCacheLoader
@@ -54,6 +57,7 @@ LoadFormats = Literal[
     "safetensors",
     "sharded_state",
     "tensorizer",
+    "weight_sharing",
 ]
 _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "auto": DefaultModelLoader,
@@ -71,6 +75,7 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "safetensors": DefaultModelLoader,
     "sharded_state": ShardedStateLoader,
     "tensorizer": TensorizerLoader,
+    "weight_sharing": WeightSharingLoader,
 }
 
 
@@ -174,4 +179,5 @@ __all__ = [
     "RunaiModelStreamerLoader",
     "ShardedStateLoader",
     "TensorizerLoader",
+    "WeightSharingLoader",
 ]

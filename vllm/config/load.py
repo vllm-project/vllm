@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import CompileFactors, config
 from vllm.logger import init_logger
@@ -20,6 +21,67 @@ else:
     TensorizerConfig = Any
 
 logger = init_logger(__name__)
+
+
+def parse_peer_addresses(peers: list[str] | str) -> list[tuple[str, int]]:
+    """Parse `host:port` (or `[ipv6]:port`) peer addresses."""
+    items = peers.split(",") if isinstance(peers, str) else peers
+    addrs: list[tuple[str, int]] = []
+    for item in (r.strip() for r in items if r.strip()):
+        raw_host, sep, port_str = item.rpartition(":")
+        bracketed = raw_host.startswith("[") and raw_host.endswith("]")
+        host = raw_host[1:-1] if bracketed else raw_host
+        bad = not host or "[" in host or "]" in host or (not bracketed and ":" in host)
+        if not sep or bad:
+            raise ValueError(f"Expected host:port peer address, got {item!r}")
+        if not 1 <= (port := int(port_str)) <= 65535:
+            raise ValueError(f"Peer port out of range (1-65535): {port}")
+        addrs.append((host, port))
+    return addrs
+
+
+@config
+class WeightSharingConfig:
+    """Configuration for copying weights from live peer vLLM engines."""
+
+    peers: list[str] = Field(default_factory=list)
+    """Peer `host:base_port` addresses (list or comma-separated)."""
+    ranks_per_node: int | None = Field(default=None, ge=1)
+    """Global ranks per source node (defaults to visible device count)."""
+    export: bool = True
+    """Export post-processed weights after warmup for peers to copy."""
+    port: int = Field(default=29700, ge=1, le=65535)
+    """Base TCP port for this engine's in-process seed transport."""
+    token_file: str | None = None
+    """Path to shared-secret file (recommended mode `0600`)."""
+    token: str | None = Field(default=None, repr=False)
+    """Inline shared secret (mutually exclusive with `token_file`)."""
+    fallback: bool = True
+    """Fall back to disk when no peer can serve the weights."""
+    timeout_s: float = Field(default=60.0, gt=0.0)
+    """Control-plane socket timeout in seconds."""
+
+    @field_validator("peers", mode="before")
+    @classmethod
+    def _parse_peers(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [s.strip() for s in value.split(",") if s.strip()]
+        return [] if value is None else value
+
+    @model_validator(mode="after")
+    def _validate(self) -> "WeightSharingConfig":
+        parse_peer_addresses(self.peers)
+        if self.token is not None and self.token_file is not None:
+            raise ValueError("Specify at most one of `token` or `token_file`.")
+        return self
+
+    def compile_factors(self) -> CompileFactors:
+        return {}
+
+    def resolve_token(self) -> str:
+        if self.token_file is not None:
+            return Path(self.token_file).expanduser().read_text("utf-8").strip()
+        return self.token.strip() if self.token is not None else ""
 
 
 @config
@@ -40,6 +102,7 @@ class LoadConfig:
     - "ipc_cache" will map post-quantized weights from a local weight cache
       daemon via CUDA IPC for fast engine restarts. Launch the daemon with
       `vllm preload` first.
+    - "weight_sharing" copies weights from a peer engine over Mooncake RDMA.
     - "npcache" will load the weights in pytorch format and store a numpy cache
       to speed up the loading.
     - "dummy" will initialize the weights with random values, which is mainly
@@ -123,6 +186,14 @@ class LoadConfig:
     load different files in a randomized order.
     Set to True to enable shuffling. Default is False.
     """
+    weight_sharing_config: WeightSharingConfig | None = None
+    """Configuration for copying weights from live peer vLLM engines."""
+
+    def __post_init__(self) -> None:
+        ws = self.weight_sharing_config
+        if ws is not None and ws.peers and self.load_format == "auto":
+            logger.info("Weight sharing peers set; using load_format='weight_sharing'.")
+            self.load_format = "weight_sharing"
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
