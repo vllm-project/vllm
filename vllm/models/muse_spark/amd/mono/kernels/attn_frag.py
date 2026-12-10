@@ -55,6 +55,12 @@ read back transposed. The reference max of a row moves only when the row's max p
 more than RESCALE_LOG2 (one wave-uniform branch a unit), so acc / l are rarely rescaled. The 8
 waves merge in LDS in a fixed order.
 
+Full at NR = 2 with `bal` (requests of unequal length): instead of CPG CTAs a group, the 128 CTAs
+of a kv head are split between the two requests in proportion to their 32-key units, each request
+on a contiguous CTA range (a CTA never holds keys of two requests). Every CTA computes the split
+from seq_lens; two requests whose 32-key unit counts differ by at most 1/128 of their sum take
+the fixed split's code.
+
 Merge: item = (group, row) -> one output row of 64 d. NR = 1: CTA 2i (merge_top: CTA
 BLOCKS - NI + i) merges item i with 512 threads (32 segment lanes x 16 d-quads); NR >= 2:
 NR / 2 items a CTA. Poll the group's flags, load the partials, merge (max trick; a split
@@ -137,6 +143,9 @@ def part_bytes():
     return P_END
 
 
+BAL_CB = BLOCKS // HKV  # CTAs a kv head (bal: full attention, NR = 2)
+
+
 def default_cpg(NR, swa):
     g = NR * HKV
     if swa:
@@ -154,6 +163,7 @@ def make(
     kv_fp8=False,
     if_flag=True,
     merge_top=False,
+    bal=False,
 ):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention; kv_fp8 = an e4m3
     cache. It stages enough page ids a CTA for maxk keys a request (PGN); maxk = the most keys a
@@ -164,7 +174,11 @@ def make(
     it), for a consumer that polls the P_AO pairs only. `hooks["pre_merge"]` = (fn, *args), set
     while the consumer traces, runs at the merge's entry; its result goes to `hooks["early"]`.
     merge_top: with fewer output rows than CTAs, the merge items sit on the last CTAs (one
-    item a CTA) when those are clear of the split CTAs, so no CTA both splits and merges."""
+    item a CTA) when those are clear of the split CTAs, so no CTA both splits and merges.
+    bal (full attention, NR = 2): a kv head's BLOCKS / HKV CTAs are split between the two
+    requests in proportion to their keys (a plan computed on device), instead of a fixed
+    CPG a request; a request's CTAs are contiguous and the merge folds a variable count of
+    partials."""
     assert swa or (nq == NQ and qcm == 0), (
         "full attention: nq / qcm are SWA-only options"
     )
@@ -190,7 +204,8 @@ def make(
     TPI = THREADS // IPC
     WPI = TPI // 64
     SL = TPI // 16
-    SPT = -(-CPG // SL)
+    assert not bal or (not swa and NR == 2), "bal: full attention at NR = 2"
+    SPT = -(-(BAL_CB if bal else CPG) // SL)
     assert IPC * TPI == THREADS and WPI >= 1 and NI <= 16 * 128 and PGMAX == THREADS
     WIN = WIN_SWA if swa else 0
     PGN = PGMAX  # page ids staged a CTA (LDS)
@@ -208,6 +223,9 @@ def make(
     # 64 units a wave; HA S32 at maxk 1M: 128 units, 2 chunks)
     NCH = max(1, -(-UPW // 64))
     assert swa or NCH <= 4, UPW
+    # bal: the plan gives a request at least ceil(units / BAL_UNITS_CTA) CTAs, so a wave's run
+    # stays within its NCH x 64 page-pair lanes
+    BAL_UNITS_CTA = 64 * NCH * WAVES
 
     @fx.struct
     class LdsW:
@@ -278,6 +296,96 @@ def make(
             n_u = (seq_len + UK - 1) // UK
             nseg = fx.min((n_u + WAVES - 1) // WAVES, CPG)
         return seq_len, ctx, lo_t, hi_t, tps, nseg
+
+    def udiv(a, b):
+        """Unsigned division of nonnegative int32 values."""
+        return fx.Int32(fx.Uint32(a) // (b if isinstance(b, int) else fx.Uint32(b)))
+
+    def plan_seq(d):
+        """bal: the two requests' seq_lens (uniform; seq_lens may hold only nreq entries)."""
+        return [
+            uniform(ld_i32(d.used, fx.min(fx.Int32(r), d.nreq - 1))) for r in range(2)
+        ]
+
+    def plan_pick(d, sq):
+        """bal: request 0's CTAs of a kv head (uniform): of the two CTA counts around the
+        proportional split (each request at least one CTA, and enough for a wave's run to fit
+        its page-pair lanes), the one whose busier request has fewer units a CTA."""
+        n = [
+            (d.nreq > r).select(udiv(sq[r] + (UK - 1), UK), fx.Int32(0))
+            for r in range(2)
+        ]
+        lo = [
+            (x > 0).select(udiv(x + (BAL_UNITS_CTA - 1), BAL_UNITS_CTA), fx.Int32(0))
+            for x in n
+        ]
+        f = udiv(n[0] * BAL_CB, fx.max(n[0] + n[1], 1))
+
+        def clamp(c):
+            return fx.min(fx.max(c, lo[0]), BAL_CB - lo[1])
+
+        def load(c):  # the busier request's units a CTA = x / y
+            x = fx.max(n[0] * (BAL_CB - c), n[1] * c)
+            return fx.Int64(x), fx.Int64(c * (BAL_CB - c))
+
+        a = clamp(f)
+        b = clamp(f + 1)
+        xa, ya = load(a)
+        xb, yb = load(b)
+        pick_a = (n[0] == 0) | (n[1] == 0) | (xa * yb <= xb * ya)
+        return uniform(pick_a.select(a, b))
+
+    def wave_run(n_u, jseg, wave, nwg):
+        """(first unit, units) of wave `wave` of CTA jseg of a request with n_u units over nwg waves:
+        contiguous runs, balanced to one unit."""
+        wg = jseg * WAVES + wave
+        nb = udiv(n_u, nwg) if not isinstance(nwg, int) else n_u // nwg
+        rem = n_u - nb * nwg
+        u0 = uniform(wg * nb + fx.min(wg, rem))
+        nu = uniform(nb + (wg < rem).select(fx.Int32(1), fx.Int32(0)))
+        return u0, nu
+
+    def page_pairs(d, req, u0, nu, seq_len, lane):
+        """Page pair of unit i (key UK (u0 + i)) in lane i % 64 of chunk i // 64."""
+        pg0, pg1 = [], []
+        for c in range_constexpr(NCH):
+            lu = lane + 64 * c
+            pu = u0 + lu
+            pok0 = (lu < nu) & (pu * UK < seq_len)
+            pok1 = (lu < nu) & (pu * UK + BS < seq_len)
+            pg0.append(ld_i32_if(pok0, d.pt, req * d.pts + 2 * pu, OOB_BOUND))
+            pg1.append(ld_i32_if(pok1, d.pt, req * d.pts + 2 * pu + 1, OOB_BOUND))
+        return pg0, pg1
+
+    def q_index(req, kvh, tid):
+        """The kv head's 64 q rows, once a CTA: thread t = (row t // 8, 8 channels)."""
+        qrow = tid // 8
+        return (
+            (NQ * req + qrow // QPK) * (NH * HD)
+            + (kvh * QPK + qrow % QPK) * HD
+            + 8 * (tid % 8)
+        ) // 2
+
+    def bal_even(d, sq):
+        """bal: two requests whose unit counts differ by at most 1 / BAL_CB of their sum take the
+        fixed split (BAL_CB / 2 CTAs a request), the plan's pick for them, without the plan."""
+        n0 = udiv(sq[0] + (UK - 1), UK)
+        n1 = udiv(sq[1] + (UK - 1), UK)
+        gap = fx.max(n0 - n1, n1 - n0)
+        return (d.nreq > 1) & (n0 > 0) & (n1 > 0) & (gap * BAL_CB <= n0 + n1)
+
+    @traced
+    def plan_c0(d, sq, even):
+        c0 = fx.Int32(BAL_CB // 2)
+        if ~even:
+            c0 = plan_pick(d, sq)
+        return c0
+
+    def bal_seg(c0, req):
+        """bal: (first CTA of request req within its kv head, its CTA count)."""
+        first = (req > 0).select(c0, fx.Int32(0))
+        cnt = (req > 0).select(BAL_CB - c0, c0)
+        return first, cnt
 
     def tr16(kvb, byte):
         ptr = fx.to_llvm_ptr(fx.inttoptr(kvb.type, fx.Int64(byte)))
@@ -804,47 +912,59 @@ def make(
         return ms, nls, naccs
 
     @traced
-    def split_w(d, tag, tid, bid, lane, wave, L):
-        grp = bid // CPG
-        jseg = bid % CPG
-        req = grp // HKV
-        kvh = grp % HKV
-        seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, req)
+    def split_w(d, tag, tid, bid, lane, wave, L, pl=None):
+        if const_expr(bal):
+            assert pl is not None
+            c0, sq, even = pl
+            req = fx.Int32(0)
+            kvh = fx.Int32(0)
+            jseg = fx.Int32(0)
+            seq_len = fx.Int32(0)
+            nseg = fx.Int32(0)
+            u0 = fx.Int32(0)
+            nu = fx.Int32(0)
+            seg = fx.Int32(0)
+            if even:  # the fixed split's mapping and arithmetic
+                grp_e = bid // CPG
+                jseg = bid % CPG
+                req = grp_e // HKV
+                kvh = grp_e % HKV
+                seq_len = (req > 0).select(sq[1], sq[0])
+                nseg = fx.min(udiv(seq_len + (UK * WAVES - 1), UK * WAVES), CPG)
+                u0, nu = wave_run(udiv(seq_len + (UK - 1), UK), jseg, wave, NWG)
+                seg = grp_e * CPG + jseg
+            else:
+                kvh = bid // BAL_CB
+                sb = bid % BAL_CB
+                req = (sb >= c0).select(fx.Int32(1), fx.Int32(0))
+                first, cnt = bal_seg(c0, req)
+                jseg = sb - first
+                seq_len = (req > 0).select(sq[1], sq[0])
+                nseg = fx.min(udiv(seq_len + (UK * WAVES - 1), UK * WAVES), cnt)
+                u0, nu = wave_run(
+                    udiv(seq_len + (UK - 1), UK), jseg, wave, uniform(cnt * WAVES)
+                )
+                seg = bid
+            ctx = seq_len - nq
+        else:
+            grp = bid // CPG
+            jseg = bid % CPG
+            req = grp // HKV
+            kvh = grp % HKV
+            seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, req)
+            nwg = NWG
+            # set below (the names are shared with the bal path)
+            u0 = nu = seg = fx.Int32(0)
         if (bid < G * CPG) & (req < d.nreq):
             if jseg < nseg:
                 r16 = lane % 16
                 g = lane // 16
                 n_u = (seq_len + UK - 1) // UK
-                wg = jseg * WAVES + wave
-                # a contiguous run of units a wave, balanced to one unit
-                nb = n_u // NWG
-                rem = n_u - nb * NWG
-                u0 = uniform(wg * nb + fx.min(wg, rem))
-                nu = uniform(nb + (wg < rem).select(fx.Int32(1), fx.Int32(0)))
-                # page pair of unit i (key UK (u0 + i)) in lane i % 64 of chunk i // 64
-                pg0, pg1 = [], []
-                for c in range_constexpr(NCH):
-                    lu = lane + 64 * c
-                    pu = u0 + lu
-                    pok0 = (lu < nu) & (pu * UK < seq_len)
-                    pok1 = (lu < nu) & (pu * UK + BS < seq_len)
-                    pg0.append(ld_i32_if(pok0, d.pt, req * d.pts + 2 * pu, OOB_BOUND))
-                    pg1.append(
-                        ld_i32_if(pok1, d.pt, req * d.pts + 2 * pu + 1, OOB_BOUND)
-                    )
-                # the kv head's 64 q rows, once a CTA: thread t = (row t // 8, 8 channels)
+                u0, nu = (u0, nu) if const_expr(bal) else wave_run(n_u, jseg, wave, nwg)
+                pg0, pg1 = page_pairs(d, req, u0, nu, seq_len, lane)
+                qv = ld_vec(d.q, q_index(req, kvh, tid), 4)
                 ql = L.ql.ptr
                 qrow = tid // 8
-                qv = ld_vec(
-                    d.q,
-                    (
-                        (NQ * req + qrow // QPK) * (NH * HD)
-                        + (kvh * QPK + qrow % QPK) * HD
-                        + 8 * (tid % 8)
-                    )
-                    // 2,
-                    4,
-                )
                 fx.ptr_store(qv, ql + qrow * QRW + 4 * (tid % 8))
                 gpu.barrier()
                 qb = []
@@ -967,7 +1087,7 @@ def make(
                         fx.ptr_store(ms[rb], mlp + (wave * 64 + 16 * rb + r16) * 2)
                         fx.ptr_store(lts[rb], mlp + (wave * 64 + 16 * rb + r16) * 2 + 1)
                 gpu.barrier()
-                seg = grp * CPG + jseg
+                seg = seg if const_expr(bal) else grp * CPG + jseg
                 vw0 = L.vw.ptr
                 Ms = []
                 for rb in range_constexpr(4):
@@ -1093,17 +1213,35 @@ def make(
             req = grp // HKV
             kvh = grp % HKV
             real = req < d.nreq
-            seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, fx.min(req, d.nreq - 1))
+            if const_expr(bal):
+                # the plan again from seq_lens: nothing of it stays live across the split
+                sq = plan_seq(d)
+                seq_len = (req > 0).select(sq[1], sq[0])
+                nseg = fx.Int32(0)
+                sbase = fx.Int32(0)
+                if bal_even(d, sq):
+                    nseg = fx.min(udiv(seq_len + (UK * WAVES - 1), UK * WAVES), CPG)
+                    sbase = grp * CPG
+                else:
+                    first, cnt = bal_seg(plan_pick(d, sq), req)
+                    nseg = fx.min(udiv(seq_len + (UK * WAVES - 1), UK * WAVES), cnt)
+                    sbase = kvh * BAL_CB + first
+            else:
+                seq_len, ctx, lo_t, hi_t, tps, nseg = geom(d, fx.min(req, d.nreq - 1))
+
+            def segi(x):
+                return sbase + x if const_expr(bal) else grp * CPG + x
+
             mls, os_ = [], []
             sf = d.part + fx.Int64(P_SF)
             specs, oks = [], []
             for k in range_constexpr(SPT):
                 sg = sl + SL * k
-                specs.append((sf, grp * CPG + sg, 1))
+                specs.append((sf, segi(sg), 1))
                 oks.append((sg < nseg) & real)
             mb_poll(tag, health, specs, REGION_IDS["aseg"], oks=oks)
             for k in range_constexpr(SPT):
-                seg = grp * CPG + sl + SL * k
+                seg = segi(sl) + SL * k
                 mls.append(
                     ld_vec_if(
                         oks[k],
@@ -1192,10 +1330,15 @@ def make(
     def run(dptr, tag, health, tid, bid, lane, wave, L):
         """The whole fragment; returns (the attn_o pointer, the tagged attn_o rows)."""
         d = desc(dptr)
+        pl = None
+        if const_expr(bal):
+            sq = plan_seq(d)
+            even = bal_even(d, sq)
+            pl = (plan_c0(d, sq, even), sq, even)
         if const_expr(swa):
             split(d, tag, tid, bid, lane, wave, L)
         else:
-            split_w(d, tag, tid, bid, lane, wave, L)
+            split_w(d, tag, tid, bid, lane, wave, L, pl)
         merge(d, tag, health, tid, bid, lane, wave, L)
         return d.out, d.part + fx.Int64(P_AO)
 
@@ -1209,6 +1352,7 @@ def make(
         + ("_kv8" if kv_fp8 else "")
         + ("" if if_flag else "_noif")
         + ("_mt" if MTOP else "")
+        + ("_bal" if bal else "")
         + (f"_pc{NCH}" if (not swa and NCH > 1) else "")
         + f"_{_SRC_HASH}",
     )

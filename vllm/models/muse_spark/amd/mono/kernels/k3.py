@@ -646,7 +646,12 @@ def build(key: Build):
         assert key.attn in ("swa", "full"), key
         # no P_IF flags: the merged rows are read through their P_AO pairs only
         FA = attn_frag.make(
-            S // 8, key.attn == "swa", kv_fp8=key.kv_fp8, if_flag=False, merge_top=True
+            S // 8,
+            key.attn == "swa",
+            kv_fp8=key.kv_fp8,
+            if_flag=False,
+            merge_top=True,
+            bal=key.attn == "full" and S // 8 == 2,
         )
         FaLds = FA.Lds
         # the fragment's source hash: the disk cache does not follow FA.run

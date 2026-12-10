@@ -34,17 +34,22 @@ REPEATS = 50
 
 
 @functools.cache
-def _launcher(nr: int, swa: bool, kv_fp8: bool):
+def _launcher(nr: int, swa: bool, kv_fp8: bool, bal: bool = False):
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int32, Int64
 
     from vllm.models.muse_spark.amd.mono.kernels import attn_frag, dev
 
-    frag = attn_frag.make(nr, swa, kv_fp8=kv_fp8)
+    # the balanced split as K3 builds it (no P_IF flags, merge items on the last CTAs)
+    kw = dict(if_flag=False, merge_top=True) if bal else {}
+    frag = attn_frag.make(nr, swa, kv_fp8=kv_fp8, bal=bal, **kw)
     key = frag.key + "_test"
 
-    @flyc.kernel(name=f"attn_frag_test_nr{nr}", known_block_size=[dev.THREADS, 1, 1])
+    @flyc.kernel(
+        name=f"attn_frag_test_nr{nr}{'_bal' if bal else ''}",
+        known_block_size=[dev.THREADS, 1, 1],
+    )
     def kern(dptr: Int64, epoch: Int64, health: Int64, layer: Int32):
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(frag.Lds).peek()
@@ -129,24 +134,7 @@ def _reference(af, case, ctxs, swa):
     return out
 
 
-@pytest.mark.parametrize(
-    "nr,ctxs,nreq",
-    [
-        (1, [1], 1),
-        (1, [57], 1),
-        (1, [262_143], 1),
-        (2, [63, 2_000], 2),
-        (2, [4_093, 130_001], 2),
-        (2, [100_000, 31], 1),
-    ],
-)
-@pytest.mark.parametrize("swa", [False, True])
-@pytest.mark.parametrize("kv_fp8", [False, True])
-@torch.inference_mode()
-def test_fragment_matches_the_float32_reference(nr, ctxs, nreq, swa, kv_fp8):
-    """Masks (causal and window, block tails, keys of no visible block), the
-    split over CTAs and waves, the merge, and graph-padding requests (rows of
-    requests >= nreq are zero); repeated launches agree bit for bit."""
+def _check(nr, ctxs, nreq, swa, kv_fp8, bal=False):
     from vllm.models.muse_spark.amd.mono.kernels import attn_frag as af
 
     device = torch.device("cuda")
@@ -175,7 +163,7 @@ def test_fragment_matches_the_float32_reference(nr, ctxs, nreq, swa, kv_fp8):
     desc = torch.tensor(words, dtype=torch.int64, device=device)
     epoch = torch.ones(4, dtype=torch.int32, device=device)
     health = torch.zeros(4096, dtype=torch.int32, device=device)
-    launch = _launcher(nr, swa, kv_fp8)
+    launch = _launcher(nr, swa, kv_fp8, bal)
     runs = []
     for _ in range(REPEATS):
         out.fill_(float("nan"))
@@ -194,3 +182,46 @@ def test_fragment_matches_the_float32_reference(nr, ctxs, nreq, swa, kv_fp8):
     err = (got[:rows] - ref).norm() / ref.norm()
     assert err < 5e-3, err
     assert (got[rows:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    "nr,ctxs,nreq",
+    [
+        (1, [1], 1),
+        (1, [57], 1),
+        (1, [262_143], 1),
+        (2, [63, 2_000], 2),
+        (2, [4_093, 130_001], 2),
+        (2, [100_000, 31], 1),
+    ],
+)
+@pytest.mark.parametrize("swa", [False, True])
+@pytest.mark.parametrize("kv_fp8", [False, True])
+@torch.inference_mode()
+def test_fragment_matches_the_float32_reference(nr, ctxs, nreq, swa, kv_fp8):
+    """Masks (causal and window, block tails, keys of no visible block), the
+    split over CTAs and waves, the merge, and graph-padding requests (rows of
+    requests >= nreq are zero); repeated launches agree bit for bit."""
+    _check(nr, ctxs, nreq, swa, kv_fp8)
+
+
+@pytest.mark.parametrize(
+    "ctxs,nreq",
+    [
+        ([200_000, 3_000], 2),
+        ([3_000, 200_000], 2),
+        ([130_000, 125_000], 2),
+        ([100_000, 100_500], 2),
+        ([1 << 20, 300], 2),
+        ([1 << 20, (1 << 20) - 40_000], 2),
+        ([100_000, 31], 1),
+    ],
+)
+@pytest.mark.parametrize("kv_fp8", [False, True])
+@torch.inference_mode()
+def test_balanced_split_matches_the_float32_reference(ctxs, nreq, kv_fp8):
+    """Full attention at two requests with the CTAs split in proportion to the
+    requests' keys: uneven and near-equal pairs (both sides of the fixed-split
+    shortcut), the most keys a request beside a short one and beside a near-equal
+    one (a wave's run at its page-id capacity), and a padding request."""
+    _check(2, ctxs, nreq, False, kv_fp8, bal=True)
