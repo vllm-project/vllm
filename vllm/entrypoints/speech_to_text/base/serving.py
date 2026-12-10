@@ -23,7 +23,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.generate.base.serving import GenerateBaseServing
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
-from vllm.entrypoints.serve.engine.typing import SpeechToTextRequest
+from vllm.entrypoints.serve.engine.types import SpeechToTextRequest
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
@@ -41,6 +41,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
 
 from ..transcription.protocol import (
+    TranscriptionRequest,
     TranscriptionResponse,
     TranscriptionResponseDiarized,
     TranscriptionResponseStreamChoice,
@@ -55,6 +56,7 @@ from ..translation.protocol import (
     TranslationSegment,
     TranslationStreamResponse,
 )
+from .temperature_fallback import generate_with_temperature_fallback
 
 SpeechToTextResponse: TypeAlias = (
     TranscriptionResponse | TranslationResponse | TranscriptionResponseDiarized
@@ -84,7 +86,7 @@ def asr_inter_chunk_separator(
 ) -> str:
     """Space to insert between ASR text chunks for streaming and non-streaming join.
 
-    Languages in ``no_space_languages`` (e.g. Chinese, Japanese) use an empty
+    Languages in `no_space_languages` (e.g. Chinese, Japanese) use an empty
     separator; others use a single ASCII space.
     """
     return "" if language and language.lower() in no_space_languages else " "
@@ -191,6 +193,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             raise
         except Exception as exc:
             raise ValueError("Invalid or unsupported audio file.") from exc
+        # A float WAV can hold NaN or inf samples. They must not reach the
+        # model: an encoder that batches clips together could spread them to
+        # the other requests in the batch. A float64 sum is one pass, can't
+        # overflow, and is non-finite exactly when a sample is.
+        if not np.isfinite(np.sum(y, dtype=np.float64)):
+            raise ValueError("The audio contains NaN or infinite samples.")
 
         duration = get_audio_duration(y=y, sr=sr)
         do_split_audio = self.asr_config.allow_audio_chunking and (
@@ -217,12 +225,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         self,
         audio_chunk: np.ndarray,
         request_id: str,
+        data_parallel_rank: int | None = None,
     ) -> str:
         """Auto-detect the spoken language from an audio chunk.
 
         Delegates prompt construction and output parsing to the model class
-        via ``get_language_detection_prompt`` and
-        ``parse_language_detection_output``.
+        via `get_language_detection_prompt` and
+        `parse_language_detection_output`.
         """
         prompt = self.model_cls.get_language_detection_prompt(
             audio_chunk,
@@ -242,6 +251,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             prompt,
             sampling_params,
             request_id,
+            data_parallel_rank=data_parallel_rank,
         )
 
         try:
@@ -270,6 +280,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         request: SpeechToTextRequest,
         audio_data: bytes,
         request_id: str,
+        data_parallel_rank: int | None = None,
     ) -> tuple[list[EngineInput], float, list[float]]:
         # Validate request
         request.language = self.model_cls.validate_language(request.language)
@@ -278,6 +289,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             if request.to_language
             else None
         )
+        if isinstance(request, TranscriptionRequest):
+            request.transcript_mode = self.model_cls.validate_transcript_mode(
+                request.transcript_mode, self.model_config
+            )
 
         # Run cpu intensive preprocess step in a separate thread pool executor.
         chunks, duration = await self._decode_and_chunk_speech_async(audio_data)
@@ -294,7 +309,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         ):
             # Auto-detect language from the first chunk.
             request.language = await self._detect_language(
-                chunks[0], f"{request_id}-lang_detect"
+                chunks[0],
+                f"{request_id}-lang_detect",
+                data_parallel_rank=data_parallel_rank,
             )
 
         parsed_prompts: list[DictPrompt] = []
@@ -398,24 +415,20 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 text = self.tokenizer.decode(sliced_timestamp_tokens[1:-1])
                 text_bytes = text.encode("utf-8")
 
-                casting_segment = cast(
-                    SpeechToTextSegment,
-                    segment_class(
-                        id=len(segments),
-                        seek=int(start_time),
-                        start=start_time + BASE_OFFSET * start_timestamp,
-                        end=start_time + BASE_OFFSET * end_timestamp,
-                        temperature=request.temperature,
-                        text=text,
-                        # The compression ratio measures
-                        # how compressible the generated text is.
-                        # A higher ratio indicates more repetitive content,
-                        # which is a strong sign of hallucination in outputs.
-                        compression_ratio=len(text_bytes)
-                        / len(zlib.compress(text_bytes)),
-                        tokens=sliced_timestamp_tokens[1:-1],
-                        avg_logprob=avg_logprob / (idx - last_timestamp_start),
-                    ),
+                casting_segment = segment_class(
+                    id=len(segments),
+                    seek=int(start_time),
+                    start=start_time + BASE_OFFSET * start_timestamp,
+                    end=start_time + BASE_OFFSET * end_timestamp,
+                    temperature=request.temperature,
+                    text=text,
+                    # The compression ratio measures
+                    # how compressible the generated text is.
+                    # A higher ratio indicates more repetitive content,
+                    # which is a strong sign of hallucination in outputs.
+                    compression_ratio=len(text_bytes) / len(zlib.compress(text_bytes)),
+                    tokens=sliced_timestamp_tokens[1:-1],
+                    avg_logprob=avg_logprob / (idx - last_timestamp_start),
                 )
                 segments.append(casting_segment)
                 last_timestamp_start = idx
@@ -475,12 +488,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 f"Currently do not support diarized_json for {request.model}"
             )
 
-        if (
-            request.response_format in {"verbose_json", "diarized_json"}
-            and request.stream
-        ):
+        if request.response_format == "verbose_json" and request.stream:
             return self.create_error_response(
-                f"{request.response_format} format doesn't support streaming case"
+                "verbose_json format doesn't support streaming case"
             )
         request_id = f"{self.task_type}-{self._base_request_id(raw_request)}"
 
@@ -490,6 +500,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         lora_request = self._maybe_get_adapters(request)
 
+        data_parallel_rank = self._get_data_parallel_rank(raw_request)
+
         (
             engine_inputs,
             duration_s,
@@ -498,6 +510,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             request=request,
             audio_data=audio_data,
             request_id=request_id,
+            data_parallel_rank=data_parallel_rank,
         )
 
         # Schedule the request and get the result generator.
@@ -514,11 +527,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         # constrained by the size of the input audio, which is mapped to a
         # fixed-size log-mel-spectogram. Still, allow for fewer tokens to be
         # generated by respecting the extra completion tokens arg.
+        # A checkpoint's default output limit is for a chunk, not a whole recording
+        is_chunked = self.asr_config.max_audio_clip_s is not None
         max_tokens = get_max_tokens(
             max_model_len,
             request.max_completion_tokens,
             input_len,
-            self.default_sampling_params,
+            self.default_sampling_params if is_chunked else {},
         )
 
         if request.use_beam_search:
@@ -538,6 +553,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
             for idx in range(len(engine_inputs))
         ]
+        # Protocol default is not copied onto duck-typed ASR models.
+        supports_temperature_fallback = getattr(
+            self.model_cls, "supports_temperature_fallback", False
+        )
         list_result_generator = []
         try:
             for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
@@ -561,6 +580,23 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         request_id=request_id_item,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
+                        data_parallel_rank=data_parallel_rank,
+                    )
+                elif (
+                    self.task_type == "transcribe"
+                    and supports_temperature_fallback
+                    and not request.stream
+                    and sampling_params.temperature == 0
+                ):
+                    generator = generate_with_temperature_fallback(
+                        self.engine_client.generate,
+                        engine_input,
+                        sampling_params,
+                        request_id_item,
+                        vocab_size=self.model_config.get_vocab_size(),
+                        long_form=len(engine_inputs) > 1,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
                     )
                 else:
                     generator = self.engine_client.generate(
@@ -569,6 +605,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         request_id_item,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
+                        data_parallel_rank=data_parallel_rank,
                     )
 
                 list_result_generator.append(generator)
@@ -630,10 +667,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
                     chunk_segment_parts[idx].extend(segments)
                     chunk_text_parts[idx].extend([seg.text for seg in segments])
+                elif request.response_format == "diarized_json":
+                    chunk_text_parts[idx].append(op.outputs[0].text)
                 else:
                     raw_text = op.outputs[0].text
                     chunk_text_parts[idx].append(
-                        self.model_cls.post_process_output(raw_text)
+                        self.model_cls.post_process_output(raw_text, self.model_config)
                     )
             total_segments = [
                 segment
@@ -651,7 +690,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     "seconds": int(math.ceil(duration_s)),
                 }
                 if request.response_format == "diarized_json":
-                    diarized_segments = self.model_cls.parse_diarized_transcript(text)
+                    diarized_segments = self.model_cls.parse_diarized_transcript(
+                        text, self.model_config
+                    )
                     if not diarized_segments:
                         return self.create_error_response(
                             "Model output did not contain a valid diarized transcript"

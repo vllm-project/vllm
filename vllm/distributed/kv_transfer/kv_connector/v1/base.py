@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -85,11 +86,11 @@ CopyBlocksOp = Callable[
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class KVConnectorTransferResults:
     """Asynchronous transfer completions from one worker snapshot.
 
-    Failed receives also appear in ``finished_recving`` so the scheduler can
+    Failed receives also appear in `finished_recving` so the scheduler can
     release the request from its transfer wait state.
     """
 
@@ -186,6 +187,17 @@ class KVConnectorBase_V1(ABC):
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
     @property
+    def supports_transfer_polling(self) -> bool:
+        """Whether the worker may call `get_transfer_results()` and
+        `get_block_ids_with_load_errors()` between steps, as often as every
+        fraction of a millisecond and with no finished request IDs, to report
+        finished transfers sooner, followed by `build_connector_worker_meta()`
+        when they find any. These calls are made on the thread that runs the
+        model, on its stream. Defaults to False.
+        """
+        return False
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
@@ -193,6 +205,24 @@ class KVConnectorBase_V1(ABC):
         full-attention group reaches a deeper boundary. Defaults to False.
         """
         return False
+
+    @classmethod
+    def supports_lookahead_block_hashes(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether the connector supports hash lookahead. If False, EAGLE/MTP
+        acceptance may drop."""
+        return True
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
+        """How the connector's workers reach the device KV cache, as
+        `KVCacheAccess` flags, which decide how the extensible KV cache
+        allocates it, or whether it can be used: e.g. `REGISTERS` if they
+        register it with a UCX or RDMA engine, which requires each segment to
+        be backed by a single physical allocation. Defaults to `IN_PROCESS`.
+        """
+        return KVCacheAccess.IN_PROCESS
 
     @property
     def requires_kv_delivery(self) -> bool:
@@ -206,10 +236,47 @@ class KVConnectorBase_V1(ABC):
         """
         return self._kv_transfer_config.is_kv_producer
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        """Whether this connector may load KV into blocks without ordering the
+        writes after GPU work already enqueued on the compute stream.
+
+        If True, blocks must not be reused until the steps that write them have
+        completed, including the drafter. Defaults to the consumer role.
+        """
+        return self._kv_transfer_config.is_kv_consumer
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Whether the connector can follow the KV cache remap of sleep mode."""
         return True
+
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether every KV block it loads is a whole block that vLLM's own
+        cache writer produced for an identical KV cache layout.
+
+        Attention backends may then keep fast paths that assume no foreign
+        bytes (e.g. NaNs in unwritten slots) ever reach the KV cache.
+        """
+        return False
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether models that support SWA bounded replay should enable it.
+
+        Such a model keeps its sliding-window state out of prefix caching and
+        rebuilds it after a hit by recomputing the hit's last window, so the
+        connector only needs to store the compressed, prefix-cacheable KV.
+        """
+        return False
+
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: "VllmConfig") -> bool:
+        """Whether a process checkpoint of the engine can be restored."""
+        return False
 
     def __init__(
         self,
@@ -234,6 +301,16 @@ class KVConnectorBase_V1(ABC):
     @property
     def role(self) -> KVConnectorRole:
         return self._role
+
+    def checkpoint_prepare(self) -> None:
+        """Release transports and peer state before a process checkpoint. The
+        KV cache is already released."""
+        return
+
+    def checkpoint_restore(self) -> None:
+        """Bring back what `checkpoint_prepare` released, under the new
+        `kv_transfer_config.engine_id`."""
+        return
 
     # ==============================
     # Worker-side methods
@@ -299,6 +376,18 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def on_kv_cache_ready(self) -> None:
+        """Finish deferred registration after final KV sizing.
+
+        Called on each worker before requests, after preceding device work.
+        Normally follows warmup and capture. With VLLM_ELASTIC_EP_SCALE_UP_LAUNCH,
+        it precedes deferred warmup/capture in warm_and_capture().
+        Must return in bounded time: an unbounded wait blocks engine startup.
+        No hook timeout or cancellation is provided. Exceptions fail startup;
+        background tasks are not awaited. Not called on sleep/wake.
+        """
+        return
+
     def unregister_kv_caches(self) -> None:
         """Drop KV cache registrations before sleep. Transfers are already
         drained. Idempotent."""
@@ -325,7 +414,10 @@ class KVConnectorBase_V1(ABC):
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
         """Handle preempted requests or evicted blocks BEFORE they are overwritten.
-        Needed for connectors which use async saves (e.g., OffloadingConnector)
+
+        The model runner calls this before updating request state, including
+        steps with no scheduled tokens. Connectors with asynchronous saves must
+        ensure their reads complete before page reuse.
         """
         return
 
@@ -404,11 +496,14 @@ class KVConnectorBase_V1(ABC):
         to track which workers are done.
 
         Returns:
-            ids of requests that have finished asynchronous transfer
-            (requests that previously returned True from request_finished()),
-            tuple of (sending/saving ids, recving/loading ids).
-            The finished saves/sends req ids must belong to a set provided in a
-            call to this method (this call or a prior one).
+            ids of requests that have finished asynchronous transfer,
+            tuple of (sending/saving ids, recving/loading ids). Report each
+            completed send only once per worker. Normally these requests
+            previously returned True from request_finished() and their ids were
+            provided in this call or a prior one. A connector reporting sends
+            earlier must defer their release in update_connector_output() until
+            request_finished() and discard completions for requests whose blocks
+            have already been freed.
 
         """
         return None, None
@@ -503,9 +598,9 @@ class KVConnectorBase_V1(ABC):
         return
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        """KV cache groups restored by this connector's load for ``request``.
+        """KV cache groups restored by this connector's load for `request`.
 
-        Called after ``get_num_new_matched_tokens`` returned a positive count.
+        Called after `get_num_new_matched_tokens` returned a positive count.
         Defaults to the prefix-cacheable groups, all a hash-addressed store
         holds; a connector transferring the request's own blocks restores
         every transfer group.
@@ -552,14 +647,14 @@ class KVConnectorBase_V1(ABC):
         request: "Request",
         num_external_tokens: int,
     ) -> dict[CacheHitSource, int]:
-        """Split ``num_external_tokens`` by the cache tier that supplied them.
+        """Split `num_external_tokens` by the cache tier that supplied them.
 
-        Called after :meth:`update_state_after_alloc`, so the load plan is
-        known. Counts must sum to ``num_external_tokens``; a mismatch is
-        reported as ``external_unspecified``. Only non-zero counts are
+        Called after `update_state_after_alloc`, so the load plan is
+        known. Counts must sum to `num_external_tokens`; a mismatch is
+        reported as `external_unspecified`. Only non-zero counts are
         included.
 
-        Default: all tokens under ``_cache_hit_source``.
+        Default: all tokens under `_cache_hit_source`.
         """
         if num_external_tokens == 0:
             return {}
@@ -577,9 +672,9 @@ class KVConnectorBase_V1(ABC):
         asynchronously loaded into, and second when any additional blocks
         are allocated, after the load/transfer is complete.
 
-        Decide whether to load based on ``num_external_tokens``, not on
-        whether ``blocks`` is empty: ``blocks`` may be non-empty even when
-        ``num_external_tokens == 0`` (e.g. a non-chosen sub-connector of
+        Decide whether to load based on `num_external_tokens`, not on
+        whether `blocks` is empty: `blocks` may be non-empty even when
+        `num_external_tokens == 0` (e.g. a non-chosen sub-connector of
         MultiConnector still receives the request's real blocks).
 
         Args:
@@ -601,7 +696,9 @@ class KVConnectorBase_V1(ABC):
         FIXME: one exception:
         synchronous READ connectors may remove attention blocks they fully
         overwrite this step from new_block_ids_to_zero. They must complete
-        those loads before the blocks are used and fail the step if a load fails.
+        those loads before the blocks are used. If a load fails, they must fail
+        the step, or add the removed blocks to new_block_ids_to_zero in the next
+        step, before the scheduler recomputes into them or reuses them.
         Calling this function will reset the state of the connector.
 
         Args:
@@ -617,6 +714,18 @@ class KVConnectorBase_V1(ABC):
         bookkeeping. The default implementation is a no-op.
         """
         return
+
+    def may_load_async(self, request: "Request") -> bool:
+        """Whether `get_num_new_matched_tokens` may return
+        `load_kv_async=True` for this request. With --max-num-inflight-kv-loads,
+        such requests can start loading while the running batch is full.
+
+        Called whenever the request enters the waiting queues, so must be cheap.
+        A false positive holds back other async loads until a slot is free.
+        Defaults to the P/D `do_remote_prefill` flag.
+        """
+        params = request.kv_transfer_params
+        return bool(params and params.get("do_remote_prefill"))
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.
@@ -636,7 +745,7 @@ class KVConnectorBase_V1(ABC):
         """Called exactly once when a request has finished, before its blocks are
         freed.
 
-        The connector may assumes responsibility for freeing the blocks
+        The connector may assume responsibility for freeing the blocks
         asynchronously by returning True.
 
         Returns:
@@ -658,7 +767,7 @@ class KVConnectorBase_V1(ABC):
         """Register finish-time partial-tail sources before block cleanup.
 
         Returns True when the connector accepts responsibility for the sources
-        and the request's blocks must remain alive until ``get_finished()``.
+        and the request's blocks must remain alive until `get_finished()`.
         """
         return False
 
