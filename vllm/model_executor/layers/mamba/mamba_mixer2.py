@@ -3,7 +3,7 @@
 
 
 import itertools
-from collections.abc import Hashable, Iterable, Iterator, Sequence
+from collections.abc import Hashable, Sequence
 
 import torch
 from torch import nn
@@ -301,55 +301,29 @@ def mamba2_in_proj_groups(
 
 
 def mamba2_in_proj_stacked_mapping(
-    groups: Sequence[Sequence[str]], mixer_name: str
+    model: nn.Module, quant_config: QuantizationConfig | None
 ) -> dict[str, tuple[str, int]]:
-    """`WeightsMapper.orig_to_new_stacked` entries that load per-slice tensors into
-    their group, e.g. `.mixer.C_proj.` -> (`.mixer.B_C_dt_proj.`, 1)."""
-    return {
-        f".{mixer_name}.{name}_proj.": (
-            f".{mixer_name}.{mamba2_in_proj_group_name(group)}.",
-            index,
-        )
-        for group in groups
-        if len(group) > 1
-        for index, name in enumerate(group)
-    }
-
-
-def mamba2_per_slice_in_proj_error(
-    quant_config: QuantizationConfig | None, n_groups: int, tp_size: int
-) -> str | None:
-    """Why per-slice in_proj tensors (e.g. `.mixer.x_proj.`) cannot be loaded into
-    the in_proj groups, or None if they can."""
-    if n_groups % tp_size != 0:
-        # in_proj replicates groups across ranks and loads only the fused tensor.
-        return (
-            "needs the tensor parallel size to divide n_groups, got "
-            f"n_groups={n_groups} and tp_size={tp_size}"
-        )
+    """`WeightsMapper.orig_to_new_stacked` entries that load per-slice in_proj
+    tensors into each mixer's groups, e.g. `.layers.1.mixer.C_proj.` ->
+    (`.layers.1.mixer.B_C_dt_proj.`, 1). Empty for a quant config without
+    per-layer formats, which would load an unquantized slice (e.g. an excluded
+    z_proj) into a quantized in_proj."""
     if (
         quant_config is not None
         and type(quant_config).get_linear_format is QuantizationConfig.get_linear_format
     ):
-        # All slices get one format, so an unquantized slice (e.g. an excluded
-        # z_proj) would load into a quantized in_proj.
-        return f"is not supported with {quant_config.get_name()} quantization"
-    return None
-
-
-def mamba2_reject_per_slice_in_proj(
-    weights: Iterable[tuple[str, torch.Tensor]], reason: str
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Passes `weights` through, raising on a per-slice in_proj tensor (e.g.
-    `.mixer.x_proj.`), with `reason` from `mamba2_per_slice_in_proj_error`."""
-    patterns = [f".mixer.{s}_proj." for s in MAMBA2_IN_PROJ_SLICES]
-    for name, weight in weights:
-        if any(pattern in name for pattern in patterns):
-            raise ValueError(
-                f"{name!r} stores the Mamba2 in_proj as one tensor per slice, which "
-                f"{reason}. Use a checkpoint with a fused in_proj."
-            )
-        yield name, weight
+        return {}
+    return {
+        f".{name}.{slice_name}_proj.": (
+            f".{name}.{mamba2_in_proj_group_name(group)}.",
+            index,
+        )
+        for name, mixer in model.named_modules()
+        if isinstance(mixer, MambaMixer2)
+        for group in mixer.in_proj_groups
+        if len(group) > 1
+        for index, slice_name in enumerate(group)
+    }
 
 
 # Adapted from transformers.models.mamba.modeling_mamba.MambaMixer
@@ -717,7 +691,15 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # Check if running on Blackwell (SM100+) for kernel tuning
         self.is_blackwell = current_platform.is_device_capability_family(100)
 
-    def _make_group(self, group, input_size, output_sizes, bias, quant_config, prefix):
+    def _make_group(
+        self,
+        group: tuple[str, ...],
+        input_size: int,
+        output_sizes: list[int],
+        bias: bool,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
         name = mamba2_in_proj_group_name(group)
         if len(group) == 1:
             layer = ColumnParallelLinear(

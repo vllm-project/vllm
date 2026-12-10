@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Mamba2 in_proj stored as one tensor per slice (z, x, B, C, dt), with one
+GEMM per weight format.
+
+Run `pytest tests/quantization/test_modelopt_mamba2_in_proj.py`.
+"""
+
+import gc
+import itertools
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+from tests.kernels.quantization.nvfp4_utils import break_fp4_bytes
+from tests.models.utils import check_logprobs_close
+from vllm.model_executor.layers import linear
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.mamba import mamba_mixer2
+from vllm.model_executor.layers.mamba.mamba_mixer2 import (
+    MAMBA2_IN_PROJ_SLICES,
+    MambaMixer2,
+    mamba2_in_proj_group_name,
+    mamba2_in_proj_stacked_mapping,
+)
+from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.platforms import current_platform
+
+HIDDEN, HEADS, HEAD_DIM, GROUPS, STATE = 64, 4, 16, 2, 8
+SIZES = dict(zip(MAMBA2_IN_PROJ_SLICES, (64, 64, 16, 16, 4)))
+# Slices grouped by format, in the order mamba2_in_proj_groups returns them.
+THREE_FORMATS = [("z",), ("x",), ("B", "C", "dt")]
+NON_ADJACENT = [("z", "C"), ("x",), ("B", "dt")]
+LAYER_IDS = itertools.count()  # each mixer registers a unique layer name
+
+cuda_only = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+
+
+class FormatConfig(QuantizationConfig):
+    """Unquantized linears. Gives each slice of a group the same format and each
+    group its own, and records each prefix the mixer asks a method for."""
+
+    def __init__(self, groups=None):
+        super().__init__()
+        self.formats = {s: i for i, group in enumerate(groups or []) for s in group}
+        self.prefixes = []
+
+    def get_name(self):
+        return "format"
+
+    def get_supported_act_dtypes(self):
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_min_capability(cls):
+        return 0
+
+    @staticmethod
+    def get_config_filenames():
+        return []
+
+    @classmethod
+    def from_config(cls, config):
+        return cls()
+
+    def get_quant_method(self, layer, prefix):
+        self.prefixes.append(prefix)
+        return UnquantizedLinearMethod()
+
+    def get_linear_format(self, prefix):
+        return self.formats.get(prefix.rsplit(".", 1)[-1].removesuffix("_proj"))
+
+
+def project(mixer, x):
+    """The mixer's in_proj output in row order (z, x, B, C, dt)."""
+    gate, ssm_in = mixer._project_in(x)
+    rest = mixer.tped_conv_size + mixer.tped_dt_size
+    return torch.cat([gate, ssm_in[..., -rest:]], dim=-1)
+
+
+def make_mixer(quant_config=None):
+    return MambaMixer2(
+        hidden_size=HIDDEN,
+        ssm_state_size=STATE,
+        conv_kernel_size=4,
+        intermediate_size=HEADS * HEAD_DIM,
+        use_conv_bias=True,
+        use_bias=False,
+        n_groups=GROUPS,
+        num_heads=HEADS,
+        head_dim=HEAD_DIM,
+        quant_config=quant_config,
+        prefix=f"model.layers.{next(LAYER_IDS)}.mixer",
+    )
+
+
+@pytest.fixture
+def bf16_cuda(default_vllm_config, dist_init):
+    dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    with torch.device("cuda"):
+        yield
+    torch.set_default_dtype(dtype)
+
+
+@cuda_only
+@pytest.mark.parametrize("groups", [THREE_FORMATS, NON_ADJACENT], ids=str)
+def test_each_format_runs_as_one_group(bf16_cuda, groups):
+    config = FormatConfig(groups)
+    mixer = make_mixer(config)
+    assert mixer.in_proj_groups == groups
+    names = [mamba2_in_proj_group_name(group) for group in groups]
+    assert config.prefixes == [
+        *(f"{mixer.prefix}.{name}" for name in names),
+        f"{mixer.prefix}.out_proj",
+    ]
+
+
+@cuda_only
+def test_one_format_keeps_the_fused_in_proj(bf16_cuda):
+    config = FormatConfig()
+    mixer = make_mixer(config)
+    assert mixer.in_proj_groups == [MAMBA2_IN_PROJ_SLICES]
+    assert config.prefixes[0] == f"{mixer.prefix}.in_proj"
+    assert config.packed_modules_mapping == {}
+
+
+@cuda_only
+def test_group_mapping_leaves_the_model_class_mapping_alone(bf16_cuda):
+    # configure_quant_config hands the quant config the model class's own
+    # packed_modules_mapping, so the mixer must not write into that dict.
+    class_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    config = FormatConfig(THREE_FORMATS)
+    config.packed_modules_mapping = class_mapping
+    make_mixer(config)
+    assert class_mapping == {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    assert config.packed_modules_mapping == {
+        **class_mapping,
+        "B_C_dt_proj": ["B_proj", "C_proj", "dt_proj"],
+    }
+
+
+@cuda_only
+@pytest.mark.parametrize("tp_rank", [None, 1], ids=["tp1", "tp2-rank1"])
+@pytest.mark.parametrize("groups", [THREE_FORMATS, NON_ADJACENT], ids=str)
+def test_per_slice_tensors_load_into_groups(bf16_cuda, monkeypatch, groups, tp_rank):
+    """Per-slice tensors give the fused in_proj output; at TP=2, each rank gets
+    its rows of every slice."""
+    fused = make_mixer()
+    for parameter in fused.parameters():
+        parameter.data.normal_(std=0.1)
+    x = torch.randn(3, HIDDEN)
+    expected = project(fused, x)
+    if tp_rank is not None:
+        for module in (linear, mamba_mixer2):
+            monkeypatch.setattr(
+                module, "get_tensor_model_parallel_world_size", lambda: 2
+            )
+            monkeypatch.setattr(
+                module, "get_tensor_model_parallel_rank", lambda: tp_rank
+            )
+        parts = expected.split(list(SIZES.values()), dim=-1)
+        expected = torch.cat([part.chunk(2, dim=-1)[tp_rank] for part in parts], -1)
+    config = FormatConfig(groups)
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layer = nn.Module()
+    model.model.layer.mixer = make_mixer(config)
+    stacked = mamba2_in_proj_stacked_mapping(model.model, config)
+    rows = fused.in_proj.weight.split(list(SIZES.values()))
+    AutoWeightsLoader(model).load_weights(
+        [
+            (f"model.layer.mixer.{name}_proj.weight", weight.clone())
+            for name, weight in zip(MAMBA2_IN_PROJ_SLICES, rows)
+        ],
+        mapper=WeightsMapper(orig_to_new_stacked=stacked),
+    )
+    torch.testing.assert_close(project(model.model.layer.mixer, x), expected)
+
+
+def test_per_slice_mapping_needs_per_layer_formats():
+    # Without per-layer formats an excluded z_proj would load into a quantized
+    # in_proj, so per-slice tensors stay unmapped and fail to load.
+    class OneFormat(FormatConfig):
+        get_linear_format = QuantizationConfig.get_linear_format
+
+    assert mamba2_in_proj_stacked_mapping(nn.Module(), OneFormat()) == {}
+
+
+# End to end: a tiny Nemotron-H whose Mamba2 in_proj has z in BF16, x in FP8 and
+# B, C and dt in NVFP4, against the same model with the dequantized fused in_proj.
+# The FP8 and NVFP4 weights lie on their grids, so only FP8 activations differ.
+E2E_HEADS, E2E_HEAD_DIM, E2E_STATE = 64, 16, 64
+E2E_SIZES = [E2E_HEADS * E2E_HEAD_DIM] * 2 + [E2E_STATE, E2E_STATE, E2E_HEADS]
+FP8_SCALE, NVFP4_SCALE = 2.0**-7, 2.0**-8
+
+
+def _tiny_nemotron_h(path: Path) -> None:
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "NemotronHForCausalLM"):
+        pytest.skip("transformers has no NemotronH")
+    config = transformers.NemotronHConfig(
+        vocab_size=1024,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=4,
+        hybrid_override_pattern="M*M-",
+        mamba_num_heads=E2E_HEADS,
+        mamba_head_dim=E2E_HEAD_DIM,
+        ssm_state_size=E2E_STATE,
+        n_groups=1,
+        conv_kernel=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        mlp_hidden_act="relu2",
+        max_position_embeddings=512,
+    )
+    torch.manual_seed(0)
+    model = transformers.NemotronHForCausalLM(config).to(torch.bfloat16)
+    model.save_pretrained(path, safe_serialization=True)
+
+
+def _three_format_checkpoints(src: Path, split: Path, fused: Path) -> None:
+    from safetensors.torch import load_file, save_file
+
+    shutil.copytree(src, split)
+    shutil.copytree(src, fused)
+    tensors = load_file(src / "model.safetensors")
+    generator = torch.Generator().manual_seed(0)
+    split_tensors, fused_tensors, layers = dict(tensors), dict(tensors), {}
+    for key in [k for k in tensors if k.endswith(".mixer.in_proj.weight")]:
+        mixer = key.removesuffix(".in_proj.weight")
+        z, x, *rest = tensors[key].split(E2E_SIZES)
+        hidden = z.shape[1]
+        x_q = torch.randint(-4, 5, x.shape, generator=generator).float()
+        rows = sum(E2E_SIZES[2:])
+        codes = torch.randint(
+            0, 256, (rows, hidden // 2), dtype=torch.uint8, generator=generator
+        )
+        nvfp4 = break_fp4_bytes(codes, torch.float32) * NVFP4_SCALE
+        fused_tensors[key] = torch.cat([z.float(), x_q * FP8_SCALE, nvfp4]).bfloat16()
+        del split_tensors[key]
+        split_tensors[f"{mixer}.z_proj.weight"] = z
+        split_tensors[f"{mixer}.x_proj.weight"] = x_q.to(torch.float8_e4m3fn)
+        split_tensors[f"{mixer}.x_proj.weight_scale"] = torch.tensor(FP8_SCALE)
+        split_tensors[f"{mixer}.x_proj.input_scale"] = torch.tensor(2.0**-5)
+        layers[f"{mixer}.x_proj"] = {"quant_algo": "FP8"}
+        for name, part in zip(("B", "C", "dt"), codes.split(E2E_SIZES[2:])):
+            split_tensors[f"{mixer}.{name}_proj.weight"] = part
+            split_tensors[f"{mixer}.{name}_proj.weight_scale"] = torch.ones(
+                part.shape[0], hidden // 16
+            ).to(torch.float8_e4m3fn)
+            split_tensors[f"{mixer}.{name}_proj.weight_scale_2"] = torch.tensor(
+                NVFP4_SCALE
+            )
+            layers[f"{mixer}.{name}_proj"] = {
+                "quant_algo": "W4A16_NVFP4",
+                "group_size": 16,
+            }
+    for path, tensors in ((split, split_tensors), (fused, fused_tensors)):
+        save_file(tensors, path / "model.safetensors")
+        index = {"weight_map": dict.fromkeys(tensors, "model.safetensors")}
+        (path / "model.safetensors.index.json").write_text(json.dumps(index))
+    config = json.loads((split / "config.json").read_text())
+    config["quantization_config"] = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": layers,
+    }
+    (split / "config.json").write_text(json.dumps(config))
+
+
+def _greedy(model: Path, prompts: list[list[int]], **engine_kwargs):
+    from vllm import LLM, SamplingParams
+    from vllm.distributed import cleanup_dist_env_and_memory
+
+    llm = LLM(
+        str(model),
+        max_model_len=256,
+        max_num_seqs=4,
+        gpu_memory_utilization=0.2,
+        skip_tokenizer_init=True,
+        **engine_kwargs,
+    )
+    try:
+        outputs = llm.generate(
+            [{"prompt_token_ids": prompt} for prompt in prompts],
+            SamplingParams(max_tokens=8, temperature=0.0, logprobs=5),
+        )
+        return [(o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in outputs]
+    finally:
+        del llm
+        gc.collect()
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
+    reason="FP8 needs CUDA SM89+",
+)
+def test_llm_three_slice_formats_match_fused_in_proj(tmp_path):
+    src, split, fused = tmp_path / "src", tmp_path / "split", tmp_path / "fused"
+    _tiny_nemotron_h(src)
+    _three_format_checkpoints(src, split, fused)
+    prompts = [
+        [(7 * i + j) % 1000 + 1 for i in range(n)] for j, n in enumerate((60, 9))
+    ]
+    reference = _greedy(fused, prompts, enforce_eager=True)
+    for enforce_eager in (True, False):  # eager, then compiled with CUDA graphs
+        check_logprobs_close(
+            outputs_0_lst=reference,
+            outputs_1_lst=_greedy(split, prompts, enforce_eager=enforce_eager),
+            name_0="fused bf16",
+            name_1=f"per-slice, enforce_eager={enforce_eager}",
+        )

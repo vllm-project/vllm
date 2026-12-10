@@ -46,29 +46,25 @@ module prefix and decoder layer indices before constructing quantized layers.
 ### Fused layers
 
 vLLM runs some projections that checkpoints store separately as one GEMM, for
-example `q_proj`, `k_proj` and `v_proj` as `qkv_proj`, or `gate_proj` and
-`up_proj` as `gate_up_proj`. The shards of a fused layer must share a format.
-Entries in `exclude_modules` that cover every shard, by exact name, wildcard
-(for example `*.self_attn.[qkv]_proj`) or both, exclude the fused layer.
-Covering only some shards of a quantized fused layer is not supported: exact
-names raise an error, while wildcards leave the layer quantized, so NVFP4 fails
-to load the unquantized shards and FP8 loads them with wrong values. An NVFP4
-fused GEMM applies one global weight scale, the max of the shards'
-`weight_scale_2`, so exporters must share the amax across the shards of a fused
-layer. vLLM logs a warning when they differ (the layer names at debug level).
+example `q_proj`, `k_proj` and `v_proj` as `qkv_proj`. The shards of a fused
+layer must share a format. `exclude_modules` entries, by exact name or wildcard,
+exclude a fused layer when together they cover all of its shards. Covering only
+some shards of a quantized fused layer is not supported: exact names raise an
+error, and wildcards leave the layer quantized. An NVFP4 fused GEMM uses the
+largest `weight_scale_2` of its shards, so exporters should share the amax across
+shards; vLLM logs a warning when they differ.
 
 ### Mamba2 `in_proj` slices
 
-Nemotron-H checkpoints may store the Mamba2 `in_proj` fused, or as one
-tensor per output slice: `mixer.z_proj`, `mixer.x_proj`, `mixer.B_proj`,
-`mixer.C_proj` and `mixer.dt_proj`, whose rows stacked in this order form
-`in_proj`. `out_proj` is unchanged. Each slice may have its own
-`quantized_layers` entry or be excluded. vLLM groups slices with the same format
-and runs each group as one GEMM: NVFP4 `z_proj` and `x_proj` with BF16 `B_proj`,
-`C_proj` and `dt_proj` run as `z_x_proj` and `B_C_dt_proj`. The NVFP4 slices of a
-group must share `weight_scale_2` (one amax across them); vLLM rejects
-checkpoints where they differ. Per-slice checkpoints load unquantized or with
-ModelOpt, and need a tensor parallel size that divides `n_groups`.
+Nemotron-H checkpoints may store the Mamba2 `in_proj` as one tensor, or as the
+five tensors `mixer.z_proj`, `mixer.x_proj`, `mixer.B_proj`, `mixer.C_proj` and
+`mixer.dt_proj`, whose rows stacked in this order form `in_proj`. Each slice may
+have its own `quantized_layers` entry or be excluded, and vLLM runs the slices
+of each format as one GEMM. For example, BF16 `z_proj`, FP8 `x_proj` and NVFP4
+`B_proj`, `C_proj` and `dt_proj` run as `z_proj`, `x_proj` and `B_C_dt_proj`.
+NVFP4 slices that share a GEMM must share `weight_scale_2`; vLLM raises an error
+otherwise. Per-slice checkpoints load unquantized or with ModelOpt, and need a
+tensor parallel size that divides `n_groups`.
 
 !!! note
     For NVFP4 checkpoints, vLLM selects a GEMM kernel automatically at load
