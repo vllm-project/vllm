@@ -1434,7 +1434,7 @@ def run_openvla(questions: list[str], modality: str) -> ModelRequestData:
 def run_ovis(questions: list[str], modality: str) -> ModelRequestData:
     assert modality == "image"
 
-    model_name = "AIDC-AI/Ovis2-1B"
+    model_name = "ATH-MaaS/Ovis2-1B"
 
     engine_args = EngineArgs(
         model=model_name,
@@ -1460,7 +1460,7 @@ def run_ovis(questions: list[str], modality: str) -> ModelRequestData:
 
 # Ovis2_5
 def run_ovis2_5(questions: list[str], modality: str) -> ModelRequestData:
-    model_name = "AIDC-AI/Ovis2.5-2B"
+    model_name = "ATH-MaaS/Ovis2.5-2B"
 
     mm_limit = {"image": 1, "video": 1} if modality == "image+video" else {modality: 1}
     engine_args = EngineArgs(
@@ -2202,15 +2202,18 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "qwen3_5",
     "qwen3_5_moe",
     "internvl_chat",
+    "nemotron_vl",
     "stepvl",
     "glm4_1v",
     "deepseek_ocr",
     "deepseek_ocr2",
     "deepseek_vl_v2",
+    "dots_ocr",
     "ernie45_vl",
     "minicpmv2_5_vl",
     "minicpmv2_6_vl",
     "minicpmv4_vl",
+    "phi4_siglip",
 ]
 
 

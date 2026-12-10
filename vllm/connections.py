@@ -42,7 +42,7 @@ class HTTPResponseSizeExceededError(VLLMValidationError):
         super().__init__(
             "Maximum file size exceeded: HTTP response exceeded maximum size "
             f"of {max_bytes} bytes (received at least {received_bytes} bytes)",
-            parameter="audio_filesize_mb",
+            parameter="max_filesize_mb",
             value=received_bytes / MiB_bytes,
         )
 
@@ -433,6 +433,7 @@ def _async_retry(
     @functools.wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> _T:
         base_timeout: float | None = kwargs.get("timeout")
+        deadline: float | None = kwargs.get("deadline")
         max_retries = max(envs.VLLM_MEDIA_FETCH_MAX_RETRIES, 1)
 
         for attempt in range(max_retries):
@@ -441,10 +442,17 @@ def _async_retry(
                 if base_timeout is not None
                 else None
             )
+            if deadline is not None:
+                remaining = _remaining_media_timeout(deadline)
+                attempt_timeout = min(attempt_timeout or remaining, remaining)
             kwargs["timeout"] = attempt_timeout
             try:
                 return await fn(*args, **kwargs)
             except Exception as e:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise MediaFetchDeadlineExceededError(
+                        "Media fetch exceeded its time limit"
+                    ) from e
                 if not _is_retryable(e) or attempt + 1 >= max_retries:
                     raise
                 backoff = _RETRY_BACKOFF_FACTOR**attempt
@@ -458,6 +466,8 @@ def _async_retry(
                     backoff,
                     base_timeout,
                 )
+                if deadline is not None:
+                    backoff = max(0.0, min(backoff, deadline - time.monotonic()))
                 await asyncio.sleep(backoff)
 
         raise AssertionError("unreachable")
@@ -585,6 +595,7 @@ class HTTPConnection:
         allow_redirects: bool = True,
         max_bytes: int | None = None,
         request_budget: MediaRequestDownloadBudget | None = None,
+        deadline: float | None = None,
     ) -> bytes:
         async with await self.get_async_response(
             url,
