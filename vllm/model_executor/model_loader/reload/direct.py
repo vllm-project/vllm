@@ -48,7 +48,6 @@ __all__ = [
     "finish_direct_reload",
     "loadable_tensors",
     "mark_loaded",
-    "missing_params",
     "record_checkpoint_layout",
     "reloads_directly",
     "track_loaded_params",
@@ -184,14 +183,13 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
         names.add(name)
 
 
-def missing_params(
+def check_loads_complete(
     model: torch.nn.Module, loaded: Iterable[str], preserved: Iterable[str]
-) -> list[str]:
-    """Parameters cold start loaded that `loaded` does not cover, except
+) -> None:
+    """Raise unless `loaded` covers every parameter cold start loaded, except
     tensors owned by another model and those matching a `preserved` pattern.
     `load_weights` reports parameter names, whatever checkpoint names fed
     them (fused or per-expert); a tied parameter counts under either name."""
-    required = model.__dict__.get("_required_params") or ()
     params = dict(model.named_parameters(remove_duplicate=False))
     covered = {params.get(n, n) for n in loaded}
     # A drafter can adopt the target's embeddings and head after cold start.
@@ -203,20 +201,12 @@ def missing_params(
         and ckpt[0] is not model._ckpt_owner
     )
     preserved = tuple(preserved)
-    return sorted(
+    missing = sorted(
         n
-        for n in required
+        for n in model._required_params
         if params.get(n, n) not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
-
-
-def check_loads_complete(
-    model: torch.nn.Module, loaded: Iterable[str], preserved: Iterable[str]
-) -> None:
-    """Raise unless `loaded` covers every parameter cold start loaded (see
-    `missing_params`)."""
-    missing = missing_params(model, loaded, preserved)
     if missing:
         raise RuntimeError(
             f"direct reload: the update did not load {len(missing)} parameters "

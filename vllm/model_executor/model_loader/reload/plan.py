@@ -37,7 +37,6 @@ from .direct import (
     check_loads_complete,
     direct_reload_active,
     mark_loaded,
-    missing_params,
     reloads_directly,
 )
 from .geometry import (
@@ -247,25 +246,21 @@ def _check_coverage(
 ) -> frozenset[str] | None:
     """Raise unless the declared names load every parameter cold start
     loaded, as `finish_reload` would; return the parameters they load."""
-    if reported is None or not model.__dict__.get("_required_params"):
+    required = model.__dict__.get("_required_params")
+    if reported is None or not required:  # not reported, or a dummy start
         return None if reported is None else frozenset(reported)
-    preserved = model.__dict__.get("_preserved_params", ())
     if traced.lost:
-        # A stop lost what its call loaded: count the gap loaded once every
-        # declared name arrives instead of refusing.
-        missing = missing_params(model, reported, preserved)
-        if missing:
+        # A stop lost what load_weights reported for the names before it.
+        if required - reported:
             logger.warning(
                 "load plan: a bake stop hid what load_weights loaded for %d "
-                "names (e.g. %s); cannot check that they cover %d parameters "
-                "cold start loaded (e.g. %s)",
+                "names (e.g. %s); updates count as loading all cold start loaded",
                 len(traced.lost),
                 traced.lost[:3],
-                len(missing),
-                missing[:3],
             )
-            reported = reported | set(missing)
-    elif not traced.stopped:  # a stopped name's fallback reports at finish
+        return frozenset(reported | required)
+    if not traced.stopped:  # a stopped name's fallback reports at finish
+        preserved = model.__dict__.get("_preserved_params", ())
         check_loads_complete(model, reported, preserved)
     return frozenset(reported)
 
