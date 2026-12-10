@@ -10,8 +10,8 @@ the DeepseekV4 indexer in model_tracking:
     q_fp8, q_scale = per_token_group_quant_fp8(q_rot, head_dim, use_ue8m0=True)
     weights_out = weights * q_scale * softmax_scale * head_scale
 
-Expects bit-exact equality on both q_fp8 and weights_out. On ROCm, q_fp8 may
-differ by one fp8 step.
+Expects bit-exact equality on both q_fp8 and weights_out. On ROCm, a q_fp8 byte
+may differ if a one-ulp change in the RoPE output explains it.
 """
 
 import contextlib
@@ -21,7 +21,7 @@ from unittest import mock
 import pytest
 import torch
 
-from tests.kernels.utils import fp8_ulp_distance
+from tests.kernels.utils import assert_fp8_explained_by_one_bf16_ulp
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -89,16 +89,9 @@ def quantize_to_mxfp4(
     return packed, scales
 
 
-def _reference(
-    positions: torch.Tensor,
-    q: torch.Tensor,
-    cos_sin_cache: torch.Tensor,
-    weights: torch.Tensor,
-    softmax_scale: float,
-    head_scale: float,
-    n_head: int,
-    use_fp4: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _rope_reference(
+    positions: torch.Tensor, q: torch.Tensor, cos_sin_cache: torch.Tensor
+) -> torch.Tensor:
     q_rot = q.clone()
     ops.rotary_embedding(
         positions,
@@ -110,6 +103,20 @@ def _reference(
         HEAD_DIM - ROPE_DIM,  # rope_dim_offset → rotate the tail
         False,
     )
+    return q_rot
+
+
+def _reference(
+    positions: torch.Tensor,
+    q: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+    head_scale: float,
+    n_head: int,
+    use_fp4: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q_rot = _rope_reference(positions, q, cos_sin_cache)
 
     if use_fp4:
         q_packed, ue8m0 = quantize_to_mxfp4(q_rot.view(-1, n_head, HEAD_DIM))
@@ -218,11 +225,24 @@ def test_fused_indexer_q_rope_quant_matches_unfused(
         )
 
     assert isinstance(q_quant_fused, torch.Tensor)
+    assert weights_fused.dtype == torch.float32, (
+        f"The weights dtype is {weights_fused.dtype}, but torch.float32 was expected."
+    )
+    assert torch.equal(weights_ref, weights_fused), (
+        f"weights mismatch: max abs diff "
+        f"{(weights_ref - weights_fused).abs().max().item()}"
+    )
+
     if current_platform.is_rocm():
-        # On ROCm the compiler may fuse the RoPE multiplies into FMAs differently in
-        # the two paths, which can move a value to the neighboring fp8 step.
-        max_ulp = int(fp8_ulp_distance(q_quant_fused, q_quant_ref).max().item())
-        assert max_ulp <= 1, f"q_quant_fused is {max_ulp} fp8 steps off"
+        # Equal weights mean equal scales, so a differing byte must come from a
+        # one-ulp difference in the RoPE output.
+        q_rot = _rope_reference(positions, q, cos_sin_cache).view(-1, HEAD_DIM)
+        _, q_scale = per_token_group_quant_fp8(
+            q_rot.contiguous(), HEAD_DIM, use_ue8m0=True
+        )
+        assert_fp8_explained_by_one_bf16_ulp(
+            q_quant_fused.view(-1, HEAD_DIM), q_rot, q_scale.view(-1, 1)
+        )
     else:
         # fp8 tensors aren't directly comparable via torch.equal — reinterpret as int8.
         ref_bits = q_quant_ref.view(torch.int8)
@@ -231,12 +251,6 @@ def test_fused_indexer_q_rope_quant_matches_unfused(
             f"q_quant_fused mismatch: "
             f"{(ref_bits != fused_bits).sum().item()} / {ref_bits.numel()} bytes differ"
         )
-
-    assert weights_fused.dtype == torch.float32
-    assert torch.equal(weights_ref, weights_fused), (
-        f"weights mismatch: max abs diff "
-        f"{(weights_ref - weights_fused).abs().max().item()}"
-    )
 
 
 @pytest.mark.skipif(not has_cutedsl(), reason="cutedsl (cutlass) not installed")

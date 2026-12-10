@@ -5,6 +5,7 @@ import torch
 
 import vllm.kernels  # noqa: F401
 from tests.ir.ir_test_utils import assert_close, clone_args, supported_providers
+from tests.kernels.utils import assert_rope_close
 from vllm import ir
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
@@ -38,11 +39,12 @@ def _inputs(n_tokens, head_size, dtype, is_neox, rotary_dim=None):
     )
 
 
-def _assert_inplace_matches_out_of_place(actual, expected):
-    # On ROCm the compiler may fuse the RoPE multiplies into FMAs differently in the
-    # in-place and out-of-place kernels, so compare them with the op's tolerance.
+def _assert_inplace_matches_out_of_place(actual, expected, x, args, product_eps):
+    # On ROCm the two kernels may round differently, so check each against the
+    # exact rotation.
     if current_platform.is_rocm():
-        assert_close(ir.ops.rotary_embedding, actual, expected)
+        for out in (actual, expected):
+            assert_rope_close(out, x, args[0], args[4], args[3], args[5], product_eps)
     else:
         torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
@@ -136,11 +138,16 @@ class TestRotaryEmbedding:
         assert_close(ir.ops.rotary_embedding, out_k, ref_k)
 
         with ir.ops.rotary_embedding.set_priority([provider, "native"]):
-            assert ir.ops.rotary_embedding.dispatch(*args).provider == provider
+            chosen = ir.ops.rotary_embedding.dispatch(*args).provider
+            assert chosen == provider, (
+                f"Dispatch chose the {chosen} provider, but {provider} was expected."
+            )
             disp_q, disp_k = ir.ops.rotary_embedding(*clone_args(args))
         direct_q, direct_k = impl.impl_fn(*clone_args(args))
-        _assert_inplace_matches_out_of_place(disp_q, direct_q)
-        _assert_inplace_matches_out_of_place(disp_k, direct_k)
+        # AITER rounds the products to the dtype, so it gets a looser bound.
+        eps = torch.finfo(dtype if provider == "aiter" else torch.float32).eps
+        _assert_inplace_matches_out_of_place(disp_q, direct_q, args[1], args, eps)
+        _assert_inplace_matches_out_of_place(disp_k, direct_k, args[2], args, eps)
 
     @pytest.mark.parametrize("rotary_ratio", [1.0, 0.5])
     @pytest.mark.parametrize("provider", supported_providers(ir.ops.rotary_embedding))
@@ -192,9 +199,8 @@ class TestRotaryEmbedding:
         if not impl.supported:
             pytest.skip(f"{provider} impl not supported on this platform")
 
-        positions, query, key, hs, cos_sin_cache, neox = _inputs(
-            n_tokens, head_size, dtype, is_neox
-        )
+        args = _inputs(n_tokens, head_size, dtype, is_neox)
+        positions, query, key, hs, cos_sin_cache, neox = args
         q_default, k_default = query.clone(), key.clone()
         q_ptr, k_ptr = q_default.data_ptr(), k_default.data_ptr()
 
@@ -215,8 +221,9 @@ class TestRotaryEmbedding:
             )
         assert ip_q.data_ptr() == q_inplace.data_ptr()
         assert ip_k.data_ptr() == k_inplace.data_ptr()
-        _assert_inplace_matches_out_of_place(ip_q, out_q)
-        _assert_inplace_matches_out_of_place(ip_k, out_k)
+        eps = torch.finfo(torch.float32).eps
+        _assert_inplace_matches_out_of_place(ip_q, out_q, query, args, eps)
+        _assert_inplace_matches_out_of_place(ip_k, out_k, key, args, eps)
 
     @pytest.mark.parametrize("provider", supported_providers(ir.ops.rotary_embedding))
     def test_torch_opcheck(self, dtype, n_tokens, head_size, is_neox, provider):
