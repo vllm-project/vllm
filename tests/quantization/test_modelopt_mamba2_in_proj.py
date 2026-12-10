@@ -19,7 +19,7 @@ from torch import nn
 from tests.kernels.quantization.nvfp4_utils import break_fp4_bytes
 from tests.models.utils import check_logprobs_close
 from vllm.model_executor.layers import linear
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.mamba import mamba_mixer2
 from vllm.model_executor.layers.mamba.mamba_mixer2 import (
     MAMBA2_IN_PROJ_SLICES,
@@ -245,6 +245,47 @@ def test_per_slice_tensors_load_into_groups(bf16_cuda, monkeypatch, groups, tp_r
         mapper=WeightsMapper(orig_to_new_stacked=stacked),
     )
     torch.testing.assert_close(project(model.model.layer.mixer, x), expected)
+
+
+@cuda_only
+def test_fp8_slices_with_own_scales_load_into_one_group(bf16_cuda):
+    """Per-slice FP8 tensors with their own weight scales load into the slices of
+    one group, which requantizes them to its max scale. With small integers and
+    power-of-two scales, x, B, C and dt run as one exact FP8 GEMM."""
+    torch.manual_seed(0)
+    w_scale, in_scale = 2.0**-4, 2.0**-3
+    scales = dict(zip(MAMBA2_IN_PROJ_SLICES[1:], (2.0**-5, 2.0**-4, 2.0**-7, 2.0**-6)))
+    rows = {
+        name: torch.randint(-2, 3, (size, HIDDEN)).float()
+        for name, size in SIZES.items()
+    }
+    config = ModelOptFp8Config("FP8", True, None, ["*.z_proj"])
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layer = nn.Module()
+    mixer = model.model.layer.mixer = make_mixer(config)
+    assert mixer.in_proj_groups == Z_ALONE
+    weights = [("model.layer.mixer.z_proj.weight", (rows["z"] * w_scale).bfloat16())]
+    for name, scale in scales.items():
+        prefix = f"model.layer.mixer.{name}_proj"
+        weights += [
+            (f"{prefix}.weight", rows[name].to(torch.float8_e4m3fn)),
+            (f"{prefix}.weight_scale", torch.tensor(scale, dtype=torch.float)),
+            (f"{prefix}.input_scale", torch.tensor(in_scale, dtype=torch.float)),
+        ]
+    stacked = mamba2_in_proj_stacked_mapping(model.model, config)
+    mapper = WeightsMapper(orig_to_new_stacked=stacked)
+    AutoWeightsLoader(model).load_weights(weights, mapper=mapper)
+    assert mixer.x_B_C_dt_proj.weight_scale.tolist() == list(scales.values())
+    for module in mixer.modules():
+        if isinstance(module, LinearBase):
+            module.quant_method.process_weights_after_loading(module)
+    x = (torch.randint(-2, 3, (3, HIDDEN)).float() * in_scale).bfloat16()
+    dequantized = torch.cat(
+        [rows[name] * scales.get(name, w_scale) for name in MAMBA2_IN_PROJ_SLICES]
+    )
+    expected = (x.float() @ dequantized.T).bfloat16()
+    torch.testing.assert_close(project(mixer, x), expected, rtol=0, atol=0)
 
 
 @cuda_only
