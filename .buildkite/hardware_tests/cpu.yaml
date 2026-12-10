@@ -44,7 +44,9 @@ steps:
   - vllm/v1/sample/ops/topk_topp_sampler.py
   - tests/v1/sample/test_topk_topp_sampler.py
   - vllm/model_executor/warmup/kernel_warmup.py
+  - vllm/platforms/cpu.py
   - vllm/v1/worker/cpu_worker.py
+  - vllm/v1/worker/gpu/sample/logprob.py
   - vllm/v1/worker/gpu/warmup.py
   - tests/v1/worker/test_cpu_sampling_warmup.py
   commands:
