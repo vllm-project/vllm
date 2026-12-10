@@ -544,7 +544,11 @@ def get_token_run_table(
         type(spec) is not MLAAttentionSpec
         or spec.tokens_per_state != 1
         or spec.num_heads != 1
-        or spec.state_content_bytes is not None
+        # octave3_mla rows are fixed-size per token, so they split into runs.
+        or (
+            spec.state_content_bytes is not None
+            and spec.cache_dtype_str != "octave3_mla"
+        )
     ):
         return None
     geometry = get_layer_transfer_geometry(layer_name, kv_cache, layer_to_spec)
