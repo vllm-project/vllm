@@ -11128,11 +11128,11 @@ def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
     )
     assert request.num_computed_tokens == 0
     replay = scheduler.schedule()
-    assert replay.scheduled_new_reqs == []
+    # The rewound request is re-sent in full, pixels included.
+    [resent] = replay.scheduled_new_reqs
+    assert resent.mm_features[0].data is not None
     assert replay.scheduled_encoder_inputs == {request.request_id: [0]}
-    assert replay.encoder_input_updates == {
-        request.request_id: {0: request.mm_features[0].data},
-    }
+    assert replay.encoder_input_updates == {}
     scheduler.update_from_output(replay, model_output)
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {0: None}}
 

@@ -280,6 +280,8 @@ class Scheduler(SchedulerInterface):
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
+        # IDs of running requests rolled back since they were last scheduled.
+        self.rolled_back_req_ids: set[str] = set()
 
         # Preemptions since the last make_stats(), for the preemption counter.
         self._num_preempted_reqs = 0
@@ -1815,6 +1817,27 @@ class Scheduler(SchedulerInterface):
             )
             for req in scheduled_new_reqs
         ]
+        if self.rolled_back_req_ids:
+            # Workers keep a request's progress on the device, which a cached
+            # request update does not reset: re-send rolled-back ones in full.
+            self.rolled_back_req_ids.difference_update(
+                req.request_id for req in scheduled_new_reqs
+            )
+            cached_running_reqs = []
+            for req in scheduled_running_reqs:
+                if req.request_id not in self.rolled_back_req_ids:
+                    cached_running_reqs.append(req)
+                    continue
+                self.rolled_back_req_ids.remove(req.request_id)
+                new_reqs_data.append(
+                    NewRequestData.from_request(
+                        req,
+                        self.kv_cache_manager.get_block_ids(req.request_id),
+                        req.prefill_token_ids,
+                        uses_mrope=self.model_uses_mrope,
+                    )
+                )
+            scheduled_running_reqs = cached_running_reqs
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
@@ -3535,6 +3558,7 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        self.rolled_back_req_ids.discard(request.request_id)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
@@ -4360,6 +4384,7 @@ class Scheduler(SchedulerInterface):
         # In-flight steps of the rolled-back sync requests read the invalid KV.
         for req_id in sync_failed_req_ids:
             self._drop_in_flight_output(self.requests[req_id])
+        self.rolled_back_req_ids |= sync_failed_req_ids
 
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids
