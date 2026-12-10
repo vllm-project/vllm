@@ -26,17 +26,19 @@ def _fused_sigmoid_gate_mul_kernel(
     out_ptr,
     scale_ptr,
     hidden,
+    x_stride_t,
+    gate_stride_t,
+    out_stride_t,
     BLOCK: tl.constexpr,
     # "none" | "fp8" | "fp8_group128"
     QUANT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    offsets = row * hidden + offs
     mask = offs < hidden
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
-    g = tl.load(gate_ptr + offsets, mask=mask, other=0.0)
+    x = tl.load(x_ptr + row * x_stride_t + offs, mask=mask, other=0.0)
+    g = tl.load(gate_ptr + row * gate_stride_t + offs, mask=mask, other=0.0)
     out = x.to(tl.float32) * tl.sigmoid(g.to(tl.float32))
     if QUANT != "none":
         # Quantize the rounded product, as in the unfused chain.
@@ -55,7 +57,11 @@ def _fused_sigmoid_gate_mul_kernel(
         )
         out = (out * tl.math.div_rn(1.0, scale[:, None])).reshape(BLOCK)
         out = tl.clamp(out, -448.0, 448.0)
-    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(
+        out_ptr + row * out_stride_t + offs,
+        out.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 def fused_sigmoid_gate_mul(
@@ -141,6 +147,9 @@ def fused_sigmoid_gate_mul(
         out,
         scale if scale is not None else x,
         hidden,
+        x.stride(0),
+        gate.stride(0),
+        out.stride(0),
         BLOCK=block,
         QUANT=quant,
         num_warps=num_warps,
