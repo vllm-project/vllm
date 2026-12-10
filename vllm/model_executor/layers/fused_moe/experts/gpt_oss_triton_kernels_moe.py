@@ -1155,6 +1155,32 @@ class OAITritonExperts(BaseOAITritonExperts):
     """OAI Triton-based fused MoE expert implementation."""
 
     @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            prepare_triton_mxfp4_weights,
+        )
+
+        return prepare_triton_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            interleave_gate_up=True,
+        )
+
+    @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation == MoEActivation.SWIGLUOAI
 
@@ -1242,6 +1268,31 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
 
     One use case for it is to inject LoRA modules on the activation and moe_sum.
     """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            prepare_triton_mxfp4_weights,
+        )
+
+        return prepare_triton_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -1563,6 +1614,8 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
 
 class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     """Monolithic Triton MXFP4 expert. Wraps triton_kernel_moe_forward()."""
+
+    prepare_mxfp4_weights = staticmethod(OAITritonExperts.prepare_mxfp4_weights)
 
     def __init__(
         self,
