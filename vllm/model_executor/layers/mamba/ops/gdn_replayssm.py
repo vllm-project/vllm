@@ -38,11 +38,19 @@ from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec 
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+# fp32 operands of the 16-bit dots are split into `hi + lo / LO_SCALE`. Scaling
+# the residual (exact) before its cast keeps it a normal fp16 down to
+# |x| = 2**-14, so the pair carries about 22 bits whatever the state's scale;
+# unscaled, the residual underflows for |x| < 2**-3. A sum of dots with a `lo`
+# operand is multiplied by LO_UNSCALE.
+LO_SCALE = tl.constexpr(2048.0)
+LO_UNSCALE = tl.constexpr(1.0 / 2048.0)
+
 
 @triton.jit
 def _split_hi_lo(x, DOT_DTYPE: tl.constexpr):
     hi = x.to(DOT_DTYPE)
-    lo = (x - hi.to(tl.float32)).to(DOT_DTYPE)
+    lo = ((x - hi.to(tl.float32)) * LO_SCALE).to(DOT_DTYPE)
     return hi, lo
 
 
@@ -100,9 +108,9 @@ def _gdn_replayssm_verify_kernel(
     i_h = i_hv // (HV // H)
     # Dots run in the 16-bit ring dtype (fp16 or bf16, the SSM state dtype).
     # With fp32 rings (an fp32 state) they run in fp16, and the dots that feed
-    # the stored rows and the checkpoint also add the fp16 residuals of both
-    # operands (hi*hi + hi*lo + lo*hi), close to fp32. q only reaches the
-    # output and takes one pass.
+    # the stored rows and the checkpoint also add the scaled fp16 residuals of
+    # both operands (hi*hi + (hi*lo + lo*hi) * LO_UNSCALE), close to fp32. q
+    # only reaches the output and takes one pass.
 
     bos = tl.load(cu_seqlens + i_n).to(tl.int64)
     eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
@@ -187,8 +195,9 @@ def _gdn_replayssm_verify_kernel(
         b_h = tl.load(p_h0)
     if STATE_FP32:
         b_h_hi, b_h_lo = _split_hi_lo(b_h, DOT_DTYPE)
-        b_kh0 = tl.dot(b_kn, b_h_hi) + tl.dot(b_kn, b_h_lo) + tl.dot(b_kn_lo, b_h_hi)
-        b_qh0 = tl.dot(b_qn, b_h_hi) + tl.dot(b_qn, b_h_lo)
+        b_kh0 = tl.dot(b_kn_lo, b_h_hi, tl.dot(b_kn, b_h_lo))
+        b_kh0 = tl.dot(b_kn, b_h_hi, b_kh0 * LO_UNSCALE)
+        b_qh0 = tl.dot(b_qn, b_h_hi, tl.dot(b_qn, b_h_lo) * LO_UNSCALE)
     elif STATE_BF16:
         # Read h0 as is, with q and k in bf16 (as TensorRT-LLM does).
         b_kh0 = tl.dot(b_kf.to(tl.bfloat16), b_h)
@@ -201,11 +210,8 @@ def _gdn_replayssm_verify_kernel(
     if RING_FP32:
         b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
         b_dh_hi, b_dh_lo = _split_hi_lo(b_dh, DOT_DTYPE)
-        b_kk_hist = (
-            tl.dot(b_kn, tl.trans(b_kh_hi))
-            + tl.dot(b_kn, tl.trans(b_kh_lo))
-            + tl.dot(b_kn_lo, tl.trans(b_kh_hi))
-        )
+        b_kk_hist = tl.dot(b_kn_lo, tl.trans(b_kh_hi), tl.dot(b_kn, tl.trans(b_kh_lo)))
+        b_kk_hist = tl.dot(b_kn, tl.trans(b_kh_hi), b_kk_hist * LO_UNSCALE)
     else:
         b_kh_hi, b_dh_hi = b_kh, b_dh
         b_kk_hist = tl.dot(b_kn, tl.trans(b_kh))
@@ -220,13 +226,13 @@ def _gdn_replayssm_verify_kernel(
         )
         b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
         b_kht = tl.trans(b_kh_hi)
-        b_hc = (
-            tl.load(p_h0).to(tl.float32) * tl.exp(g_start)
-            + tl.dot(b_kht, b_Dc_hi)
-            + tl.dot(b_kht, b_Dc_lo)
-        )
+        # The decayed h0 starts the accumulator, scaled like the residual dots
+        # (exact), so the h0 tile is not live across them.
+        b_hc = tl.load(p_h0).to(tl.float32) * (tl.exp(g_start) * LO_SCALE)
+        b_hc = tl.dot(b_kht, b_Dc_lo, b_hc)
         if RING_FP32:
-            b_hc += tl.dot(tl.trans(b_kh_lo), b_Dc_hi)
+            b_hc = tl.dot(tl.trans(b_kh_lo), b_Dc_hi, b_hc)
+        b_hc = tl.dot(b_kht, b_Dc_hi, b_hc * LO_UNSCALE)
         tl.store(p_h0, b_hc.to(p_h0.dtype.element_ty))
     b_k_hist_coeff = tl.where(is_hist[None, :], b_kk_hist * hist_decay, 0.0)
     b_q_hist_coeff = tl.where(
@@ -234,18 +240,19 @@ def _gdn_replayssm_verify_kernel(
     )
     if RING_FP32:
         b_c_hi, b_c_lo = _split_hi_lo(b_k_hist_coeff, DOT_DTYPE)
-        b_k_hist = (
-            tl.dot(b_c_hi, b_dh_hi) + tl.dot(b_c_hi, b_dh_lo) + tl.dot(b_c_lo, b_dh_hi)
-        )
+        b_k_hist = tl.dot(b_c_lo, b_dh_hi, tl.dot(b_c_hi, b_dh_lo))
+        b_k_hist = tl.dot(b_c_hi, b_dh_hi, b_k_hist * LO_UNSCALE)
     else:
         b_k_hist = tl.dot(b_k_hist_coeff.to(DOT_DTYPE), b_dh)
     b_q_hist = tl.dot(b_q_hist_coeff.to(DOT_DTYPE), b_dh_hi)
 
     b_rhs = b_beta[:, None] * (b_v - tl.exp(b_G)[:, None] * b_kh0 - b_k_hist)
     new_decay = tl.exp(b_G[:, None] - b_G[None, :])
-    b_kk = tl.dot(b_kn, tl.trans(b_kn))
     if RING_FP32:
-        b_kk += tl.dot(b_kn, tl.trans(b_kn_lo)) + tl.dot(b_kn_lo, tl.trans(b_kn))
+        b_kk = tl.dot(b_kn_lo, tl.trans(b_kn), tl.dot(b_kn, tl.trans(b_kn_lo)))
+        b_kk = tl.dot(b_kn, tl.trans(b_kn), b_kk * LO_UNSCALE)
+    else:
+        b_kk = tl.dot(b_kn, tl.trans(b_kn))
     b_A = tl.where(
         o_t[:, None] > o_t[None, :],
         b_beta[:, None] * b_kk * new_decay,
@@ -296,7 +303,10 @@ def _gdn_replayssm_verify_kernel(
             b_dh.to(tl.float32)
             * tl.where(is_hist, tl.exp(g_start - b_Gh), 0.0)[:, None]
         )
-        b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
+        # A 16-bit state needs no scaled residual: unscaled, the three terms
+        # accumulate in one chain, with no rescale between the dots.
+        b_Dc_hi = b_Dc.to(DOT_DTYPE)
+        b_Dc_lo = (b_Dc - b_Dc_hi.to(tl.float32)).to(DOT_DTYPE)
         b_kht = tl.trans(b_kh_hi)
         b_hc = (
             b_h.to(tl.float32) * tl.exp(g_start)
@@ -304,7 +314,7 @@ def _gdn_replayssm_verify_kernel(
             + tl.dot(b_kht, b_Dc_lo)
         )
         if RING_FP32:
-            b_hc += tl.dot(tl.trans(b_kh_lo), b_Dc_hi)
+            b_hc += tl.dot(tl.trans(b_kh_lo), b_Dc_hi) * LO_UNSCALE
         tl.store(p_h0, b_hc.to(p_h0.dtype.element_ty))
 
 
@@ -846,10 +856,13 @@ def _gdn_replayssm_materialize_kernel(
     b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
     b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
     b_kht = tl.trans(b_kh_hi)
-    b_h = b_h * tl.exp(g_last) + tl.dot(b_kht, b_Dc_hi) + tl.dot(b_kht, b_Dc_lo)
+    # As in the verify kernel's fold: the decayed checkpoint starts the
+    # accumulator, scaled like the residual dots.
+    b_h = tl.dot(b_kht, b_Dc_lo, b_h * (tl.exp(g_last) * LO_SCALE))
     if RING_FP32:
         # fp32 rings: also the residual of the keys (see the verify kernel).
-        b_h += tl.dot(tl.trans(b_kh_lo), b_Dc_hi)
+        b_h = tl.dot(tl.trans(b_kh_lo), b_Dc_hi, b_h)
+    b_h = tl.dot(b_kht, b_Dc_hi, b_h * LO_UNSCALE)
     tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
 
 
