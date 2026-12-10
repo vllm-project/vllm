@@ -63,6 +63,9 @@ class TestResponsesRequestSamplingParams:
             stop_token_ids=[42, 43],
             ignore_eos=True,
             min_tokens=10,
+            bad_words=["forbidden"],
+            allowed_token_ids=[1, 2, 3],
+            repetition_detection={"max_pattern_size": 4, "min_count": 3},
             spaces_between_special_tokens=False,
             thinking_token_budget=128,
             vllm_xargs={"custom": "value"},
@@ -76,6 +79,11 @@ class TestResponsesRequestSamplingParams:
         assert sampling_params.stop_token_ids == [42, 43]
         assert sampling_params.ignore_eos is True
         assert sampling_params.min_tokens == 10
+        assert sampling_params.bad_words == ["forbidden"]
+        assert sampling_params.allowed_token_ids == [1, 2, 3]
+        assert sampling_params.repetition_detection is not None
+        assert sampling_params.repetition_detection.max_pattern_size == 4
+        assert sampling_params.repetition_detection.min_count == 3
         assert sampling_params.spaces_between_special_tokens is False
         assert sampling_params.thinking_token_budget == 128
         assert sampling_params.extra_args == {"custom": "value"}
@@ -104,6 +112,9 @@ class TestResponsesRequestSamplingParams:
         assert sampling_params.repetition_penalty == 1.0  # None → 1.0
         assert sampling_params.stop == []  # Empty list
         assert sampling_params.min_tokens == 0
+        assert sampling_params.bad_words == []
+        assert sampling_params.allowed_token_ids is None
+        assert sampling_params.repetition_detection is None
         assert sampling_params.thinking_token_budget is None
         assert sampling_params.extra_args == {}  # Empty dict
 
