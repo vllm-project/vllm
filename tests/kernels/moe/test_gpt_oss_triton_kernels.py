@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from dataclasses import dataclass, fields, is_dataclass
 
 import pytest
@@ -34,7 +35,9 @@ from vllm.model_executor.layers.fused_moe.config import mxfp4_w4a16_moe_quant_co
 from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (
     _TK38_SCATTER_COMBINE,
     _sm12x_block_m,
+    make_routing_data,
     masked_moe_sum,
+    triton_kernel_fused_experts,
     triton_kernel_moe_forward,
 )
 from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
@@ -601,6 +604,87 @@ def test_tk38_scatter_combine_matches_index_add(
     out_index_add = run(False)
     out_scatter = run(True)
     torch.testing.assert_close(out_scatter, out_index_add, atol=1e-2, rtol=1e-2)
+
+
+def _end_of_mapped_memory(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """A tensor that ends exactly where mapped memory ends: the next 2 MiB are
+    reserved but unmapped, so any read past the tensor faults."""
+    from cuda.bindings import driver as cu
+
+    def check(result):
+        assert result[0] == cu.CUresult.CUDA_SUCCESS, result
+        return result[1] if len(result) > 1 else None
+
+    prop = cu.CUmemAllocationProp()
+    prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = torch.accelerator.current_device_index()
+    size = check(
+        cu.cuMemGetAllocationGranularity(
+            prop, cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+        )
+    )
+    va = check(cu.cuMemAddressReserve(2 * size, 0, 0, 0))
+    check(cu.cuMemMap(va, size, 0, check(cu.cuMemCreate(size, prop, 0)), 0))
+    access = cu.CUmemAccessDesc()
+    access.location = prop.location
+    access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    check(cu.cuMemSetAccess(va, size, [access], 1))
+
+    nbytes = math.prod(shape) * dtype.itemsize
+
+    class _Array:
+        __cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (int(va) + size - nbytes, False),
+            "version": 3,
+        }
+
+    return torch.as_tensor(_Array(), device="cuda").view(dtype).view(shape)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Uses CUDA VMM")
+def test_small_intermediate_cache_at_end_of_mapped_memory(workspace_init):
+    """Ragged TMA loads on Blackwell read up to 128 KiB from the tensor's start
+    (triton-lang/triton#12700), so a decode-sized intermediate cache that ends
+    where mapped memory ends must not make the second matmul fault."""
+    if any(current_platform.is_device_capability_family(f) for f in (100, 110, 120)):
+        # Mirrors `_swizzle_mxfp4`; ragged TMA is only used by the persistent kernel.
+        opt_flags.update_opt_flags_constraints(
+            {"is_persistent": True, "epilogue_subtile": 1}
+        )
+    M, E, topk = 2, ModelConfig.num_experts, ModelConfig.experts_per_token
+    K, N = ModelConfig.hidden_size, ModelConfig.intermediate_size
+    (*_, x, w1, w2, gating, w1_bias, w2_bias, pc1, pc2) = init_compute_data(
+        M, K, N, E, "bf16", "mx4", num_warps=8
+    )
+    quant_config = mxfp4_w4a16_moe_quant_config(
+        w1_scale=pc1, w2_scale=pc2, w1_bias=w1_bias, w2_bias=w2_bias
+    )
+    topk_weights, topk_ids = torch.topk(torch.softmax(gating.float(), dim=-1), topk)
+
+    def run(intermediate_cache: torch.Tensor | None) -> torch.Tensor:
+        routing_data, gather_indx, scatter_indx = make_routing_data(
+            topk_ids, topk_weights, E
+        )
+        return triton_kernel_fused_experts(
+            torch.empty_like(x),
+            x,
+            w1,
+            w2,
+            routing_data,
+            gather_indx,
+            scatter_indx,
+            topk=topk,
+            quant_config=quant_config,
+            intermediate_cache=intermediate_cache,
+        )
+
+    expected = run(None)
+    actual = run(_end_of_mapped_memory((M * topk, N), x.dtype))
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @requires_rdna_scatter_combine
