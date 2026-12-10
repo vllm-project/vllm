@@ -621,7 +621,7 @@ int octave_decode_wmma(torch::Tensor query, torch::Tensor cache,
     const std::string name =
         at::cuda::getCurrentDeviceProperties()->gcnArchName;
     if (octave::is_wmma_arch(name)) return 0;
-    if (name.rfind("gfx942", 0) == 0) return 1;
+    if (name.rfind("gfx942", 0) == 0 || name.rfind("gfx950", 0) == 0) return 1;
     return -1;
   }();
   if (arch == 1)

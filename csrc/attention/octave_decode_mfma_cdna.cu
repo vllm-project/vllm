@@ -27,7 +27,8 @@
 
   #include "octave_format.cuh"
 
-  #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx942__)
+  #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx942__) && \
+      !defined(__gfx950__)
     #define OCTAVE_MFMA_STUB
   #endif
 
