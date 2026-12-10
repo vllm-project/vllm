@@ -49,8 +49,11 @@ def _spec(
     )
 
 
-def _set_platform(monkeypatch, *, rocm: bool, gfx950: bool) -> None:
+def _set_platform(
+    monkeypatch, *, rocm: bool, gfx950: bool, gfx942: bool = False
+) -> None:
     monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
+    monkeypatch.setattr(rocm_platform, "on_gfx942", lambda: gfx942)
     monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: gfx950)
 
 
@@ -87,14 +90,28 @@ def test_hyv4_dfly_requires_single_pipeline_stage():
 
 
 @CONFIG_CLASSES
-def test_hyv4_dfly_rocm_requires_gfx950(monkeypatch, config_cls):
-    _set_platform(monkeypatch, rocm=True, gfx950=False)
-    with pytest.raises(NotImplementedError, match="gfx950"):
+def test_hyv4_dfly_rocm_requires_gfx942_or_gfx950(monkeypatch, config_cls):
+    _set_platform(monkeypatch, rocm=True, gfx950=False, gfx942=False)
+    with pytest.raises(NotImplementedError, match="gfx942 or gfx950"):
         config_cls.apply_options(_spec())
 
 
 @CONFIG_CLASSES
-def test_hyv4_dfly_gfx950_gate_is_rocm_only(monkeypatch, config_cls):
+@pytest.mark.parametrize("kv_cache_dtype", [None, "auto", "bfloat16"])
+def test_hyv4_dfly_rocm_accepts_gfx942(monkeypatch, config_cls, kv_cache_dtype):
+    _set_platform(monkeypatch, rocm=True, gfx950=False, gfx942=True)
+    config_cls.apply_options(_spec(kv_cache_dtype=kv_cache_dtype))
+
+
+@CONFIG_CLASSES
+def test_hyv4_dfly_gfx942_rejects_per_tensor_fp8_kv(monkeypatch, config_cls):
+    _set_platform(monkeypatch, rocm=True, gfx950=False, gfx942=True)
+    with pytest.raises(ValueError, match="BF16 or fp8_ds_mla"):
+        config_cls.apply_options(_spec(kv_cache_dtype="fp8"))
+
+
+@CONFIG_CLASSES
+def test_hyv4_dfly_arch_gate_is_rocm_only(monkeypatch, config_cls):
     _set_platform(monkeypatch, rocm=False, gfx950=False)
     config_cls.apply_options(_spec(kv_cache_dtype="fp8_ds_mla"))
 
