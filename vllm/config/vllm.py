@@ -3830,14 +3830,16 @@ class VllmConfig:
                 or self.parallel_config.dcp_kv_cache_interleave_size > 1
             ):
                 return
-            # Recurrent-state groups are not split by DCP and can have block
-            # sizes that do not divide the attention block size.
-            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
-            if not kv_cache_groups:
-                return
         elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
             return
         if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
+            return
+        # Recurrent-state groups are not split by DCP and can have block
+        # sizes that do not divide the attention block size.
+        kv_cache_groups = [
+            g for g in kv_cache_groups if getattr(g, "dcp_sharded", True)
+        ]
+        if not kv_cache_groups:
             return
 
         # Get the kernel block_size, but don't use resolve_kv_cache_block_size to avoid

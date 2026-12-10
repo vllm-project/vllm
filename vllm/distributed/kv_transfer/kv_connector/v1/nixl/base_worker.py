@@ -2939,7 +2939,7 @@ class NixlBaseConnectorWorker:
                 dcp_rank=remote_dcp_rank,
             )
         # Ours that the remote rank holds too, and its own, within the request.
-        wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
+        wanted = positions // remote_per_block % remote_dcp_size == remote_dcp_rank
         available = np.ones(len(remote), dtype=bool)
         if end is not None:
             wanted &= positions < end
