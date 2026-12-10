@@ -16,7 +16,6 @@
 # limitations under the License.
 """Transformers modeling backend mixin for multi-modal models."""
 
-import inspect
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -64,10 +63,11 @@ from vllm.multimodal.processing.processor import (
 from vllm.multimodal.utils import get_load_audio_from_video
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .base import VLLM_ATTN_ATTR, Base
 from .fusers.attention import VLLM_MM_ENCODER_ATTN_IMPL
-from .utils import infer_dynamic_arg_dims
+from .utils import infer_dynamic_arg_dims, requires_cu_seqlens
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -1343,13 +1343,15 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             )
             # Encoders batching images by `cu_seqlens` derive it from `grid_thw` with
             # data-dependent ops, so only their blocks are compiled, like native vLLM
-            # One class can serve several modalities, and must only be decorated once
-            for cls in self._pre_trained_model_classes.encoder_blocks or dict.fromkeys(
-                encoder_classes.values()
-            ):
+            dynamic_arg_dims = {
+                # The sequence is dim -2 whether or not there is a batch dimension
+                cls: infer_dynamic_arg_dims(cls, dim=-2) | {"cu_seqlens": 0}
+                for cls in self._pre_trained_model_classes.encoder_blocks
+            } or {cls: infer_dynamic_arg_dims(cls) for cls in encoder_classes.values()}
+            for cls, arg_dims in dynamic_arg_dims.items():
                 self._decorate_cls_for_torch_compile(
                     cls=cls,
-                    dynamic_arg_dims=infer_dynamic_arg_dims(cls),
+                    dynamic_arg_dims=arg_dims,
                     enable_if=should_torch_compile_mm_encoder,
                     is_encoder=True,
                 )
@@ -1362,7 +1364,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         names: list[str] = []
         classes: dict[type[torch.nn.Module], None] = {}
         for name, module in model.named_modules():
-            if "cu_seqlens" in inspect.signature(module.forward).parameters and not (
+            if requires_cu_seqlens(module) and not (
                 any(name.startswith(f"{outer}.") for outer in names)
             ):
                 names.append(name)
@@ -1374,20 +1376,24 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # Encoders batching images by `cu_seqlens` split them with `.tolist()` unless
         # they dispatch to a flash attention implementation, which is faster in eager
         # mode and which compile can trace
-        modules: Iterable[Any] = self.model.modules()
-        for module in modules:
+        modules: Iterable[tuple[str, Any]] = self.model.named_modules(prefix="model")
+        for name, module in modules:
             if (
                 hasattr(module, "num_heads")
                 and hasattr(module, "head_dim")
-                and "cu_seqlens" in inspect.signature(module.forward).parameters
+                and requires_cu_seqlens(module)
             ):
-                module.config._attn_implementation = VLLM_MM_ENCODER_ATTN_IMPL
                 kv_groups = getattr(module, "num_key_value_groups", 1)
                 attn = MMEncoderAttention(
                     num_heads=module.num_heads,
                     head_size=module.head_dim,
                     num_kv_heads=module.num_heads // kv_groups,
+                    prefix=f"{name}.{VLLM_ATTN_ATTR}",
                 )
+                # FlashInfer needs a `cu_seqlens` layout only native models precompute
+                if attn.attn_backend == AttentionBackendEnum.FLASHINFER:
+                    continue
+                module.config._attn_implementation = VLLM_MM_ENCODER_ATTN_IMPL
                 setattr(module, VLLM_ATTN_ATTR, attn)
 
     def get_language_model(self) -> torch.nn.Module:

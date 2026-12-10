@@ -25,6 +25,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from vllm.model_executor.models.transformers.base import VLLM_ATTN_ATTR
 from vllm.model_executor.models.transformers.causal import CausalMixin
 from vllm.model_executor.models.transformers.fusers.attention import (
+    VLLM_ATTN_IMPL,
+    VLLM_MLA_ATTN_IMPL,
     VLLM_MM_ENCODER_ATTN_IMPL,
 )
 from vllm.model_executor.models.transformers.legacy import LegacyMixin
@@ -138,9 +140,10 @@ def vllm_mm_encoder_attention_forward(
 ):
     """Variable-length attention for encoders that batch images by `cu_seqlens`."""
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
-    # No sequence is longer than the whole batch, and unlike `max_length_q` (a Python
-    # int which compile would bake in), this follows the dynamic shape of `query`
-    max_seqlen = torch.full((), query.shape[1], dtype=torch.int32)
+    # Compile would bake in `max_length_q`, so use the dynamic batch length as a bound
+    compiling = torch.compiler.is_compiling()
+    max_seqlen = query.shape[1] if compiling else kwargs["max_length_q"]
+    max_seqlen = torch.full((), max_seqlen, dtype=torch.int32)
     attn_output = getattr(module, VLLM_ATTN_ATTR)(
         query,
         key,
@@ -151,8 +154,8 @@ def vllm_mm_encoder_attention_forward(
     return attn_output, None
 
 
-ALL_ATTENTION_FUNCTIONS.register("vllm", vllm_attention_forward)
-ALL_ATTENTION_FUNCTIONS.register("vllm_mla", vllm_mla_attention_forward)
+ALL_ATTENTION_FUNCTIONS.register(VLLM_ATTN_IMPL, vllm_attention_forward)
+ALL_ATTENTION_FUNCTIONS.register(VLLM_MLA_ATTN_IMPL, vllm_mla_attention_forward)
 ALL_ATTENTION_FUNCTIONS.register(
     VLLM_MM_ENCODER_ATTN_IMPL, vllm_mm_encoder_attention_forward
 )
