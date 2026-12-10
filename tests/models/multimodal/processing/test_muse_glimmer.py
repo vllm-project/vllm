@@ -416,3 +416,30 @@ def test_profile_fills_tiny_context_with_small_frame_groups():
     ]
 
     assert profiled == [64] * 48
+
+
+def test_profile_follows_hf_resize_with_flat_and_scoped_kwargs():
+    ctx = build_model_context(
+        MODEL_ID,
+        mm_processor_kwargs={"do_resize": False, "images_kwargs": {"do_resize": True}},
+        model_config_kwargs={"max_model_len": 1152},
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=1152,
+        max_num_batched_tokens=2048,
+        max_num_seqs=1,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    merge_size = budget.processor.info.get_hf_processor().video_processor.merge_size
+    profiled = [
+        int(item.get_data()["video_grid_thw"].prod()) // merge_size**2
+        for _, item in budget.get_dummy_encoder_profile_inputs()
+    ]
+
+    assert profiled == [1080]

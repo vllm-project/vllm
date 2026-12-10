@@ -648,7 +648,10 @@ class BaseProcessingInfo:
         self,
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
-        merged = self._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        merged: dict[str, Any] = _resolve_mm_processor_kwargs(
+            self.ctx.get_merged_mm_kwargs(mm_kwargs),
+            supported_mm_processor_kwargs=self.supported_mm_processor_kwargs,
+        )
         for scope, defaults in self.mm_processor_defaults.items():
             merged[scope] = {**defaults, **merged.get(scope, {})}
         return merged
