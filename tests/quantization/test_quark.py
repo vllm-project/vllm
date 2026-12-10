@@ -1237,7 +1237,9 @@ def test_quark_mxfp4_non_gpt_oss_uses_standard_weight_layout():
     method.model_type = "pixtral"
     method.mxfp4_backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
     method.moe_activation_override = None
-    method.moe = SimpleNamespace(activation=MoEActivation.SILU)
+    method.moe = SimpleNamespace(
+        activation=MoEActivation.SILU, use_mxfp4_w4a4_dsv4=False
+    )
     method.experts_cls = None
 
     layer = torch.nn.Module()
