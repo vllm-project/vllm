@@ -455,18 +455,14 @@ vLLM automatically detects `NFS4` filesystems and enables multi-threaded safeten
                 - name: TORCHINDUCTOR_CACHE_DIR
                   value: "/cache/vllm/inductor"
               volumeMounts:
-                - name: model-store-ro
+                - name: model-store
                   mountPath: /models
                   readOnly: true
-                - name: compile-cache-rw
+                - name: model-store
                   mountPath: /cache/vllm
                   subPath: vllm-compile-cache
           volumes:
-            - name: model-store-ro
-              persistentVolumeClaim:
-                claimName: vllm-model-store
-                readOnly: true
-            - name: compile-cache-rw
+            - name: model-store
               persistentVolumeClaim:
                 claimName: vllm-model-store
     ```
