@@ -4266,7 +4266,7 @@ steps:
   - tests/v1/kv_connector/umbp_test_utils.py
   - vllm/platforms/rocm.py
   commands:
-  - pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "nemotron-h-8b or gemma-4-e4b-it"
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "offloading-nemotron-h-8b or simple-nemotron-h-8b or gemma-4-e4b-it"
 
 - label: ":amd: (MI355) LM Eval KV-Offload Large" # TBD
   timeout_in_minutes: 65
@@ -4394,7 +4394,7 @@ steps:
   - tests/evals/gsm8k/test_gsm8k_offloading.py
   - vllm/platforms/rocm.py
   commands:
-  - pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "qwen3.5-35b or deepseek-v2-lite"
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_offloading.py -k "qwen3.5-35b or deepseek-v2-lite or offloading-lazy-qwen2.5-1.5b or offloading-lazy-nemotron-h-8b"
 
 #---------------------------------------------------------  mi355 · examples  ----------------------------------------------------------#
 

@@ -12,9 +12,12 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+    _full_attention_spec,
+    _make_hybrid_kv_cache_config,
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
     _make_vllm_config,
+    _mla_spec,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     GPUBlock,
@@ -75,6 +78,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
     _MAX_DRAIN_DECLINES,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_overwrite import (  # noqa: E501
+    GpuChunk,
+    OnOverwriteStoreHandler,
+    OverwriteMap,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
@@ -327,8 +335,11 @@ def test_swa_offload_window_covers_unaligned_hit(
     config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
         speculative_config=None,
+        kv_transfer_config=None,
         cache_config=SimpleNamespace(
-            enable_prefix_caching=True, prefix_cache_retention_interval=None
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=None,
+            prefix_match_unit=None,
         ),
         parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
     )
@@ -707,6 +718,12 @@ def _on_handoff(scheduler: OffloadingConnectorScheduler) -> OnHandoffStoreHandle
     return handler
 
 
+def _on_overwrite(scheduler: OffloadingConnectorScheduler) -> OnOverwriteStoreHandler:
+    handler = scheduler._store_handlers[StoreTrigger.ON_OVERWRITE]
+    assert isinstance(handler, OnOverwriteStoreHandler)
+    return handler
+
+
 def _partial_tail_store_jobs(
     scheduler: OffloadingConnectorScheduler, scheduler_output: Any
 ) -> dict[int, TransferJob]:
@@ -804,6 +821,38 @@ def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
     assert recurrent_event.parent_block_hash == maybe_convert_block_hash(
         request.block_hashes[5]
     )
+
+
+def test_partial_tail_store_skips_a_boundary_past_the_hashes():
+    """A boundary whose key tokens are not hashed yet cannot be stored.
+
+    Under lookahead the prompt can be longer than the hashed prefix, and the
+    proof margin is 0. The hash range is then the only guard before
+    register_boundary_key indexes req.block_hashes.
+    """
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler)
+    # Seven hashes cover 28 tokens, but the prompt holds 40.
+    request.num_tokens = 40
+    request.num_prompt_tokens = 40
+    request.all_token_ids = list(range(40))
+    req_status = scheduler._req_status["req"]
+    # The attention group holds the boundary block, so the hash check is the
+    # last guard left.
+    req_status.group_states[0].block_ids[:] = [11, 12, 13]
+    req_status.group_states[1].block_ids[:] = [0, 21]
+
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 36)]},
+        )
+    )
+    jobs = _partial_tail_store_jobs(scheduler, output)
+
+    assert jobs == {}
+    _as_mock(scheduler.manager.prepare_store).assert_not_called()
 
 
 def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
@@ -2626,7 +2675,7 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
     """Store, finish and reload a hash-ready Mamba partial checkpoint."""
     scheduler = _make_partial_tail_scheduler()
     stored: set = set()
-    _as_mock(scheduler.manager.lookup).side_effect = lambda key, req_context: (
+    _as_mock(scheduler.manager.lookup).side_effect = lambda key, req_context, **_: (
         LookupResult.HIT if key in stored else LookupResult.MISS
     )
     _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -4295,6 +4344,204 @@ def test_req_context_counts_live_until_request_finished(registered):
     assert all(getattr(synthetic, name) is None for name in counts)
 
 
+@pytest.mark.parametrize(
+    "store_when",
+    [
+        ["on_compute"],
+        ["on_overwrite"],
+        ["on_overwrite", "on_compute"],
+    ],
+)
+def test_scheduler_makes_a_handler_per_manager_trigger(request_runner, store_when):
+    """The manager selects the triggers, after the layout handlers."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        extra_config_overrides={
+            "store_when": store_when,
+            "self_describing_kv_events": False,
+        },
+    )
+    assert [
+        trigger.value for trigger in runner.connector_scheduler._store_handlers
+    ] == store_when
+
+
+_LAZY_EXTRA_CONFIG = {
+    "store_when": ["on_overwrite"],
+    "self_describing_kv_events": False,
+}
+
+
+def _make_lazy_runner(request_runner, async_scheduling: bool, num_gpu_blocks: int):
+    """A runner that records each store offer of the lazy mode."""
+    return _make_lazy_runner_with_groups(
+        request_runner, async_scheduling, num_gpu_blocks
+    )
+
+
+def _make_lazy_runner_with_groups(
+    request_runner,
+    async_scheduling: bool,
+    num_gpu_blocks: int,
+    kv_cache_groups=None,
+):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=num_gpu_blocks,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=kv_cache_groups,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    offers: list[tuple[list, ReqContext | None, StoreTrigger]] = []
+
+    def prepare_store(keys, req_context, trigger):
+        offers.append((list(keys), req_context, trigger))
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = prepare_store
+    flushed_job_ids: list[int] = []
+    handler = runner.offloading_spec.handler
+    wait, compute_wait = handler.wait, handler.make_compute_wait
+
+    def record_wait(job_ids):
+        flushed_job_ids.extend(job_ids)
+        wait(job_ids)
+
+    def record_compute_wait(job_ids):
+        flushed_job_ids.extend(job_ids)
+        compute_wait(job_ids)
+
+    handler.wait = record_wait
+    handler.make_compute_wait = record_compute_wait
+    return runner, offers, flushed_job_ids
+
+
+def _offered_keys(offers, trigger: StoreTrigger) -> list:
+    return [key for keys, _, t in offers if t is trigger for key in keys]
+
+
+@pytest.mark.parametrize(
+    "extra_config",
+    [
+        {"store_when": ["on_overwrite"]},
+        {"store_when": []},
+        {"store_when": ["on_compute", "on_compute"]},
+    ],
+)
+def test_unsupported_store_triggers_raise(request_runner, extra_config):
+    """Self-describing events with lazy stores, or bad manager triggers."""
+    with pytest.raises(ValueError):
+        request_runner(
+            block_size=4,
+            num_gpu_blocks=10,
+            async_scheduling=False,
+            extra_config_overrides=extra_config,
+        )
+
+
+@pytest.mark.parametrize("case", ["uniform", "mixed_precision", "mamba"])
+def test_lazy_accepts_a_kv_cache_that_needs_zeroing(case: str):
+    """Zeroing a new block does not gate the lazy mode."""
+    vllm_config = _make_vllm_config(extra_config=_LAZY_EXTRA_CONFIG)
+    if case == "uniform":
+        kv_cache_config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["full_layer"], _full_attention_spec())
+            ],
+        )
+    elif case == "mixed_precision":
+        kv_cache_config = _make_hybrid_kv_cache_config()
+        kv_cache_config.kv_cache_groups[1] = make_kv_cache_group(
+            ["mla_layer"], _mla_spec(dtype=torch.bfloat16)
+        )
+        # The flag is resolved in __post_init__, before the group above was
+        # replaced, so resolve it again for the config this test builds by hand.
+        kv_cache_config.needs_kv_cache_zeroing = (
+            kv_cache_config.has_mamba_layers
+            or kv_cache_config.has_mixed_precision_kv_cache
+        )
+    else:
+        kv_cache_config = _make_mamba_hybrid_kv_cache_config()
+
+    assert kv_cache_config.needs_kv_cache_zeroing is (case != "uniform")
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    assert _on_overwrite(scheduler)
+
+
+def test_lazy_accepts_a_partial_hash_hit():
+    """A sub-block hit copies a Mamba block, which ON_HANDOFF stores.
+
+    The copy runs in `update_requests`, after the flush that submits the store
+    copies, so the device order covers it.
+    """
+    vllm_config = _make_vllm_config(extra_config=_LAZY_EXTRA_CONFIG)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["full_layer"], _full_attention_spec(block_size=16)),
+            make_kv_cache_group(
+                ["mamba_layer"],
+                mamba_layer(
+                    block_size=32,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    assert _on_overwrite(scheduler)
+    assert _on_handoff(scheduler)
+
+
+def test_lazy_stores_the_attention_group_of_a_mamba_hybrid(request_runner):
+    """The two groups leave HBM on different schedules.
+
+    A partial hit can land inside a Mamba block, so that group is a CoW source:
+    ON_HANDOFF stores it, and the lazy handler skips it. The attention group
+    still stores its chunks when a block is reused.
+    """
+    attention = dict(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    runner, offers, _ = _make_lazy_runner_with_groups(
+        request_runner,
+        False,
+        num_gpu_blocks=8,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(**attention)),
+            make_kv_cache_group(
+                ["mamba"],
+                mamba_layer(
+                    block_size=16,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    handler = _on_overwrite(runner.connector_scheduler)
+    runner.new_request(token_ids=list(range(20)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    recorded = _recorded_keys(handler)
+    assert {get_offload_group_idx(key) for key in recorded} == {0}
+
+    offers.clear()
+    runner.new_request(token_ids=list(range(100, 120)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    offered = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert offered
+    assert {get_offload_group_idx(key) for key in offered} == {0}
+
+
 def test_stores_pass_the_trigger_to_prepare_and_complete(request_runner):
     """The scheduler gives a store job's trigger to both prepare_store and
     complete_store."""
@@ -4386,6 +4633,707 @@ def test_store_handler_hears_each_request_removal(request_runner):
     assert handler.removed[2:] == []
     runner.scheduler_connector.reset_cache()
     assert handler.removed[2:] == [str(runner.req_id)]
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_death_stores_chunk_without_request_context(
+    request_runner, async_scheduling: bool
+):
+    runner, offers, flushed_job_ids = _make_lazy_runner(
+        request_runner, async_scheduling, num_gpu_blocks=8
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    runner.new_request(token_ids=list(range(12)))
+    runner.run(decoded_tokens=[EOS_TOKEN_ID])
+    # The lazy mode records the chunks without a manager offer.
+    assert not offers
+    first_keys = {
+        chunk.key
+        for chunks in overwrite_handler._overwrite_map.by_block.values()
+        for chunk in chunks
+    }
+    assert first_keys
+
+    # Fresh blocks for this request include blocks of the first request.
+    # The runner names each GPU block by its new position.
+    offers.clear()
+    completions: list[tuple[set, ReqContext | None, StoreTrigger]] = []
+
+    def complete_store(
+        keys, req_context, trigger=StoreTrigger.ON_COMPUTE, success=True
+    ):
+        completions.append((set(keys), req_context, trigger))
+
+    runner.manager.complete_store.side_effect = complete_store
+    runner.new_request(token_ids=list(range(100, 124)))
+    overwritten = (4, 5, 6) if async_scheduling else (4, 5)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=overwritten,
+        expected_flushed=overwritten,
+    )
+
+    dying_keys = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert dying_keys
+    assert set(dying_keys) <= first_keys
+    assert all(
+        req_context is None
+        for _, req_context, trigger in offers
+        if trigger is StoreTrigger.ON_OVERWRITE
+    )
+    handler = runner.offloading_spec.handler
+    flushed_keys = {
+        key
+        for job_id in flushed_job_ids
+        for key in handler.transfer_specs[job_id][1].offload_keys
+    }
+    assert set(dying_keys) <= flushed_keys
+    assert not scheduler._job_statuses
+    # complete_store gets the trigger and the None context of prepare_store.
+    assert completions
+    assert all(
+        req_context is None and trigger is StoreTrigger.ON_OVERWRITE
+        for _, req_context, trigger in completions
+    )
+    assert set().union(*(keys for keys, _, _ in completions)) == set(dying_keys)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_prefix_hit_is_not_a_death(request_runner, async_scheduling: bool):
+    runner, offers, _ = _make_lazy_runner(
+        request_runner, async_scheduling, num_gpu_blocks=20
+    )
+    token_ids = list(range(12))
+    runner.new_request(token_ids=token_ids)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID])
+    overwrite_handler = _on_overwrite(runner.connector_scheduler)
+    recorded_keys = {
+        chunk.key
+        for chunks in overwrite_handler._overwrite_map.by_block.values()
+        for chunk in chunks
+    }
+
+    offers.clear()
+    runner.new_request(token_ids=token_ids)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID])
+    # A prefix hit expects the same block keys, so no chunk dies.
+    assert not _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert {
+        chunk.key
+        for chunks in overwrite_handler._overwrite_map.by_block.values()
+        for chunk in chunks
+    } == recorded_keys
+
+
+def _recorded_keys(overwrite_handler: OnOverwriteStoreHandler) -> set:
+    return {
+        chunk.key
+        for chunks in overwrite_handler._overwrite_map.by_block.values()
+        for chunk in chunks
+    }
+
+
+def _preempt_and_restart(runner) -> None:
+    """Preempt the running request, then run it again from token 0.
+
+    The GPU prefix cache is reset, so the request recomputes its prompt on
+    blocks other than the ones it had.
+    """
+    req_id = str(runner.req_id)
+    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    managers = runner.scheduler.kv_cache_manager.coordinator.single_type_managers
+    num_free_blocks_after_preemption = free_block_queue.num_free_blocks + sum(
+        len(manager.req_to_blocks[req_id]) for manager in managers
+    )
+    free_block_queue.num_free_blocks = 0
+    runner.run(decoded_tokens=[])
+    assert runner.scheduler.requests[req_id].status is RequestStatus.PREEMPTED
+    free_block_queue.num_free_blocks = num_free_blocks_after_preemption
+    runner.scheduler.reset_prefix_cache()
+    runner.run(decoded_tokens=[0] * 4)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_restart_records_the_chunks_again(request_runner, async_scheduling: bool):
+    """A preempted request records its recomputed chunks on its new blocks.
+
+    Without it, the new blocks hold chunks that the overwrite map does not
+    know, so they are lost when the pool gives the blocks away.
+    """
+    runner, _, _ = _make_lazy_runner(request_runner, async_scheduling, 13)
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    runner.new_request(token_ids=list(range(12)))
+    runner.run(decoded_tokens=[0] * 9)
+    req_status = scheduler._req_status[str(runner.req_id)]
+    first_blocks = set(req_status.group_states[0].block_ids)
+
+    _preempt_and_restart(runner)
+
+    req_status = scheduler._req_status[str(runner.req_id)]
+    new_blocks = req_status.group_states[0].block_ids
+    assert first_blocks.isdisjoint(new_blocks)
+    assert set(new_blocks[:4]) <= set(overwrite_handler._overwrite_map.by_block)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_preempted_request_offers_each_key_once(
+    request_runner, async_scheduling: bool
+):
+    """A preempted request leaves its old chunks in the map, and its restart
+    records the same keys on new blocks. When another request takes every
+    block, each key is still stored once."""
+    runner, offers, _ = _make_lazy_runner(request_runner, async_scheduling, 13)
+    overwrite_handler = _on_overwrite(runner.connector_scheduler)
+    runner.new_request(token_ids=list(range(12)))
+    runner.run(decoded_tokens=[0] * 9)
+    _preempt_and_restart(runner)
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    recorded_keys = _recorded_keys(overwrite_handler)
+    assert recorded_keys
+
+    offers.clear()
+    runner.new_request(token_ids=list(range(100, 148)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    offered_keys = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert len(offered_keys) == len(set(offered_keys))
+    assert recorded_keys <= set(offered_keys)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_sliding_window_chunk_is_stored_when_the_request_reuses_its_block(
+    request_runner, async_scheduling: bool
+):
+    """The window frees a block of a recorded chunk and the same request gets
+    it back for a new position. The chunk is stored once, from the block ids
+    that were recorded, before the new data lands."""
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=5,
+        blocks_per_chunk=3,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["swa"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=2 * block_size,
+                ),
+            )
+        ],
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    runner.new_request(token_ids=list(range(3 * block_size)))
+    runner.run(decoded_tokens=[0])
+    req_status = scheduler._req_status[str(runner.req_id)]
+    assert overwrite_handler.first_live_chunk_idx(req_status, 0) == 1
+
+    for _ in range(6):
+        runner._run(decoded_tokens=[0] * block_size, complete_transfers=True)
+
+    handler = runner.offloading_spec.handler
+    stored_block_ids = [
+        gpu_spec.block_ids.tolist()
+        for gpu_spec, _ in handler.transfer_specs.values()
+        if isinstance(gpu_spec, GPULoadStoreSpec)
+    ]
+    assert stored_block_ids == [[1, 2, 3], [4, 1, 2]]
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_two_groups_offer_the_chunks_of_every_group(
+    request_runner, async_scheduling: bool
+):
+    """A full-attention group and a sliding-window group share the pool. When
+    another request takes their blocks, the chunks of both groups are stored."""
+    attention = dict(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    runner, offers, _ = _make_lazy_runner_with_groups(
+        request_runner,
+        async_scheduling,
+        num_gpu_blocks=14,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(**attention)),
+            make_kv_cache_group(
+                ["swa"], sliding_window_layer(**attention, sliding_window=8)
+            ),
+        ],
+    )
+    overwrite_handler = _on_overwrite(runner.connector_scheduler)
+    runner.new_request(token_ids=list(range(20)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    first_keys = _recorded_keys(overwrite_handler)
+    assert {get_offload_group_idx(key) for key in first_keys} == {0, 1}
+
+    offers.clear()
+    runner.new_request(token_ids=list(range(100, 120)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    offered_keys = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert set(offered_keys) <= first_keys
+    assert {get_offload_group_idx(key) for key in offered_keys} == {0, 1}
+
+
+def test_overwrite_store_jobs_keep_null_placeholders(request_runner):
+    """A chunk keeps 0 for each null block, like the eager path, so the blocks
+    after a null keep their offsets. One job holds every dying chunk."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=40,
+        async_scheduling=False,
+        blocks_per_chunk=4,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    chunks = [
+        GpuChunk("k1", 0, 1, (10, 11, 12, 13), ("b10", "b11", "b12", "b13")),
+        # A leading null block.
+        GpuChunk("k2", 0, 2, (0, 0, 30, 31), (None, None, "b30", "b31")),
+        GpuChunk("k3", 0, 3, (20, 21, 22, 23), ("b20", "b21", "b22", "b23")),
+        # A trailing null block.
+        GpuChunk("k4", 0, 4, (50, 51, 0, 0), ("b50", "b51", None, None)),
+    ]
+    overwrite_handler._overwrite_map.add(chunks)
+    # One block of each chunk is enough to overwrite the chunk.
+    overwrite_handler._allocated_block_keys = {
+        10: None,
+        20: None,
+        30: None,
+        50: None,
+    }
+
+    sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_OVERWRITE)
+    overwrite_handler._build_overwrite_store_jobs(sink)
+    store_jobs = sink.jobs
+
+    assert [
+        (
+            cast(GPULoadStoreSpec, job.src_spec).block_ids.tolist(),
+            cast(GPULoadStoreSpec, job.src_spec).group_sizes,
+            cast(GPULoadStoreSpec, job.src_spec).block_indices,
+            cast(MockLoadStoreSpec, job.dst_spec).offload_keys,
+        )
+        for job in store_jobs.values()
+    ] == [
+        (
+            [50, 51, 0, 0, 20, 21, 22, 23, 0, 0, 30, 31, 10, 11, 12, 13],
+            [16],
+            [16],
+            ["k4", "k3", "k2", "k1"],
+        )
+    ]
+    assert scheduler._current_batch_jobs_to_flush == set(store_jobs)
+    assert overwrite_handler._overwrite_map.by_block == {}
+    runner.manager.prepare_store.assert_called_once_with(
+        ["k4", "k3", "k2", "k1"], None, trigger=StoreTrigger.ON_OVERWRITE
+    )
+
+
+def test_overwrite_keeps_chunk_of_block_with_same_data(request_runner):
+    """A block keeps its chunks only if the new owner expects the same block key.
+
+    A prefix hit on one block of a chunk keeps the chunk, even when the chunk
+    key of the new owner is different.
+    """
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    overwrite_handler = _on_overwrite(runner.connector_scheduler)
+    kept = GpuChunk("k1", 0, 0, (10, 11), ("b10", "b11"))
+    overwritten = GpuChunk("k2", 0, 1, (20, 21), ("b20", "b21"))
+    overwrite_handler._overwrite_map.add([kept, overwritten])
+
+    assert overwrite_handler._overwrite_map.take_overwritten(
+        cast(dict[int, OffloadKey | None], {10: "b10", 20: "b99"})
+    ) == [overwritten]
+    assert overwrite_handler._overwrite_map.by_block == {10: [kept], 11: [kept]}
+
+
+def test_overwrite_takes_all_chunks_of_a_shared_block(request_runner):
+    """Two chunks that share a block both die when the shared block dies."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    overwrite_handler = _on_overwrite(runner.connector_scheduler)
+    chunks = [
+        GpuChunk("k1", 0, 0, (10, 11), ("b10", "b11")),
+        GpuChunk("k2", 0, 0, (10, 12), ("b10", "b12")),
+    ]
+    overwrite_handler._overwrite_map.add(chunks)
+
+    assert overwrite_handler._overwrite_map.take_overwritten({10: None}) == chunks
+    assert overwrite_handler._overwrite_map.by_block == {}
+
+
+def test_overwrite_map_drops_a_loading_chunk_whose_block_is_reused():
+    """A late load completion must not record a chunk on a reused block."""
+    overwrite_map = OverwriteMap()
+    loading = GpuChunk("k1", 0, 0, (10, 11), ("b10", "b11"))
+    overwrite_map.add_load("r", [loading])
+
+    assert overwrite_map.take_overwritten({10: None}) == []
+    overwrite_map.complete_load("r", written=True)
+    assert overwrite_map.by_block == {}
+    assert overwrite_map.pending_loads == {}
+    assert overwrite_map._loading == {}
+
+
+def test_overwrite_map_keeps_the_chunks_of_a_written_load():
+    """A completed load leaves its chunks in the map, to store at overwrite."""
+    overwrite_map = OverwriteMap()
+    chunk = GpuChunk("k1", 0, 0, (10, 11), ("b10", "b11"))
+    overwrite_map.add_load("r", [chunk])
+    assert (
+        overwrite_map.take_overwritten(cast(dict[int, OffloadKey | None], {10: "b10"}))
+        == []
+    )
+
+    overwrite_map.complete_load("r", written=True)
+
+    assert overwrite_map.by_block == {10: [chunk], 11: [chunk]}
+    assert overwrite_map.pending_loads == {}
+    assert overwrite_map._loading == {}
+    assert overwrite_map.take_overwritten({10: None}) == [chunk]
+
+
+def test_overwrite_map_removes_the_chunks_of_a_failed_load():
+    """A failed load wrote nothing, so its chunks must not be stored."""
+    overwrite_map = OverwriteMap()
+    chunk = GpuChunk("k1", 0, 0, (10, 11), ("b10", "b11"))
+    overwrite_map.add_load("r", [chunk])
+
+    overwrite_map.complete_load("r", written=False)
+
+    assert overwrite_map.by_block == {}
+    assert overwrite_map.pending_loads == {}
+    assert overwrite_map._loading == {}
+
+
+def test_overwrite_map_skips_a_chunk_with_no_block(request_runner):
+    """A chunk with only null blocks has nothing to store."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    overwrite_handler = _on_overwrite(runner.connector_scheduler)
+    overwrite_handler._overwrite_map.add([GpuChunk("k1", 0, 0, (), ())])
+
+    assert overwrite_handler._overwrite_map.by_block == {}
+
+
+def test_overwrite_stores_one_copy_of_a_key(request_runner):
+    """Two dying chunks with the same key give one store."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=40,
+        async_scheduling=False,
+        blocks_per_chunk=2,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    overwrite_handler._overwrite_map.add(
+        [
+            GpuChunk("k1", 0, 1, (10, 11), ("b10", "b11")),
+            GpuChunk("k1", 0, 1, (20, 21), ("b20", "b21")),
+        ]
+    )
+    overwrite_handler._allocated_block_keys = {10: None, 20: None}
+
+    sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_OVERWRITE)
+    overwrite_handler._build_overwrite_store_jobs(sink)
+    store_jobs = sink.jobs
+
+    assert [
+        cast(MockLoadStoreSpec, job.dst_spec).offload_keys
+        for job in store_jobs.values()
+    ] == [["k1"]]
+    assert overwrite_handler._overwrite_map.by_block == {}
+
+
+def test_allocated_blocks_of_other_groups_get_new_data(request_runner):
+    """A group that is not offloaded shares the block pool, so its blocks die."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    req_status = SimpleNamespace(req=SimpleNamespace(block_hashes=[BlockHash(b"h0")]))
+
+    scheduler._notify_blocks_allocated(req_status, ([5], [7]), [0])
+    overwrite_handler.on_blocks_allocated({5, 7})
+
+    assert overwrite_handler._allocated_block_keys == {
+        5: make_offload_key(BlockHash(b"h0"), 0),
+        7: None,
+    }
+
+
+def test_copy_destination_keeps_the_block_key_of_its_owner(request_runner):
+    """A CoW destination in a block table is not new data for its own chunk."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+    )
+    scheduler = runner.connector_scheduler
+    overwrite_handler = _on_overwrite(scheduler)
+    overwrite_handler._allocated_block_keys = cast(
+        dict[int, OffloadKey | None], {5: "b5"}
+    )
+    scheduler_output = SimpleNamespace(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], resumed_req_ids=set()
+        ),
+        finished_req_ids=set(),
+        num_scheduled_tokens={},
+        new_block_ids_to_zero=[],
+        kv_cache_block_copies=[KVCacheBlockCopy(1, 5), KVCacheBlockCopy(2, 6)],
+        mamba_prefill_checkpoints={},
+    )
+
+    scheduler._update_req_states(scheduler_output)
+    overwrite_handler.on_blocks_allocated(
+        scheduler._current_batch_write_candidate_block_ids
+    )
+
+    assert overwrite_handler._allocated_block_keys == {5: "b5", 6: None}
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_load_target_is_flushed_before_load(
+    request_runner, async_scheduling: bool
+):
+    """A load into a block of a finished request first stores the old chunk."""
+    # Async scheduling allocates one more block for the first request.
+    runner, offers, _ = _make_lazy_runner(
+        request_runner, async_scheduling, num_gpu_blocks=5 if async_scheduling else 4
+    )
+    runner.new_request(token_ids=list(range(12)))
+    runner.run(decoded_tokens=[EOS_TOKEN_ID])
+    overwrite_handler = _on_overwrite(runner.connector_scheduler)
+    first_keys = {
+        chunk.key
+        for chunks in overwrite_handler._overwrite_map.by_block.values()
+        for chunk in chunks
+    }
+
+    handler = runner.offloading_spec.handler
+    worker_calls: list[str] = []
+    flush, submit_load = handler.make_compute_wait, handler.submit_load
+
+    def record_flush(job_ids):
+        worker_calls.append("flush")
+        flush(job_ids)
+
+    def record_submit_load(job_id, src_spec, dst_spec):
+        worker_calls.append("load")
+        return submit_load(job_id, src_spec, dst_spec)
+
+    handler.make_compute_wait = record_flush
+    handler.submit_load = record_submit_load
+    # All the free blocks belong to the first request.
+    offers.clear()
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
+    runner.new_request(token_ids=list(range(100, 112)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    assert set(_offered_keys(offers, StoreTrigger.ON_OVERWRITE)) == first_keys
+    assert worker_calls.index("flush") < worker_calls.index("load")
+    assert not runner.connector_scheduler._job_statuses
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_lazy_offers_loaded_chunks_at_overwrite(request_runner, async_scheduling: bool):
+    """The CPU can evict a loaded chunk while HBM holds it, so HBM must offer it."""
+    runner, offers, _ = _make_lazy_runner(
+        request_runner, async_scheduling, num_gpu_blocks=5 if async_scheduling else 4
+    )
+    loaded_keys: list = []
+    prepare_load = runner.manager.prepare_load
+
+    def record_prepare_load(keys, req_context):
+        loaded_keys.extend(keys)
+        return prepare_load(keys, req_context)
+
+    runner.manager.prepare_load = record_prepare_load
+    scheduler = runner.connector_scheduler
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
+    runner.new_request(token_ids=list(range(12)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    assert len(loaded_keys) == 2
+
+    del scheduler._maximal_prefix_lookup
+    offers.clear()
+    # All the free blocks belong to the first request.
+    runner.new_request(token_ids=list(range(100, 112)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    assert set(loaded_keys) <= set(_offered_keys(offers, StoreTrigger.ON_OVERWRITE))
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_a_failed_load_is_not_offered_at_overwrite(
+    request_runner, async_scheduling: bool
+):
+    """A failed load never wrote the blocks, so they hold no chunk to store."""
+    runner, offers, _ = _make_lazy_runner(
+        request_runner, async_scheduling, num_gpu_blocks=5 if async_scheduling else 4
+    )
+    loaded_keys: list = []
+    prepare_load = runner.manager.prepare_load
+
+    def record_prepare_load(keys, req_context):
+        loaded_keys.extend(keys)
+        return prepare_load(keys, req_context)
+
+    runner.manager.prepare_load = record_prepare_load
+    runner.offloading_spec.handler.fail_loads = True
+    scheduler = runner.connector_scheduler
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
+    runner.new_request(token_ids=list(range(12)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    assert loaded_keys
+    # The load failed: its chunks did not go in the map, and none is pending.
+    assert _on_overwrite(scheduler)._overwrite_map.pending_loads == {}
+
+    del scheduler._maximal_prefix_lookup
+    offers.clear()
+    runner.new_request(token_ids=list(range(100, 112)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    assert not set(loaded_keys) & set(_offered_keys(offers, StoreTrigger.ON_OVERWRITE))
+
+
+def test_a_load_completing_after_its_blocks_were_reused_records_nothing(
+    request_runner,
+):
+    """A late load completion must not record its chunks on reused blocks.
+
+    Recording them would make a later store copy the new owner's data under
+    the loaded key. A request that waits for its load keeps its blocks, so the
+    reuse is injected here rather than driven by the scheduler.
+    """
+    runner, offers, _ = _make_lazy_runner(request_runner, False, num_gpu_blocks=8)
+    scheduler = runner.connector_scheduler
+    overwrite_map = _on_overwrite(scheduler)._overwrite_map
+    loaded_keys: list = []
+    prepare_load = runner.manager.prepare_load
+
+    def record_prepare_load(keys, req_context):
+        loaded_keys.extend(keys)
+        return prepare_load(keys, req_context)
+
+    runner.manager.prepare_load = record_prepare_load
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
+    runner.new_request(token_ids=list(range(12)))
+    # The load stays in flight, and holds the request in WAITING_FOR_REMOTE_KVS.
+    runner._run(decoded_tokens=[], complete_transfers=False)
+    assert loaded_keys
+    block_ids = list(runner.gpu_blocks)
+    assert block_ids
+
+    # The block pool gives the blocks to a request that writes new data.
+    offers.clear()
+    assert overwrite_map.take_overwritten(dict.fromkeys(block_ids)) == []
+
+    # The load completes after the reuse.
+    runner.offloading_spec.complete_transfers()
+    runner._run(decoded_tokens=[], complete_transfers=False)
+
+    recorded = {
+        chunk.key for chunks in overwrite_map.by_block.values() for chunk in chunks
+    }
+    assert not set(loaded_keys) & recorded
+    assert not set(loaded_keys) & set(_offered_keys(offers, StoreTrigger.ON_OVERWRITE))
+    assert overwrite_map.pending_loads == {}
+
+
+def _offers_per_trigger(
+    request_runner, store_when: list[str], async_scheduling: bool
+) -> dict[StoreTrigger, list[tuple[tuple, bool]]]:
+    """Run loads, compute stores and overwrites, and record each offer.
+
+    The manager accepts every offered key, so each handler sees the same
+    manager answers with or without the other handlers.
+    """
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=8,
+        async_scheduling=async_scheduling,
+        extra_config_overrides={
+            "store_when": store_when,
+            "self_describing_kv_events": False,
+        },
+    )
+    offers: dict[StoreTrigger, list[tuple[tuple, bool]]] = {}
+
+    def prepare_store(keys, req_context, trigger):
+        offers.setdefault(trigger, []).append((tuple(keys), req_context is None))
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = prepare_store
+    scheduler = runner.connector_scheduler
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
+    runner.new_request(token_ids=list(range(12)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    del scheduler._maximal_prefix_lookup
+    for start in (100, 200):
+        runner.new_request(token_ids=list(range(start, start + 20)))
+        runner._run(decoded_tokens=[1, EOS_TOKEN_ID], complete_transfers=True)
+    return offers
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_store_handlers_do_not_depend_on_each_other(
+    request_runner, async_scheduling: bool
+):
+    """Each handler makes the same offers alone, with the other handler, and
+    in either order."""
+    alone = {
+        trigger: _offers_per_trigger(request_runner, [trigger.value], async_scheduling)
+        for trigger in (StoreTrigger.ON_COMPUTE, StoreTrigger.ON_OVERWRITE)
+    }
+    for order in (
+        ["on_compute", "on_overwrite"],
+        ["on_overwrite", "on_compute"],
+    ):
+        together = _offers_per_trigger(request_runner, order, async_scheduling)
+        for trigger, offers in alone.items():
+            assert offers[trigger]
+            assert together[trigger] == offers[trigger], (order, trigger)
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
@@ -4752,7 +5700,7 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
         stored_keys.update(keys)
         return generate_store_output(keys)
 
-    runner.manager.lookup.side_effect = lambda key, req_context: (
+    runner.manager.lookup.side_effect = lambda key, req_context, **_: (
         LookupResult.HIT if key in stored_keys else LookupResult.MISS
     )
 
@@ -7157,7 +8105,7 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retain
     # Verify that loads still work correctly for the stored SWA blocks.
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[0] * num_tokens + [1])
-    runner.manager.lookup.side_effect = lambda key, ctx: (
+    runner.manager.lookup.side_effect = lambda key, ctx, **_: (
         LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
     )
     runner.run(
@@ -8668,9 +9616,9 @@ class TestMambaHybridOffloadServing:
     MAMBA_BLOCK = 16
     PROMPT_TOKENS = 28  # 7 hash blocks; 1 full mamba chunk
 
-    def _make_scheduler(self):
+    def _make_scheduler(self, **extra_config):
         vllm_config = _make_vllm_config(
-            extra_config={"self_describing_kv_events": True}
+            extra_config={"self_describing_kv_events": True, **extra_config}
         )
         vllm_config.cache_config.block_size = self.BLOCK
         vllm_config.cache_config.prefix_match_unit = self.BLOCK
@@ -8707,7 +9655,7 @@ class TestMambaHybridOffloadServing:
     def _roundtrip_served_tokens(self, scheduler) -> int:
         """Request A: prompt-only store, finish; request A2: served tokens."""
         stored: set = set()
-        _as_mock(scheduler.manager.lookup).side_effect = lambda key, ctx: (
+        _as_mock(scheduler.manager.lookup).side_effect = lambda key, ctx, **_: (
             LookupResult.HIT if key in stored else LookupResult.MISS
         )
         _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -8786,6 +9734,72 @@ class TestMambaHybridOffloadServing:
 
     def test_stored_mamba_checkpoint_is_reusable(self):
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
+    def test_lazy_mode_leaves_the_mamba_boundary_to_the_handoff_handler(self):
+        """The lazy mode needs no Mamba refusal: the layout adds the handoff
+        handler for a mamba-align group, and that handler stores the group."""
+        scheduler = self._make_scheduler(
+            store_when=["on_overwrite"], self_describing_kv_events=False
+        )
+        assert list(scheduler._store_handlers) == [
+            StoreTrigger.ON_HANDOFF,
+            StoreTrigger.ON_OVERWRITE,
+        ]
+        _as_mock(scheduler.manager.prepare_store).side_effect = (
+            lambda keys, ctx, trigger: (generate_store_output(list(keys)))
+        )
+
+        request = MagicMock()
+        request.request_id = "A"
+        request.kv_transfer_params = None
+        request.num_prompt_tokens = self.PROMPT_TOKENS
+        request.num_tokens = self.PROMPT_TOKENS
+        request.num_computed_tokens = 0
+        request.block_hashes = [
+            BlockHash(f"h{i}".encode()) for i in range(self.PROMPT_TOKENS // self.BLOCK)
+        ]
+        request.all_token_ids = list(range(self.PROMPT_TOKENS))
+        request.lora_request = None
+        request.is_finished.return_value = False
+        request.status = None
+        scheduler.on_new_request(request)
+        req_status = scheduler._req_status["A"]
+        req_status.num_locally_computed_tokens = 0
+        req_status.group_states[0].block_ids[:] = list(
+            range(1, self.PROMPT_TOKENS // self.BLOCK + 1)
+        )
+        req_status.group_states[1].block_ids[:] = [101]
+
+        out = SimpleNamespace(
+            num_scheduled_tokens={"A": self.PROMPT_TOKENS},
+            finished_req_ids=set(),
+            kv_connector_block_state=KVConnectorBlockState(
+                req_ids=set(),
+                resolve_block_ids={}.__getitem__,
+                boundary_state_offloads={"A": [(1, 101, self.MAMBA_BLOCK)]},
+            ),
+        )
+        for handler in scheduler._store_handlers.values():
+            sink = scheduler_module._StoreJobSink(scheduler, handler.trigger)
+            handler.build_store_jobs(out, scheduler._req_status, sink)
+
+        offers = [
+            (call.args[0], call.kwargs["trigger"])
+            for call in _as_mock(scheduler.manager.prepare_store).call_args_list
+        ]
+        # The mamba group is stored, and only the handoff handler asks for it.
+        assert offers
+        assert {trigger for _, trigger in offers} == {StoreTrigger.ON_HANDOFF}
+        assert all(
+            get_offload_group_idx(key) == 1 for keys, _ in offers for key in keys
+        )
+
+    def test_lazy_mode_accepts_a_mamba_layout(self):
+        """A Mamba layout needs zeroing, which the flush orders before the copy."""
+        scheduler = self._make_scheduler(
+            store_when=["on_overwrite"], self_describing_kv_events=False
+        )
+        assert _on_overwrite(scheduler)
+        assert _on_handoff(scheduler)
 
 
 def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):

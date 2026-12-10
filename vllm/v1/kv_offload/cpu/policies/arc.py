@@ -90,7 +90,12 @@ class ARCCachePolicy(CachePolicy):
             self._running_by_request[req_context.req_id] = state
         return state
 
-    def _track_running(self, key: OffloadKey, req_context: ReqContext) -> None:
+    def _track_running(
+        self, key: OffloadKey, req_context: ReqContext | None
+    ) -> None:
+        # A request-free store has no running position.
+        if req_context is None:
+            return
         position = req_context.get_offload_key_position(key)
         if position is None:
             return
@@ -107,6 +112,14 @@ class ARCCachePolicy(CachePolicy):
             self._running[key] = {req_context.req_id: position}
         else:
             owners[req_context.req_id] = position
+    def _reuse_t1(self, key: OffloadKey) -> None:
+        """Apply one observed reuse of a T1 chunk.
+
+        The chunk leaves its running request (T2 holds no running order)
+        and moves to the frequent list.
+        """
+        self._release_running(key)
+        self.t2[key] = self.t1.pop(key)
 
     @override
     def get(self, key: OffloadKey) -> ChunkStatus | None:
@@ -114,7 +127,7 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext | None
     ) -> None:
         self.t1[key] = chunk
         self.b1.pop(key, None)
@@ -123,8 +136,19 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def on_request_access(
-        self, keys: Iterable[OffloadKey], req_context: ReqContext
+        self, keys: Iterable[OffloadKey], req_context: ReqContext | None
     ) -> None:
+        if req_context is None:
+            # The store runs after the request finished, so no position is
+            # available. A chunk that this tier already holds was in HBM again,
+            # so it was used again: promote it, as a request reuse does. The
+            # keys come deepest first, so the prefix keeps the newest rank.
+            for key in keys:
+                if key in self.t1:
+                    self._reuse_t1(key)
+                elif key in self.t2:
+                    self.t2.move_to_end(key)
+            return
         for key in keys:
             if key not in self.t1:
                 continue
@@ -154,7 +178,7 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def on_store_miss(
-        self, keys: Iterable[OffloadKey], req_context: ReqContext
+        self, keys: Iterable[OffloadKey], req_context: ReqContext | None
     ) -> None:
         for key in reversed(list(keys)):
             self._adapt_to_ghost_hit(key)
@@ -187,9 +211,7 @@ class ARCCachePolicy(CachePolicy):
 
             # Ready chunks reused by this request count as one access.
             if key in reused_keys and key in self.t1:
-                self._release_running(key)
-                chunk = self.t1.pop(key)
-                self.t2[key] = chunk
+                self._reuse_t1(key)
             elif key in reused_keys and key in self.t2:
                 self.t2.move_to_end(key)
 
