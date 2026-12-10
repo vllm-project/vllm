@@ -4,6 +4,7 @@
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import numpy as np
 import pytest
 from transformers import GPT2Config
 
@@ -452,6 +453,18 @@ class TestResolveChatParamsTemplateKwargs:
             template_kwargs={"foo": "resolver"},
         )
         assert resolved.chat_template_kwargs["foo"] == "request"
+
+    def test_array_kwarg_overrides_config_default(self, make_renderer) -> None:
+        renderer = make_renderer(
+            chat_template_config=_make_config(
+                default_chat_template_kwargs={"suffix": ["default"]}
+            )
+        )
+        suffix = np.array(["explicit", "override"])
+        resolved = _call_resolve(
+            renderer, _make_chat_params(chat_template_kwargs={"suffix": suffix})
+        )
+        assert resolved.chat_template_kwargs["suffix"] is suffix
 
     @pytest.mark.parametrize(
         ("value", "expected"),

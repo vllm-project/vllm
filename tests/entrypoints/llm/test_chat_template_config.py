@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import numpy as np
-
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 
@@ -31,7 +29,7 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
         runner.llm.enqueue_chat(
             messages,
             params,
-            chat_template_kwargs={"suffix": np.array(["explicit", "override"])},
+            chat_template_kwargs={"suffix": ["explicit", "override"]},
         )
         (override_output,) = runner.llm.wait_for_completion()
         tokenizer = runner.llm.get_tokenizer()

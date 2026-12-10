@@ -3,8 +3,6 @@
 
 import json
 
-import numpy as np
-
 from vllm import PoolingParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 
@@ -44,7 +42,7 @@ def test_score_uses_constructor_template_config(vllm_runner):
             query,
             document,
             pooling_params=PoolingParams(
-                extra_kwargs={"chat_template_kwargs": {"prefix": np.array([1, 2])}}
+                extra_kwargs={"chat_template_kwargs": {"prefix": [1, 2]}}
             ),
             tokenization_kwargs={"add_special_tokens": False},
             use_tqdm=False,
