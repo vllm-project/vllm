@@ -1136,7 +1136,7 @@ def test_ple_split_embedding_matches_pinned_table(
     fp8_checkpoint: bool,
 ) -> None:
     """`gpu_resident_gib` serves the same rows as the fully pinned table, reads
-    the leading rows from GPU memory, and never touches their host pages."""
+    the leading rows from GPU memory, and never touches the full-shape weight."""
     rank = 1
     _mock_etp_group(monkeypatch, world_size=2, rank=rank)
     for module in (embedding_module, parameter_module):
@@ -1154,7 +1154,7 @@ def test_ple_split_embedding_matches_pinned_table(
         if fp8_checkpoint
         else Qwen4ExpPLEUnquantizedEmbeddingMethod
     )
-    # 512-byte rows: a 2 MiB host block holds 4096 rows, so 4.5 MiB keeps 8192.
+    # 512-byte rows: 4.5 MiB keeps 9216 rows on the GPU.
     dim, rank_rows = 512 // dtype.itemsize, 3 * 4096
     table = torch.randn(2 * rank_rows, dim).to(dtype)
     layers = []
@@ -1177,16 +1177,16 @@ def test_ple_split_embedding_matches_pinned_table(
             )
         layers.append(layer)
     split, pinned = layers
-    assert split._device_rows == 8192
+    assert split._device_rows == 9216
     assert split._device_weight.device.type == "cuda"
     host = split.weight.data_ptr()
-    assert _resident_bytes(host, host + 8192 * 512) == 0
+    assert _resident_bytes(host, host + split.weight.nbytes) == 0
     ids = torch.tensor(
         [
-            [rank_rows, rank_rows + 8191],
-            [rank_rows + 8192, 2 * rank_rows - 1],
+            [rank_rows, rank_rows + 9215],
+            [rank_rows + 9216, 2 * rank_rows - 1],
             [0, rank_rows - 1],
-            [2 * rank_rows + 3, rank_rows + 9000],
+            [2 * rank_rows + 3, rank_rows + 10000],
         ],
         device="cuda:0",
     )

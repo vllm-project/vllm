@@ -7,7 +7,6 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
-import math
 import mmap
 import threading
 import weakref
@@ -973,18 +972,13 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         )
 
 
-# The host rows start on a huge-page boundary so they can be backed by THP.
-_HUGE_PAGE_BYTES = 2 << 20
-
-
 class Qwen4ExpPLESplitHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     """Pinned-host PLE table whose leading rows live in GPU memory.
 
     With `EngramConfig.gpu_resident_gib`, local rows below `_device_rows` are
-    loaded into a device tensor. The full-shape host weight is an anonymous
-    mapping whose pages for those rows are never touched, so they take no host
-    memory; only the remaining rows are registered with CUDA, at their exact
-    size.
+    loaded into a device tensor and only the remaining rows into a registered
+    host table. The full-shape weight is an anonymous mapping that is never
+    written, so it takes no host memory.
     """
 
     def __init__(
@@ -1013,43 +1007,33 @@ class Qwen4ExpPLESplitHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         engram_config = get_current_vllm_config().engram_config
         assert engram_config is not None
         row_bytes = embedding_dim * dtype.itemsize
-        align = math.lcm(row_bytes, _HUGE_PAGE_BYTES) // row_bytes
-        # At least one aligned block of rows stays on the host.
+        # At least one row stays on the host.
         device_rows = min(
             int(engram_config.gpu_resident_gib * 2**30) // row_bytes,
             num_embeddings - 1,
         )
-        device_rows = device_rows // align * align
-        num_bytes = num_embeddings * row_bytes
-        offset = device_rows * row_bytes
-        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-        mapping.madvise(mmap.MADV_HUGEPAGE, offset, num_bytes - offset)
-        owner = np.frombuffer(mapping, dtype=np.uint8)
-        # Fault the host pages in before CUDA pins them, so they can be huge.
-        owner[offset :: mmap.PAGESIZE] = 0
-        pointer = owner.ctypes.data + offset
-        result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes - offset, 0)
-        if result.value != 0:
-            raise RuntimeError(f"cudaHostRegister of the PLE table failed: {result}")
-        finalizer = weakref.finalize(
-            owner, DPSharedEngramStorage._unregister, mapping, pointer
-        )
-        finalizer.atexit = False  # type: ignore[misc]
-        # Its own storage, so that `is_pinned` sees the registered address.
-        self._host_weight = (
-            torch.from_numpy(owner[offset:]).view(dtype).view(-1, embedding_dim)
-        )
-        if not self._host_weight.is_pinned():
-            raise RuntimeError("CUDA did not pin the registered PLE table rows")
+        host_rows = num_embeddings - device_rows
+        self._host_weight = _registered_host_table(host_rows, embedding_dim, dtype)
+        if self._host_weight is None:
+            self._host_weight = torch.empty(
+                host_rows, embedding_dim, dtype=dtype, device="cpu", pin_memory=True
+            )
         self._device_rows = device_rows
         self._device_weight = torch.empty(device_rows, embedding_dim, dtype=dtype)
         logger.info(
             "PLE table: %.2f GiB of rows in %s memory, %.2f GiB pinned in host memory",
-            offset / 2**30,
+            device_rows * row_bytes / 2**30,
             self._device_weight.device,
-            (num_bytes - offset) / 2**30,
+            host_rows * row_bytes / 2**30,
         )
-        return torch.from_numpy(owner).view(dtype).view(num_embeddings, embedding_dim)
+        mapping = mmap.mmap(
+            -1, num_embeddings * row_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+        )
+        return (
+            torch.frombuffer(mapping, dtype=torch.uint8)
+            .view(dtype)
+            .view(num_embeddings, embedding_dim)
+        )
 
     def _pinned_rows(self) -> torch.Tensor:
         return self._host_weight
@@ -1081,7 +1065,9 @@ class Qwen4ExpPLESplitHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 )
             if device_rows < rows:
                 copy_weight_(
-                    param.narrow(0, start + device_rows, rows - device_rows),
+                    self._host_weight.narrow(
+                        0, start + device_rows - self._device_rows, rows - device_rows
+                    ),
                     source[device_rows:],
                 )
 
