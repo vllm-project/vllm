@@ -7,7 +7,8 @@ the configuration helpers so model construction stays import-light.
 
 Packed candidate rows (the "B'" layout), int32 `[T, N + N/32]` per rank,
 N a multiple of 32, local index `l` = the token's position in this rank's
-shard (global id `l * W + rank`, interleave 1), `l < 2**17`:
+shard (at any DCP interleave I: global id `((l // I) * W + rank) * I + l % I`,
+`dcp_interleave`), `l < 2**17`:
 
 - word `j < N`: `(ord16(s) << 16) | (0xFFFF - (l & 0xFFFF))` as uint32,
   where `s` is the bf16 score bits and `ord16(s) = s | 0x8000` for
@@ -50,9 +51,13 @@ def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
     (no DCP, more than `MAX_WORLD_SIZE` DCP ranks, PCP, a top-k backend
     other than auto / deep_select, not SM100, no CuTe DSL / DeepSelect, or
     local token indices that do not fit `LOCAL_INDEX_BITS`)."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len_bound
+
     parallel_config = vllm_config.parallel_config
     world_size = parallel_config.decode_context_parallel_size
-    max_local_len = -(-vllm_config.model_config.max_model_len // world_size)
+    # The longest local shard at the largest interleave the engine can still
+    # resolve to (a NIXL P/D instance's is raised to the KV block later).
+    max_local_len = local_max_len_bound(vllm_config) if world_size > 1 else 0
     if (
         world_size <= 1
         or world_size > MAX_WORLD_SIZE
@@ -161,10 +166,9 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
     _MERGE_MAX_ROWS[(topk, local_topk)] = max_rows
     # The round-1 multicast mailbox (and its memory) only when the one-round
     # exchange was selected, and only on an instance that decodes.
-    want_mailbox = (
-        one_round_exchange_selected(vllm_config)
-        and not _prefill_only(vllm_config)
-        and _interleave_stays_one(vllm_config)
+    # (any interleave: the packed rows carry local positions)
+    want_mailbox = one_round_exchange_selected(vllm_config) and not _prefill_only(
+        vllm_config
     )
     mailbox = want_mailbox and init_dcp_topk_mailbox(topk, local_topk, group)
     if vllm_config.kernel_config.enable_jit_warmup:
@@ -173,6 +177,8 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
             local_topk,
             parallel_config.decode_context_parallel_size,
             mailbox=mailbox,
+            # the stock op's global ids, at the interleave final at warmup
+            interleave=parallel_config,
         )
     logger.info_once(
         "DSA DCP top-k merge: exact one-round merge of each rank's local "
@@ -211,30 +217,12 @@ def _prefill_only(vllm_config: Any) -> bool:
 
 
 def _interleave_stays_one(vllm_config: Any) -> bool:
-    """Whether DCP keeps sharding the KV cache token by token (interleave 1):
-    the packed ids decode as `local * W + rank`, so at another interleave no
-    stock decode step takes the merge. Model construction runs before
-    `VllmConfig.adjust_dcp_kv_cache_interleave_size` finalizes a P/D
-    instance's interleave (the deprecated `dcp_kv_cache_interleave_size`
-    overrides it, and NIXL raises an interleave that was not set explicitly to
-    the block size), so this reads the inputs of that decision."""
-    parallel_config = vllm_config.parallel_config
-    if getattr(parallel_config, "cp_kv_cache_interleave_size", 1) != 1:
-        return False
-    kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if kv_transfer is None or not kv_transfer.is_kv_transfer_instance:
-        return True
-    if getattr(parallel_config, "dcp_kv_cache_interleave_size", 1) > 1:
-        return False
-    if not getattr(parallel_config, "_allow_auto_resolve_cp_interleave_size", False):
-        return True
-    # The connectors whose interleave the engine raises to the block size.
-    if kv_transfer.has_connector("NixlPullConnector"):
-        return False
-    return not (
-        kv_transfer.has_connector("MoRIIOConnector")
-        and getattr(vllm_config, "speculative_config", None) is None
-    )
+    """Whether the final DCP interleave is 1, decided at model construction
+    (`dcp_interleave.interleave_stays_one`). The merge no longer depends on
+    it; kept for callers that report the interleave."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import interleave_stays_one
+
+    return interleave_stays_one(vllm_config)
 
 
 def dcp_topk_merge_has_mailbox(topk: int, local_topk: int) -> bool:
@@ -264,18 +252,22 @@ def one_round_dcp_topk_exchange(
 ) -> bool | None:
     """`SparseAttnIndexer.register_dcp_topk_exchange` implementation: the
     local top-k and the DCP merge of one decode step in one call, writing
-    the global top-K ids into `topk_indices` `[T, K]`. Returns None (the
-    stock top-k + merge run) when the step is not covered: no merge for this
-    K, interleave other than 1, more rows than the rescue workspace holds, or
-    logits DeepSelect cannot read as bf16. Every input of that decision is
-    the same on every DCP rank, so all ranks take the same path."""
+    the global top-K ids (at the KV's DCP interleave `cp_interleave`) into
+    `topk_indices` `[T, K]`. Returns None (the stock top-k + merge run) when the
+    step is not covered: no merge for this K, local positions past
+    `LOCAL_INDEX_BITS`, more rows than the rescue workspace holds, or logits
+    DeepSelect cannot read as bf16. Every input of that decision is the same on
+    every DCP rank, so all ranks take the same path."""
     import torch
+
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
 
     local_topk = _MERGE_INIT.get(topk_tokens, 0)
     num_rows = logits.shape[0]
+    max_local_len = local_max_len(max_model_len, dcp_world_size, cp_interleave)
     if (
         local_topk <= 0
-        or cp_interleave != 1
+        or max_local_len > 1 << LOCAL_INDEX_BITS
         or topk_indices.shape[0] != num_rows
         or not dcp_topk_merge_fits(num_rows, topk_tokens, local_topk)
         or logits.dtype != torch.bfloat16
@@ -291,13 +283,14 @@ def one_round_dcp_topk_exchange(
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import dcp_topk_merge
 
     row_ends = SparseIndexerTopk._row_ends(seq_lens, next_n, num_rows).contiguous()
-    # Interleave 1: local lengths are at most cdiv(max_model_len, W).
+    # Local lengths are at most cdiv(max_model_len, W * I) * I.
     dcp_topk_merge(
         logits,
         row_ends,
         topk_indices,
         local_topk,
-        max_local_len=-(-max_model_len // dcp_world_size),
+        max_local_len=max_local_len,
+        interleave=cp_interleave,
     )
     return True
 

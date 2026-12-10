@@ -6,8 +6,9 @@
 One process per GPU (DCP = TP = world size), the production construction
 gate (`init_dcp_topk_merge`: rank agreement, symmetric rescue workspace)
 and the real all-gather. Every rank builds the same global bf16 logits and
-keeps its interleave-1 shard (columns `rank::W`); the reference is the
-top-K of the union of all ranks' logits. Each world size spawns one group
+keeps its interleave-1 shard (columns `rank::W`; `_check_interleave`: its
+shard at interleaves 64, 896, 1024 and 4096); the reference is the top-K of
+the union of all ranks' logits. Each world size spawns one group
 and runs every case inside it.
 """
 
@@ -119,7 +120,9 @@ def _block_table(num_rows: int, max_local: int) -> torch.Tensor:
     return table.flip(0).view(num_rows, blocks).contiguous()
 
 
-def _assert_rows(group, ids, rows_out, valid_out, req_id, block_table) -> None:
+def _assert_rows(
+    group, ids, rows_out, valid_out, req_id, block_table, interleave: int = 1
+) -> None:
     """Rows and counts are the stock filter/convert of the merged ids, and the
     ranks' owned rows partition the merged set."""
     from vllm.v1.attention.backends.mla.sparse_utils import (
@@ -132,7 +135,7 @@ def _assert_rows(group, ids, rows_out, valid_out, req_id, block_table) -> None:
         ids,
         dcp_size=group.world_size,
         dcp_rank=group.rank_in_group,
-        cp_kv_cache_interleave_size=1,
+        cp_kv_cache_interleave_size=interleave,
         BLOCK_SIZE=_BLOCK,
         BLOCK_STRIDE_ROWS=_BLOCK,
         NUM_TOPK_TOKENS=ids.shape[1],
@@ -142,6 +145,31 @@ def _assert_rows(group, ids, rows_out, valid_out, req_id, block_table) -> None:
     assert _as_lists(rows_out) == _as_lists(ref_rows)
     total = group.all_reduce(valid_out.clone())
     assert torch.equal(total, (ids >= 0).sum(1).int())
+
+
+def _shard_interleaved(
+    logits: torch.Tensor, ends: torch.Tensor, world: int, rank: int, interleave: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_shard` at a DCP interleave: rank r holds the `interleave`-token chunks
+    r, r + W, ... in global order (dcp_interleave)."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import (
+        global_of,
+        local_len,
+        local_max_len,
+    )
+
+    num_rows, width = logits.shape
+    local_width = local_max_len(width, world, interleave)
+    padded = -(-local_width // _ROW_ALIGN) * _ROW_ALIGN
+    local = torch.full(
+        (num_rows, padded), float("-inf"), dtype=torch.bfloat16, device="cuda"
+    )
+    pos = torch.arange(local_width, device="cuda")
+    glob = global_of(pos, rank, world, interleave)
+    held = glob < width  # (a prefix: global order)
+    local[:, : int(held.sum())] = logits[:, glob[held]]
+    local_ends = local_len(ends, rank, world, interleave).int()
+    return local, local_ends
 
 
 def _sat_masks(ws, num_rows: int) -> list[int]:
@@ -240,6 +268,69 @@ def _check_cases(group, ws, n: int) -> None:
             if levels == 0:
                 assert _as_lists(ids2) == _as_lists(ids), (name, mode)
             _assert_rows(group, ids2, rows_out, valid_out, req_id, block_table)
+
+
+def _check_interleave(group, ws, n: int) -> None:
+    """The merge at DCP interleaves other than 1: global ids in `[0, end)` whose
+    score multiset is the exact top-K, the same on every rank, and owned rows that
+    are the stock filter of those ids at the interleave. Includes the skew of
+    block interleave: the most recent `I` tokens (one rank's chunk) boosted
+    above every other, so that rank saturates and the rescue runs."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
+        dcp_topk_merge,
+        dcp_topk_merge_rows,
+    )
+
+    world, rank = group.world_size, group.rank_in_group
+    lengths = [100_000, 40_000, 9_000, 70_123, 2_049, 1, 0, 150_000]
+    for seed, interleave in enumerate((64, 896, 1024, 4096)):
+        for skew in (False, True):
+            num_rows = len(lengths)
+            logits, ends = _make_case(lengths, seed=200 + 2 * seed + skew)
+            if skew:
+                out = logits.float()
+                for row, end in enumerate(lengths):
+                    out[row, max(0, end - interleave) : end] += 8.0
+                logits = out.to(torch.bfloat16)
+            local, local_end = _shard_interleaved(
+                logits, ends, world, rank, interleave
+            )
+            bound = local_max_len(max(lengths), world, interleave)
+            ids = torch.full((num_rows, TOPK), -7, dtype=torch.int32, device="cuda")
+            dcp_topk_merge(
+                local, local_end, ids, n, max_local_len=bound, interleave=interleave
+            )
+            what = f"interleave {interleave} skew {skew}"
+            for row, got in enumerate(_as_lists(ids)):
+                assert all(0 <= g < lengths[row] for g in got), (what, row)
+            _assert_exact(ids, logits, ends)
+            _assert_same_on_every_rank(group, ids, what)
+            req_id = torch.arange(num_rows, dtype=torch.int32, device="cuda")
+            block_table = _block_table(num_rows, int(local_end.max()))
+            rows_out = torch.full_like(ids, -7)
+            valid_out = torch.full((num_rows,), -7, dtype=torch.int32, device="cuda")
+            ids2 = torch.full_like(ids, -7)
+            dcp_topk_merge_rows(
+                logits=local,
+                row_ends=local_end,
+                local_topk=n,
+                topk=TOPK,
+                req_id=req_id,
+                block_table=block_table,
+                block_size=_BLOCK,
+                stride_rows=_BLOCK,
+                dcp_rank=rank,
+                rows_out=rows_out,
+                valid_out=valid_out,
+                ids_out=ids2,
+                max_local_len=bound,
+                interleave=interleave,
+            )
+            assert _as_lists(ids2) == _as_lists(ids), what
+            _assert_rows(
+                group, ids2, rows_out, valid_out, req_id, block_table, interleave
+            )
 
 
 def _check_nonfinite(group, n: int) -> None:
@@ -955,6 +1046,7 @@ def run_worker(
                 _check_late_publisher(group, n)
                 _check_graph_stress(group, ws, n, stress_replays)
             _check_cases(group, ws, n)
+            _check_interleave(group, ws, n)
             _check_deterministic(group, ws, n)
             _check_nonfinite(group, n)
             _check_cuda_graph(group, ws, n)

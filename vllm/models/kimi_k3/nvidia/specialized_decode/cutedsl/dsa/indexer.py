@@ -1760,6 +1760,18 @@ def select_outputs(device, rows, topk, fill=-1):
     return out, valid, torch.zeros(rows, dtype=torch.int32, device=device)
 
 
+def dcp_local_len_bound(indexer) -> int:
+    """The longest local shard of a context under DCP, at the indexer's
+    build-time interleave bound (`KimiK3DSAIndexer.dcp_interleave_bound`;
+    `dcp_interleave.bound`), else its interleave now."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
+
+    interleave = getattr(indexer, "dcp_interleave_bound", None)
+    if interleave is None:
+        interleave = indexer.cp_kv_cache_interleave_size
+    return local_max_len(indexer.max_model_len, indexer.dcp_world_size, interleave)
+
+
 def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
     """The fused indexer's buffers of `max_rows` rows, shared by every layer:
     (logits, tops, rows, counts, ends, pitch). `local_topk` > 0: DCP (the
@@ -1769,8 +1781,10 @@ def reserve(indexer, device, max_rows, local_topk=0, blocks=None):
     the KV cache; FusedIndexer (prepare_cache, after the KV cache is allocated)
     then takes the same buffers and allocates nothing."""
     if local_topk:
-        # A rank's keys of a context (interleave 1), in 1 KiB rows.
-        max_local_len = -(-indexer.max_model_len // indexer.dcp_world_size)
+        # A rank's keys of a context, in 1 KiB rows: cdiv(L, W * I) * I at the
+        # largest interleave the engine can still resolve to (reserved before a
+        # NIXL P/D instance's is final; the same pitch at prepare_cache).
+        max_local_len = dcp_local_len_bound(indexer)
         pitch = -(-max_local_len // 512) * 512
         capacity = max_rows * pitch
         width, fill = local_topk + local_topk // 32, 0
@@ -1928,8 +1942,14 @@ class FusedIndexer:
             (unit // 4, 1),
             storage_offset=words.storage_offset() + PAGE * key_bytes // 4,
         )
-        if local_topk:  # a rank's keys of a context (interleave 1)
-            self.max_local_len = -(-indexer.max_model_len // indexer.dcp_world_size)
+        if local_topk:  # a rank's keys of a context (the final interleave)
+            from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
+
+            self.max_local_len = local_max_len(
+                indexer.max_model_len,
+                indexer.dcp_world_size,
+                indexer.cp_kv_cache_interleave_size,
+            )
         buffers = reserve(indexer, device, max_rows, local_topk, blocks)
         self.logits, self.tops, self.out, self.valid, self.ends, self.pitch = buffers
         self.ctas = torch.cuda.get_device_properties(device).multi_processor_count

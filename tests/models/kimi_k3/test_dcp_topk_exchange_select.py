@@ -120,7 +120,13 @@ def _step(rows: int = 8, dtype=torch.bfloat16, interleave: int = 1, **kw):
     [
         ({}, {}, _step()),  # no merge for this top-k
         ({TOPK: 0}, {}, _step()),  # the merge was not set up (fail closed)
-        ({TOPK: 384}, {(TOPK, 384): 64}, _step(interleave=64)),
+        # Any interleave is covered; local positions past LOCAL_INDEX_BITS are
+        # not (cdiv(2**21, 8 * 64) * 64 = 2**18 local keys).
+        (
+            {TOPK: 384},
+            {(TOPK, 384): 64},
+            _step(interleave=64, max_model_len=1 << 21),
+        ),
         ({TOPK: 384}, {(TOPK, 384): 64}, _step(rows=65)),  # past the workspace
         ({TOPK: 384}, {(TOPK, 384): 64}, _step(dtype=torch.float32)),
     ],

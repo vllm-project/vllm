@@ -209,3 +209,88 @@ def test_live_interleave_reads_at_use():
     assert int(live) == 1024
     assert int(di.LiveInterleave(live)) == 1024
     assert int(di.LiveInterleave(64)) == 64
+
+
+# --- The #63 merge's algorithm at any interleave (CPU reference) -----------------
+
+
+def _local_topk(scores: torch.Tensor, n: int):
+    """(scores, local positions) of the top-n under (score desc, position asc)."""
+    order = sorted(range(scores.numel()), key=lambda l: (-float(scores[l]), l))[:n]
+    pos = torch.tensor(order, dtype=torch.int64)
+    return scores[pos], pos
+
+
+def _select(cands: list[tuple[float, int]], k: int) -> list[tuple[float, int]]:
+    """Top-k (score, merge id) under (score desc, merge id asc): the select's
+    total order on its keys `(ord16 << gid_bits) | ~mid`."""
+    return sorted(cands, key=lambda c: (-c[0], c[1]))[:k]
+
+
+def merge_reference(scores, end, world, interleave, topk, local_topk):
+    """The exact one-round merge (kernels.py docstring) in Python: each rank's
+    local top-N as merge ids, the select, the saturation mask, the rescue of
+    saturated rows; returns the selected global ids and the saturation mask."""
+    sent = []
+    for r in range(world):
+        n_r = di.local_len(end, r, world, interleave)
+        pos = torch.arange(n_r)
+        mine = scores[di.global_of(pos, r, world, interleave)]
+        s, l = _local_topk(mine, local_topk)
+        sent.append([(float(a), int(di.merge_id(b, r, world))) for a, b in zip(s, l)])
+    picked = _select([c for rank in sent for c in rank], topk)
+    tau = picked[-1][0] if len(picked) == topk else None
+    mask = 0
+    if tau is not None:
+        for r in range(world):
+            if len(sent[r]) == local_topk and all(c[0] > tau for c in sent[r]):
+                mask |= 1 << r
+    if mask:
+        assert bin(mask).count("1") <= (topk - 1) // local_topk  # rescue_slots
+        cands = []
+        for r in range(world):
+            if mask >> r & 1:  # its local top-K, pushed
+                n_r = di.local_len(end, r, world, interleave)
+                pos = torch.arange(n_r)
+                mine = scores[di.global_of(pos, r, world, interleave)]
+                s, l = _local_topk(mine, topk)
+                cands += [
+                    (float(a), int(di.merge_id(b, r, world))) for a, b in zip(s, l)
+                ]
+            else:
+                cands += [c for c in sent[r] if c[0] >= tau]
+        picked = _select(cands, topk)
+    mids = torch.tensor([c[1] for c in picked], dtype=torch.int64)
+    return di.merge_id_to_global(mids, world, interleave), mask
+
+
+@pytest.mark.parametrize("interleave", INTERLEAVES)
+@pytest.mark.parametrize("world", WORLDS)
+@pytest.mark.parametrize("case", ["random", "ties", "skew"])
+def test_merge_exact_any_interleave(world, interleave, case):
+    """Exact (the selected scores are the top-K of the union) at any interleave,
+    including the block-interleave skew where the most recent I tokens, one
+    rank's chunk, outrank everything (that rank saturates; the rescue is exact)."""
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_merge_local_topk
+
+    topk = 256  # (scaled down from 2048 for CPU time; N = 1.5 K / W as deployed)
+    local_topk = dcp_merge_local_topk(topk, world) or topk // 2
+    gen = torch.Generator().manual_seed(world * 7919 + interleave)
+    end = min(4 * world * interleave + 333, 12_000)
+    if case == "ties":
+        scores = torch.randint(0, 8, (end,), generator=gen).float()
+    elif case == "random":
+        scores = torch.randn(end, generator=gen).to(torch.bfloat16).float()
+    else:  # (tie-free, so the saturation below is certain)
+        scores = torch.randn(end, generator=gen, dtype=torch.float64)
+    chunk = (end - 1) // interleave * interleave  # the newest chunk: one rank's
+    if case == "skew":
+        scores[chunk:] += 8.0
+    ids, mask = merge_reference(scores, end, world, interleave, topk, local_topk)
+    assert ids.unique().numel() == ids.numel()
+    assert int(ids.min()) >= 0 and int(ids.max()) < end
+    want = scores.topk(min(topk, end)).values
+    assert torch.equal(scores[ids].sort(descending=True).values, want)
+    if case == "skew" and end - chunk >= topk:
+        # The whole top-K is on the newest chunk's rank: it saturates.
+        assert mask == 1 << int(di.owner_of(end - 1, world, interleave))

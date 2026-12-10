@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """One-round DCP decode top-k merge for the DSA indexer (CuTe DSL).
 
-Under DCP with interleave 1, rank `r` owns global token `g` iff
-`g % W == r` and scores only its local tokens `g // W`. The global top-K
-is merged from per-rank candidates:
+Under DCP, rank `r` owns global token `g` iff `(g // I) % W == r` (I the KV
+interleave) and scores only its local tokens, at local position
+`l = (g // (W * I)) * I + g % I`. Candidates carry `(owner, l)` as the merge id
+`l * W + owner` (`dcp_interleave.merge_id`: the global id at interleave 1); the
+global id is formed only where the select emits ids
+(`dcp_interleave.merge_id_to_global`). The global top-K is merged from per-rank
+candidates:
 
 1. Each rank takes its local top-`N` (`N` ~ 1.5x the fair share `K/W`)
    from the bf16 logits and packs every candidate into one 32-bit word,
@@ -14,12 +18,18 @@ is merged from per-rank candidates:
    (`K / N` times fewer bytes than the 8-byte `(score, id)` pairs of the
    generic merge).
 3. Every rank radix-selects the top-`K` of the `W * N` candidates under
-   (bf16 score desc, global id asc) and writes their global ids.
+   (bf16 score desc, merge id asc) and writes their global ids and/or its
+   own physical KV rows (from `(owner, l)` directly).
 
 The merge is exact: on every rank the selected scores equal, as a multiset,
 the top-`K` of the union of all ranks' bf16 logits (equal scores may resolve
 to either token; the choice is a function of the gathered words, so all ranks
-agree). Round 1 can only miss a token of a *saturated* rank: one that sent
+agree). At interleave 1 ties at the K-th score go to the lower global id, as in
+the stock merge; at another interleave to the lower merge id (the lower local
+position, then the lower rank), which keeps the keys, the NVLink exchange
+(`topk_exchange`) and DsaCore's SSC cut, all built on merge ids, unchanged. The
+saturation / rescue argument below holds for any interleave: it only counts
+keys above the K-th. Round 1 can only miss a token of a *saturated* rank: one that sent
 `N` words, all strictly above the `K`-th selected key `tau`. So the
 select also writes per row `sat_word = (mask << 16) | ord16(tau)`, mask bit
 `r` = rank `r` is saturated (identical on every rank). If the mask is 0,
@@ -598,7 +608,19 @@ _TABLE_CACHE = 1024
 
 
 def _gid_bits(world_size: int) -> int:
+    """Bits of a merge id `local * W + owner` (local < 2**LOCAL_INDEX_BITS):
+    independent of the interleave."""
     return (world_size * (1 << LOCAL_INDEX_BITS) - 1).bit_length()
+
+
+def _ids_interleave(emit_ids: bool, interleave: Any) -> int:
+    """The compile key's interleave: 1 when no global ids are emitted (the rows
+    and the keys do not depend on it). `interleave`: an int, or an object read
+    now (a `parallel_config`: warmup registrations made before the engine
+    finalizes the interleave read it at warmup)."""
+    from vllm.models.kimi_k3.nvidia.dcp_interleave import LiveInterleave
+
+    return int(LiveInterleave(interleave)) if emit_ids else 1
 
 
 @cute.jit
@@ -645,9 +667,12 @@ def _make_radix_select(
     fast: bool = False,
     ssc_slots: int = -1,
     local_topk: int = 0,
+    interleave: int = 1,
 ) -> Any:
     """Top-`topk` of the CTA's register keys `(ord16 << gid_bits) | ~gid`
-    (0 = empty) under (score desc, global id asc): writes the ids and/or this
+    (0 = empty; `gid` the merge id `local * W + owner`) under (score desc, merge
+    id asc): writes the global ids (`interleave`: the KV's DCP interleave; a
+    power of two decodes by shifts) and/or this
     rank's owned physical rows for `row` and returns the thread's smallest
     selected ord16 (0x10000 when none). The select and the rescue share it, so
     both emit bit-identical rows for the same candidate set. `table_cache`:
@@ -668,6 +693,9 @@ def _make_radix_select(
     emit_rows = block_size > 0
     ssc = ssc_slots >= 0
     assert fast or not ssc
+    assert interleave >= 1
+    pow2 = interleave & (interleave - 1) == 0
+    il_shift = interleave.bit_length() - 1 if pow2 else -1
     # One selected-key bit per register key, in 64-bit words.
     num_sel_words = -(-keys_per_thread // 64)
     tb_size = _TB_SIZE
@@ -965,7 +993,9 @@ def _make_radix_select(
             for i in cutlass.range_constexpr(keys_per_thread):
                 if ((sel_bits[i // 64] >> Uint64(i % 64)) & Uint64(1)) != Uint64(0):
                     gid = Uint32(gid_mask) - Uint32(keys[i] & Uint64(gid_mask))
-                    out[row, pos] = recast_val(gid, Int32)
+                    out[row, pos] = recast_val(
+                        _global_id(gid, world_size, interleave, il_shift), Int32
+                    )
                     pos += Int32(1)
             for i in cutlass.range(scalars[0] + tid, topk, tb_size, unroll=1):
                 out[row, i] = Int32(-1)
@@ -1025,6 +1055,26 @@ def _make_radix_select(
 
 
 @cute.jit
+def _global_id(mid: Uint32, world_size: int, interleave: int, shift: int) -> Uint32:
+    """Merge id `local * W + owner` -> global token id
+    `((local // I) * W + owner) * I + local % I` (`dcp_interleave`); `shift`:
+    log2(I) for a power-of-two I, else -1."""
+    out = mid
+    if cutlass.const_expr(interleave != 1):
+        local = mid // Uint32(world_size)
+        owner = mid - local * Uint32(world_size)
+        if cutlass.const_expr(shift >= 0):
+            chunk = local >> Uint32(shift)
+            offset = local & Uint32(interleave - 1)
+            out = ((chunk * Uint32(world_size) + owner) << Uint32(shift)) | offset
+        else:
+            chunk = local // Uint32(interleave)
+            offset = local - chunk * Uint32(interleave)
+            out = (chunk * Uint32(world_size) + owner) * Uint32(interleave) + offset
+    return out
+
+
+@cute.jit
 def _decode_key(
     word: Uint32, high: Uint32, j: Int32, owner: Uint32, world_size: int, gid_bits: int
 ) -> Uint64:
@@ -1051,8 +1101,9 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
     resolved toward the lower global id. Rows with fewer than K candidates
     keep all of them.
 
-    `emit_ids`: global ids, selected first (in a fixed order: the same ids in
-    the same order on every run), then -1.
+    `emit_ids`: global ids (`interleave`: the KV's DCP interleave), selected
+    first (in a fixed order: the same ids in the same order on every run), then
+    -1.
     `emit_rows`: the selected tokens owned by `dcp_rank` (`gid % W`) as
     physical rows `block_table[req_id[t], local // B] * stride_rows +
     local % B` (`local = gid // W`), compacted to the front (in a fixed
@@ -1099,6 +1150,8 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         # while the round flies), and the row's cut word to ``ssc_cut`` before the
         # emission (``_make_radix_select``).
         ssc: bool = False
+        # The KV's DCP interleave of the emitted global ids (1 without ids).
+        interleave: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -1149,6 +1202,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             fast=fast,
             ssc_slots=rescue_slots(topk, local_topk) if ssc else -1,
             local_topk=local_topk,
+            interleave=compile_key.interleave,
         )
         num_r1 = world_size * local_topk
         rescue_keys = num_r1 + num_slots * topk
@@ -1161,6 +1215,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             block_size=block_size,
             table_cache=table_cache,
             fast=fast,
+            interleave=compile_key.interleave,
         )
 
         @cute.jit
@@ -1847,6 +1902,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         hold: bool = False,
         fast: bool | None = None,
         ssc: bool = False,
+        interleave: Any = 1,
     ) -> CompileKey:
         return self.CompileKey(
             topk=topk,
@@ -1861,6 +1917,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             hold=hold,
             fast=fold if fast is None else fast,
             ssc=ssc,
+            interleave=_ids_interleave(emit_ids, interleave),
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -1895,6 +1952,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
         hold: bool = False,
         fast: bool | None = None,
         ssc_cut: torch.Tensor | None = None,
+        interleave: int = 1,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         """``ssc_cut``: int64 [2 * _SSC_SAT]: the rows' cut words, then (at _SSC_SAT)
         their saturation words (SSC, the folded released select only)."""
@@ -1912,6 +1970,7 @@ class DCPTopkSelectKernel(VllmCuTeDSLJitKernel["DCPTopkSelectKernel.CompileKey"]
             hold=hold,
             fast=fast,
             ssc=ssc_cut is not None,
+            interleave=interleave,
         )
         if mailbox is None:
             mailbox_args = (0, _dummy_i32(gathered.device))
@@ -2082,6 +2141,8 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         release: bool = False
         # PDL launch (resident while the select runs; its `early` variant).
         early: bool = False
+        # The KV's DCP interleave of the emitted global ids (1 without ids).
+        interleave: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -2108,6 +2169,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
             keys_per_thread=keys_per_thread,
             emit_ids=emit_ids,
             block_size=block_size,
+            interleave=compile_key.interleave,
         )
 
         @cute.struct
@@ -2317,6 +2379,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         block_size: int = 0,
         release: bool = False,
         early: bool = False,
+        interleave: Any = 1,
     ) -> CompileKey:
         return self.CompileKey(
             topk=topk,
@@ -2326,6 +2389,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
             block_size=block_size,
             release=release,
             early=early or release,
+            interleave=_ids_interleave(emit_ids, interleave),
         )
 
     def get_warmup_keys(self, **kwargs) -> list[CompileKey]:
@@ -2352,6 +2416,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
         rows: "_RowsOutput | None" = None,
         release: bool = False,
         early: bool = False,
+        interleave: int = 1,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         compile_key = self.dispatch(
             topk=topk,
@@ -2361,6 +2426,7 @@ class DCPTopkRescueKernel(VllmCuTeDSLJitKernel["DCPTopkRescueKernel.CompileKey"]
             block_size=0 if rows is None else rows.block_size,
             release=release,
             early=early,
+            interleave=interleave,
         )
         num_rows = gathered.shape[1]
         num_ctas = max(1, min(num_rows, _num_sms(gathered.device)))
@@ -2603,10 +2669,13 @@ def register_dcp_topk_merge_warmup(
     exact: bool = True,
     mailbox: bool | None = None,
     ssc: bool = False,
+    interleave: Any = 1,
 ) -> None:
     """Compile the pack kernel and one select (+ rescue) variant at JIT
     warmup (with `block_size`, also the `early` select + rescue and the
-    rescue's `release` variants).
+    rescue's `release` variants). `interleave` (global ids only): an int, or
+    the `parallel_config`, read when the warmup runs (after the engine
+    finalizes a P/D instance's interleave).
 
     The stock indexer uses the defaults (global ids); a caller of
     `dcp_topk_merge_rows` passes its `block_size` and whether it also
@@ -2634,6 +2703,7 @@ def register_dcp_topk_merge_warmup(
             world_size=world_size,
             emit_ids=emit_ids,
             block_size=block_size,
+            interleave=interleave,
             exact=exact,
             mailbox=mailbox and exact,
             early=early,
@@ -2646,6 +2716,7 @@ def register_dcp_topk_merge_warmup(
                 world_size=world_size,
                 emit_ids=emit_ids,
                 block_size=block_size,
+                interleave=interleave,
                 exact=exact,
                 mailbox=True,
                 fold=True,
@@ -2664,6 +2735,7 @@ def register_dcp_topk_merge_warmup(
             world_size=world_size,
             emit_ids=emit_ids,
             block_size=block_size,
+            interleave=interleave,
             exact=exact,
             mailbox=True,
             fold=True,
@@ -2679,6 +2751,7 @@ def register_dcp_topk_merge_warmup(
                 world_size=world_size,
                 emit_ids=emit_ids,
                 block_size=block_size,
+                interleave=interleave,
                 release=release,
                 early=early,
             )
@@ -2796,8 +2869,10 @@ def dcp_topk_select(
     release: bool = False,
     early: bool | None = None,
     ssc_cut: torch.Tensor | None = None,
+    interleave: int = 1,
 ) -> None:
-    """Exact global top-K of the gathered `[W, T, N + N/32]` rows: the
+    """Exact global top-K of the gathered `[W, T, N + N/32]` rows (global ids
+    in `topk_indices` at the KV's DCP `interleave`): the
     select, then the rescue (second round) of saturated rows. With
     `mailbox` the select reads round 1 from it (`gathered` is then the
     mailbox's own, which the select fills for the rescue). `release`: the
@@ -2847,6 +2922,7 @@ def dcp_topk_select(
         fold=fold,
         hold=fold and not release,
         ssc_cut=ssc_cut,
+        interleave=interleave,
     )
     if exact is not None and not fold:
         _DCP_TOPK_RESCUE_KERNEL(
@@ -2858,6 +2934,7 @@ def dcp_topk_select(
             rows=rows,
             release=release,
             early=early,
+            interleave=interleave,
         )
 
 
@@ -3007,6 +3084,7 @@ def dcp_topk_merge(
     topk_indices: torch.Tensor,
     local_topk: int,
     max_local_len: int | None = None,
+    interleave: int = 1,
 ) -> None:
     """Exact global top-K ids over the DCP group from this rank's bf16
     `logits` (the stock indexer hook). Collective over the DCP group.
@@ -3014,7 +3092,8 @@ def dcp_topk_merge(
     `logits` is `[T, S]` bf16 (row stride 1024-byte aligned for
     DeepSelect), `row_ends` the per-row local lengths (at most
     `max_local_len`, see `dcp_topk_pack`), `topk_indices` the
-    `[T, K]` int32 output (global token ids, -1 padded).
+    `[T, K]` int32 output (global token ids at the KV's DCP `interleave`,
+    -1 padded).
     """
     logits = _bound_logits(logits, max_local_len)
     topk = topk_indices.shape[1]
@@ -3027,6 +3106,7 @@ def dcp_topk_merge(
             topk_indices,
             exact=exact,
             mailbox=mailbox,
+            interleave=interleave,
         )
         return
     packed = dcp_topk_pack(logits, row_ends, local_topk)
@@ -3035,6 +3115,7 @@ def dcp_topk_merge(
         local_topk,
         topk_indices,
         exact=_exact_args_for(topk, local_topk, logits, row_ends),
+        interleave=interleave,
     )
 
 
@@ -3059,8 +3140,11 @@ def dcp_topk_merge_rows(
     early: bool | None = None,
     published: bool = False,
     ssc: tuple[torch.Tensor, torch.Tensor] | None = None,
+    interleave: int = 1,
 ) -> None:
-    """Exact DCP top-K merge straight to this rank's physical KV rows.
+    """Exact DCP top-K merge straight to this rank's physical KV rows (any
+    interleave: the rows come from each candidate's (owner, local position);
+    `interleave` only forms the optional `ids_out` global ids).
 
     Input: `logits` `[T, S]` bf16 (row stride 1024-byte aligned, as
     DeepGEMM emits it) and `row_ends` `[T]` int32 local lengths, plus
@@ -3165,6 +3249,7 @@ def dcp_topk_merge_rows(
             release=release,
             early=early,
             ssc_cut=None if ssc is None else ssc[1],
+            interleave=interleave,
         )
         return
     dcp_topk_select(
@@ -3176,4 +3261,5 @@ def dcp_topk_merge_rows(
         exact=exact,
         release=release,
         early=early,
+        interleave=interleave,
     )

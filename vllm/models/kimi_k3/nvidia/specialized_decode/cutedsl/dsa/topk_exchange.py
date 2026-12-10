@@ -283,11 +283,14 @@ def reserve(group, device, world, rank, rows, local_topk):
 
 @functools.cache
 def build_merge(
-    rows, topk, local_topk, world, block_size, emit_ids, digits=False, settle_all=False
-):
+    rows, topk, local_topk, world, block_size, emit_ids, digits=False, settle_all=False,
+    interleave=1,
+):  # fmt: skip
     """`ExchangeMerge` of `rows` rows (see the module docstring); `digits`:
     its "digits" first round (`merge_select`); `settle_all`: that round re-polls a
-    lane's pairs together (`merge_settle_all`)."""
+    lane's pairs together (`merge_settle_all`); `interleave`: the KV's DCP
+    interleave of the `emit_ids` global ids (the keys and rows use merge ids and
+    local positions, independent of it)."""
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import kernels as stock
 
     from .indexer import low_digit, shared_add, shared_or, warp_inclusive
@@ -315,6 +318,7 @@ def build_merge(
     gid_bits = stock._gid_bits(world)
     select_args = dict(topk=topk, world_size=world, emit_ids=emit_ids)
     select_args["block_size"] = block_size
+    select_args["interleave"] = interleave if emit_ids else 1
     select = stock._make_radix_select(keys_per_thread=kpt, **select_args)
     rescue = stock._make_radix_select(keys_per_thread=kpt2, **select_args)
 
@@ -1194,11 +1198,11 @@ def build_merge(
 @functools.cache
 def compile_merge(
     rows, topk, local_topk, world, block_size, emit_ids, device, digits=False,
-    settle_all=False,
+    settle_all=False, interleave=1,
 ):  # fmt: skip
     """The compiled `ExchangeMerge` of `rows` rows (shared by every layer)."""
     args = rows, topk, local_topk, world, block_size, emit_ids
-    entry = build_merge(*args, digits, settle_all)
+    entry = build_merge(*args, digits, settle_all, interleave if emit_ids else 1)
     i32 = torch.int32
     vec, mat = dynamic_fake(1, i32), dynamic_fake(2, i32)
     with torch.accelerator.device_index(device):
@@ -1230,7 +1234,9 @@ def compile_merge(
 class ExchangeMerge:
     """Host side of the exchange merge of one (rows, block size)."""
 
-    def __init__(self, exchange, workspace, rows, topk, block_size, emit_ids=False):
+    def __init__(
+        self, exchange, workspace, rows, topk, block_size, emit_ids=False, interleave=1
+    ):
         assert rows <= exchange.rows and rows <= workspace.max_rows
         assert (workspace.topk, workspace.local_topk) == (topk, exchange.local_topk)
         assert (workspace.world_size, workspace.rank) == (exchange.world, exchange.rank)
@@ -1241,7 +1247,7 @@ class ExchangeMerge:
         device = exchange.recv.device
         settle_all = merge_settle_all(rows, exchange.world, digits, device)
         self.kernel = compile_merge(
-            *args, exchange.recv.device.index, digits, settle_all
+            *args, exchange.recv.device.index, digits, settle_all, interleave
         )
         self.emit_ids = emit_ids
 

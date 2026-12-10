@@ -136,21 +136,26 @@ class IndexerStage:
             from .prepared import SSC_ROWS
 
             args = self.topk, self.local_topk, self.indexer.dcp_world_size
+            ids = self.dcp_ids is not None
             warm_merge_rows(
-                *args, self.dcp_ids is not None, block_size, ssc=bool(SSC_ROWS)
-            )
+                *args, ids, block_size, ssc=bool(SSC_ROWS),
+                interleave=self.indexer.cp_kv_cache_interleave_size if ids else 1,
+            )  # fmt: skip
 
     def merge_source(self, batch):
         """Which top-k `merge_rows` gives this step of `batch` rows, decided from
         the step metadata alone (the same on every rank): ("exchange", rows) where
         DcpExchange's top-k admits the step, ("merge", rows) where the #63 merge fits
-        it (pure decode, uniform rows, interleave 1), else (None, 0): the caller
+        it (pure decode, uniform rows, any interleave), else (None, 0): the caller
         runs the op and the filter."""
         from vllm.forward_context import get_forward_context
         from vllm.model_executor.layers.sparse_attn_indexer import (
             DCP_DECODE_TOPK_HOOKS,
         )
-        from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_topk_merge_fits
+        from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+            LOCAL_INDEX_BITS,
+            dcp_topk_merge_fits,
+        )
 
         if not self.local_topk:
             return None, 0
@@ -169,11 +174,25 @@ class IndexerStage:
         hook = DCP_DECODE_TOPK_HOOKS.get(indexer.k_cache.prefix)
         if hook is not None and self.impl is not None and hook[0](rows):
             return "exchange", rows
-        if indexer.cp_kv_cache_interleave_size == 1 and dcp_topk_merge_fits(
-            rows, self.topk, self.local_topk
+        if (
+            self.local_topk
+            and self.max_local_len() <= 1 << LOCAL_INDEX_BITS
+            and dcp_topk_merge_fits(rows, self.topk, self.local_topk)
         ):
             return "merge", rows
         return None, 0
+
+    def max_local_len(self) -> int:
+        """The longest local shard of a context at the live interleave
+        (`dcp_interleave.local_max_len`): the merge's logits bound."""
+        from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
+
+        indexer = self.indexer
+        return local_max_len(
+            self.max_model_len,
+            indexer.dcp_world_size,
+            indexer.cp_kv_cache_interleave_size,
+        )
 
     def merge_rows(
         self,
@@ -215,7 +234,6 @@ class IndexerStage:
         from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
             dcp_topk_merge_rows,
         )
-        from vllm.utils.math_utils import cdiv
 
         self.ssc_applied = False
         source, rows = self.merge_source(batch)
@@ -229,8 +247,8 @@ class IndexerStage:
             return self.exchange_rows(run, q_fp8, head_w, decode, rows, batch)
         slots, valid = self.dcp_rows[:batch], self.dcp_valid[:batch]
         ids = None if self.dcp_ids is None else self.dcp_ids[:rows, : self.topk]
-        # As the stock hook: interleave 1 bounds the local lengths.
-        max_local_len = cdiv(self.max_model_len, indexer.dcp_world_size)
+        # As the stock hook: cdiv(max_model_len, W * I) * I bounds the local lengths.
+        max_local_len = self.max_local_len()
         merge = dict(
             local_topk=n,
             topk=self.topk,
@@ -243,6 +261,7 @@ class IndexerStage:
             valid_out=valid[:rows],
             ids_out=ids,
             release=release,
+            interleave=indexer.cp_kv_cache_interleave_size,  # (ids_out only)
         )
         fused = self.fused
         if (
@@ -382,7 +401,9 @@ def check_index_cache(indexer, fused_unsupported=()):
 
 
 @cache
-def warm_merge_rows(topk, local_topk, world_size, emit_ids, block_size, ssc=False):
+def warm_merge_rows(
+    topk, local_topk, world_size, emit_ids, block_size, ssc=False, interleave=1
+):
     """Compile the #63 merge's kernels as `merge_rows` launches them (physical rows
     of `block_size`-token blocks; global ids too with `emit_ids`) now, once per
     process. The specialized decode runs only inside CUDA graph captures, where a
@@ -398,6 +419,6 @@ def warm_merge_rows(topk, local_topk, world_size, emit_ids, block_size, ssc=Fals
     with registry.activate():
         register_dcp_topk_merge_warmup(
             topk, local_topk, world_size, emit_ids=emit_ids, block_size=block_size,
-            ssc=ssc,
+            ssc=ssc, interleave=interleave,
         )
     registry.warmup()
