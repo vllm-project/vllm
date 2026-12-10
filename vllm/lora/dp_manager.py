@@ -22,6 +22,7 @@ class DPLoRALoader:
     def __init__(self):
         self._loaded: set[tuple[int, int | None]] = set()
         self._lock = asyncio.Lock()
+        self._load_failed = False
 
     async def ensure_loaded(
         self, request: LoRARequest, load: Callable[[LoRARequest], Awaitable[bool]]
@@ -33,11 +34,20 @@ class DPLoRALoader:
         async with self._lock:
             if key in self._loaded:
                 return
+            if self._load_failed:
+                raise RuntimeError(
+                    "A previous LoRA load may have left DP ranks out of sync. "
+                    "Restart the engine before loading another adapter."
+                )
+            # A failed or cancelled RPC can still install weights on some ranks.
+            self._load_failed = True
             if not await load(request):
                 raise RuntimeError(
-                    f"Failed to load LoRA {request.lora_int_id} on all DP ranks."
+                    f"Failed to load LoRA {request.lora_int_id} on all DP ranks. "
+                    "Restart the engine before loading another adapter."
                 )
             self._loaded.add(key)
+            self._load_failed = False
 
 
 def resolve_dp_lora_mode(

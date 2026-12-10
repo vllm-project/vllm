@@ -1725,14 +1725,16 @@ class DPAsyncMPClient(AsyncMPClient):
             run_engine_stats_update_task()
         )
 
+    async def add_lora_async(self, lora_request: LoRARequest) -> bool:
+        if self.lora_loader is None:
+            return await super().add_lora_async(lora_request)
+        await self.lora_loader.ensure_loaded(lora_request, super().add_lora_async)
+        return True
+
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         self._ensure_stats_update_task()
-
         if self.lora_loader is not None and request.lora_request is not None:
-            await self.lora_loader.ensure_loaded(
-                request.lora_request,
-                lambda lora: self.call_utility_consensus_async("add_lora", lora),
-            )
+            await self.add_lora_async(request.lora_request)
 
         request.current_wave = self.current_wave
         request.client_index = self.client_index

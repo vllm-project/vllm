@@ -590,6 +590,8 @@ adapter on every DP rank before inference; callers do not need to call `add_lora
 Concurrent first requests share a load, and subsequent requests reuse it.
 Logical adapter IDs remain independent of slots. Occupied slots
 cannot be reassigned, and runtime replacement and unloading are unsupported.
+If a load fails or is cancelled after it starts, restart the engine before
+loading any more adapters. Previously confirmed adapters remain usable.
 Single-DP-rank and dense-model callers can omit `lora_slot_index` and keep the
 existing per-rank loading and LRU behavior.
 
