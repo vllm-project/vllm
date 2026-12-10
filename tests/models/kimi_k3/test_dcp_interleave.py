@@ -239,12 +239,15 @@ def merge_reference(scores, end, world, interleave, topk, local_topk):
         s, l = _local_topk(mine, local_topk)
         sent.append([(float(a), int(di.merge_id(b, r, world))) for a, b in zip(s, l)])
     picked = _select([c for rank in sent for c in rank], topk)
-    tau = picked[-1][0] if len(picked) == topk else None
+    # The K-th selected key; when round 1 holds fewer than K candidates, the
+    # lowest key (the kernel's tau16 = 0): every rank that sent N words may hold
+    # more, so it is saturated (at most (K - 1) // N of them: their N words are
+    # all selected, fewer than K).
+    tau = picked[-1][0] if len(picked) == topk else float("-inf")
     mask = 0
-    if tau is not None:
-        for r in range(world):
-            if len(sent[r]) == local_topk and all(c[0] > tau for c in sent[r]):
-                mask |= 1 << r
+    for r in range(world):
+        if len(sent[r]) == local_topk and all(c[0] > tau for c in sent[r]):
+            mask |= 1 << r
     if mask:
         assert bin(mask).count("1") <= (topk - 1) // local_topk  # rescue_slots
         cands = []
@@ -292,5 +295,6 @@ def test_merge_exact_any_interleave(world, interleave, case):
     want = scores.topk(min(topk, end)).values
     assert torch.equal(scores[ids].sort(descending=True).values, want)
     if case == "skew" and end - chunk >= topk:
-        # The whole top-K is on the newest chunk's rank: it saturates.
-        assert mask == 1 << int(di.owner_of(end - 1, world, interleave))
+        # The whole top-K is on the newest chunk's rank: it saturates (with
+        # every rank that sent N words when round 1 holds fewer than K).
+        assert mask >> int(di.owner_of(end - 1, world, interleave)) & 1
