@@ -155,6 +155,8 @@ class AsyncLLM(EngineClient):
 
         self.vllm_config = vllm_config
         self._elastic_ep_lock = asyncio.Lock()
+        self._last_completed_ft_request: FaultToleranceRequest | None = None
+        self._ft_status: dict[str, str | None] = {}
         self.model_config = vllm_config.model_config
         self.scheduler_config = vllm_config.scheduler_config
         self.observability_config = vllm_config.observability_config
@@ -1411,13 +1413,23 @@ class AsyncLLM(EngineClient):
 
     async def wait_for_requests_to_drain(self, drain_timeout: int = 300):
         """Wait for all requests to be drained."""
+        parallel_config = self.vllm_config.parallel_config
+        if (
+            parallel_config.data_parallel_external_lb
+            and len(self.engine_core.live_dp_ranks) < parallel_config.data_parallel_size
+        ):
+            # Survivors keep stepping dummy batches until the topology commits.
+            requests_pending = self.get_num_unfinished_requests
+        else:
+            requests_pending = self.engine_core.dp_engines_running
+
         start_time = time.time()
         while time.time() - start_time < drain_timeout:
-            if not self.engine_core.dp_engines_running():
-                logger.info("Engines are idle, requests have been drained")
+            if not requests_pending():
+                logger.info("Requests have been drained")
                 return
 
-            logger.info("Engines are still running, waiting for requests to drain...")
+            logger.info("Waiting for remaining requests to drain before scaling...")
             await asyncio.sleep(1)  # Wait 1 second before checking again
 
         raise TimeoutError(
@@ -1452,7 +1464,7 @@ class AsyncLLM(EngineClient):
         self, new_data_parallel_size: int, drain_timeout: int
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
-        old_data_parallel_size = parallel_config.data_parallel_size
+        old_data_parallel_size = len(self.engine_core.live_dp_ranks)
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1516,11 +1528,44 @@ class AsyncLLM(EngineClient):
     async def handle_fault(
         self, fault_tolerance_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
-        """Send fault tolerance instruction to the engine."""
-        return await self.engine_core.handle_fault(fault_tolerance_request)
+        request = fault_tolerance_request
+        is_pause = request.instruction == "pause"
+        if is_pause and self._elastic_ep_lock.locked():
+            return FaultToleranceResult(
+                request.request_id, False, "another recovery is in progress"
+            )
+        async with self._elastic_ep_lock:
+            if is_pause:
+                return await self.engine_core.handle_fault(request)
+            self._ft_status = {
+                "last_ft_request_id": request.request_id,
+                "ft_state": "recovering",
+            }
+            result = FaultToleranceResult(request.request_id, True)
+            try:
+                if request != self._last_completed_ft_request:
+                    if request.instruction == "scale_up":
+                        target = await asyncio.to_thread(
+                            self.engine_core.prepare_ft_scale_up, request
+                        )
+                        await self._scale_elastic_ep(target, 300)
+                    else:
+                        result = await self.engine_core.handle_fault(request)
+            except Exception as exc:
+                result = FaultToleranceResult(
+                    request.request_id, False, str(exc) or type(exc).__name__
+                )
+            if result.success:
+                self._last_completed_ft_request = request
+                self._ft_status["ft_state"] = "completed"
+            else:
+                self._ft_status.update(ft_state="failed", ft_error=result.reason)
+            return result
 
     async def get_status(self):
-        return await self.engine_core.get_status()
+        status = await self.engine_core.get_status()
+        status["engines"] = [engine | self._ft_status for engine in status["engines"]]
+        return status
 
     @property
     def is_running(self) -> bool:
