@@ -449,7 +449,7 @@ def _make_direct_dispatch_spec(
         dispatch_path = "native_configured"
     selected_kernel = (
         "wvSplitKQBlockScale"
-        if configured_launch is None
+        if configured_launch is None or candidate_id == "AUTO"
         else "wvSplitKQBlockScaleConfigured"
     )
     return DispatchSpec(
@@ -490,7 +490,7 @@ def _make_direct_dispatch_spec(
             "skinny",
             case,
             cu_count,
-            configured_launch=configured_launch,
+            configured_launch=None if candidate_id == "AUTO" else configured_launch,
         ),
     )
 

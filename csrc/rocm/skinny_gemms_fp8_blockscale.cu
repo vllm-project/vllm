@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "core/cuda_compat.h"
@@ -139,37 +140,39 @@ void validate_launch_config(const SkinnyLaunchConfig& config, int m, int n,
 
 SkinnyLaunchConfig select_launch_config(int m, int n, int k, int launch_budget,
                                         size_t lds_capacity) {
-  SkinnyLaunchConfig config{(m >= 4) ? 8 : 16,         2,    1, launch_budget,
-                            ActivationStaging::Direct, false};
-
-  // The original y_tile=2 families lose to direct AITER on this exact
-  // production row. Match the recovered provider-path override here so the
-  // plain custom op and the benchmark AUTO path use the same measured rescue.
-  if (m == 5 && n == 4096 && k == 12288) {
-    config.waves = 16;
-    config.y_tile = 8;
-    config.k_waves = 4;
-    config.staging = ActivationStaging::PackedFP8;
-    validate_launch_config(config, m, n, k, launch_budget, lds_capacity);
-    return config;
-  }
-
-  // Use the validated split-K configuration for the dominant M=5, K=4096
-  // decode case and keep the conservative single-K-wave path elsewhere.
-  if (m == 5 && k == 4096) {
-    config.waves = 16;
-    config.k_waves = 2;
-  }
-
-  if (total_lds_bytes(ActivationStaging::PreconvertedBF16, config.waves,
-                      config.k_waves, m, k, config.y_tile) <= lds_capacity) {
+  SkinnyLaunchConfig config{
+      16, 2, 1, launch_budget, ActivationStaging::Direct, false};
+  const int groups = k / kGroupK;
+  if (activation_lds_bytes(ActivationStaging::PreconvertedBF16, m, k) <=
+      lds_capacity) {
+    // Conversion is already shared. Keep a small output tile and preserve
+    // BF16 staging when split-K partials would otherwise displace it.
+    if (groups >= 32 &&
+        n >= 2LL * launch_budget * config.waves * config.y_tile &&
+        total_lds_bytes(ActivationStaging::PreconvertedBF16, config.waves, 2, m,
+                        k, config.y_tile) <= lds_capacity) {
+      config.k_waves = 2;
+    }
     config.staging = ActivationStaging::PreconvertedBF16;
-  } else if (total_lds_bytes(ActivationStaging::PackedFP8, config.waves,
-                             config.k_waves, m, k,
-                             config.y_tile) <= lds_capacity) {
-    config.staging = ActivationStaging::PackedFP8;
   } else {
-    config.staging = ActivationStaging::Direct;
+    constexpr int kTargetGroupsPerWave = 16;
+    while (config.k_waves < 4 && config.k_waves * 2 <= groups &&
+           groups > kTargetGroupsPerWave * config.k_waves) {
+      config.k_waves *= 2;
+    }
+    // Amortize FP8 conversion across output rows without starving the CUs.
+    for (const int y_tile : {8, 4, 2}) {
+      const int rows_per_group = (config.waves / config.k_waves) * y_tile;
+      if (y_tile <= 2 * config.k_waves &&
+          n >= static_cast<int64_t>(launch_budget) * rows_per_group) {
+        config.y_tile = y_tile;
+        break;
+      }
+    }
+    if (total_lds_bytes(ActivationStaging::PackedFP8, config.waves,
+                        config.k_waves, m, k, config.y_tile) <= lds_capacity) {
+      config.staging = ActivationStaging::PackedFP8;
+    }
   }
 
   validate_launch_config(config, m, n, k, launch_budget, lds_capacity);
@@ -792,6 +795,28 @@ SkinnyLaunchConfig prepare_configured_launch_config(
 }
 
 }  // namespace
+
+std::vector<int64_t> wvSplitKQBlockScaleConfig(int64_t m, int64_t n, int64_t k,
+                                               int64_t launch_budget,
+                                               int64_t lds_capacity) {
+  TORCH_CHECK(m >= 1 && m <= kMaxTokens, "M must be in [1,8]");
+  TORCH_CHECK(n > 0 && k > 0 && n % kGroupK == 0 && k % kGroupK == 0,
+              "N and K must be positive multiples of 128");
+  TORCH_CHECK(n <= std::numeric_limits<int>::max() &&
+                  k <= std::numeric_limits<int>::max() && launch_budget > 0 &&
+                  launch_budget <= std::numeric_limits<int>::max() &&
+                  lds_capacity > 0,
+              "invalid skinny launch dimensions or resource limits");
+  const auto config = select_launch_config(
+      static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
+      static_cast<int>(launch_budget), static_cast<size_t>(lds_capacity));
+  return {config.waves,
+          config.y_tile,
+          config.k_waves,
+          config.grid_size,
+          static_cast<int64_t>(config.staging),
+          config.pipeline};
+}
 
 void wvSplitKQBlockScale(const at::Tensor& weight, const at::Tensor& activation,
                          const at::Tensor& activation_scale,

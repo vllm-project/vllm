@@ -1,174 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
-
 import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    _upcast_e8m0_to_fp32,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
 )
-from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
 from .aiter import AiterFp8BlockLinearKernel
 from .base import Fp8LinearLayerConfig
 from .block_base import Fp8BlockLinearKernel, FP8BlockParams
-from .triton import TritonFp8BlockLinearKernel
 
 _MAX_M = 5
 _VALIDATED_N_VALUES = frozenset(
     {512, 1024, 1536, 2048, 2176, 3072, 4096, 6144, 8192, 12288, 16384}
 )
 _VALIDATED_K_VALUES = frozenset({1024, 2048, 4096, 6144, 8192, 12288, 16384})
-_BF16_PRECONVERT_BYTES = 2
-
-
-@dataclass(frozen=True, slots=True)
-class _LaunchConfig:
-    waves: int
-    y_tile: int
-    k_waves: int
-    grid_size: int
-    staging: str
-    pipeline: bool
-
-
-def _activation_lds_bytes(staging: str, m: int, k: int) -> int:
-    if staging == "direct":
-        return 0
-    if staging == "packed-fp8":
-        return m * k
-    if staging == "preconverted-bf16":
-        return m * k * _BF16_PRECONVERT_BYTES
-    raise ValueError(f"unexpected staging: {staging}")
-
-
-def _partial_lds_bytes(waves: int, k_waves: int, m: int, y_tile: int) -> int:
-    if k_waves <= 1:
-        return 0
-    return waves * m * y_tile * 4
-
-
-def _total_lds_bytes(
-    staging: str,
-    *,
-    waves: int,
-    k_waves: int,
-    m: int,
-    k: int,
-    y_tile: int,
-) -> int:
-    return _activation_lds_bytes(staging, m, k) + _partial_lds_bytes(
-        waves, k_waves, m, y_tile
-    )
-
-
-def _bf16_staging_fits(
-    *,
-    waves: int,
-    k_waves: int,
-    m: int,
-    k: int,
-    y_tile: int,
-    lds_capacity: int,
-) -> bool:
-    return (
-        _total_lds_bytes(
-            "preconverted-bf16",
-            waves=waves,
-            k_waves=k_waves,
-            m=m,
-            k=k,
-            y_tile=y_tile,
-        )
-        <= lds_capacity
-    )
-
-
-def _prefer_default_nonsplit_family(
-    *,
-    m: int,
-    n: int,
-    k: int,
-    lds_capacity: int,
-) -> bool:
-    t4_bf16 = _bf16_staging_fits(
-        waves=16,
-        k_waves=1,
-        m=m,
-        k=k,
-        y_tile=2,
-        lds_capacity=lds_capacity,
-    )
-    if k == 1024:
-        return n != 1536
-
-    if k == 2048:
-        if n == 1536:
-            return False
-        if n in (2048, 2176):
-            return m == 5
-        return True
-
-    if k == 4096:
-        if n in (1536, 2048, 2176):
-            return False
-        if n == 4096:
-            return m >= 3
-        return True
-
-    if k == 6144:
-        if n <= 1024 or n == 3072 or n >= 6144:
-            return True
-        if n in (1536, 2048, 2176):
-            return False
-        if n == 4096:
-            return m in (3, 5)
-        return t4_bf16
-
-    if k == 8192:
-        if n <= 1024:
-            return m < 5
-        if n in (1536, 2048, 2176):
-            return m == 4
-        if n == 3072:
-            return m < 5
-        if n == 4096:
-            return m == 4
-        if n >= 6144:
-            return m < 5
-        return t4_bf16
-
-    if k == 12288:
-        if n <= 1024:
-            return t4_bf16
-        if n in (1536, 2048, 2176):
-            return False
-        if n == 3072:
-            return t4_bf16
-        if n == 4096:
-            return m == 1
-        return t4_bf16
-
-    if k >= 16384:
-        if n <= 1024:
-            return t4_bf16
-        if n in (1536, 2048, 2176):
-            return m == 2
-        if n == 3072:
-            return t4_bf16
-        if n == 4096:
-            return m == 2
-        return t4_bf16
-
-    return t4_bf16
 
 
 def _select_native_launch_config(
@@ -184,87 +35,19 @@ def _select_native_launch_config(
             "gfx1151 skinny production launch supports only 1 <= M <= "
             f"{_MAX_M}; got M={m}"
         )
-
-    # The default y_tile=2 long-K families lose to direct AITER on this exact
-    # production row. A focused direct sweep showed the best stable rescue is a
-    # wider Y tile with deeper split-K while keeping packed-FP8 staging.
-    if (m, n, k) == (5, 4096, 12288):
-        config: dict[str, int | str] = {
-            "waves": 16,
-            "y_tile": 8,
-            "k_waves": 4,
-            "grid_size": launch_budget,
-            "staging": "packed-fp8",
-            "pipeline": 0,
-        }
-        requested_lds = _total_lds_bytes(
-            str(config["staging"]),
-            waves=int(config["waves"]),
-            k_waves=int(config["k_waves"]),
-            m=m,
-            k=k,
-            y_tile=int(config["y_tile"]),
+    waves, y_tile, k_waves, grid_size, staging, pipeline = (
+        torch.ops._rocm_C.wvSplitKQBlockScaleConfig(
+            m, n, k, launch_budget, lds_capacity
         )
-        if requested_lds > lds_capacity:
-            raise ValueError(
-                "requested skinny rescue launch exceeds LDS capacity: "
-                f"m={m} n={n} k={k} waves={config['waves']} "
-                f"y_tile={config['y_tile']} k_waves={config['k_waves']} "
-                f"staging={config['staging']} requested_bytes={requested_lds} "
-                f"lds_capacity={lds_capacity}"
-            )
-        return config
-
-    use_default_nonsplit = _prefer_default_nonsplit_family(
-        m=m,
-        n=n,
-        k=k,
-        lds_capacity=lds_capacity,
     )
-    config: dict[str, int | str] = {
-        "waves": 16,
-        "y_tile": 2,
-        "k_waves": 1 if use_default_nonsplit else 2,
-        "grid_size": launch_budget,
-        "staging": "direct",
-        "pipeline": 0,
+    return {
+        "waves": waves,
+        "y_tile": y_tile,
+        "k_waves": k_waves,
+        "grid_size": grid_size,
+        "staging": ("direct", "packed-fp8", "preconverted-bf16")[staging],
+        "pipeline": pipeline,
     }
-
-    if n % int(config["y_tile"]) != 0:
-        raise ValueError(
-            "validated skinny shapes require a uniform Y tile loop: "
-            f"n={n} y_tile={config['y_tile']}"
-        )
-
-    for staging in ("preconverted-bf16", "packed-fp8", "direct"):
-        requested_lds = _total_lds_bytes(
-            staging,
-            waves=int(config["waves"]),
-            k_waves=int(config["k_waves"]),
-            m=m,
-            k=k,
-            y_tile=int(config["y_tile"]),
-        )
-        if requested_lds <= lds_capacity:
-            config["staging"] = staging
-            break
-
-    requested_lds = _total_lds_bytes(
-        str(config["staging"]),
-        waves=int(config["waves"]),
-        k_waves=int(config["k_waves"]),
-        m=m,
-        k=k,
-        y_tile=int(config["y_tile"]),
-    )
-    if requested_lds > lds_capacity:
-        raise ValueError(
-            "requested skinny launch staging exceeds LDS capacity: "
-            f"staging={config['staging']} m={m} k={k} waves={config['waves']} "
-            f"y_tile={config['y_tile']} k_waves={config['k_waves']} "
-            f"requested_bytes={requested_lds} lds_capacity={lds_capacity}"
-        )
-    return config
 
 
 def _supports_blockscale_shape(n: int, k: int) -> bool:
@@ -280,21 +63,8 @@ def _supports_validated_nk_shape(n: int, k: int) -> bool:
 
 
 def _is_validated_shape_family(m: int, n: int, k: int) -> bool:
-    # Keep the native kernel validated more broadly for isolated benchmarking,
-    # but restrict the runtime-enabled provider to the current M<=5 production
-    # scope and to the measured winning runtime shapes inside that scope.
+    # Keep the provider inside the validated runtime region.
     return 1 <= m <= _MAX_M and _supports_validated_nk_shape(n, k)
-
-
-def _freeze_launch_config(config: dict[str, int | str]) -> _LaunchConfig:
-    return _LaunchConfig(
-        waves=int(config["waves"]),
-        y_tile=int(config["y_tile"]),
-        k_waves=int(config["k_waves"]),
-        grid_size=int(config["grid_size"]),
-        staging=str(config["staging"]),
-        pipeline=bool(config["pipeline"]),
-    )
 
 
 class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
@@ -313,12 +83,10 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
         self._fallback = fallback_type(config)
         self.quant_fp8 = self._fallback.quant_fp8
         self.use_triton = self._fallback.use_triton
-        self.apply_input_quant = self._fallback.apply_input_quant
         self.use_bpreshuffle = getattr(self._fallback, "use_bpreshuffle", False)
         self._launch_budget: int | None = None
-        self._skinny_launches: tuple[_LaunchConfig | None, ...] | None = None
         if current_platform.is_rocm() and torch.cuda.is_available():
-            self._initialize_skinny_launches("cuda")
+            self._initialize_launch_budget("cuda")
 
     @classmethod
     def is_supported(
@@ -365,70 +133,20 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
         return self._fallback.input_quant_key()
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # Keep exactly the weight and scale prepared by the fallback. Skinny
+        # is eligible only when it can consume those tensors directly.
         self._fallback.process_weights_after_loading(layer)
-
-        params = FP8BlockParams.from_layer(layer)
-        if (
-            isinstance(
-                self._fallback,
-                (AiterFp8BlockLinearKernel, TritonFp8BlockLinearKernel),
-            )
-            and params.block_scale.dtype == torch.float8_e8m0fnu
-        ):
-            # The block-scale tensor is tiny (for 4096x12288 at 128x128 blocks,
-            # 3 KiB in E8M0 or 12 KiB in FP32), so a one-time host-side upcast
-            # is acceptable and avoids relying on a GPU E8M0 conversion kernel.
-            block_scale = params.block_scale
-            converted_scale = _upcast_e8m0_to_fp32(block_scale.cpu())
-            if block_scale.device.type != "cpu":
-                converted_scale = converted_scale.to(block_scale.device)
-            replace_parameter(
-                layer,
-                params.block_scale_attr,
-                converted_scale.contiguous(),
-            )
-
         self.quant_fp8 = self._fallback.quant_fp8
         self.use_triton = self._fallback.use_triton
-        self.apply_input_quant = self._fallback.apply_input_quant
         self.use_bpreshuffle = getattr(self._fallback, "use_bpreshuffle", False)
-        self._initialize_skinny_launches(FP8BlockParams.from_layer(layer).weight.device)
+        self._initialize_launch_budget(FP8BlockParams.from_layer(layer).weight.device)
 
-    def _initialize_skinny_launches(self, device: torch.device | str) -> None:
-        device = torch.device(device)
-        if device.type != "cuda":
-            self._launch_budget = None
-            self._skinny_launches = None
-            return
-
-        props = torch.cuda.get_device_properties(device)
-        launch_budget = props.multi_processor_count
-        lds_capacity = props.shared_memory_per_block
-        n, k = self.config.weight_shape
-        launches: list[_LaunchConfig | None] = []
-        for m in range(1, _MAX_M + 1):
-            try:
-                launches.append(
-                    _freeze_launch_config(
-                        _select_native_launch_config(
-                            m=m,
-                            n=n,
-                            k=k,
-                            launch_budget=launch_budget,
-                            lds_capacity=lds_capacity,
-                        )
-                    )
-                )
-            except ValueError:
-                launches.append(None)
-
-        self._launch_budget = launch_budget
-        self._skinny_launches = tuple(launches)
-
-    def _skinny_launch_for_m(self, m: int) -> _LaunchConfig | None:
-        if self._skinny_launches is None or not (1 <= m <= _MAX_M):
-            return None
-        return self._skinny_launches[m - 1]
+    def _initialize_launch_budget(self, device: torch.device | str) -> None:
+        self._launch_budget = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            if torch.device(device).type == "cuda"
+            else None
+        )
 
     def _can_use_skinny_inputs(
         self,
@@ -439,9 +157,9 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
     ) -> bool:
         n, k = self.config.weight_shape
         m = int(A.shape[0])
-        launch = self._skinny_launch_for_m(m)
         return (
-            launch is not None
+            1 <= m <= _MAX_M
+            and A.is_cuda
             and not self.use_bpreshuffle
             and tuple(self.weight_group_shape) == (128, 128)
             and self.config.out_dtype == torch.bfloat16
@@ -471,28 +189,19 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
         As: torch.Tensor,
         Bs: torch.Tensor,
     ) -> torch.Tensor:
+        # Tracing cannot validate storage-pointer alignment. Keep compiled
+        # calls on the original backend so unaligned views still fall back.
+        if torch.compiler.is_compiling():
+            return self._fallback.apply_block_scaled_mm(A, B, As, Bs)
+
         m = int(A.shape[0])
         if not (1 <= m <= _MAX_M):
             return self._fallback.apply_block_scaled_mm(A, B, As, Bs)
 
-        if self._skinny_launches is None and A.is_cuda:
-            self._initialize_skinny_launches(A.device)
+        if self._launch_budget is None and A.is_cuda:
+            self._initialize_launch_budget(A.device)
 
         if self._can_use_skinny_inputs(A, B, As, Bs):
-            launch = self._skinny_launch_for_m(m)
-            assert launch is not None
             assert self._launch_budget is not None
-            return ops.wvSplitKQBlockScaleConfigured(
-                B,
-                A,
-                As,
-                Bs,
-                self._launch_budget,
-                waves=launch.waves,
-                y_tile=launch.y_tile,
-                k_waves=launch.k_waves,
-                grid_size=launch.grid_size,
-                staging=launch.staging,
-                pipeline=launch.pipeline,
-            )
+            return ops.wvSplitKQBlockScale(B, A, As, Bs, self._launch_budget)
         return self._fallback.apply_block_scaled_mm(A, B, As, Bs)

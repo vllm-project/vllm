@@ -15,6 +15,11 @@ torch::Tensor wvSplitK_int4_g(const at::Tensor& in_a, const at::Tensor& in_b,
                               const std::optional<at::Tensor>& in_bias,
                               const int64_t CuCount, const int64_t group_size);
 
+torch::Tensor wvSplitK_int8(const at::Tensor& in_a, const at::Tensor& in_b,
+                            const at::Tensor& in_scale,
+                            const std::optional<at::Tensor>& in_bias,
+                            const int64_t CuCount);
+
 torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
                          const std::optional<at::Tensor>& in_bias,
                          const int64_t CuCount);
@@ -36,6 +41,9 @@ void wvSplitKQBlockScale(const at::Tensor& weight, const at::Tensor& activation,
                          const at::Tensor& activation_scale,
                          const at::Tensor& weight_scale, at::Tensor& out,
                          const int64_t CuCount);
+std::vector<int64_t> wvSplitKQBlockScaleConfig(int64_t m, int64_t n, int64_t k,
+                                               int64_t launch_budget,
+                                               int64_t lds_capacity);
 void wvSplitKQBlockScaleConfigured(
     const at::Tensor& weight, const at::Tensor& activation,
     const at::Tensor& activation_scale, const at::Tensor& weight_scale,
@@ -62,6 +70,15 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
                          torch::Tensor num_tokens_post_padded, int64_t top_k,
                          int64_t block_size_m, bool mul_topk_weight,
                          int64_t output_topk);
+
+void moe_q4_wmma_gemm_rdna3(torch::Tensor a, torch::Tensor c, torch::Tensor w,
+                            torch::Tensor scales, torch::Tensor qzeros,
+                            torch::Tensor topk_weights,
+                            torch::Tensor sorted_token_ids,
+                            torch::Tensor expert_ids,
+                            torch::Tensor num_tokens_post_padded, int64_t a_div,
+                            int64_t output_topk, int64_t block_size_m,
+                            bool use_v2_format);
 
 void moe_w4a8_decode_rdna3(
     at::Tensor& out, const at::Tensor& x, const at::Tensor& topk_ids,

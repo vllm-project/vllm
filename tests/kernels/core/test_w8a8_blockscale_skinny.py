@@ -22,6 +22,7 @@ from vllm.model_executor.kernels.linear.fp8.rocm_gfx1151 import (
     _select_native_launch_config,
     _supports_blockscale_shape,
 )
+from vllm.model_executor.kernels.linear.fp8.triton import TritonFp8BlockLinearKernel
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     create_fp8_quant_key,
@@ -222,8 +223,11 @@ def test_wvsplitk_blockscale_matches_reference_on_representative_k_shapes(
 
 
 @pytest.mark.parametrize("pad_cols", [0, 256])
-def test_wvsplitk_blockscale_matches_aiter_on_recovered_exact_row(pad_cols: int):
-    a, w, a_scale, w_scale = _make_case(5, 4096, k=12288, pad_cols=pad_cols)
+@pytest.mark.parametrize("m", [4, 5])
+def test_wvsplitk_blockscale_matches_aiter_on_recovered_exact_row(
+    pad_cols: int, m: int
+):
+    a, w, a_scale, w_scale = _make_case(m, 4096, k=12288, pad_cols=pad_cols)
     cu = torch.cuda.get_device_properties(a.device).multi_processor_count
 
     expected = _aiter_blockscale(a, w, a_scale, w_scale)
@@ -313,118 +317,104 @@ def test_configured_pipeline_kernel_matches_reference_on_diagnostic_shapes(
     assert torch.isfinite(actual).all()
 
 
-def test_select_native_launch_config_uses_splitk_on_dominant_m5_k4096_case():
+def test_native_auto_launch_respects_resources_across_production_shapes():
     props = torch.cuda.get_device_properties("cuda")
-    config = _select_native_launch_config(
-        m=5,
-        n=1536,
-        k=4096,
-        launch_budget=props.multi_processor_count,
-        lds_capacity=props.shared_memory_per_block,
-    )
+    for m in range(1, 6):
+        for n in (512, 1024, 1536, 2048, 2176, 3072, 4096, 6144, 8192, 12288, 16384):
+            for k in (1024, 2048, 4096, 6144, 8192, 12288, 16384):
+                config = _select_native_launch_config(
+                    m=m,
+                    n=n,
+                    k=k,
+                    launch_budget=props.multi_processor_count,
+                    lds_capacity=props.shared_memory_per_block,
+                )
+                waves = int(config["waves"])
+                y_tile = int(config["y_tile"])
+                k_waves = int(config["k_waves"])
+                assert waves in (4, 8, 16)
+                assert y_tile in (2, 4, 8)
+                assert k_waves in (1, 2, 4)
+                assert waves % k_waves == 0
+                assert waves >= 8 or y_tile != 8
+                assert n % y_tile == 0 and k // 128 >= k_waves
+                assert 1 <= int(config["grid_size"]) <= props.multi_processor_count
+                assert config["pipeline"] in (0, 1)
+                staging_bytes = {
+                    "direct": 0,
+                    "packed-fp8": 1,
+                    "preconverted-bf16": 2,
+                }[str(config["staging"])]
+                partial_bytes = waves * m * y_tile * 4 if k_waves > 1 else 0
+                assert (
+                    m * k * staging_bytes + partial_bytes
+                    <= props.shared_memory_per_block
+                )
 
-    assert config["waves"] == 16
-    assert config["y_tile"] == 2
-    assert config["k_waves"] == 2
-    assert config["pipeline"] == 0
 
-
-@pytest.mark.parametrize("m", [6, 7, 8])
-def test_select_native_launch_config_rejects_m_above_production_scope(m: int):
-    props = torch.cuda.get_device_properties("cuda")
+@pytest.mark.parametrize("m", [0, 6, 7, 8])
+def test_select_native_launch_config_rejects_m_outside_production_scope(m: int):
     with pytest.raises(ValueError, match="1 <= M <= 5"):
         _select_native_launch_config(
-            m=m,
-            n=1536,
-            k=4096,
-            launch_budget=props.multi_processor_count,
-            lds_capacity=props.shared_memory_per_block,
+            m=m, n=1536, k=4096, launch_budget=20, lds_capacity=65536
         )
 
 
-@pytest.mark.parametrize(
-    "m,expected_k_waves",
-    [
-        (1, 2),
-        (2, 2),
-        (3, 1),
-        (4, 2),
-        (5, 1),
-    ],
-)
-def test_select_native_launch_config_tracks_mixed_k6144_n4096_rules(
-    m: int, expected_k_waves: int
-):
-    props = torch.cuda.get_device_properties("cuda")
-    config = _select_native_launch_config(
-        m=m,
-        n=4096,
-        k=6144,
-        launch_budget=props.multi_processor_count,
-        lds_capacity=props.shared_memory_per_block,
-    )
-
-    assert config["waves"] == 16
-    assert config["y_tile"] == 2
-    assert config["k_waves"] == expected_k_waves
-    assert config["pipeline"] == 0
-
-
-@pytest.mark.parametrize(
-    "m,expected_k_waves",
-    [
-        (1, 2),
-        (2, 1),
-        (3, 2),
-        (4, 2),
-        (5, 2),
-    ],
-)
-def test_select_native_launch_config_tracks_longk_n4096_rules(
-    m: int, expected_k_waves: int
-):
-    props = torch.cuda.get_device_properties("cuda")
-    config = _select_native_launch_config(
-        m=m,
-        n=4096,
-        k=16384,
-        launch_budget=props.multi_processor_count,
-        lds_capacity=props.shared_memory_per_block,
-    )
-
-    assert config["waves"] == 16
-    assert config["y_tile"] == 2
-    assert config["k_waves"] == expected_k_waves
-    assert config["pipeline"] == 0
-
-
-def test_select_native_launch_config_recovers_m5_n4096_k12288_with_exact_override():
-    props = torch.cuda.get_device_properties("cuda")
-    config = _select_native_launch_config(
-        m=5,
-        n=4096,
-        k=12288,
-        launch_budget=props.multi_processor_count,
-        lds_capacity=props.shared_memory_per_block,
-    )
-
-    assert config["waves"] == 16
-    assert config["y_tile"] == 8
-    assert config["k_waves"] == 4
-    assert config["staging"] == "packed-fp8"
-    assert config["pipeline"] == 0
-
-
-def test_select_native_launch_config_rejects_nonuniform_y_tile_loop():
-    props = torch.cuda.get_device_properties("cuda")
-    with pytest.raises(ValueError, match="uniform Y tile loop"):
+@pytest.mark.parametrize("n,k", [(0, 4096), (1536, 0), (515, 4096), (1536, 1000)])
+def test_select_native_launch_config_rejects_invalid_blockscale_shapes(n: int, k: int):
+    with pytest.raises(RuntimeError, match="N and K must be positive multiples of 128"):
         _select_native_launch_config(
-            m=5,
-            n=515,
-            k=4096,
-            launch_budget=props.multi_processor_count,
-            lds_capacity=props.shared_memory_per_block,
+            m=5, n=n, k=k, launch_budget=20, lds_capacity=65536
         )
+
+
+@pytest.mark.parametrize("pad_cols", [0, 256])
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (1, 512, 1024),
+        (4, 1536, 4096),
+        (5, 4096, 6144),
+        (4, 4096, 12288),
+        (5, 4096, 12288),
+        (5, 8192, 16384),
+    ],
+)
+def test_native_auto_metadata_and_provider_agree(
+    default_vllm_config, m: int, n: int, k: int, pad_cols: int
+):
+    a, w, a_scale, w_scale = _make_case(m, n, k=k, pad_cols=pad_cols)
+    props = torch.cuda.get_device_properties(a.device)
+    config = _select_native_launch_config(
+        m=m,
+        n=n,
+        k=k,
+        launch_budget=props.multi_processor_count,
+        lds_capacity=props.shared_memory_per_block,
+    )
+    expected = ops.wvSplitKQBlockScale(
+        w, a, a_scale, w_scale, props.multi_processor_count
+    )
+    configured = ops.wvSplitKQBlockScaleConfigured(
+        w,
+        a,
+        a_scale,
+        w_scale,
+        props.multi_processor_count,
+        waves=int(config["waves"]),
+        y_tile=int(config["y_tile"]),
+        k_waves=int(config["k_waves"]),
+        grid_size=int(config["grid_size"]),
+        staging=str(config["staging"]),
+        pipeline=bool(config["pipeline"]),
+    )
+    with set_current_vllm_config(default_vllm_config):
+        provider = RocmGfx1151SkinnyFp8BlockScaledMMKernel(
+            _make_block_config(n=n, k=k), fallback_type=TritonFp8BlockLinearKernel
+        )
+        actual = provider.apply_block_scaled_mm(a, w, a_scale, w_scale)
+    torch.testing.assert_close(configured, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("m", [1, 4, 5])
@@ -471,29 +461,39 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     k = 4096
     pad_cols = 256
     a, w, a_scale, w_scale = _make_case(m, n, k=k, pad_cols=pad_cols)
+    layer = torch.nn.Module()
+    layer.register_parameter("weight", torch.nn.Parameter(w, requires_grad=False))
+    layer.register_parameter(
+        "weight_scale_inv", torch.nn.Parameter(w_scale, requires_grad=False)
+    )
+    kernel = RocmGfx1151SkinnyFp8BlockScaledMMKernel(_make_block_config(n=n, k=k))
+    kernel.process_weights_after_loading(layer)
+    w = layer.weight
+    w_scale = layer.weight_scale_inv
     a_buf = a.clone()
     as_buf = a_scale.clone()
     skinny_calls = []
     parent_calls = []
 
-    original_skinny = ops.wvSplitKQBlockScaleConfigured
+    original_skinny = ops.wvSplitKQBlockScale
 
     def traced_skinny(B, A, As, Bs, cu_count, **kwargs):
+        assert B is w and Bs is w_scale
         skinny_calls.append((A.shape[0], B.shape[0]))
         return original_skinny(B, A, As, Bs, cu_count, **kwargs)
 
     original_parent = AiterFp8BlockLinearKernel.apply_block_scaled_mm
+    baseline = original_parent(kernel._fallback, a_buf, w, as_buf, w_scale)
 
     def traced_parent(self, A, B, As, Bs):
+        assert B is w and Bs is w_scale
         parent_calls.append((A.shape[0], B.shape[0]))
         return original_parent(self, A, B, As, Bs)
 
-    monkeypatch.setattr(ops, "wvSplitKQBlockScaleConfigured", traced_skinny)
+    monkeypatch.setattr(ops, "wvSplitKQBlockScale", traced_skinny)
     monkeypatch.setattr(
         AiterFp8BlockLinearKernel, "apply_block_scaled_mm", traced_parent
     )
-
-    kernel = RocmGfx1151SkinnyFp8BlockScaledMMKernel(_make_block_config(n=n, k=k))
 
     warmup = torch.cuda.Stream()
     warmup.wait_stream(torch.cuda.current_stream())
@@ -517,6 +517,7 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     graph.replay()
     torch.accelerator.synchronize()
     first = out.clone()
+    torch.testing.assert_close(first, baseline, rtol=3e-2, atol=3e-2)
 
     a2, _, as2, _ = _make_case(m, n, k=k, pad_cols=pad_cols)
     a_buf.copy_(a2)
@@ -527,6 +528,78 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     assert not torch.equal(first, second)
     ref2 = _blockscale_reference(a2, w, as2, w_scale)
     torch.testing.assert_close(second, ref2, rtol=7e-2, atol=1.5e-1)
+
+
+@pytest.mark.parametrize("m", [4, 6])
+@pytest.mark.parametrize("unaligned", [False, True])
+def test_gfx1151_skinny_torch_compile_preserves_original_fallback(
+    default_vllm_config, m: int, unaligned: bool
+):
+    a, w, a_scale, w_scale = _make_case(m, 1536, k=4096, pad_cols=256)
+    if unaligned:
+        storage = torch.empty(a.numel() + 1, dtype=a.dtype, device=a.device)
+        unaligned_a = storage[1:].view_as(a)
+        unaligned_a.copy_(a)
+        a = unaligned_a
+    config = _make_block_config(n=1536, k=4096)
+    with set_current_vllm_config(default_vllm_config):
+        fallback = AiterFp8BlockLinearKernel(config)
+        skinny = RocmGfx1151SkinnyFp8BlockScaledMMKernel(config)
+        compiled_fallback = torch.compile(
+            fallback.apply_block_scaled_mm, backend="eager", fullgraph=True
+        )
+        compiled_skinny = torch.compile(
+            skinny.apply_block_scaled_mm, backend="eager", fullgraph=True
+        )
+        expected = compiled_fallback(a, w, a_scale, w_scale)
+        actual = compiled_skinny(a, w, a_scale, w_scale)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m", [4, 6])
+def test_gfx1151_skinny_preserves_triton_fallback_scale_format(
+    default_vllm_config,  # noqa: ARG001
+    m: int,
+):
+    n, k = 1536, 4096
+    a, weight, a_scale, _ = _make_case(m, n, k)
+    scale = torch.full((n // 128, k // 128), 127, dtype=torch.uint8, device="cuda")
+    scale = scale.view(torch.float8_e8m0fnu)
+
+    def prepare(kernel):
+        layer = torch.nn.Module()
+        layer.register_parameter(
+            "weight", torch.nn.Parameter(weight, requires_grad=False)
+        )
+        layer.register_parameter(
+            "weight_scale_inv", torch.nn.Parameter(scale, requires_grad=False)
+        )
+        kernel.process_weights_after_loading(layer)
+        return layer.weight, layer.weight_scale_inv
+
+    config = _make_block_config(n=n, k=k)
+    fallback = TritonFp8BlockLinearKernel(config)
+    skinny = RocmGfx1151SkinnyFp8BlockScaledMMKernel(
+        config, fallback_type=TritonFp8BlockLinearKernel
+    )
+    baseline_weight, baseline_scale = prepare(fallback)
+    candidate_weight, candidate_scale = prepare(skinny)
+    assert candidate_weight.stride() == baseline_weight.stride()
+    assert candidate_scale.dtype == baseline_scale.dtype == torch.float8_e8m0fnu
+    assert candidate_scale.data_ptr() == baseline_scale.data_ptr() == scale.data_ptr()
+    assert not skinny._can_use_skinny_inputs(
+        a, candidate_weight, a_scale, candidate_scale
+    )
+    baseline = fallback.apply_block_scaled_mm(
+        a, baseline_weight, a_scale, baseline_scale
+    )
+    actual = skinny.apply_block_scaled_mm(a, candidate_weight, a_scale, candidate_scale)
+    torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
+    reference = _blockscale_reference(
+        a, weight, a_scale, torch.ones_like(a_scale[:1]).expand(n // 128, -1)
+    )
+    torch.testing.assert_close(actual, reference, rtol=7e-2, atol=1.5e-1)
 
 
 @pytest.mark.parametrize("pad_cols", [0, 256])
@@ -682,6 +755,7 @@ def test_gfx1151_skinny_can_implement_rejects_unsupported_configs(
         ((4096, 1536), False),
         ((1536, 4224), False),
         ((3072, 4224), False),
+        ((512, 896), False),
         ((500, 4096), False),
         ((16512, 4096), False),
     ],
@@ -731,8 +805,6 @@ def test_init_fp8_block_kernel_selects_generic_gfx1151_skinny(
         (6, 4096, 12288, False),
         (5, 16384, 16384, True),
         (6, 16384, 16384, False),
-        (8, 3072, 4224, False),
-        (6, 512, 896, False),
         (9, 1536, 4096, False),
     ],
 )
@@ -761,7 +833,7 @@ def test_gfx1151_skinny_dispatches_only_inside_validated_m_region(
             (A.shape[0], B.shape[0]), dtype=torch.bfloat16, device=A.device
         )
 
-    monkeypatch.setattr(ops, "wvSplitKQBlockScaleConfigured", traced_skinny)
+    monkeypatch.setattr(ops, "wvSplitKQBlockScale", traced_skinny)
     monkeypatch.setattr(
         AiterFp8BlockLinearKernel, "apply_block_scaled_mm", traced_parent
     )
@@ -809,11 +881,13 @@ def test_gfx1151_skinny_provider_fallback_matches_aiter_on_runtime_fallback_shap
 
 
 @pytest.mark.parametrize("pad_cols", [0, 256])
-def test_gfx1151_skinny_recovered_m5_n4096_k12288_matches_aiter(
+@pytest.mark.parametrize("m", [4, 5])
+def test_gfx1151_skinny_recovered_long_k_matches_aiter(
     default_vllm_config,  # noqa: ARG001
     pad_cols: int,
+    m: int,
 ):
-    a, w, a_scale, w_scale = _make_case(5, 4096, k=12288, pad_cols=pad_cols)
+    a, w, a_scale, w_scale = _make_case(m, 4096, k=12288, pad_cols=pad_cols)
 
     skinny_provider = RocmGfx1151SkinnyFp8BlockScaledMMKernel(
         _make_block_config(n=4096, k=12288)
@@ -824,6 +898,14 @@ def test_gfx1151_skinny_recovered_m5_n4096_k12288_matches_aiter(
     expected = aiter_provider.apply_block_scaled_mm(a, w, a_scale, w_scale)
 
     torch.testing.assert_close(actual, expected, rtol=7e-2, atol=1.5e-1)
+    graph, output = _capture_graph_output(
+        lambda: skinny_provider.apply_block_scaled_mm(a, w, a_scale, w_scale)
+    )
+    a.copy_(-a.float())
+    a_scale.mul_(1.5)
+    graph.replay()
+    expected = aiter_provider.apply_block_scaled_mm(a, w, a_scale, w_scale)
+    torch.testing.assert_close(output, expected, rtol=7e-2, atol=1.5e-1)
 
 
 def test_plain_aiter_blockscale_kernel_never_calls_native_skinny(

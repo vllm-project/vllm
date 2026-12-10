@@ -8,7 +8,6 @@ Run `pytest tests/kernels/quantization/test_scaled_mm_kernel_selection.py`.
 import inspect
 import sys
 from abc import ABC
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -45,6 +44,9 @@ from vllm.model_executor.kernels.linear import (
 )
 from vllm.model_executor.kernels.linear.fp8.block_base import (
     FP8BlockParams,
+)
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    _upcast_e8m0_to_fp32,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -97,6 +99,8 @@ def _blockscale_reference_cpu(
     a_scale: torch.Tensor,
     w_scale: torch.Tensor,
 ) -> torch.Tensor:
+    if w_scale.dtype == torch.float8_e8m0fnu:
+        w_scale = _upcast_e8m0_to_fp32(w_scale)
     a_dequant = a.float() * a_scale.repeat_interleave(128, dim=1)
     w_dequant = w.float() * w_scale.repeat_interleave(128, dim=0).repeat_interleave(
         128, dim=1
@@ -284,7 +288,7 @@ def test_fp8_block_generic_skinny_resolves_original_upstream_fallback(
 @patch.object(AiterFp8BlockLinearKernel, "is_supported", return_value=(True, None))
 @patch.object(TritonFp8BlockLinearKernel, "is_supported", return_value=(True, None))
 @patch("vllm.model_executor.kernels.linear.current_platform")
-def test_fp8_block_generic_skinny_triton_fallback_upcasts_e8m0_scales(
+def test_fp8_block_generic_skinny_triton_fallback_preserves_e8m0_scales(
     platform_mock,
     _triton_supported,
     _aiter_supported,
@@ -320,11 +324,13 @@ def test_fp8_block_generic_skinny_triton_fallback_upcasts_e8m0_scales(
     assert type(kernel._fallback) is TritonFp8BlockLinearKernel
 
     layer = _make_cpu_block_layer(n=4096, k=12288, scale_dtype=torch.float8_e8m0fnu)
+    original_scale = layer.weight_scale_inv
     with patch.object(envs, "VLLM_ROCM_FP8_PADDING", False):
         kernel.process_weights_after_loading(layer)
 
     params = FP8BlockParams.from_layer(layer)
-    assert params.block_scale.dtype == torch.float32
+    assert params.block_scale.dtype == torch.float8_e8m0fnu
+    assert params.block_scale.data_ptr() == original_scale.data_ptr()
     assert params.block_scale_attr == FP8BlockParams.WEIGHT_SCALE_INV
 
 
@@ -336,7 +342,7 @@ def test_fp8_block_generic_skinny_triton_fallback_upcasts_e8m0_scales(
 @patch.object(AiterFp8BlockLinearKernel, "is_supported", return_value=(True, None))
 @patch.object(TritonFp8BlockLinearKernel, "is_supported", return_value=(True, None))
 @patch("vllm.model_executor.kernels.linear.current_platform")
-@pytest.mark.parametrize("m,expects_native", [(5, True), (6, False)])
+@pytest.mark.parametrize("m,expects_native", [(5, False), (6, False)])
 def test_fp8_block_generic_skinny_triton_fallback_dispatches_with_e8m0_scales(
     platform_mock,
     _triton_supported,
@@ -379,17 +385,6 @@ def test_fp8_block_generic_skinny_triton_fallback_dispatches_with_e8m0_scales(
         kernel.process_weights_after_loading(layer)
 
     params = FP8BlockParams.from_layer(layer)
-    launch = SimpleNamespace(
-        waves=16,
-        y_tile=8,
-        k_waves=4,
-        grid_size=1,
-        staging="packed-fp8",
-        pipeline=False,
-    )
-    kernel._launch_budget = 1
-    kernel._skinny_launches = (launch,) * 5
-
     native_calls = []
     fallback_calls = []
 
@@ -402,7 +397,7 @@ def test_fp8_block_generic_skinny_triton_fallback_dispatches_with_e8m0_scales(
         return _blockscale_reference_cpu(A, B, As, Bs)
 
     with (
-        patch.object(ops, "wvSplitKQBlockScaleConfigured", traced_native),
+        patch.object(ops, "wvSplitKQBlockScale", traced_native),
         patch.object(
             TritonFp8BlockLinearKernel, "apply_block_scaled_mm", traced_fallback
         ),
@@ -419,7 +414,7 @@ def test_fp8_block_generic_skinny_triton_fallback_dispatches_with_e8m0_scales(
         assert fallback_calls == []
     else:
         assert native_calls == []
-        assert fallback_calls == [(m, torch.float32)]
+        assert fallback_calls == [(m, torch.float8_e8m0fnu)]
 
 
 def test_is_supported_is_abstract():
