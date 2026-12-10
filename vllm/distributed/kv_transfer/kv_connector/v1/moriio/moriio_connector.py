@@ -293,6 +293,13 @@ def resolve_moriio_transfer_ack(
 class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
 
+    @property
+    def disaggregated_kv_role(self) -> tuple[bool, bool]:
+        return (
+            self._kv_transfer_config.is_kv_producer,
+            self._kv_transfer_config.is_kv_consumer,
+        )
+
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         # Registers the device KV cache with an RDMA engine.

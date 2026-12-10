@@ -231,6 +231,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_transfer_polling for c in self._connectors
         )
 
+    @property
+    def disaggregated_kv_role(self) -> tuple[bool, bool]:
+        roles = [connector.disaggregated_kv_role for connector in self._connectors]
+        return any(role[0] for role in roles), any(role[1] for role in roles)
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"

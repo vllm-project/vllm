@@ -71,7 +71,8 @@ message ServerInfo {
   // Tokens after each block that its hash also covers; absent if engines don't hash or disagree.
   optional uint32 num_hash_lookahead_tokens = 15;
   // Server-wide fixed role in frontend-orchestrated disaggregated prefill/decode.
-  // MIXED means the local DP engines do not all report the same role.
+  // Local KV offloading and storage report NONE. MIXED means the local DP
+  // engines do not all report the same role.
   KvTransferRole kv_transfer_role = 16;
 }
 

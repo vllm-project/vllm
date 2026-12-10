@@ -87,6 +87,12 @@ def _make_connector(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_local_offload_has_no_disaggregated_role():
+    assert _make_connector().disaggregated_kv_role == (False, False)
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("supported", [False, True])
 def test_multi_cpu_coordinator_uses_parent_hash_protocol(supported):
     num_lookahead = 5

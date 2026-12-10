@@ -156,11 +156,9 @@ pub struct EngineCoreReadyResponse {
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     #[serde(default)]
     pub allow_missing_mm_embeddings: bool,
-    /// Whether the engine sends KV cache to another instance.
+    /// Fixed server role in frontend-orchestrated disaggregated prefill/decode.
     #[serde(default)]
     pub is_kv_producer: bool,
-    /// Whether the engine receives KV cache transferred from another instance
-    /// (`kv_role` is `kv_consumer` or `kv_both`).
     #[serde(default)]
     pub is_kv_consumer: bool,
     /// Whether the engine writes each request's auxiliary outputs to an object
