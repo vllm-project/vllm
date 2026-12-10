@@ -952,19 +952,15 @@ void fused_mqa_topk_prefill(
     torch::stable::Tensor counts, torch::stable::Tensor defer);
 
 // Ergo's low-batch routed-expert decode path (csrc/ergo/sparse_moe_decode.cu).
-int64_t ergo_sparse_moe_decode_workspace_bytes(int64_t max_pairs,
-                                               int64_t inter, int64_t hidden,
-                                               int64_t experts);
+int64_t ergo_sparse_moe_decode_workspace_bytes(int64_t max_pairs, int64_t inter,
+                                               int64_t hidden, int64_t experts);
 void ergo_sparse_moe_decode(
     torch::stable::Tensor& out, torch::stable::Tensor const& xq,
-    torch::stable::Tensor const& xs,
-    torch::stable::Tensor const& local_ids,
-    torch::stable::Tensor const& topk_weights,
-    torch::stable::Tensor const& w1,
+    torch::stable::Tensor const& xs, torch::stable::Tensor const& local_ids,
+    torch::stable::Tensor const& topk_weights, torch::stable::Tensor const& w1,
     torch::stable::Tensor const& w1_perm_inv,
-    torch::stable::Tensor const& w1_scale,
-    torch::stable::Tensor const& w_down,
+    torch::stable::Tensor const& w1_scale, torch::stable::Tensor const& w_down,
     torch::stable::Tensor const& w_down_scale,
-    torch::stable::Tensor const& norm_weights,
-    torch::stable::Tensor& workspace, int64_t max_pairs,
-    int64_t num_local_experts, int64_t topk, double eps, bool round_routes);
+    torch::stable::Tensor const& norm_weights, torch::stable::Tensor& workspace,
+    int64_t max_pairs, int64_t num_local_experts, int64_t topk, double eps,
+    bool round_routes);

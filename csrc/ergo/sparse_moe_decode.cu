@@ -29,8 +29,8 @@ using bf16 = __nv_bfloat16;
 constexpr int kThreads = 256;
 constexpr int kSortThreads = 256;
 constexpr int kMaxLocalExperts = 256;
-constexpr int kGemm1TileK = 32;   // output rows per CTA
-constexpr int kGemm1Pairs = 8;    // pairs reusing one W1 row per pass
+constexpr int kGemm1TileK = 32;  // output rows per CTA
+constexpr int kGemm1Pairs = 8;   // pairs reusing one W1 row per pass
 constexpr int kCompactThreads = 256;
 constexpr int kGemvThreads = 128;  // 2 outputs/thread -> kTileD (128 B MXFP4)
 constexpr int kTileD = 256;
@@ -80,8 +80,7 @@ __global__ void __launch_bounds__(kSortThreads) ergo_sort_local_pairs_kernel(
     const int32_t* __restrict__ local_ids,  // [pairs]
     int32_t* __restrict__ pair_order,       // [pairs]
     int32_t* __restrict__ offsets,          // [experts + 1]
-    int pairs,
-    int experts) {
+    int pairs, int experts) {
   __shared__ int s_count[kMaxLocalExperts + 1];
   __shared__ int s_write[kMaxLocalExperts + 1];
   const int tid = threadIdx.x;
@@ -124,17 +123,15 @@ __global__ void __launch_bounds__(kSortThreads) ergo_sort_local_pairs_kernel(
 // each W1 row across the pairs routed to that expert.
 // -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kThreads) ergo_mxfp4_gemm1_kernel(
-    const uint8_t* __restrict__ xq,        // [tokens, hidden] E4M3
-    const uint8_t* __restrict__ xs,        // [tokens, hidden / 32] UE8M0
-    const int32_t* __restrict__ pair_order,  // [pairs]
-    const int32_t* __restrict__ offsets,     // [experts + 1]
-    const uint8_t* __restrict__ w1,          // [experts, inter, hidden / 2]
-    const int32_t* __restrict__ w1_perm_inv, // [inter]
-    const uint8_t* __restrict__ w1_scale,    // [experts, inter, hidden / 32]
-    bf16* __restrict__ a,                    // [max_pairs, inter]
-    int topk,
-    int hidden,
-    int inter) {
+    const uint8_t* __restrict__ xq,           // [tokens, hidden] E4M3
+    const uint8_t* __restrict__ xs,           // [tokens, hidden / 32] UE8M0
+    const int32_t* __restrict__ pair_order,   // [pairs]
+    const int32_t* __restrict__ offsets,      // [experts + 1]
+    const uint8_t* __restrict__ w1,           // [experts, inter, hidden / 2]
+    const int32_t* __restrict__ w1_perm_inv,  // [inter]
+    const uint8_t* __restrict__ w1_scale,     // [experts, inter, hidden / 32]
+    bf16* __restrict__ a,                     // [max_pairs, inter]
+    int topk, int hidden, int inter) {
   const int tile = blockIdx.x;
   const int expert = blockIdx.y;
   const int start = offsets[expert];
@@ -148,8 +145,8 @@ __global__ void __launch_bounds__(kThreads) ergo_mxfp4_gemm1_kernel(
   const int row_end = min(inter, row_begin + kGemm1TileK);
 
   extern __shared__ uint8_t smem[];
-  uint8_t* s_x = smem;                                  // [kGemm1Pairs, hidden]
-  uint8_t* s_xs = smem + kGemm1Pairs * hidden;          // [kGemm1Pairs, hidden/32]
+  uint8_t* s_x = smem;                          // [kGemm1Pairs, hidden]
+  uint8_t* s_xs = smem + kGemm1Pairs * hidden;  // [kGemm1Pairs, hidden/32]
   const int x_scales = hidden / 32;
 
   const uint8_t* w_expert =
@@ -196,9 +193,7 @@ __global__ void __launch_bounds__(kThreads) ergo_mxfp4_gemm1_kernel(
         float x_scale[kGemm1Pairs];
 #pragma unroll
         for (int p = 0; p < kGemm1Pairs; ++p) {
-          x_scale[p] = p < pc
-                           ? ue8m0_to_fp32(s_xs[p * x_scales + hb])
-                           : 0.0f;
+          x_scale[p] = p < pc ? ue8m0_to_fp32(s_xs[p * x_scales + hb]) : 0.0f;
         }
 
 #pragma unroll
@@ -246,9 +241,9 @@ __global__ void __launch_bounds__(kThreads) ergo_mxfp4_gemm1_kernel(
 // -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kCompactThreads)
     ergo_relu2_compact_mxfp8_kernel(
-        const bf16* __restrict__ a,        // [pairs, inter]
+        const bf16* __restrict__ a,             // [pairs, inter]
         const int32_t* __restrict__ local_ids,  // [pairs]
-        int32_t* __restrict__ nz_indices,  // [pairs, inter]
+        int32_t* __restrict__ nz_indices,       // [pairs, inter]
         float* __restrict__ nz_values,     // [pairs, inter], dequantized MXFP8
         int32_t* __restrict__ nnz_counts,  // [pairs]
         float* __restrict__ sq_sums,       // [pairs]
@@ -294,9 +289,9 @@ __global__ void __launch_bounds__(kCompactThreads)
     const int scale_biased =
         amax > 0.0f ? ceil_log2_biased(amax * (1.0f / 448.0f)) : 0;
     const int u = min(max(scale_biased, 0), 254);
-    const float descale =
-        u == 0 ? __uint_as_float(0x00400000u)
-               : __uint_as_float(static_cast<uint32_t>(u) << 23);
+    const float descale = u == 0
+                              ? __uint_as_float(0x00400000u)
+                              : __uint_as_float(static_cast<uint32_t>(u) << 23);
     const __nv_fp8_storage_t q =
         __nv_cvt_float_to_fp8(v2 / descale, __NV_SATFINITE, __NV_E4M3);
     const float dq = fp8_to_fp32(static_cast<uint8_t>(q)) * descale;
@@ -331,18 +326,16 @@ __global__ void __launch_bounds__(kCompactThreads)
 // scales: [experts, inter, hidden / 32] (UE8M0 along D)
 // Grid: (hidden / kTileD, pairs), Block: (kGemvThreads).
 // -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(kGemvThreads)
-    ergo_sparse_wdown_mxfp4_kernel(
-        const int32_t* __restrict__ nz_indices,     // [pairs, inter]
-        const float* __restrict__ nz_values,        // [pairs, inter]
-        const int32_t* __restrict__ nnz_counts,     // [pairs]
-        const int32_t* __restrict__ pair_expert_id, // [pairs]
-        const uint8_t* __restrict__ w_down,         // [experts, inter, hidden/2]
-        const uint8_t* __restrict__ w_down_scale,   // [experts, inter, hidden/32]
-        float* __restrict__ v_raw,                  // [pairs, hidden]
-        float* __restrict__ sq_sums,                // [pairs]
-        int inter,
-        int hidden) {
+__global__ void __launch_bounds__(kGemvThreads) ergo_sparse_wdown_mxfp4_kernel(
+    const int32_t* __restrict__ nz_indices,      // [pairs, inter]
+    const float* __restrict__ nz_values,         // [pairs, inter]
+    const int32_t* __restrict__ nnz_counts,      // [pairs]
+    const int32_t* __restrict__ pair_expert_id,  // [pairs]
+    const uint8_t* __restrict__ w_down,          // [experts, inter, hidden/2]
+    const uint8_t* __restrict__ w_down_scale,    // [experts, inter, hidden/32]
+    float* __restrict__ v_raw,                   // [pairs, hidden]
+    float* __restrict__ sq_sums,                 // [pairs]
+    int inter, int hidden) {
   __shared__ int32_t s_idx[kChunkNnz];
   __shared__ float s_val[kChunkNnz];
   __shared__ float s_warp_sq[kGemvThreads / 32];
@@ -366,12 +359,12 @@ __global__ void __launch_bounds__(kGemvThreads)
   // 64-bit offsets: 256 experts * 4096 * 4096 bytes == 4 GiB.
   const int64_t w_stride_k = hidden / 2;
   const int64_t s_stride_k = hidden / 32;
-  const uint8_t* w_expert =
-      w_down + static_cast<int64_t>(e) * inter * w_stride_k +
-      tile_d * (kTileD / 2);
-  const uint8_t* s_expert =
-      w_down_scale + static_cast<int64_t>(e) * inter * s_stride_k +
-      tile_d * (kTileD / 32);
+  const uint8_t* w_expert = w_down +
+                            static_cast<int64_t>(e) * inter * w_stride_k +
+                            tile_d * (kTileD / 2);
+  const uint8_t* s_expert = w_down_scale +
+                            static_cast<int64_t>(e) * inter * s_stride_k +
+                            tile_d * (kTileD / 32);
 
   const int32_t* idx_row = nz_indices + static_cast<int64_t>(m) * inter;
   const float* val_row = nz_values + static_cast<int64_t>(m) * inter;
@@ -445,10 +438,7 @@ __global__ void ergo_rmsnorm_combine_kernel(
     const float* __restrict__ topk_weights,  // [tokens, topk]
     const float* __restrict__ norm_weights,  // [experts, hidden]
     bf16* __restrict__ out,                  // [tokens, hidden]
-    int hidden,
-    int topk,
-    float eps,
-    bool round_routes) {
+    int hidden, int topk, float eps, bool round_routes) {
   const int d = blockIdx.x * 256 + threadIdx.x;
   const int b = blockIdx.y;
   if (d >= hidden) return;
@@ -491,14 +481,14 @@ inline size_t workspace_bytes(int64_t max_pairs, int64_t inter, int64_t hidden,
     offset = (offset + kAlign - 1) & ~(kAlign - 1);
     offset += bytes;
   };
-  take(static_cast<size_t>(experts + 1) * sizeof(int32_t));  // offsets
-  take(static_cast<size_t>(max_pairs) * sizeof(int32_t));    // pair order
-  take(static_cast<size_t>(max_pairs * inter) * sizeof(bf16));  // A
+  take(static_cast<size_t>(experts + 1) * sizeof(int32_t));        // offsets
+  take(static_cast<size_t>(max_pairs) * sizeof(int32_t));          // pair order
+  take(static_cast<size_t>(max_pairs * inter) * sizeof(bf16));     // A
   take(static_cast<size_t>(max_pairs * inter) * sizeof(int32_t));  // indices
-  take(static_cast<size_t>(max_pairs * inter) * sizeof(float));  // values
-  take(static_cast<size_t>(max_pairs * hidden) * sizeof(float));  // V_raw
-  take(static_cast<size_t>(max_pairs) * sizeof(int32_t));  // nnz
-  take(static_cast<size_t>(max_pairs) * sizeof(float));    // sq_sums
+  take(static_cast<size_t>(max_pairs * inter) * sizeof(float));    // values
+  take(static_cast<size_t>(max_pairs * hidden) * sizeof(float));   // V_raw
+  take(static_cast<size_t>(max_pairs) * sizeof(int32_t));          // nnz
+  take(static_cast<size_t>(max_pairs) * sizeof(float));            // sq_sums
   return offset;
 }
 
@@ -506,26 +496,22 @@ inline size_t workspace_bytes(int64_t max_pairs, int64_t inter, int64_t hidden,
 }  // namespace ergo
 }  // namespace vllm
 
-int64_t ergo_sparse_moe_decode_workspace_bytes(int64_t max_pairs,
-                                               int64_t inter, int64_t hidden,
+int64_t ergo_sparse_moe_decode_workspace_bytes(int64_t max_pairs, int64_t inter,
+                                               int64_t hidden,
                                                int64_t experts) {
-  return static_cast<int64_t>(vllm::ergo::workspace_bytes(
-      max_pairs, inter, hidden, experts));
+  return static_cast<int64_t>(
+      vllm::ergo::workspace_bytes(max_pairs, inter, hidden, experts));
 }
 
 void ergo_sparse_moe_decode(
     torch::stable::Tensor& out, torch::stable::Tensor const& xq,
-    torch::stable::Tensor const& xs,
-    torch::stable::Tensor const& local_ids,
-    torch::stable::Tensor const& topk_weights,
-    torch::stable::Tensor const& w1,
+    torch::stable::Tensor const& xs, torch::stable::Tensor const& local_ids,
+    torch::stable::Tensor const& topk_weights, torch::stable::Tensor const& w1,
     torch::stable::Tensor const& w1_perm_inv,
-    torch::stable::Tensor const& w1_scale,
-    torch::stable::Tensor const& w_down,
+    torch::stable::Tensor const& w1_scale, torch::stable::Tensor const& w_down,
     torch::stable::Tensor const& w_down_scale,
-    torch::stable::Tensor const& norm_weights,
-    torch::stable::Tensor& workspace, int64_t max_pairs,
-    int64_t num_local_experts, int64_t topk, double eps,
+    torch::stable::Tensor const& norm_weights, torch::stable::Tensor& workspace,
+    int64_t max_pairs, int64_t num_local_experts, int64_t topk, double eps,
     bool round_routes) {
   using torch::headeronly::ScalarType;
   const int device = out.get_device_index();
@@ -550,9 +536,9 @@ void ergo_sparse_moe_decode(
   STD_TORCH_CHECK(w1.dim() == 3 && w1.is_contiguous() &&
                       w1.scalar_type() == ScalarType::Byte,
                   "ergo_sparse_moe_decode: w1 must be contiguous uint8");
-  STD_TORCH_CHECK(w1_perm_inv.dim() == 1 &&
-                      w1_perm_inv.scalar_type() == ScalarType::Int,
-                  "ergo_sparse_moe_decode: w1_perm_inv must be int32");
+  STD_TORCH_CHECK(
+      w1_perm_inv.dim() == 1 && w1_perm_inv.scalar_type() == ScalarType::Int,
+      "ergo_sparse_moe_decode: w1_perm_inv must be int32");
   STD_TORCH_CHECK(w1_scale.dim() == 3 && w1_scale.is_contiguous() &&
                       w1_scale.scalar_type() == ScalarType::Byte,
                   "ergo_sparse_moe_decode: w1_scale must be contiguous uint8");
@@ -565,9 +551,9 @@ void ergo_sparse_moe_decode(
   STD_TORCH_CHECK(norm_weights.dim() == 2 && norm_weights.is_contiguous() &&
                       norm_weights.scalar_type() == ScalarType::Float,
                   "ergo_sparse_moe_decode: norm_weights must be float32");
-  STD_TORCH_CHECK(workspace.is_contiguous() &&
-                      workspace.scalar_type() == ScalarType::Byte,
-                  "ergo_sparse_moe_decode: workspace must be uint8");
+  STD_TORCH_CHECK(
+      workspace.is_contiguous() && workspace.scalar_type() == ScalarType::Byte,
+      "ergo_sparse_moe_decode: workspace must be uint8");
 
   const int64_t tokens = local_ids.size(0);
   const int64_t pairs = tokens * topk;
@@ -578,18 +564,18 @@ void ergo_sparse_moe_decode(
   STD_TORCH_CHECK(topk == local_ids.size(1) && topk_weights.size(0) == tokens &&
                       topk_weights.size(1) == topk,
                   "ergo_sparse_moe_decode: routing shape mismatch");
-  STD_TORCH_CHECK(num_local_experts == experts &&
-                      experts <= vllm::ergo::kMaxLocalExperts,
-                  "ergo_sparse_moe_decode: unsupported local expert count");
+  STD_TORCH_CHECK(
+      num_local_experts == experts && experts <= vllm::ergo::kMaxLocalExperts,
+      "ergo_sparse_moe_decode: unsupported local expert count");
   STD_TORCH_CHECK(pairs <= max_pairs,
                   "ergo_sparse_moe_decode: pair count exceeds the workspace");
-  STD_TORCH_CHECK(hidden % 32 == 0 && hidden % vllm::ergo::kTileD == 0 &&
-                      inter % 32 == 0,
-                  "ergo_sparse_moe_decode: H must be a multiple of 256 and "
-                  "H, K multiples of 32");
-  STD_TORCH_CHECK(xq.size(0) == tokens && xs.size(0) == tokens &&
-                      xs.size(1) == hidden / 32,
-                  "ergo_sparse_moe_decode: activation shape mismatch");
+  STD_TORCH_CHECK(
+      hidden % 32 == 0 && hidden % vllm::ergo::kTileD == 0 && inter % 32 == 0,
+      "ergo_sparse_moe_decode: H must be a multiple of 256 and "
+      "H, K multiples of 32");
+  STD_TORCH_CHECK(
+      xq.size(0) == tokens && xs.size(0) == tokens && xs.size(1) == hidden / 32,
+      "ergo_sparse_moe_decode: activation shape mismatch");
   STD_TORCH_CHECK(w1.size(2) == hidden / 2 && w1_scale.size(1) == inter &&
                       w1_scale.size(2) == hidden / 32 &&
                       w1_perm_inv.numel() == inter,
@@ -598,12 +584,12 @@ void ergo_sparse_moe_decode(
                       w_down_scale.size(1) == inter &&
                       w_down_scale.size(2) == hidden / 32,
                   "ergo_sparse_moe_decode: W_down shape mismatch");
-  STD_TORCH_CHECK(norm_weights.size(1) == hidden &&
-                      out.size(0) == tokens && out.size(1) == hidden,
+  STD_TORCH_CHECK(norm_weights.size(1) == hidden && out.size(0) == tokens &&
+                      out.size(1) == hidden,
                   "ergo_sparse_moe_decode: output shape mismatch");
 
-  const int64_t required = static_cast<int64_t>(vllm::ergo::workspace_bytes(
-      max_pairs, inter, hidden, experts));
+  const int64_t required = static_cast<int64_t>(
+      vllm::ergo::workspace_bytes(max_pairs, inter, hidden, experts));
   STD_TORCH_CHECK(workspace.numel() >= required,
                   "ergo_sparse_moe_decode: workspace too small");
   if (pairs == 0) return;
@@ -657,7 +643,8 @@ void ergo_sparse_moe_decode(
       static_cast<uint8_t const*>(w1.data_ptr()),
       static_cast<int32_t const*>(w1_perm_inv.data_ptr()),
       static_cast<uint8_t const*>(w1_scale.data_ptr()), a,
-      static_cast<int>(topk), static_cast<int>(hidden), static_cast<int>(inter));
+      static_cast<int>(topk), static_cast<int>(hidden),
+      static_cast<int>(inter));
 
   ergo_relu2_compact_mxfp8_kernel<<<static_cast<unsigned>(pairs),
                                     kCompactThreads, 0, stream>>>(
