@@ -127,7 +127,7 @@ A code example can be found here: [examples/basic/offline_inference/chat.py](../
 #### Chat template defaults
 
 If the model doesn't have a chat template, or you want to use a different one, explicitly
-pass chat_template_config=ChatTemplateConfig(...) to LLM to set a default template or 
+pass `chat_template_config=ChatTemplateConfig(...)` to LLM to set a default template or 
 template kwargs for offline chat.
 
 ```python
