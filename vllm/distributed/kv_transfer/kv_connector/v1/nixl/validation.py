@@ -105,6 +105,49 @@ def check_remote_pp_supported(
         )
 
 
+def validate_slot_groups(
+    worker: "NixlBaseConnectorWorker",
+    nixl_agent_meta: NixlAgentMetadata,
+    remote_dcp_size: int,
+) -> None:
+    """Cache groups packed as slots of the pool blocks
+    (`KVCacheGroup.blocks_per_pool_block` > 1, --enable-kv-slot-packing) are
+    addressed by slot id and move one block to one: both sides must pack the
+    same groups, with blocks of the same tokens. Their blocks pair from the
+    last token, so DCP must hold them whole."""
+    remote_slots = nixl_agent_meta.slot_group_block_sizes
+    groups = worker.kv_cache_config.transfer_groups
+    remote_group_ids = worker.remote_group_ids[nixl_agent_meta.engine_id]
+    for group, remote_group in enumerate(remote_group_ids):
+        local_slot = group in worker._slot_groups
+        if local_slot != (remote_group in remote_slots):
+            packing, plain = ("local", "remote") if local_slot else ("remote", "local")
+            raise ValueError(
+                f"KV cache group {group} ({groups[group].layer_names[0]}...) is "
+                f"packed as slots of the pool blocks on the {packing} side but "
+                f"not on the {plain} side: set --enable-kv-slot-packing (and "
+                "the same --packed-kv-state-groups) on both prefill and decode."
+            )
+        if not local_slot:
+            continue
+        block_size = groups[group].block_size
+        if remote_slots[remote_group] != block_size:
+            raise ValueError(
+                f"KV cache group {group} is packed as slots of {block_size}-token "
+                f"blocks locally and of {remote_slots[remote_group]}-token blocks "
+                "on the remote: use the same prefix_match_unit on both sides."
+            )
+        if (worker.dcp_size > 1 and group not in worker._dcp_replicated_groups) or (
+            remote_dcp_size > 1
+            and remote_group not in nixl_agent_meta.dcp_replicated_groups
+        ):
+            raise NotImplementedError(
+                f"KV cache group {group} is packed as slots of the pool blocks "
+                "and sharded by DCP; NIXL pulls only slot groups every DCP rank "
+                "holds whole."
+            )
+
+
 def validate_remote_agent_handshake(
     worker: "NixlBaseConnectorWorker",
     nixl_agent_meta: NixlAgentMetadata,
@@ -164,6 +207,8 @@ def validate_remote_agent_handshake(
                 f"Cache group {group} is held whole by every DCP rank on one "
                 "side and split by DCP on the other."
             )
+
+    validate_slot_groups(worker, nixl_agent_meta, remote_dcp_size)
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
     groups_match = worker._groups_match(remote_engine_id)

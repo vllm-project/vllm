@@ -84,8 +84,10 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #  20: Push WRITE completion notifs can carry KV checksums
 #  21: Add the pull-mode lease pin message (LEASE_PIN_MSG) to the side channel
 #  22: Advertise the cache groups every DCP rank holds whole
+#  23: Advertise the cache groups packed as slots of the pool blocks
+#      (slot_group_block_sizes)
 #
-NIXL_CONNECTOR_VERSION: int = 22
+NIXL_CONNECTOR_VERSION: int = 23
 
 
 @dataclass(slots=True)
@@ -118,6 +120,11 @@ class NixlAgentMetadata:
     # Cache groups every DCP rank holds whole (`get_dcp_replicated_group_ids`).
     # A peer cannot tell from its own specs: at DCP 1 a draft is not marked.
     dcp_replicated_groups: list[int] = field(default_factory=list)
+    # Cache group -> tokens per block, of the groups packed as slots of the
+    # pool blocks (`KVCacheGroup.blocks_per_pool_block` > 1, e.g. a draft under
+    # --enable-kv-slot-packing): their block ids are slot ids. Both sides must
+    # pack the same groups.
+    slot_group_block_sizes: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

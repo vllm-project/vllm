@@ -410,16 +410,36 @@ class _Side:
     # Logical block ids, the same on every rank.
     mla_ids: list[int]
     state_ids: list[int]
+    # Draft block ids: slot ids when the draft is packed as slots.
     draft_ids: list[int]
+    # Draft blocks packed `slots` to a pool block, of `_KERNEL` tokens each
+    # (`KVCacheGroup.blocks_per_pool_block`, --enable-kv-slot-packing); 0:
+    # the draft has blocks of `block_size` tokens, like the target.
+    slots: int = 0
+    # Tokens of the target's kernel blocks.
+    kernel: int = _KERNEL
     workers: dict[int, NixlConnectorWorker] = field(default_factory=dict)
     caches: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
+    # The memory of each rank's slot-packed draft cache, slot padding included.
+    draft_memory: dict[int, torch.Tensor] = field(default_factory=dict)
 
     @property
     def per_block(self) -> int:
+        """Rows of `_KERNEL` tokens of a block."""
         return self.block_size // _KERNEL
+
+    @property
+    def draft_block_size(self) -> int:
+        return _KERNEL if self.slots else self.block_size
 
     def kernel_ids(self, ids: list[int]) -> torch.Tensor:
         return torch.from_numpy(expand_block_ids(ids, self.per_block))
+
+    def draft_rows(self, ids: list[int]) -> torch.Tensor:
+        """The `_KERNEL`-token rows of draft blocks: a slot is one."""
+        if self.slots:
+            return torch.tensor(ids, dtype=torch.long)
+        return self.kernel_ids(ids)
 
     def mla_pages(self, rank: int, num: int, limit: int) -> torch.Tensor:
         """The kernel pages of a rank's first `num` MLA blocks: a block of
@@ -438,14 +458,16 @@ class _Side:
         """The kernel pages of the first `num` draft blocks, `[heads, tokens,
         K|V]` each, which every DCP rank holds."""
         heads = np.array(sorted(_heads(self.tp, rank, _DRAFT_HEADS)))
-        tokens = np.arange(num * self.block_size).reshape(-1, 1, _KERNEL)
+        tokens = np.arange(num * self.draft_block_size).reshape(-1, 1, _KERNEL)
         index = tokens * _DRAFT_HEADS + heads[:, None]
         tokens = np.broadcast_to(tokens, index.shape).copy()
         codes = _token_bytes(_DRAFT_KIND, index, tokens, 4, self.num_tokens, limit)
         return codes.reshape(len(index), len(heads) * _KERNEL * 4)
 
 
-def _specs(tp: int, dcp: int, block_size: int) -> dict[str, object]:
+def _specs(
+    tp: int, dcp: int, block_size: int, draft_block_size: int
+) -> dict[str, object]:
     state_heads = _STATE_HEADS // tp
     state = ComponentSpec(
         block_size=block_size, num_heads=state_heads, state_content_bytes=3
@@ -466,7 +488,7 @@ def _specs(tp: int, dcp: int, block_size: int) -> dict[str, object]:
         ),
         # The draft runs at DCP 1: a DCP target holds it whole.
         _DRAFT: AttentionSpec(
-            block_size=block_size,
+            block_size=draft_block_size,
             num_kv_heads=max(1, _DRAFT_HEADS // tp),
             head_size=2,
             head_size_v=2,
@@ -494,12 +516,17 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
         "cp_kv_cache_interleave_size",
         side.block_size if side.dcp > 1 else 1,
     )
-    specs = _specs(side.tp, side.dcp, side.block_size)
+    specs = _specs(side.tp, side.dcp, side.block_size, side.draft_block_size)
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            make_kv_cache_group([name], spec) for name, spec in specs.items()
+            make_kv_cache_group(
+                [name],
+                spec,
+                blocks_per_pool_block=(side.slots or 1) if name == _DRAFT else 1,
+            )
+            for name, spec in specs.items()
         ],
     )
     kv_cache_config.kv_cache_layout = "LBHNC"
@@ -507,10 +534,26 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
     for name, spec in specs.items():
         if isinstance(spec, MambaSpec):
             shape = (num_blocks, 1, 1, spec.page_size_bytes)
+        elif name == _DRAFT and side.slots:
+            # A block per slot, `slots` to a pool block, each a slot stride
+            # apart: past its page lies padding no transfer may touch.
+            heads = spec.num_kv_heads
+            page = spec.page_size_bytes
+            memory = torch.full(
+                (num_blocks * side.slots, page + 8), 0xAA, dtype=torch.uint8
+            )
+            side.draft_memory[rank] = memory
+            caches[name] = memory[:, :page].unflatten(
+                1, (heads, _KERNEL, page // (heads * _KERNEL))
+            )
+            continue
         else:
+            # The non-packed draft's pages are laid out in `_KERNEL` rows.
+            assert name == _MLA or side.kernel == _KERNEL
             heads = spec.num_kv_heads
             width = spec.page_size_bytes // (heads * side.block_size)
-            shape = (num_blocks * side.per_block, heads, _KERNEL, width)
+            num_kernel_blocks = num_blocks * side.block_size // side.kernel
+            shape = (num_kernel_blocks, heads, side.kernel, width)
         caches[name] = torch.full(shape, 0xAA, dtype=torch.uint8)
     backend = MagicMock()
     backend.get_name.return_value = "FLASHMLA"
@@ -523,7 +566,7 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
         patch.object(bw, "get_tensor_model_parallel_rank", return_value=rank),
         patch.object(bw, "get_tensor_model_parallel_world_size", return_value=side.tp),
         patch.object(bw, "get_current_attn_backends", return_value=[backend]),
-        patch.object(bw, "select_common_block_size", lambda *_: _KERNEL),
+        patch.object(bw, "select_common_block_size", lambda *_: side.kernel),
         patch.object(bw, "current_platform", platform),
         set_current_vllm_config(vllm_config),
     ):
@@ -535,16 +578,30 @@ def _worker(side: _Side, rank: int, num_blocks: int) -> NixlConnectorWorker:
     return worker
 
 
-def _side(role: str, tp: int, dcp: int, block_size: int, num_tokens: int) -> _Side:
+def _side(
+    role: str,
+    tp: int,
+    dcp: int,
+    block_size: int,
+    num_tokens: int,
+    slots: int = 0,
+    kernel: int = _KERNEL,
+) -> _Side:
     """The workers of an engine, with the request's blocks listed in an order
     of its own: its MLA blocks, its state block (and one spare), its draft
-    blocks."""
+    blocks (the slots of pool blocks of its own, when packed)."""
     num_mla = cdiv(num_tokens, block_size * dcp)
-    num_draft = cdiv(num_tokens, block_size)
-    num_blocks = num_mla + num_draft + 2
+    num_draft = cdiv(num_tokens, _KERNEL if slots else block_size)
+    num_draft_blocks = cdiv(num_draft, slots) if slots else num_draft
+    num_blocks = num_mla + num_draft_blocks + 2
     engine_id = f"{role}-tp{tp}-dcp{dcp}-b{block_size}-n{num_tokens}"
+    if slots:
+        engine_id += f"-s{slots}-k{kernel}"
     rng = np.random.default_rng(zlib.crc32(engine_id.encode()))
     ids = rng.permutation(num_blocks).tolist()
+    draft_ids = ids[num_mla + 2 :]
+    if slots:
+        draft_ids = expand_block_ids(draft_ids, slots).tolist()[:num_draft]
     side = _Side(
         tp,
         dcp,
@@ -553,7 +610,9 @@ def _side(role: str, tp: int, dcp: int, block_size: int, num_tokens: int) -> _Si
         num_tokens,
         mla_ids=ids[:num_mla],
         state_ids=ids[num_mla : num_mla + 2],
-        draft_ids=ids[num_mla + 2 :],
+        draft_ids=draft_ids,
+        slots=slots,
+        kernel=kernel,
     )
     for rank in range(tp):
         side.workers[rank] = _worker(side, rank, num_blocks)
@@ -561,18 +620,33 @@ def _side(role: str, tp: int, dcp: int, block_size: int, num_tokens: int) -> _Si
 
 
 @functools.cache
-def _prefill(tp: int, dcp: int, block_size: int, num_tokens: int) -> _Side:
+def _prefill(
+    tp: int,
+    dcp: int,
+    block_size: int,
+    num_tokens: int,
+    slots: int = 0,
+    kernel: int = _KERNEL,
+) -> _Side:
     """A prefill holding the request, other nonzero bytes past the prompt.
     Pulls only read it, so tests share it."""
-    side = _side("P", tp, dcp, block_size, num_tokens)
+    side = _side("P", tp, dcp, block_size, num_tokens, slots, kernel)
     for rank, caches in side.caches.items():
         pages = side.mla_pages(rank, len(side.mla_ids), _NO_LIMIT)
         caches[_MLA].view(-1, pages.shape[1])[side.kernel_ids(side.mla_ids)] = pages
         page = side.state_page(rank)
         caches[_STATE].view(-1, page.shape[1])[side.state_ids[:1]] = page
         pages = side.draft_pages(rank, len(side.draft_ids), _NO_LIMIT)
-        caches[_DRAFT].view(-1, pages.shape[1])[side.kernel_ids(side.draft_ids)] = pages
+        _draft_rows(side, rank)[side.draft_rows(side.draft_ids)] = pages
     return side
+
+
+def _draft_rows(side: _Side, rank: int) -> torch.Tensor:
+    """A rank's draft cache as rows of a `_KERNEL`-token page."""
+    cache = side.caches[rank][_DRAFT]
+    if side.slots:
+        return cache.flatten(1)
+    return cache.view(-1, cache[0, :, :_KERNEL].numel())
 
 
 def _metadata(side: _Side, rank: int) -> NixlAgentMetadata:
@@ -590,8 +664,9 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
     # What the prefill's pull scheduler advertises.
     parallel_config = prefill.workers[0].vllm_config.parallel_config
     interleave = parallel_config.cp_kv_cache_interleave_size
-    limit = cdiv(decode.num_tokens, _KERNEL) * _KERNEL
-    draft_hit = hit * decode.dcp
+    limit, draft_limit = _limits(prefill, decode)
+    # The draft blocks the prefix cache hit covers.
+    draft_hit = hit * decode.dcp * decode.block_size // decode.draft_block_size
     notifs: dict[str, list[bytes]] = defaultdict(list)
     for rank, worker in decode.workers.items():
         caches = decode.caches[rank]
@@ -599,9 +674,9 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
         pages = decode.mla_pages(rank, hit, limit)
         ids = decode.kernel_ids(decode.mla_ids[:hit])
         caches[_MLA].view(-1, pages.shape[1])[ids] = pages
-        pages = decode.draft_pages(rank, draft_hit, limit)
-        ids = decode.kernel_ids(decode.draft_ids[:draft_hit])
-        caches[_DRAFT].view(-1, pages.shape[1])[ids] = pages
+        pages = decode.draft_pages(rank, draft_hit, draft_limit)
+        ids = decode.draft_rows(decode.draft_ids[:draft_hit])
+        _draft_rows(decode, rank)[ids] = pages
 
         assert worker.transfer_topo is not None
         targets = worker.transfer_topo.handshake_target_ranks(
@@ -669,11 +744,23 @@ def _pull(prefill: _Side, decode: _Side, hit: int) -> dict[str, list[bytes]]:
     return notifs
 
 
-def _check_decode(decode: _Side) -> None:
+def _limits(prefill: _Side, decode: _Side) -> tuple[int, int]:
+    """The tokens up to which the decode's MLA and draft pages hold the
+    prefill's: the end of the transfer block of the last token (the common
+    unit of both sides' kernel blocks, or a draft block), zeros past it."""
+    unit = math.gcd(prefill.kernel, decode.kernel)
+    draft_unit = _KERNEL if decode.slots else unit
+    return (
+        cdiv(decode.num_tokens, unit) * unit,
+        cdiv(decode.num_tokens, draft_unit) * draft_unit,
+    )
+
+
+def _check_decode(decode: _Side, prefill: _Side) -> None:
     """Every page of the request holds what the prefill holds of it up to the
-    kernel block of the last token, and zeros past it. The spare state block
-    and every other byte are untouched."""
-    limit = cdiv(decode.num_tokens, _KERNEL) * _KERNEL
+    transfer block of the last token, and zeros past it. The spare state
+    block and every other byte (slot padding included) are untouched."""
+    limit, draft_limit = _limits(prefill, decode)
     for rank, caches in decode.caches.items():
         expected = [
             (_MLA, decode.mla_ids, decode.mla_pages(rank, len(decode.mla_ids), limit)),
@@ -681,13 +768,17 @@ def _check_decode(decode: _Side) -> None:
             (
                 _DRAFT,
                 decode.draft_ids,
-                decode.draft_pages(rank, len(decode.draft_ids), limit),
+                decode.draft_pages(rank, len(decode.draft_ids), draft_limit),
             ),
         ]
         for name, ids, pages in expected:
-            per_block = 1 if name == _STATE else decode.per_block
-            rows = caches[name].view(-1, pages.shape[1])
-            kernel_ids = torch.from_numpy(expand_block_ids(ids, per_block))
+            if name == _DRAFT:
+                rows = _draft_rows(decode, rank)
+                kernel_ids = decode.draft_rows(ids)
+            else:
+                per_block = 1 if name == _STATE else decode.per_block
+                rows = caches[name].view(-1, pages.shape[1])
+                kernel_ids = torch.from_numpy(expand_block_ids(ids, per_block))
             got = rows[kernel_ids]
             assert torch.equal(got, pages), (
                 f"{name} on decode rank {rank}: "
@@ -697,6 +788,10 @@ def _check_decode(decode: _Side) -> None:
         for name, cache in caches.items():
             assert bool((cache == 0xAA).all()), (
                 f"{name} on decode rank {rank} changed outside the request"
+            )
+        if rank in decode.draft_memory:
+            assert bool((decode.draft_memory[rank] == 0xAA).all()), (
+                f"the slot padding of decode rank {rank} changed"
             )
 
 
@@ -745,8 +840,50 @@ def test_hetero_dcp_pull_is_byte_exact(shape, num_tokens, hit):
     prefill = _prefill(p_tp, p_dcp, p_block, num_tokens)
     decode = _side("D", d_tp, d_dcp, d_block, num_tokens)
     notifs = _pull(prefill, decode, hit)
-    _check_decode(decode)
+    _check_decode(decode, prefill)
     _check_notifs(prefill, notifs)
+
+
+# Kimi K3.1 shapes, (TP, DCP, logical block size) of the prefill, then of the
+# decode: T1 (P TP8 DCP8 -> D TP16 DCP16) and T2 (P TP1 -> D TP4 DCP4).
+_SLOT_SHAPES = {
+    "T1": ((8, 8, _block_size(8)), (16, 16, _block_size(16))),
+    "T2": ((1, 1, _block_size(1)), (4, 4, _block_size(4))),
+}
+
+
+@pytest.mark.parametrize("hit", [0, 1])
+@pytest.mark.parametrize("num_tokens", [10, 1003])
+# Kernel blocks of `_KERNEL` tokens, or as large as the logical blocks, which
+# then differ: the remote's split into units of both (`_split_remote_blocks`).
+@pytest.mark.parametrize("logical_kernel", [False, True], ids=["k16", "klogical"])
+@pytest.mark.parametrize("shape", list(_SLOT_SHAPES), ids=str)
+def test_slot_packed_draft_pull_is_byte_exact(shape, logical_kernel, num_tokens, hit):
+    """A draft packed as slots of the pool blocks (--enable-kv-slot-packing),
+    a different number to a pool block on each side, is read slot by slot:
+    its block ids are slot ids, its blocks hold `_KERNEL` tokens on both
+    sides whatever the target's block sizes, and nothing past a slot's page
+    is touched."""
+    (p_tp, p_dcp, p_block), (d_tp, d_dcp, d_block) = _SLOT_SHAPES[shape]
+    if hit * d_block * d_dcp >= num_tokens:
+        pytest.skip("the prefix cache hit would cover the prompt")
+    p_kernel, d_kernel = (p_block, d_block) if logical_kernel else (_KERNEL, _KERNEL)
+    prefill = _prefill(p_tp, p_dcp, p_block, num_tokens, 3, p_kernel)
+    decode = _side("D", d_tp, d_dcp, d_block, num_tokens, 5, d_kernel)
+    notifs = _pull(prefill, decode, hit)
+    _check_decode(decode, prefill)
+    _check_notifs(prefill, notifs)
+
+
+@pytest.mark.parametrize("packed_side", ["prefill", "decode"])
+def test_slot_packing_must_match(packed_side):
+    """A draft packed as slots on one side only is refused at handshake."""
+    prefill = _prefill(2, 2, 32, 100, 3 if packed_side == "prefill" else 0)
+    decode = _side("D-slots", 4, 4, 32, 100, 3 if packed_side == "decode" else 0)
+    with pytest.raises(ValueError, match="packed as slots of the pool blocks"):
+        decode.workers[0].add_remote_agent(
+            _metadata(prefill, 0), 0, 2, 2, remote_cp_interleave_size=32
+        )
 
 
 def test_pinned_interleave_is_refused_between_different_layouts():

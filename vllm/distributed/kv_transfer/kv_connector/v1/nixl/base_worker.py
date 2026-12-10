@@ -255,6 +255,11 @@ class NixlBaseConnectorWorker:
     region_members: list[list[str]]
     _layer_specs: dict[str, KVCacheSpec]
     _remote_block_splits: dict[EngineId, int]
+    # Cache groups packed as slots of the pool blocks
+    # (`KVCacheGroup.blocks_per_pool_block` > 1): their block ids are slot
+    # ids, and their blocks hold the same tokens on both sides. Set in
+    # __init__.
+    _slot_groups: "set[int] | frozenset[int]" = frozenset()
     _physical_blocks_per_logical_kv_block: int
     _logical_num_blocks: int
 
@@ -1069,6 +1074,11 @@ class NixlBaseConnectorWorker:
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
             self.kv_cache_config.transfer_groups
         )
+        self._slot_groups = {
+            i
+            for i, group in enumerate(self.kv_cache_config.transfer_groups)
+            if group.blocks_per_pool_block > 1
+        }
         # Per region, the length of its blocks.
         self.block_len_per_layer = list[int]()
 
@@ -1557,9 +1567,12 @@ class NixlBaseConnectorWorker:
         # use, which may split a logical block; read how many per cache group.
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         config = self.kv_cache_config
+        # A group packed as slots of the pool blocks has a block per slot, its
+        # block ids being slot ids (`KVCacheConfig.num_blocks_of`), not kernel
+        # blocks of a pool block.
         group_num_blocks = [
             (config.hisparse_host_num_blocks if group.host_resident else 0)
-            or config.num_blocks
+            or config.num_blocks * group.blocks_per_pool_block
             for group in config.transfer_groups
         ]
         physical_blocks_per_group = [1] * len(group_num_blocks)
@@ -1607,6 +1620,13 @@ class NixlBaseConnectorWorker:
         if self._is_csa_linear and self.use_host_buffer:
             raise NotImplementedError(
                 "NIXL host staging does not preserve CSA-linear shared tensors."
+            )
+        if self.use_host_buffer and self._slot_groups:
+            # Host staging copies every block id through every layer, which
+            # needs block ids of one numbering across groups; slot ids are not.
+            raise NotImplementedError(
+                "NIXL host staging does not support KV cache groups packed as "
+                "slots of the pool blocks (--enable-kv-slot-packing)."
             )
 
         if self.use_host_buffer:
@@ -1840,6 +1860,10 @@ class NixlBaseConnectorWorker:
             dcp_replicated_groups=sorted(
                 get_dcp_replicated_group_ids(self.kv_cache_config.transfer_groups)
             ),
+            slot_group_block_sizes={
+                group: self.kv_cache_config.transfer_groups[group].block_size
+                for group in sorted(self._slot_groups)
+            },
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -1955,8 +1979,13 @@ class NixlBaseConnectorWorker:
         # blocks that repeat alike.
         moved: dict[tuple, list[tuple]] = defaultdict(list)
         for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-            ssm = _is_ssm_spec(self._group_spec_types[group])
-            units = (1, 1) if ssm else (block_size_ratio, remote_split)
+            # State blocks, and slot blocks (the same tokens on both sides),
+            # move whole.
+            whole = (
+                _is_ssm_spec(self._group_spec_types[group])
+                or group in self._slot_groups
+            )
+            units = (1, 1) if whole else (block_size_ratio, remote_split)
             addr, _, *blocks = local_regions[local]
             remote_addr, _, *remote_blocks = remote_regions[remote]
             mem_types = self.region_mem_types[local], remote_mem_types[remote]
@@ -2060,7 +2089,9 @@ class NixlBaseConnectorWorker:
 
         Hybrid blocks are sized to cover the TP-sharded SSM page, so P and D
         differ with TP. Backends that accept any kernel block size keep them
-        whole, and non-multiples cannot otherwise be paired.
+        whole, and non-multiples cannot otherwise be paired. Recurrent state
+        blocks and the blocks of groups packed as slots of the pool blocks
+        (`slot_group_block_sizes`, the same tokens on both sides) stay whole.
         """
         if self.block_size % meta.block_size == 0:
             return
@@ -2077,14 +2108,20 @@ class NixlBaseConnectorWorker:
                 _MAX_HYBRID_BLOCK_SPLIT,
             )
             return
-        # Only token blocks split; recurrent state blocks move whole.
+        # Only token blocks split; recurrent state and slot blocks move whole.
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+
+        def whole(name: str) -> bool:
+            group = group_by_layer[name]
+            return (
+                _is_ssm_spec(self._group_spec_types[group])
+                or group in self._slot_groups
+            )
+
         if any(
             block_len % split
             for block_len, names in zip(meta.block_lens, meta.region_members)
-            if not all(
-                _is_ssm_spec(self._group_spec_types[group_by_layer[n]]) for n in names
-            )
+            if not all(whole(n) for n in names)
         ):
             logger.warning(
                 "Not pairing remote %d-token blocks with local %d-token blocks: "
@@ -2104,12 +2141,20 @@ class NixlBaseConnectorWorker:
         meta.block_size //= split
         meta.num_blocks *= split
         meta.physical_blocks_per_group = [
-            num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
+            num
+            * (
+                1
+                if _is_ssm_spec(self._group_spec_types[group])
+                or group in meta.slot_group_block_sizes
+                else split
+            )
             for group, num in enumerate(meta.physical_blocks_per_group)
         ]
         # An MLA block has one head, so a cut in its tokens is contiguous.
         for name, views in meta.layer_meta_tensors.items():
-            if not isinstance(self._layer_specs.get(name), MambaSpec):
+            if not isinstance(self._layer_specs.get(name), MambaSpec) and not (
+                name in group_by_layer and group_by_layer[name] in self._slot_groups
+            ):
                 meta.layer_meta_tensors[name] = {
                     component: (
                         offset // split,
@@ -2690,6 +2735,8 @@ class NixlBaseConnectorWorker:
                 for g, local_group in enumerate(meta.local_physical_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
+                    # Slot blocks pair one to one (`_pair_blocks`).
+                    ratio = 1 if g in self._slot_groups else block_size_ratio
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.
                     covered_sub_blocks = (
@@ -2697,12 +2744,12 @@ class NixlBaseConnectorWorker:
                         if meta.covered_sub_blocks is not None
                         else range(
                             min(
-                                len(local_group) * block_size_ratio,
+                                len(local_group) * ratio,
                                 len(meta.remote.block_ids[remote_group_ids[g]]),
                             )
                         )
                     )
-                    block_ids_for_blocksize_post_process[block_size_ratio].append(
+                    block_ids_for_blocksize_post_process[ratio].append(
                         (g, local_group, covered_sub_blocks)
                     )
             # post processing for heterogeneous attention
@@ -3313,6 +3360,11 @@ class NixlBaseConnectorWorker:
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(engine_id)
         ratio = self.transfer_topo.block_size_ratio(remote_info.remote_block_size)
+        unit_tokens = remote_info.remote_block_size
+        if group in self._slot_groups:
+            # Slot blocks hold the same tokens on both sides: one to one.
+            ratio = 1
+            unit_tokens = self.kv_cache_config.transfer_groups[group].block_size
         per_block = self._physical_blocks_per_group[group] * ratio
         remote_per_block = self._remote_physical_blocks_per_group[engine_id][
             remote_group
@@ -3321,7 +3373,7 @@ class NixlBaseConnectorWorker:
         remote = np.asarray(remote_block_ids, dtype=np.int64)
         end = None
         if num_tokens is not None:
-            end = cdiv(num_tokens, remote_info.remote_block_size)
+            end = cdiv(num_tokens, unit_tokens)
         if num_computed_blocks is None:
             remote_dcp_size, remote_dcp_rank = 1, 0
             positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
