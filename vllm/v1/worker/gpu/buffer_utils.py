@@ -8,7 +8,9 @@ from typing import Any, TypeAlias
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_pin_memory_available, is_uva_available
 from vllm.utils.torch_utils import (
@@ -40,9 +42,16 @@ class UvaBuffer:
     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
         if not is_uva_available():
             raise RuntimeError("UVA is not available")
-        self.cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
+        views = None
+        if envs.VLLM_ROCM_UVA_HIP_VMM and current_platform.is_rocm():
+            from vllm.platforms.rocm_host_memory import alloc_uva_tensors
+
+            views = alloc_uva_tensors(size, dtype)
+        if views is None:
+            cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=True)
+            views = cpu, get_accelerator_view_from_cpu_tensor(cpu)
+        self.cpu, self._uva = views
         self.np = self.cpu.numpy()
-        self._uva = get_accelerator_view_from_cpu_tensor(self.cpu)
 
     def uva(self, n: int | None = None) -> torch.Tensor:
         return self._uva[:n] if n is not None else self._uva
