@@ -122,6 +122,20 @@ def test_image_size_hwc_chw(image):
     assert items.get_image_size(0) == (W, H)
 
 
+@pytest.mark.parametrize("narrow_w", [1, 3, 4])
+def test_image_size_narrow_chw_torch_tensor(narrow_w):
+    """Narrow PyTorch CHW tensors (width in {1, 3, 4}) must not be misread as HWC."""
+    tensor = torch.zeros((3, 16, narrow_w), dtype=torch.float32)
+    items = ImageProcessorItems([tensor])
+
+    assert items.get_image_size(0) == (narrow_w, 16)
+
+    hwc_np = np.zeros((16, narrow_w, 3), dtype=np.uint8)
+    np_items = ImageProcessorItems([hwc_np])
+
+    assert np_items.get_image_size(0) == (narrow_w, 16)
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.skip_global_cleanup
 def test_parse_image_normalizes_negative_strides(axis):
