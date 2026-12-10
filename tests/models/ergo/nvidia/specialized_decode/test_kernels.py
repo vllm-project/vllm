@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo specialized decode kernels vs the stock ops (one GPU, SM100+)."""
 
+import itertools
 import tempfile
 
 import pytest
@@ -331,7 +332,6 @@ def test_swa_attention(requests, m, page):
         assert rel.item() < 5e-3, f"request={r} rel_err={rel.item():.5f}"
 
 
-
 def _global_case(m, seq_len, seed):
     """q, a page-shuffled FP8 cache (128-slot pages) whose unwritten slots hold
     FP8 NaN (0x7F), its block table, and the cache's K|V rows in sequence order."""
@@ -397,6 +397,45 @@ def test_global_attention(m):
     for seq_len in (1, 129, 32768):
         _write_kv(kv, bt, kv_seq[:seq_len])
         _run_global(q, kv, bt, kv_seq, seq_len)
+
+
+# Uneven lengths, an empty (padding) request, and fewer CTAs than requests' tiles.
+@pytest.mark.parametrize(
+    ("seq_lens", "num_ctas"),
+    [((9, 0, 129, 2048), None), ((32768, 1, 4096, 300, 9, 0, 640), None)]
+    + [((1000, 0, 129, 2048), 5)],
+)
+def test_global_attention_requests(seq_lens, num_ctas):
+    """Several requests in one launch, each against its own FP32 reference."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    dev, m, page = torch.device("cuda"), 9, 128
+    gen = torch.Generator(device=dev).manual_seed(0)
+    pages = [(n + page - 1) // page for n in seq_lens]
+    kv = torch.full(
+        (sum(pages) + 3, 1, page, 256), 0x7F, dtype=torch.uint8, device=dev
+    ).view(torch.float8_e4m3fn)
+    perm = torch.randperm(kv.shape[0], dtype=torch.int32, device=dev, generator=gen)
+    bt = torch.zeros(len(seq_lens), max(pages), dtype=torch.int32, device=dev)
+    kv_seqs = []
+    for r, (n, start) in enumerate(zip(pages, [0, *itertools.accumulate(pages)])):
+        bt[r, :n] = perm[start : start + n]
+        kv_seqs.append(
+            torch.randn(seq_lens[r], 256, device=dev, generator=gen).to(kv.dtype)
+        )
+        _write_kv(kv, bt[r : r + 1], kv_seqs[r])
+    q = torch.randn(len(seq_lens) * m, 1024, device=dev, generator=gen).bfloat16()
+    out = torch.full_like(q, float("nan"))
+    lens = torch.tensor(seq_lens, dtype=torch.int32, device=dev)
+    scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
+    ga.ergo_global_attn(q, kv, bt, lens, out, scale, k_scale, v_scale, num_ctas)
+    for r, n in enumerate(seq_lens):
+        rows = out[r * m : (r + 1) * m]
+        if n == 0:
+            assert not rows.any()
+            continue
+        qr = q[r * m : (r + 1) * m]
+        _check_global(rows, _global_ref(qr, kv_seqs[r], n, scale, k_scale, v_scale), n)
 
 
 def test_global_attention_edge_cases():

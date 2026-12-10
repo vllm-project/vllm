@@ -401,6 +401,8 @@ class SpecializedDecode:
         if fallback is None and not isinstance(decode, FlashInferTrtllmAPIDecode):
             fallback = "no trtllm decode metadata"
         kind = "global" if attn.sliding_window is None else "SWA"
+        if fallback is None and kind == "global" and b // self.q > ga.MAX_REQS:
+            fallback = f"over {ga.MAX_REQS} requests"
         outcome = f"stock ({fallback})" if fallback else "specialized"
         self.log_once(f"Ergo decode graph {kind} attention for {b} tokens: {outcome}")
         if fallback is not None:
