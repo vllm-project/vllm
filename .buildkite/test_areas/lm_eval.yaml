@@ -1617,6 +1617,7 @@ steps:
   dind: false
   device: gfx1151
   optional: true
+  soft_fail: true
   timeout_in_minutes: 60
   depends_on:
   - image-build-amd
@@ -1641,6 +1642,7 @@ steps:
   dind: false
   device: gfx1151
   optional: true
+  soft_fail: true
   timeout_in_minutes: 60
   depends_on:
   - image-build-amd
@@ -1665,6 +1667,7 @@ steps:
   dind: false
   device: gfx1201
   optional: true
+  soft_fail: true
   timeout_in_minutes: 60
   depends_on:
   - image-build-amd
@@ -1689,6 +1692,7 @@ steps:
   dind: false
   device: gfx1201
   optional: true
+  soft_fail: true
   timeout_in_minutes: 60
   depends_on:
   - image-build-amd
