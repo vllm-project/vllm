@@ -30,6 +30,7 @@ unknown languages, not English.
 
 import argparse
 import json
+import math
 import unicodedata
 from collections.abc import Iterable, Sequence
 from functools import cache
@@ -277,7 +278,10 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
         help="Warn when ceiling / full-vocabulary ceiling is below this.",
     )
     parser.add_argument(
-        "--output-json", default=None, help="Also write the results to this file."
+        "--output-json",
+        default=None,
+        help="Also write the results to this file as strict JSON; undefined "
+        "metrics, such as character-start coverage of ASCII-only text, are null.",
     )
 
 
@@ -319,10 +323,19 @@ def main(args: argparse.Namespace) -> None:
             f"  {r['single_byte_share']:5.1%}  {'; '.join(flags)}"
         )
     if args.output_json:
+        report = {"k": k, "declared_languages": declared, "results": results}
         Path(args.output_json).write_text(
-            json.dumps(
-                {"k": k, "declared_languages": declared, "results": results},
-                indent=2,
-            ),
+            json.dumps(_json_safe(report), indent=2, allow_nan=False),
             encoding="utf-8",
         )
+
+
+def _json_safe(value: Any) -> Any:
+    """Copy of `value` with undefined metrics (NaN) as None, for strict JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    return value

@@ -195,7 +195,12 @@ def test_main_flags_language_the_draft_cannot_draft(tmp_path, capsys, tiny_targe
         )
     )  # fmt: skip
 
-    results = json.loads(out.read_text())["results"]
+    # strict JSON: an undefined metric must be null, not the non-standard NaN
+    def reject(constant):
+        raise ValueError(f"non-standard JSON constant {constant}")
+
+    results = json.loads(out.read_text(), parse_constant=reject)["results"]
+    assert results["en"]["char_start_coverage"] is None  # ASCII-only text
     assert results["en"]["token_coverage"] == 1.0
     assert results["en"]["flags"] == []
     assert results["ta"]["ceiling_ratio"] < 0.5
