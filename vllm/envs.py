@@ -307,6 +307,8 @@ if TYPE_CHECKING:
     VLLM_ENABLE_COHERE_API: bool = False
     VLLM_HAS_FLASHINFER_CUBIN: bool = False
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
+    VLLM_OCTAVE_MFMA_MAX_SPLITS: int = 256
+    VLLM_OCTAVE_MFMA_MIN_TPS: int = 32
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
@@ -1378,6 +1380,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Disable aiter ops unless specifically enabled.
     # Acts as a parent switch to enable the rest of the other operations.
+    # ROCM_OCTAVE MFMA decode (CDNA): maximum number of KV splits per query,
+    # clamped to [1, 1024]. Read by the kernel at first launch and by the
+    # backend to size its split buffers.
+    "VLLM_OCTAVE_MFMA_MAX_SPLITS": lambda: int(
+        os.getenv("VLLM_OCTAVE_MFMA_MAX_SPLITS", "256")
+    ),
+    # ROCM_OCTAVE MFMA decode (CDNA): minimum tokens per KV split (at least
+    # 16). Larger values give short contexts fewer splits to write and reduce.
+    "VLLM_OCTAVE_MFMA_MIN_TPS": lambda: int(
+        os.getenv("VLLM_OCTAVE_MFMA_MIN_TPS", "32")
+    ),
     "VLLM_ROCM_USE_AITER": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER", "False").lower() in ("true", "1")
     ),

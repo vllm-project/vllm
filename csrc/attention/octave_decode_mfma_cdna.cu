@@ -23,6 +23,8 @@
 #include <torch/csrc/stable/tensor.h>
 #include <torch/headeronly/core/ScalarType.h>
 
+#include <cstdlib>
+
 #if defined(USE_ROCM)
   #include <hip/hip_runtime.h>
   #include <hip/hip_bf16.h>
@@ -558,8 +560,9 @@ __global__ __launch_bounds__(1024) void reduce_mfma(
     for (int u = 0; u < 4; ++u) {
       const int s = s0 + 16 * u;
       as[u] = s < num_splits ? sw[s] : 0.0f;
-      x[u] = s < num_splits ? *(const float4*)(base + s * sms + 4 * lane)
-                            : make_float4(0, 0, 0, 0);
+      // Dead splits (weight 0) are not read: short contexts leave most empty.
+      x[u] = as[u] != 0.0f ? *(const float4*)(base + s * sms + 4 * lane)
+                           : make_float4(0, 0, 0, 0);
     }
     #pragma unroll
     for (int u = 0; u < 4; ++u) {
@@ -637,8 +640,25 @@ bool octave_reduce_mfma(torch::stable::Tensor out, torch::stable::Tensor mid_o,
   return true;
 }
 
-constexpr int kMfmaSplits = 256;
-constexpr int kMfmaMinTps = 32;
+// Split cap: 256 suits gfx942 (304 CUs); gfx950 (256 CUs, 1024 SIMDs) needs
+// more splits to keep two waves per SIMD for one long request.
+static int mfma_max_splits() {
+  static const int v = [] {
+    const char* e = std::getenv("VLLM_OCTAVE_MFMA_MAX_SPLITS");
+    const int n = e ? std::atoi(e) : 256;
+    return std::max(1, std::min(n, 1024));
+  }();
+  return v;
+}
+// Minimum tokens per split; larger values leave short contexts with fewer
+// live splits (fewer partials to write and reduce).
+static int mfma_min_tps() {
+  static const int v = [] {
+    const char* e = std::getenv("VLLM_OCTAVE_MFMA_MIN_TPS");
+    return std::max(16, e ? std::atoi(e) : 32);
+  }();
+  return v;
+}
 constexpr int kMfmaNw = 4;
 
 // Launches the MFMA decode when the shape is covered; returns the number of
@@ -675,7 +695,7 @@ int octave_decode_mfma(torch::stable::Tensor query, torch::stable::Tensor cache,
   static const int target_waves = 8 * get_device_prop()->multiProcessorCount;
   const int groups = std::max(1, (num_q + QG - 1) / QG) * num_kv_heads * nrt;
   const int ns =
-      std::min<int>({kMfmaSplits, (int)num_kv_splits,
+      std::min<int>({mfma_max_splits(), (int)num_kv_splits,
                      std::max(1, (target_waves + groups - 1) / groups)});
   if (num_q == 0) return ns;
   auto stream = get_current_cuda_stream(query.get_device_index());
@@ -689,9 +709,9 @@ int octave_decode_mfma(torch::stable::Tensor query, torch::stable::Tensor cache,
         q_to_klen.const_data_ptr<int>(), mid_o.mutable_data_ptr<float>(),      \
         k_signs.const_data_ptr<int>(), (float)sm_scale, num_q, num_q_heads,    \
         num_kv_heads, cache.size(2), block_table.size(1), block_table.size(0), \
-        cache.size(0), ns, kMfmaMinTps, nrt, query.stride(0), query.stride(1), \
-        cache.stride(0), cache.stride(1), cache.stride(2), mid_o.stride(0),    \
-        mid_o.stride(1), mid_o.stride(2))
+        cache.size(0), ns, mfma_min_tps(), nrt, query.stride(0),               \
+        query.stride(1), cache.stride(0), cache.stride(1), cache.stride(2),    \
+        mid_o.stride(0), mid_o.stride(1), mid_o.stride(2))
   #define SQM(B, KC, T)     \
     do {                    \
       if (QG == 4)          \
