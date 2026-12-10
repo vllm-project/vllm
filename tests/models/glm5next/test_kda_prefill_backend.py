@@ -28,11 +28,9 @@ def test_rocm_flashkda_resolves_to_aiter(monkeypatch):
     assert backend == "aiter_flashkda"
 
 
-@pytest.mark.parametrize(
-    ("num_spec_decodes", "expected"), [(0, True), (1, False)], ids=["no-spec", "spec"]
-)
-def test_aiter_flashkda_skips_steps_with_spec_tokens(num_spec_decodes, expected):
-    """Steps that carry speculative-decode tokens keep the Triton chunk path."""
+@pytest.mark.parametrize("num_spec_decodes", [0, 1], ids=["no-spec", "spec"])
+def test_aiter_flashkda_runs_prefill_of_spec_steps(num_spec_decodes):
+    """The prefill rows of a step with speculative-decode tokens run AITER too."""
     spec_tokens = 4 * num_spec_decodes
     metadata = GDNAttentionMetadata(
         num_prefills=2,
@@ -48,4 +46,4 @@ def test_aiter_flashkda_skips_steps_with_spec_tokens(num_spec_decodes, expected)
             else None
         ),
     )
-    assert kda._aiter_flashkda_runs_prefill("aiter_flashkda", metadata) is expected
+    assert kda._aiter_flashkda_runs_prefill("aiter_flashkda", metadata)

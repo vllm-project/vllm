@@ -277,6 +277,9 @@ def test_fused_recurrent_kda_more_than_65535_programs(num_seqs: int, num_heads: 
         # The Triton path checkpoints on its 64-token chunk boundaries.
         ("triton", 64),
         ("triton", 256),
+        # AITER FlashKDA splits each row at its checkpoint.
+        ("aiter_flashkda", 64),
+        ("aiter_flashkda", 256),
     ],
 )
 @pytest.mark.parametrize("dim_first", [False, True])
@@ -316,6 +319,12 @@ def test_prefill_checkpoint_resumes_suffix(
         D, torch.bfloat16, torch.float32, -5.0
     ):
         pytest.skip("requires FlashInfer KDA prefill")
+    elif backend == "aiter_flashkda":
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+        if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+            pytest.skip("requires AITER FlashKDA with paged state")
 
     torch.manual_seed(42)
     device = torch.device("cuda")
