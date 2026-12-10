@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass
-from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.sched.request_queue import KeyedRequestQueue, RequestQueue
@@ -10,15 +9,6 @@ from vllm.v1.request import Request
 if TYPE_CHECKING:
     from vllm.config import SchedulerConfig
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-
-
-class KeyChanges(Enum):
-    """When a queued request's `Ordering.key` can change."""
-
-    NEVER = "never"
-    """The key is fixed once the request is queued."""
-    ON_EVENT = "on_event"
-    """Only on an event the scheduler re-sorts the request for."""
 
 
 @dataclass(frozen=True)
@@ -40,7 +30,6 @@ class Ordering:
     when a request may run stays with the scheduler.
     """
 
-    key_changes: KeyChanges = KeyChanges.NEVER
     refreshes_queues: bool = False
     """Whether `refresh_queues` does anything."""
 
@@ -48,8 +37,13 @@ class Ordering:
         self.context = context
 
     def key(self, request: Request) -> Any:
-        """The request with the smallest key is admitted first. Also decides
-        between the heads of two waiting queues."""
+        """The request with the smallest key is admitted first.
+
+        May read the clock and the request's state, so it can change while the
+        request is queued. The scheduler also calls it outside the queues, to
+        decide between the heads of two waiting queues and to estimate the
+        order waiting requests are admitted in. A queue that does not sort by
+        `key` must still hand out requests in an order consistent with it."""
         return (request.arrival_time,)
 
     def create_queue(self) -> RequestQueue:

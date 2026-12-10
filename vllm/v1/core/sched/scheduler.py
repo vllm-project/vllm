@@ -47,7 +47,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.ordering import KeyChanges, OrderingContext, OrderingFactory
+from vllm.v1.core.sched.ordering import OrderingContext, OrderingFactory
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -3088,10 +3088,9 @@ class Scheduler(SchedulerInterface):
 
     def _rekey_waiting(self, request: Request) -> None:
         """Re-sort a waiting request whose ordering key may have changed."""
-        if self.ordering.key_changes is not KeyChanges.NEVER:
-            self.waiting.rekey(request)
-            self.kv_holding_waiting.rekey(request)
-            self.async_kv_waiting.rekey(request)
+        self.waiting.rekey(request)
+        self.kv_holding_waiting.rekey(request)
+        self.async_kv_waiting.rekey(request)
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
