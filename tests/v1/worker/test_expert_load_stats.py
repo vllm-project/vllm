@@ -20,7 +20,6 @@ import torch
 from vllm.config import EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config.expert_load import (
     ExpertLoadStatsConfig,
-    explicit_stats_ep_size_error,
     resolve_expert_load_stats_mode,
 )
 from vllm.distributed import expert_load as expert_load_module
@@ -152,17 +151,6 @@ def test_context_parallel_counts_each_router_execution(
         torch.tensor(expected, dtype=torch.int64, device="cuda"),
     )
     assert len(rank_assignments) == pcp_size * dcp_size
-
-
-@pytest.mark.parametrize(
-    "ep_size,expected",
-    [(1, None), (2, None)],
-)
-def test_explicit_stats_allow_single_rank_ep_after_resize(ep_size, expected):
-    assert (
-        explicit_stats_ep_size_error(ExpertLoadStatsConfig(enabled=True), ep_size)
-        == expected
-    )
 
 
 def test_dense_legacy_mode_skips_registration_vote(monkeypatch):
@@ -2753,6 +2741,22 @@ def test_warmup_copies_active_width_trace_history_into_capacity_buffer(tmp_path)
         torch.tensor([[1, 2, 0, 0]], dtype=torch.int64, device="cuda"),
     )
     stats.close()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_trace_copy_kernel_handles_multi_step_wrapped_windows():
+    history = torch.arange(24, dtype=torch.int32, device="cuda").view(3, 1, 8)
+    trace = torch.empty((3, 1, 8), dtype=torch.int64, device="cuda")
+
+    copy_expert_load_trace_window[(1,)](history, trace, 2, 2, 8, 3, 256)
+    torch.testing.assert_close(
+        trace[:2], torch.stack((history[2], history[0])).to(torch.int64)
+    )
+
+    copy_expert_load_trace_window[(1,)](history, trace, 3, 1, 8, 3, 256)
+    torch.testing.assert_close(
+        trace, torch.stack((history[1], history[2], history[0])).to(torch.int64)
+    )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")

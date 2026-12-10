@@ -360,7 +360,7 @@ def finish_expert_load_iteration(
         tl.store(counts + offsets, 0, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_steps", "start_row"])
 def copy_expert_load_trace_window(
     history,
     trace,
@@ -446,6 +446,7 @@ class ExpertLoadLayer:
     recording_enabled: bool = True
     pcp_rank: int = 0
     pcp_size: int = 1
+    top_k: int = 1
 
     def token_span(self, topk_ids: torch.Tensor) -> tuple[int, int, int]:
         from vllm.forward_context import get_forward_context
@@ -465,12 +466,9 @@ class ExpertLoadLayer:
             ubatch_token_offset=dbo_current_ubatch_token_offset(),
         )
 
-    def record(self, topk_ids: torch.Tensor) -> None:
-        if topk_ids.numel() == 0:
-            return
-        if not self.recording_enabled and not _is_capturing_or_compiling():
-            return
-        start, end, offset = self.token_span(topk_ids)
+    def _record(
+        self, topk_ids: torch.Tensor, start: int, end: int, offset: int
+    ) -> None:
         _record_expert_load[(triton.cdiv(topk_ids.numel(), 256),)](
             topk_ids,
             self.counts,
@@ -495,3 +493,18 @@ class ExpertLoadLayer:
             record_enabled=self.record_enabled,
             HAS_GATE=self.record_enabled is not None,
         )
+
+    def warmup(self) -> None:
+        for dtype in (torch.int32, torch.int64):
+            topk_ids = torch.zeros(
+                (1, self.top_k), dtype=dtype, device=self.counts.device
+            )
+            self._record(topk_ids, 0, 1, 0)
+
+    def record(self, topk_ids: torch.Tensor) -> None:
+        if topk_ids.numel() == 0:
+            return
+        if not self.recording_enabled and not _is_capturing_or_compiling():
+            return
+        start, end, offset = self.token_span(topk_ids)
+        self._record(topk_ids, start, end, offset)

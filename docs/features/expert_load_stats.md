@@ -3,6 +3,7 @@
 Expert-load statistics count routed assignments by physical expert slot. They
 are an opt-in diagnostic and do not enable or change expert placement balancing.
 Counts represent assignment volume, not exact unique-token totals.
+See the [RFC discussion](https://github.com/vllm-project/vllm/issues/70892).
 
 ## Configuration
 

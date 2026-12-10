@@ -734,10 +734,12 @@ class EplbState:
         initial_map_snapshots = None
         map_generations = None
         if self.map_snapshot_capacity > 1:
-            initial_map_snapshots = [
-                {0: tuple(physical_to_logical_map_list)}
-                for _ in range(model.num_moe_layers)
-            ]
+            initial_maps = (
+                initial_map.detach().cpu().tolist()
+                if initial_map is not None
+                else [physical_to_logical_map_list] * model.num_moe_layers
+            )
+            initial_map_snapshots = [{0: tuple(mapping)} for mapping in initial_maps]
             map_generations = [0] * model.num_moe_layers
 
         # Set the initial progress of rearrangement to 3/4

@@ -98,6 +98,9 @@ def _make_experts(**kwargs) -> DeepGemmMegaMoEExperts:
 def test_expert_load_stats_records_mega_moe_without_eplb(dist_init):
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.expert_load import ExpertLoadStatsConfig
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        bind_routed_experts_capturer,
+    )
     from vllm.v1.worker.expert_load_stats import ExpertLoadStats
 
     device = torch.device("cuda")
@@ -129,17 +132,35 @@ def test_expert_load_stats_records_mega_moe_without_eplb(dist_init):
     assert stats is not None
     assert stats.shared_counts == [None]
     assert experts.capture_fn is not None
+    assert experts.expert_load_stats_fn is not None
     assert stats.slot_owners[0].tolist() == [0, 0, 0, 0]
+
+    class Capturer:
+        def __init__(self):
+            self.rows = []
+
+        def capture(self, layer_id, topk_ids):
+            self.rows.append((layer_id, topk_ids.clone()))
+
+    capturer = Capturer()
+    bind_routed_experts_capturer(torch.nn.ModuleList([experts]), capturer)
+    stats.warmup()
     stats.active = True
     stats.begin_step(2)
-    experts.capture_fn(torch.tensor([[0, 1], [3, 3]], dtype=torch.int64, device=device))
+    topk_ids = torch.tensor([[0, 1], [3, 3]], dtype=torch.int64, device=device)
+    experts.capture_fn(topk_ids)
+    experts.expert_load_stats_fn(topk_ids)
+    assert len(capturer.rows) == 1
+    assert capturer.rows[0][0] == 0
+    torch.testing.assert_close(capturer.rows[0][1], topk_ids)
     torch.testing.assert_close(
         stats.counts[0],
         torch.tensor([1, 1, 0, 2], dtype=stats.counts.dtype, device=device),
     )
     stats.abort_step()
     stats.close()
-    assert experts.capture_fn is None
+    assert experts.expert_load_stats_fn is None
+    assert experts.capture_fn is not None
 
 
 def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
@@ -148,6 +169,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
     torch.nn.Module.__init__(experts)
     monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
     experts.prefix = "model.layers.3.ffn.experts"
+    experts.expert_load_stats_fn = None
     experts.max_num_tokens = 4
     experts.num_shared_experts = 0
     experts.shared_spec = None

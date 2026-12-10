@@ -21,14 +21,6 @@ def resolve_expert_load_stats_mode(
     return "explicit" if config.enabled else "disabled"
 
 
-def explicit_stats_ep_size_error(
-    config: "ExpertLoadStatsConfig | None", ep_size: int
-) -> str | None:
-    if config is not None and config.enabled and ep_size < 1:
-        return f"Expert-load stats require a positive EP size; got {ep_size}."
-    return None
-
-
 @config
 class ExpertLoadStatsConfig:
     """Opt-in physical expert load reporting and trace export."""

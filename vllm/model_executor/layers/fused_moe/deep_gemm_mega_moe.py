@@ -380,6 +380,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         self.prefix = prefix
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+        self.expert_load_stats_fn: Callable[[torch.Tensor], None] | None = None
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
         self.experts_start_idx = experts_start_idx
@@ -1181,6 +1182,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # Capture logical ids; staging maps them to EPLB physical replicas.
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
+        if self.expert_load_stats_fn is not None:
+            self.expert_load_stats_fn(topk_ids)
 
         from vllm.utils.deep_gemm import _import_deep_gemm
 

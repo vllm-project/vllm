@@ -1992,23 +1992,20 @@ class ExpertLoadStats:
                     physical_maps[index],
                     stats.record_enabled,
                     recording_enabled=stats.recording_enabled,
+                    top_k=module.top_k,
                 )
                 stats.record_layers.append(expert_load_stats)
-                previous_capture = module.capture_fn
 
                 def capture_routed_experts(
                     topk_ids: torch.Tensor,
-                    *,
-                    previous: Callable[[torch.Tensor], None] | None = previous_capture,
                     counter: ExpertLoadLayer = expert_load_stats,
                 ) -> None:
-                    if previous is not None:
-                        previous(topk_ids)
                     counter.record(topk_ids)
 
-                module.capture_fn = capture_routed_experts
-                stats.mega_moe_capture_bindings.append(
-                    (module, previous_capture, capture_routed_experts)
+                previous_stats = module.expert_load_stats_fn
+                module.expert_load_stats_fn = capture_routed_experts
+                stats.mega_moe_stats_bindings.append(
+                    (module, previous_stats, capture_routed_experts)
                 )
                 continue
             assert isinstance(module.router, BaseRouter)
@@ -2024,6 +2021,7 @@ class ExpertLoadStats:
                 recording_enabled=stats.recording_enabled,
                 pcp_rank=module.moe_config.pcp_rank,
                 pcp_size=module.moe_config.pcp_size,
+                top_k=module.moe_config.experts_per_token,
             )
             stats.record_layers.append(expert_load_stats)
             previous_stats = module.router.expert_load_stats
@@ -2186,7 +2184,7 @@ class ExpertLoadStats:
             model_name=model_name,
             summary_job_owner=summary_job_owner,
         )
-        self.mega_moe_capture_bindings: list[
+        self.mega_moe_stats_bindings: list[
             tuple[
                 Any,
                 Callable[[torch.Tensor], None] | None,
@@ -2418,6 +2416,8 @@ class ExpertLoadStats:
         if self.trace_history is not None:
             assert warmup_buffer is not None
             _copy_trace_rows(warmup_buffer, self.trace_history, [0])
+        for layer in getattr(self, "record_layers", ()):
+            layer.warmup()
 
     def end(
         self,
@@ -2941,10 +2941,10 @@ class ExpertLoadStats:
                 if router.expert_load_stats is installed:
                     router.expert_load_stats = previous
             self.router_stats_bindings.clear()
-            for module, previous, installed in self.mega_moe_capture_bindings:
-                if module.capture_fn is installed:
-                    module.capture_fn = previous
-            self.mega_moe_capture_bindings.clear()
+            for module, previous, installed in self.mega_moe_stats_bindings:
+                if module.expert_load_stats_fn is installed:
+                    module.expert_load_stats_fn = previous
+            self.mega_moe_stats_bindings.clear()
             self.closed = True
 
 

@@ -1098,6 +1098,7 @@ def _add_planned_model(
     initial: torch.Tensor | None,
     rebalance: bool = True,
     initial_placement: str | None = None,
+    trace_window_size: int = 0,
 ) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -1129,7 +1130,11 @@ def _add_planned_model(
 
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
-    state = EplbState(parallel_config, torch.device("cpu"))
+    state = EplbState(
+        parallel_config,
+        torch.device("cpu"),
+        trace_window_size=trace_window_size,
+    )
     model_config = _EplbTestModelConfig("planned")
     state.add_model(_PlannedEplbTestModel(initial), model_config)
     model_state = state.model_states[hash_config_cached(model_config)]
@@ -1140,7 +1145,7 @@ def _add_planned_model(
 def test_add_model_uses_model_initial_placement(monkeypatch):
     # 6 slots over 2 ranks; layer 0 replicates expert 3, layer 1 expert 0 twice.
     initial = torch.tensor([[3, 0, 1, 2, 3, 1], [0, 2, 0, 1, 3, 0]])
-    _, model_state = _add_planned_model(monkeypatch, initial)
+    _, model_state = _add_planned_model(monkeypatch, initial, trace_window_size=2)
 
     assert torch.equal(model_state.physical_to_logical_map, initial)
     assert torch.equal(
@@ -1150,6 +1155,7 @@ def test_add_model_uses_model_initial_placement(monkeypatch):
     assert model_state.logical_to_physical_map.shape == (2, 4, 3)
     assert model_state.logical_to_physical_map[0, 3].tolist() == [0, 4, -1]
     assert model_state.logical_to_physical_map[1, 0].tolist() == [0, 2, 5]
+    assert model_state.map_snapshots == [{0: tuple(row.tolist())} for row in initial]
 
 
 def test_add_model_without_initial_placement_keeps_default(monkeypatch):
