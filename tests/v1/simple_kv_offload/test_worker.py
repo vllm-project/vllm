@@ -945,6 +945,8 @@ def test_cpu_caches_round_trip_with_expandable_segments():
         _launch_and_wait(worker._backend, blocks, is_store=False)
         assert torch.equal(raw, expected)
     finally:
-        if worker is not None and worker._backend is not None:
-            worker._backend.shutdown()
+        # shutdown() also unregisters the pinned host ranges, so a later
+        # test's registration can reuse those addresses.
+        if worker is not None:
+            worker.shutdown()
         set_alloc_conf(saved_conf or "expandable_segments:False")
