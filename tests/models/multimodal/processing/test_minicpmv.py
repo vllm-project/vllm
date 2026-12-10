@@ -3,17 +3,22 @@
 
 """Tests for MiniCPMV's multimodal preprocessing."""
 
+import httpx
 import numpy as np
 import pytest
 import torch
 from PIL import Image
 
+from tests.utils import RemoteLaunchRenderServer
+from vllm import envs
 from vllm.config import SchedulerConfig, VllmConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.minicpmv import MiniCPMVProcessingInfo
 from vllm.model_executor.models.minicpmv4_6 import MiniCPMV4_6ProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.parse import ImageSize
+from vllm.multimodal.utils import encode_image_url
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
@@ -103,6 +108,65 @@ def test_prompt_has_dif_BPE_boundaries_in_context(model_id: str):
 
 @pytest.mark.parametrize(
     "model_id",
+    ["openbmb/MiniCPM-Llama3-V-2_5", "openbmb/MiniCPM-V-4", "openbmb/MiniCPM-o-2_6"],
+)
+def test_image_preprocessing_budget_is_per_prompt(model_id, monkeypatch):
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 2})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", (224, 224), color) for color in ("red", "blue")]
+    image_prompt = "(<image>./</image>)\n"
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 8 * 1024**2)
+
+    result = processor(
+        image_prompt,
+        mm_items=processor.info.parse_mm_data({"image": images[:1]}),
+        hf_processor_mm_kwargs={},
+    )
+    assert len(result["mm_placeholders"]["image"]) == 1
+
+    with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
+        processor(
+            image_prompt * 2,
+            mm_items=processor.info.parse_mm_data({"image": images}),
+            hf_processor_mm_kwargs={},
+        )
+
+
+def test_render_rejects_images_over_preprocessing_budget():
+    model = "openbmb/MiniCPM-V-4"
+    images = [
+        {
+            "type": "image_url",
+            "image_url": {"url": encode_image_url(Image.new("RGB", (224, 224), color))},
+        }
+        for color in ("red", "blue")
+    ]
+    args = [
+        "--trust-remote-code",
+        "--max-model-len",
+        "1024",
+        "--limit-mm-per-prompt",
+        '{"image": 2, "video": 0}',
+    ]
+    with RemoteLaunchRenderServer(
+        model, args, env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": str(8 * 1024**2)}
+    ) as server:
+        for content, expected in ((images, 400), (images[:1], 200)):
+            response = httpx.post(
+                server.url_for("v1/chat/completions/render"),
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                },
+                timeout=30,
+            )
+            assert response.status_code == expected, response.text[:512]
+            if expected == 400:
+                assert "VLLM_MAX_MEDIA_PREPROCESSING_BYTES" in response.text
+
+
+@pytest.mark.parametrize(
+    "model_id",
     [
         "openbmb/MiniCPM-Llama3-V-2_5",
         "openbmb/MiniCPM-V-4",
@@ -151,6 +215,23 @@ def _video_item(num_frames: int, width: int, height: int) -> tuple:
             "do_sample_frames": False,
         },
     )
+
+
+def test_image_and_video_share_preprocessing_budget(monkeypatch):
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4", limit_mm_per_prompt={"image": 1, "video": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    mm_items = processor.info.parse_mm_data(
+        {"image": Image.new("RGB", (224, 224)), "video": [_video_item(1, 224, 224)]}
+    )
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", 8 * 1024**2)
+    with pytest.raises(VLLMValidationError, match="VLLM_MAX_MEDIA_PREPROCESSING_BYTES"):
+        processor(
+            "(<image>./</image>)(<video>./</video>)",
+            mm_items=mm_items,
+            hf_processor_mm_kwargs={},
+        )
 
 
 def _process_video(processor, video: tuple):
