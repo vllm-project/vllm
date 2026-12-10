@@ -18,6 +18,7 @@ class LiteralChatTemplate(str):
 
 @dataclass(init=False, slots=True)
 class ChatTemplateConfig:
+    # TODO: Support the dict[str, str] format accepted by tokenizer.chat_template.
     chat_template: str | None
     chat_template_content_format: "ChatTemplateContentFormatOption"
     trust_request_chat_template: bool
