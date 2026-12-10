@@ -87,6 +87,7 @@ def _fake_dflash_self(draft_enforce_eager: bool) -> SimpleNamespace:
         num_query_per_req=4,
         max_num_reqs=8,
         context_kv_only=False,
+        _replicated_pcp_draft=False,
     )
 
 
