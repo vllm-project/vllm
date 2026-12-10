@@ -699,7 +699,7 @@ def test_scoring_per_call_template_inherits_defaults(
 ):
     template = (
         "{{ prefix | default('') }}{{ messages[0].content }}{{ suffix }}"
-        "{{ add_generation_prompt | default('') }}"
+        "{% if add_generation_prompt %}assistant{% endif %}"
         "{{ continue_final_message | default('') }}"
     )
     prompt, _ = multimodal_reranker_processor.get_score_prompt(

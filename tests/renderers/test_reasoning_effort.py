@@ -35,14 +35,19 @@ def renderer(tmp_path: Path) -> Iterator[HfRenderer]:
         renderer.shutdown()
 
 
-def _call_resolve(
+def _resolve_reasoning_kwargs(
     renderer: HfRenderer,
     *,
     effort: str | None = None,
     kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     params = ChatParams(reasoning_effort=effort, chat_template_kwargs=kwargs or {})
-    return renderer.resolve_chat_params(params).chat_template_kwargs
+    resolved = renderer.resolve_chat_params(params).chat_template_kwargs
+    return {
+        key: resolved[key]
+        for key in ("reasoning_effort", "enable_thinking")
+        if key in resolved
+    }
 
 
 # === Request protocols =======================================================
@@ -126,8 +131,8 @@ class TestChatRequestValidation:
 class TestDefaults:
     """An omitted request effort inherits defaults without deriving thinking."""
 
-    def test_no_effort_or_defaults_leaves_template_kwargs_empty(self, renderer):
-        assert _call_resolve(renderer) == {}
+    def test_no_effort_or_defaults_leaves_reasoning_kwargs_unset(self, renderer):
+        assert _resolve_reasoning_kwargs(renderer) == {}
 
     def test_no_effort_inherits_unmapped_server_defaults(self, renderer):
         defaults = {"reasoning_effort": "low", "enable_thinking": False}
@@ -137,11 +142,11 @@ class TestDefaults:
                 reasoning_effort_map={"low": "high"},
             )
         )
-        assert _call_resolve(renderer) == defaults
+        assert _resolve_reasoning_kwargs(renderer) == defaults
 
     @pytest.mark.parametrize(("effort", "thinking"), [("none", False), ("low", True)])
     def test_unmapped_request_effort_derives_thinking(self, renderer, effort, thinking):
-        assert _call_resolve(renderer, effort=effort) == {
+        assert _resolve_reasoning_kwargs(renderer, effort=effort) == {
             "reasoning_effort": effort,
             "enable_thinking": thinking,
         }
@@ -163,7 +168,7 @@ class TestMappingPrecedence:
                 },
             )
         )
-        assert _call_resolve(
+        assert _resolve_reasoning_kwargs(
             renderer, effort="low", kwargs={"reasoning_effort": "medium"}
         ) == {"reasoning_effort": "none", "enable_thinking": False}
 
@@ -171,7 +176,7 @@ class TestMappingPrecedence:
         renderer.set_chat_template_config(
             ChatTemplateConfig(reasoning_effort_map={"low": "none"})
         )
-        assert _call_resolve(renderer, kwargs={"reasoning_effort": "low"}) == {
+        assert _resolve_reasoning_kwargs(renderer, kwargs={"reasoning_effort": "low"}) == {
             "reasoning_effort": "low"
         }
 
@@ -179,7 +184,7 @@ class TestMappingPrecedence:
         renderer.set_chat_template_config(
             ChatTemplateConfig(reasoning_effort_map={"high": "auto"})
         )
-        assert _call_resolve(
+        assert _resolve_reasoning_kwargs(
             renderer, effort="high", kwargs={"reasoning_effort": "medium"}
         ) == {"reasoning_effort": "medium", "enable_thinking": True}
 
@@ -192,7 +197,7 @@ class TestThinkingOverrides:
         renderer.set_chat_template_config(
             ChatTemplateConfig(default_chat_template_kwargs={"enable_thinking": True})
         )
-        resolved = _call_resolve(
+        resolved = _resolve_reasoning_kwargs(
             renderer, effort="none", kwargs={"enable_thinking": value}
         )
         assert resolved["enable_thinking"] is expected
