@@ -41,7 +41,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import CacheEvictionPriority, CopyG2ROp, CopyUniversalOp
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental.cuda import (
     TensorMap,
     TensorMapFloatOOBFill,
@@ -75,29 +75,6 @@ def bulk_copy_to_peer(dst, src, size: int, mbar, *, loc=None, ip=None) -> None:
         loc=loc,
         ip=ip,
     )
-
-
-@dsl_user_op
-def tmem_ld_max(row: Int32, col: Int32, num: int, *, loc=None, ip=None) -> tuple:
-    """`num` columns of this warp's TMEM lanes and their max in one op
-    (tcgen05.ld.red, SM103 only; no CuTe or NVVM op for it)."""
-    taddr = (Int32(row) << Int32(16)) | Int32(col)
-    regs = ", ".join(f"${i}" for i in range(num))
-    out = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32()] * (num + 1)),
-        [taddr.ir_value(loc=loc, ip=ip)],
-        f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 "
-        f"{{{regs}}}, ${num}, [${num + 1}];",
-        ",".join(["=f"] * (num + 1)) + ",r",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-    vals = [
-        Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip))
-        for i in range(num + 1)
-    ]
-    return vals[:num], vals[num]
 
 
 def fma4(w: Float32, v, acc: list) -> list:
@@ -857,8 +834,8 @@ class ErgoGlobalAttnKernel:
                 # S row as 2 x 64 columns (a 128-column load exceeds the ptxas
                 # 128-register cap) and its raw max.
                 if const_expr(self.ld_red):  # SM103: the load also reduces
-                    v0, m0 = tmem_ld_max(tmem_lane0, s_col, 64)
-                    v1, m1 = tmem_ld_max(tmem_lane0, s_col + 64, 64)
+                    v0, m0 = tcgen05.ld_red_max(tmem_lane0, s_col, 64)
+                    v1, m1 = tcgen05.ld_red_max(tmem_lane0, s_col + 64, 64)
                     tcgen05.wait_ld()
                     raw_max = cute.arch.fmax(m0, m1)
                 else:
