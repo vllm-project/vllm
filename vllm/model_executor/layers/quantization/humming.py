@@ -769,10 +769,24 @@ class HummingMoEMethod(FusedMoEMethodBase):
         }
 
         for sublayer_name, configs in layer.sublayer_configs.items():
-            for name, attrs in configs["tensors_attrs"].items():
+            tensors_attrs = configs["tensors_attrs"]
+            scale_type = next(
+                (
+                    a.get("extra_attrs", {}).get("scale_type")
+                    for k, a in tensors_attrs.items()
+                    if "scale" in k and a.get("extra_attrs", {}).get("scale_type")
+                ),
+                None,
+            )
+            for name, attrs in tensors_attrs.items():
                 tensor = torch.empty(attrs["shape"], dtype=attrs["dtype"])
-                param = torch.nn.Parameter(tensor, requires_grad=False)
                 extra_attrs = attrs.get("extra_attrs", {}).copy()
+                if (
+                    "zero" in name
+                    and "scale_type" not in extra_attrs
+                    and scale_type is not None
+                ):
+                    extra_attrs["scale_type"] = scale_type
                 extra_attrs.update(extra_weight_attrs)
                 param = prepare_moe_param(tensor, name, extra_attrs)
                 setattr(layer, f"{sublayer_name}_{name}", param)
