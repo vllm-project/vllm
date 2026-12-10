@@ -446,7 +446,10 @@ class CacheConfig:
     def metrics_info(self):
         # convert cache_config to dict(key: str, value: str) for prometheus
         # metrics info
-        return {key: str(value) for key, value in self.__dict__.items()}
+        info = {key: str(value) for key, value in self.__dict__.items()}
+        # num_gpu_blocks is the deprecated alias for num_gpu_slabs.
+        info["num_gpu_slabs"] = str(self.num_gpu_blocks)
+        return info
 
     _block_size_resolved: bool = field(default=False, init=False)
     """Guard against pydantic re-running _apply_block_size_default."""

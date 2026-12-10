@@ -215,6 +215,7 @@ def test_prom_metrics_registers_tier1_metrics() -> None:
         "model_name",
         "engine",
         *INFO_LABELS,
+        "capacity_slabs",
     ]
     assert defs[USED_BLOCKS].kwargs["labelnames"] == ["model_name", "engine"]
 
@@ -248,6 +249,8 @@ def test_prom_metrics_observe_routes_each_series() -> None:
     assert prom._metrics[(0, SAVE_OUTCOMES, ("stored",))].increments == [3]
     assert prom._metrics[(0, LOAD_BLOCKS, ())].increments == [4]
     assert prom._metrics[(0, USED_BLOCKS, ())].set_values == [5]
+    assert prom._gauge_used_slabs.children[0].set_values == [5]
+    assert "DEPRECATED" in prom._gauge_used_blocks.kwargs["documentation"]
     assert prom._metrics[(0, PENDING_STORE_BLOCKS, ())].set_values == [1]
     assert prom._metrics[(0, INFO, ("cpu", "false", "false", "64"))].set_values == [1]
     assert prom._metrics[(0, SAVE_OUTCOMES, ("stored",))].labelvalues == (
@@ -261,6 +264,7 @@ def test_prom_metrics_observe_routes_each_series() -> None:
         "cpu",
         "false",
         "false",
+        "64",
         "64",
     )
 

@@ -52,7 +52,7 @@ configured. The host-pool gauges are reported by the scheduler once per engine
 step, for the host pool shared by all tensor-parallel ranks; evictable cached
 blocks count as free. With `--kv-cache-metrics`, the
 `vllm:hisparse_host_block_*_seconds` histograms sample host-pool block
-residency, like the device `vllm:kv_block_*_seconds` histograms, which cover
+residency, like the device `vllm:kv_slab_*_seconds` histograms, which cover
 only the GPU pool.
 
 --8<-- "gen:metrics-hisparse"
@@ -72,12 +72,12 @@ Caveats to keep in mind when interpreting them:
   unlinked at startup and shutdown.
 - `save_outcomes_total` classifies eager-mode boundary hand-off stores;
   lazy-mode stores are not classified.
-- `used_blocks` counts blocks pinned by in-flight transfers or cache hits;
-  warm cached blocks that are evictable are not counted. Use the
-  `capacity_blocks` label of `simple_kv_offload_info` as the denominator.
+- `used_slabs` counts slabs pinned by in-flight transfers or cache hits;
+  warm cached slabs that are evictable are not counted. Use the
+  `capacity_slabs` label of `simple_kv_offload_info` as the denominator.
 - Counters and gauges are quantized to engine steps. They are reported by the
-  scheduler process and reflect engine-wide logical block counts, not values
-  pooled from individual tensor-parallel workers.
+  scheduler process and reflect engine-wide values, not sums across
+  individual tensor-parallel workers.
 
 --8<-- "gen:metrics-simple-kv-offload"
 
@@ -113,7 +113,7 @@ Each family key overrides a group of related histograms:
 | `request_params_n` | `vllm:request_params_n` |
 | `request_num_preemptions` | `vllm:request_num_preemptions` |
 | `request_tokens` | `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`, `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_prefill_kv_computed_tokens` |
-| `kv_cache_residency` | `vllm:kv_block_lifetime_seconds`, `vllm:kv_block_idle_before_evict_seconds`, `vllm:kv_block_reuse_gap_seconds` |
+| `kv_cache_residency` | `vllm:kv_slab_lifetime_seconds`, `vllm:kv_slab_idle_before_evict_seconds`, `vllm:kv_slab_reuse_gap_seconds` (and deprecated `kv_block_*` aliases) |
 
 Bucket values must be positive, finite, and strictly increasing; unknown
 family keys are rejected at startup. Families you do not list keep their
@@ -141,3 +141,28 @@ Currently deprecated:
   deprecated in v0.36.0. For the mean blocking lookup time per key, divide
   `vllm:kv_offload_tiering_lookup_sync_time_seconds` by
   `vllm:kv_offload_tiering_lookup_keys_queried`, both labeled by tier.
+
+### Slab metric migration
+
+The slab allocator exports both the new slab metrics and deprecated block-named
+aliases. Both names report the same slab values:
+
+- `vllm:kv_slab_lifetime_seconds` replaces `vllm:kv_block_lifetime_seconds`.
+- `vllm:kv_slab_idle_before_evict_seconds` replaces
+  `vllm:kv_block_idle_before_evict_seconds`.
+- `vllm:kv_slab_reuse_gap_seconds` replaces `vllm:kv_block_reuse_gap_seconds`.
+- `vllm:simple_kv_offload_used_slabs` replaces
+  `vllm:simple_kv_offload_used_blocks`.
+
+On `vllm:cache_config_info`, `num_gpu_slabs` replaces the deprecated
+`num_gpu_blocks` label. Use `kv_cache_size_tokens` to estimate token capacity;
+multiplying slab count by token block size is not valid for packed caches.
+On `vllm:simple_kv_offload_info`, `capacity_slabs` replaces the deprecated
+`capacity_blocks` label. Both labels are exported during migration.
+
+`vllm:kv_cache_usage_perc` measures referenced GPU slabs, including unused slots
+inside those slabs. CPU offload usage, read, write, resident, and retained
+percentages measure chunk bytes as a fraction of pool bytes, weighted by each
+chunk's size class. Unused slots are excluded from those CPU percentages.
+SimpleCPUOffload load and pending-store counters continue to count group blocks,
+not slabs.

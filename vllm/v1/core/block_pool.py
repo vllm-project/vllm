@@ -1012,6 +1012,8 @@ class BlockPool:
         if slab_id in self._assigned_slab_ids:
             self._assigned_slab_ids.remove(slab_id)
             self._idle_block_order.pop(slab_id, None)
+            if self.metrics_collector:
+                self.metrics_collector.on_block_evicted(self.slab_pool.slabs[slab_id])
             blocks = self._blocks_in_slab(slab_id)
             for block in blocks:
                 self._dequeue_free_block(block)
@@ -1118,12 +1120,6 @@ class BlockPool:
             True if the block is evicted, False otherwise.
 
         """
-        # Clean up metrics tracking first to prevent leaks
-        if self.metrics_collector:
-            self.metrics_collector.on_block_evicted(
-                self.slab_pool.slabs[block.block_id // self.blocks_per_slab]
-            )
-
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
@@ -1154,7 +1150,10 @@ class BlockPool:
                     self._dequeue_free_block(block)
                 slab_pool.hold(slab_id)
             block.ref_cnt += 1
-            if self.metrics_collector:
+        if self.metrics_collector:
+            for slab_id in dict.fromkeys(
+                block.block_id // k for block in blocks if not block.is_null
+            ):
                 self.metrics_collector.on_block_accessed(slab_pool.slabs[slab_id])
 
         # Only siblings still free after the hits are allocation candidates.

@@ -150,6 +150,9 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:request_max_num_generation_tokens": "request_tokens",
     "vllm:request_params_max_tokens": "request_tokens",
     "vllm:request_prefill_kv_computed_tokens": "request_tokens",
+    "vllm:kv_slab_lifetime_seconds": "kv_cache_residency",
+    "vllm:kv_slab_idle_before_evict_seconds": "kv_cache_residency",
+    "vllm:kv_slab_reuse_gap_seconds": "kv_cache_residency",
     "vllm:kv_block_lifetime_seconds": "kv_cache_residency",
     "vllm:kv_block_idle_before_evict_seconds": "kv_cache_residency",
     "vllm:kv_block_reuse_gap_seconds": "kv_cache_residency",
@@ -261,7 +264,29 @@ def test_prometheus_logger_default_buckets():
     config = build_logger_config(ObservabilityConfig(kv_cache_metrics=True))
     assert config.model_config.max_model_len == TEST_MODEL_MAX_LEN
     try:
-        PrometheusStatLogger(config)
+        logger = PrometheusStatLogger(config)
+        from vllm.v1.metrics.stats import KVCacheEvictionEvent, SchedulerStats
+
+        logger.record(
+            SchedulerStats(
+                kv_cache_eviction_events=[KVCacheEvictionEvent(3.0, 1.0, (1.0,))]
+            ),
+            None,
+        )
+        for suffix, value in (
+            ("lifetime", 3),
+            ("idle_before_evict", 1),
+            ("reuse_gap", 1),
+        ):
+            for unit in ("slab", "block"):
+                name = f"vllm:kv_{unit}_{suffix}_seconds"
+                samples = [
+                    s
+                    for m in prometheus_client.REGISTRY.collect()
+                    for s in m.samples
+                    if s.name == name + "_sum"
+                ]
+                assert len(samples) == 1 and samples[0].value == value
         found = collect_histogram_buckets()
         assert set(found) == set(METRIC_FAMILIES)
         for metric_name, family in METRIC_FAMILIES.items():

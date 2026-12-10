@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from time import monotonic
@@ -99,9 +99,9 @@ class CPUOffloadingManager(OffloadingManager):
         )
         self._policy: CachePolicy = policy_cls(cache_capacity=self._num_chunks)
         # Track the number of chunks in the cache that are evictable. i.e. ref_cnt 0.
-        self._num_evictable_cache_chunks: int = 0
+        self._evictable_by_group: Counter[int] = Counter()
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
-        self._num_write_pending_chunks: int = 0
+        self._write_pending_by_group: Counter[int] = Counter()
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -189,6 +189,14 @@ class CPUOffloadingManager(OffloadingManager):
                     self._policy.remove(sibling)
                     evicted.append((sibling, sibling_chunk))
         return evicted
+
+    @property
+    def _num_evictable_cache_chunks(self) -> int:
+        return self._evictable_by_group.total()
+
+    @property
+    def _num_write_pending_chunks(self) -> int:
+        return self._write_pending_by_group.total()
 
     @property
     def _num_resident_chunks(self) -> int:
@@ -356,7 +364,7 @@ class CPUOffloadingManager(OffloadingManager):
                 self._policy.mark_non_evictable(key)
                 if self._slabs is not None:
                     self._slabs.pin(key, chunk.chunk_id)
-                self._num_evictable_cache_chunks -= 1  # ref_cnt 0 -> 1
+                self._evictable_by_group[get_offload_group_idx(key)] -= 1
                 assert self._num_evictable_cache_chunks >= 0
             chunk.ref_cnt += 1
             chunks.append(chunk)
@@ -375,7 +383,7 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk.ref_cnt == 0:
                 if self._slabs is not None:
                     self._slabs.unpin(key, chunk.chunk_id)
-                self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
+                self._evictable_by_group[get_offload_group_idx(key)] += 1
                 self._policy.mark_evictable(key)
 
     @override
@@ -532,11 +540,9 @@ class CPUOffloadingManager(OffloadingManager):
         to_evict: list[OffloadKey] = []
         if evicted:
             # cache-policy removes only idle chunks.
-            self._num_evictable_cache_chunks -= len(evicted)
-            assert self._num_evictable_cache_chunks >= 0
-
             now = monotonic()
             for key, chunk in evicted:
+                self._evictable_by_group[get_offload_group_idx(key)] -= 1
                 self._chunk_stats.observe_histogram(
                     CPUOffloadingMetrics.CPU_CHUNK_LIFETIME, now - chunk.ready_time
                 )
@@ -569,7 +575,7 @@ class CPUOffloadingManager(OffloadingManager):
         for key, chunk in zip(keys_to_store, chunks):
             self._retention.on_key_inserted(key, chunk)
             self._policy.insert(key, chunk, req_context)
-        self._num_write_pending_chunks += len(keys_to_store)
+            self._write_pending_by_group[get_offload_group_idx(key)] += 1
         state.inserted_keys.update(keys_to_store)
 
         # build store specs for allocated chunks
@@ -610,15 +616,15 @@ class CPUOffloadingManager(OffloadingManager):
                         self._slabs.unpin(key, chunk.chunk_id)
                     chunk.ref_cnt = 0
                     chunk.ready_time = chunk.last_demand_time = now
-                    self._num_write_pending_chunks -= 1
-                    self._num_evictable_cache_chunks += 1
+                    self._write_pending_by_group[get_offload_group_idx(key)] -= 1
+                    self._evictable_by_group[get_offload_group_idx(key)] += 1
                     self._policy.mark_evictable(key)
                     stored_keys.append(key)
         else:
             for key in keys:
                 chunk = self._policy.get(key)
                 if chunk is not None and not chunk.is_ready:
-                    self._num_write_pending_chunks -= 1
+                    self._write_pending_by_group[get_offload_group_idx(key)] -= 1
                     self._policy.remove(key)
                     self._free_chunk(key, chunk)
                     removed_keys.append(key)
@@ -698,8 +704,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._request_accesses.clear()
         self._finished_req_ids.clear()
         self._retention.reset_cache()
-        self._num_evictable_cache_chunks = 0
-        self._num_write_pending_chunks = 0
+        self._evictable_by_group.clear()
+        self._write_pending_by_group.clear()
 
         if self._slabs is not None:
             self._slabs.reset()
@@ -746,7 +752,6 @@ class CPUOffloadingManager(OffloadingManager):
         # Compute cache usage.
         num_used = self._num_resident_chunks - self._num_evictable_cache_chunks
         usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0
-        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC, usage)
 
         for allocation_size in self.allocation_sizes_in_current_batch:
             stats.observe_histogram(
@@ -760,8 +765,6 @@ class CPUOffloadingManager(OffloadingManager):
             else 0.0
         )
         read_usage = max(usage - write_usage, 0.0)
-        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC, write_usage)
-        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC, read_usage)
 
         # `usage` counts chunks in flight, not chunks resident: a ready chunk
         # with no readers is evictable and is subtracted there. The share an
@@ -774,6 +777,16 @@ class CPUOffloadingManager(OffloadingManager):
         assert retained <= resident
         retained_perc = retained / self._num_chunks if self._num_chunks > 0 else 0.0
         resident_perc = resident / self._num_chunks if self._num_chunks > 0 else 0.0
+        if self._slabs is not None:
+            slabs = self._slabs
+            usage = slabs.fraction(slabs.resident_by_group - self._evictable_by_group)
+            write_usage = slabs.fraction(self._write_pending_by_group)
+            read_usage = max(usage - write_usage, 0.0)
+            resident_perc = slabs.fraction(slabs.resident_by_group)
+            retained_perc = slabs.fraction(self._retention.resident_by_group)
+        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC, usage)
+        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC, write_usage)
+        stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC, read_usage)
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC, retained_perc)
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC, resident_perc)
 

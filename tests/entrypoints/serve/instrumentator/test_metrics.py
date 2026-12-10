@@ -302,6 +302,7 @@ async def test_metrics_exist(
     ]
     assert cache_config_samples
     for sample in cache_config_samples:
+        assert sample.labels["num_gpu_slabs"] == sample.labels["num_gpu_blocks"]
         assert sample.labels.get("kv_cache_size_tokens") not in (None, "None", "")
         assert sample.labels.get("kv_cache_max_concurrency") not in (None, "None", "")
 

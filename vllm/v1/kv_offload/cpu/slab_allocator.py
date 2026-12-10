@@ -29,7 +29,20 @@ class CPUSlabAllocator:
         }
         self._keys: dict[int, dict[OffloadKey, None]] = {}
         self._pins: Counter[int] = Counter()
-        self.resident = 0
+        self.resident_by_group: Counter[int] = Counter()
+
+    @property
+    def resident(self) -> int:
+        return self.resident_by_group.total()
+
+    def fraction(self, counts: Mapping[int, int]) -> float:
+        """Fraction of pool bytes occupied by chunks, weighted by size class."""
+        if not self.num_slabs:
+            return 0.0
+        return (
+            sum(count / self.slots_per_slab[group] for group, count in counts.items())
+            / self.num_slabs
+        )
 
     def _size_class(self, key: OffloadKey) -> int:
         return self.slots_per_slab[get_offload_group_idx(key)]
@@ -91,7 +104,7 @@ class CPUSlabAllocator:
             del open_slabs[slab]
         self._keys[slab][key] = None
         self._pins[slab] += 1
-        self.resident += 1
+        self.resident_by_group[get_offload_group_idx(key)] += 1
         return slab * n + slot
 
     def free(self, key: OffloadKey, slot: int) -> None:
@@ -99,7 +112,7 @@ class CPUSlabAllocator:
         slab, index = divmod(slot, n)
         keys = self._keys[slab]
         del keys[key]
-        self.resident -= 1
+        self.resident_by_group[get_offload_group_idx(key)] -= 1
         if keys:
             self._open[n].setdefault(slab, []).append(index)
         else:

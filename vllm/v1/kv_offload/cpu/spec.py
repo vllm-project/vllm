@@ -61,7 +61,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         definitions: dict[str, OffloadingMetricMetadata] = {
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of CPU KV-cache space currently pinned by active "
+                    "Fraction of CPU KV-cache bytes currently pinned by active "
                     "transfers (0.0 = idle, 1.0 = saturated). Sustained high "
                     "values indicate transfers (stores or promotions) may be "
                     "dropped due to insufficient capacity."
@@ -69,21 +69,21 @@ class CPUOffloadingSpec(OffloadingSpec):
             ),
             CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of CPU KV-cache space currently pinned by "
+                    "Fraction of CPU KV-cache bytes currently pinned by "
                     "in-flight stores that have not yet "
                     "completed (0.0 = idle, 1.0 = saturated)."
                 ),
             ),
             CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of CPU KV-cache space currently pinned by "
+                    "Fraction of CPU KV-cache bytes currently pinned by "
                     "in-flight loads that have not yet "
                     "completed (0.0 = idle, 1.0 = saturated)."
                 ),
             ),
             CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of the CPU KV-cache pool whose chunks carry a "
+                    "Fraction of CPU KV-cache bytes whose chunks carry a "
                     "live retention lease (0.0 = nothing retained, 1.0 = the "
                     "whole pool is). Subtract it from "
                     "vllm:kv_offload_cpu_cache_resident_perc to get the share "
@@ -94,7 +94,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             ),
             CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of the CPU KV-cache pool that holds KV at all: "
+                    "Fraction of CPU KV-cache bytes that hold KV at all: "
                     "allocated chunks minus the free ones, whether they are "
                     "leased or idle (0.0 = empty, 1.0 = the pool is full). A "
                     "full pool with a falling "

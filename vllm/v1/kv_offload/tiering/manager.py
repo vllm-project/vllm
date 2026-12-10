@@ -48,6 +48,7 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -281,7 +282,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self.complete_read = self.complete_load
         # Chunks of failed writes the writer may still be filling; their
         # release to the free pool is deferred until release_deferred_write().
-        self._deferred_release_chunk_ids: set[int] = set()
+        self._deferred_release_groups: dict[int, int] = {}
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
 
@@ -329,7 +330,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             )
             self._policy.remove(key)
             self._retention.on_chunk_evicted(key)
-            self._deferred_release_chunk_ids.add(chunk.chunk_id)
+            self._deferred_release_groups[chunk.chunk_id] = get_offload_group_idx(key)
             chunk_ids.append(chunk.chunk_id)
         if chunk_ids and self.events is not None:
             self.events.append(
@@ -345,17 +346,17 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     def release_deferred_write(self, chunk_ids: Iterable[int]) -> None:
         """Complete a deferred release: return the chunks to the free pool."""
         for chunk_id in chunk_ids:
-            self._deferred_release_chunk_ids.remove(chunk_id)
-            self._num_write_pending_chunks -= 1
+            group = self._deferred_release_groups.pop(chunk_id)
+            self._write_pending_by_group[group] -= 1
             self._free_list.append(chunk_id)
 
     @property
     def num_deferred_release_chunks(self) -> int:
-        return len(self._deferred_release_chunk_ids)
+        return len(self._deferred_release_groups)
 
     @override
     def reset_cache(self) -> None:
-        assert not self._deferred_release_chunk_ids, (
+        assert not self._deferred_release_groups, (
             "reset_cache with deferred-release chunks: a tier may still write to them"
         )
         super().reset_cache()

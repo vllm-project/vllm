@@ -193,32 +193,25 @@ class TestKVCacheMetricsCollector:
         assert events[0].lifetime_seconds > 0
 
 
-def test_kv_cache_metrics_collector_smoke() -> None:
-    """Simple smoke test for KVCacheMetricsCollector on CPU."""
+def test_slab_metrics_deduplicate_siblings_and_survive_block_reuse() -> None:
+    from vllm.v1.core.block_pool import BlockPool
+
     collector = KVCacheMetricsCollector(sample_rate=1.0)
-    block = KVCacheBlock(block_id=123)
-
-    # Allocate at t = 1.0s.
+    pool = BlockPool(2, True, 16, blocks_per_slab=4, metrics_collector=collector)
     with patch("time.monotonic_ns", return_value=1_000_000_000):
-        collector.on_block_allocated(block)
-
-    # Access at t = 2.0s and t = 3.0s.
-    with patch("time.monotonic_ns", return_value=2_000_000_000):
-        collector.on_block_accessed(block)
-    with patch("time.monotonic_ns", return_value=3_000_000_000):
-        collector.on_block_accessed(block)
-
-    # Evict at t = 4.0s.
+        blocks = pool.get_new_blocks(3)
+    for second in (2, 3):
+        with patch("time.monotonic_ns", return_value=second * 1_000_000_000):
+            pool.touch(blocks)
+        pool.free_blocks(blocks)
+    # Replacing a sibling within a held slab must not end its lifetime.
+    pool.free_blocks([blocks[0]])
+    replacement = pool.get_new_blocks(1)
+    assert collector.drain_events() == []
+    pool.free_blocks([*replacement, *blocks[1:]])
     with patch("time.monotonic_ns", return_value=4_000_000_000):
-        collector.on_block_evicted(block)
-
-    events = collector.drain_events()
-    assert len(events) == 1
-
-    event = events[0]
-    # Lifetime: 1.0s → 4.0s.
-    assert abs(event.lifetime_seconds - 3.0) < 1e-6
-    # Idle: last access at 3.0s, evicted at 4.0s.
-    assert abs(event.idle_seconds - 1.0) < 1e-6
-    # One reuse gap between the two accesses.
+        pool.get_new_blocks(1)
+    (event,) = collector.drain_events()
+    assert event.lifetime_seconds == 3.0
+    assert event.idle_seconds == 1.0
     assert event.reuse_gaps_seconds == (1.0,)
