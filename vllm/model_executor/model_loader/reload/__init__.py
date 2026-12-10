@@ -24,6 +24,7 @@ __all__ = [
     "finish_reload",
     "LoadPlan",
     "check_plannable",
+    "check_sparse_plannable",
     "load_planned",
     "plan_loads",
     "start_reload",
@@ -37,4 +38,10 @@ from .layerwise import (
     record_metadata_for_reloading,
 )
 from .lifecycle import finish_reload, start_reload, weight_update_active
-from .plan import LoadPlan, check_plannable, load_planned, plan_loads
+from .plan import (
+    LoadPlan,
+    check_plannable,
+    check_sparse_plannable,
+    load_planned,
+    plan_loads,
+)

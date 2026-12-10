@@ -33,7 +33,12 @@ from vllm.logger import init_logger
 from vllm.model_executor.utils import storage_view
 
 from .bake import Copy, Targets, Traced, trace_loads
-from .direct import direct_reload_active, mark_loaded, reloads_directly
+from .direct import (
+    check_in_place_reloadable,
+    direct_reload_active,
+    mark_loaded,
+    reloads_directly,
+)
 from .geometry import (
     Box,
     Fallback,
@@ -50,7 +55,14 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-__all__ = ["Box", "LoadPlan", "check_plannable", "load_planned", "plan_loads"]
+__all__ = [
+    "Box",
+    "LoadPlan",
+    "check_plannable",
+    "check_sparse_plannable",
+    "load_planned",
+    "plan_loads",
+]
 
 Dest = tuple[tuple[Box, torch.Tensor], ...]
 
@@ -93,12 +105,20 @@ class LoadPlan:
         return list(self.dests[name])
 
 
-def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadPlan:
+def plan_loads(
+    model: torch.nn.Module,
+    metadata: "Iterable[ParamMeta]",
+    *,
+    in_place: bool = False,
+) -> LoadPlan:
     """Trace `model.load_weights` over the declared checkpoint tensors once
     and return where each lands on this rank.
 
-    Call between `start_reload` and `finish_reload`: the plan traces
-    the real tensors in the layout `begin_direct_reload` applied. Incoming
+    Call between `start_reload` and `finish_reload` (the default): the plan
+    traces the real tensors in the layout `begin_direct_reload` applied. With
+    `in_place=True` (for sparse in-place updates), `start_reload` is not
+    required; `check_sparse_plannable` verifies the live tensors already keep
+    their cold-start checkpoint layout and byte order. Incoming
     tensors are data-free traces, so nothing is loaded. Loaders' constant
     writes land, as on the `load_weights` path; so do writes into
     non-checkpoint GPU tensors fed by a read of a checkpoint tensor (a
@@ -111,12 +131,15 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         RuntimeError: the model cannot be planned.
 
     """
-    check_plannable(model)
-    if not direct_reload_active(model):
-        raise RuntimeError(
-            "load plan: call plan_loads between start_reload and finish_reload; "
-            "the plan takes its layout from what the direct reload restored"
-        )
+    if in_place:
+        check_sparse_plannable(model)
+    else:
+        check_plannable(model)
+        if not direct_reload_active(model):
+            raise RuntimeError(
+                "load plan: call plan_loads between start_reload and finish_reload; "
+                "the plan takes its layout from what the direct reload restored"
+            )
     metas: dict[str, ParamMeta] = {}
     for meta in metadata:
         if meta.name in metas:
@@ -236,6 +259,67 @@ def check_plannable(model: torch.nn.Module) -> None:
             raise RuntimeError(f"load plan: EPLB is not supported ({name})")
         if getattr(module, "quantizes_on_load", False):
             raise RuntimeError(f"load plan: online quantization ({name})")
+
+
+def check_sparse_plannable(model: torch.nn.Module) -> None:
+    """Refuse a model that cannot take sparse in-place writes through a load
+    plan. In addition to `check_plannable`, every checkpoint tensor must stay
+    in its cold-start checkpoint layout and byte order (no quant repack, MoE
+    weight shuffle/swap/interleave, or derived weight split that only quant
+    PWAL rebuilds).
+
+    Raises:
+        RuntimeError: the model cannot use a sparse in-place load plan.
+
+    """
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod,
+    )
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    check_plannable(model)
+    check_in_place_reloadable(model)
+
+    in_place_moe_backends = {
+        UnquantizedMoeBackend.TRITON,
+        UnquantizedMoeBackend.BATCHED_TRITON,
+        UnquantizedMoeBackend.OOT,
+    }
+    for name, module in model.named_modules():
+        if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
+            raise RuntimeError(
+                f"sparse load plan: ROCm BF16x3 router GEMM keeps derived weight "
+                f"state that sparse updates do not rebuild ({name})"
+            )
+        method = getattr(module, "quant_method", None)
+        if not isinstance(method, QuantizeMethodBase):
+            continue
+        if isinstance(method, (UnquantizedLinearMethod, UnquantizedEmbeddingMethod)):
+            continue
+        if isinstance(method, UnquantizedFusedMoEMethod):
+            backend = getattr(method, "unquantized_backend", None)
+            if backend not in in_place_moe_backends:
+                raise RuntimeError(
+                    f"sparse load plan: MoE backend {backend!r} reorders or transforms "
+                    f"weights after loading ({name})"
+                )
+            for p_name, p in module.named_parameters(recurse=False):
+                if getattr(p, "is_shuffled", False):
+                    raise RuntimeError(
+                        f"sparse load plan: shuffled parameter {name}.{p_name}"
+                    )
+            continue
+        raise RuntimeError(
+            f"sparse load plan: quant method {type(method).__name__} is not "
+            f"supported for in-place sparse updates ({name})"
+        )
 
 
 def _entry(meta: "ParamMeta", traced: Traced, targets: Targets) -> Entry:
