@@ -1797,7 +1797,7 @@ def _make_fp8_clamp_moe(
     return FusedMoEFactory(
         num_experts=6,
         top_k=2,
-        hidden_size=256,
+        hidden_size=512,
         intermediate_size=384,
         params_dtype=torch.bfloat16,
         quant_config=quant_config,
@@ -1883,7 +1883,7 @@ def test_aiter_env_fp8_moe_applies_swiglu_limit(
     moe = _make_fp8_clamp_moe(scale, CLAMP_LIMIT)
     layer = moe.routed_experts
 
-    num_experts, intermediate, hidden = 6, 384, 256
+    num_experts, intermediate, hidden = 6, 384, 512
     (w13_ref, w13, w13_scale, _), (w2_ref, w2, w2_scale, _) = make_test_weights(
         num_experts,
         intermediate,

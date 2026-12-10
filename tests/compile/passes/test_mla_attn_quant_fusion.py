@@ -590,7 +590,7 @@ def test_mla_attention_quant_pattern(
     aiter_quant = getattr(model_class, "aiter_quant", False)
     if "-quant_fp8" in custom_ops_list:
         quant_op = torch.ops.aten.reciprocal
-    elif aiter_quant and is_per_group:
+    elif is_per_group and (aiter_quant or rocm_aiter_ops.is_linear_fp8_enabled()):
         quant_op = rocm_aiter_ops.get_group_quant_op()
     elif aiter_quant or rocm_aiter_ops.is_linear_fp8_enabled():
         quant_op = torch.ops.vllm.rocm_aiter_per_tensor_quant.default
@@ -682,6 +682,7 @@ def test_rocm_aiter_group_quant_mla_attention(
                 model_name="deepseek-ai/DeepSeek-V3",
                 model_class=TestMLAAttentionAiterFp8GroupQuantPatternModel,
                 backend=AttentionBackendEnum.ROCM_AITER_MLA,
+                use_aiter=True,
                 dist_init=dist_init,
                 disable_vllm_compile_cache=disable_vllm_compile_cache,
                 workspace_init=workspace_init,
