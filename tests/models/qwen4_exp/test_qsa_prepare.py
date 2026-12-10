@@ -163,7 +163,10 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "indexer_dtype",
+    [torch.bfloat16, pytest.param(torch.float8_e4m3fn, marks=requires_sm89)],
+)
 @pytest.mark.parametrize(
     "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens,nvfp4_cache",
     [
@@ -195,7 +198,6 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="text-nvfp4",
-            marks=requires_sm89,
         ),
         pytest.param(
             True,
@@ -205,7 +207,6 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="mrope-nvfp4",
-            marks=requires_sm89,
         ),
     ],
 )

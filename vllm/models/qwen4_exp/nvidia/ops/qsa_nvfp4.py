@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.inkling2.nvidia.ops.sconv import _fp32_to_e4m3_sw
 from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -24,13 +25,17 @@ def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
     abs_x = tl.abs(groups)
     amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
-    scale_bytes = tl.where(
-        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
-    ).to(tl.uint8)
+    # Integer E4M3 encode: Triton lowers fp8e4nv conversions only on SM89+.
+    bits = _fp32_to_e4m3_sw(tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0))
+    scale_bytes = tl.where(amax < float("inf"), bits, 0x7F).to(tl.uint8)
+    exp, man = bits >> 3, bits & 7
     # Scaled midpoints and alternating comparisons give round-to-nearest-even
     # without division rounding a value to the wrong side of a tie.
-    s = scale.to(tl.float32)[:, None]
+    s = tl.where(
+        exp == 0,
+        man.to(tl.float32) * (1.0 / 512.0),
+        (((exp + 120) << 23) | (man << 20)).to(tl.float32, bitcast=True),
+    )[:, None]
     code = (
         (abs_x > 0.25 * s).to(tl.int32)
         + (abs_x >= 0.75 * s).to(tl.int32)
@@ -369,7 +374,7 @@ def qsa_nvfp4_paged_attention(
     out: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """NVFP4 QSA paged attention via FlashInfer's default backend (SM80-90)."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
     from ..qsa_hisparse import expand_qsa_block_indices
