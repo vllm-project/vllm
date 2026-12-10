@@ -2026,3 +2026,76 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("draft_vocab_size", [512, 777, 1024])
+def test_rejection_sample_truncated_draft_vocab_matches_padded(
+    use_block_verification: bool,
+    draft_vocab_size: int,
+):
+    """Verify rejection_sample with draft_vocab_size < vocab_size matches
+    full-vocab draft_logits padded with -inf, including a fully masked target
+    block beyond draft_vocab_size."""
+    torch.manual_seed(0)
+    num_reqs = 4
+    num_spec_steps = 3
+    vocab_size = VOCAB_SIZE
+    num_logits = num_reqs * (num_spec_steps + 1)
+
+    target_logits = torch.randn(
+        num_logits, vocab_size, dtype=torch.bfloat16, device=DEVICE
+    )
+    # Fully mask one excluded block to exercise the local_max == -inf NaN guard.
+    target_logits[:, 2048:2560] = float("-inf")
+
+    draft_trunc = torch.randn(
+        num_reqs, num_spec_steps, draft_vocab_size, dtype=torch.bfloat16, device=DEVICE
+    )
+    draft_padded = torch.full(
+        (num_reqs, num_spec_steps, vocab_size),
+        float("-inf"),
+        dtype=torch.bfloat16,
+        device=DEVICE,
+    )
+    draft_padded[:, :, :draft_vocab_size] = draft_trunc
+
+    draft_sampled = torch.randint(
+        0, draft_vocab_size, (num_logits,), dtype=torch.int64, device=DEVICE
+    )
+    cu_num_logits = torch.arange(num_reqs + 1, dtype=torch.int32, device=DEVICE) * (
+        num_spec_steps + 1
+    )
+    idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE)
+    expanded_idx = torch.arange(
+        num_reqs, dtype=torch.int32, device=DEVICE
+    ).repeat_interleave(num_spec_steps + 1)
+    expanded_local_pos = torch.arange(
+        num_spec_steps + 1, dtype=torch.int32, device=DEVICE
+    ).repeat(num_reqs)
+    pos = torch.arange(num_logits, dtype=torch.int32, device=DEVICE)
+    temp = torch.full((num_reqs,), 0.8, dtype=torch.float32, device=DEVICE)
+    seed = torch.arange(num_reqs, dtype=torch.int64, device=DEVICE) + 17
+
+    common_kwargs = dict(
+        target_logits=target_logits,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx,
+        expanded_local_pos=expanded_local_pos,
+        num_speculative_steps=num_spec_steps,
+        temperature=temp,
+        seed=seed,
+        pos=pos,
+        use_block_verification=use_block_verification,
+    )
+    sampled_trunc, num_sampled_trunc = _rejection_sample(
+        draft_logits=draft_trunc, **common_kwargs
+    )
+    sampled_padded, num_sampled_padded = _rejection_sample(
+        draft_logits=draft_padded, **common_kwargs
+    )
+    assert torch.equal(num_sampled_trunc, num_sampled_padded)
+    for i, n in enumerate(num_sampled_trunc.tolist()):
+        assert torch.equal(sampled_trunc[i, :n], sampled_padded[i, :n])
