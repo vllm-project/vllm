@@ -289,4 +289,4 @@ The frontend sends stop strings to a worker that has a tokenizer, and the worker
 
 For custom sampling arguments, send `vllm_xargs` in the OpenAI-compatible completion request, for example `"vllm_xargs": {"example_extension": "blue"}`. In a direct gRPC request, set `GenerateRequest.extra_args_json` to the JSON text `{"example_extension":"blue"}`.
 
-A worker reports an engine error during streaming generation with an `ERROR` finish, which frontends older than the worker don't understand, so upgrade frontends before workers.
+A worker reports an engine error after the first token of streaming generation with an `ERROR` finish, which frontends older than the worker don't understand, so upgrade frontends before workers.
