@@ -45,15 +45,14 @@ def read_linger_for(vllm_config) -> tuple[int, float] | None:
     kv_both) linger: by default 8 waits of the slice policy's linger slice
     after each step. That is the prefill side of a disaggregated deployment,
     and also a decode instance configured as kv_both. kv_consumer instances
-    and deployments without KV transfer never do.
+    and deployments without KV transfer never do, and never read the slice
+    policy.
     """
-    linger = parse_read_linger(envs.VLLM_SHM_READ_LINGER)
-    if linger is None:
-        return None
+    mode = envs.VLLM_SHM_READ_LINGER  # validated on every instance
     kv = getattr(vllm_config, "kv_transfer_config", None)
     if kv is None or not getattr(kv, "is_kv_producer", False):
         return None
-    return linger
+    return parse_read_linger(mode)
 
 
 def futex_selected() -> bool:
