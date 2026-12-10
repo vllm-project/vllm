@@ -752,8 +752,9 @@ def test_meta_failure_is_not_called_a_value_read():
 
 
 def test_a_bake_stop_keeps_the_completeness_check():
-    """A stop hides what `load_weights` reported for the names before it; a
-    parameter no declared name loads is still refused."""
+    """`a` stops the bake after `b`, so the plan rebakes without it: a full
+    update counts `b` loaded, one without `b` is refused, and a plan missing
+    `c` is refused at its first update's finish."""
 
     def loader(model, param, loaded):
         param.copy_(loaded if bool(loaded.sum() > 0) else -loaded)
@@ -766,12 +767,21 @@ def test_a_bake_stop_keeps_the_completeness_check():
         model.c.weight = _param(4)
         return model
 
-    model = _cold_start(make, _checkpoint({**shapes, "c.weight": ((4,), BF16)}, 0))
-    declared = dict(reversed(shapes.items()))  # `a`, which stops, comes last
+    full = {**dict(reversed(shapes.items())), "c.weight": ((4,), BF16)}
+    model = _cold_start(make, _checkpoint(full, 0))
+    start_reload(model)
+    plan = plan_loads(model, _metadata(full))
+    _planned_reload(model, plan, _checkpoint(full, 1))
+    start_reload(model)
+    without_b = {n: t for n, t in _checkpoint(full, 2).items() if n != "b.weight"}
+    with pytest.raises(RuntimeError, match=r"did not deliver 1 .*b\.weight"):
+        _planned_reload(model, plan, without_b)
+
+    declared = dict(reversed(shapes.items()))  # no `c`
     start_reload(model)
     plan = plan_loads(model, _metadata(declared))
     with pytest.raises(RuntimeError, match=r"did not load 1 .*c\.weight"):
-        _planned_reload(model, plan, _checkpoint(declared, 1))
+        _planned_reload(model, plan, _checkpoint(declared, 3))
 
 
 class _Paired(_Toy):

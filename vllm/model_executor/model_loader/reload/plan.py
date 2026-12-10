@@ -178,7 +178,7 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         for name, e in entries.items()
         if e.writes is not None
     }
-    loads = _check_coverage(model, reported, traced, targets)
+    loads = _check_coverage(model, reported, traced)
     plan = LoadPlan(entries=entries, dests=dests, loads=loads)
     _report(plan, time.perf_counter() - t0)
     return plan
@@ -242,27 +242,15 @@ def _copy_all(batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]]) -
 
 
 def _check_coverage(
-    model: torch.nn.Module,
-    reported: set[str] | None,
-    traced: Traced,
-    targets: Targets,
+    model: torch.nn.Module, reported: set[str] | None, traced: Traced
 ) -> frozenset[str] | None:
     """Raise unless the declared names load every parameter cold start
     loaded, as `finish_reload` would; return the parameters they load."""
     if reported is None:
         return None
-    if traced.lost:
-        # A stop lost what load_weights reported for the names before it:
-        # credit them every checkpoint tensor on a storage they wrote.
-        wrote = {c.storage for n in traced.lost for c in traced.copies.get(n, ())}
-        reported = reported | {
-            f"{t.module}.{t.tensor}" if t.module else t.tensor
-            for t in targets.by_name.values()
-            if t.storage in wrote
-        }
-    # a dummy start sets what is required at its first update; a stopped
-    # name falls back, and its `load_weights` reports at finish
-    if model.__dict__.get("_required_params") and not traced.stopped:
+    # Stopped names report only when they load for real, so the first
+    # update's finish checks; empty required params: a dummy start.
+    if not traced.stopped and model.__dict__.get("_required_params"):
         preserved = model.__dict__.get("_preserved_params", ())
         check_loads_complete(model, reported, preserved)
     return frozenset(reported)

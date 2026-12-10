@@ -127,9 +127,6 @@ class _PlanSink:
     # reads ahead (as AutoWeightsLoader's groupby does) makes this the next
     # name; it is used only to blame a destination read that no copy_ preceded.
     current: str | None = None
-    # Names a stopped `load_weights` call handled before its stop: what it
-    # reported loading for them is lost.
-    lost: list[str] = field(default_factory=list)
     # Set when the bake ends: a trace a loader kept on the module must not be
     # used again (by a later load_weights), or its writes would go nowhere.
     closed: bool = False
@@ -303,9 +300,9 @@ def _bake(
     the loader (a value read, an op that fails on meta) unwinds the model's
     `load_weights`; it falls back, and `load_weights` is called again
     with the names after it, on the same sink. Loaders handle each name as it
-    arrives, so nothing is replayed.
+    arrives, so nothing is replayed within a bake.
     Module state a loader sets stays: it is what that loader would leave on
-    the `load_weights` path."""
+    the `load_weights` path, so a second bake starts as a second update does."""
     sink = _PlanSink(targets)
     names = list(metas)
 
@@ -333,7 +330,6 @@ def _bake(
                             f"{stop.name!r} after later names arrived (it keeps "
                             "an incoming tensor across names)"
                         ) from stop
-                    sink.lost += names[start:at]
                     start = at + 1
     finally:
         sink.closed = True
@@ -345,22 +341,34 @@ class Traced:
     copies: dict[str, list[Copy]]  # per name
     reasons: dict[str, str]  # fallback names and why
     lonely: list[str]  # fallbacks that wrote nothing
-    lost: list[str]  # names whose reported loads a bake stop lost
     stopped: list[str]  # names that stopped their loader
 
 
 def trace_loads(
     model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
 ) -> Traced:
-    """Bake all names (see `_bake`). A name that stopped the loader falls
-    back; what it recorded before stopping is dropped."""
+    """Bake all names (see `_bake`); names that stop the loader fall back. A
+    stop unwinds `load_weights` and loses what it reported, so bake again
+    without the stopped names until one call handles all the others."""
+    stops: dict[str, str] = {}
+    bakes = 0
     try:
-        sink = _bake(model, metas, targets)
+        while True:  # each repeat drops at least one name
+            bakes += 1
+            if model.__dict__.get("_loaded_params") is not None:
+                model._loaded_params = set()  # this bake's report only
+            rest = {n: m for n, m in metas.items() if n not in stops}
+            sink = _bake(model, rest, targets)
+            if not sink.stops:
+                break
+            stops |= sink.stops
     except Exception as e:
         raise RuntimeError(f"load plan: tracing load_weights failed: {e!r}") from e
-    reasons = dict(sink.stops)
-    for name in reasons:
-        sink.copies.pop(name, None)
+    if stops:
+        logger.info(
+            "load plan: %d names stop the bake; baked %d times", len(stops), bakes
+        )
+    reasons = dict(stops)
     lonely = [n for n in sink.fallback if n not in sink.wrote and n not in reasons]
     for name, reason in sink.fallback.items():
         reasons.setdefault(name, reason)
@@ -375,4 +383,4 @@ def trace_loads(
                 f"its loader re-views a {t.dtype} checkpoint tensor as "
                 f"{t.real.dtype}, which a plan cannot replay",
             )
-    return Traced(sink.copies, reasons, lonely, sink.lost, list(sink.stops))
+    return Traced(sink.copies, reasons, lonely, list(stops))

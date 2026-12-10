@@ -89,13 +89,14 @@ class NCCLTrainerInitInfo(TrainerInitInfo):
     The workers get `source.metadata` at init and plan from it at the first
     weight update, inside `start_weight_update`, so that call takes longer by
     the plan's trace time (with `HTTPVLLMWeightSyncClient`, raise its
-    `timeout` for a very large model). Every update must send a subset of that
-    metadata with the same dtypes and shapes; `send_weights` checks this on
-    every trainer rank before contacting the workers. The check stays until
-    re-init, even if planning failed and the workers fell back to
-    `load_weights`. The inference server
-    must reload directly (the default with weight updates) and run without
-    EPLB; the workers refuse otherwise at init."""
+    `timeout` for a very large model). Every update must send all of that
+    metadata with the same dtypes and shapes: `finish_reload` refuses an
+    update that left a declared name out, and `send_weights` checks dtypes
+    and shapes on every trainer rank before contacting the workers. That
+    check stays until re-init, even if planning failed and the workers fell
+    back to `load_weights`. The inference server must reload directly (the
+    default with weight updates) and run without EPLB; the workers refuse
+    otherwise at init."""
 
 
 @dataclass
@@ -139,10 +140,11 @@ def _manifest(metadata: Iterable[ParamMeta]) -> Manifest:
 def _check_manifest(
     manifest: Manifest, sent: Iterable[tuple[str, torch.dtype, Sequence[int]]]
 ) -> None:
-    """Every sent (name, dtype, shape) must be in the manifest sent at init; a
-    subset is fine (a broadcaster sends only its own). The trainer checks
-    before an update; the worker checks again for trainers that drive it out
-    of band."""
+    """Every sent (name, dtype, shape) must be in the manifest sent at init.
+    One call may send a subset (a broadcaster sends only its own); the update
+    as a whole must send every name, which `finish_reload` checks. The
+    trainer checks before an update; the worker checks again for trainers
+    that drive it out of band."""
     for name, dtype, shape in sent:
         declared = manifest.get(name)
         if declared == (dtype, tuple(shape)):
