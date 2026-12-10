@@ -2,18 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import functools
 from typing import ClassVar
 
 import torch
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
-from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
-    shape_dynamic_skinny_fp8_block_gemm,
-)
-from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm_plans import (
-    get_skinny_fp8_block_gemm_plan,
-)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
@@ -382,10 +377,15 @@ class FlashInferTrtllmFp8BlockLinearKernel(CutlassFp8BlockLinearKernel):
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         super().process_weights_after_loading(layer)
-        plan = get_skinny_fp8_block_gemm_plan(*self.config.weight_shape)
-        if plan is not None:
+        skinny = _skinny_fp8_block_gemm()
+        plan = skinny and skinny.get_skinny_fp8_block_gemm_plan(
+            *self.config.weight_shape
+        )
+        if plan:
             # Compiled during JIT warm-up, before CUDA graph capture.
-            shape_dynamic_skinny_fp8_block_gemm.register_warmup(tuple(plan.values()))
+            skinny.shape_dynamic_skinny_fp8_block_gemm.register_warmup(
+                tuple(plan.values())
+            )
 
     def apply_block_scaled_mm(
         self,
@@ -397,14 +397,29 @@ class FlashInferTrtllmFp8BlockLinearKernel(CutlassFp8BlockLinearKernel):
         return _trtllm_cutlass_fp8_block_gemm_op(A, B, As, Bs)
 
 
+@functools.cache
+def _skinny_fp8_block_gemm():
+    """The skinny block-FP8 GEMM module, or None without CuTe DSL."""
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
+        shape_dynamic_skinny_gemm,
+    )
+
+    if not shape_dynamic_skinny_gemm.is_available():
+        return None
+    from vllm.model_executor.kernels.linear.cute_dsl import skinny_fp8_block_gemm
+
+    return skinny_fp8_block_gemm
+
+
 def _trtllm_cutlass_fp8_block_gemm_impl(
     A: torch.Tensor, B: torch.Tensor, As: torch.Tensor, Bs: torch.Tensor
 ) -> torch.Tensor:
     m, k = A.shape
     n = B.shape[0]
-    config = (get_skinny_fp8_block_gemm_plan(n, k) or {}).get(m)
-    if config is not None and (m == 1 or As.stride(0) == 1) and Bs.is_contiguous():
-        return shape_dynamic_skinny_fp8_block_gemm(A, As, B, Bs, config)
+    skinny = _skinny_fp8_block_gemm()
+    config = skinny and (skinny.get_skinny_fp8_block_gemm_plan(n, k) or {}).get(m)
+    if config and (m == 1 or As.stride(0) == 1) and Bs.is_contiguous():
+        return skinny.shape_dynamic_skinny_fp8_block_gemm(A, As, B, Bs, config)
     # TRT-LLM has no config for K % 256 != 0. On SM100 it is 1.03-1.54x faster than
     # CUTLASS for m * n <= 2^18 and 1-4% slower at K >= 7168 with 6144 <= N <= 8192.
     if (

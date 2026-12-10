@@ -20,9 +20,6 @@ from vllm.model_executor.kernels.linear import (
     CutlassFp8BlockLinearKernel,
     Fp8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm_plans import (
-    SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
-)
 from vllm.model_executor.kernels.linear.fp8.b12x import (
     B12xFp8BlockLinearKernel,
     _run_b12x_fp8_block_scaled_mm,
@@ -606,9 +603,13 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
 @torch.inference_mode()
 def test_w8a8_block_fp8_trtllm_matmul(M, N, K, skinny_plans, monkeypatch):
     """The op runs the planned skinny GEMM, else equals `cutlass_scaled_mm` exactly."""
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
+        SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
+    )
+
     plans = SM103_SKINNY_FP8_BLOCK_GEMM_PLANS if skinny_plans else {}
     monkeypatch.setattr(
-        "vllm.model_executor.kernels.linear.fp8.flashinfer."
+        "vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm."
         "get_skinny_fp8_block_gemm_plan",
         lambda n, k: plans.get((n, k)),
     )
@@ -632,3 +633,26 @@ def test_w8a8_block_fp8_trtllm_matmul(M, N, K, skinny_plans, monkeypatch):
         torch.testing.assert_close(out, ref, rtol=2**-7, atol=atol)
     else:
         assert torch.equal(out, ref)
+
+
+@pytest.mark.skipif(
+    not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
+    reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
+)
+@torch.inference_mode()
+def test_w8a8_block_fp8_trtllm_matmul_without_cutedsl(monkeypatch):
+    """Without CuTe DSL the op falls back to the TRT-LLM / CUTLASS GEMM."""
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.fp8.flashinfer._skinny_fp8_block_gemm",
+        lambda: None,
+    )
+    fp8 = torch.float8_e4m3fn
+    A = (torch.randn(2, 2048, device="cuda") / 4).to(fp8)
+    B = (torch.randn(512, 2048, device="cuda") / 4).to(fp8)
+    As = (torch.rand(16, 2, device="cuda") + 0.5).t()
+    Bs = torch.rand(4, 16, device="cuda") + 0.5
+    ref = ops.cutlass_scaled_mm(
+        A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
+    )
+    out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
+    assert torch.equal(out, ref)
