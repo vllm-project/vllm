@@ -171,9 +171,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not connectors_config:
             return False
         for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
             if not KVConnectorFactory.supports_hma_config(child_config):
                 return False
         return True
@@ -241,9 +239,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not connectors_config:
             return False
         for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
+            child_config = cls._build_child_config(kv_transfer_config, conn_config)
             connector_cls = KVConnectorFactory.get_connector_class(child_config)
             if not connector_cls.supports_lookahead_block_hashes(child_config):
                 return False
