@@ -6,7 +6,6 @@ from typing import Any
 
 from torch import nn
 
-from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.models.hy_v4.nvidia.flashmla_sparse import (
     HYV4FlashMLASparseBackend,
@@ -19,17 +18,9 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadat
 
 
 class FlashSparseImpl(HYV4FlashMLASparseImpl):
-    def _compute_fp8_mixed_batch(
-        self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
-    ) -> bool:
-        # Only host-backed KV needs the separate prefill/decode route; SWA
-        # and non-HiSparse layers use the mixed-batch kernel.
-        if (
-            sliding_window is not None
-            or vllm_config.attention_config.hisparse_config is None
-        ):
-            return True
-        return super()._compute_fp8_mixed_batch(num_heads, vllm_config, sliding_window)
+    def _compute_fp8_mixed_batch(self, num_heads: int) -> bool:
+        # Only host-backed KV needs the separate prefill/decode route.
+        return not self.uses_hisparse_kv or super()._compute_fp8_mixed_batch(num_heads)
 
 
 class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
@@ -54,7 +45,7 @@ class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
         # raises it and can produce decodes of different lengths. The fp8
         # host gather needs one query length per decode.
         if (
-            vllm_config.attention_config.hisparse_config is not None
+            layer.impl.uses_hisparse_kv
             and vllm_config.num_speculative_tokens > 0
             and layer.impl.kv_cache_dtype == "fp8_ds_mla"
             and not layer.impl.fp8_use_mixed_batch

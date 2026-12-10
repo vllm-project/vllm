@@ -345,7 +345,8 @@ def _run_sparse_backend_vs_sdpa(
         SimpleNamespace(
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
-                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False)
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+                uses_hisparse_kv=False,
             ),
             get_attn_backend=lambda: backend_cls,
         )

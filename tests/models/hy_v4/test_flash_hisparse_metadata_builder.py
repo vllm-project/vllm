@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import HiSparseConfig
 from vllm.models.hy_v4_flash.nvidia import swa as flash_swa
 
 
@@ -17,16 +16,13 @@ def _fake_base_init(self, kv_cache_spec, layer_names, vllm_config, device):
 
 
 def _config(
-    use_hisparse,
+    uses_hisparse_kv,
     cache_dtype="bfloat16",
     num_speculative_tokens=0,
     impl_dtype=None,
     fp8_use_mixed_batch=False,
 ):
     return SimpleNamespace(
-        attention_config=SimpleNamespace(
-            hisparse_config=HiSparseConfig() if use_hisparse else None
-        ),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         num_speculative_tokens=num_speculative_tokens,
         compilation_config=SimpleNamespace(
@@ -36,6 +32,7 @@ def _config(
                     impl=SimpleNamespace(
                         kv_cache_dtype=impl_dtype or cache_dtype,
                         fp8_use_mixed_batch=fp8_use_mixed_batch,
+                        uses_hisparse_kv=uses_hisparse_kv,
                     ),
                 )
             }
@@ -44,22 +41,21 @@ def _config(
 
 
 @pytest.mark.parametrize(
-    "use_hisparse, sliding_window, expected",
+    "uses_hisparse_kv, pcp_dcp_kv_gather, expected",
     [
-        (True, None, False),
-        (False, None, True),
-        (True, 512, True),
-        (False, 512, True),
+        (True, False, False),
+        # The builder allows non-uniform decodes, which only the mixed-batch
+        # kernel handles, even where the base impl would gather under PCP+DCP.
+        (False, True, True),
+        (False, False, True),
     ],
 )
-def test_hy4_flash_impl_routing(use_hisparse, sliding_window, expected):
-    # The hook only reads pcp_dcp_kv_gather; skip the heavyweight impl init.
+def test_hy4_flash_impl_routing(uses_hisparse_kv, pcp_dcp_kv_gather, expected):
+    # The hook only reads these two fields; skip the heavyweight impl init.
     impl = object.__new__(flash_swa.FlashSparseImpl)
-    impl.pcp_dcp_kv_gather = False
-    assert (
-        impl._compute_fp8_mixed_batch(4, _config(use_hisparse), sliding_window)
-        is expected
-    )
+    impl.uses_hisparse_kv = uses_hisparse_kv
+    impl.pcp_dcp_kv_gather = pcp_dcp_kv_gather
+    assert impl._compute_fp8_mixed_batch(4) is expected
 
 
 def test_hy4_flash_backend_wiring():
@@ -76,7 +72,7 @@ def test_hy4_flash_backend_wiring():
 
 
 @pytest.mark.parametrize(
-    "use_hisparse, cache_dtype, impl_dtype, num_speculative_tokens, mixed, raises",
+    "uses_hisparse_kv, cache_dtype, impl_dtype, num_speculative_tokens, mixed, raises",
     [
         (True, "fp8_ds_mla", "fp8_ds_mla", 3, False, True),
         # The layer canonicalizes fp8 aliases before the builder sees them.
@@ -85,12 +81,12 @@ def test_hy4_flash_backend_wiring():
         (True, "bfloat16", "bfloat16", 3, False, False),
         (False, "fp8_ds_mla", "fp8_ds_mla", 3, False, False),
         # SWA keeps the mixed-batch kernel, which needs no uniform decode.
-        (True, "fp8_ds_mla", "fp8_ds_mla", 3, True, False),
+        (False, "fp8_ds_mla", "fp8_ds_mla", 3, True, False),
     ],
 )
 def test_hy4_flash_spec_routing_with_hisparse_fp8(
     monkeypatch,
-    use_hisparse,
+    uses_hisparse_kv,
     cache_dtype,
     impl_dtype,
     num_speculative_tokens,
@@ -101,7 +97,7 @@ def test_hy4_flash_spec_routing_with_hisparse_fp8(
         flash_swa.FlashMLASparseMetadataBuilder, "__init__", _fake_base_init
     )
     vllm_config = _config(
-        use_hisparse,
+        uses_hisparse_kv,
         cache_dtype,
         num_speculative_tokens,
         impl_dtype=impl_dtype,

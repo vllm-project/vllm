@@ -420,6 +420,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             self.topk_mask_workspace is not None
             and attention_layer.impl.masked_mha_available
         )
+        self.uses_hisparse_kv = attention_layer.impl.uses_hisparse_kv
         self.dcp_manager: MLADCPManager | None = None
         if self.dcp_world_size > 1:
             self.dcp_manager = getattr(attention_layer, "dcp_manager", None)
@@ -464,7 +465,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         supports_spec_as_decode: bool = False,
         supports_dcp_with_varlen: bool = False,
     ) -> None:
-        if self.vllm_config.attention_config.hisparse_config is not None:
+        if self.uses_hisparse_kv:
             reorder_batch_threshold = 1
         super()._init_reorder_batch_threshold(
             reorder_batch_threshold,
@@ -581,8 +582,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
         if num_prefills > 0 and (
-            self._prefill_backend is not None
-            or self.vllm_config.attention_config.hisparse_config is not None
+            self._prefill_backend is not None or self.uses_hisparse_kv
         ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
@@ -597,7 +597,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 prefill_query_lens_cpu,
             )
             staging_plan = None
-            if self.vllm_config.attention_config.hisparse_config is not None:
+            if self.uses_hisparse_kv:
                 staging_plan = build_hisparse_prefill_staging_plan(
                     block_table,
                     common_attn_metadata.seq_lens[num_decodes:],
@@ -666,11 +666,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         chunked_context: "MLACommonPrefillMetadata.ChunkedContextMetadata | None",
         use_shardq: bool,
     ) -> SparseMLAPrefillRoute:
-        attention_config = self.vllm_config.attention_config
         # ShardQ's top-k are compact per rank, so its prefills run in forward_mqa.
         if (
-            attention_config.sparse_mla_force_mqa
-            or attention_config.hisparse_config is not None
+            self.vllm_config.attention_config.sparse_mla_force_mqa
+            or self.uses_hisparse_kv
             or use_shardq
         ):
             return SparseMLAPrefillRoute.SPARSE_MQA
@@ -976,16 +975,21 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         )
 
         self.init_topk_indices_buffer(indexer, topk_indices_buffer)
+        vllm_config = get_current_vllm_config()
+        # HiSparse host-backs only full-attention layers' KV.
+        self.uses_hisparse_kv = (
+            vllm_config.attention_config.hisparse_config is not None
+            and sliding_window is None
+        )
         self.index_group: SparseMLAIndexGroup | None = None
         self.index_group_index = 0
         if index_group_builder is None and self.topk_indices_buffer is not None:
             index_group_builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
         if index_group_builder is not None:
-            vllm_config = get_current_vllm_config()
             self.index_group, self.index_group_index = (
                 index_group_builder.register_layer(
                     indexer is not None,
-                    vllm_config if sliding_window is None else None,
+                    vllm_config if self.uses_hisparse_kv else None,
                     row_width=(
                         self.get_fp8_ds_mla_row_bytes()
                         if kv_cache_dtype == "fp8_ds_mla"
