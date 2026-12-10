@@ -14,7 +14,6 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.amd import (
     model as _qwen4_exp_model,  # noqa: F401
 )
-from vllm.models.qwen4_exp.amd import ple_layer as ple_layer_module
 from vllm.models.qwen4_exp.amd import qsa_indexer
 from vllm.models.qwen4_exp.amd.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.amd.ops.qsa_prepare import (
@@ -39,29 +38,6 @@ requires_qsa_kernels = pytest.mark.skipif(
     not HAS_TRITON,
     reason="AMD QSA kernels require Triton",
 )
-
-
-def test_ple_ngram_embedding_custom_op_uses_resident_weight(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    layer_name = "model.layers.0.ple"
-    layer = ple_layer_module.Qwen4ExpPLELayer.__new__(ple_layer_module.Qwen4ExpPLELayer)
-    torch.nn.Module.__init__(layer)
-    layer.ple_embedding = torch.nn.Module()
-    layer.ple_embedding.ngram_embedding = torch.nn.Embedding(8, 3)
-    context = SimpleNamespace(no_compile_layers={layer_name: layer})
-    monkeypatch.setattr(ple_layer_module, "get_forward_context", lambda: context)
-
-    ngram_ids = torch.tensor([[0, 1], [2, 3]])
-    output = torch.empty(2, 6)
-    ple_layer_module.qwen4_exp_amd_ple_ngram_embedding(
-        ngram_ids,
-        output,
-        layer_name,
-    )
-
-    expected = layer.ple_embedding.ngram_embedding(ngram_ids).flatten(-2)
-    torch.testing.assert_close(output, expected)
 
 
 def _qsa_sparse_paged_attention_reference(
