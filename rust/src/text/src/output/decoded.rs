@@ -8,7 +8,7 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tracing::{Level, debug, trace};
 use vllm_engine_core_client::AbortCause;
-use vllm_engine_core_client::protocol::output::{RequestSpecDecodeMetrics, StopReason};
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics, StopReason};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{
@@ -122,6 +122,10 @@ pub struct Finished {
     /// Routed-expert rows for the whole request, without the rows of tokens
     /// cut off by a stop string. Boxed like `kv_transfer_params`.
     pub routed_experts: Option<Box<WireNdArray>>,
+    /// Listing of the request's auxiliary outputs in the object store, when
+    /// the engine writes them there. Absent when a stop string finished the
+    /// request before its terminal engine output.
+    pub aux_objects: Option<Vec<AuxObject>>,
     pub timestamps: RequestTimestamps,
 }
 
@@ -152,6 +156,8 @@ pub enum DecodedTextEvent {
     Start {
         /// The actual prompt token IDs for this request.
         prompt_token_ids: Arc<[u32]>,
+        /// Cache accounting from the first engine output.
+        prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
         ///
         /// The first prompt token is carried separately because it has no left
@@ -259,6 +265,7 @@ pub async fn decoded_text_event_stream(
 
             y.yield_ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.clone(),
+                prompt_cache_usage,
                 prompt_logprobs: output
                     .prompt_logprobs()
                     .map(|logprobs| {
@@ -274,10 +281,16 @@ pub async fn decoded_text_event_stream(
         let kv_transfer_params = output.kv_transfer_params;
         let ec_transfer_params = output.ec_transfer_params;
         let spec_decode_metrics = output.spec_decode_metrics.map(|metrics| *metrics);
+        let aux_objects = output.aux_objects;
         let mut finish_reason = output.finish_reason;
         let mut stop_str_matched = false;
-        let suppress_terminal_stop_token = finish_reason.as_ref().is_some_and(|r| r.is_stop())
-            && !decode_options.include_stop_str_in_output;
+        // A backend that matched a stop string itself, such as a remote server
+        // given the stop strings, ends on the token that completes the string,
+        // which stays decodable so that the match below finds it too.
+        let suppress_terminal_stop_token = matches!(
+            finish_reason,
+            Some(FinishReason::Stop(None | Some(StopReason::TokenId(_))))
+        ) && !decode_options.include_stop_str_in_output;
         let decodable_token_ids = if suppress_terminal_stop_token {
             // Match Python V1 token-stop detokenization by keeping the stop token
             // in metadata while excluding it from user-visible text.
@@ -428,6 +441,7 @@ pub async fn decoded_text_event_stream(
                     spec_decode_metrics,
                     weight_versions,
                     routed_experts: routed_experts.map(Box::new),
+                    aux_objects,
                     timestamps: output.timestamps,
                 })),
             })
@@ -683,6 +697,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },
@@ -714,6 +729,7 @@ mod tests {
                             },
                             weight_versions: None,
                             routed_experts: None,
+                            aux_objects: None,
                         }),
                     ),
                 ],
@@ -728,6 +744,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },
@@ -749,6 +766,7 @@ mod tests {
                             spec_decode_metrics: None,
                             weight_versions: None,
                             routed_experts: None,
+                            aux_objects: None,
                             timestamps: Default::default(),
                         }),
                     ),
@@ -1176,6 +1194,35 @@ mod tests {
         .await;
         assert_eq!(output.text, "hell");
         assert!(output.finish_reason.is_stop());
+    }
+
+    /// A backend that matched a stop string itself, like a remote server given
+    /// the stop strings, ends on the token that completes the string. The text
+    /// keeps that token, so it is cut where the backend stopped.
+    #[tokio::test]
+    async fn stream_stop_string_matched_by_the_backend() {
+        let prompt: Arc<[u32]> = Arc::from([]);
+        let stop = FinishReason::Stop(Some(StopReason::Text("ll".to_string())));
+        let raw_stream = stream::iter(vec![Ok(GenerateOutput::for_test(
+            Some(prompt),
+            ascii_tokens("hell"),
+            Some(stop.clone()),
+        ))]);
+        let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
+
+        let output = decoded_text_event_stream(
+            "test".into(),
+            tokenizer,
+            raw_stream,
+            opts(&["ll"], 0),
+            false,
+        )
+        .collect_output()
+        .await
+        .unwrap();
+
+        assert_eq!(output.text, "he");
+        assert_eq!(output.finish_reason, stop);
     }
 
     // --- min_tokens + stop string interaction ---

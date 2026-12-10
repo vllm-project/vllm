@@ -22,5 +22,4 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s benchmarks/'
+      'pytest -v -s tests/benchmarks/'
