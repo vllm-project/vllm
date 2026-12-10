@@ -12,13 +12,13 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyAny, PyBytes, PyList, PyTuple};
+use vllm_kv_cache::block_pool::BlockPool;
+use vllm_kv_cache::block_table::{BlockHashSource, BlockTable};
+use vllm_kv_cache::coordinator::{CoordAllocCheck, KVCacheCoordinator};
+use vllm_kv_cache::error::{KVCacheError, Result as CoreResult};
+use vllm_kv_cache::managers::{ManagerConfig, PendingCheckpointGroup, StepOutputs};
 
-use crate::block_pool::BlockPool;
-use crate::block_table::{BlockHashSource, BlockTable};
-use crate::coordinator::{CoordAllocCheck, KVCacheCoordinator};
-use crate::error::{KVCacheError, Result as CoreResult};
-use crate::managers::mamba::PendingCheckpointGroup;
-use crate::managers::{ManagerConfig, StepOutputs};
+use crate::error::Result;
 
 type BlockMetadata = (u32, Option<(usize, Py<PyBytes>)>, usize);
 
@@ -93,7 +93,7 @@ impl BlockHashSource for PyBlockHashes<'_, '_> {
 fn pack_slices_to_pybytes<'py>(
     py: Python<'py>,
     slices: &[&[u32]],
-) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
+) -> Result<(Bound<'py, PyBytes>, Vec<usize>)> {
     let lens: Vec<usize> = slices.iter().map(|s| s.len()).collect();
     let total_elems: usize = lens.iter().sum();
     let total_bytes = total_elems * std::mem::size_of::<u32>();
@@ -136,13 +136,13 @@ impl NativeBlockView {
         self.groups.len()
     }
 
-    fn to_packed_bytes<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
-        let slices: Vec<&[u32]> = self.groups.iter().map(|g| g.blocks.as_slice()).collect();
+    fn to_packed_bytes<'py>(&self, py: Python<'py>) -> Result<(Bound<'py, PyBytes>, Vec<usize>)> {
+        let slices: Vec<&[u32]> = self.groups.iter().map(|g| g.as_slice()).collect();
         pack_slices_to_pybytes(py, &slices)
     }
 
     fn to_lists(&self) -> Vec<Vec<u32>> {
-        self.groups.iter().map(|g| g.blocks.clone()).collect()
+        self.groups.iter().map(|g| g.as_slice().to_vec()).collect()
     }
 }
 
@@ -218,7 +218,7 @@ impl<'a, 'py> PyRequestReader<'a, 'py> {
         &self,
         needs_prompt_metadata: bool,
         has_remove_skipped: bool,
-    ) -> PyResult<AllocRequest> {
+    ) -> Result<AllocRequest> {
         let py = self.request.py();
         let request_id: PyBackedStr = self.request.getattr(intern!(py, "request_id"))?.extract()?;
         let num_computed_tokens: usize =
@@ -241,7 +241,7 @@ impl<'a, 'py> PyRequestReader<'a, 'py> {
         })
     }
 
-    fn num_tokens(&mut self) -> PyResult<usize> {
+    fn num_tokens(&mut self) -> Result<usize> {
         if let Some(n) = self.num_tokens_cache {
             return Ok(n);
         }
@@ -251,7 +251,7 @@ impl<'a, 'py> PyRequestReader<'a, 'py> {
         Ok(n)
     }
 
-    fn block_hashes(&mut self) -> PyResult<PyBlockHashes<'_, 'py>> {
+    fn block_hashes(&mut self) -> Result<PyBlockHashes<'_, 'py>> {
         if self.block_hashes_cache.is_none() {
             let py = self.request.py();
             self.block_hashes_cache = Some(self.request.getattr(intern!(py, "block_hashes"))?);
@@ -265,7 +265,7 @@ impl<'a, 'py> PyRequestReader<'a, 'py> {
         &mut self,
         num_tokens_main_model: usize,
         needs_shared_prefix_boundary: bool,
-    ) -> PyResult<Option<CacheRequest<'_, 'py>>> {
+    ) -> Result<Option<CacheRequest<'_, 'py>>> {
         let num_tokens_to_cache = num_tokens_main_model.min(self.num_tokens()?);
         if num_tokens_to_cache == 0 {
             return Ok(None);
@@ -436,7 +436,7 @@ impl KVCacheManagerCore {
         &self,
         py: Python<'_>,
         new_groups: Option<Vec<BlockTable>>,
-    ) -> PyResult<Py<PyAny>> {
+    ) -> Result<Py<PyAny>> {
         const SMALL_ALLOC_LIST_LIMIT: usize = 32;
         let Some(groups) = new_groups else {
             return Ok(self.empty_kv_cache_blocks.clone_ref(py));
@@ -445,7 +445,7 @@ impl KVCacheManagerCore {
         if total_blocks <= SMALL_ALLOC_LIST_LIMIT {
             let lists = groups
                 .iter()
-                .map(|g| PyList::new(py, &g.blocks))
+                .map(|g| PyList::new(py, g.as_slice()))
                 .collect::<PyResult<Vec<_>>>()?;
             return Ok(PyTuple::new(py, lists)?.into_any().unbind());
         }
@@ -470,7 +470,7 @@ impl KVCacheManagerCore {
         retention_interval: Option<usize>,
         empty_kv_cache_blocks: Py<PyAny>,
         manager_configs: Vec<PyManagerConfig>,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         let coordinator = KVCacheCoordinator::new(
             num_blocks,
             scheduler_block_size,
@@ -498,7 +498,7 @@ impl KVCacheManagerCore {
         block_hashes: &Bound<'_, PyAny>,
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
-    ) -> PyResult<(NativeBlockView, usize, usize)> {
+    ) -> Result<(NativeBlockView, usize, usize)> {
         let hashes = PyBlockHashes::new(block_hashes);
         let (groups, hit_len, num_uncached) = self.coordinator.find_longest_cache_hit(
             &hashes,
@@ -514,7 +514,7 @@ impl KVCacheManagerCore {
         block_hashes: &Bound<'_, PyAny>,
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
-    ) -> PyResult<(NativeBlockView, Vec<usize>)> {
+    ) -> Result<(NativeBlockView, Vec<usize>)> {
         let hashes = PyBlockHashes::new(block_hashes);
         let (groups, hit_lengths) = self.coordinator.find_longest_cache_hit_per_group(
             &hashes,
@@ -530,7 +530,7 @@ impl KVCacheManagerCore {
         block_hashes: &Bound<'_, PyAny>,
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         let hashes = PyBlockHashes::new(block_hashes);
         let (_, hit_tokens, _) = self.coordinator.find_longest_cache_hit(
             &hashes,
@@ -545,7 +545,7 @@ impl KVCacheManagerCore {
         block_hashes: &Bound<'_, PyAny>,
         num_tokens: usize,
         max_tokens: usize,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         let hashes = PyBlockHashes::new(block_hashes);
         Ok(self.coordinator.extend_cached_prefix(&hashes, num_tokens, max_tokens)?)
     }
@@ -554,7 +554,7 @@ impl KVCacheManagerCore {
         &self,
         view: &NativeBlockView,
         num_computed_tokens: usize,
-    ) -> PyResult<NativeBlockView> {
+    ) -> Result<NativeBlockView> {
         Ok(NativeBlockView::new(
             self.coordinator.truncate_groups(&view.groups, num_computed_tokens)?,
         ))
@@ -593,24 +593,25 @@ impl KVCacheManagerCore {
         reserved_blocks: usize,
         watermark_blocks: usize,
         skip_zeroing_group_ids: Option<Vec<usize>>,
-    ) -> PyResult<Py<PyAny>> {
+    ) -> Result<Py<PyAny>> {
         let py = slf.py();
         if num_new_tokens == 0 && num_external_computed_tokens == 0 && num_new_computed_tokens == 0
         {
             return Err(PyValueError::new_err(
                 "num_new_tokens must be greater than 0 when there are no computed tokens to adopt",
-            ));
+            )
+            .into());
         }
 
         let mut core = slf.borrow_mut();
 
         let mut req_reader = PyRequestReader::new(request);
         let req = req_reader.read_alloc(
-            core.coordinator.needs_prompt_metadata,
-            core.coordinator.has_remove_skipped,
+            core.coordinator.needs_prompt_metadata(),
+            core.coordinator.has_remove_skipped(),
         )?;
         let request_id: &str = &req.request_id;
-        let mut req_id_opt = core.coordinator.req_ids.get(request_id);
+        let mut req_id_opt = core.coordinator.req_ids().get(request_id);
 
         let num_local_computed_tokens = req.num_computed_tokens + num_new_computed_tokens;
         let unclamped_total = num_local_computed_tokens + num_external_computed_tokens;
@@ -618,7 +619,7 @@ impl KVCacheManagerCore {
         let num_tokens_main_model = clamped_total + num_new_tokens;
         let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(core.max_model_len);
 
-        let prefill_end = if core.coordinator.has_mamba_prefix_cached
+        let prefill_end = if core.coordinator.has_mamba_prefix_cached()
             && (full_sequence_must_fit || num_tokens_main_model > unclamped_total + 1)
         {
             let req_num_tokens = req_reader.num_tokens()?;
@@ -640,7 +641,7 @@ impl KVCacheManagerCore {
                 num_encoder_tokens,
                 total_computed_tokens: clamped_total,
                 num_local_computed_tokens,
-                computed_groups: explicit_computed.unwrap_or(&core.coordinator.empty_groups),
+                computed_groups: explicit_computed.unwrap_or(core.coordinator.empty_groups()),
                 prefill_end,
                 num_prompt_tokens: req.num_prompt_tokens,
                 apply_admission_cap: true,
@@ -652,7 +653,7 @@ impl KVCacheManagerCore {
             }
         }
 
-        let processed_computed_tokens = if core.coordinator.has_remove_skipped {
+        let processed_computed_tokens = if core.coordinator.has_remove_skipped() {
             let processed = clamped_total.saturating_sub(req.num_in_flight_tokens);
             if let Some(req_id) = req_id_opt {
                 core.coordinator.remove_skipped_blocks_by_id(
@@ -673,7 +674,7 @@ impl KVCacheManagerCore {
             num_encoder_tokens,
             total_computed_tokens: unclamped_total,
             num_local_computed_tokens,
-            computed_groups: explicit_computed.unwrap_or(&core.coordinator.empty_groups),
+            computed_groups: explicit_computed.unwrap_or(core.coordinator.empty_groups()),
             prefill_end,
             num_prompt_tokens: req.num_prompt_tokens,
             apply_admission_cap: false,
@@ -699,7 +700,7 @@ impl KVCacheManagerCore {
                 return Ok(py.None());
             }
             core = slf.borrow_mut();
-            req_id_opt = core.coordinator.req_ids.get(request_id);
+            req_id_opt = core.coordinator.req_ids().get(request_id);
         }
 
         let KVCacheManagerCore {
@@ -735,8 +736,8 @@ impl KVCacheManagerCore {
             return core.wrap_alloc_result(py, new_groups);
         }
 
-        if coordinator.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
-            let py_hashes = if coordinator.config.enable_caching {
+        if coordinator.has_mamba_prefix_cached() && num_tokens_main_model > unclamped_total + 1 {
+            let py_hashes = if coordinator.config().enable_caching {
                 Some(req_reader.block_hashes()?)
             } else {
                 None
@@ -753,7 +754,7 @@ impl KVCacheManagerCore {
             )?;
         }
 
-        if coordinator.config.enable_caching
+        if coordinator.config().enable_caching
             && coordinator.needs_caching(
                 req_id,
                 num_tokens_main_model,
@@ -762,8 +763,8 @@ impl KVCacheManagerCore {
             )
             && let Some(cache_req) = req_reader.read_cache(
                 num_tokens_main_model,
-                coordinator.has_mamba_prefix_cached
-                    || coordinator.config.retention_interval.is_some(),
+                coordinator.has_mamba_prefix_cached()
+                    || coordinator.config().retention_interval.is_some(),
             )?
         {
             coordinator.cache_blocks_by_id(
@@ -796,7 +797,7 @@ impl KVCacheManagerCore {
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         req_num_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let hashes = PyBlockHashes::new(block_hashes);
         Ok(self.coordinator.cache_blocks(
             &mut self.outputs,
@@ -815,7 +816,7 @@ impl KVCacheManagerCore {
         request_id: &str,
         processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         Ok(self.coordinator.remove_skipped_blocks(
             request_id,
             processed_computed_tokens,
@@ -839,7 +840,7 @@ impl KVCacheManagerCore {
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let py_hashes = block_hashes.map(PyBlockHashes::new);
         Ok(self.coordinator.free(
             &mut self.outputs,
@@ -868,7 +869,7 @@ impl KVCacheManagerCore {
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
-    ) -> PyResult<Vec<u32>> {
+    ) -> Result<Vec<u32>> {
         let py_hashes = block_hashes.map(PyBlockHashes::new);
         Ok(self.coordinator.pop_blocks_for_free(
             &mut self.outputs,
@@ -882,19 +883,19 @@ impl KVCacheManagerCore {
     }
 
     #[pyo3(signature = (block_ids, evict_first=false))]
-    fn free_block_ids(&mut self, block_ids: Vec<u32>, evict_first: bool) -> PyResult<()> {
+    fn free_block_ids(&mut self, block_ids: Vec<u32>, evict_first: bool) -> Result<()> {
         Ok(self.coordinator.pool.release_with_policy(block_ids.into_iter(), evict_first)?)
     }
 
-    fn touch_block_ids(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
+    fn touch_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
         Ok(self.coordinator.pool.touch(&block_ids)?)
     }
 
-    fn unpin_block_ids(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
+    fn unpin_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
         Ok(self.coordinator.pool.unpin(&block_ids)?)
     }
 
-    fn deprioritize_block_ids(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
+    fn deprioritize_block_ids(&mut self, block_ids: Vec<u32>) -> Result<()> {
         Ok(self.coordinator.pool.deprioritize(&block_ids)?)
     }
 
@@ -913,11 +914,11 @@ impl KVCacheManagerCore {
         &self,
         py: Python<'py>,
         request_id: &str,
-    ) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
+    ) -> Result<(Bound<'py, PyBytes>, Vec<usize>)> {
         let Some(slices) = self.coordinator.request_block_slices(request_id) else {
             return Ok((
                 PyBytes::new(py, &[]),
-                vec![0; self.coordinator.managers.len()],
+                vec![0; self.coordinator.num_groups()],
             ));
         };
         pack_slices_to_pybytes(py, &slices)
@@ -928,10 +929,10 @@ impl KVCacheManagerCore {
         raw: &[u8],
         lens: Vec<usize>,
         include_nulls: bool,
-    ) -> PyResult<Vec<Vec<u32>>> {
+    ) -> Result<Vec<Vec<u32>>> {
         let total_elems: usize = lens.iter().sum();
         if total_elems.checked_mul(4) != Some(raw.len()) {
-            return Err(PyValueError::new_err("packed block buffer size mismatch"));
+            return Err(PyValueError::new_err("packed block buffer size mismatch").into());
         }
         let mut out = Vec::with_capacity(lens.len());
         let mut offset = 0usize;
@@ -950,10 +951,10 @@ impl KVCacheManagerCore {
         Ok(out)
     }
 
-    fn count_hashed_packed(&self, raw: &[u8], lens: Vec<usize>) -> PyResult<Vec<usize>> {
+    fn count_hashed_packed(&self, raw: &[u8], lens: Vec<usize>) -> Result<Vec<usize>> {
         let total_elems: usize = lens.iter().sum();
         if total_elems.checked_mul(4) != Some(raw.len()) {
-            return Err(PyValueError::new_err("packed block buffer size mismatch"));
+            return Err(PyValueError::new_err("packed block buffer size mismatch").into());
         }
         let mut out = Vec::with_capacity(lens.len());
         let mut offset = 0usize;
@@ -977,7 +978,7 @@ impl KVCacheManagerCore {
             .iter()
             .map(|tbl| {
                 let slice = if include_nulls {
-                    tbl.blocks.as_slice()
+                    tbl.as_slice()
                 } else {
                     tbl.live_slice()
                 };
@@ -1014,11 +1015,11 @@ impl KVCacheManagerCore {
     }
 
     fn has_request(&self, request_id: &str) -> bool {
-        self.coordinator.req_ids.contains(request_id)
+        self.coordinator.req_ids().contains(request_id)
     }
 
     fn num_requests(&self) -> usize {
-        self.coordinator.req_ids.len()
+        self.coordinator.req_ids().len()
     }
 
     fn get_num_cached_blocks(&self, request_id: &str, group_id: usize) -> Option<usize> {
@@ -1029,11 +1030,12 @@ impl KVCacheManagerCore {
         self.coordinator.num_cached_entries(group_id)
     }
 
-    fn allocate_raw_blocks(&mut self, count: usize) -> PyResult<Vec<u32>> {
+    fn allocate_raw_blocks(&mut self, count: usize) -> Result<Vec<u32>> {
         if count > self.coordinator.pool.num_free_blocks() {
             return Err(PyValueError::new_err(format!(
                 "Cannot get {count} free blocks from the pool"
-            )));
+            ))
+            .into());
         }
         Ok(self.coordinator.pool.allocate_n(count)?)
     }
@@ -1078,15 +1080,14 @@ impl KVCacheManagerCore {
         prefill_end: usize,
         num_prompt_tokens: Option<usize>,
         apply_admission_cap: bool,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         let resolved = computed_blocks.map(ComputedBlocks::resolve);
-        let computed_groups = resolved.as_ref().map_or(
-            self.coordinator.empty_groups.as_slice(),
-            ResolvedComputed::as_groups,
-        );
+        let computed_groups = resolved
+            .as_ref()
+            .map_or(self.coordinator.empty_groups(), ResolvedComputed::as_groups);
         Ok(
             self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
-                req_id: self.coordinator.req_ids.get(request_id),
+                req_id: self.coordinator.req_ids().get(request_id),
                 num_tokens,
                 num_tokens_main_model,
                 num_encoder_tokens,
@@ -1104,7 +1105,7 @@ impl KVCacheManagerCore {
         self.coordinator.estimate_cached_tokens(request_id)
     }
 
-    fn evict_blocks(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
+    fn evict_blocks(&mut self, block_ids: Vec<u32>) -> Result<()> {
         Ok(self.coordinator.pool.evict(block_ids)?)
     }
 
@@ -1112,7 +1113,7 @@ impl KVCacheManagerCore {
         self.coordinator.reset_prefix_cache()
     }
 
-    fn new_step_starts(&mut self) -> PyResult<()> {
+    fn new_step_starts(&mut self) -> Result<()> {
         Ok(self.coordinator.new_step_starts()?)
     }
 
@@ -1153,7 +1154,7 @@ impl KVCacheManagerCore {
         self.coordinator.pool.take_triggered_reuse_ids()
     }
 
-    fn record_blocks_for_zeroing(&mut self, request_id: &str, start_token: usize) -> PyResult<()> {
+    fn record_blocks_for_zeroing(&mut self, request_id: &str, start_token: usize) -> Result<()> {
         Ok(self.coordinator.record_blocks_for_zeroing(
             &mut self.outputs,
             request_id,
@@ -1163,7 +1164,7 @@ impl KVCacheManagerCore {
 
     #[getter]
     fn full_attention_group_id(&self) -> Option<usize> {
-        self.coordinator.full_attention_group_id
+        self.coordinator.full_attention_group_id()
     }
 
     #[getter]

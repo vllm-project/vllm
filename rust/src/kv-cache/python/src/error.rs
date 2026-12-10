@@ -1,44 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Pure-Rust error type for the KV-cache core; converted to `PyErr` only at
-//! the Python binding boundary.
+//! The one place that decides which Python exception a KV-cache core error
+//! raises.
 
-use thiserror::Error;
-use thiserror_ext::{Construct, Macro};
+use pyo3::PyErr;
+use pyo3::exceptions::{PyAssertionError, PyKeyError, PyRuntimeError, PyValueError};
+use thiserror_ext::AsReport;
+use vllm_kv_cache::error::{ErrorKind, KVCacheError};
 
-pub(crate) type BoxedError = Box<dyn std::error::Error + Send + Sync>;
+/// An error raised to Python: either a Python error passed through, or a core
+/// error mapped to its exception class. The orphan rule forbids
+/// `impl From<KVCacheError> for PyErr` outside the core crate, so binding
+/// methods return this type and `?` works on both.
+pub(crate) struct Error(PyErr);
 
-/// Failures of the KV-cache core, one variant per category a caller handles
-/// differently.
-#[derive(Debug, Error, Construct, Macro, thiserror_ext::Box)]
-#[thiserror_ext(newtype(name = KVCacheError), macro(path = "crate::error"))]
-pub(crate) enum ErrorKind {
-    /// The cache layout cannot be served; detected when the manager is built.
-    #[error("{message}")]
-    InvalidConfig { message: String },
-    /// A caller argument breaks the call's contract, such as an unaligned
-    /// token count or a block table with the wrong number of groups.
-    #[error("{message}")]
-    InvalidArgument { message: String },
-    #[error("block ID {block_id} is outside a {num_blocks}-block pool")]
-    BlockIdOutOfRange { block_id: u32, num_blocks: usize },
-    #[error("request {request_id:?} has no allocated blocks")]
-    UnknownRequest { request_id: String },
-    #[error("no free KV cache blocks")]
-    NoFreeBlocks,
-    /// The core's own bookkeeping is inconsistent. This is a bug, and the
-    /// manager state can no longer be trusted.
-    #[error("{message}")]
-    Invariant { message: String },
-    /// The caller's block-hash sequence failed to yield a hash. The source
-    /// stays intact so the binding can re-raise the caller's original error.
-    #[error("failed to read a block hash")]
-    BlockHashSource(#[source] BoxedError),
+pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+impl From<PyErr> for Error {
+    fn from(err: PyErr) -> Self {
+        Self(err)
+    }
 }
 
-// Keep `Result<T>` one pointer wide so hot paths have the same stack layout
-// as `PyResult<T>`.
-const _: () = assert!(size_of::<KVCacheError>() == size_of::<usize>());
+impl From<Error> for PyErr {
+    fn from(err: Error) -> Self {
+        err.0
+    }
+}
 
-pub(crate) type Result<T> = std::result::Result<T, KVCacheError>;
+impl From<KVCacheError> for Error {
+    fn from(err: KVCacheError) -> Self {
+        Self(match err.into_inner() {
+            kind @ (ErrorKind::InvalidConfig { .. }
+            | ErrorKind::InvalidArgument { .. }
+            | ErrorKind::BlockIdOutOfRange { .. }
+            | ErrorKind::NoFreeBlocks) => PyValueError::new_err(kind.to_string()),
+            kind @ ErrorKind::UnknownRequest { .. } => PyKeyError::new_err(kind.to_string()),
+            kind @ ErrorKind::Invariant { .. } => PyAssertionError::new_err(kind.to_string()),
+            // Re-raise the caller's own exception with its type and traceback.
+            ErrorKind::BlockHashSource(source) => match source.downcast::<PyErr>() {
+                Ok(err) => *err,
+                Err(source) => PyRuntimeError::new_err(source.to_report_string()),
+            },
+        })
+    }
+}

@@ -28,22 +28,22 @@ struct LookupGroup {
     group_ids: Vec<usize>,
 }
 
-pub(crate) struct CoordAllocCheck<'a> {
-    pub(crate) req_id: Option<ReqId>,
-    pub(crate) num_tokens: usize,
-    pub(crate) num_tokens_main_model: usize,
-    pub(crate) num_encoder_tokens: usize,
-    pub(crate) total_computed_tokens: usize,
-    pub(crate) num_local_computed_tokens: usize,
-    pub(crate) computed_groups: &'a [BlockTable],
-    pub(crate) prefill_end: usize,
-    pub(crate) num_prompt_tokens: Option<usize>,
-    pub(crate) apply_admission_cap: bool,
+pub struct CoordAllocCheck<'a> {
+    pub req_id: Option<ReqId>,
+    pub num_tokens: usize,
+    pub num_tokens_main_model: usize,
+    pub num_encoder_tokens: usize,
+    pub total_computed_tokens: usize,
+    pub num_local_computed_tokens: usize,
+    pub computed_groups: &'a [BlockTable],
+    pub prefill_end: usize,
+    pub num_prompt_tokens: Option<usize>,
+    pub apply_admission_cap: bool,
 }
 
-pub(crate) struct KVCacheCoordinator {
+pub struct KVCacheCoordinator {
     pub(crate) config: CoordConfig,
-    pub(crate) pool: BlockPool,
+    pub pool: BlockPool,
     pub(crate) managers: Vec<Box<dyn SingleTypeManager>>,
     pub(crate) req_ids: ReqIdInterner,
     pub(crate) has_remove_skipped: bool,
@@ -57,7 +57,7 @@ pub(crate) struct KVCacheCoordinator {
 
 impl KVCacheCoordinator {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         num_blocks: usize,
         scheduler_block_size: usize,
         hash_block_size: usize,
@@ -178,6 +178,38 @@ impl KVCacheCoordinator {
         })
     }
 
+    pub fn config(&self) -> &CoordConfig {
+        &self.config
+    }
+
+    pub fn req_ids(&self) -> &ReqIdInterner {
+        &self.req_ids
+    }
+
+    pub fn num_groups(&self) -> usize {
+        self.managers.len()
+    }
+
+    pub fn has_remove_skipped(&self) -> bool {
+        self.has_remove_skipped
+    }
+
+    pub fn has_mamba_prefix_cached(&self) -> bool {
+        self.has_mamba_prefix_cached
+    }
+
+    pub fn needs_prompt_metadata(&self) -> bool {
+        self.needs_prompt_metadata
+    }
+
+    pub fn full_attention_group_id(&self) -> Option<usize> {
+        self.full_attention_group_id
+    }
+
+    pub fn empty_groups(&self) -> &[BlockTable] {
+        &self.empty_groups
+    }
+
     pub(crate) fn empty_group_tables(&self) -> Vec<BlockTable> {
         (0..self.managers.len()).map(|_| BlockTable::default()).collect()
     }
@@ -217,7 +249,7 @@ impl KVCacheCoordinator {
     // Prefix-cache lookup & hybrid reconciliation
     // -----------------------------------------------------------------------
 
-    pub(crate) fn find_longest_cache_hit(
+    pub fn find_longest_cache_hit(
         &self,
         block_hashes: &dyn BlockHashSource,
         max_cache_hit_length: usize,
@@ -314,7 +346,7 @@ impl KVCacheCoordinator {
         Ok((groups, hit_length, num_uncached))
     }
 
-    pub(crate) fn find_longest_cache_hit_per_group(
+    pub fn find_longest_cache_hit_per_group(
         &self,
         block_hashes: &dyn BlockHashSource,
         max_cache_hit_length: usize,
@@ -350,7 +382,7 @@ impl KVCacheCoordinator {
         Ok((out, hit_lengths))
     }
 
-    pub(crate) fn extend_cached_prefix(
+    pub fn extend_cached_prefix(
         &self,
         block_hashes: &dyn BlockHashSource,
         num_tokens: usize,
@@ -377,7 +409,7 @@ impl KVCacheCoordinator {
         Ok(num_blocks * hash_bs)
     }
 
-    pub(crate) fn truncate_groups(
+    pub fn truncate_groups(
         &self,
         groups: &[BlockTable],
         num_computed_tokens: usize,
@@ -406,7 +438,7 @@ impl KVCacheCoordinator {
     // Allocation / skip / caching / teardown coordination across managers
     // -----------------------------------------------------------------------
 
-    pub(crate) fn get_num_blocks_to_allocate(&self, p: &CoordAllocCheck<'_>) -> Result<usize> {
+    pub fn get_num_blocks_to_allocate(&self, p: &CoordAllocCheck<'_>) -> Result<usize> {
         self.validate_group_count(p.computed_groups.len())?;
         let pool_blocks = self.pool.num_blocks();
         let mut needed = 0usize;
@@ -435,7 +467,7 @@ impl KVCacheCoordinator {
         Ok(needed)
     }
 
-    pub(crate) fn remove_skipped_blocks_by_id(
+    pub fn remove_skipped_blocks_by_id(
         &mut self,
         req_id: ReqId,
         processed_tokens: usize,
@@ -458,7 +490,7 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    pub(crate) fn remove_skipped_blocks(
+    pub fn remove_skipped_blocks(
         &mut self,
         request_id: &str,
         processed_tokens: usize,
@@ -474,7 +506,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn allocate_new_computed_blocks(
+    pub fn allocate_new_computed_blocks(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: Option<ReqId>,
@@ -539,7 +571,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn allocate_new_blocks(
+    pub fn allocate_new_blocks(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: Option<ReqId>,
@@ -572,7 +604,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_prefill_checkpoints(
+    pub fn prepare_prefill_checkpoints(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: ReqId,
@@ -602,7 +634,7 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    pub(crate) fn needs_caching(
+    pub fn needs_caching(
         &self,
         req_id: ReqId,
         num_tokens_main_model: usize,
@@ -629,7 +661,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn cache_blocks_by_id(
+    pub fn cache_blocks_by_id(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: ReqId,
@@ -675,7 +707,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn cache_blocks(
+    pub fn cache_blocks(
         &mut self,
         outputs: &mut StepOutputs,
         request_id: &str,
@@ -746,7 +778,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn free(
+    pub fn free(
         &mut self,
         outputs: &mut StepOutputs,
         request_id: &str,
@@ -777,7 +809,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pop_blocks_for_free(
+    pub fn pop_blocks_for_free(
         &mut self,
         outputs: &mut StepOutputs,
         request_id: &str,
@@ -808,12 +840,12 @@ impl KVCacheCoordinator {
         Ok(popped)
     }
 
-    pub(crate) fn request_block_slices(&self, request_id: &str) -> Option<Vec<&[u32]>> {
+    pub fn request_block_slices(&self, request_id: &str) -> Option<Vec<&[u32]>> {
         let req_id = self.req_ids.get(request_id)?;
         Some(self.managers.iter().map(|mgr| mgr.request_block_slice(req_id)).collect())
     }
 
-    pub(crate) fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
+    pub fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {
         let Some(req_id) = self.req_ids.get(request_id) else {
             return (0..self.managers.len()).map(|_| Vec::new()).collect();
         };
@@ -823,28 +855,24 @@ impl KVCacheCoordinator {
             .collect()
     }
 
-    pub(crate) fn get_group_block_ids(
-        &self,
-        request_id: &str,
-        group_id: usize,
-    ) -> Option<Vec<u32>> {
+    pub fn get_group_block_ids(&self, request_id: &str, group_id: usize) -> Option<Vec<u32>> {
         let req_id = self.req_ids.get(request_id)?;
         self.managers.get(group_id).map(|mgr| mgr.request_block_slice(req_id).to_vec())
     }
 
-    pub(crate) fn get_num_cached_blocks(&self, request_id: &str, group_id: usize) -> Option<usize> {
+    pub fn get_num_cached_blocks(&self, request_id: &str, group_id: usize) -> Option<usize> {
         let req_id = self.req_ids.get(request_id)?;
         self.managers.get(group_id)?.as_prefix_cache()?.get_num_cached_blocks(req_id)
     }
 
-    pub(crate) fn num_cached_entries(&self, group_id: usize) -> usize {
+    pub fn num_cached_entries(&self, group_id: usize) -> usize {
         self.managers
             .get(group_id)
             .and_then(|m| m.as_prefix_cache())
             .map_or(0, PrefixCacheManager::num_cached_entries)
     }
 
-    pub(crate) fn estimate_cached_tokens(&self, request_id: &str) -> usize {
+    pub fn estimate_cached_tokens(&self, request_id: &str) -> usize {
         let Some(req_id) = self.req_ids.get(request_id) else {
             return 0;
         };
@@ -864,7 +892,7 @@ impl KVCacheCoordinator {
         result.unwrap_or(0)
     }
 
-    pub(crate) fn record_blocks_for_zeroing(
+    pub fn record_blocks_for_zeroing(
         &self,
         outputs: &mut StepOutputs,
         request_id: &str,
@@ -883,7 +911,7 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    pub(crate) fn reset_prefix_cache(&mut self) -> bool {
+    pub fn reset_prefix_cache(&mut self) -> bool {
         let reset = self.pool.reset_prefix_cache();
         if reset {
             for mgr in &mut self.managers {
@@ -895,7 +923,7 @@ impl KVCacheCoordinator {
         reset
     }
 
-    pub(crate) fn new_step_starts(&mut self) -> Result<()> {
+    pub fn new_step_starts(&mut self) -> Result<()> {
         for mgr in &mut self.managers {
             if let Some(mamba) = mgr.as_mamba_mut() {
                 mamba.new_step_starts(&mut self.pool)?;
@@ -904,14 +932,14 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    pub(crate) fn take_pending_prefill_checkpoints(&mut self) -> Vec<PendingCheckpointGroup> {
+    pub fn take_pending_prefill_checkpoints(&mut self) -> Vec<PendingCheckpointGroup> {
         self.managers
             .iter_mut()
             .filter_map(|m| m.as_mamba_mut()?.take_pending_prefill_checkpoints())
             .collect()
     }
 
-    pub(crate) fn finalize_partial_tail_offloads(
+    pub fn finalize_partial_tail_offloads(
         &mut self,
         request_id: &str,
         num_computed_tokens: usize,

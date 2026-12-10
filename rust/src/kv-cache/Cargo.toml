@@ -1,0 +1,13 @@
+[package]
+name = "vllm-kv-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+thiserror.workspace = true
+thiserror-ext.workspace = true
+
+[lints]
+workspace = true

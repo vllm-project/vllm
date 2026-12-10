@@ -14,9 +14,9 @@ pub(crate) const METRIC_ACCESSED: u8 = 1;
 pub(crate) const METRIC_EVICTED: u8 = 2;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct CacheKey {
-    pub(crate) group_id: usize,
-    pub(crate) block_hash: Box<[u8]>,
+pub struct CacheKey {
+    pub group_id: usize,
+    pub block_hash: Box<[u8]>,
 }
 
 impl CacheKey {
@@ -38,7 +38,7 @@ struct BlockState {
     in_free_queue: bool,
 }
 
-pub(crate) struct BlockPool {
+pub struct BlockPool {
     enable_caching: bool,
     track_metrics: bool,
     blocks: Vec<BlockState>,
@@ -256,13 +256,13 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn allocate_n(&mut self, count: usize) -> Result<Vec<u32>> {
+    pub fn allocate_n(&mut self, count: usize) -> Result<Vec<u32>> {
         let mut out = Vec::new();
         self.allocate_into(count, &mut out)?;
         Ok(out)
     }
 
-    pub(crate) fn touch(&mut self, block_ids: &[u32]) -> Result<()> {
+    pub fn touch(&mut self, block_ids: &[u32]) -> Result<()> {
         for &block_id in block_ids {
             if block_id == 0 {
                 continue;
@@ -333,7 +333,7 @@ impl BlockPool {
         self.release_with_policy(block_ids, false)
     }
 
-    pub(crate) fn release_with_policy<I>(&mut self, block_ids: I, evict_first: bool) -> Result<()>
+    pub fn release_with_policy<I>(&mut self, block_ids: I, evict_first: bool) -> Result<()>
     where
         I: Iterator<Item = u32>,
     {
@@ -362,7 +362,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn unpin(&mut self, block_ids: &[u32]) -> Result<()> {
+    pub fn unpin(&mut self, block_ids: &[u32]) -> Result<()> {
         let mut released = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
@@ -385,7 +385,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn deprioritize(&mut self, block_ids: &[u32]) -> Result<()> {
+    pub fn deprioritize(&mut self, block_ids: &[u32]) -> Result<()> {
         let mut moved = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
@@ -401,7 +401,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn find_cached(&self, block_hash: &[u8], group_id: usize) -> Option<u32> {
+    pub fn find_cached(&self, block_hash: &[u8], group_id: usize) -> Option<u32> {
         self.cached_blocks
             .get(group_id)?
             .get(block_hash)
@@ -503,21 +503,21 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn cache_key(&self, block_id: u32) -> Option<&CacheKey> {
+    pub fn cache_key(&self, block_id: u32) -> Option<&CacheKey> {
         self.blocks.get(block_id as usize).and_then(|state| state.cache_key.as_ref())
     }
 
-    pub(crate) fn hash_num_tokens(&self, block_id: u32) -> usize {
+    pub fn hash_num_tokens(&self, block_id: u32) -> usize {
         self.blocks
             .get(block_id as usize)
             .map_or(0, |state| state.block_hash_num_tokens)
     }
 
-    pub(crate) fn ref_count(&self, block_id: u32) -> u32 {
+    pub fn ref_count(&self, block_id: u32) -> u32 {
         self.blocks.get(block_id as usize).map_or(0, |state| state.ref_count)
     }
 
-    pub(crate) fn evict(&mut self, block_ids: Vec<u32>) -> Result<()> {
+    pub fn evict(&mut self, block_ids: Vec<u32>) -> Result<()> {
         for block_id in block_ids {
             self.state(block_id)?;
             self.maybe_evict_cached_block(block_id);
@@ -544,11 +544,11 @@ impl BlockPool {
         true
     }
 
-    pub(crate) fn num_free_blocks(&self) -> usize {
+    pub fn num_free_blocks(&self) -> usize {
         self.num_free_blocks
     }
 
-    pub(crate) fn num_uncached_free_blocks(&self, limit: usize) -> usize {
+    pub fn num_uncached_free_blocks(&self, limit: usize) -> usize {
         let mut count = 0;
         let mut cursor = self.free_head;
         while count < limit
@@ -568,7 +568,7 @@ impl BlockPool {
         self.blocks.len()
     }
 
-    pub(crate) fn usage(&self) -> f64 {
+    pub fn usage(&self) -> f64 {
         let usable_blocks = self.blocks.len().saturating_sub(1);
         if usable_blocks == 0 {
             return 0.0;
@@ -576,11 +576,11 @@ impl BlockPool {
         1.0 - self.num_free_blocks as f64 / usable_blocks as f64
     }
 
-    pub(crate) fn take_metrics_ops(&mut self) -> Vec<(u8, u32)> {
+    pub fn take_metrics_ops(&mut self) -> Vec<(u8, u32)> {
         std::mem::take(&mut self.metrics_ops)
     }
 
-    pub(crate) fn take_triggered_reuse_ids(&mut self) -> Vec<u32> {
+    pub fn take_triggered_reuse_ids(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.triggered_reuse_ids)
     }
 }

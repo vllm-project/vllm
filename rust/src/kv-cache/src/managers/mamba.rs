@@ -20,7 +20,7 @@ use crate::managers::{
     truncate_computed_table,
 };
 
-pub(crate) type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
+pub type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
 
 type MambaTipMap = FxHashMap<Box<[u8]>, Option<Box<[u8]>>>;
 

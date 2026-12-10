@@ -13,17 +13,17 @@ use crate::error::{Result, bail_invariant};
 /// independent `SingleTypeManager` instances each own their own per-request
 /// maps without cloning or re-hashing `request_id: String` across every group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct ReqId(pub(crate) u32);
+pub struct ReqId(pub(crate) u32);
 
 #[derive(Default)]
-pub(crate) struct ReqIdInterner {
+pub struct ReqIdInterner {
     str_to_id: FxHashMap<String, ReqId>,
     free_ids: Vec<u32>,
     next_id: u32,
 }
 
 impl ReqIdInterner {
-    pub(crate) fn get(&self, request_id: &str) -> Option<ReqId> {
+    pub fn get(&self, request_id: &str) -> Option<ReqId> {
         self.str_to_id.get(request_id).copied()
     }
 
@@ -47,12 +47,16 @@ impl ReqIdInterner {
         Some(id)
     }
 
-    pub(crate) fn contains(&self, request_id: &str) -> bool {
+    pub fn contains(&self, request_id: &str) -> bool {
         self.str_to_id.contains_key(request_id)
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.str_to_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.str_to_id.is_empty()
     }
 }
 
@@ -68,13 +72,13 @@ pub(crate) fn reusable_prefix_length(
 /// Flat per-group block table with a `first_live` cursor tracking the prefix
 /// of skipped null blocks (`blocks[..first_live]` are all 0).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BlockTable {
+pub struct BlockTable {
     pub(crate) blocks: Vec<u32>,
     pub(crate) first_live: usize,
 }
 
 impl BlockTable {
-    pub(crate) fn from_dense(blocks: Vec<u32>) -> Self {
+    pub fn from_dense(blocks: Vec<u32>) -> Self {
         let first_live = blocks.iter().take_while(|&&id| id == 0).count();
         Self { blocks, first_live }
     }
@@ -90,11 +94,15 @@ impl BlockTable {
         Self { blocks, first_live }
     }
 
-    pub(crate) fn total_len(&self) -> usize {
+    pub fn as_slice(&self) -> &[u32] {
+        &self.blocks
+    }
+
+    pub fn total_len(&self) -> usize {
         self.blocks.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
 
@@ -221,7 +229,7 @@ impl BlockTable {
         self.advance_first_live();
     }
 
-    pub(crate) fn live_slice(&self) -> &[u32] {
+    pub fn live_slice(&self) -> &[u32] {
         &self.blocks[self.first_live..]
     }
 
@@ -239,7 +247,9 @@ impl BlockTable {
 /// Policy-agnostic, object-safe view over a request's block-hash sequence.
 /// Read-only prefix probes borrow hash bytes inside `lookup_groups` without
 /// heap allocation, while cache insertion copies an owned key via `extract_boxed`.
-pub(crate) trait BlockHashSource {
+// `len` is fallible for Python-backed sources, so a derived `is_empty` would be too.
+#[allow(clippy::len_without_is_empty)]
+pub trait BlockHashSource {
     fn len(&self) -> Result<usize>;
 
     /// Look up `self[hash_idx]` across every group in `group_ids` inside `pool`,

@@ -10,9 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3.workspace = true
-rustc-hash.workspace = true
-thiserror.workspace = true
 thiserror-ext.workspace = true
+vllm-kv-cache.workspace = true
 
 [lints]
 workspace = true

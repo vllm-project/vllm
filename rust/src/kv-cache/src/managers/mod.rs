@@ -13,6 +13,8 @@ pub(crate) mod full_attention;
 pub(crate) mod mamba;
 pub(crate) mod sliding_window;
 
+pub use mamba::PendingCheckpointGroup;
+
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{Result, bail_invalid_argument, bail_invariant};
@@ -25,15 +27,15 @@ use crate::managers::sliding_window::{DFlashSlidingWindowManager, SlidingWindowM
 
 /// Shared read-only coordinator parameters passed into per-policy managers.
 #[derive(Clone, Copy)]
-pub(crate) struct CoordConfig {
+pub struct CoordConfig {
     pub(crate) scheduler_block_size: usize,
     pub(crate) hash_block_size: usize,
     pub(crate) cache_hit_alignment_tokens: usize,
     pub(crate) num_hash_lookahead_tokens: usize,
-    pub(crate) enable_caching: bool,
+    pub enable_caching: bool,
     pub(crate) enable_partial_hash_hits: bool,
     pub(crate) needs_kv_cache_zeroing: bool,
-    pub(crate) retention_interval: Option<usize>,
+    pub retention_interval: Option<usize>,
 }
 
 impl CoordConfig {
@@ -60,10 +62,10 @@ impl CoordConfig {
 
 /// Step-local output queues populated by managers and drained by `Scheduler`.
 #[derive(Default)]
-pub(crate) struct StepOutputs {
-    pub(crate) new_attention_block_ids: Vec<u32>,
-    pub(crate) pending_cow_copies: Vec<(u32, u32)>,
-    pub(crate) pending_boundary_state_offloads: Vec<(String, usize, u32, usize)>,
+pub struct StepOutputs {
+    pub new_attention_block_ids: Vec<u32>,
+    pub pending_cow_copies: Vec<(u32, u32)>,
+    pub pending_boundary_state_offloads: Vec<(String, usize, u32, usize)>,
 }
 
 pub(crate) struct AllocCheckContext<'a> {
@@ -127,7 +129,7 @@ pub(crate) enum LookupKey {
 
 /// Typed per-policy configuration passed at engine construction.
 #[derive(Clone, Debug)]
-pub(crate) enum ManagerConfig {
+pub enum ManagerConfig {
     FullAttention {
         block_size: usize,
         max_admission_blocks: usize,
