@@ -13,6 +13,7 @@ from vllm.entrypoints.common.cli_args import (
 )
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.render.entry import run_launch_fastapi
+from vllm.entrypoints.launchers.render.multi import run_multi_launch
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 DESCRIPTION = "Launch individual vLLM components."

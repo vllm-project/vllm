@@ -32,10 +32,10 @@ async def build_and_serve_renderer(
     """Build FastAPI app for a CPU-only render server, initialize state, and
     start serving.
 
-    ``peer_loads`` enables cross-process accept arbitration when several
-    workers share one listening socket (see ``NoSignalServer``). Pass
-    ``(shared_load_array, this_worker_index)`` from the multi-process
-    launcher; leave ``None`` for the single-process path.
+    `peer_loads` enables cross-process accept arbitration when several
+    workers share one listening socket (see `NoSignalServer`). Pass
+    `(shared_load_array, this_worker_index)` from the multi-process
+    launcher; leave `None` for the single-process path.
 
     Returns the shutdown task for the caller to await.
     """
@@ -107,7 +107,7 @@ async def run_launch_fastapi(args: argparse.Namespace) -> None:
 
 
 def build_vllm_config(args: argparse.Namespace) -> VllmConfig:
-    """Build a fresh ``VllmConfig`` for a render server worker."""
+    """Build a fresh `VllmConfig` for a render server worker."""
     # Build and serve the API server
     engine_args = AsyncEngineArgs.from_cli_args(args)
     model_config = engine_args.create_model_config()
