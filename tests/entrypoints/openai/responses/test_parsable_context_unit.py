@@ -380,6 +380,67 @@ async def test_local_python_tool_output_preserves_function_call_id():
     assert output[0].call_id == tool_call.call_id
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        # no 'code' key
+        "{}",
+        # 'code' is not a string
+        '{"code": 42}',
+        # the arguments are not a JSON object
+        "[]",
+        # the arguments are not JSON at all
+        "print(42)",
+    ],
+)
+@pytest.mark.asyncio
+async def test_malformed_python_tool_arguments_are_rejected(arguments):
+    """Malformed code-interpreter arguments are a client error, not a 500."""
+    tool_session = MagicMock()
+    tool_session.call_tool = AsyncMock(
+        return_value=SimpleNamespace(content=[SimpleNamespace(text="result")])
+    )
+    context = _make_context(None, available_tools=["python"])
+    tool_call = ResponseFunctionToolCall(
+        id="fc_python",
+        call_id="call_python",
+        type="function_call",
+        name="code_interpreter",
+        arguments=arguments,
+    )
+    context.response_messages.append(tool_call)
+    context._tool_sessions["python"] = tool_session
+
+    with pytest.raises(ValueError):
+        await context.call_tool()
+
+    tool_session.call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_malformed_python_tool_arguments_are_rejected_for_local_tool():
+    """The local code interpreter is protected by the same validation."""
+
+    async def process(_):
+        yield SimpleNamespace(content=[SimpleNamespace(text="result")])
+
+    python_tool = object.__new__(HarmonyPythonTool)
+    python_tool.python_tool = MagicMock(process=process)
+    context = _make_context(None, available_tools=["python"])
+    tool_call = ResponseFunctionToolCall(
+        id="fc_python",
+        call_id="call_python",
+        type="function_call",
+        name="code_interpreter",
+        arguments='{"language": "python"}',
+    )
+    context.response_messages.append(tool_call)
+    context._tool_sessions["python"] = python_tool
+
+    with pytest.raises(ValueError):
+        await context.call_tool()
+
+
 # ---------------------------------------------------------------------------
 # Tests: finish_reason tracking
 # ---------------------------------------------------------------------------
