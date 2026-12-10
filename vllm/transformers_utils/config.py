@@ -420,6 +420,18 @@ class HFConfigParser(ConfigParserBase):
                 dummy_model_type = hf_overrides(dummy_config).model_type
                 model_type = dummy_model_type.removeprefix("dummy_")
 
+        if model_type == "phi3_v" and (
+            not hasattr(transformers, "Phi3VConfig")
+            or (trust_remote_code and "auto_map" in config_dict)
+        ):
+            # The Hub checkpoints' `auto_map` points at the original remote code
+            raise ValueError(
+                "vLLM serves Phi-3-V with Transformers' implementation, which needs "
+                "transformers>=5.28.0 and runs without `--trust-remote-code` "
+                "(`trust_remote_code=True`). Found transformers "
+                f"{transformers.__version__}."
+            )
+
         if model_type in _PATCH_HF_NESTED_ROPE_VALIDATION:
             _patch_hf_transformers_nested_rope_validation()
 

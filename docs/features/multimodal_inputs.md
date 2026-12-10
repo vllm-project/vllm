@@ -100,7 +100,7 @@ To substitute multiple images inside the same text prompt, you can pass in a lis
         limit_mm_per_prompt={"image": 2},  # The maximum number to accept
     )
 
-    # Refer to the HuggingFace repo for the correct format to use
+    # One <|image|> per image, in the order of the images
     prompt = "<|user|>\n<|image|>\n<|image|>\nWhat is the content of each image?<|end|>\n<|assistant|>\n"
 
     # Load the images using PIL.Image

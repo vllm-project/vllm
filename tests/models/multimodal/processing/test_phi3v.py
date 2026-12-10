@@ -4,6 +4,7 @@
 
 import pytest
 
+from vllm.config import ModelConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from ....conftest import ImageTestAssets
@@ -53,3 +54,9 @@ def test_processor_override(
     image_token_id = ctx.get_hf_config().image_token_id
     img_tok_count = processed_inputs["prompt_token_ids"].count(image_token_id)
     assert img_tok_count == expected_toks_per_img * num_imgs
+
+
+def test_trust_remote_code_rejected():
+    """The checkpoints' `auto_map` remote code is not the Phi-3-V vLLM serves."""
+    with pytest.raises(ValueError, match="without `--trust-remote-code`"):
+        ModelConfig("microsoft/Phi-3.5-vision-instruct", trust_remote_code=True)
