@@ -15,7 +15,7 @@ SMEM: 2 x 32 KB FP8 ring + 2 x 32 KB BF16 K + 2 x 32 KB BF16 V (192 KB).
 
 One CTA per SM splits the 128-key tiles (the first total_tiles % CTAs take one
 more). Each CTA stages its rows' normalized partials (FP16) and LSEs (FP32) in
-SMEM and writes them to the workspace with all threads; a PDL-chained merge
+SMEM, and the softmax warps write them to the workspace; a PDL-chained merge
 kernel, one CTA per (token, head) row, merges every CTA's partial of its row.
 K/V slots >= seq_len are zeroed before dequant, so FP8 NaN never reaches
 0 * NaN.
@@ -221,6 +221,7 @@ class ErgoGlobalAttnKernel:
         p_hi_full_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
         o_done_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
         q_full_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
+        o_read_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
 
         softmax_threads = self.softmax_warps * 32
         # The first total_tiles % num_ctas CTAs take one extra tile, so the
@@ -259,6 +260,7 @@ class ErgoGlobalAttnKernel:
                     cute.arch.mbarrier_init(p_hi_full_mbar + b, softmax_threads)
                     cute.arch.mbarrier_init(o_done_mbar + b, 1)
                 cute.arch.mbarrier_init(q_full_mbar, softmax_threads)
+                cute.arch.mbarrier_init(o_read_mbar, softmax_threads)
                 cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
@@ -275,95 +277,104 @@ class ErgoGlobalAttnKernel:
         v_mbars = (fp8_v_full_mbar, fp8_v_empty_mbar, v_full_mbar, v_empty_mbar)
         tma_args = (ring, kv_tmap, block_table, num_tiles, first_tile, new_from)
         dequant_args = (ring, lane, num_tiles, first_tile, seq_len)
-        if warp == Int32(TMA_K_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            self._tma_loop(*tma_args, k_mbars, 0)
-        elif warp == Int32(TMA_V_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            self._tma_loop(*tma_args, v_mbars, 1)
-        elif warp == Int32(MMA_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            cute.arch.griddepcontrol_wait()
-            tcgen05.alloc(s_tmem_base.iterator)
-            cute.arch.relinquish_tmem_alloc_permit()
-            tcgen05.fence_before_thread_sync()
-            cute.arch.barrier_arrive(
-                barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads
-            )
-            tbase = s_tmem_base[0]
-            cute.arch.mbarrier_wait(q_full_mbar, 0)
-            tcgen05.fence_after_thread_sync()
-            # S is double-buffered: QK of tile i + 1 runs ahead of PV of tile i.
-            qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
-            pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar)
-            pv_mbars += (o_done_mbar,)
-            self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
-            for i in range(num_tiles - 1):
-                self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
-                self._issue_pv(v_smem, tbase, i, *pv_mbars)
-            self._issue_pv(v_smem, tbase, num_tiles - 1, *pv_mbars)
-        elif warp == Int32(IDLE_WARP):
-            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-        elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
-            cute.arch.setmaxregister_decrease(REG_DEQUANT)
-            dw = warp - Int32(SOFTMAX_WARPS + DEQUANT_WARPS)
-            self._dequant_loop(*dequant_args, v_smem, dw, v_mbars, 1)
-        elif warp >= Int32(SOFTMAX_WARPS):
-            cute.arch.setmaxregister_decrease(REG_DEQUANT)
-            dw = warp - Int32(SOFTMAX_WARPS)
-            self._dequant_loop(*dequant_args, k_smem, dw, k_mbars, 0)
-        elif warp >= Int32(self.softmax_warps):  # idle: q_rows fill fewer warps
+        # Dispatch by warpgroup: PTX requires all warps of a warpgroup to execute
+        # the same setmaxnreg instruction, and each role's code must follow it.
+        if warp < Int32(SOFTMAX_WARPS):
             cute.arch.setmaxregister_increase(REG_SOFTMAX)
-        else:
-            cute.arch.setmaxregister_increase(REG_SOFTMAX)
-            cute.arch.griddepcontrol_wait()
-            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
-            tcgen05.fence_after_thread_sync()
-            softmax_mbars = (q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar)
-            softmax_mbars += (o_done_mbar,)
-            self._softmax(
-                stage,
-                s_tmem_base[0],
-                q,
-                warp,
-                lane,
-                num_tiles,
-                first_tile,
-                new_from,
-                scale_log2,
-                softmax_mbars,
-            )
-            # The softmax warps read O last: dealloc once all have loaded it.
-            tcgen05.fence_before_thread_sync()
-            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=softmax_threads)
-            if warp == Int32(0):
+            if warp < Int32(self.softmax_warps):  # q_rows may leave warps idle
+                cute.arch.griddepcontrol_wait()
+                cute.arch.barrier(
+                    barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads
+                )
+                tcgen05.fence_after_thread_sync()
+                softmax_mbars = (
+                    q_full_mbar,
+                    s_full_mbar,
+                    p_lo_full_mbar,
+                    p_hi_full_mbar,
+                )
+                softmax_mbars += (o_done_mbar,)
+                self._softmax(
+                    stage,
+                    s_tmem_base[0],
+                    q,
+                    warp,
+                    lane,
+                    num_tiles,
+                    first_tile,
+                    new_from,
+                    scale_log2,
+                    softmax_mbars,
+                )
+                # O is loaded: the MMA warp, which allocated TMEM, may free it.
+                tcgen05.fence_before_thread_sync()
+                cute.arch.mbarrier_arrive(o_read_mbar)
+                cute.arch.barrier(
+                    barrier_id=BAR_TMEM, number_of_threads=softmax_threads
+                )
+                # The staged rows to this CTA's workspace block [dim | lse, row]: every
+                # softmax thread stores consecutive 16 B chunks.
+                words = SLOT_F * self.q_rows
+                src = cute.make_tensor(
+                    cute.recast_ptr(ring.iterator, dtype=Float32),
+                    cute.make_layout(words),
+                )
+                dst = cute.make_tensor(
+                    cute.recast_ptr(workspace.iterator, dtype=Float32)
+                    + cute.assume(cta_idx * words, divby=4),
+                    cute.make_layout(words),
+                )
+                copy = cute.make_copy_atom(
+                    CopyUniversalOp(), Float32, num_bits_per_copy=128
+                )
+                for i in cutlass.range_constexpr(
+                    (words // 4 + softmax_threads - 1) // softmax_threads
+                ):
+                    idx = thread_idx + i * softmax_threads
+                    if idx < words // 4:
+                        tmp = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+                        cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
+                        cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
+        elif warp >= Int32(SOFTMAX_WARPS + 2 * DEQUANT_WARPS):
+            cute.arch.setmaxregister_decrease(REG_TMA_MMA)
+            if warp == Int32(TMA_K_WARP):
+                self._tma_loop(*tma_args, k_mbars, 0)
+            elif warp == Int32(TMA_V_WARP):
+                self._tma_loop(*tma_args, v_mbars, 1)
+            elif warp == Int32(MMA_WARP):
+                cute.arch.griddepcontrol_wait()
+                tcgen05.alloc(s_tmem_base.iterator)
+                cute.arch.relinquish_tmem_alloc_permit()
+                tcgen05.fence_before_thread_sync()
+                cute.arch.barrier_arrive(
+                    barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads
+                )
+                tbase = s_tmem_base[0]
+                cute.arch.mbarrier_wait(q_full_mbar, 0)
+                tcgen05.fence_after_thread_sync()
+                # S is double-buffered: QK of tile i + 1 runs ahead of PV of tile i.
+                qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
+                pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar)
+                pv_mbars += (o_done_mbar,)
+                self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
+                for i in range(num_tiles - 1):
+                    self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
+                    self._issue_pv(v_smem, tbase, i, *pv_mbars)
+                self._issue_pv(v_smem, tbase, num_tiles - 1, *pv_mbars)
+                cute.arch.mbarrier_wait(o_read_mbar, 0)
                 tcgen05.fence_after_thread_sync()
                 tcgen05.dealloc()
-            # The staged rows to this CTA's workspace block [dim | lse, row]: every
-            # softmax thread stores consecutive 16 B chunks.
-            words = SLOT_F * self.q_rows
-            src = cute.make_tensor(
-                cute.recast_ptr(ring.iterator, dtype=Float32), cute.make_layout(words)
-            )
-            dst = cute.make_tensor(
-                cute.recast_ptr(workspace.iterator, dtype=Float32)
-                + cute.assume(cta_idx * words, divby=4),
-                cute.make_layout(words),
-            )
-            copy = cute.make_copy_atom(
-                CopyUniversalOp(), Float32, num_bits_per_copy=128
-            )
-            for i in cutlass.range_constexpr(
-                (words // 4 + softmax_threads - 1) // softmax_threads
-            ):
-                idx = thread_idx + i * softmax_threads
-                if idx < words // 4:
-                    tmp = cute.make_rmem_tensor(cute.make_layout(4), Float32)
-                    cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
-                    cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
+        else:
+            cute.arch.setmaxregister_decrease(REG_DEQUANT)
+            if warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
+                dw = warp - Int32(SOFTMAX_WARPS + DEQUANT_WARPS)
+                self._dequant_loop(*dequant_args, v_smem, dw, v_mbars, 1)
+            else:
+                dw = warp - Int32(SOFTMAX_WARPS)
+                self._dequant_loop(*dequant_args, k_smem, dw, k_mbars, 0)
 
-        # The merge kernel waits for this grid to finish anyway; triggering
-        # before the main loop measured no faster.
+        # The merge kernel waits for this whole grid anyway, but triggering at the
+        # kernel start measured 0.4 us slower at 8K.
         cute.arch.griddepcontrol_launch_dependents()
 
     # --- Merge kernel: one CTA per (token, head) row ----------------------------------

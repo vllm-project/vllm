@@ -236,9 +236,8 @@ def _write_kv(kv, bt, kv_seq):
 
 
 def _run_global(q, kv, bt, kv_seq, seq_len, num_ctas=None, v_scale=0.25):
-    """Launch the kernel twice; check against FP32 and that the rerun (after
-    the workspace counters reset themselves) is bitwise equal. Returns the FP32
-    reference."""
+    """Launch the kernel twice; check against FP32 and that the rerun on the
+    reused workspace is bitwise equal. Returns the FP32 reference."""
     from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
     scale, k_scale = 128.0**-0.5, 0.5
@@ -297,7 +296,7 @@ def test_global_attention_edge_cases():
     ref = _run_global(q, kv, bt, kv_seq, 2048, v_scale=5e4)
     assert ref.abs().amin() > torch.finfo(torch.float16).max
 
-    # 129 tiles per CTA on 8 CTAs: many wraps of the ring and its phases.
+    # 1025 tiles on 8 CTAs (128 or 129 each): many wraps of the ring and its phases.
     q, kv, bt, kv_seq = _global_case(10, 131073, 0)
     _write_kv(kv, bt, kv_seq)
     _run_global(q, kv, bt, kv_seq, 131073, num_ctas=8)
