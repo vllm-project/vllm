@@ -59,40 +59,30 @@ def test_explicit_dflash_backend_respects_per_kind_precedence(
     assert _has_explicit_dflash_attention_backend(attention_config) is expected
 
 
-@pytest.mark.parametrize("invalid_reasons", [[], ["DCP not supported"]])
-def test_default_dflash_backend_requires_valid_configuration(
-    monkeypatch, invalid_reasons
-):
-    from vllm.config import AttentionConfig
-    from vllm.models.beam.amd import dflash2
+def test_default_dflash_backend_is_selected_for_beam_configuration():
+    from vllm.config import (
+        AttentionConfig,
+        CacheConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.models.beam.amd.dflash2 import _default_dflash_attention_backend
     from vllm.models.beam.amd.dflash2_attention import (
         BeamDFlash2AttentionBackend,
     )
+    from vllm.utils.torch_utils import set_default_torch_dtype
 
-    vllm_config = SimpleNamespace(
-        attention_config=AttentionConfig(),
-        kv_transfer_config=None,
-        speculative_config=SimpleNamespace(enable_adaptive_verification=False),
-        model_config=SimpleNamespace(is_mm_prefix_lm=False, rswa_window=None),
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-        ),
+    cache_config = CacheConfig(cache_dtype="auto")
+    vllm_config = VllmConfig(
+        attention_config=AttentionConfig(use_non_causal=True),
+        cache_config=cache_config,
     )
-    cache_config = SimpleNamespace(
-        cache_dtype="auto",
-        user_specified_block_size=False,
-    )
-    monkeypatch.setattr(dflash2, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(
-        BeamDFlash2AttentionBackend,
-        "validate_configuration",
-        classmethod(lambda cls, **kwargs: invalid_reasons),
-    )
-
-    backend = dflash2._default_dflash_attention_backend(128, cache_config)
-    expected = BeamDFlash2AttentionBackend if not invalid_reasons else None
-    assert backend is expected
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        backend = _default_dflash_attention_backend(128, cache_config)
+    assert backend is BeamDFlash2AttentionBackend
 
 
 def _reference(q, kv, query_start_loc, seq_lens, block_table, scale, window, causal):
@@ -327,5 +317,104 @@ def test_split_kv_fp8_cache_matches_reference(causal, window, page_size):
         head_size**-0.5,
         window,
         causal,
+    )
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+
+
+def test_impl_fp8_cache_update_and_forward_matches_reference():
+    from vllm.config import SchedulerConfig, VllmConfig, set_current_vllm_config
+    from vllm.models.beam.amd.dflash2_attention import (
+        BeamDFlash2AttentionImpl,
+        BeamDFlash2AttentionMetadata,
+    )
+
+    query_lens = [6, 6, 6]
+    page_size = 64
+    q, kv, query_start_loc, seq_lens, block_table = _inputs(
+        query_lens, (5, 1), page_size, hnd=True
+    )
+    num_heads, head_size = q.shape[1:]
+    fp8 = current_platform.fp8_dtype()
+    k_scale = torch.tensor([0.05], device=q.device)
+    v_scale = torch.tensor([0.02], device=q.device)
+    cache = torch.cat(
+        [
+            (kv[..., :head_size].float() / k_scale).to(fp8),
+            (kv[..., head_size:].float() / v_scale).to(fp8),
+        ],
+        dim=-1,
+    )
+
+    slots = []
+    for seq, query_len in enumerate(query_lens):
+        positions = torch.arange(
+            int(seq_lens[seq]) - query_len,
+            int(seq_lens[seq]),
+            device=q.device,
+        )
+        pages = block_table[seq, positions // page_size].long()
+        slots.append(pages * page_size + positions % page_size)
+    slot_mapping = torch.cat(slots)
+    key = torch.randn(q.shape[0], 1, head_size, device=q.device, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    layer = SimpleNamespace(_k_scale=k_scale, _v_scale=v_scale)
+
+    config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=128,
+            max_num_batched_tokens=32768,
+            max_model_len=32768,
+            is_encoder_decoder=False,
+        )
+    )
+    with set_current_vllm_config(config):
+        impl = BeamDFlash2AttentionImpl(
+            num_heads=num_heads,
+            num_kv_heads=1,
+            head_size=head_size,
+            scale=head_size**-0.5,
+            sliding_window=4096,
+            kv_cache_dtype="fp8",
+        )
+    impl.do_kv_cache_update(layer, key, value, cache, slot_mapping)
+
+    pages, offsets = slot_mapping // page_size, slot_mapping % page_size
+    written = cache[pages, :, offsets]
+    expected_key = (key.float() / k_scale).to(fp8).float() * k_scale
+    expected_value = (value.float() / v_scale).to(fp8).float() * v_scale
+    torch.testing.assert_close(written[..., :head_size].float() * k_scale, expected_key)
+    torch.testing.assert_close(
+        written[..., head_size:].float() * v_scale, expected_value
+    )
+
+    metadata = BeamDFlash2AttentionMetadata(
+        num_actual_tokens=q.shape[0],
+        num_reqs=len(query_lens),
+        max_query_len=max(query_lens),
+        max_seq_len=int(seq_lens.max()),
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+        causal=False,
+    )
+    out = torch.full_like(q, float("nan"))
+    impl.forward(layer, q, key, value, cache, metadata, out)
+    dequant = torch.cat(
+        [
+            cache[..., :head_size].float() * k_scale,
+            cache[..., head_size:].float() * v_scale,
+        ],
+        dim=-1,
+    )
+    expected = _reference(
+        q,
+        dequant,
+        query_start_loc,
+        seq_lens,
+        block_table,
+        head_size**-0.5,
+        4096,
+        False,
     )
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)

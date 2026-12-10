@@ -17,7 +17,7 @@ from typing import ClassVar
 
 import torch
 
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import num_compute_units
@@ -35,7 +35,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 from .dflash2_attention_ops import dflash2_split_kv_attention, split_kv_workspace
 
@@ -88,15 +88,6 @@ class BeamDFlash2AttentionMetadataBuilder(
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     # Metadata only references the speculator's persistent tensors.
     supports_draft_decode_metadata_update = True
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(
         self,
