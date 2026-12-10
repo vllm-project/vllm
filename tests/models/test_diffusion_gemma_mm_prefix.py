@@ -9,9 +9,8 @@ import pytest
 import torch
 from torch import nn
 
-import vllm.forward_context as forward_context_mod
+import vllm.model_executor.models.diffusion_gemma as diffusion_gemma_mod
 from vllm.config.compilation import CUDAGraphMode
-from vllm.forward_context import ForwardContext
 from vllm.model_executor.models.diffusion_gemma import (
     DiffusionGemmaForConditionalGeneration,
     DiffusionGemmaModelState,
@@ -101,45 +100,49 @@ def test_prepare_attn_passes_image_ranges():
     assert common.causal.tolist() == [1, 0]
 
 
-def test_forward_clears_image_ranges_on_full_attention_layers(monkeypatch):
-    model = nn.Module.__new__(DiffusionGemmaForConditionalGeneration)
-    nn.Module.__init__(model)
-    model._full_attn_layer_idxs = frozenset({1, 3})
+@pytest.mark.parametrize(
+    ("use_bidirectional_attention", "expected_full_attn_mm_prefix"),
+    [("vision", False), ("all", True), (None, True)],
+)
+def test_init_sets_full_attention_mm_prefix(
+    monkeypatch, use_bidirectional_attention, expected_full_attn_mm_prefix
+):
+    recorded = {}
 
-    metadata = {
-        LAYER.format(i): SimpleNamespace(
-            mm_prefix_range={0: [(4, 283)]},
-            mm_prefix_range_tensor=torch.tensor([[[4, 283]]]),
-            mm_prefix_query_range_tensor=torch.tensor([[4, 283]]),
-        )
-        for i in range(4)
-    }
-    seen = {}
+    class DummyModel(nn.Module):
+        def __init__(self, *, vllm_config, prefix="", full_attention_mm_prefix=False):
+            super().__init__()
+            recorded["full_attention_mm_prefix"] = full_attention_mm_prefix
+            self.embed_tokens = nn.Embedding(16, 8)
 
-    class Backbone(nn.Module):
-        def forward(self, **kwargs):
-            for i in range(4):
-                md = metadata[LAYER.format(i)]
-                seen[i] = (
-                    md.mm_prefix_range,
-                    md.mm_prefix_range_tensor,
-                    md.mm_prefix_query_range_tensor,
-                )
-            return torch.zeros(2, 4)
+    class DummyHead(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
 
-    model.model = Backbone()
-    monkeypatch.setattr(
-        forward_context_mod,
-        "_forward_context",
-        ForwardContext(no_compile_layers={}, attn_metadata=metadata, slot_mapping={}),
+        def tie_weights(self, embed):
+            return self
+
+    monkeypatch.setattr(diffusion_gemma_mod, "Gemma4Model", DummyModel)
+    monkeypatch.setattr(diffusion_gemma_mod, "ParallelLMHead", DummyHead)
+    monkeypatch.setattr(diffusion_gemma_mod, "LogitsProcessor", DummyHead)
+    monkeypatch.setattr(diffusion_gemma_mod, "DiffusionGemmaSelfConditioning", DummyHead)
+
+    text_config = SimpleNamespace(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=16,
+        tie_word_embeddings=False,
+        use_bidirectional_attention=use_bidirectional_attention,
+    )
+    hf_config = SimpleNamespace(text_config=text_config, vision_config=None)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config, is_mm_prefix_lm=True),
+        cache_config=None,
+        quant_config=None,
     )
 
-    model.forward(input_ids=torch.zeros(2, dtype=torch.long), positions=torch.arange(2))
-
-    for i in (0, 2):
-        assert all(x is not None for x in seen[i])
-    for i in (1, 3):
-        assert seen[i] == (None, None, None)
+    DiffusionGemmaForConditionalGeneration(vllm_config=vllm_config)
+    assert recorded["full_attention_mm_prefix"] is expected_full_attn_mm_prefix
 
 
 @pytest.mark.parametrize("has_image", [True, False])
@@ -202,6 +205,7 @@ def test_fa4_keeps_image_mask_with_per_request_causal(monkeypatch, has_image):
         _v_scale=one,
         _v_scale_float=1.0,
         mm_prefix_clamp_sliding_window=True,
+        use_mm_prefix=True,
     )
     q = torch.zeros(6, 8, 256)
     kv = torch.zeros(6, 4, 256)

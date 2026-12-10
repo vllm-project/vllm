@@ -1476,6 +1476,7 @@ class FlashAttentionImpl(AttentionImpl):
             mm_aux = None
             if (
                 mm_prefix_query_ranges is not None
+                and layer.use_mm_prefix
                 and (causal is True or is_dynamic_causal)
                 and self.vllm_flash_attn_version == 4
             ):
@@ -1534,10 +1535,13 @@ class FlashAttentionImpl(AttentionImpl):
 
             dynamic_causal = None
             if isinstance(causal, torch.Tensor):
-                if self.vllm_flash_attn_version != 4:
+                fa_version = self.vllm_flash_attn_version
+                if fa_version != 4 and not (
+                    current_platform.is_xpu() and fa_version == 2
+                ):
                     raise NotImplementedError(
-                        "Per-sequence causal requires FA4. Current version: "
-                        f"FA{self.vllm_flash_attn_version}"
+                        "Per-sequence causal requires FA4 or XPU FA2. "
+                        f"Current version: FA{fa_version}"
                     )
                 dynamic_causal = causal
                 has_window = (
@@ -1654,6 +1658,7 @@ class FlashAttentionImpl(AttentionImpl):
                 k_descale=k_descale,
                 v_descale=v_descale,
                 num_splits=attn_metadata.max_num_splits,
+                s_aux=self.sinks,
             )
             return output
 
@@ -1754,6 +1759,8 @@ class FlashAttentionImpl(AttentionImpl):
         )
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
 
+        # Include sinks only in the new-token partition so the merged
+        # softmax denominator counts each sink once.
         query_attn_out, query_lse = flash_attn_varlen_func(
             q=query,
             k=key,
@@ -1774,6 +1781,7 @@ class FlashAttentionImpl(AttentionImpl):
             k_descale=k_descale,
             v_descale=v_descale,
             num_splits=attn_metadata.max_num_splits,
+            s_aux=self.sinks,
         )
         assert context_attn_out_cor.shape == query_attn_out.shape
         assert context_lse_cor.shape == query_lse.shape
