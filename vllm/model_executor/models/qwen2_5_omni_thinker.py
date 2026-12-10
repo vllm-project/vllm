@@ -22,7 +22,7 @@
 # limitations under the License.
 """Inference-only Qwen2.5-Omni model (thinker part)."""
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal
 
@@ -491,6 +491,14 @@ class Qwen2_5OmniThinkerProcessingInfo(
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None, "image": None, "video": None}
+
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        extra = super().get_extra_profiled_modalities(modalities)
+        if self._get_videos_kwargs().get("use_audio_in_video"):
+            return [modality for modality in extra if modality != "video"]
+        return extra
 
     def _get_videos_kwargs(self) -> dict[str, Any]:
         processor = self.get_hf_processor()
