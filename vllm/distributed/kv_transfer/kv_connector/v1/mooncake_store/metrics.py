@@ -157,12 +157,10 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
         self._gauge_connected = self._gauge_cls(
             name="vllm:mooncake_store_connected",
             documentation="1 while every worker's Mooncake store client is "
-            "connected, 0 after a failed reconnect at checkpoint restore.",
+            "connected, 0 after a failed connect at startup or checkpoint "
+            "restore. No sample before the workers report their first connect.",
             labelnames=labelnames,
         )
-        # A worker connects at startup or fails to start.
-        for label_values in per_engine_labelvalues.values():
-            self._gauge_connected.labels(*label_values).set(1)
 
     def _get_metrics(
         self,
@@ -186,9 +184,9 @@ class MooncakeStorePromMetrics(KVConnectorPromMetrics):
         if not transfer_stats_data:
             return
         if connects := transfer_stats_data.get("connect"):
-            connected = all(record["status"] == "ok" for record in connects)
+            # One batch can carry several attempts; the ranks agree on each one.
             self._gauge_connected.labels(*self.per_engine_labelvalues[engine_idx]).set(
-                int(connected)
+                int(connects[-1]["status"] == "ok")
             )
         for operation, records in transfer_stats_data.items():
             assert isinstance(records, list)

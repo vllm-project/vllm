@@ -6505,7 +6505,7 @@ def test_connected_gauge_follows_each_restore(monkeypatch):
             "vllm:mooncake_store_connected", {"engine": "0"}
         )
 
-    assert connected() == 1
+    assert connected() is None
     for reachable in (False, True):
         store_worker.store.reachable = reachable
         store_worker.checkpoint_restore()
@@ -6515,6 +6515,18 @@ def test_connected_gauge_follows_each_restore(monkeypatch):
         assert connected() == int(reachable)
         store_worker.unregister_kv_caches()
         store_worker.checkpoint_prepare()
+
+    # Two attempts drained in one batch: the gauge follows the later one.
+    for reachable in (False, True):
+        store_worker.store.reachable = reachable
+        store_worker.checkpoint_restore()
+        store_worker.unregister_kv_caches()
+        store_worker.checkpoint_prepare()
+    stats = store_worker.get_kv_connector_stats()
+    assert stats is not None
+    assert [r["status"] for r in stats.data["connect"]] == ["error", "ok"]
+    prom.observe(stats.data)
+    assert connected() == 1
 
 
 # ---------------------------------------------------------------------------

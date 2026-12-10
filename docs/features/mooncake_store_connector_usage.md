@@ -393,7 +393,7 @@ TCP connection to a `host:port` master and give up after 2 seconds.
 
 If any rank cannot reach the store at start-up or restore, every rank serves
 without it: lookups find nothing, saves skip the store, and
-`vllm:mooncake_store_connected` drops to 0. The engine connects again only at
+`vllm:mooncake_store_connected` reads 0. The engine connects again only at
 its next restore, so a serving process needs a restart to use the store again.
 
 Checkpoints are refused with `reuse_pd_transfer_engine`, hisparse, or
