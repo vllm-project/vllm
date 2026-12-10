@@ -138,6 +138,9 @@ class WorkerBase:
         off (e.g. TRITON_MLA under batch invariance)."""
         return bool(self.vllm_config.cache_config.enable_prefix_caching)
 
+    def disable_prefix_caching(self) -> None:
+        self.vllm_config.cache_config.enable_prefix_caching = False
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Prepare model for execution through compilation/warmup.
 
