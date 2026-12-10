@@ -14,10 +14,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from vllm.logger import init_logger
-from vllm.snapshot.device_map import (
-    apply_device_map_environment,
-    parse_device_map,
-)
+from vllm.snapshot.device_map import apply_device_map_environment
 from vllm.snapshot.engine import SnapshotSession
 from vllm.snapshot.manifest import ReleaseMarker, _validation_path, _write_json_atomic
 from vllm.snapshot.process import detach_snapshot_streams
@@ -168,7 +165,7 @@ async def run_vllm_snapshot_child(control: ControlArgs, args: Any) -> None:
             error_file.unlink(missing_ok=True)
             if listener.device_map is not None:
                 phase = "recovery: device map"
-                apply_device_map_environment(parse_device_map(listener.device_map))
+                apply_device_map_environment(listener.device_map)
                 await asyncio.wait_for(
                     engine.collective_rpc(
                         "apply_snapshot_device_map",

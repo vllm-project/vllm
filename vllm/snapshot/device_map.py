@@ -1,36 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Restore a snapshot onto a different GPU of the same model.
-
-CRIU captures CUDA state together with the UUID of the GPU it came from. Since
-CRIU 4.3 the CUDA plugin accepts `cuda_plugin.device-map` during restore, so
-the controller passes the mapping to CRIU instead of wrapping the plugin. The
-restored process tree also keeps naming the captured GPU in its own
-environment, and every process has to rewrite that view for itself.
-
-The CUDA checkpoint helper expects the map to cover every GPU visible to it.
-A container that exposes one GPU needs one pair; a host or container that
-exposes several needs the full map. One pair maps the captured GPU to the
-target, and any remaining pairs cover the other visible GPUs. `--device-map
-auto` builds that bijection from the manifest's `gpu_inventory` and the restore
-host's visible GPUs.
-"""
+"""CUDA device-map parsing, automatic bijection resolution, and env rewriting."""
 
 import os
-import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-CRIU_PLUGIN_OPTION = "cuda_plugin.device-map"
-AUTO_DEVICE_MAP = "auto"
+import regex as re
 
-# A full GPU UUID, so a MIG instance is rejected rather than substituted into a
-# half-true environment.
+CRIU_PLUGIN_OPTION = "cuda_plugin.device-map"
+
+# Match only full GPU UUIDs so MIG instances are rejected rather than rewritten.
 _GPU_UUID = re.compile(
     r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 _DEVICE_ENVIRONMENT = ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES")
 
@@ -47,16 +32,17 @@ def _canonical_gpu_uuid(value: str) -> str | None:
     return f"GPU-{stripped[4:].lower()}"
 
 
+def normalize_gpu_uuid(value: str) -> str:
+    """Canonicalize a GPU UUID to lowercase hex, leaving non-UUIDs stripped."""
+    return _canonical_gpu_uuid(value) or value.strip()
+
+
 def _rewrite_device_list(
     value: str,
     mapping: dict[str, str] | None = None,
     *,
     canonicalize_unmapped: bool = False,
 ) -> str:
-    # Environment values such as CUDA_VISIBLE_DEVICES are comma-separated
-    # device lists. Replace whole UUID entries, keep their surrounding
-    # whitespace, and leave anything else (an index, "all", an unmatched
-    # non-UUID entry) untouched.
     entries = []
     for entry in value.split(","):
         stripped = entry.strip()
@@ -71,10 +57,8 @@ def _rewrite_device_list(
             replacement = None
         if replacement is None or replacement == stripped:
             entries.append(entry)
-            continue
-        leading = entry[: len(entry) - len(entry.lstrip())]
-        trailing = entry[len(entry.rstrip()) :]
-        entries.append(f"{leading}{replacement}{trailing}")
+        else:
+            entries.append(entry.replace(stripped, replacement, 1))
     return ",".join(entries)
 
 
@@ -85,39 +69,34 @@ def normalize_device_environment_value(value: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DeviceMap:
-    """The captured GPU and the GPU map used to restore onto it.
-
-    `source_uuid` and `target_uuid` identify the captured GPU's mapping.
-    Additional pairs cover the other GPUs the CUDA checkpoint helper can see;
-    all pairs are passed to CRIU unchanged and followed for environment
-    rewrites.
-    """
+    """Validated GPU UUID bijection passed to CRIU and applied to environments."""
 
     pairs: tuple[tuple[str, str], ...]
-    source_uuid: str
-    target_uuid: str
 
     @property
     def option(self) -> str:
         return ",".join(f"{source}={target}" for source, target in self.pairs)
 
-    def as_captured(self, value: str) -> str | None:
-        """Rewrite this host's device names as the captured names.
+    def target_for(self, gpu_uuid: str) -> str | None:
+        """Return the mapped target UUID for `gpu_uuid`, or `None` if absent."""
+        return dict(self.pairs).get(normalize_gpu_uuid(gpu_uuid))
 
-        Returns `None` if `value` still names a source GPU that was mapped away
-        and has no incoming pair, because no captured environment maps to it.
+    def as_captured(self, value: str) -> str | None:
+        """Rewrite restore-host device names back to captured names.
+
+        Returns `None` if `value` names a source GPU that was mapped away with
+        no incoming pair.
         """
         reverse = {target: source for source, target in self.pairs}
         unmapped_sources = {source for source, _ in self.pairs} - set(reverse)
         if any(
-            (_canonical_gpu_uuid(entry.strip()) or entry.strip()) in unmapped_sources
-            for entry in value.split(",")
+            normalize_gpu_uuid(entry) in unmapped_sources for entry in value.split(",")
         ):
             return None
         return _rewrite_device_list(value, reverse, canonicalize_unmapped=True)
 
     def as_restored(self, value: str) -> str:
-        """Rewrite the captured device names as this host's names."""
+        """Rewrite captured device names to restore-host names."""
         return _rewrite_device_list(value, dict(self.pairs))
 
 
@@ -137,11 +116,7 @@ def _parse_pair(entry: str) -> tuple[str, str]:
 
 
 def parse_device_map(spec: str) -> DeviceMap:
-    """Parse one or more `OLD_UUID=NEW_UUID` pairs.
-
-    One pair maps the captured GPU to the target; additional pairs cover the
-    other GPUs visible to the CUDA checkpoint helper.
-    """
+    """Parse one or more `OLD_UUID=NEW_UUID` pairs."""
     entries = spec.split(",")
     if any(not entry.strip() for entry in entries):
         raise SnapshotDeviceMapError("--device-map must be OLD_UUID=NEW_UUID")
@@ -152,15 +127,7 @@ def parse_device_map(spec: str) -> DeviceMap:
     targets = [target for _, target in pairs]
     if len(set(sources)) != len(sources) or len(set(targets)) != len(targets):
         raise SnapshotDeviceMapError("--device-map must name each GPU once")
-    source_uuid, target_uuid = next(
-        (source, target) for source, target in pairs if source != target
-    )
-    return DeviceMap(tuple(pairs), source_uuid=source_uuid, target_uuid=target_uuid)
-
-
-def is_auto_device_map(spec: str | None) -> bool:
-    """Return whether the caller requested automatic GPU mapping."""
-    return spec is not None and spec.strip().lower() == AUTO_DEVICE_MAP
+    return DeviceMap(tuple(pairs))
 
 
 def _normalize_gpu_list(gpus: Sequence[str], *, label: str) -> tuple[str, ...]:
@@ -211,11 +178,7 @@ def build_auto_device_map(
     *,
     cuda_visible_devices: str | None = None,
 ) -> DeviceMap | None:
-    """Build a full GPU bijection for `--device-map auto`.
-
-    Returns `None` when the captured GPU stays on the same physical GPU and the
-    visible GPU set is unchanged, so restore can proceed without remapping.
-    """
+    """Build a full GPU bijection for `--device-map auto`, or `None` if unchanged."""
     captured = _canonical_gpu_uuid(captured_uuid)
     if captured is None:
         raise SnapshotDeviceMapError(
@@ -256,72 +219,58 @@ def build_auto_device_map(
                 "among the visible GPUs on this host"
             )
         target = target_hint
-    elif len(targets) == 1:
-        target = targets[0]
     else:
         target = targets[sources.index(captured)]
 
-    mapping: dict[str, str] = {captured: target}
-    remaining_sources = [gpu for gpu in sources if gpu != captured]
-    remaining_targets = [gpu for gpu in targets if gpu != target]
-    remaining_target_set = set(remaining_targets)
-    unmatched_sources: list[str] = []
-    for gpu in remaining_sources:
-        if gpu in remaining_target_set:
-            mapping[gpu] = gpu
-            remaining_target_set.remove(gpu)
-        else:
-            unmatched_sources.append(gpu)
-    unmatched_targets = [
-        gpu for gpu in remaining_targets if gpu in remaining_target_set
-    ]
-    for source, destination in zip(unmatched_sources, unmatched_targets, strict=True):
-        mapping[source] = destination
+    mapping = {captured: target}
+    rem_src = [gpu for gpu in sources if gpu != captured]
+    rem_dst = [gpu for gpu in targets if gpu != target]
+    shared = set(rem_src) & set(rem_dst)
+    mapping.update((gpu, gpu) for gpu in shared)
+    mapping.update(
+        zip(
+            (gpu for gpu in rem_src if gpu not in shared),
+            (gpu for gpu in rem_dst if gpu not in shared),
+            strict=True,
+        )
+    )
 
     pairs = tuple((source, mapping[source]) for source in sources)
     if all(source == destination for source, destination in pairs):
         return None
-    return DeviceMap(pairs=pairs, source_uuid=captured, target_uuid=target)
+    return DeviceMap(pairs=pairs)
 
 
 def resolve_device_map(spec: str | None, captured_uuid: str) -> DeviceMap | None:
-    """Parse the caller's mapping and check it against the captured GPU."""
+    """Parse an explicit mapping and check it covers `captured_uuid`."""
     if spec is None:
         return None
     device_map = parse_device_map(spec)
-    captured = _canonical_gpu_uuid(captured_uuid) or captured_uuid.strip()
-    target = dict(device_map.pairs).get(captured)
-    if target is None:
+    if device_map.target_for(captured_uuid) is None:
         raise SnapshotDeviceMapError(
-            f"--device-map does not map the GPU the snapshot was captured on: "
-            f"{captured}"
+            "--device-map does not map the GPU the snapshot was captured on: "
+            f"{normalize_gpu_uuid(captured_uuid)}"
         )
-    if target == captured:
-        raise SnapshotDeviceMapError("--device-map must name two different GPUs")
-    return DeviceMap(device_map.pairs, source_uuid=captured, target_uuid=target)
+    return device_map
 
 
-def apply_device_map_environment(device_map: DeviceMap) -> int:
-    """Point this process's device visibility at the restored GPU.
-
-    Assigning through `os.environ` goes through `putenv`, so both the
-    interpreter's view and the C environment name the target. The initial
-    environment block is left alone: it is the execve image, not the live
-    environment. If `vllm.envs` has already enabled its process cache, refresh
-    it so cached lookups such as `envs.CUDA_VISIBLE_DEVICES` see the target.
-    """
-    rewritten = 0
+def apply_device_map_environment(device_map: DeviceMap | str) -> None:
+    """Rewrite GPU UUIDs in this process's device env and refresh `vllm.envs`."""
+    resolved = (
+        parse_device_map(device_map) if isinstance(device_map, str) else device_map
+    )
+    rewritten = False
     for name in _DEVICE_ENVIRONMENT:
         value = os.environ.get(name)
         if value is None:
             continue
-        restored = device_map.as_restored(value)
+        restored = resolved.as_restored(value)
         if restored != value:
             os.environ[name] = restored
-            rewritten += 1
-    if rewritten:
-        envs_module = sys.modules.get("vllm.envs")
-        if envs_module is not None and envs_module._is_envs_cache_enabled():
+            rewritten = True
+    if rewritten and "vllm.envs" in sys.modules:
+        import vllm.envs as envs_module
+
+        if envs_module._is_envs_cache_enabled():
             envs_module.disable_envs_cache()
             envs_module.enable_envs_cache()
-    return rewritten

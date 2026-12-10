@@ -173,15 +173,9 @@ class SnapshotSubcommand(CLISubcommand):
             "--device-map",
             metavar="auto|OLD_UUID=NEW_UUID[,OLD=NEW,...]",
             default=None,
-            help="Restore onto a different GPU of the same model. Pass "
-            "`auto` to build the mapping from the manifest's captured GPU "
-            "inventory and the GPUs visible on this host (using "
-            "CUDA_VISIBLE_DEVICES when it names one target GPU UUID, or "
-            "pairing GPUs in PCI bus order), or pass explicit "
-            "OLD_UUID=NEW_UUID pairs covering every GPU visible to the CUDA "
-            "checkpoint helper. Requires CRIU 4.3 or newer when remapping. "
-            "`vllm snapshot inspect` prints the captured UUID; "
-            "`nvidia-smi -L` lists the local ones.",
+            help="Restore onto another GPU of the same model (requires CRIU "
+            "4.3+): pass 'auto' or comma-separated OLD_UUID=NEW_UUID pairs "
+            "covering all visible GPUs.",
         )
         restore_parser.set_defaults(snapshot_dispatch=run_restore)
 

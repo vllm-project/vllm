@@ -11,7 +11,6 @@ from pathlib import Path
 from vllm.snapshot.device_map import (
     SnapshotDeviceMapError,
     build_auto_device_map,
-    is_auto_device_map,
     resolve_device_map,
 )
 from vllm.snapshot.manifest import (
@@ -142,7 +141,7 @@ def restore_snapshot(
         )
     device_map_spec = getattr(args, "device_map", None)
     try:
-        if is_auto_device_map(device_map_spec):
+        if device_map_spec is not None and device_map_spec.strip().lower() == "auto":
             device_map = build_auto_device_map(
                 manifest.gpu_uuid,
                 manifest.gpu_inventory,
@@ -156,10 +155,10 @@ def restore_snapshot(
     if device_map is None:
         identity = toolset.current_identity(manifest.gpu_uuid)
     else:
+        target_uuid = device_map.target_for(manifest.gpu_uuid)
+        assert target_uuid is not None
         toolset.require_device_map_support()
-        identity = toolset.current_identity(
-            device_map.target_uuid, device_map=device_map
-        )
+        identity = toolset.current_identity(target_uuid, device_map=device_map)
     validate_identity(manifest, identity, device_map=device_map)
 
     # The manifest is the only source for the work directory: the barrier

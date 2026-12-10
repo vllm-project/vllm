@@ -23,6 +23,7 @@ from pydantic import (
 from vllm.snapshot.device_map import (
     DeviceMap,
     SnapshotDeviceMapError,
+    normalize_gpu_uuid,
     parse_device_map,
 )
 
@@ -145,11 +146,12 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
 
     @model_validator(mode="after")
     def _validate_gpu_inventory(self) -> Self:
-        if any(not gpu.strip() for gpu in self.gpu_inventory):
+        normalized = [normalize_gpu_uuid(gpu) for gpu in self.gpu_inventory]
+        if any(not gpu for gpu in normalized):
             raise ValueError("gpu_inventory contains an empty GPU UUID")
-        if len(set(self.gpu_inventory)) != len(self.gpu_inventory):
+        if len(set(normalized)) != len(normalized):
             raise ValueError("gpu_inventory contains duplicate GPU UUIDs")
-        if self.gpu_inventory and self.gpu_uuid not in self.gpu_inventory:
+        if normalized and normalize_gpu_uuid(self.gpu_uuid) not in normalized:
             raise ValueError("gpu_inventory must include gpu_uuid")
         return self
 
@@ -208,9 +210,10 @@ def validate_identity(
     differing: list[str] = []
     for name in SnapshotRuntimeIdentity.model_fields:
         if name == "gpu_uuid" and device_map is not None:
+            expected_target = device_map.target_for(expected_values[name])
             if (
-                expected_values[name] != device_map.source_uuid
-                or actual_values[name] != device_map.target_uuid
+                expected_target is None
+                or normalize_gpu_uuid(actual_values[name]) != expected_target
             ):
                 differing.append(name)
         elif expected_values[name] != actual_values[name]:

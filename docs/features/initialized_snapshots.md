@@ -166,9 +166,9 @@ prints that identity and canary without executing the saved process.
 
 ## Restoring onto another GPU
 
-`--device-map auto` or `--device-map OLD_UUID=NEW_UUID` restores onto another
-GPU of the same model. `vllm snapshot inspect` prints the captured `gpu_uuid`
-and `gpu_inventory`; `nvidia-smi -L` lists the UUIDs on the restore host:
+Pass `--device-map auto` or explicit `OLD_UUID=NEW_UUID` pairs to restore onto
+another GPU of the same model. `vllm snapshot inspect` prints the captured
+`gpu_uuid` and `gpu_inventory`; `nvidia-smi -L` lists local UUIDs:
 
 ```bash
 vllm snapshot restore /snapshots/qwen3-0.6b \
@@ -176,75 +176,29 @@ vllm snapshot restore /snapshots/qwen3-0.6b \
   --host 0.0.0.0 --port 8000
 ```
 
-Snapshot creation records the visible GPUs in PCI bus order in `gpu_inventory`.
-With `--device-map auto`, restore queries the GPUs visible on the restore host
-in PCI bus order and builds a full bijection covering all of them:
+- `--device-map auto` builds a full bijection from `gpu_inventory` and the
+  restore host's visible GPUs in PCI bus order. When `CUDA_VISIBLE_DEVICES`
+  names a single GPU UUID, the captured GPU maps to it; otherwise GPUs pair by
+  PCI bus slot. If the captured GPU and visible GPU set are unchanged, `auto`
+  skips remapping and does not require CRIU 4.3.
+- Explicit `--device-map OLD_UUID=NEW_UUID[,...]` must cover every GPU visible
+  to the CUDA checkpoint helper (one pair in a single-GPU container, or a full
+  bijection on a multi-GPU host):
 
-- In a single-GPU container, `auto` maps the captured GPU onto the container's
-  single visible GPU (even for older manifests that omit `gpu_inventory`).
-- On a multi-GPU host, if `CUDA_VISIBLE_DEVICES` names a single GPU UUID,
-  `auto` maps the captured GPU onto that target and pairs the remaining GPUs
-  (keeping unchanged UUIDs mapped to themselves and pairing any remaining ones
-  in PCI bus order). Otherwise it pairs captured and local GPUs by PCI bus slot.
-- If `auto` resolves to the captured GPU with the same visible GPU set, restore
-  proceeds without remapping and does not require CRIU 4.3.
-- `auto` fails before CRIU runs if the visible GPU count differs from capture,
-  if `CUDA_VISIBLE_DEVICES` names multiple UUIDs or an unknown UUID, or if a
-  multi-GPU restore uses an older manifest without `gpu_inventory`.
+  ```bash
+  vllm snapshot restore /snapshots/qwen3-0.6b \
+    --device-map "GPU-<captured>=GPU-<target>,GPU-<target>=GPU-<captured>" \
+    --host 0.0.0.0 --port 8000
+  ```
 
-To specify the mapping explicitly, pass `OLD_UUID=NEW_UUID` pairs directly:
-
-```bash
-vllm snapshot restore /snapshots/qwen3-0.6b \
-  --device-map GPU-<captured>=GPU-<target> \
-  --host 0.0.0.0 --port 8000
-```
-
-An explicit map must cover the UUID recorded in the manifest, and its target
-must be a different GPU of the same model with the same driver. CRIU 4.3 or
-newer passes the mapping to the CUDA plugin as `cuda_plugin.device-map`, and
-the plugin rewrites the captured CUDA state during restore. The restored server
-and its workers then apply the same map to the GPU UUIDs in
-`CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES` (and refresh the process
-`vllm.envs` cache), so a process started after restore sees the target GPU under
-the name it expects.
-
-Snapshot identity checks `CUDA_VISIBLE_DEVICES`: set it on the restore host the
-way it was set for create, with the target UUID in place of the captured one;
-if it was unset for create, leave it unset. `NVIDIA_VISIBLE_DEVICES` is not
-part of the environment identity check, though setting it to the target GPU is
-still recommended in containers and its UUID entries are rewritten after
-restore as well. Only GPU UUID entries are rewritten. An index entry such as
-`0`, or an unset `CUDA_VISIBLE_DEVICES`, is left alone: in a container that
-exposes one GPU it still selects that GPU, but on a host with several GPUs a
-child process the restored tree starts later can still create a new CUDA
-context on physical GPU 0 or the captured index. On a multi-GPU host, use UUID
-entries when later processes may create a new CUDA context.
-
-One pair maps the captured GPU to the target, and additional pairs cover the
-other GPUs visible to the CUDA checkpoint helper (in any order). A one-pair map
-is complete only when the CUDA checkpoint helper sees one GPU, as in a
-container started with one device. On a host or container where the helper sees
-several GPUs, pass `--device-map auto` or the full mapping, for example:
-
-```bash
-vllm snapshot restore /snapshots/qwen3-0.6b \
-  --device-map \
-  "GPU-<captured>=GPU-<target>,GPU-<target>=GPU-<captured>,GPU-<other>=GPU-<other>" \
-  --host 0.0.0.0 --port 8000
-```
-
-The map must cover every GPU visible to the CUDA checkpoint helper; a partial
-map fails with `invalid argument`. `CUDA_VISIBLE_DEVICES` only filters the CUDA
-API, not `nvidia-smi`/NVML, so a container entrypoint that passes one GPU is the
-simplest one-pair layout.
-
-The rest of the identity still has to match: host identity (`/etc/machine-id`),
-kernel, driver, installed vLLM and PyTorch versions, model revision, engine
-arguments, CRIU binaries, and the other selected environment variables.
-`--portable` makes the artifact carry its file paths and generated caches, but
-it does not relax those fields: another host also has to present the same
-machine-id, kernel, and driver.
+- Remapping requires CRIU 4.3+ (current official images ship CRIU 4.2.1). After
+  restore, the server and workers update GPU UUID entries in
+  `CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES`.
+- Set `CUDA_VISIBLE_DEVICES` on the restore host the same way as create (with
+  the target UUID in place of the captured one, or unset if create left it
+  unset). On multi-GPU hosts, prefer UUID entries if later child processes may
+  open new CUDA contexts. All other identity checks (machine-id, kernel,
+  driver, GPU model, versions, environment) remain enforced.
 
 ## Restore behavior
 

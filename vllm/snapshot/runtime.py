@@ -49,6 +49,7 @@ from vllm.snapshot.device_map import (
     CRIU_PLUGIN_OPTION,
     DeviceMap,
     normalize_device_environment_value,
+    normalize_gpu_uuid,
 )
 from vllm.snapshot.manifest import (
     ReadyMarker,
@@ -869,7 +870,7 @@ class LocalSnapshotTools:
             ]
         ).stdout.strip()
         name, uuid, driver = (item.strip() for item in output.split(",", 2))
-        return name, uuid, driver
+        return name, normalize_gpu_uuid(uuid), driver
 
     def visible_gpu_uuids(self) -> tuple[str, ...]:
         """Return visible GPU UUIDs sorted by PCI bus ID."""
@@ -892,9 +893,7 @@ class LocalSnapshotTools:
                 raise RuntimeError(
                     f"unexpected nvidia-smi GPU inventory line: {stripped}"
                 )
-            entries.append(
-                (bus_id.lower(), normalize_device_environment_value(raw_uuid))
-            )
+            entries.append((bus_id.lower(), normalize_gpu_uuid(raw_uuid)))
         entries.sort(key=lambda item: item[0])
         return tuple(uuid for _bus_id, uuid in entries)
 
