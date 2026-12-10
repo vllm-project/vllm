@@ -60,8 +60,8 @@ Execute the following commands to build and install vLLM from source.
     See `docker/Dockerfile.s390x` for exact versions and build commands used in each multi-stage build.
 
 !!! note "LLVM 22 required for llvmlite"
-    `llvmlite v0.50` requires LLVM 22, but UBI 9.6 repos ship LLVM 21 which is
-    not compatible. You must build LLVM 22 from source before building `llvmlite`:
+    `llvmlite v0.50` requires LLVM 22, and the LLVM version in the UBI 9 repos
+    changes with RHEL updates. Build LLVM 22 from source before building `llvmlite`:
 
     ```bash
     curl -LO https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/llvm-project-22.1.8.src.tar.xz
@@ -84,8 +84,7 @@ Execute the following commands to build and install vLLM from source.
     Then build `llvmlite` pointing to LLVM 22:
 
     ```bash
-    CMAKE_PREFIX_PATH=/opt/llvm22 LLVM_CONFIG=/opt/llvm22/bin/llvm-config \
-        python setup.py bdist_wheel
+    CMAKE_PREFIX_PATH=/opt/llvm22 python setup.py bdist_wheel
     ```
 
 ```bash

@@ -114,7 +114,7 @@ microdnf install -y \
     git jq gcc-toolset-14 gcc-toolset-14-libatomic-devel \
     automake libtool clang-devel \
     harfbuzz-devel kmod lcms2-devel libimagequant-devel libjpeg-turbo-devel \
-    llvm15-devel libraqm-devel libtiff-devel libwebp-devel libxcb-devel \
+    libraqm-devel libtiff-devel libwebp-devel libxcb-devel \
     ninja-build openjpeg2-devel pkgconfig \
     tcl-devel tk-devel xsimd-devel zeromq-devel zlib-devel patchelf file \
     openblas openblas-devel protobuf numactl numactl-devel openmpi openmpi-devel
@@ -159,8 +159,6 @@ source /root/.cargo/env
 
 source /opt/rh/gcc-toolset-14/enable
 
-export PATH=/usr/lib64/llvm15/bin:$PATH
-export LLVM_CONFIG=/usr/lib64/llvm15/bin/llvm-config
 export CMAKE_ARGS="-DPython3_EXECUTABLE=python"
 
 export MAX_JOBS=${MAX_JOBS:-$(nproc)}
@@ -472,8 +470,8 @@ else
     microdnf install -y tar xz
 
     TEMP_BUILD_DIR=$(mktemp -d)
-    # Subshell: keep the LLVM ${LLVM_VERSION} settings away from the rest of
-    # this script, which uses LLVM 15.
+    # Subshell: keep CMAKE_PREFIX_PATH and the working directory local to this
+    # build.
     (
         cd "${TEMP_BUILD_DIR}"
         curl -sSfLO "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/llvm-project-${LLVM_VERSION}.src.tar.xz"
