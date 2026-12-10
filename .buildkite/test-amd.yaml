@@ -5017,11 +5017,13 @@ steps:
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
 
-- label: ":amd: (MI355 DPX) Qwen4 Exp"
+# A monokernel launch keeps one workgroup on each of the 256 CUs, so this needs a
+# whole GPU.
+- label: ":amd: (MI355) Qwen4 Exp"
   timeout_in_minutes: 40
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
-  agent_pool: mi355_dpx
+  agent_pool: mi355_1
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
