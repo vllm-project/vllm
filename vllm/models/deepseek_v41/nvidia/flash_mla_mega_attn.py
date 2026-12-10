@@ -191,6 +191,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
     """FlashMLA mega-attention layer for DeepSeek V4.1 (SM100)."""
 
     backend_cls = FlashMLAMegaAttnBackend
+    _sf_args = _SF_ARGS
+    _layout_args: tuple[bool, ...] = ()
 
     @classmethod
     def is_available_for(cls, vllm_config: VllmConfig) -> bool:
@@ -229,6 +231,12 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 "wo_a group."
             )
         self.n_wv_group = self.padded_heads // WV_GROUP_SIZE
+        self._init_projection_layout()
+        self._use_swapab = _swapab_decode_supported(self)
+        if self._use_swapab and vllm_config.kernel_config.enable_jit_warmup:
+            self._register_swapab_warmup()
+
+    def _init_projection_layout(self) -> None:
         q_perm = q_fused_permutation(self.n_local_heads, self.head_dim)
         permute_on_load(self.wq_b.weight, q_perm, dim=0)
         permute_on_load(self.wq_b.weight_scale, q_perm, dim=0)
@@ -236,9 +244,6 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         permute_on_load(self.wo_a.weight, o_perm, dim=1)
         o_chunk_perm = o_fused_chunk_permutation(WV_GROUP_SIZE, self.head_dim)
         permute_on_load(self.wo_a.weight_scale, o_chunk_perm, dim=1)
-        self._use_swapab = _swapab_decode_supported(self)
-        if self._use_swapab and vllm_config.kernel_config.enable_jit_warmup:
-            self._register_swapab_warmup()
 
     # ---- interface contract ------------------------------------------------
 
@@ -365,8 +370,13 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
             "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
         )
         num_decode_tokens = swa_metadata.num_decode_tokens
+        live = num_decode_tokens + swa_metadata.num_prefill_tokens
+        if output.quant_key == kFp8Dynamic128Sym and live < output.data.shape[0]:
+            # The SM90 CUTLASS projection also consumes the graph's padding rows.
+            output.data[live:].zero_()
+            output.scale[live:].zero_()
 
-        if swa_metadata.num_prefills > 0:
+        if swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill_mega(
                 q[num_decode_tokens:],
                 positions[num_decode_tokens:],
@@ -375,7 +385,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 output,
                 num_decode_tokens,
             )
-        if swa_metadata.num_decodes > 0:
+        if num_decode_tokens > 0:
             self._forward_decode_mega(
                 q[:num_decode_tokens],
                 positions[:num_decode_tokens],
@@ -499,9 +509,10 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
             *_ROPE_ARGS,
             self.rotary_emb.cos_sin_cache,
             self.n_wv_group,
-            *_SF_ARGS,
+            *self._sf_args,
             out.data,
             out.scale,
+            *self._layout_args,
         )
 
     def _forward_prefill_mega(
@@ -538,6 +549,11 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         index_specs = self._prefill_index_workspace_specs(top_k)
         for chunk in chunk_plan:
             chunk_start, chunk_end, chunk_n, chunk_m = chunk
+            first, last = num_decodes + chunk_start, num_decodes + chunk_end
+            qs = int(query_start_loc_cpu[first] - prefill_token_base)
+            qe = int(query_start_loc_cpu[last] - prefill_token_base)
+            if qe == qs:
+                continue  # CED trimming can leave a whole chunk without queries.
             chunk_size = chunk_end - chunk_start
             kv_spec = ((chunk_size, chunk_m, q.shape[-1]), torch.bfloat16)
             if swa_only:
@@ -579,9 +595,6 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 block_size=swa_metadata.block_size,
                 offset=chunk_n,
             )
-            first, last = num_decodes + chunk_start, num_decodes + chunk_end
-            qs = int(query_start_loc_cpu[first] - prefill_token_base)
-            qe = int(query_start_loc_cpu[last] - prefill_token_base)
             combined_indices, combined_lens = combine_topk_swa_indices(
                 topk_indices[qs:qe],
                 query_start_loc[first : last + 1],
@@ -612,7 +625,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 *_ROPE_ARGS,
                 self.rotary_emb.cos_sin_cache,
                 self.n_wv_group,
-                *_SF_ARGS,
+                *self._sf_args,
                 chunk_out.data,
                 chunk_out.scale,
+                *self._layout_args,
             )

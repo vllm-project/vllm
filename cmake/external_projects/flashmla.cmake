@@ -80,7 +80,6 @@ if(FLASH_MLA_ARCHS)
 
         # sm100 sparse prefill
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu
-        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head128/instantiations/phase1_k512.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu
 
         # sm100 sparse decode
@@ -149,6 +148,13 @@ if(FLASH_MLA_ARCHS)
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v4_h128_decode_norm.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/legacy/sm100/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/instantiations/v4_h128_decode_nonorm.cu
     )
+
+    # The pinned revision still ships the separate SM100 H128 prefill kernel.
+    # FlashMLA #45 consolidated it into fwd_for_small_topk.
+    set(FlashMLA_H128_PREFILL ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head128/instantiations/phase1_k512.cu)
+    if(EXISTS "${FlashMLA_H128_PREFILL}")
+        list(APPEND FlashMLA_SOURCES "${FlashMLA_H128_PREFILL}")
+    endif()
 
     set(FlashMLA_Extension_SOURCES
         ${flashmla_SOURCE_DIR}/csrc/extension/torch_api.cpp

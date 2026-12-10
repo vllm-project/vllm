@@ -140,6 +140,14 @@ steps:
   device: h100
   source_file_dependencies:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
+  - csrc/quantization/w8a8/cutlass/c3x/dsv41_wo_a/
+  - vllm/models/deepseek_v41/nvidia/flash_mla_mega_attn_sm90.py
+  - vllm/models/deepseek_v41/nvidia/flash_mla_mega_attn.py
+  - vllm/models/deepseek_v41/nvidia/model.py
+  - vllm/models/deepseek_v41/sparse_mla.py
+  - cmake/external_projects/flashmla.cmake
+  - tests/models/deepseek_v41/nvidia/test_sm90_mega_attention.py
+  - tests/kernels/quantization/test_cutlass_scaled_mm.py
   - vllm/models/deepseek_v4/common/ops/
   - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
   - tests/kernels/test_top_k_per_row.py # it runs on Blackwell too - some kernels have arch-specific optimizations
@@ -156,6 +164,8 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+    - pytest -v -s tests/kernels/quantization/test_cutlass_scaled_mm.py -k dsv41_fp8_wo_a
+    - pytest -v -s tests/models/deepseek_v41/nvidia/test_sm90_mega_attention.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
     - >-
       pytest -v -s
