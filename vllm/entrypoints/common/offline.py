@@ -428,10 +428,13 @@ class OfflineInferenceMixin:
         config = self.renderer.chat_template_config
         if chat_template_content_format == "auto":
             chat_template_content_format = config.chat_template_content_format
-        # Keep explicit values for keys with no default to inherit.
-        chat_template_kwargs = (chat_template_kwargs or {}) | merge_kwargs(
-            config.default_chat_template_kwargs, chat_template_kwargs
-        )
+        defaults = config.default_chat_template_kwargs or {}
+        chat_template_kwargs = defaults | {
+            key: value
+            for key, value in (chat_template_kwargs or {}).items()
+            if key not in defaults
+            or (value is not None and not (isinstance(value, str) and value == "auto"))
+        }
 
         # When thinking is enabled or tools are provided, and the model
         # uses special tokens for structured output (e.g. Gemma4's
@@ -514,6 +517,7 @@ class OfflineInferenceMixin:
                 adjusted = list(params)
                 for index, param in enumerate(adjusted):
                     if isinstance(param, SamplingParams) and param.skip_special_tokens:
+                        # Clone to avoid modifying the caller's sampling parameters.
                         param = copy(param)
                         param.skip_special_tokens = False
                         adjusted[index] = param

@@ -9,6 +9,7 @@ import torch
 
 from tests.models.utils import softmax
 from vllm import LLM, PoolingParams
+from vllm.renderers.chat_utils import ChatTemplateConfig
 
 MODEL_NAME = "vllm/Qwen3-Reranker-0.6B-seq-cls"
 PROMPT = "The chef prepared a delicious meal."
@@ -185,6 +186,33 @@ def test_max_tokens_per_doc(llm: LLM):
     no_limit_tokens = len(outputs_no_limit[0].prompt_token_ids)
     with_limit_tokens = len(outputs_with_limit[0].prompt_token_ids)
     assert with_limit_tokens < no_limit_tokens
+
+
+def test_score_uses_constructor_template_config(vllm_runner):
+    query, document = TEXTS_1[0], TEXTS_2[0]
+    config = ChatTemplateConfig(
+        chat_template="{{ prefix }} {{ messages | tojson }}",
+        chat_template_content_format="openai",
+        default_chat_template_kwargs={"prefix": "Rerank"},
+    )
+    expected_prompt = "Rerank " + json.dumps(
+        [
+            {"role": "query", "content": [{"type": "text", "text": query}]},
+            {"role": "document", "content": [{"type": "text", "text": document}]},
+        ]
+    )
+    with vllm_runner(
+        MODEL_NAME, enforce_eager=True, chat_template_config=config
+    ) as runner:
+        (scored,) = runner.llm.score(
+            query,
+            document,
+            tokenization_kwargs={"add_special_tokens": False},
+            use_tqdm=False,
+        )
+        assert scored.prompt_token_ids == runner.llm.get_tokenizer().encode(
+            expected_prompt, add_special_tokens=False
+        )
 
 
 def test_pooling_params(llm: LLM):
