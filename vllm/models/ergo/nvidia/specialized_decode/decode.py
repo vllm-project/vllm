@@ -282,7 +282,7 @@ class SpecializedDecode:
             if window is None:
                 reason = ga.unsupported(kv_cache, self.q, heads, GLOBAL_CLUSTERS)
                 if reason is None:
-                    ga.compile_global_attn(GLOBAL_CLUSTERS, self.q, heads, ga.HEAD_DIM)
+                    ga.compile_global_attn(GLOBAL_CLUSTERS, self.q)
             else:
                 reason = swa.unsupported(kv_cache, window, self.q, heads)
                 if reason is None:
