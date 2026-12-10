@@ -16,6 +16,7 @@ from vllm.config import (
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsMultiModalEmbeddings
 from vllm.model_executor.models.nemotron_parse3_5_mtp import ParseAuxMTPModel
+from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -27,6 +28,7 @@ from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
     StandaloneARSpeculator,
 )
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as ar_module
+from vllm.v1.worker.gpu.states import RequestState
 
 _DEVICE = torch.device("cpu")
 _HIDDEN_SIZE = 8
@@ -259,6 +261,67 @@ def test_prepare_draft_prompt_embeds_requires_live_embeds_and_prefill(
     overlay = state.prepare_draft_prompt_embeds(batch)
 
     assert (overlay is not None) is (has_prompt_embeds and has_prefill)
+
+
+@pytest.mark.skipif(
+    not (
+        torch.accelerator.is_available()
+        and (current_platform.is_cuda_alike() or current_platform.is_xpu())
+    ),
+    reason="PromptEmbedsState overlay kernel requires a CUDA-alike or XPU device",
+)
+@pytest.mark.parametrize("run_draft", [False, True])
+def test_default_model_state_frees_prompt_embeds_after_draft(model_path, run_draft):
+    device = torch.device(current_platform.device_type)
+    config = _config(model_path)
+    state = DefaultModelState(config, _TextDraftModel(), None, device)
+    state.defer_prompt_embeds_free = True
+    req_states = RequestState(
+        max_num_reqs=1,
+        max_model_len=32,
+        max_num_batched_tokens=4,
+        num_speculative_steps=2,
+        vocab_size=config.model_config.get_vocab_size(),
+        device=device,
+    )
+    batch = InputBatch.make_dummy(1, 2, InputBuffers(1, 2, device))
+    batch.has_prefill = True
+    req_id = batch.req_ids[0]
+    embeds = torch.arange(2 * _HIDDEN_SIZE, dtype=torch.float32).view(2, _HIDDEN_SIZE)
+    state.add_request(
+        0,
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=None,
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=(),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=[0, 0],
+            prompt_embeds=embeds,
+        ),
+    )
+    state.apply_staged_writes()
+
+    target = state.prepare_inputs_embeds({}, batch, req_states)
+    torch.testing.assert_close(target, embeds.to(device), atol=0, rtol=0)
+    prompt_state = state.prompt_embeds_state
+    assert prompt_state is not None and prompt_state.free_after_prefill
+    assert req_id in prompt_state.tensors
+    if run_draft:
+        draft = torch.zeros_like(target)
+        overlay = state.prepare_draft_prompt_embeds(batch)
+        assert overlay is not None
+        overlay(batch, draft)
+        expected = torch.cat((embeds[1:], torch.zeros_like(embeds[:1]))).to(device)
+        torch.testing.assert_close(draft, expected, atol=0, rtol=0)
+        assert req_id in prompt_state.tensors
+
+    state.finish_draft_prompt_embeds(batch)
+    assert req_id not in prompt_state.tensors
+    assert state.prepare_draft_prompt_embeds(batch) is None
 
 
 @pytest.fixture

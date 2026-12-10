@@ -47,7 +47,12 @@ class DefaultModelState(ModelState):
         self.prompt_embeds_state: PromptEmbedsState | None = None
         if self.model_config.enable_prompt_embeds:
             self.prompt_embeds_state = PromptEmbedsState(
-                self.max_num_reqs, self.inputs_embeds_size, self.dtype, self.device
+                self.max_num_reqs,
+                self.inputs_embeds_size,
+                self.dtype,
+                self.device,
+                free_after_prefill=vllm_config.kv_transfer_config is None
+                or vllm_config.kv_transfer_config.kv_load_failure_policy == "fail",
             )
             if not self.supports_mm_inputs:
                 # Persistent buffer analogous to encoder_runner.inputs_embeds.
@@ -187,7 +192,9 @@ class DefaultModelState(ModelState):
             inputs_embeds = self.inputs_embeds
 
         if self.prompt_embeds_state is not None:
-            self.prompt_embeds_state.apply(input_batch, inputs_embeds)
+            self.prompt_embeds_state.apply(
+                input_batch, inputs_embeds, defer_free=self.defer_prompt_embeds_free
+            )
 
         return inputs_embeds[: input_batch.num_tokens_after_padding]
 
@@ -206,9 +213,13 @@ class DefaultModelState(ModelState):
         self, input_batch: InputBatch
     ) -> PromptEmbedsOverlay | None:
         state = self.prompt_embeds_state
-        if state is not None and state.gpu_tensors and input_batch.has_prefill:
-            return partial(state.apply, draft_lookahead=1)
+        if state is not None and state.tensors and input_batch.has_prefill:
+            return partial(state.apply, draft_lookahead=1, defer_free=True)
         return None
+
+    def finish_draft_prompt_embeds(self, input_batch: InputBatch) -> None:
+        if self.prompt_embeds_state is not None:
+            self.prompt_embeds_state.free_finished_prefills(input_batch)
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
