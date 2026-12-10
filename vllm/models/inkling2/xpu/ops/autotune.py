@@ -13,9 +13,12 @@ without tensor descriptors (`platform.use_kernel_autotune`).
 First-use cost: a key that is not cached yet compiles and times every config
 that survives pruning before the launch returns, from about a second (row
 kernels) to tens of seconds per key on a B70; the engine step that meets a
-new key blocks for that long. The picks persist on disk because vLLM sets
-`TRITON_CACHE_AUTOTUNING=1` (`env_override.py`); clear the Triton cache dir
-to re-tune.
+new key blocks for that long. The picks are saved in the Triton cache dir
+because vLLM sets `TRITON_CACHE_AUTOTUNING=1` (`env_override.py`); clear it
+to re-tune. If `TRITON_CACHE_DIR` is unset, the first component that sets it
+picks that dir (Inductor: `/tmp/torchinductor_<user>/triton/<device>`, vLLM:
+`triton_cache` in its compile cache dir, else Triton's `~/.triton/cache`), so
+set it explicitly to get one, persistent location.
 """
 
 from collections.abc import Sequence
