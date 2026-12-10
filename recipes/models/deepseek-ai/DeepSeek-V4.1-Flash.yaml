@@ -1704,8 +1704,8 @@ presets:
     variants: [fp8, default]
     workload: "Agentic (InferenceX AgentX)"
     description: "Two or three DEP2 (two DEP4 at 2048) prefill workers, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE and the amd_kernels routes, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
-    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: __IX_REVISION__ }
-    image: "vllm/vllm-openai-rocm:nightly-__NIGHTLY_SHA__@__NIGHTLY_DIGEST__"
+    source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 22009943e2401e7c5f52797a7ba4941be88fab2c }
+    image: "vllm/vllm-openai-rocm:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4@sha256:7cb6d4cd4e840cb05144e84d9f4fb43b931ed601f0af0105844ca903b3abc4a7"
     select:
       pd_connector: mooncake
       kv_offload: simple
@@ -1857,8 +1857,8 @@ presets:
       results are not published yet, so this preset makes no performance claim.
 
       **Image.** The vLLM main nightly
-      `vllm/vllm-openai-rocm:nightly-__NIGHTLY_SHA__` (main
-      `__NIGHTLY_SHORT__`). It carries what the preset needs:
+      `vllm/vllm-openai-rocm:nightly-a7969e711d0c399ab6e652d833873969d54ad5e4` (main
+      `a7969e711`). It carries what the preset needs:
       [vllm-project/vllm#69415](https://github.com/vllm-project/vllm/pull/69415) (the
       `amd_kernels` routes),
       [#71195](https://github.com/vllm-project/vllm/pull/71195) (Mooncake packed rows on
