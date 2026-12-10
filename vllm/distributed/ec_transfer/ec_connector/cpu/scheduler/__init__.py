@@ -412,11 +412,14 @@ class ECCPUScheduler:
             if remote is None or self._runner_has_encoding(request, input_id):
                 continue
             entry = self._cache.get(mm_hash)
+            defer_key = (request.request_id, mm_hash)
             try:
-                # Reclaim preserves an existing clock. A first-time capacity
-                # waiter starts its clock in _admit_item after reservation.
-                if entry is None or not entry.ready:
-                    since = self._deferred_since.get((request.request_id, mm_hash))
+                if entry is not None and entry.ready:
+                    # A completed READ ends its wait even if reservation fails.
+                    self._deferred_since.pop(defer_key, None)
+                else:
+                    # Only transfers that already started have a wait budget.
+                    since = self._deferred_since.get(defer_key)
                     if since is not None:
                         self._check_remote_failure(mm_hash, since, now)
                 if entry is not None:

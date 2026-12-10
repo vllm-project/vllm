@@ -1115,6 +1115,60 @@ def test_reclaimed_owner_resolves_failure_before_capacity(
         s.shutdown()
 
 
+def test_completed_read_clears_wait_budget_before_capacity(monkeypatch):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions["h", 1] = session
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    owner = _Request(
+        [_feature("ready", 4), _feature("retry", 12)],
+        _params("ready", 4) | _params("retry", 12),
+        "owner",
+    )
+    running = _Request([_feature("running", 12)], _params("running", 12), "running")
+    running.status = RequestStatus.RUNNING
+    filler = _Request([_feature("filler", 4)], _params("filler", 4), "filler")
+    filler.status = RequestStatus.RUNNING
+    try:
+        assert not s.ensure_cache_available(owner, 0)
+        assert not s.ensure_cache_available(running, 0)
+        assert session.started == ["ready", "retry"]
+
+        # The completed READ is visible while the owner still cannot reserve.
+        session._results.completed.add("ready")
+        session._results.retryable.add("retry")
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(running, 0)
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started == ["ready", "retry", "running"]
+
+        # Another running request evicts the completed embedding. The other
+        # input gets a runner hit, leaving only the evicted embedding to read.
+        assert not s.ensure_cache_available(filler, 0)
+        s.bind_encoder_cache_query(
+            lambda req, i: 12 if req is owner and i == 1 else None
+        )
+        now += sched_mod._ADMIT_DEFER_TIMEOUT_S + 1
+        assert not s.ensure_cache_available(owner, 0)
+        assert s.take_unavailable_requests() == set()
+        assert session.started == ["ready", "retry", "running", "filler"]
+
+        s.request_finished(running)
+        s.request_finished(filler)
+        session._results.completed.update(("running", "filler"))
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(owner, 0)
+        assert session.started[-1] == "ready"
+        assert session.started.count("ready") == 2
+
+        session._results.completed.add("ready")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(owner, 0)
+    finally:
+        s.shutdown()
+
+
 def test_reclaim_does_not_reset_the_remote_wait_budget(monkeypatch):
     # A running readmission reclaims a waiting owner's ready space while the
     # owner's other READ is still pending. That pending transfer's wait
