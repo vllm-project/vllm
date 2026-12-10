@@ -461,6 +461,23 @@ def validate_batch(input_file: IO[str]) -> int:
     return num_requests
 
 
+_AZURE_BLOB_HOST_SUFFIXES = (
+    ".blob.core.windows.net",
+    ".blob.core.usgovcloudapi.net",
+    ".blob.core.chinacloudapi.cn",
+    ".blob.storage.azure.net",
+)
+
+
+def _get_upload_headers(output_url: str) -> dict[str, str] | None:
+    """Return provider-specific PUT headers required by the destination URL."""
+    hostname = (urlparse(output_url).hostname or "").rstrip(".").lower()
+    if hostname.endswith(_AZURE_BLOB_HOST_SUFFIXES):
+        # Azure Blob Storage requires x-ms-blob-type on Put Blob requests.
+        return {"x-ms-blob-type": "BlockBlob"}
+    return None
+
+
 async def upload_data(
     output_url: str, data_or_file: str | bytes, from_file: bool
 ) -> None:
@@ -474,6 +491,7 @@ async def upload_data(
     max_retries = 5
     # Number of seconds to wait before retrying.
     delay = 5
+    headers = _get_upload_headers(output_url)
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -484,7 +502,9 @@ async def upload_data(
             ) as session:
                 if from_file:
                     with open(data_or_file, "rb") as file:
-                        async with session.put(output_url, data=file) as response:
+                        async with session.put(
+                            output_url, data=file, headers=headers
+                        ) as response:
                             if not 200 <= response.status < 300:
                                 error_text = await response.text()
                                 raise Exception(
@@ -493,7 +513,9 @@ async def upload_data(
                                     f"Response: {error_text}"
                                 )
                 else:
-                    async with session.put(output_url, data=data_or_file) as response:
+                    async with session.put(
+                        output_url, data=data_or_file, headers=headers
+                    ) as response:
                         if not 200 <= response.status < 300:
                             error_text = await response.text()
                             raise Exception(
