@@ -298,7 +298,7 @@ class ActiveKVConnector(KVConnector):
             return None
         return self._next_poll_time
 
-    def poll(self, step_bound: bool = False) -> None:
+    def poll(self) -> None:
         """Report what has finished."""
         try:
             with torch.inference_mode():
@@ -318,7 +318,7 @@ class ActiveKVConnector(KVConnector):
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
         if not results.is_empty():
             assert self._channel is not None
-            self._channel.send(results, step_bound)
+            self._channel.send(results)
 
     def output_poller(self) -> Callable[[ModelRunnerOutput], None] | None:
         if not self._polls or self._disabled:
@@ -333,9 +333,8 @@ class ActiveKVConnector(KVConnector):
         # processed first.
         if threading.get_ident() != self._model_thread or self.next_poll_time() is None:
             return
-        step_bound = self._last_bound_step <= step
-        self.poll(step_bound)
-        if step_bound:
+        self.poll()
+        if self._last_bound_step <= step:
             assert self._channel is not None and output.kv_connector_output is not None
             output.kv_connector_output.kv_report_fence = self._channel.fence
 

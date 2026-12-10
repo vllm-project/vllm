@@ -7,9 +7,10 @@ Each worker's reports form one stream, numbered in the order they are sent,
 and are applied in that order. A step-bound report belongs to one step: it is
 applied with that step's output, and the worker's later reports wait for it.
 Every other report is applied with the first step output processed after it
-arrives. A step output's fence names, per worker, the last step-bound report
-sent up to its step, so an output that never reaches the scheduler delays its
-reports only until the next output.
+arrives. A step output's fence names, per worker, the last report sent up to
+its step, and the engine core waits for the reports it names, so each is
+applied with that output at the latest; an output that never reaches the
+scheduler delays them only until the next output.
 
 Each worker binds a ROUTER socket that sends only to the engine core's
 routing id, and the engine core connects a DEALER socket with that id to each
@@ -100,7 +101,7 @@ class KVConnectorChannelSender:
         self._rank = rank
         self._seq = 0
         self._timeout_s = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
-        # The fence that names the last step-bound report sent.
+        # The fence that names the last report sent.
         self.fence: dict[int, int] | None = None
 
     def send(self, report: KVConnectorOutput, step_bound: bool = False) -> None:
@@ -124,8 +125,7 @@ class KVConnectorChannelSender:
                     f"channel within {self._timeout_s} s"
                 )
             self._socket.recv_multipart()
-        if step_bound:
-            self.fence = {self._rank: self._seq}
+        self.fence = {self._rank: self._seq}
 
     def close(self) -> None:
         self._socket.close()

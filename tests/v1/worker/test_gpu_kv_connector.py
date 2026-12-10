@@ -244,14 +244,14 @@ def test_results_reach_the_engine_through_the_channel(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Results found by post_forward() and by polls go to the engine in the
-    order found; the step output carries none and needs none of them."""
+    order found; the step output carries none of them."""
     connector, channel = _connector_with_channel(
         monkeypatch,
         KVConnectorTransferResults(finished_recving={"a"}),
         KVConnectorTransferResults(finished_recving={"b"}, finished_sending={"c"}),
     )
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    assert connector.post_forward(set()) == KVConnectorOutput()
+    assert connector.post_forward(set()) == KVConnectorOutput(kv_report_fence={0: 1})
     connector.poll()
 
     reports = channel.take({0: 2})
@@ -382,11 +382,11 @@ def test_failures_stay_with_completions(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("polls", [True, False], ids=["polling", "no-polling"])
 @pytest.mark.parametrize("has_sync_kv_loads", [True, False], ids=["sync", "async"])
-def test_only_sync_load_results_name_their_step(
+def test_step_output_names_its_report(
     monkeypatch: pytest.MonkeyPatch, polls: bool, has_sync_kv_loads: bool
 ):
-    """The results of a step's sync loads are applied with that step's output,
-    whether or not the connector polls; other results are not bound to a step."""
+    """A step's output names the report its post_forward() sent, so that report
+    is applied with the output at the latest, as when it rode the output."""
     connector, channel = _connector_with_channel(monkeypatch, polls=polls)
     backend = _backend(connector)
     backend.get_block_ids_with_load_errors.return_value = {7}
@@ -395,9 +395,8 @@ def test_only_sync_load_results_name_their_step(
     )
 
     kv_output = connector.post_forward(set())
-    assert kv_output is not None
-    assert kv_output.kv_report_fence == ({0: 1} if has_sync_kv_loads else None)
-    [report] = channel.take({0: 1})
+    assert kv_output is not None and kv_output.kv_report_fence == {0: 1}
+    [report] = channel.take(kv_output.kv_report_fence)
     assert report.invalid_block_ids == {7}
 
 
