@@ -307,8 +307,17 @@ class ActivationScores:
     cu_num_logits: np.ndarray
 
     def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray | None:
-        """Return the request's first `num_tokens` score rows, or None unless
-        its logits rows hold that many finite rows."""
+        """Returns the first `num_tokens` score rows of one request.
+
+        Args:
+            req_idx: The request's index in the step.
+            num_tokens: The number of tokens the request sampled.
+
+        Returns:
+            A view of `num_tokens` rows, or None unless the request's logits
+            rows hold that many finite rows.
+
+        """
         if not 0 <= req_idx < len(self.cu_num_logits) - 1:
             return None
         start, end = (int(i) for i in self.cu_num_logits[req_idx : req_idx + 2])

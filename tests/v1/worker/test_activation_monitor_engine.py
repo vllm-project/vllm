@@ -150,11 +150,11 @@ def test_speculator_gets_no_aux_hidden_states_with_a_monitor(tmp_path):
     with_monitor = SimpleNamespace(activation_monitor=runner)
     without_monitor = SimpleNamespace(activation_monitor=None)
     assert (
-        GPUModelRunner._drafter_aux_hidden_states(with_monitor, aux_hidden_states)
+        GPUModelRunner.drafter_aux_hidden_states(with_monitor, aux_hidden_states)
         is None
     )
     assert (
-        GPUModelRunner._drafter_aux_hidden_states(without_monitor, aux_hidden_states)
+        GPUModelRunner.drafter_aux_hidden_states(without_monitor, aux_hidden_states)
         is aux_hidden_states
     )
 

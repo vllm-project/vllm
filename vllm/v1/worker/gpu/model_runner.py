@@ -23,7 +23,7 @@ from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -106,6 +106,10 @@ from vllm.v1.worker.extensible_kv_cache import (
     kv_cache_export_handle_types,
 )
 from vllm.v1.worker.gpu import pcp_manager as pcp
+from vllm.v1.worker.gpu.activation_monitor import (
+    ActivationMonitorRunner,
+    init_activation_monitor,
+)
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     AsyncPoolingOutput,
@@ -205,9 +209,6 @@ from vllm.v1.worker.utils import (
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
 
 logger = init_logger(__name__)
 
@@ -440,10 +441,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
             if self.vllm_config.activation_monitor_config is not None:
-                from vllm.v1.worker.gpu.activation_monitor import (
-                    init_activation_monitor,
-                )
-
                 self.activation_monitor = init_activation_monitor(
                     self.model, self.vllm_config, self.device
                 )
@@ -1053,9 +1050,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata=attn_metadata,
                     slot_mappings=slot_mappings_by_layer,
                     last_hidden_states=spec_hidden_states,
-                    aux_hidden_states=self._drafter_aux_hidden_states(
-                        aux_hidden_states
-                    ),
+                    aux_hidden_states=self.drafter_aux_hidden_states(aux_hidden_states),
                     num_sampled=torch.ones(
                         input_batch.num_reqs, dtype=torch.int32, device=self.device
                     ),
@@ -2309,11 +2304,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )[: input_batch.num_tokens]
         return None
 
-    def _drafter_aux_hidden_states(
+    def drafter_aux_hidden_states(
         self, aux_hidden_states: list[torch.Tensor] | None
     ) -> list[torch.Tensor] | None:
-        """The aux hidden states the speculator reads: with a monitor, they
-        belong to the monitor."""
+        """Returns the aux hidden states the speculator reads.
+
+        With a monitor, they belong to the monitor, so the speculator gets none.
+        """
         if self.activation_monitor is not None:
             return None
         return aux_hidden_states
@@ -2490,7 +2487,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata,
                     slot_mappings_by_layer,
                     spec_hidden_states,
-                    self._drafter_aux_hidden_states(aux_hidden_states),
+                    self.drafter_aux_hidden_states(aux_hidden_states),
                     num_sampled,
                     num_rejected,
                     self.req_states.last_sampled_tokens,

@@ -1333,7 +1333,8 @@ class EngineCore:
         ):
             raise VLLMValidationError(
                 "return_activation_scores requires the server to be started "
-                "with --activation-monitor-config"
+                "with --activation-monitor-config",
+                parameter="return_activation_scores",
             )
 
         watermark_config = self.vllm_config.watermark_config
