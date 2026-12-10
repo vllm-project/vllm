@@ -893,18 +893,19 @@ def supports_trtllm_attention(is_prefill: bool = False) -> bool:
     if envs.VLLM_BATCH_INVARIANT:
         return False
 
-    # Requires NVIDIA artifactory to be accessible to download cubins
-    if not has_nvidia_artifactory():
-        return False
-
-    # SM90 and SM12x have XQA decode only.
+    # SM90 and SM12x have XQA decode only. XQA is JIT-compiled from
+    # FlashInfer sources, so it needs no cubins from the NVIDIA artifactory.
     if current_platform.is_device_capability(
         90
     ) or current_platform.is_device_capability_family(120):
+        logger.debug_once("XQA decode is JIT-compiled; skipping artifactory check.")
         return not is_prefill
 
-    # SM100/SM103 has both prefill and decode TRTLLM kernels.
-    return current_platform.is_device_capability_family(100)
+    # SM100/SM103 has both prefill and decode TRTLLM kernels, which need cubins
+    # from the NVIDIA artifactory or the flashinfer-cubin package.
+    return (
+        current_platform.is_device_capability_family(100) and has_nvidia_artifactory()
+    )
 
 
 def force_use_trtllm_attention() -> bool | None:
