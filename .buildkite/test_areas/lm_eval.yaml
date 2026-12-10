@@ -1615,10 +1615,10 @@ steps:
 # Single-GPU RDNA hosts on AMD DevLab Dispatch, the same steps as the
 # (Strix Halo) and (R9700) GPQA entries in test-amd.yaml. Strix Halo has 128 GB
 # of unified memory, so it shares the Spark config; the 32 GB R9700 has its own.
-- label: ":amd: (Strix Halo) [Nightly] GPQA Eval (GPT-OSS)"
+# Optional and gating when run, like the MI300/MI355 GPQA mirrors.
+- label: ":amd: (Strix Halo) GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-gfx1151-amd
   optional: true
-  soft_fail: true
   dind: false
   device: gfx1151
   timeout_in_minutes: 90
@@ -1639,10 +1639,9 @@ steps:
   commands:
   - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
 
-- label: ":amd: (Strix Halo) [Nightly] GPQA Eval (GPT-OSS) (AITER)"
+- label: ":amd: (Strix Halo) GPQA Eval (GPT-OSS) (AITER)"
   key: gpqa-eval-gpt-oss-aiter-gfx1151-amd
   optional: true
-  soft_fail: true
   dind: false
   device: gfx1151
   timeout_in_minutes: 90
@@ -1653,10 +1652,9 @@ steps:
   commands:
   - VLLM_ROCM_USE_AITER=1 pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-spark.txt
 
-- label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS)"
+- label: ":amd: (R9700) GPQA Eval (GPT-OSS)"
   key: gpqa-eval-gpt-oss-gfx1201-amd
   optional: true
-  soft_fail: true
   dind: false
   device: gfx1201
   timeout_in_minutes: 90
@@ -1667,10 +1665,9 @@ steps:
   commands:
   - pytest -s -v tests/evals/gpt_oss/test_gpqa_correctness.py --config-list-file=configs/models-gfx1201.txt
 
-- label: ":amd: (R9700) [Nightly] GPQA Eval (GPT-OSS) (AITER)"
+- label: ":amd: (R9700) GPQA Eval (GPT-OSS) (AITER)"
   key: gpqa-eval-gpt-oss-aiter-gfx1201-amd
   optional: true
-  soft_fail: true
   dind: false
   device: gfx1201
   timeout_in_minutes: 90

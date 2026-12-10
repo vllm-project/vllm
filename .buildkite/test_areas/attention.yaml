@@ -146,11 +146,10 @@ steps:
   - pytest -v -s tests/v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
 
 # Single-GPU RDNA hosts on AMD DevLab Dispatch, the same steps as the
-# (Strix Halo) and (R9700) Attention entries in test-amd.yaml.
-- label: ":amd: (Strix Halo) [Nightly] Attention"
+# (Strix Halo) and (R9700) Attention entries in test-amd.yaml. They run on
+# matching PRs and gate, like the MI300/MI355 DPX V1 Attention mirrors.
+- label: ":amd: (Strix Halo) Attention"
   key: attention-gfx1151-amd
-  optional: true
-  soft_fail: true
   dind: false
   device: gfx1151
   timeout_in_minutes: 30
@@ -169,10 +168,8 @@ steps:
   - pytest -v -s tests/kernels/attention/test_rocm_aiter_unified_attn.py
   - pytest -v -s tests/v1/attention/test_attention_backends.py -k "test_causal_backend_correctness or test_sliding_window_backend_correctness"
 
-- label: ":amd: (R9700) [Nightly] Attention"
+- label: ":amd: (R9700) Attention"
   key: attention-gfx1201-amd
-  optional: true
-  soft_fail: true
   dind: false
   device: gfx1201
   timeout_in_minutes: 30
