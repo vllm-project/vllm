@@ -1768,7 +1768,7 @@ def dcp_local_len_bound(indexer) -> int:
 
     interleave = getattr(indexer, "dcp_interleave_bound", None)
     if interleave is None:
-        interleave = indexer.cp_kv_cache_interleave_size
+        interleave = getattr(indexer, "cp_kv_cache_interleave_size", 1)
     return local_max_len(indexer.max_model_len, indexer.dcp_world_size, interleave)
 
 
@@ -1948,7 +1948,7 @@ class FusedIndexer:
             self.max_local_len = local_max_len(
                 indexer.max_model_len,
                 indexer.dcp_world_size,
-                indexer.cp_kv_cache_interleave_size,
+                getattr(indexer, "cp_kv_cache_interleave_size", 1),
             )
         buffers = reserve(indexer, device, max_rows, local_topk, blocks)
         self.logits, self.tops, self.out, self.valid, self.ends, self.pitch = buffers
