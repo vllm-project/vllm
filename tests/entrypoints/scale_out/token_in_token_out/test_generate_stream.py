@@ -11,7 +11,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import SmolVLMConfig, TokenizersBackend
 
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import DeltaMessage, StreamOptions
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -369,9 +373,20 @@ async def test_serve_tokens_rejects_invalid_shm_handle_before_engine_handoff():
 
 
 @pytest.mark.asyncio
-async def test_null_kwargs_refs_fall_back_to_inline_data():
+async def test_null_kwargs_refs_fall_back_to_inline_data(tmp_path):
     """`null` references don't need the feature enabled or a read slot."""
+    SmolVLMConfig(architectures=["SmolVLMForConditionalGeneration"]).save_pretrained(
+        tmp_path
+    )
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+        unk_token="[UNK]",
+    ).save_pretrained(tmp_path)
+    model_config = ModelConfig(str(tmp_path), dtype="float32", max_model_len=512)
     engine = _mock_engine()
+    engine.model_config = model_config
+    engine.vllm_config = VllmConfig(model_config=model_config)
+    engine.renderer = renderer_from_config(engine.vllm_config)
 
     async def mock_generate(*args, **kwargs):
         yield _make_request_output(
@@ -382,7 +397,7 @@ async def test_null_kwargs_refs_fall_back_to_inline_data():
     serving = _build_serving_tokens(engine)
     item = MultiModalKwargsItem(
         {
-            "pixel_values": MultiModalFieldElem(
+            "image_embeds": MultiModalFieldElem(
                 data=torch.zeros(1, 4), field=MultiModalBatchedField()
             )
         }
