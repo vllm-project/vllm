@@ -17,13 +17,13 @@ from vllm.model_executor.layers.linear import (
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_paged_mqa_logits,
+    get_num_sms,
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.utils.platform_utils import num_compute_units
 
 from ..common.indexpool_cache import POOL_PAGE_SIZE, IndexPoolCache, IndexPoolMetadata
 from .indexpool_ops import pool_quantize_write, quantize_query, select_expand_groups
@@ -90,7 +90,6 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
             tail=True,
         )
-        self.num_sms = num_compute_units()
         self.varlen = current_platform.is_device_capability_family(100)
 
     def forward(self, hidden_states, q_c, positions, rope=None):
@@ -184,7 +183,7 @@ class FlashCompressedIndexer(nn.Module):
             lengths = score_lengths[begin:end]
             indices = owner[begin:end] if self.varlen else None
             schedule = get_paged_mqa_logits_metadata(
-                lengths, POOL_PAGE_SIZE, self.num_sms, indices=indices
+                lengths, POOL_PAGE_SIZE, get_num_sms(), indices=indices
             )
             table = token_table[begin:end]
             logits = fp8_fp4_paged_mqa_logits(
