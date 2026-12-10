@@ -468,7 +468,10 @@ async def test_content_parts_placeholder_spelled_as_text_is_rejected(
         [*unexpanded[:start], *spelled_ids, *unexpanded[start + 3 :]]
     )
     assert gen_resp.status_code == 400
-    assert "prompt replacement" in gen_resp.text
+    assert (
+        "Failed to apply prompt replacement" in gen_resp.text
+        or "was not found in tokenized prompt" in gen_resp.text
+    )
 
 
 @pytest.mark.asyncio
