@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from functools import cached_property
 from typing import Any, cast
 
 from transformers import PreTrainedTokenizerBase
@@ -285,6 +286,15 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             # The checkpoint's encoder asserts on request values it rejects.
             raise VLLMValidationError(str(e)) from e
 
+    @cached_property
+    def _open_message_ids(self) -> tuple[list[int], list[int]]:
+        """Token ids of `_K3_MESSAGE_END` and `_K3_EMPTY_RESPONSE`."""
+        encode = self.get_tokenizer().encode
+        return (
+            encode(_K3_MESSAGE_END, add_special_tokens=False),
+            encode(_K3_EMPTY_RESPONSE, add_special_tokens=False),
+        )
+
     def _render_open_message(
         self, message: dict[str, Any], thinking: bool
     ) -> list[int]:
@@ -292,17 +302,18 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
 
         With an empty response, its think channel is left open instead.
         """
-        tokenizer = self.get_tokenizer()
-        # Without thinking_effort=None the tokenizer adds its default
-        # thinking-effort system message.
-        token_ids = tokenizer.apply_chat_template(
-            [message],
-            tokenize=True,
-            add_generation_prompt=False,
-            thinking=thinking,
-            thinking_effort=None,
-        )
-        end_ids = tokenizer.encode(_K3_MESSAGE_END, add_special_tokens=False)
+        end_ids, empty_ids = self._open_message_ids
+        token_ids: list[int] = []
+        if message.get("role") == "assistant":
+            # Without thinking_effort=None the tokenizer adds its default
+            # thinking-effort system message.
+            token_ids = self.get_tokenizer().apply_chat_template(
+                [message],
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=thinking,
+                thinking_effort=None,
+            )
         if token_ids[-len(end_ids) :] != end_ids:
             raise VLLMValidationError(
                 "continue_final_message needs a final assistant message "
@@ -310,7 +321,6 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
                 parameter="continue_final_message",
             )
         token_ids = token_ids[: -len(end_ids)]
-        empty_ids = tokenizer.encode(_K3_EMPTY_RESPONSE, add_special_tokens=False)
         if token_ids[-len(empty_ids) :] == empty_ids:
             token_ids = token_ids[: -len(empty_ids)]
         return token_ids
