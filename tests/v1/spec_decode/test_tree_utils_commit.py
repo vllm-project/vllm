@@ -559,7 +559,7 @@ def test_mamba_commit_moves_every_root_path_in_the_replayssm_ring(
         accept(tree, paths)
         restore(caches, after_step)
 
-        commit.commit(attn_metadata)
+        commit.commit(attn_metadata, NO_SLOT_MAPPINGS)
 
         assert_committed(
             caches, expected_replay_caches(after_step, attn_metadata, paths)
