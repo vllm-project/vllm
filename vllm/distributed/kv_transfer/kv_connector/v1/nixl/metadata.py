@@ -169,19 +169,34 @@ def _get_speculative_compatibility_factors(
     }
 
 
-def compute_nixl_compatibility_hash(
+def _revision_compat_factor(revision: str | None) -> str | None:
+    """Return the pinned model revision as a commit hash, else `None`.
+
+    Without `--revision` the Hub default branch is still resolved, but that
+    commit moves on every push, so it is left out (same rule as the LMCache
+    connector). Unresolvable revisions (local path, ModelScope) are verbatim.
+    """
+    if not revision:
+        return None
+    requested = getattr(revision, "initial", revision)
+    if requested is None:
+        return None
+    return str(getattr(revision, "resolved", None) or requested)
+
+
+def get_nixl_compatibility_factors(
     vllm_config: VllmConfig,
     attn_backend_name: str,
     transfer_mode: str = "pull",
-) -> str:
-    """Compute compatibility hash for NIXL KV transfer.
+) -> dict[str, Any]:
+    """Return the factors hashed by `compute_nixl_compatibility_hash`.
 
     Hash only the factors that affect whether two NIXL instances can
     successfully transfer KV cache data.
 
     Factors included:
     - vLLM version and NIXL connector version
-    - Model identity (name, revision, code revision)
+    - Model identity (name; revision and code revision when pinned)
     - Model architecture (dtype, KV heads, layers)
     - KV cache format (dtype, sliding window)
     - Attention backend
@@ -201,11 +216,10 @@ def compute_nixl_compatibility_hash(
     time to be more or less permissive.
 
     Returns:
-        SHA-256 hex digest
+        The factors, keyed by name.
 
     """
     from vllm import __version__ as vllm_version
-    from vllm.config.utils import hash_factors
 
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
@@ -219,7 +233,7 @@ def compute_nixl_compatibility_hash(
         "model": model_config.model,
         # Two checkpoints of one model ID (e.g. during a rolling upgrade) can
         # share every shape factor below; their KV is still not interchangeable.
-        "revision": model_config.revision,
+        "revision": _revision_compat_factor(model_config.revision),
         "code_revision": model_config.code_revision,
         "dtype": str(model_config.dtype),
         "num_kv_heads": model_config.get_total_num_kv_heads(),
@@ -243,18 +257,29 @@ def compute_nixl_compatibility_hash(
         and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
     ):
         factors["mamba_checkpoint_backoff"] = True
+    return factors
 
-    compat_hash = hash_factors(factors)
-    logger.debug(
-        "NIXL compatibility hash: %s (model=%s, dtype=%s, num_kv_heads=%d, "
-        "cache_dtype=%s, attn_backend=%s)",
-        compat_hash,
-        factors["model"],
-        factors["dtype"],
-        factors["num_kv_heads"],
-        factors["cache_dtype"],
-        attn_backend_name,
+
+def compute_nixl_compatibility_hash(
+    vllm_config: VllmConfig,
+    attn_backend_name: str,
+    transfer_mode: str = "pull",
+) -> str:
+    """Compute compatibility hash for NIXL KV transfer.
+
+    See `get_nixl_compatibility_factors` for the factors hashed.
+
+    Returns:
+        SHA-256 hex digest
+
+    """
+    from vllm.config.utils import hash_factors
+
+    factors = get_nixl_compatibility_factors(
+        vllm_config, attn_backend_name, transfer_mode=transfer_mode
     )
+    compat_hash = hash_factors(factors)
+    logger.debug("NIXL compatibility hash: %s, factors: %s", compat_hash, factors)
     return compat_hash
 
 
