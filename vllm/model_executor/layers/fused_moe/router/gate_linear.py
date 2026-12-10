@@ -174,6 +174,7 @@ class GateLinear(ReplicatedLinear):
             and not batch_invariant
             and self.weight.dtype == torch.float32
             and bf16x3_router_gemm_rocm.platform_supported()
+            and bf16x3_router_gemm_rocm.shape_supported(*self.weight.shape)
         )
         self.allow_rocm_bf16x3_router_gemm = (
             self._rocm_bf16x3_weight_eligible and self.out_dtype == torch.float32
