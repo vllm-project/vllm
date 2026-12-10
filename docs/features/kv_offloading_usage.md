@@ -744,6 +744,13 @@ core file, but it no longer grows with `cpu_bytes_to_use`. The exception is the
 single-tier `OffloadingConnector` on platforms other than CUDA and XPU, where
 the CPU tier is a plain pinned tensor.
 
+## Holding a released block during a copy
+
+A pool caller that is still copying a block's contents out can release it with
+a `hold` predicate (`unpin_blocks(..., hold=...)`). The block is not reused
+until the caller drops the hold with `release_hold`, so the copy cannot race a
+fresh write. The default, `hold=None`, leaves allocation order unchanged.
+
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).
