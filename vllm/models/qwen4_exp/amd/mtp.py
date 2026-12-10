@@ -383,6 +383,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         )
         return loader.load_weights(weights, mapper=mapper)
 
+    def process_weights_after_loading(self) -> None:
+        # MonoDraft is built at the first draft step, so it exists only on a weight
+        # reload: refresh its packed views in place (captured graphs hold them)
+        if self.mono not in (None, False):
+            self.mono.repack()
+
 
 class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
     # Declared so the target keeps its input embedding on the last PP rank,
