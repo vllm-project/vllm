@@ -148,6 +148,8 @@ Following <https://github.com/vllm-project/vllm/pull/35963> (ViT full CUDA graph
 !!! note
     Video CUDA graphs are automatically disabled when video token pruning (EVS or VidCom2) is enabled, since pruning makes the token count data-dependent and incompatible with CUDA graph capture.
 
+    Encoder CUDA graphs are incompatible with `enable_tower_connector_lora=True`, since tower/connector LoRA mappings are incompatible with encoder graph capture, padding, and batch reordering. Enabling both raises a `ValueError` during config validation.
+
     Mixed inputs (image+video) per prompt are also supported now.
 
 ## Model Integration via `SupportsEncoderCudaGraph`

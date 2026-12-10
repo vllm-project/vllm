@@ -55,6 +55,7 @@ pub use vllm_llm::FinishReason;
 pub use vllm_text::GenerationConfigMode;
 
 mod backend;
+mod beam_search;
 mod error;
 mod event;
 pub mod multimodal;
@@ -72,6 +73,7 @@ use std::time::Instant;
 
 use tracing::warn;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
@@ -517,6 +519,8 @@ impl ChatLlm {
     /// Raw content is preprocessed; inline features are checked against model
     /// capabilities, modality limits, and the final prompt positions. With
     /// both, raw content expands only the tokens after the last feature range.
+    /// Inline features without an encoder input are marked metadata-only and
+    /// need an engine that allows missing multimodal embeddings.
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
@@ -536,7 +540,26 @@ impl ChatLlm {
             multimodal::preprocessed::validate_features(&mut media.preprocessed, token_ids.len())?;
             return Ok(Some(media.preprocessed));
         }
+        self.check_encoder_inputs(&mut media.preprocessed)?;
         self.processor.prepare_media(media, token_ids).await
+    }
+
+    /// Mark inline features without an encoder input as metadata-only, and
+    /// reject them unless the engine allows missing multimodal embeddings, as
+    /// an EC or KV consumer does.
+    fn check_encoder_inputs(&self, features: &mut [MmFeatureSpec]) -> Result<()> {
+        for feature in features.iter_mut() {
+            feature.is_metadata_only = !feature.has_encoder_input();
+        }
+        if self.text.llm().info().allow_missing_mm_embeddings {
+            return Ok(());
+        }
+        match features.iter().find(|feature| feature.is_metadata_only) {
+            Some(feature) => Err(Error::MissingEncoderInput {
+                modality: feature.modality.as_str().to_owned(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Effective tool-call parser name for this model, if parsing is enabled.
