@@ -105,6 +105,56 @@ def test_cuda_without_jit_cache_wheels_needs_only_cubin(
     assert "vllm download-kernels" not in caplog_vllm.text
 
 
+@pytest.mark.parametrize(
+    ("capability", "cuda", "installed", "warns"),
+    [
+        pytest.param(75, "13.0", {}, False, id="sm75-no-jit-cache-provider"),
+        pytest.param(89, "13.0", {}, True, id="sm89-jit-cache-missing"),
+        pytest.param(
+            89, "13.0", {"flashinfer-jit-cache": "1.0"}, False, id="sm89-no-cubin"
+        ),
+        pytest.param(89, "12.8", {}, False, id="sm89-nothing-published"),
+        pytest.param(
+            90, "13.0", {"flashinfer-jit-cache": "1.0"}, True, id="sm90-cubin-missing"
+        ),
+    ],
+)
+def test_kernel_warning_asks_only_for_kernels_published_for_the_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog_vllm: pytest.LogCaptureFixture,
+    disable_log_dedup,
+    capability: int,
+    cuda: str,
+    installed: dict[str, str],
+    warns: bool,
+):
+    """flashinfer-jit-cache has providers from sm80 and flashinfer-cubin only
+    has Hopper and newer kernels, so the warning must not ask for either on a
+    GPU they have nothing for."""
+    installed = {"flashinfer-python": "1.0", **installed}
+
+    def version(name: str) -> str:
+        if name not in installed:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.delenv("VLLM_HAS_FLASHINFER_CUBIN", raising=False)
+    monkeypatch.setattr(fi.torch.version, "cuda", cuda)
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    monkeypatch.setattr(fi, "has_flashinfer", lambda: True)
+    monkeypatch.setattr(
+        fi,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            has_device_capability=lambda minimum: capability >= minimum,
+        ),
+    )
+
+    fi.warn_if_flashinfer_kernels_missing()
+    assert ("Run `vllm download-kernels`" in caplog_vllm.text) == warns
+
+
 def test_download_kernels_skips_without_flashinfer(monkeypatch: pytest.MonkeyPatch):
     """Builds without FlashInfer (CPU, ROCm, XPU) have nothing to download."""
     monkeypatch.setattr(download_kernels, "find_spec", lambda name: None)

@@ -36,7 +36,7 @@ vllm download-kernels
 `vllm download-kernels` installs [FlashInfer](https://docs.flashinfer.ai/)'s
 precompiled kernels for the installed FlashInfer and CUDA versions. Without them,
 vLLM downloads and compiles kernels at startup, which can add several minutes on
-Hopper and newer GPUs, **especially Blackwell**, and logs a warning. Run it in the
+Ampere and newer GPUs, **especially Blackwell**, and logs a warning. Run it in the
 same Python environment after every vLLM install or upgrade, and in custom
 container images. The kernels are tied to the FlashInfer version, and FlashInfer
 refuses to import when they do not match, so an upgrade needs them refreshed.
