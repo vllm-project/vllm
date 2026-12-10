@@ -90,10 +90,15 @@ class RequestDecompressionMiddleware:
 
         async def replay():
             nonlocal sent
-            if sent:
-                return {"type": "http.disconnect"}
-            sent = True
-            return {"type": "http.request", "body": body, "more_body": False}
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            # After the decoded body has been delivered, fall through to the
+            # original channel. A fabricated `http.disconnect` here would wake
+            # disconnect listeners such as `listen_for_disconnect` and make
+            # `@with_cancellation` cancel the handler while the client is still
+            # waiting for its response.
+            return await receive()
 
         await self.app(scope, replay, send)
 

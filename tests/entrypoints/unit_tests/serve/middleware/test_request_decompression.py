@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for zstd/Brotli request-body decompression."""
 
+import asyncio
+
 import brotli
 import pytest
 import zstandard
@@ -122,3 +124,40 @@ def test_compressed_body_over_limit_returns_413():
     )
 
     assert response.status_code == 413
+
+
+def test_receive_after_body_uses_original_channel():
+    """A disconnect listener must poll the original channel after the body.
+
+    `@with_cancellation` routes keep polling `receive()` after reading the
+    body (see `listen_for_disconnect`). If the middleware answered that poll
+    itself with `http.disconnect`, the listener would cancel the handler while
+    the client is still waiting for its response.
+    """
+    body = b'{"input": "hello"}'
+    compressed = zstandard.ZstdCompressor().compress(body)
+    calls = 0
+    seen = []
+
+    async def receive():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"type": "http.request", "body": compressed, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pass
+
+    async def app(scope, receive, send):
+        seen.append(await receive())
+        seen.append(await receive())
+
+    scope = {"type": "http", "headers": [(b"content-encoding", b"zstd")]}
+    middleware = RequestDecompressionMiddleware(app, max_body_bytes=1024)
+    asyncio.run(middleware(scope, receive, send))
+
+    assert seen[0]["body"] == body
+    # The second read reached the original channel instead of being answered
+    # by the middleware itself.
+    assert calls == 2
