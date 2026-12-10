@@ -6,6 +6,8 @@ import pytest
 import pytest_asyncio
 
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
+from vllm.tokenizers import get_tokenizer
 
 # any model with a chat template defined in tokenizer_config should work here
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
@@ -13,7 +15,7 @@ MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
 @pytest.fixture(scope="module")
 def default_server_args():
-    return [
+    args = [
         # use half precision for speed and memory savings in CI environment
         "--max-model-len",
         "2048",
@@ -22,6 +24,10 @@ def default_server_args():
         "--enforce-eager",
         "--enable-per-request-metrics",
     ]
+    if not envs.VLLM_USE_RUST_FRONTEND:
+        # The reuse tests exercise the explicit aggregated-server opt-in.
+        args.append("--enable-prompt-token-ids")
+    return args
 
 
 @pytest.fixture(scope="module")
@@ -250,6 +256,32 @@ async def test_kv_transfer_prompt_token_ids_streaming(client: openai.AsyncOpenAI
     assert delta_token_ids
 
 
+@pytest.mark.asyncio
+async def test_kv_transfer_prompt_token_ids_return_prompt_text(
+    client: openai.AsyncOpenAI,
+):
+    """`return_prompt_text` returns the rendered prompt, so the ids are
+    ignored and `messages` is rendered."""
+    baseline = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=TOKEN_IN_MESSAGES,
+        max_completion_tokens=1,
+        extra_body={"return_token_ids": True, "return_prompt_text": True},
+    )
+    assert baseline.model_extra["prompt_text"]
+
+    decode = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=TOKEN_IN_MESSAGES,
+        max_completion_tokens=1,
+        extra_body={
+            "kv_transfer_params": {"prompt_token_ids": baseline.prompt_token_ids},
+            "return_prompt_text": True,
+        },
+    )
+    assert decode.model_extra["prompt_text"] == baseline.model_extra["prompt_text"]
+
+
 def _assert_complete_timing_metrics(metrics: object) -> None:
     assert isinstance(metrics, dict)
     timing_fields = {
@@ -273,11 +305,16 @@ async def test_per_request_metrics_non_streaming(client: openai.AsyncOpenAI):
         extra_body={"min_tokens": 4},
     )
 
-    _assert_complete_timing_metrics(response.model_extra.get("metrics"))
+    metrics = response.model_extra.get("metrics")
+    _assert_complete_timing_metrics(metrics)
+    assert metrics["time_to_first_content_token_ms"] is None
 
 
 @pytest.mark.asyncio
-async def test_per_request_metrics_on_final_usage_chunk(client: openai.AsyncOpenAI):
+@pytest.mark.parametrize("empty_content", [False, True])
+async def test_per_request_metrics_on_final_usage_chunk(
+    client: openai.AsyncOpenAI, empty_content: bool
+):
     stream = await client.chat.completions.create(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "Say hello."}],
@@ -285,7 +322,11 @@ async def test_per_request_metrics_on_final_usage_chunk(client: openai.AsyncOpen
         temperature=0,
         stream=True,
         stream_options={"include_usage": True},
-        extra_body={"min_tokens": 1},
+        extra_body=(
+            {"allowed_token_ids": [get_tokenizer(MODEL_NAME).eos_token_id]}
+            if empty_content
+            else {"min_tokens": 1}
+        ),
     )
 
     chunks = [chunk async for chunk in stream]
@@ -300,7 +341,36 @@ async def test_per_request_metrics_on_final_usage_chunk(client: openai.AsyncOpen
     metrics = (usage_chunk.model_extra or {}).get("metrics")
     assert isinstance(metrics, dict)
     assert metrics["time_to_first_token_ms"] >= 0
+    if empty_content:
+        assert not any(
+            chunk.choices and chunk.choices[0].delta.content for chunk in chunks
+        )
+        assert metrics.get("time_to_first_content_token_ms") is None
+    else:
+        assert (
+            metrics["time_to_first_content_token_ms"]
+            == metrics["time_to_first_token_ms"]
+        )
     assert metrics["generation_time_ms"] >= 0
     assert metrics["queue_time_ms"] >= 0
     assert metrics["tokens_per_second"] >= 0
     assert "mean_itl_ms" not in metrics
+
+
+@pytest.mark.asyncio
+async def test_beam_search_chat_completion(client: openai.AsyncOpenAI):
+    """Beam search returns one assistant message per beam, all distinct."""
+    completion = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Name three fruits."}],
+        n=3,
+        max_completion_tokens=8,
+        temperature=0,
+        extra_body={"use_beam_search": True, "return_token_ids": True},
+    )
+    choices = completion.model_dump()["choices"]
+    assert [choice["index"] for choice in choices] == [0, 1, 2]
+    assert all(choice["message"]["role"] == "assistant" for choice in choices)
+    beams = [tuple(choice["token_ids"]) for choice in choices]
+    assert len(set(beams)) == 3
+    assert completion.usage.completion_tokens == sum(map(len, beams))

@@ -72,7 +72,12 @@ from .interfaces import (
     SupportsPP,
     SupportsTranscription,
 )
-from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
+from .utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    init_vllm_registered_model,
+    maybe_prefix,
+)
 
 # NOTE lang support is based on what is written here:
 # https://huggingface.co/ibm-granite/granite-speech-3.3-2b
@@ -123,12 +128,7 @@ class GraniteSpeechProcessingInfo(BaseProcessingInfo):
         return {"audio": 1}
 
     # There is no limit to the maximum number of audio tokens that can be
-    # encoded as features; we pick ~5000 as a number that is probably higher
-    # than we would expect to encounter. The sequence of length
-    # get_max_audio_len() produces get_max_audio_tokens().
-    def get_max_audio_tokens(self):
-        return 5001
-
+    # encoded as features; pick a length (~5000 tokens) higher than expected.
     def get_max_audio_len(self):
         return 8000000
 
@@ -567,6 +567,11 @@ class GraniteSpeechForConditionalGeneration(
         ],
     }
 
+    # Checkpoints saved by Transformers v5 nest the text model one level deeper
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={"language_model.model.model.": "language_model.model."}
+    )
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("audio"):
@@ -843,7 +848,7 @@ class GraniteSpeechForConditionalGeneration(
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix in multimodal models."""
@@ -897,7 +902,7 @@ class GraniteSpeechForConditionalGeneration(
             multi_modal_data={"audio": audio},
         )
 
-    # Adapted from https://github.com/huggingface/transformers/blob/v4.56.0/src/transformers/models/granite_speech/feature_extraction_granite_speech.py#L122 # noqa: E501
+    # Adapted from https://github.com/huggingface/transformers/blob/v4.56.0/src/transformers/models/granite_speech/feature_extraction_granite_speech.py#L122
     @classmethod
     def get_num_audio_tokens(
         cls,

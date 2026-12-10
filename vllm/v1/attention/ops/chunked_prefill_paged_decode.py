@@ -63,7 +63,7 @@ def kernel_paged_attention_2d(
     query_stride_0: tl.int64,  # int
     query_stride_1: tl.int64,  # int, should be equal to head_size
     output_stride_0: tl.int64,  # int
-    output_stride_1: tl.int64,  # int, should be equal to head_size
+    output_stride_1,  # int, should be equal to head_size
     BLOCK_SIZE: tl.constexpr,  # int
     PHYSICAL_BLOCK_SIZE: tl.constexpr,  # int
     HEAD_SIZE: tl.constexpr,  # int
@@ -87,6 +87,7 @@ def kernel_paged_attention_2d(
     INTERLEAVED_V_PACK_FACTOR: tl.constexpr,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    SINGLE_BLOCK_TILE: tl.constexpr = False,
 ):
     seq_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -95,7 +96,9 @@ def kernel_paged_attention_2d(
         cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
         cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
-        if cur_batch_query_len > 1:
+        # FULL graphs may pad the request dimension with zero-length rows.
+        # This kernel handles exactly one query token per request.
+        if cur_batch_query_len != 1:
             return
     else:
         cur_batch_in_all_start_index = seq_idx
@@ -157,10 +160,17 @@ def kernel_paged_attention_2d(
         # Supports non-contiguous mapping
         # from logical blocks to physical blocks
         abs_token_idx = start_n + offs_n
-        l_block_idx = abs_token_idx // PHYSICAL_BLOCK_SIZE
-        # Vectorized loading of physical block IDs
-        p_block_idx = tl.load(block_tables_ptr + block_table_offset + l_block_idx)
-        internal_offsets = abs_token_idx % PHYSICAL_BLOCK_SIZE
+        if SINGLE_BLOCK_TILE:
+            # The tile lies inside one physical block: load its ID once.
+            p_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + start_n // PHYSICAL_BLOCK_SIZE
+            ) + tl.zeros([BLOCK_SIZE], dtype=tl.int32)
+            internal_offsets = start_n % PHYSICAL_BLOCK_SIZE + offs_n
+        else:
+            l_block_idx = abs_token_idx // PHYSICAL_BLOCK_SIZE
+            # Vectorized loading of physical block IDs
+            p_block_idx = tl.load(block_tables_ptr + block_table_offset + l_block_idx)
+            internal_offsets = abs_token_idx % PHYSICAL_BLOCK_SIZE
 
         # 5D addressing logic of K
         k_offset = (
@@ -282,10 +292,10 @@ def kernel_paged_attention_2d(
         acc = acc * tl.load(out_scale_inv)
         acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
 
-    output_offset = (
-        cur_batch_in_all_start_index * output_stride_0
-        + query_head_idx * output_stride_1
-    )
+    # Keep the per-head offsets 32-bit: on gfx942 the i64 form is miscompiled
+    # (head stride replaced by an unrelated spilled SGPR) in high-spill variants.
+    output_ptr += cur_batch_in_all_start_index * output_stride_0
+    output_offset = query_head_idx * output_stride_1
 
     tl.store(
         output_ptr + output_offset[:, None] + tl.arange(0, HEAD_SIZE_PADDED)[None, :],
@@ -386,7 +396,11 @@ def chunked_prefill_paged_decode(
 
     num_queries_per_kv_padded = max(triton.next_power_of_2(num_queries_per_kv), 16)
 
-    from vllm.platforms.rocm import use_rocm_custom_paged_attention
+    from vllm.platforms.rocm import (
+        on_gfx115x,
+        on_rdna,
+        use_rocm_custom_paged_attention,
+    )
 
     use_custom = use_rocm_custom_paged_attention(
         query.dtype,
@@ -462,6 +476,18 @@ def chunked_prefill_paged_decode(
         # via the l_block_idx/internal_offsets addressing logic.
         MAX_TRITON_BLOCK_SIZE = 128
         TRITON_BLOCK_SIZE = min(block_size, MAX_TRITON_BLOCK_SIZE) if is_pow2 else 32
+        # gfx115x: heads wider than 128 decode faster with 16-token tiles, and
+        # for heads of 128 and wider a tile that never crosses a physical block
+        # can read its block ID once (slower for 64-wide heads). Both are slower
+        # on gfx1201, so they stay off on other GPUs.
+        if on_gfx115x() and head_size > 128:
+            TRITON_BLOCK_SIZE = min(TRITON_BLOCK_SIZE, 16)
+        single_block_tile = (
+            on_gfx115x()
+            and head_size >= 128
+            and real_block_size > TRITON_BLOCK_SIZE
+            and real_block_size % TRITON_BLOCK_SIZE == 0
+        )
         if is_block_table_ptr:
             # Using the physical base address of tensors
             kv_element_size = key_cache.element_size()
@@ -476,6 +502,14 @@ def chunked_prefill_paged_decode(
             )
         else:
             processed_block_table = block_table.to(torch.int32)
+
+        # RDNA: more warps and no pipelining for large tiles; num_stages=1 also
+        # avoids bad decode output on gfx12 with Triton buffer ops (#62697).
+        launch_kwargs: dict[str, int] = {}
+        tile_size = TRITON_BLOCK_SIZE * triton.next_power_of_2(head_size)
+        if on_rdna() and (TRITON_BLOCK_SIZE >= 32 or tile_size >= 4096):
+            num_warps = 16 if tile_size >= 8192 else 8 if tile_size >= 4096 else 4
+            launch_kwargs = {"num_warps": num_warps, "num_stages": 1}
 
         kernel_paged_attention_2d[
             (
@@ -524,4 +558,6 @@ def chunked_prefill_paged_decode(
             USE_SINKS=sinks is not None,
             USE_FP8=output_scale is not None,
             INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
+            SINGLE_BLOCK_TILE=single_block_tile,
+            **launch_kwargs,
         )
