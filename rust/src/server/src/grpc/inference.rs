@@ -342,6 +342,13 @@ async fn generate_stream_responses(
                     },
                 finished,
             }) => {
+                // An error before any token ends the RPC with the status alone.
+                if let Some(f) = finished.as_deref()
+                    && f.usage.output_token_count == 0
+                    && let Some(status) = convert::finish_error_status(&f.finish_reason)
+                {
+                    return Err(status);
+                }
                 if let Some(mut mask) = delta_sampling_mask {
                     sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
                 }

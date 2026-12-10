@@ -409,7 +409,7 @@ pub fn to_sequence_output(
 }
 
 /// The status that ends the RPC of a request the engine failed. A stream sends
-/// it after the terminal `ERROR` output.
+/// it after the terminal `ERROR` output once a token was generated.
 pub fn finish_error_status(finish_reason: &FinishReason) -> Option<Status> {
     let FinishReason::Error(error) = finish_reason else {
         return None;

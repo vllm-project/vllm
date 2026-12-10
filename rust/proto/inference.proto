@@ -303,8 +303,9 @@ message FinishInfo {
     STOP = 2;  // Stop string/token or EOS encountered
     ABORTED = 3;  // Request aborted/cancelled
     REPETITION = 4;  // Repeated token pattern detected
-    // The engine failed during generation. The RPC then ends with the error's
-    // status, as it does for clients that do not know this value.
+    // The engine failed after generating at least one token. The RPC then ends
+    // with the error's status, as it does for clients that do not know this
+    // value. A failure before any token ends the RPC with the status alone.
     ERROR = 5;
   }
 
