@@ -47,6 +47,15 @@ typedef float f4v __attribute__((ext_vector_type(4)));
 typedef int i4v __attribute__((ext_vector_type(4)));
 typedef uint32_t u4v __attribute__((ext_vector_type(4)));
 typedef uint32_t u2v __attribute__((ext_vector_type(2)));
+typedef _Float16 h8v __attribute__((ext_vector_type(8)));
+typedef long l2v __attribute__((ext_vector_type(2)));
+
+  // gfx950 (CDNA4) has double-depth MFMAs. Two gfx942 steps fuse into one: each
+  // lane group concatenates its A bytes/halves of both steps and its B the same
+  // way, so every product pairs exactly as before and the sums are unchanged.
+  #if defined(__gfx950__)
+    #define OCTAVE_CDNA4_MFMA 1
+  #endif
 
 constexpr int KT = 16;                       // tokens per tile
 [[maybe_unused]] constexpr int FR = D / 16;  // 16-dim output fragments
@@ -334,10 +343,22 @@ __global__ __launch_bounds__(NT1) void prefix_attn(
       const int tq = 16 * j + 4 * gq;
       if constexpr (KC) {
         i4v Si = {0, 0, 0, 0};
-    #pragma unroll
+    #ifdef OCTAVE_CDNA4_MFMA
+      #pragma unroll
+        for (int s = 0; s < 8; s += 2) {
+          const l2v a = {*(const long*)(krow + 32 * s),
+                         *(const long*)(krow + 32 * (s + 1))};
+          const l2v b = {Q[s], Q[s + 1]};
+          Si = __builtin_amdgcn_mfma_i32_16x16x64_i8(__builtin_bit_cast(i4v, a),
+                                                     __builtin_bit_cast(i4v, b),
+                                                     Si, 0, 0, 0);
+        }
+    #else
+      #pragma unroll
         for (int s = 0; s < 8; ++s)
           Si = __builtin_amdgcn_mfma_i32_16x16x32_i8(
               *(const long*)(krow + 32 * s), Q[s], Si, 0, 0, 0);
+    #endif
     #pragma unroll
         for (int e = 0; e < 4; ++e)
           Sf[j][e] = sKs[bf][0][tq + e] * (float)Si[e];
@@ -345,10 +366,22 @@ __global__ __launch_bounds__(NT1) void prefix_attn(
     #pragma unroll
         for (int b = 0; b < 4; ++b) {
           i4v Si = {0, 0, 0, 0};
-    #pragma unroll
+    #ifdef OCTAVE_CDNA4_MFMA
+          {
+            const int s = 2 * b;
+            const l2v a = {*(const long*)(krow + 32 * s),
+                           *(const long*)(krow + 32 * (s + 1))};
+            const l2v qb = {Q[s], Q[s + 1]};
+            Si = __builtin_amdgcn_mfma_i32_16x16x64_i8(
+                __builtin_bit_cast(i4v, a), __builtin_bit_cast(i4v, qb), Si, 0,
+                0, 0);
+          }
+    #else
+      #pragma unroll
           for (int s = 2 * b; s < 2 * b + 2; ++s)
             Si = __builtin_amdgcn_mfma_i32_16x16x32_i8(
                 *(const long*)(krow + 32 * s), Q[s], Si, 0, 0, 0);
+    #endif
     #pragma unroll
           for (int e = 0; e < 4; ++e)
             Sf[j][e] += sKs[bf][b][tq + e] * (float)Si[e];
@@ -388,15 +421,32 @@ __global__ __launch_bounds__(NT1) void prefix_attn(
       for (int c = 0; c < FR; ++c) O[c] *= alpha;
     }
 
-    // O^T += V^T x P^T: A = V^T[dim 16 c + col][tokens 16 j + 4 gq .. + 3].
-    #pragma unroll
+      // O^T += V^T x P^T: A = V^T[dim 16 c + col][tokens 16 j + 4 gq .. + 3].
+    #ifdef OCTAVE_CDNA4_MFMA
+    {
+      // Both sub-tiles in one 16x16x32 MFMA: tokens {4 gq .. +3, 16 + 4 gq ..}.
+      const _Float16* vrow = &sV[bf][col * VST1 + 4 * gq];
+      const h8v pb8 =
+          __builtin_shufflevector(pb[0], pb[1], 0, 1, 2, 3, 4, 5, 6, 7);
+      #pragma unroll
+      for (int c = 0; c < FR; ++c) {
+        const h4v v0 = *(const h4v*)(vrow + 16 * c * VST1);
+        const h4v v1 = *(const h4v*)(vrow + 16 * c * VST1 + 16);
+        O[c] = __builtin_amdgcn_mfma_f32_16x16x32_f16(
+            __builtin_shufflevector(v0, v1, 0, 1, 2, 3, 4, 5, 6, 7), pb8, O[c],
+            0, 0, 0);
+      }
+    }
+    #else
+      #pragma unroll
     for (int j = 0; j < 2; ++j) {
       const _Float16* vrow = &sV[bf][col * VST1 + 16 * j + 4 * gq];
-    #pragma unroll
+      #pragma unroll
       for (int c = 0; c < FR; ++c)
         O[c] = __builtin_amdgcn_mfma_f32_16x16x16f16(
             *(const h4v*)(vrow + 16 * c * VST1), pb[j], O[c], 0, 0, 0);
     }
+    #endif
 
     if (i + 1 < ntiles) store(S, bf ^ 1);
     __syncthreads();
