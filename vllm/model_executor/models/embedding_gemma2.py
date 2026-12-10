@@ -495,7 +495,7 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
         #   Total = num_soft_tokens + 2 + 7
         add_ts = video_kwargs.get("add_timestamps", False)
         ts_slack = 7 if add_ts else 0
-        tokens["video"] = max_frames * (video_max_soft + 2 + ts_slack)
+        tokens["video"] = min(seq_len, max_frames * (video_max_soft + 2 + ts_slack))
         return tokens
 
     def get_video_frame_size_with_most_features(

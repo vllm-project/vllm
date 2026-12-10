@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 from transformers import AutoConfig, AutoProcessor
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.processing.context import TimingContext
 from vllm.multimodal.processing.inputs import ProcessorInputs
 
@@ -77,6 +78,37 @@ def test_video_budget_covers_processor_frames():
 
     assert _video_budget(None, loader_cap) == _video_budget(None)
     assert _video_budget({"max_frames": 8}, loader_cap) < _video_budget(None)
+
+
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"videos_kwargs": {"max_frames": 256}},
+        {"videos_kwargs": {"max_soft_tokens": 280}},
+    ],
+)
+def test_video_budget_fits_unchunked_step_at_context(
+    mm_processor_kwargs: dict[str, object],
+):
+    ctx = build_model_context(
+        MODEL_ID,
+        mm_processor_kwargs=mm_processor_kwargs,
+        model_config_kwargs={"max_model_len": 8192},
+        limit_mm_per_prompt={"image": 0, "audio": 0, "video": 1},
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=8192,
+        max_num_batched_tokens=8192,
+        disable_chunked_mm_input=True,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+
+    assert budget.mm_max_toks_per_item["video"] == 8192
 
 
 @pytest.mark.parametrize(
