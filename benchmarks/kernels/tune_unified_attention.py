@@ -41,7 +41,7 @@ Each pair is [Q, KV]. The file replaces the sequence/batch range options;
 model properties still come from `--model`. No file is needed for CLI inputs.
 
 Set `VLLM_TRITON_USE_TD=0` for pointer loads or `1` for tensor descriptors.
-The default follows serving: tensor descriptors on XPU, pointer loads on CUDA.
+Tensor descriptors are enabled by default on XPU.
 Each run tunes one mode, with separate configs for TD and pointer loads.
 """
 
@@ -62,7 +62,6 @@ from pathlib import Path
 import torch
 
 from vllm import envs
-from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config, get_hf_text_config
 from vllm.triton_utils import triton
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -86,7 +85,7 @@ def candidate_configs(static, is_3d):
     """Generate candidates with BMG's accumulator and 3D GRF limits."""
     target = triton.runtime.driver.active.get_current_target()
     is_bmg = target.backend == "xpu" and target.arch.get("arch") == "bmg"
-    grf_modes = ("default", "256") if target.backend == "xpu" else (None,)
+    grf_modes = ("default", "256")
     if is_bmg and is_3d:
         grf_modes = ("256",)
     padded_head_size = triton.next_power_of_2(static.head_size)
@@ -200,7 +199,7 @@ def model_workloads(args):
         raise ValueError("Specify --dtype bfloat16, float16 or fp8 for this model")
     use_td = envs.VLLM_TRITON_USE_TD
     if use_td is None:
-        use_td = current_platform.is_xpu()
+        use_td = True
     if args.block_size % 16:
         raise ValueError("block_size must be divisible by 16")
     if use_td and dtype == "float8_e4m3fn" and args.block_size % 32:
@@ -455,7 +454,7 @@ def benchmark_callable(fn, device, warmup_ms=WARMUP_MS, rep_ms=REP_MS):
         eager_ms = max((time.perf_counter_ns() - started) / 5e6, 1e-6)
         calls = 10
     warmup_replays = min(10000, math.ceil(warmup_ms / (calls * eager_ms)))
-    graph = backend.XPUGraph() if device.type == "xpu" else backend.CUDAGraph()
+    graph = backend.XPUGraph()
     try:
         with backend.graph(graph):
             for _ in range(calls):
@@ -619,7 +618,7 @@ def parse_args(argv=None):
         default="./",
         help="Profile output folder, or profile input folder when benchmarking",
     )
-    parser.add_argument("--device", default="xpu:0")
+    parser.add_argument("--device", default="xpu:0", help="XPU device")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--num-rounds",
@@ -761,8 +760,8 @@ def parse_args(argv=None):
 def main(args: argparse.Namespace):
     print(args)
     device = torch.device(args.device)
-    if device.type not in ("xpu", "cuda") or current_platform.is_rocm():
-        raise ValueError("Offline attention tuning currently supports XPU and CUDA")
+    if device.type != "xpu":
+        raise ValueError("Offline attention tuning currently supports XPU only")
     getattr(torch, device.type).set_device(device)
     workloads = model_workloads(args)
     print(f"{'Tuning' if args.tune else 'Benchmarking'} {len(workloads)} workloads")

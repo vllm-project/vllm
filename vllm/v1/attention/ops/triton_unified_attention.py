@@ -1510,7 +1510,7 @@ def unified_attention(
     if launch_num_stages is not None:
         launch_kwargs["num_stages"] = launch_num_stages
 
-    if is_xpu or current_platform.is_cuda():
+    if is_xpu:
         from vllm.v1.attention.ops import (
             triton_unified_attention_config as config_module,
         )

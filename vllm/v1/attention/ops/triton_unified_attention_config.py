@@ -276,7 +276,7 @@ def resolve_config(
         ):
             raise ValueError("Forced attention config is invalid for this workload")
         return config
-    if not eligible or device.type not in ("xpu", "cuda"):
+    if not eligible or device.type != "xpu":
         return None
     static, workload = key
     index = device.index
