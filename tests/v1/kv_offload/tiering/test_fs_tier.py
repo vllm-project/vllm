@@ -51,12 +51,15 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.tiering.base import TransferJob
+from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.manager import (
+    TieringTransferJob,
+)
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 # ---------------------------------------------------------------------------
@@ -67,6 +70,10 @@ _NUM_BLOCKS = 8
 _BLOCK_ELEMENTS = 128 * mmap.PAGESIZE  # 2MB per block for pagesize 4096.
 _DTYPE: torch.dtype = torch.float32
 _CTX = ReqContext(req_id="test")
+
+
+def _parent_ctx(view, lock=None):
+    return ParentContext(lock or threading.Lock(), view)
 
 
 def _make_offloading_spec(
@@ -125,21 +132,37 @@ def make_job(
     keys: list[OffloadKey],
     chunk_ids: list[int] | None = None,
     is_promotion: bool = False,
+    req_context: ReqContext = _CTX,
 ) -> TransferJob:
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
-    return TransferJob(
+    if is_promotion:
+        chunk_ids_list = list(chunk_ids)
+        return TieringTransferJob(
+            is_promotion=True,
+            job_id=job_id,
+            req_context=req_context,
+            keys=keys,
+            alloc_fn=lambda k, ctx: (
+                list(k),
+                np.array(chunk_ids_list, dtype=np.int32),
+            ),
+        )
+    return TieringTransferJob(
+        is_promotion=False,
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int64),
-        is_promotion=is_promotion,
-        req_context=_CTX,
+        req_context=req_context,
     )
 
 
 def drain(tier: FileSystemTierManager) -> list:
-    """Block until all in-flight jobs finish, then collect results."""
-    tier.drain_jobs()
+    """Block until all in-flight jobs finish, then collect results.
+    Waits on the pool directly: drain_jobs() may drop loads that have not
+    started yet.
+    """
+    tier._pool.wait_idle()
     return list(tier.get_finished_jobs())
 
 
@@ -152,7 +175,9 @@ def lookup_and_wait(
     """Perform a full async lookup cycle and return resolved results."""
     for k in keys:
         tier.lookup(k, ctx)
-    tier.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not tier._lookup_manager._pending_results.empty():
@@ -198,7 +223,7 @@ def fs_tier(tmp_path):
     mock_view = memoryview(tensor.numpy())
     tier = FileSystemTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=mock_view,
+        parent_ctx=_parent_ctx(mock_view),
         tier_type="fs",
         root_dir=str(tmp_path),
         n_read_threads=4,
@@ -214,7 +239,7 @@ def fs_tier_with_events(tmp_path):
     mock_view = memoryview(tensor.numpy())
     tier = FileSystemTierManager(
         offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
-        primary_kv_view=mock_view,
+        parent_ctx=_parent_ctx(mock_view),
         tier_type="fs",
         root_dir=str(tmp_path),
         n_read_threads=4,
@@ -345,7 +370,7 @@ def test_invalid_path_raises_at_construction():
     with pytest.raises(OSError):
         FileSystemTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=mock_view,
+            parent_ctx=_parent_ctx(mock_view),
             tier_type="fs",
             root_dir="/dev/null/invalid_path",
         )
@@ -358,7 +383,7 @@ def test_invalid_locality_raises_at_construction(tmp_path, locality):
     with pytest.raises(ValueError, match="Locality"):
         FileSystemTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=memoryview(tensor.numpy()),
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
             tier_type="fs",
             root_dir=str(tmp_path),
             locality=locality,
@@ -375,7 +400,7 @@ def test_factory_forwards_locality_to_fs_tier(tmp_path):
             "n_write_threads": 1,
             "locality": "LOCAL",
         },
-        memoryview(tensor.numpy()),
+        _parent_ctx(memoryview(tensor.numpy())),
         _MOCK_OFFLOADING_SPEC,
     )
     try:
@@ -403,7 +428,7 @@ def test_access_mode_sets_can_read_and_can_write(
     kwargs = {} if access_mode is None else {"access_mode": access_mode}
     tier = FileSystemTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=memoryview(tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         n_read_threads=1,
@@ -424,7 +449,7 @@ def test_invalid_access_mode_raises_at_construction(tmp_path, access_mode):
     with pytest.raises(ValueError, match="Invalid access_mode"):
         FileSystemTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=memoryview(tensor.numpy()),
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
             tier_type="fs",
             root_dir=str(tmp_path),
             access_mode=access_mode,
@@ -441,7 +466,7 @@ def test_factory_forwards_access_mode_to_fs_tier(tmp_path):
             "n_write_threads": 1,
             "access_mode": "read",
         },
-        memoryview(tensor.numpy()),
+        _parent_ctx(memoryview(tensor.numpy())),
         _MOCK_OFFLOADING_SPEC,
     )
     try:
@@ -459,7 +484,7 @@ def test_read_access_mode_writes_nothing_and_serves_a_shared_cache(tmp_path):
     expected = writer_tensor[0].clone()
     writer = FileSystemTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=memoryview(writer_tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
         tier_type="fs",
         root_dir=root,
         n_read_threads=1,
@@ -480,7 +505,7 @@ def test_read_access_mode_writes_nothing_and_serves_a_shared_cache(tmp_path):
     reader_tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
     reader = FileSystemTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=memoryview(reader_tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
         tier_type="fs",
         root_dir=read_root,
         n_read_threads=1,
@@ -497,7 +522,7 @@ def test_read_access_mode_writes_nothing_and_serves_a_shared_cache(tmp_path):
     reader_tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
     reader = FileSystemTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=memoryview(reader_tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
         tier_type="fs",
         root_dir=root,
         n_read_threads=1,
@@ -691,7 +716,7 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
     tensor = _page_aligned_rand_tensor(4, _BLOCK_ELEMENTS)
     tier = FileSystemTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=memoryview(tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         n_read_threads=4,
@@ -934,7 +959,9 @@ def test_failed_load_after_abort_does_not_break_newer_probe(fs_tier):
     tier.on_request_finished(ctx_a)
 
     assert tier.lookup(k, ctx_b) == LookupResult.RETRY
-    tier.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
     deadline = time.monotonic() + 1.0
     while tier._lookup_manager._pending_results.empty():
         assert time.monotonic() < deadline
@@ -1081,7 +1108,10 @@ def test_successful_store_emits_stored_event(fs_tier_with_events):
     """A completed store job emits one stored event with the job's keys."""
     tier = fs_tier_with_events
     keys = [key(1), key(2)]
-    tier.submit_store(make_job(1, keys, [0, 1]))
+    ctx = ReqContext(req_id="fs-writer")
+    ctx.set_offload_key_position(keys[0], 16)
+    ctx.set_offload_key_position(keys[1], 32)
+    tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
     assert all(r.success for r in drain(tier))
 
     events = list(tier.take_events())
@@ -1090,9 +1120,16 @@ def test_successful_store_emits_stored_event(fs_tier_with_events):
     assert events[0].medium == Medium.STORAGE
     assert events[0].locality is Locality.LOCAL
     assert not events[0].removed
-    assert events[0].req_context is _CTX
+    assert events[0].req_id == "fs-writer"
+    assert events[0].positions == [16, 32]
     # take_events drains the buffer.
     assert list(tier.take_events()) == []
+
+    tier.submit_store(make_job(2, [key(3)], [2]))
+    assert all(r.success for r in drain(tier))
+    [unpositioned] = list(tier.take_events())
+    assert unpositioned.req_id == _CTX.req_id
+    assert unpositioned.positions == [None]
 
 
 @pytest.mark.parametrize(
@@ -1104,7 +1141,7 @@ def test_store_event_uses_configured_locality(tmp_path, locality, expected):
     locality_config = {} if locality is None else {"locality": locality}
     tier = FileSystemTierManager(
         offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
-        primary_kv_view=memoryview(tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         enable_kv_events=True,
@@ -1206,7 +1243,7 @@ def test_events_require_global_kv_events_flag(tmp_path):
     tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
     tier = FileSystemTierManager(
         offloading_spec=_make_offloading_spec(enable_kv_cache_events=False),
-        primary_kv_view=memoryview(tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         enable_kv_events=True,
@@ -1223,7 +1260,7 @@ def test_events_require_global_kv_events_flag(tmp_path):
         tier.shutdown()
 
 
-def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path):
+def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_lock):
     """A GPU->CPU->fs cascade surfaces the tier-owned FS stored event via the
     TieringOffloadingManager's aggregated take_events()."""
     from vllm.v1.kv_offload.tiering.manager import (
@@ -1238,25 +1275,32 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path):
     primary = CPUPrimaryTierOffloadingManager(num_chunks=4, mmap_region=mock_region)
     tier = FileSystemTierManager(
         offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
-        primary_kv_view=primary.get_kv_memoryview(),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
         tier_type="fs",
         root_dir=str(tmp_path),
         enable_kv_events=True,
     )
-    manager = TieringOffloadingManager(primary_tier=primary, secondary_tiers=[tier])
+    manager = TieringOffloadingManager(
+        primary_tier=primary, secondary_tiers=[tier], lock=manager_lock
+    )
     try:
         keys = [key(1), key(2)]
-        manager.on_new_request(_CTX)
+        req_ctx = ReqContext(req_id="cascade")
+        for i, k in enumerate(keys):
+            req_ctx.set_offload_key_position(k, (i + 1) * 16)
+        manager.on_new_request(req_ctx)
         assert (
-            manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(keys, req_ctx, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
         manager.complete_store(
-            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            keys, req_ctx, trigger=StoreTrigger.ON_COMPUTE
         )  # cascades to the fs tier
 
         events: list[OffloadingEvent] = []
-        ctx = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+        ctx = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not events:
             manager.on_schedule_end(ctx)
@@ -1265,9 +1309,10 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path):
 
         fs_events = [e for e in events if e.medium == Medium.STORAGE]
         assert len(fs_events) == 1
-        assert set(fs_events[0].keys) == set(keys)
+        assert fs_events[0].keys == keys
         assert not fs_events[0].removed
-        assert fs_events[0].req_context is _CTX
+        assert fs_events[0].req_id == "cascade"
+        assert fs_events[0].positions == [16, 32]
     finally:
         tier.shutdown()
 
@@ -1319,7 +1364,7 @@ def test_fs_tier_cross_tp_round_trip(tmp_path, canonical, writer_tp, reader_tp):
     keys = [key(7), key(8)]
     writer = FileSystemTierManager(
         offloading_spec=writer_spec,
-        primary_kv_view=memoryview(writer_tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         n_read_threads=2,
@@ -1336,7 +1381,7 @@ def test_fs_tier_cross_tp_round_trip(tmp_path, canonical, writer_tp, reader_tp):
     reader_tensor = _page_aligned_zero_tensor(4, reader_size, torch.uint8)
     reader = FileSystemTierManager(
         offloading_spec=reader_spec,
-        primary_kv_view=memoryview(reader_tensor.numpy()),
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
         tier_type="fs",
         root_dir=str(tmp_path),
         n_read_threads=2,
@@ -1379,7 +1424,7 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
                 tiers.append(
                     FileSystemTierManager(
                         offloading_spec=spec,
-                        primary_kv_view=memoryview(tensor.numpy()),
+                        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
                         tier_type="fs",
                         root_dir=str(tmp_path),
                     )
@@ -1411,3 +1456,200 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     finally:
         for tier in tiers:
             tier.shutdown()
+
+
+class TestFSPromotion:
+    """Test deferred promotion. FS tier defers allocation by default."""
+
+    def test_submit_load_rejects_materialized_promotion_job(self, fs_tier):
+        """A promotion job materialized on the scheduler thread is a bug: the
+        FS tier defers allocation, so the second materialize() in load_task is
+        a double call. The worker stashes the error and get_finished_jobs()
+        re-raises it on the polling (scheduler) thread."""
+        tier, _ = fs_tier
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        drain(tier)
+
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=2,
+            req_context=_CTX,
+            keys=[key(1)],
+            alloc_fn=lambda k, ctx: ([key(1)], np.array([0], dtype=np.int32)),
+        )
+        job.materialize()  # Simulates allocation on the scheduler thread
+        tier.submit_load(job)
+
+        with pytest.raises(AssertionError, match="materialized more than once"):
+            drain(tier)
+
+    def test_promotion_allocation_failure(self, fs_tier):
+        """alloc_fn returning None → materialize() redeems to None and the job
+        finishes with zero keys."""
+        tier, _ = fs_tier
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=42,
+            req_context=_CTX,
+            keys=[key(1), key(2)],
+            alloc_fn=lambda keys, ctx: None,
+        )
+        tier.submit_load(job)
+        results = drain(tier)
+
+        # The claim was never acquired; the job finishes with zero keys.
+        assert not job.is_materialized()
+
+        assert len(results) == 1
+        result = results[0]
+        assert result.job_id == 42
+        assert result.success
+        assert result.successful_keys is None
+
+    def test_promotion_primary_key_availability(self, fs_tier):
+        """alloc_fn controls which subset of requested keys are loaded from FS.
+
+        Three sub-cases exercised in sequence,
+          - None cached:  alloc returns all 4 keys → all 4 loaded
+          - Half cached:  alloc returns 2 keys     → only those 2 loaded
+          - All cached:   alloc returns 0 keys     → no FS reads, job still succeeds.
+        """
+        tier, _ = fs_tier
+        all_keys = [key(1), key(2), key(3), key(4)]
+
+        # Store all four files on disk so every sub-case can request any key.
+        tier.submit_store(make_job(1, all_keys, [0, 1, 2, 3]))
+        drain(tier)
+
+        # None cached
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=10,
+            req_context=_CTX,
+            keys=all_keys,
+            alloc_fn=lambda req_keys, ctx: (
+                list(req_keys),
+                np.array([0, 1, 2, 3], dtype=np.int32),
+            ),
+        )
+        tier.submit_load(job)
+        result = drain(tier)[0]
+        assert result.success is True
+        assert set(job.keys) == set(all_keys)
+        assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+        # Half cached
+        uncached = all_keys[2:]
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=11,
+            req_context=_CTX,
+            keys=all_keys,
+            alloc_fn=lambda req_keys, ctx: (
+                list(uncached),
+                np.array([0, 1], dtype=np.int32),
+            ),
+        )
+        tier.submit_load(job)
+        result = drain(tier)[0]
+        assert result.success is True
+        assert set(job.keys) == set(uncached)
+        assert list(job.chunk_ids) == [0, 1]
+
+        # All cached
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=12,
+            req_context=_CTX,
+            keys=all_keys,
+            alloc_fn=lambda req_keys, ctx: ([], np.array([], dtype=np.int32)),
+        )
+        tier.submit_load(job)
+        result = drain(tier)[0]
+        assert result.success is True
+        assert len(list(job.keys)) == 0
+        assert len(list(job.chunk_ids)) == 0
+
+    def test_promotion_fs_file_availability(self, fs_tier):
+        """FS file availability determines promotion success and partial-success
+        reporting.
+
+        Three sub-cases, each using its own keys and non-overlapping chunk slots:
+          - All files present:  full success, successful_keys is None.
+          - Half files present: partial failure, successful_keys holds the loaded half.
+          - No files present:   immediate failure, successful_keys is None.
+        """
+        tier, _ = fs_tier
+
+        # All files present → full success
+        all_keys = [key(1), key(2), key(3), key(4)]
+        tier.submit_store(make_job(1, all_keys, [0, 1, 2, 3]))
+        drain(tier)
+
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=20,
+            req_context=_CTX,
+            keys=all_keys,
+            alloc_fn=lambda req_keys, ctx: (
+                list(req_keys),
+                np.array([0, 1, 2, 3], dtype=np.int32),
+            ),
+        )
+        tier.submit_load(job)
+        result = drain(tier)[0]
+        assert result.success is True
+        assert result.successful_keys is None  # all loaded; no partial set reported
+        assert set(job.keys) == set(all_keys)
+        assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+        # Half files deleted; partial failure
+        # Delete files for key(3) and key(4); key(1) and key(2) remain on disk.
+        for k in all_keys[2:]:
+            path = tier.file_mapper.get_file_name(k)
+            if os.path.exists(path):
+                os.remove(path)
+
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=21,
+            req_context=_CTX,
+            keys=all_keys,
+            alloc_fn=lambda req_keys, ctx: (
+                list(req_keys),
+                np.array([0, 1, 2, 3], dtype=np.int32),
+            ),
+        )
+        tier.submit_load(job)
+        result = drain(tier)[0]
+        assert result.success is False
+        assert result.successful_keys is not None
+        assert set(result.successful_keys) == {key(1), key(2)}
+        # The claim reflects the full originally-requested set, not just what
+        # loaded
+        assert set(job.keys) == set(all_keys)
+        assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+        # All files deleted → nothing loaded
+        for k in all_keys[:2]:
+            path = tier.file_mapper.get_file_name(k)
+            if os.path.exists(path):
+                os.remove(path)
+
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=22,
+            req_context=_CTX,
+            keys=all_keys,
+            alloc_fn=lambda req_keys, ctx: (
+                list(req_keys),
+                np.array([0, 1, 2, 3], dtype=np.int32),
+            ),
+        )
+        tier.submit_load(job)
+        result = drain(tier)[0]
+        assert result.success is False
+        assert result.successful_keys is None  # nothing loaded before the first failure
+        # The claim still reflects the full originally-requested set
+        assert set(job.keys) == set(all_keys)
+        assert list(job.chunk_ids) == [0, 1, 2, 3]

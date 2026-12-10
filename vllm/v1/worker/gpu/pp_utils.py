@@ -4,15 +4,13 @@
 
 from collections import deque
 from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.distributed.parallel_state import (
-    get_pp_group,
-    get_tensor_model_parallel_world_size,
-)
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -42,6 +40,19 @@ class PendingRecv:
     draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
 
 
+@dataclass(slots=True)
+class DeferredRecv:
+    """Sampled-token receive not yet posted."""
+
+    num_reqs: int
+    sample_len: int
+    recv_drafts: bool
+    idx_mapping: torch.Tensor  # [num_reqs]
+    idx_mapping_np: np.ndarray  # [num_reqs]
+    need_sampled_mask: np.ndarray  # [num_reqs]
+    gen_at_receive_np: np.ndarray  # [num_reqs]
+
+
 def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
     """Return a bool array of shape `[input_batch.num_reqs]` marking requests
     with outputs that might be needed in a subsequent (decode) step.
@@ -68,6 +79,14 @@ class PPHandler:
     them, and otherwise a dedicated NCCL communicator (sibling of the PP
     `device_group`), so they do not serialize on the wire with the
     inter-stage hidden-state p2p ops.
+
+    With NCCL broadcasts, non-last ranks post step T's receive at the end of
+    step T+pp_size-1, not after step T's forward, where it would hold a CU
+    until the last rank samples step T. It must precede the next step's
+    activation receive: the broadcast is relayed between non-last ranks, so
+    where streams share a hardware queue (ROCm) the two can deadlock.
+    Copy-engine receives are posted at once: their wait holds no SMs, and the
+    last rank's next send waits for them.
     """
 
     def __init__(
@@ -80,6 +99,7 @@ class PPHandler:
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
+        self._broadcast_ready = False
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -89,7 +109,7 @@ class PPHandler:
         ring_depth = get_pp_group().world_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             ring_depth = 1
-        self.queue: deque[PendingRecv | None] = (
+        self.queue: deque[PendingRecv | DeferredRecv | None] = (
             deque() if self.is_last_rank else deque([None] * ring_depth)
         )
 
@@ -123,8 +143,8 @@ class PPHandler:
         # Whether positions depend on encoder outputs, which only the first
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
-        # The model's SupportsPP.pp_intermediate_tensors_are_sequence_sharded.
-        self.sequence_sharded = False
+        # The intermediate tensors this stage receives sharded across TP ranks.
+        self.sequence_parallel: frozenset[str] = frozenset()
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -168,19 +188,47 @@ class PPHandler:
             | {key: intermediate_tensors[key] for key in self.upstream_aux_keys}
         )
 
-    def add_positions_buffer(
+    def allocate_intermediate_tensors(
         self,
-        intermediate_tensors: IntermediateTensors,
+        model: torch.nn.Module,
+        dtype: torch.dtype,
         max_num_tokens: int,
-        num_dims: int,
-    ) -> None:
-        """Add the relayed positions to the persistent intermediate tensors,
-        which every PP transport checks received tensors against."""
-        if not self.relay_positions:
-            return
-        intermediate_tensors[PP_POSITIONS_KEY] = torch.zeros(
-            (max_num_tokens, num_dims), dtype=torch.int64, device=self.device
+        num_position_dims: int,
+    ) -> IntermediateTensors:
+        """What a non-first stage receives: the intermediate tensors its model
+        declares, as it allocates them, plus the positions the first stage
+        relays and the aux hidden states earlier stages take."""
+        tensors = model.make_empty_intermediate_tensors(
+            max_num_tokens, dtype, self.device
         )
+        # A model declares a tensor sequence parallel by allocating one TP
+        # rank's rows of it.
+        rows = {k: t.shape[0] for k, t in tensors.items()}
+        self.sequence_parallel = frozenset(
+            k for k, n in rows.items() if n != max_num_tokens
+        )
+        if self.sequence_parallel:
+            sp_rows = cdiv(max_num_tokens, get_tp_group().world_size)
+            assert all(rows[k] == sp_rows for k in self.sequence_parallel), (
+                f"Intermediate tensors of {rows} rows for {max_num_tokens} tokens"
+            )
+        if self.relay_positions:
+            tensors[PP_POSITIONS_KEY] = torch.zeros(
+                (max_num_tokens, num_position_dims),
+                dtype=torch.int64,
+                device=self.device,
+            )
+        if self.upstream_aux_keys:
+            from vllm.model_executor.models.interfaces import get_eagle_decoder
+
+            decoder = cast(torch.nn.Module, get_eagle_decoder(model))
+            for key in self.upstream_aux_keys:
+                tensors[key] = torch.zeros(
+                    (max_num_tokens, decoder.config.hidden_size),
+                    dtype=decoder.aux_hidden_state_dtype or dtype,
+                    device=self.device,
+                )
+        return tensors
 
     def send_positions(
         self, output_intermediate_tensors: IntermediateTensors, positions: torch.Tensor
@@ -206,29 +254,68 @@ class PPHandler:
         received = intermediate_tensors[PP_POSITIONS_KEY][:num_tokens]
         positions[..., :num_tokens].copy_(received.movedim(0, -1))
 
-    def check_sequence_shard(
+    def intermediate_tensor_inputs(
+        self, persistent: IntermediateTensors, num_tokens: int
+    ) -> IntermediateTensors:
+        """Views of the persistent intermediate tensors for a batch padded to
+        `num_tokens`: `cdiv(num_tokens, tp_size)` rows of the sequence-parallel
+        ones."""
+        sp_rows = cdiv(num_tokens, get_tp_group().world_size)
+        return IntermediateTensors(
+            {
+                k: v[: sp_rows if k in self.sequence_parallel else num_tokens]
+                for k, v in persistent.items()
+            }
+        )
+
+    def copy_received(
         self,
-        intermediate_tensors: IntermediateTensors,
+        persistent: IntermediateTensors,
+        received: IntermediateTensors,
         num_tokens: int,
-        num_tokens_after_padding: int,
+        num_tokens_padded: int,
     ) -> None:
-        """Raise unless the previous stage split this batch over TP as this
-        stage does. Its TP rank r sent rows [r * c, (r + 1) * c) of its padded
-        batch, c = cdiv(padded tokens, TP), which line up with this stage's
-        only if both stages pad the batch to the same c."""
-        if not self.sequence_sharded:
-            return
-        tp_size = get_tensor_model_parallel_world_size()
-        expected = min(cdiv(num_tokens_after_padding, tp_size), num_tokens)
-        received = intermediate_tensors["hidden_states"].shape[0]
-        if received != expected:
-            raise RuntimeError(
-                f"The previous PP stage sent {received} sequence-parallel rows of "
-                f"hidden states for {num_tokens} tokens, but this stage pads the "
-                f"batch to {num_tokens_after_padding} tokens and expects "
-                f"{expected} rows per TP rank. Sequence-sharded PP stages must pad "
-                "every batch alike; use the same CUDA graph mode on every stage."
+        """Copy the received tokens into the persistent intermediate tensors.
+
+        The previous stage sends the first `num_tokens` rows of each tensor, so
+        every TP rank receives `min(cdiv(padded, tp_size), num_tokens)` rows of a
+        sequence-parallel one, `padded` being that stage's padded batch size.
+        Where that differs from this stage's count, every TP rank sees it and
+        the rows are re-split for this stage's padding."""
+        tp = get_tp_group()
+        sp_rows = cdiv(num_tokens_padded, tp.world_size)
+        for k, dst in persistent.items():
+            src = received[k]
+            if k not in self.sequence_parallel:
+                src = src[:num_tokens]
+            elif src.shape[0] != min(sp_rows, num_tokens):
+                # The previous stage padded the batch to another size.
+                src = tp.all_gather(src, 0)[:num_tokens]
+                src = src[tp.rank_in_group * sp_rows :][:sp_rows]
+            # Some PP transports receive into the persistent tensors.
+            if src.data_ptr() != dst.data_ptr():
+                dst[: src.shape[0]].copy_(src)
+
+    def prepare_intermediate_tensors(
+        self,
+        persistent: IntermediateTensors,
+        received: IntermediateTensors | None,
+        positions: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> IntermediateTensors:
+        """The model's intermediate tensors for this step: what the previous
+        stage sent (nothing in dummy runs) copied into the persistent tensors,
+        as views for the padded batch. CUDA graph padding can differ between
+        stages, so only the unpadded tokens are copied."""
+        if received is not None:
+            num_tokens = input_batch.num_tokens
+            self.copy_received(
+                persistent, received, num_tokens, input_batch.num_tokens_after_padding
             )
+            self.receive_positions(received, positions, num_tokens)
+        return self.intermediate_tensor_inputs(
+            persistent, input_batch.num_tokens_after_padding
+        )
 
     def add_upstream_aux_hidden_states(
         self,
@@ -255,15 +342,21 @@ class PPHandler:
             )
         return hidden_states, aux_hidden_states
 
-    def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor | None] | None:
+    def get_prev_sampled_outputs(
+        self, has_forward: bool = True
+    ) -> dict[str, torch.Tensor | None] | None:
         """Consume the entry from pp_size steps ago and wait for its recv event,
-        then filter out entries whose request was freed since `receive`.
+        then filter out entries whose request was freed since `receive`. A step
+        without a forward calls no `receive`, so posts the next receive here.
         """
         if not self.queue:
             return None
         slot = self.queue.popleft()
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
+        assert not isinstance(slot, DeferredRecv), "posted by the previous step"
+        if not has_forward:
+            self._post_recvs(1)
         if slot is None:
             return None
 
@@ -306,24 +399,53 @@ class PPHandler:
         need_sampled_mask = compute_need_sampled_mask(input_batch)
         if need_sampled_mask is None:
             # Leave this step's reserved slot as None.
+            self._post_recvs(1)
             return False
 
         # Snapshot the per-slot generation counter so a later free of any of
         # these RequestStates request indices is detectable at consume time.
         gen_at_receive_np = self.req_idx_gen_np[input_batch.idx_mapping_np]
 
-        num_reqs = input_batch.num_reqs
+        recv = DeferredRecv(
+            input_batch.num_reqs,
+            self._sample_len(input_batch),
+            recv_drafts,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            need_sampled_mask,
+            gen_at_receive_np,
+        )
+        self.queue[-1] = recv
+        # The first receive initializes pp_broadcast; deferring it can block an
+        # activation send on a peer that has not joined yet.
+        immediate = not self._broadcast_ready or not isinstance(
+            self.broadcasts["sampled"], NcclBroadcast
+        )
+        self._broadcast_ready = True
+        self._post_recvs(len(self.queue) if immediate else 1)
+        return bool(need_sampled_mask.all())
+
+    def _post_recvs(self, num_slots: int) -> None:
+        """Post the deferred receives in the first `num_slots` slots, in step
+        order to match the last rank's broadcasts."""
+        for i in range(num_slots):
+            slot = self.queue[i]
+            if isinstance(slot, DeferredRecv):
+                self.queue[i] = self._post_recv(slot)
+
+    def _post_recv(self, recv: DeferredRecv) -> PendingRecv:
+        num_reqs = recv.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
             received = self.broadcasts["sampled"].recv(
                 {
-                    "tokens": (num_reqs, self._sample_len(input_batch)),
+                    "tokens": (num_reqs, recv.sample_len),
                     "counts": (2, num_reqs),
                 }
             )
             sampled_tokens, combined = received["tokens"], received["counts"]
             draft_tokens = None
-            if recv_drafts:
+            if recv.recv_drafts:
                 draft_tokens = self.broadcasts["drafts"].recv(
                     {"drafts": (num_reqs, self.num_speculative_steps)}
                 )["drafts"]
@@ -335,18 +457,17 @@ class PPHandler:
             combined.record_stream(self.main_stream)
             if draft_tokens is not None:
                 draft_tokens.record_stream(self.main_stream)
-        self.queue[-1] = PendingRecv(
+        return PendingRecv(
             event,
             sampled_tokens,
             num_sampled,
             num_rejected,
-            input_batch.idx_mapping,
-            input_batch.idx_mapping_np,
-            need_sampled_mask,
-            gen_at_receive_np,
+            recv.idx_mapping,
+            recv.idx_mapping_np,
+            recv.need_sampled_mask,
+            recv.gen_at_receive_np,
             draft_tokens,
         )
-        return bool(need_sampled_mask.all())
 
     def broadcast(
         self,

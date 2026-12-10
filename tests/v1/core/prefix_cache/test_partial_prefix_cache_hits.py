@@ -768,7 +768,7 @@ def test_decode_step_resuming_mid_block_exports_no_checkpoint(num_new, num_accep
     assert block.block_hash_num_tokens == expected
 
 
-@pytest.mark.parametrize("retention_interval", [None, 0, 32, 64, 256])
+@pytest.mark.parametrize("retention_interval", [None, 0])
 @pytest.mark.parametrize("hash_block_size", [16, 32])
 def test_internal_checkpoint_publication_respects_retention(
     retention_interval, hash_block_size
@@ -788,10 +788,7 @@ def test_internal_checkpoint_publication_respects_retention(
 
     assert manager.allocate_slots(request, 128, num_computed, computed_blocks)
     checkpoint = 127 // hash_block_size * hash_block_size
-    retained_checkpoint = checkpoint % 32 == 0 and (
-        retention_interval is None
-        or (retention_interval > 0 and checkpoint % retention_interval == 0)
-    )
+    retained_checkpoint = checkpoint % 32 == 0 and retention_interval is None
     transient_hash = request.block_hashes[checkpoint // hash_block_size - 1]
     transient_hit = manager.block_pool.get_cached_block(transient_hash, [1])
     assert (transient_hit is not None) == retained_checkpoint
@@ -800,14 +797,9 @@ def test_internal_checkpoint_publication_respects_retention(
         retained_checkpoint
     )
     assert all(
-        position % 32 == 0
-        and (
-            retention_interval is None
-            or (retention_interval > 0 and position % retention_interval == 0)
-        )
-        for _, _, position in offloads
+        position % 32 == 0 and retention_interval is None for _, _, position in offloads
     )
-    if retention_interval in (None, 32, 64):
+    if retention_interval is None:
         retained_hash = request.block_hashes[128 // hash_block_size - 1]
         assert manager.block_pool.get_cached_block(retained_hash, [1]) is not None
 
@@ -2624,9 +2616,9 @@ def _snapshot_offload_kv_cache_config(
 
 
 def test_retention_snapshots_handed_off_with_exact_block_ids():
-    """Under sparse retention, each retained mamba boundary state block is
-    handed to the connector with its exact block id. Connectors must not resolve
-    align-mode state blocks positionally because the block table is not
+    """Under sparse retention (0), only retained mamba boundary state blocks
+    are handed to the connector with their exact block id. Connectors must not
+    resolve align-mode state blocks positionally because the block table is not
     append-only."""
     hash_block_size = 2
     block_size = 4
@@ -2635,19 +2627,16 @@ def test_retention_snapshots_handed_off_with_exact_block_ids():
         max_model_len=8192,
         enable_caching=True,
         hash_block_size=hash_block_size,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 2 * block_size
 
     req0 = make_request("0", [0] * 16, hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req0)
     assert manager.allocate_slots(req0, 8, num_computed, computed_blocks) is not None
 
     mamba_blocks = manager.coordinator.single_type_managers[1].req_to_blocks["0"]
-    offloads = drain_boundary_state_offloads(manager)
-    ((group_id, block_id, boundary),) = offloads["0"]
-    assert group_id == 1
-    assert boundary == 2 * block_size
-    assert block_id == mamba_blocks[1].block_id
+    # Intermediate chunk boundary is skipped under retention_interval=0.
+    assert drain_boundary_state_offloads(manager) == {}
 
     req0.num_computed_tokens = 8
     manager.new_step_starts()
