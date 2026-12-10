@@ -19,9 +19,11 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     ParseContext,
 )
 from vllm.outputs import CompletionOutput
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
+from vllm.utils.mistral import is_mistral_tokenizer
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
@@ -1957,7 +1959,10 @@ def _derender_hermes_chat(
     parser_cls: type | None = None,
 ):
     tokenizer = get_tokenizer(MODEL_NAME)
-    renderer = MagicMock()
+    renderer = MagicMock(
+        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     model_config = MagicMock()
     model_config.model = MODEL_NAME
@@ -1966,8 +1971,6 @@ def _derender_hermes_chat(
         model_config,
         renderer,
         request_logger=None,
-        chat_template="{{ messages }}",
-        chat_template_content_format="auto",
         enable_auto_tools=True,
         tool_parser="hermes",
     )
@@ -2068,7 +2071,10 @@ def test_derender_chat_drops_tool_calls_with_none_tool_choice(use_stub_parser):
 
 
 def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs):
-    renderer = MagicMock()
+    renderer = MagicMock(
+        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     renderer.get_eos_token_id.return_value = tokenizer.eos_token_id
     renderer._executor = None
@@ -2080,8 +2086,6 @@ def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs)
         model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
         **kwargs,
     )
 

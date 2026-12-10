@@ -45,7 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
@@ -85,6 +85,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_transfer_polling(self) -> bool:
         return True
+
+    @property
+    def has_unordered_loads(self) -> bool:
+        # Loads wait for the compute stream before writing to the device.
+        return False
 
     def __init__(
         self,
@@ -288,6 +293,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if vllm_config.attention_config.hisparse_config is not None:
             return "BLHNC"
         return "LBHNC"
+
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
 
     def reset_cache(self) -> bool | None:
         if self.connector_scheduler is not None:
