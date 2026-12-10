@@ -77,12 +77,6 @@ def bulk_copy_to_peer(dst, src, size: int, mbar, *, loc=None, ip=None) -> None:
     )
 
 
-def fma4(w: Float32, v, acc: list) -> list:
-    a0, a1 = cute.arch.fma_packed_f32x2((w, w), (v[0], v[1]), (acc[0], acc[1]))
-    a2, a3 = cute.arch.fma_packed_f32x2((w, w), (v[2], v[3]), (acc[2], acc[3]))
-    return [a0, a1, a2, a3]
-
-
 # --- Constants ----------------------------------------------------------------
 
 HEADS = 8
@@ -973,7 +967,11 @@ class ErgoGlobalAttnKernel:
         for src in cutlass.range_constexpr(CLUSTER_SIZE):
             w = cute.math.exp2(lses[src] - mx, fastmath=True)
             weight_sum = weight_sum + w
-            acc = fma4(w, chunks[src], acc)
+            v = chunks[src]
+            for e in cutlass.range_constexpr(0, 4, 2):
+                acc[e], acc[e + 1] = cute.arch.fma_packed_f32x2(
+                    (w, w), (v[e], v[e + 1]), (acc[e], acc[e + 1])
+                )
         if active_clusters == Int32(1):
             self._store_out(acc, weight_sum, v_scale, out, token, cta_rank, chunk)
         else:
@@ -1035,7 +1033,12 @@ class ErgoGlobalAttnKernel:
 
         acc = [Float32(0.0)] * 4
         for z in cutlass.range_constexpr(self.num_clusters):
-            acc = fma4(cute.arch.shuffle_sync(w_lane, offset=z), vbuf[None, z], acc)
+            w = cute.arch.shuffle_sync(w_lane, offset=z)
+            v = vbuf[None, z]
+            for e in cutlass.range_constexpr(0, 4, 2):
+                acc[e], acc[e + 1] = cute.arch.fma_packed_f32x2(
+                    (w, w), (v[e], v[e + 1]), (acc[e], acc[e + 1])
+                )
         self._store_out(acc, weight_sum, v_scale, out, token, cta_rank, chunk)
 
     @cute.jit
