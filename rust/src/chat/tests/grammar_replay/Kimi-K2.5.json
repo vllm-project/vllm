@@ -9,15 +9,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think>"
+                }
+              ]
             },
             {
               "type": "triggered_tags",
@@ -147,15 +152,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think>"
+                }
+              ]
             },
             {
               "type": "sequence",
@@ -278,15 +288,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think>"
+                }
+              ]
             },
             {
               "type": "sequence",
@@ -354,15 +369,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think>"
+                }
+              ]
             },
             {
               "type": "or",
