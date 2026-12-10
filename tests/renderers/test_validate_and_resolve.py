@@ -139,12 +139,23 @@ class TestChatTemplateConfigToChatParams:
             VLLMValidationError,
             "not a valid chat template type",
         ),
+        ({"chat_template": "auto"}, VLLMValidationError, "Please use None"),
         (
             {"chat_template_content_format": "opneai"},
             ValueError,
             "chat_template_content_format",
         ),
         ({"reasoning_effort_map": {"ultra": "max"}}, ValueError, "unknown efforts"),
+        (
+            {"reasoning_effort_map": [("medium", "high")]},
+            ValueError,
+            "mapping reasoning efforts to strings",
+        ),
+        (
+            {"reasoning_effort_map": {1: "high", "ultra": "max"}},
+            ValueError,
+            "mapping reasoning efforts to strings",
+        ),
         (
             {"reasoning_effort_map": {"medium": 1}},
             ValueError,
@@ -155,6 +166,13 @@ class TestChatTemplateConfigToChatParams:
 def test_chat_template_config_rejects_invalid_defaults(kwargs, error_type, message):
     with pytest.raises(error_type, match=message):
         ChatTemplateConfig(**kwargs)
+
+
+def test_chat_template_config_rejects_missing_template_file(tmp_path: Path):
+    template = tmp_path / "missing.jinja"
+    with pytest.raises(FileNotFoundError) as exc:
+        ChatTemplateConfig(chat_template=template)
+    assert exc.value.filename == str(template)
 
 
 # ============================================================================
