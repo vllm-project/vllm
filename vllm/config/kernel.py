@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-import re
 from collections.abc import Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
+import regex as re
 from pydantic import Field, field_validator
 
 from vllm.config.utils import (
@@ -629,13 +629,15 @@ class KernelConfig:
     pattern. A matching layer uses its backend ahead of
     `linear_backend_per_quant` and `linear_backend`; others are unaffected.
     Draft model layers are matched under a `draft_model.` prefix; for example,
-    `{"draft_model.*": "auto", "*.mlp.*": "b12x"}`. A layer may match at most
-    one pattern. `--linear-backend` also takes this dict, with an optional
-    `"*"` key for `linear_backend`.
+    `{"draft_model.*": "auto", "model.layers.*.mlp.*": "b12x"}`. A layer may
+    match at most one pattern. `--linear-backend` also takes this dict, with an
+    optional `"*"` key for `linear_backend`, the fallback after
+    `linear_backend_per_quant`.
 
-    It applies to the kernels each `LinearBase` layer and `ParallelLMHead`
-    selects. Model-level fast paths that require `linear_backend="auto"` are
-    disabled while it is set."""
+    It applies to the kernels each quantized `LinearBase` layer and LM head
+    selects, and to the unquantized GEMM of `LinearBase` layers. Configurations
+    that require `linear_backend="auto"`, such as the Qwen3.5 XPU specialized
+    decode path, are rejected while it is set."""
 
     rdna_hybrid_w4a16_prefill_dequant: RDNAHybridW4A16PrefillDequantMode = "disable"
     """Cache a dense dequantized copy of each weight for the RDNA hybrid W4A16

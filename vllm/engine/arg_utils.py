@@ -480,17 +480,37 @@ def _parse_linear_backend(value: str) -> str | dict[str, str]:
 
 def _split_linear_backend(
     value: str | dict[str, str],
-) -> tuple[str, dict[str, str] | None]:
-    """Split a `--linear-backend` value into `kernel_config.linear_backend`
-    (the `"*"` entry of a dict, else `auto`) and the validated
-    `kernel_config.linear_backend_targets`."""
+) -> tuple[LinearBackend | None, dict[str, LinearBackend] | None]:
+    """Split a `--linear-backend` value into `kernel_config.linear_backend` and
+    `kernel_config.linear_backend_targets`, both validated. A dict without a
+    `"*"` entry leaves `linear_backend` unset (None)."""
     if not isinstance(value, dict):
-        return value, None
+        return KernelConfig(linear_backend=value).linear_backend, None
     targets = dict(value)
-    default = targets.pop("*", "auto")
-    if not targets:
-        return default, None
-    return default, KernelConfig(linear_backend_targets=targets).linear_backend_targets
+    default = targets.pop("*", None)
+    config = KernelConfig(
+        linear_backend=default if default is not None else "auto",
+        linear_backend_targets=targets or None,
+    )
+    return (
+        config.linear_backend if default is not None else None,
+        config.linear_backend_targets,
+    )
+
+
+def _apply_linear_backend(
+    kernel_config: KernelConfig, value: str | dict[str, str]
+) -> None:
+    """Apply `EngineArgs.linear_backend` to `kernel_config`. A single value
+    overrides it unless it is the default `auto`. A dict's `"*"` entry always
+    does, and its patterns replace `linear_backend_targets`."""
+    linear_backend, linear_backend_targets = _split_linear_backend(value)
+    if linear_backend is not None and (
+        linear_backend != "auto" or isinstance(value, dict)
+    ):
+        kernel_config.linear_backend = linear_backend
+    if linear_backend_targets is not None:
+        kernel_config.linear_backend_targets = linear_backend_targets
 
 
 def get_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
@@ -2965,13 +2985,7 @@ class EngineArgs:
             kernel_config.monokernel = True
         if self.moe_backend != "auto":
             kernel_config.moe_backend = self.moe_backend
-        linear_backend, linear_backend_targets = _split_linear_backend(
-            self.linear_backend
-        )
-        if linear_backend != "auto":
-            kernel_config.linear_backend = linear_backend
-        if linear_backend_targets is not None:
-            kernel_config.linear_backend_targets = linear_backend_targets
+        _apply_linear_backend(kernel_config, self.linear_backend)
         if self.sparse_indexer_topk_backend != "auto":
             kernel_config.sparse_indexer_topk_backend = self.sparse_indexer_topk_backend
 

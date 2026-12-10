@@ -13,7 +13,7 @@ tell them apart from target layers of the same name.
 """
 
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
 
@@ -97,14 +97,20 @@ def resolve_layer_linear_backend(
 
 
 @contextmanager
-def layer_linear_backend_scope(layer: torch.nn.Module | None) -> Generator[None]:
-    """Make `layer`'s pattern backend (None: no pattern) the current one."""
-    backend = getattr(layer, "linear_backend_override", None)
+def linear_backend_scope(backend: str | None) -> Generator[None]:
+    """Make `backend` (None: no pattern) the current layer's pattern backend."""
     token = _layer_linear_backend.set(backend)
     try:
         yield
     finally:
         _layer_linear_backend.reset(token)
+
+
+def layer_linear_backend_scope(
+    layer: torch.nn.Module | None,
+) -> AbstractContextManager[None]:
+    """Make `layer`'s pattern backend (None: no pattern) the current one."""
+    return linear_backend_scope(getattr(layer, "linear_backend_override", None))
 
 
 def current_layer_linear_backend() -> str | None:

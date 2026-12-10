@@ -9,7 +9,11 @@ import pytest
 import torch
 
 from vllm.config import KernelConfig
-from vllm.engine.arg_utils import _parse_linear_backend, _split_linear_backend
+from vllm.engine.arg_utils import (
+    _apply_linear_backend,
+    _parse_linear_backend,
+    _split_linear_backend,
+)
 from vllm.model_executor.kernels.linear import _get_linear_backend
 from vllm.model_executor.layers import linear as linear_module
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -82,14 +86,53 @@ def test_cli_value_is_a_backend_or_a_dict():
 def test_cli_dict_splits_into_default_and_targets():
     assert _split_linear_backend("b12x") == ("b12x", None)
     assert _split_linear_backend({"*": "b12x"}) == ("b12x", None)
+    # Without `"*"`, `linear_backend` is left alone.
     assert _split_linear_backend({"draft_model.*": "auto"}) == (
-        "auto",
+        None,
         {"draft_model.*": "auto"},
     )
     assert _split_linear_backend({"*": "b12x", "*.lm_head": "auto"}) == (
         "b12x",
         {"*.lm_head": "auto"},
     )
+
+
+def test_regex_keys_use_the_matcher_regex_engine():
+    # `\p{L}` is valid for `regex`, which the shared matcher uses, but not
+    # for the stdlib `re`.
+    config = KernelConfig(linear_backend_targets={r"re:\p{L}+\.lm_head": "auto"})
+    assert config.linear_backend_targets == {r"re:\p{L}+\.lm_head": "auto"}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"*": "no_such_backend"},
+        {"*": "b12x", "re:(": "auto"},
+        {"*": 3},
+    ],
+)
+def test_python_dict_values_are_validated(value):
+    # EngineArgs can be built in Python, bypassing the CLI parser.
+    with pytest.raises(ValueError):
+        _split_linear_backend(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "backend", "targets"),
+    [
+        ("auto", "cutlass", None),  # the default keeps kernel_config's value
+        ("B12X", "b12x", None),
+        ({"*": "auto"}, "auto", None),  # an explicit `"*"` overrides
+        ({"*": "B12X", "*.lm_head": "Auto"}, "b12x", {"*.lm_head": "auto"}),
+        ({"*.lm_head": "auto"}, "cutlass", {"*.lm_head": "auto"}),
+    ],
+)
+def test_engine_args_value_applies_to_kernel_config(value, backend, targets):
+    kernel_config = KernelConfig(linear_backend="cutlass")
+    _apply_linear_backend(kernel_config, value)
+    assert kernel_config.linear_backend == backend
+    assert kernel_config.linear_backend_targets == targets
 
 
 def test_targets_change_compile_factors():
@@ -344,3 +387,74 @@ def test_weight_cache_key_tracks_targets(tmp_path):
     assert a.mismatched_fields(key({"*.mlp.*": "cutlass", "lm_head": "auto"})) == [
         "linear_backend_targets"
     ]
+
+
+def test_drafter_lm_head_copy_matches_as_draft_model(use_config, monkeypatch):
+    """The quantized lm_head copy a drafter uses, on creation and refresh."""
+    from vllm.model_executor.layers.quantization.online import lm_head
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    seen: list = []
+
+    class Method(_RecordingMethod):
+        def __init__(self):
+            super().__init__(seen)
+
+    monkeypatch.setitem(lm_head._LM_HEAD_METHODS, "fp8", Method)
+    targets = {
+        "language_model.lm_head": "b12x",
+        "draft_model.language_model.lm_head": "auto",
+    }
+    use_config(linear_backend="cutlass", linear_backend_targets=targets)
+    source = SimpleNamespace(
+        num_embeddings=64,
+        embedding_dim=4,
+        weight=torch.nn.Parameter(
+            torch.zeros(64, 4, dtype=torch.bfloat16), requires_grad=False
+        ),
+        quant_method=UnquantizedEmbeddingMethod(),
+        org_vocab_size=64,
+        padding_size=64,
+        prefix="language_model.lm_head",
+        disable_tp=True,
+    )
+    model = torch.nn.Module()
+    model.head = lm_head.quantized_lm_head_copy(source, "fp8")
+    assert seen == [("build", "auto"), ("create", "auto"), ("process", "auto")]
+    seen.clear()
+    lm_head.refresh_quantized_lm_heads(model)
+    assert seen == [("build", "auto"), ("create", "auto"), ("process", "auto")]
+    # The target's own head keeps its pattern.
+    assert resolve_layer_linear_backend("language_model.lm_head") == "b12x"
+
+
+@pytest.mark.parametrize("is_draft", [False, True])
+def test_weight_cache_daemon_builds_a_drafter_under_the_draft_prefix(
+    monkeypatch, is_draft
+):
+    """A draft daemon must select the same kernels, and so build the same
+    weight layouts, as the engine's drafter."""
+    from contextlib import nullcontext
+
+    from vllm.preload import daemon
+
+    for name in ("set_device_index", "empty_cache"):
+        monkeypatch.setattr(torch.accelerator, name, lambda *a: None)
+    for name in ("memory_allocated", "memory_reserved"):
+        monkeypatch.setattr(torch.accelerator, name, lambda *a: 0)
+    for name in ("init_distributed_environment", "ensure_model_parallel_initialized"):
+        monkeypatch.setattr(daemon, name, lambda *a, **k: None)
+    monkeypatch.setattr(daemon, "set_current_vllm_config", lambda c: nullcontext())
+    monkeypatch.setattr(daemon, "single_pp_stage", nullcontext)
+    server = object.__new__(daemon.WeightCacheDaemon)
+    server.device_index = server.global_rank = 0
+    server.world_size = server.tp_size = server.pp_size = 1
+    server.distributed_init_method = "unused"
+    server.serves_model, server.warmup_caches = True, []
+    server.vllm_config, server.is_draft = None, is_draft
+    server.role = "draft" if is_draft else "target"
+    server.get_model = lambda: matching_name("lm_head")
+    server.load_model()
+    assert server.model == ("draft_model.lm_head" if is_draft else "lm_head")

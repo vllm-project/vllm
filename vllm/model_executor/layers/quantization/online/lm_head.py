@@ -22,7 +22,9 @@ from vllm.model_executor.kernels.linear import (
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.linear_backend_targets import (
-    layer_linear_backend_scope,
+    draft_model_scope,
+    linear_backend_scope,
+    resolve_layer_linear_backend,
 )
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PtpcOnlineLinearMethod,
@@ -293,20 +295,24 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = lm_head.weight.dtype
-    with set_default_torch_dtype(dtype):
-        head = ParallelLMHead(
-            lm_head.num_embeddings,
-            lm_head.embedding_dim,
-            params_dtype=dtype,
-            org_num_embeddings=lm_head.org_vocab_size,
-            padding_size=lm_head.padding_size,
-            prefix=lm_head.prefix,
-            disable_tp=lm_head.disable_tp,
-            quant_method=_LM_HEAD_METHODS[quantization](),
-        )
+    # The copy is the drafter's head: `linear_backend_targets` matches it as
+    # `draft_model.<source prefix>`, also when it is re-derived later.
+    with draft_model_scope():
+        backend = resolve_layer_linear_backend(lm_head.prefix)
+        with set_default_torch_dtype(dtype), linear_backend_scope(backend):
+            head = ParallelLMHead(
+                lm_head.num_embeddings,
+                lm_head.embedding_dim,
+                params_dtype=dtype,
+                org_num_embeddings=lm_head.org_vocab_size,
+                padding_size=lm_head.padding_size,
+                prefix=lm_head.prefix,
+                disable_tp=lm_head.disable_tp,
+                quant_method=_LM_HEAD_METHODS[quantization](),
+            )
     # Never loaded: a new param sharing the source storage, never a copy of it.
     head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
-    with layer_linear_backend_scope(head):
+    with linear_backend_scope(backend):
         head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
