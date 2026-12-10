@@ -3,6 +3,7 @@
 
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
+from dataclasses import replace
 from typing import Any
 
 from tqdm import tqdm
@@ -54,7 +55,16 @@ class OfflineInferenceMixin:
     renderer: BaseRenderer
     llm_engine: "LLMEngine"
     model_config: ModelConfig
-    chat_template: str | None
+
+    @property
+    def chat_template(self) -> str | None:
+        """The default chat template stored on the renderer."""
+        return self.renderer.chat_template_config.chat_template
+
+    @chat_template.setter
+    def chat_template(self, template: str | None) -> None:
+        config = self.renderer.chat_template_config
+        self.renderer.set_chat_template_config(replace(config, chat_template=template))
 
     def _resolve_mm_lora(
         self,

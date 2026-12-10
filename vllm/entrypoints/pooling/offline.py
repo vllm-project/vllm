@@ -40,7 +40,6 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
     """Offline inference for pooling models."""
 
     runner_type: str
-    chat_template: str | None
     supported_tasks: tuple[SupportedTask, ...]
 
     def __init__(self):

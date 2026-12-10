@@ -400,7 +400,6 @@ class LLM(
             chat_template_config, legacy_chat_template=chat_template
         )
         self.renderer.set_chat_template_config(chat_template_config)
-        self.chat_template = self.renderer.chat_template_config.chat_template
         self.renderer.warmup()
 
         # The renderer thread pool is only consumed by the async renderer
