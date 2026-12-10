@@ -161,7 +161,10 @@ guide: |
     LoRA, pipeline parallelism and FP16 weights (`--dtype float16`).
   - **First requests are slower.** The Triton kernels autotune each new shape class on first
     use, which delays the engine step that meets it by up to tens of seconds. The picks are
-    stored in the Triton cache directory (`TRITON_CACHE_DIR`) and reused by later runs.
+    saved in the Triton cache directory. If `TRITON_CACHE_DIR` is unset, its location depends
+    on which component sets it first, and inside a container it is lost when the container is
+    re-created. To keep the picks, set it explicitly to a mounted directory, e.g.
+    `-e TRITON_CACHE_DIR=/root/.cache/triton -v <host_dir>:/root/.cache/triton`.
 
   Tool calling uses the `inkling` tool-call parser (opt-in above).
 
