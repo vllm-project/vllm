@@ -101,7 +101,6 @@ class FunAudioChatAudioAttention(nn.Module):
         self.total_num_heads = int(config.encoder_attention_heads)
         self.dropout = float(getattr(config, "attention_dropout", 0.0))
         self.head_dim = self.embed_dim // self.total_num_heads
-        self.num_key_value_groups = 1  # needed for eager attention
         self.config = config
 
         if self.head_dim * self.total_num_heads != self.embed_dim:
@@ -112,7 +111,6 @@ class FunAudioChatAudioAttention(nn.Module):
             )
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = 0.0
-        self.is_decoder = False
         self.is_causal = False
 
         self.qkv_proj = QKVParallelLinear(

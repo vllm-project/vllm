@@ -5,6 +5,7 @@ import asyncio
 import threading
 import time
 from contextlib import ExitStack
+from dataclasses import replace
 from http import HTTPStatus
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call
@@ -13,7 +14,7 @@ import pytest
 
 import vllm.v1.engine.async_llm as async_llm_module
 from vllm import PoolingParams, SamplingParams
-from vllm.assets.image import ImageAsset
+from vllm.assets.image import ImageAsset, ImageAssetName
 from vllm.config import LoggingConfig, ProfilerConfig, VllmConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -31,7 +32,10 @@ from vllm.exceptions import (
 from vllm.inputs import PromptType
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
-from vllm.profiler.wrapper import WorkerProfiler
+from vllm.profiler.wrapper import (
+    _DEFAULT_TORCH_PROFILER_ACTIVITIES,
+    WorkerProfiler,
+)
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -42,8 +46,12 @@ from vllm.v1.metrics.loggers import (
     PrometheusStatLogger,
 )
 
-if not current_platform.is_cuda():
-    pytest.skip(reason="V1 currently only supported on CUDA.", allow_module_level=True)
+if not (current_platform.is_cuda() or current_platform.is_xpu()):
+    pytest.skip(
+        reason="V1 currently only supported on CUDA/XPU.", allow_module_level=True
+    )
+
+DEVICE_ACTIVITY = _DEFAULT_TORCH_PROFILER_ACTIVITIES[current_platform.device_type][-1]
 
 TEXT_ENGINE_ARGS = AsyncEngineArgs(
     model="meta-llama/Llama-3.2-1B-Instruct",
@@ -188,7 +196,7 @@ def test_cuda_only_torch_profiler_skips_frontend_cpu_trace(
     vllm_config = _mock_vllm_config()
     vllm_config.profiler_config.profiler = "torch"
     vllm_config.profiler_config.ignore_frontend = False
-    vllm_config.profiler_config.torch_profiler_activities = ["CUDA"]
+    vllm_config.profiler_config.torch_profiler_activities = [DEVICE_ACTIVITY]
     vllm_config.profiler_config.should_profile_frontend = False
     _mock_async_llm_dependencies(monkeypatch)
     profiler = MagicMock()
@@ -452,7 +460,7 @@ def test_frontend_profiler_ignores_worker_iteration_bounds(
     vllm_config.profiler_config = ProfilerConfig(
         profiler="torch",
         torch_profiler_dir=str(tmp_path),
-        torch_profiler_activities=["CPU", "CUDA"],
+        torch_profiler_activities=["CPU", DEVICE_ACTIVITY],
         delay_iterations=5,
         max_iterations=2,
         wait_iterations=3,
@@ -935,8 +943,6 @@ async def test_header_dp_rank_argument():
             model_config=engine.model_config,
             renderer=engine.renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
         # Create serving chat instance
@@ -945,8 +951,6 @@ async def test_header_dp_rank_argument():
             models=models,
             response_role="assistant",
             online_renderer=online_renderer,
-            chat_template=None,
-            chat_template_content_format="auto",
             request_logger=None,
         )
         # Create a chat completion request
@@ -1018,6 +1022,10 @@ async def test_abort_final_output(output_kind: RequestOutputKind):
         with set_default_torch_num_threads(1):
             engine = AsyncLLM.from_engine_args(TEXT_ENGINE_ARGS)
         after.callback(engine.shutdown)
+
+        # Warm up so cold-start latency doesn't make the abort land before
+        # any token is generated.
+        await _generate(engine, "test-abort-final-output-warmup")
 
         request_id = "test-abort-final-output"
 
@@ -1401,6 +1409,48 @@ async def test_pause_keep_multi_request():
         for result in results:
             assert result.finished
             assert len(result.outputs[0].token_ids) == 10
+
+
+@pytest.mark.asyncio
+async def test_pause_keep_keeps_shm_mm_inputs_of_queued_requests():
+    """A keep pause leaves queued requests holding handles into the SHM
+    multimodal cache, so images added while paused must not overwrite their
+    inputs (#62123)."""
+    engine_args = replace(
+        VISION_ENGINE_ARGS, max_num_seqs=1, mm_processor_cache_type="shm"
+    )
+    with ExitStack() as after:
+        with set_default_torch_num_threads(1):
+            engine = AsyncLLM.from_engine_args(engine_args)
+        after.callback(engine.shutdown)
+
+        def add(request_id: str, prompt: PromptType, max_tokens: int):
+            params = SamplingParams(
+                max_tokens=max_tokens,
+                ignore_eos=True,
+                output_kind=RequestOutputKind.FINAL_ONLY,
+            )
+            return engine.add_request(request_id, prompt, params)
+
+        def image_prompt(name: ImageAssetName) -> PromptType:
+            image = ImageAsset(name).pil_image
+            return {
+                "prompt": VISION_PROMPT_TEMPLATE,
+                "multi_modal_data": {"image": image},
+            }
+
+        # Holds the only slot, so the image request waits in the queue.
+        await add("running", TEXT_PROMPT, max_tokens=1000)
+        queued = await add("queued", image_prompt("stop_sign"), max_tokens=5)
+        await engine.pause_generation(mode="keep")
+        added = await add("added", image_prompt("cherry_blossom"), max_tokens=5)
+        await engine.resume_generation()
+        await engine.abort("running")
+
+        for collector in (queued, added):
+            output = await asyncio.wait_for(collector.get(), timeout=60)
+            assert output.finished
+            assert len(output.outputs[0].token_ids) == 5
 
 
 @pytest.mark.asyncio

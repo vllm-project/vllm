@@ -112,8 +112,6 @@ def _build_serving_completion(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     return OpenAIServingCompletion(
         engine,
@@ -273,6 +271,7 @@ def test_completion_per_request_metrics_follow_server_flag():
     )
     assert enabled_response.metrics is not None
     assert enabled_response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert enabled_response.metrics.time_to_first_content_token_ms is None
 
 
 def test_completion_per_request_metrics_suppressed_for_multiple_prompts():
@@ -485,8 +484,6 @@ def _build_online_renderer_for_completion(
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
 
@@ -755,8 +752,6 @@ def _build_serving_render(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)
@@ -1460,3 +1455,50 @@ def test_non_numeric_logprobs_rejected(field_name):
             max_tokens=10,
             **{field_name: "2"},
         )
+
+
+@pytest.mark.parametrize("field_name", ["prompt_logprobs", "logprobs"])
+@pytest.mark.parametrize("value", [1.5, -0.5, True, False])
+def test_non_integer_logprobs_rejected(field_name, value):
+    with pytest.raises(VLLMValidationError, match=f"`{field_name}` must be an integer"):
+        CompletionRequest(
+            model=MODEL_NAME,
+            prompt="Test prompt",
+            max_tokens=10,
+            **{field_name: value},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "expected_ids"),
+    [("Test prompt", ["xfer-1"]), (["A", "B"], ["xfer-1-0", "xfer-1-1"])],
+)
+async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids):
+    """P must not pair prompt 1 of a batch with prompt 0 on D."""
+    mock_engine = MagicMock(spec=AsyncLLM)
+    mock_engine.errored = False
+    mock_engine.model_config = MockModelConfig()
+    mock_engine.input_processor = MagicMock()
+    mock_engine.renderer = _build_renderer(mock_engine.model_config)
+    serving_completion = _build_serving_completion(mock_engine)
+
+    async def mock_generate(*args, **kwargs):
+        yield _make_metrics_request_output()
+
+    mock_engine.generate = MagicMock(side_effect=mock_generate)
+    request = CompletionRequest(
+        model=MODEL_NAME,
+        prompt=prompt,
+        max_tokens=1,
+        kv_transfer_params={"transfer_id": "xfer-1"},
+    )
+
+    await serving_completion.create_completion(request)
+
+    transfer_ids = [
+        call.args[1].extra_args["kv_transfer_params"]["transfer_id"]
+        for call in mock_engine.generate.call_args_list
+    ]
+    assert transfer_ids == expected_ids
+    assert request.kv_transfer_params == {"transfer_id": "xfer-1"}
