@@ -792,12 +792,9 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert rows == [0, 0, 0, 1]
 
 
-_LOADED = object()
-
-
-def _cp_builder(monkeypatch, props, heads, cp_kernel=_LOADED):
-    """A builder on a faked device whose FlashInfer CP kernels are `cp_kernel`
-    (None: failed to load)."""
+def _cp_builder(monkeypatch, props, heads, kernel_loaded=True, cuda="13.0"):
+    """A builder on a faked device. Only that arch's FlashInfer CP kernel can
+    be loaded, so a lookup of another arch's kernel finds None."""
     pytest.importorskip("flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper")
     gdn_prefill = pytest.importorskip("flashinfer.gdn_prefill")
     from vllm.v1.attention.backends import gdn_attn
@@ -808,9 +805,12 @@ def _cp_builder(monkeypatch, props, heads, cp_kernel=_LOADED):
         lambda device_id=None: props.multi_processor_count,
     )
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
-    monkeypatch.setattr(torch.version, "cuda", "13.0")
-    for arch in ("sm90", "sm100", "sm120"):
-        monkeypatch.setattr(gdn_prefill, f"cp_delta_rule_dsl_{arch}", cp_kernel)
+    monkeypatch.setattr(torch.version, "cuda", cuda)
+    for major, arch in ((9, "sm90"), (10, "sm100"), (12, "sm120")):
+        loaded = kernel_loaded and major == props.major
+        monkeypatch.setattr(
+            gdn_prefill, f"cp_delta_rule_dsl_{arch}", object() if loaded else None
+        )
     builder = object.__new__(GDNAttentionMetadataBuilder)
     builder.device = torch.device("cuda", 0)
     builder._flashinfer_heads_per_rank = heads
@@ -818,6 +818,9 @@ def _cp_builder(monkeypatch, props, heads, cp_kernel=_LOADED):
     return builder
 
 
+_B200 = SimpleNamespace(
+    major=10, minor=0, multi_processor_count=148, name="NVIDIA B200"
+)
 _B300 = SimpleNamespace(
     major=10, minor=3, multi_processor_count=148, name="NVIDIA B300 SXM6 AC"
 )
@@ -857,9 +860,17 @@ def test_builder_drops_slots_only_where_cp_runs(
 def test_builder_keeps_slots_when_cp_kernel_is_unavailable(monkeypatch):
     """FlashInfer's heuristic picks CP here, but without the arch's CP kernel
     it falls back to the non-CP route, which needs the slots."""
-    builder = _cp_builder(monkeypatch, _RTX_5090, 16, cp_kernel=None)
+    builder = _cp_builder(monkeypatch, _RTX_5090, 16, kernel_loaded=False)
     assert not builder._flashinfer_takes_cp(8192, 1, 1)
     assert builder._flashinfer_auto_cp_cache == {1: False}
+
+
+@pytest.mark.parametrize(("cuda", "takes_cp"), [("12.8", False), ("13.0", True)])
+def test_builder_needs_cuda_13_for_sm100_cp(monkeypatch, cuda, takes_cp):
+    """FlashInfer's SM100 CP DSL kernel needs CUDA 13. One long prefill at
+    TP4 on B200 passes its heuristic (4 * 16 < 148)."""
+    builder = _cp_builder(monkeypatch, _B200, 16, cuda=cuda)
+    assert builder._flashinfer_takes_cp(8192, 1, 1) is takes_cp
 
 
 def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():
