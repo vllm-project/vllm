@@ -301,7 +301,8 @@ class ActivationMonitorConfig:
 
         Raises:
             NotImplementedError: Adaptive verification is enabled, or the
-                speculator reads aux hidden states.
+                speculator reads aux hidden states and is not plain DFlash,
+                DSpark or EAGLE-3.
 
         """
         if spec_config.enable_adaptive_verification:
@@ -313,7 +314,7 @@ class ActivationMonitorConfig:
         # Only plain DFlash, DSpark and EAGLE-3 are validated with a monitor.
         # Speculators that extend them (such as DFlash2, which also runs with
         # method "dflash") or custom ones may read the aux hidden states
-        # differently.
+        # differently. Imported here because these modules import vllm.config.
         from vllm.v1.worker.gpu.spec_decode.dflash.config import (
             DFlashSpeculatorConfig,
         )
