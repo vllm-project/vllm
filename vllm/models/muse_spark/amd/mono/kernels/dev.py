@@ -166,6 +166,15 @@ def wave_sum(v):
     return butterfly(v, (32, 16, 8, 4, 2, 1))
 
 
+def wave_max_i32(v):
+    """The wave max on every lane: row max by DPP (quad_perm, row_ror), then the
+    16 / 32 lane swaps. Needs all 64 lanes active (bound_ctrl reads 0 from an
+    inactive lane)."""
+    for ctrl in (0xB1, 0x4E, 0x124, 0x128):
+        v = fx.max(v, fx.Int32(update_dpp_i32(v, v, ctrl, 0xF, 0xF, True)))
+    return butterfly(v, (16, 32), fx.max)
+
+
 def reduce_scatter_all(vals, n, lane):
     """S = n per-lane partials (n a power of two) -> the n wave sums, in `wave_sum`'s
     pairing order per value (bitwise). Each split stage swaps one value pair per token

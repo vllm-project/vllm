@@ -1087,7 +1087,7 @@ def test_compiled_once_traces_the_launcher_once() -> None:
 
 
 @requires_gfx950
-@pytest.mark.parametrize("case", ["random", "ties", "nan"])
+@pytest.mark.parametrize("case", ["random", "ties", "nan", "saturated"])
 def test_register_top8_matches_the_reference_top8(case) -> None:
     """The kernels' register top-8 (`route_token_reg`) picks the experts of
     the eight highest sigmoid + bias scores in rank order (ties to the lower
@@ -1154,6 +1154,12 @@ def test_register_top8_matches_the_reference_top8(case) -> None:
         # NaN scores rank last; some tokens have fewer than 8 others
         logits[torch.rand(N, E, device="cuda", generator=g) < 0.3] = float("nan")
         logits[: N // 4, 3:] = float("nan")
+    elif case == "saturated":
+        # sigmoid saturates to exactly 0 / 1: many-way ties at the max
+        logits = 40.0 * logits
+        logits[:, ::37] = float("inf")
+        logits[:, 5::41] = float("-inf")
+        bias = torch.zeros_like(bias)
     ids, weights = build(k3.route_token_reg)(logits, bias)
     sig = torch.sigmoid(logits)
     key = (sig + bias).nan_to_num(nan=-3.0e38)
