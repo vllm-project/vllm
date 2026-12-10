@@ -87,7 +87,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         **kwargs,
     ):
         self.is_prefill = mapping.is_prefill
-        self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+        self._update_base_metadata(mapping, lora_index_to_id, max_loras)
 
         # TODO avoid gpu<->cpu sync here
         with gpu_sync_allowed():
