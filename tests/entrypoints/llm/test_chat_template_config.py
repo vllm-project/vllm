@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import numpy as np
+import pytest
 
 from tests.utils import create_new_process_for_each_test
 from vllm.renderers.chat_utils import ChatTemplateConfig
@@ -49,3 +50,21 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
         assert literal_output.prompt_token_ids == tokenizer.encode(
             "auto", add_special_tokens=False
         )
+
+
+@create_new_process_for_each_test("spawn")
+def test_chat_rejects_invalid_constructor_content_format(vllm_runner):
+    config = ChatTemplateConfig(
+        chat_template="{{ messages[0].content }}",
+        chat_template_content_format="opneai",  # type: ignore[arg-type]
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B", enforce_eager=True, chat_template_config=config
+    ) as runner:
+        messages = [{"role": "user", "content": "Hi"}]
+        params = SamplingParams(temperature=0, max_tokens=1)
+        for chat in (runner.llm.chat, runner.llm.enqueue_chat):
+            with pytest.raises(
+                ValueError, match="chat_template_content_format must be"
+            ):
+                chat(messages, params)

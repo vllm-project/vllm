@@ -74,6 +74,17 @@ class ChatTemplateConfig:
         template = load_chat_template(self.chat_template)
         return LiteralChatTemplate(template) if template is not None else None
 
+    def resolve_content_format(
+        self, content_format: "ChatTemplateContentFormatOption"
+    ) -> "ChatTemplateContentFormatOption":
+        if content_format == "auto":
+            content_format = self.chat_template_content_format
+        if content_format not in ("auto", "string", "openai"):
+            raise ValueError(
+                "chat_template_content_format must be 'auto', 'string', or 'openai'."
+            )
+        return content_format
+
     def resolve_reasoning_effort(self, effort: str | None) -> str | None:
         return map_reasoning_effort(effort, self.reasoning_effort_map)
 

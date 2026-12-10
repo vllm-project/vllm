@@ -426,8 +426,9 @@ class OfflineInferenceMixin:
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
         config = self.renderer.chat_template_config
-        if chat_template_content_format == "auto":
-            chat_template_content_format = config.chat_template_content_format
+        chat_template_content_format = config.resolve_content_format(
+            chat_template_content_format
+        )
         chat_template_kwargs = merge_kwargs(
             config.default_chat_template_kwargs,
             chat_template_kwargs,
