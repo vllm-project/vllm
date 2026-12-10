@@ -15,10 +15,18 @@ padded to a multiple of 64 and K to 256 with zero codes; scales stay raw.
 
 M <= 256 runs an MFMA kernel that converts the weight tile to bf16 in
 registers; larger M dequantizes the weight once and calls the platform GEMM.
+Its tile config comes from a tuned JSON in `configs/` for the (N, K, device)
+when one exists (written by `benchmarks/kernels/benchmark_rocm_mxfp6_linear.py
+--tune --save-configs`), else from the `_default_mfma_cfg` heuristic.
 """
+
+import functools
+import json
+import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     OCP_MX_BLOCK_SIZE,
 )
@@ -30,9 +38,12 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.triton_utils import gl, gluon, triton
 from vllm.utils.math_utils import round_up
+from vllm.utils.platform_utils import get_device_name_as_file_name
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .base import MxFp6LinearKernel, MxFp6LinearLayerConfig
+
+logger = init_logger(__name__)
 
 cdna4 = gl.amd.cdna4
 
@@ -278,7 +289,44 @@ def _mxfp6_dequant_kernel(
     gl.store(out_ptr + rn[:, None] * stride_o + rk[None, :], t, mask=mask)
 
 
+_CONFIG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
+
+
+def mfma_config_file_name(N: int, K: int) -> str:
+    """Tuned-config file for an (N, K) linear on the current device; K is the
+    weight's K padded to 256."""
+    device_name = get_device_name_as_file_name()
+    return f"N={N},K={K},device_name={device_name},dtype=mxfp6_w6a16.json"
+
+
+@functools.cache
+def _load_mfma_configs(N: int, K: int) -> dict[int, tuple[int, int, int, int]]:
+    """{M: (BM, BN, KW, WN)} from the tuned JSON, or {} if there is none."""
+    path = os.path.join(_CONFIG_DIR, mfma_config_file_name(N, K))
+    if not os.path.exists(path):
+        return {}
+    logger.info("Using MXFP6 linear tile configs from %s", path)
+    with open(path) as f:
+        return {
+            int(m): (c["BM"], c["BN"], c["KW"], c["WN"])
+            for m, c in json.load(f).items()
+        }
+
+
+@functools.cache
 def _mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
+    """(BM, BN, KW, WN) for the MFMA kernel: the tuned config of the nearest M
+    if a JSON exists for (N, K), else the default heuristic."""
+    configs = _load_mfma_configs(N, K)
+    if not configs:
+        return _default_mfma_cfg(M, N, K)
+    bm, bn, kw, wn = configs[min(configs, key=lambda m: abs(m - M))]
+    while (K // 256) % kw:
+        kw //= 2
+    return bm, bn, kw, wn
+
+
+def _default_mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
     """(BM, BN, KW, WN): KW x WN warps split K x BN. Swept on MI350X."""
     if M > 64:
         if N <= 4096:
