@@ -122,6 +122,17 @@ def test_image_size_hwc_chw(image):
     assert items.get_image_size(0) == (W, H)
 
 
+@pytest.mark.parametrize("shape", [(3, 16, 4), (3, 2, 1), (4, 16, 3), (1, 2, 1)])
+@pytest.mark.skip_global_cleanup
+def test_image_size_narrow_chw_tensor(shape):
+    """Narrow PyTorch images remain CHW when their width looks like channels."""
+    image = torch.zeros(shape, dtype=torch.uint8)
+    items = MultiModalDataParser().parse_mm_data({"image": [image]})["image"]
+
+    assert isinstance(items, ImageProcessorItems)
+    assert items.get_image_size(0) == (shape[2], shape[1])
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.skip_global_cleanup
 def test_parse_image_normalizes_negative_strides(axis):
