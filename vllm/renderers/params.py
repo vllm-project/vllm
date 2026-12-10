@@ -135,14 +135,6 @@ class ChatParams:
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
-    def __post_init__(self) -> None:
-        from .chat_utils.chat_template import validate_chat_template
-
-        template = self.chat_template
-        if template is None:
-            template = self.chat_template_kwargs.get("chat_template")
-        validate_chat_template(template, check_path=False)
-
     def with_defaults(
         self,
         default_chat_template_kwargs: dict[str, Any] | None = None,
