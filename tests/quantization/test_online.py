@@ -4264,14 +4264,21 @@ def test_block_fp8_pow2_cast_keeps_mxfp4_exact(fp8_dtype, fp8_max) -> None:
 # 192 is not a multiple of the 128 block: the shard is zero-padded to 256.
 @pytest.mark.parametrize("intermediate_size", [256, 192])
 @pytest.mark.parametrize("min_e8m0", [113, 100])
+@pytest.mark.parametrize("source_key", [kMxfp4Static, None], ids=["mxfp4", "unknown"])
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
-    min_e8m0, intermediate_size, default_vllm_config, caplog_vllm, disable_log_dedup
+    source_key,
+    min_e8m0,
+    intermediate_size,
+    default_vllm_config,
+    caplog_vllm,
+    disable_log_dedup,
 ) -> None:
     """MXFP4 experts targeted by `fp8_per_block` keep every value when the E8M0
     scales of a 128x128 block span at most 2**14 (113 to 127). A wider span
-    rounds values, and the conversion warns with their number."""
+    rounds values, and the conversion warns with their number. A source without
+    a power-of-two weight key takes the regular block cast."""
     # Triton keeps the natural weight layout, so values compare directly.
     default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
     quant_config = Mxfp4Config()
@@ -4293,6 +4300,8 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
         method = layer.quant_method
         assert isinstance(method, Fp8PerBlockOnlineMoEMethod)
         assert isinstance(method.requantization_source, Mxfp4MoEMethod)
+        assert method.requantization_source.weight_quant_key == kMxfp4Static
+        method.requantization_source.weight_quant_key = source_key
         _materialize_requantization_source(layer)
 
         source = {}
@@ -4310,10 +4319,16 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
     assert not hasattr(layer, "w13_weight_scale")
     assert not hasattr(layer, "w2_weight_scale")
     rounded = 0
+    warnings = [m for m in caplog_vllm.messages if "requantization rounded" in m]
     for name in ("w13", "w2"):
         weight = getattr(layer, f"{name}_weight")
         assert weight.dtype == current_platform.fp8_dtype()
         scale = getattr(layer, f"{name}_weight_scale_inv").double().cpu()
+        pow2 = torch.all(torch.frexp(scale).mantissa == 0.5)
+        if source_key is None:
+            assert not pow2 and not warnings
+            continue
+        assert pow2
         scale = scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
         restored = weight.double().cpu() * scale
         if name == "w13":
@@ -4322,13 +4337,57 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
         reference = _ocp_mxfp4_to_bf16(*source[name]).double()
         restored = restored[:, :, :intermediate_size].reshape(reference.shape)
         rounded += int((restored != reference).sum())
-    warnings = [m for m in caplog_vllm.messages if "requantization rounded" in m]
+    if source_key is None:
+        return
     if min_e8m0 == 113:
         assert rounded == 0 and not warnings
     else:
         # The total counts the routed weights without the shard's zero padding.
         total = 3 * num_experts * hidden_size * intermediate_size
-        assert rounded > 0 and f"rounded {rounded} of {total} routed" in warnings[0]
+        assert rounded > 0 and f"rounded {rounded} of {total} expert" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "routed_key, shared_key",
+    [(kMxfp4Static, None), (None, kMxfp8Static), (kMxfp4Static, kMxfp8Static)],
+)
+def test_online_block_fp8_moe_pow2_cast_follows_weight_keys(
+    routed_key, shared_key, monkeypatch, disable_log_dedup
+) -> None:
+    """Routed experts take the power-of-two cast by the source's weight key, the
+    fused shared expert (last) by the key it is stored with."""
+    from vllm.model_executor.layers.quantization.online import fp8 as online_fp8
+
+    monkeypatch.setattr(
+        online_fp8,
+        "per_block_cast_to_fp8",
+        online_fp8.per_block_cast_to_fp8.__wrapped__,
+    )
+    torch.manual_seed(0)
+    w13 = torch.randn(3, 256, 128, device="cpu")
+    w2 = torch.randn(3, 128, 128, device="cpu")
+    method = Fp8PerBlockOnlineMoEMethod.__new__(Fp8PerBlockOnlineMoEMethod)
+    method.moe = SimpleNamespace(w13_num_shards=2)
+    method.weight_block_size = [128, 128]
+    method.requantization_source = SimpleNamespace(weight_quant_key=routed_key)
+    monkeypatch.setattr(method, "get_weights_for_quantization", lambda _: (w13, w2))
+    monkeypatch.setattr(method, "_zero_padding", lambda *_: None)
+    layer = SimpleNamespace(
+        local_num_experts=3,
+        shared_expert_online_loader=SimpleNamespace(
+            stored_key=shared_key, num_fused_shared_experts=1
+        ),
+        moe_config=SimpleNamespace(
+            hidden_dim_unpadded=128, intermediate_size_per_partition_unpadded=128
+        ),
+    )
+
+    _, _, w13_scale, w2_scale = method._quantize_loaded_weights(layer)
+
+    expected = [routed_key is not None] * 2 + [shared_key is not None]
+    for scale in (w13_scale, w2_scale):
+        pow2 = (torch.frexp(scale).mantissa == 0.5).flatten(1).all(dim=1)
+        assert pow2.tolist() == expected
 
 
 @requires_aiter_gfx942

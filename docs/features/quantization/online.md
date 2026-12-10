@@ -217,9 +217,9 @@ Unconverted checkpoint-quantized layers require native support for their
 checkpoint format. NVFP4-to-MXFP4 conversion can reduce accuracy; validate it
 per model or consider MXFP8 for dense and attention linears.
 
-From an MXFP4 source, `fp8_per_block` uses power-of-two block scales, so the
-conversion is exact when the E8M0 scales within each 128×128 block span at most
-2^14. Otherwise vLLM logs a warning with the number of rounded values.
+For MoE experts stored with power-of-two (E8M0) scales, such as MXFP4, `fp8_per_block`
+uses power-of-two block scales. MXFP4 converts exactly when its scales within each
+128×128 block span at most 2^14; otherwise vLLM logs the number of rounded values.
 
 The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
 symmetric int4 with one scale per 32 input channels and BF16 activations. It

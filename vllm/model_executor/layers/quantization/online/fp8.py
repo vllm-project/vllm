@@ -46,7 +46,6 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
 )
-from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
@@ -63,9 +62,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
+    kFp8Static128BlockE8M0Sym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
     weight_amax,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
@@ -119,6 +123,16 @@ def _fp8_quant_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch.T
         rows = slice(start, start + chunk_rows)
         out[rows] = (weight[rows] / scale[rows]).clamp_(fp8_min, fp8_max).to(out.dtype)
     return out
+
+
+# Weight formats with power-of-two (E8M0) scales.
+_POW2_SCALE_KEYS = (
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
+    kFp8Static128BlockE8M0Sym,
+)
 
 
 def _per_block_cast_to_fp8_pow2(
@@ -923,28 +937,24 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
-        # MXFP4 (E8M0) scales are powers of two, which power-of-two block scales
-        # keep exact.
-        if not isinstance(self.requantization_source, Mxfp4MoEMethod):
-            for expert in range(num_experts):
-                w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
-                    w13_weight[expert],
-                    block_size=block_size,
-                    use_ue8m0=False,
-                )
-                w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
-                    w2_weight[expert],
-                    block_size=block_size,
-                    use_ue8m0=False,
-                )
-            return w13, w2, w13_scale, w2_scale
-
-        # Fused shared experts come last; their scales need not be powers of two,
-        # so they take the regular cast.
-        num_routed = num_experts - layer.expert_map_manager.num_fused_shared_experts
+        # Weights stored with power-of-two (E8M0) scales keep their values with
+        # power-of-two block scales. Fused shared experts come last and may be
+        # stored in another format than the routed experts.
+        shared_loader = getattr(layer, "shared_expert_online_loader", None)
+        pow2_routed = (
+            getattr(self.requantization_source, "weight_quant_key", None)
+            in _POW2_SCALE_KEYS
+        )
+        pow2_shared = (
+            shared_loader is not None and shared_loader.stored_key in _POW2_SCALE_KEYS
+        )
+        # Requantized layers with fused shared experts always have the loader.
+        num_shared = shared_loader.num_fused_shared_experts if shared_loader else 0
+        num_routed = num_experts - num_shared
         rounded = torch.zeros((), dtype=torch.int64, device=w13.device)
+        num_pow2_experts = 0
         for expert in range(num_experts):
-            if expert >= num_routed:
+            if not (pow2_routed if expert < num_routed else pow2_shared):
                 w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
                     w13_weight[expert], block_size=block_size, use_ue8m0=False
                 )
@@ -959,14 +969,16 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
                 w2_weight[expert], block_size
             )
             rounded += w13_rounded + w2_rounded
+            num_pow2_experts += 1
         if num_rounded := int(rounded):
             logger.warning_once(
-                "Block-FP8 requantization rounded %d of %d routed expert weights: "
-                "the scales within a %dx%d block span more than FP8 holds with one "
-                "power-of-two block scale.",
+                "Block-FP8 requantization rounded %d of %d expert weights stored "
+                "with power-of-two scales: within a %dx%d block, their scales span "
+                "more than FP8 holds with one power-of-two scale. These weights "
+                "lose precision as with any block-FP8 scale; the others are exact.",
                 num_rounded,
-                # Weights of the routed experts, without the zero padding of the shard.
-                num_routed
+                # Weights of these experts, without the zero padding of the shard.
+                num_pow2_experts
                 * (self.moe.w13_num_shards + 1)
                 * layer.moe_config.hidden_dim_unpadded
                 * layer.moe_config.intermediate_size_per_partition_unpadded,

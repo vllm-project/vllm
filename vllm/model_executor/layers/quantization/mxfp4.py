@@ -57,6 +57,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     is_layer_skipped,
     kMxfp4Dynamic,
+    kMxfp4Static,
 )
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
@@ -531,6 +532,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)
         self.weight_dtype = "mxfp4"
+        self.weight_quant_key = kMxfp4Static
         self.activation_key = _resolve_activation_key(activation_key)
         self.is_k3_situ_aiter = False
         self.mxfp4_backend, self.experts_cls = self._select_backend()
