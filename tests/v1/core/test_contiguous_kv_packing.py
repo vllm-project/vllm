@@ -15,30 +15,28 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from transformers import LlamaConfig, Qwen3NextConfig
 
+from tests.v1.attention.utils import create_layerwise_config
 from tests.v1.core.utils import (
     create_requests,
     full_layer,
     new_kv_cache_group,
     sliding_window_layer,
 )
-from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size, nvfp4_kv_cache_full_dim
-from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _get_kv_cache_bytes_per_block,
     _get_packed_kv_cache_groups,
     _pool_bytes_per_block,
-    get_global_kv_cache_groups,
     get_kv_cache_config_from_groups,
     get_kv_cache_configs,
     get_kv_cache_groups,
+    resolve_kv_cache_layout_and_groups,
 )
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
@@ -623,34 +621,6 @@ class TestSlidingWindowBucketCap:
         )
 
 
-@pytest.fixture
-def layerwise_config(tmp_path, request):
-    if getattr(request, "param", True):
-        hf_config = Qwen3NextConfig(
-            architectures=["Qwen3NextForCausalLM"],
-            num_hidden_layers=2,
-            layer_types=["linear_attention", "full_attention"],
-        )
-    else:
-        hf_config = LlamaConfig(architectures=["LlamaForCausalLM"], num_hidden_layers=2)
-    hf_config.save_pretrained(tmp_path)
-
-    class LayerwiseKVConfig(Fp8Config):
-        def has_layerwise_kv_cache(self):
-            return True
-
-    config = VllmConfig(
-        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True),
-        quant_config=LayerwiseKVConfig(),
-    )
-    config.cache_config.kv_cache_layout = "BLHNC"
-    config.model_config = ModelConfig(
-        model=str(tmp_path), max_model_len=64, skip_tokenizer_init=True
-    )
-    config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    return config
-
-
 def _attention_page(
     heads: int, head_size: int, *, nvfp4: bool = False
 ) -> AttentionSpec:
@@ -673,17 +643,19 @@ def _attention_page(
 
 class TestDensePacking:
     @pytest.mark.skip_global_cleanup
-    @pytest.mark.parametrize("layerwise_config", [False], indirect=True)
-    @pytest.mark.parametrize("case", ["prefix_reuse", "short_burst", "explicit_layout"])
-    def test_gemma4_fixed_budget_cache(self, layerwise_config, monkeypatch, case):
+    @pytest.mark.parametrize(
+        "case", ["prefix_reuse", "short_burst", "explicit_layout", "no_recipe"]
+    )
+    def test_gemma4_fixed_budget_cache(self, tmp_path, monkeypatch, case):
         """Gemma 4 31B at TP2: fifty sliding FP8 layers and ten global NVFP4 layers."""
-        config = layerwise_config
-        config.cache_config.kv_cache_layout = None
+        config = create_layerwise_config(tmp_path, hybrid=False)
         config.model_config.max_model_len = 32_768
         config.scheduler_config.max_num_batched_tokens = 2048
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         if case == "explicit_layout":
             monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LBHNC")
+        elif case == "no_recipe":
+            config.quant_config = None
         sliding = sliding_window_layer(_attention_page(8, 256), sliding_window=1024)
         full = full_layer(_attention_page(2, 512, nvfp4=True))
         layers = {
@@ -692,15 +664,14 @@ class TestDensePacking:
             )
             for i in range(60)
         }
-        layout = resolve_kv_cache_layout(
-            config, [["LBHNC", "BLHNC"]], worker_layer_configs=[layers]
+        layout, groups = resolve_kv_cache_layout_and_groups(
+            config, [["LBHNC", "BLHNC"]], [layers]
         )
-        if case == "explicit_layout":
+        if case in ("explicit_layout", "no_recipe"):
             assert layout is KVCacheLayout.LBHNC
             return
 
         assert layout is KVCacheLayout.BLHNC
-        groups = get_global_kv_cache_groups(config, [layers])
         assert {n: s for g in groups for n, s in g.kv_cache_specs.items()} == {
             name: layer.spec for name, layer in layers.items()
         }
@@ -734,30 +705,37 @@ class TestDensePacking:
         assert hits == [prompt_len, prompt_len, prompt_len, 0]
 
     @pytest.mark.skip_global_cleanup
-    @pytest.mark.parametrize("layerwise_config", [True], indirect=True)
+    @pytest.mark.parametrize("layout", [None, "BLHNC"])
     def test_layerwise_packing_preserves_exact_pages_and_capacity(
-        self, layerwise_config
+        self, tmp_path, layout
     ):
-        config = layerwise_config
+        config = create_layerwise_config(tmp_path)
+        config.cache_config.kv_cache_layout = layout
         fp8, nvfp4 = _attention_page(2, 128), _attention_page(2, 128, nvfp4=True)
+        # Unequal counts cannot be split into complete (FP8, NVFP4) repeats.
         layers = {
-            "fp8": full_layer(fp8),
-            "nvfp4": full_layer(nvfp4),
-            "mamba": MambaManager.layer_config(
-                MambaSpec(block_size=64, shapes=((20_000,),), dtypes=(torch.bfloat16,)),
-                enable_prefix_caching=True,
-            ),
+            f"swa.{i}": replace(
+                sliding_window_layer(page, 1024), supports_native_block_size=True
+            )
+            for i, page in enumerate((fp8, nvfp4, fp8))
         }
-        config.cache_config.kv_cache_layout = None
-        layout = resolve_kv_cache_layout(config, [["LBHNC", "BLHNC"]], layers.values())
-        assert layout is KVCacheLayout.BLHNC
-        groups = get_kv_cache_groups(config, layers)
-        row = fp8.page_size_bytes + nvfp4.page_size_bytes
-        assert _get_kv_cache_bytes_per_block(groups, layout) == row
+        layers["mamba"] = MambaManager.layer_config(
+            MambaSpec(block_size=64, shapes=((20_000,),), dtypes=(torch.bfloat16,)),
+            enable_prefix_caching=True,
+        )
+        chosen, groups = resolve_kv_cache_layout_and_groups(
+            config, [["LBHNC", "BLHNC"]], [layers]
+        )
+        assert chosen is KVCacheLayout.BLHNC
+        assert _pages(groups) == {
+            n: layer.spec.page_size_bytes for n, layer in layers.items()
+        }
+        row = 2 * fp8.page_size_bytes + nvfp4.page_size_bytes
+        assert _get_kv_cache_bytes_per_block(groups, chosen) == row
         (cache,) = get_kv_cache_configs(config, [layers], [32 * row], groups)
         assert cache.num_blocks == 32
         assert resolve_kv_cache_block_sizes(cache, config) == (64, 64)
-        views = _bind(cache, layout.name)
+        views = _bind(cache, chosen.name)
         assert set(views) == set(layers)
         assert all(view.shape[0] == 32 for view in views.values())
 

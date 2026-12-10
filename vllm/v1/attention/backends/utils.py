@@ -314,7 +314,8 @@ def resolve_kv_cache_layout(
     supported_layouts: list[list[str]],
     layer_configs: Iterable[KVCacheLayerConfig] | None = None,
     *,
-    worker_layer_configs: list[dict[str, KVCacheLayerConfig]] | None = None,
+    select_attention_layout: Callable[[KVCacheLayout, KVCacheLayout], KVCacheLayout]
+    | None = None,
 ) -> KVCacheLayout:
     """Resolve one KV cache layout for the whole model.
 
@@ -354,12 +355,8 @@ def resolve_kv_cache_layout(
     # bytes is the same. If not block-compact, each spec must agree on HNC to alias
     # the same page (this aliasing is done by the Hybrid Memory Allocator, HMA).
     # Specs without per-layer views lay out their own raw backing tensor.
-    if worker_layer_configs is not None:
-        layer_configs = (
-            lc for worker in worker_layer_configs for lc in worker.values()
-        )
-    layer_configs = tuple(lc for lc in layer_configs or () if lc.spec.has_layer_views)
-    kv_cache_specs = [lc.spec for lc in layer_configs]
+    layer_configs = tuple(layer_configs or ())
+    kv_cache_specs = [lc.spec for lc in layer_configs if lc.spec.has_layer_views]
     hnc_shapes = {
         (spec.num_heads, spec.num_states, spec.page_size_bytes)
         for spec in kv_cache_specs
@@ -377,7 +374,8 @@ def resolve_kv_cache_layout(
     dcp_sharding = {
         lc.spec.dcp_sharded
         for lc in layer_configs
-        if isinstance(lc.spec, AttentionSpec)
+        if lc.spec.has_layer_views
+        and isinstance(lc.spec, AttentionSpec)
         and lc.manager_cls.uses_slot_mapping
         and lc.spec.uses_slot_mapping
     }
@@ -398,20 +396,6 @@ def resolve_kv_cache_layout(
                 "DCP with a replicated draft and mixed KV page sizes requires "
                 f"a block-outer KV cache layout; supported sets: {supported_layouts}."
             )
-    quant_config = getattr(vllm_config, "quant_config", None)
-    layerwise_recipe = (
-        vllm_config.model_config is not None
-        and cache_config.cache_dtype == "auto"
-        and quant_config is not None
-        and quant_config.has_layerwise_kv_cache()
-        and len(hnc_shapes) > 1
-    )
-    if (
-        layerwise_recipe
-        and vllm_config.model_config.is_hybrid
-        and cache_config.enable_prefix_caching
-    ):
-        candidates.sort(key=lambda layout: not layout.is_block_outermost)
 
     # An extensible KV cache commits one contiguous run per layer only under a
     # block-compact layout, which KV connectors need to register its memory.
@@ -444,14 +428,31 @@ def resolve_kv_cache_layout(
             layout = candidates[0]
     else:
         layout = candidates[0]
-        if layerwise_recipe and not layout.is_block_outermost and worker_layer_configs:
-            from vllm.v1.core.kv_cache_planning import prefer_packed_attention_layout
-
-            packed = next((m for m in candidates if m.is_block_outermost), None)
-            if packed is not None and prefer_packed_attention_layout(
-                vllm_config, worker_layer_configs, layout, packed
+        packed = next((m for m in candidates if m.is_block_outermost), None)
+        if (
+            not layout.is_block_outermost
+            and packed is not None
+            and len(hnc_shapes) > 1
+            and cache_config.cache_dtype == "auto"
+            and (quant_config := getattr(vllm_config, "quant_config", None)) is not None
+            and vllm_config.model_config is not None
+            and quant_config.has_layerwise_kv_cache()
+        ):
+            if (
+                is_hybrid
+                and cache_config.enable_prefix_caching
+                and vllm_config.parallel_config.pipeline_parallel_size == 1
+                and all(
+                    lc.supports_packed_hybrid_block_size(
+                        cache_config.prefix_match_unit or 1,
+                        vllm_config.parallel_config.decode_context_parallel_size,
+                    )
+                    for lc in layer_configs
+                )
             ):
                 layout = packed
+            elif not is_hybrid and select_attention_layout is not None:
+                layout = select_attention_layout(layout, packed)
 
     logger.info_once("Using %s KV cache layout.", layout.name)
     cache_config.kv_cache_layout = layout.name

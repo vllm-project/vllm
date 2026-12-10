@@ -661,6 +661,20 @@ class KVCacheLayerConfig:
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
 
+    def supports_packed_hybrid_block_size(
+        self, prefix_match_unit: int, dcp_world_size: int
+    ) -> bool:
+        """Can packed rows preserve this layer's kernel and prefix block sizes?"""
+        if isinstance(self.spec, AttentionSpec) and not self.supports_native_block_size:
+            return False
+        if isinstance(self.spec, MambaSpec) and self.spec.page_size_padded is not None:
+            return False
+        span = self.spec.block_size * (dcp_world_size if self.spec.dcp_sharded else 1)
+        return (
+            not self.manager_cls.prefix_cacheable(self.manager_config)
+            or span % prefix_match_unit == 0
+        )
+
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         blocks = self.manager_cls.max_allocated_blocks_per_request(
             self.manager_config,
