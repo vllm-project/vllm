@@ -47,9 +47,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
 )
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
     Glm5NextIndexerBackend,
@@ -178,6 +180,7 @@ def _make_packed_mla_view_worker(
     pp_size=1,
     backend_names=("FLASHMLA",),
     indexer_layer=None,
+    mamba_layer=None,
     worker_cls=NixlPushConnectorWorker,
     one_group=False,
 ):
@@ -188,14 +191,23 @@ def _make_packed_mla_view_worker(
     raw = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
     tensors, groups, caches = [], [], {}
     for name, (offset, page_size) in layouts.items():
-        spec = MLAAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=page_size // block_size,
-            dtype=torch.uint8,
-            cache_role=SparseCacheRole.INDEXER
-            if name == indexer_layer
-            else SparseCacheRole.SPARSE,
+        spec = (
+            MambaSpec(
+                block_size=block_size,
+                shapes=((page_size,),),
+                dtypes=(torch.uint8,),
+                mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            )
+            if name == mamba_layer
+            else MLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=page_size // block_size,
+                dtype=torch.uint8,
+                cache_role=SparseCacheRole.INDEXER
+                if name == indexer_layer
+                else SparseCacheRole.SPARSE,
+            )
         )
         tensor = KVCacheTensor(
             size=raw.nbytes,
@@ -223,6 +235,10 @@ def _make_packed_mla_view_worker(
             DeepseekV32IndexerCache(
                 128, torch.uint8, indexer_layer, config.cache_config
             )
+    if mamba_layer in layouts:
+        config.compilation_config.static_forward_context[mamba_layer] = MagicMock(
+            spec=MambaBase, **{"get_attn_backend.return_value": GDNAttentionBackend}
+        )
     backends = []
     for name in backend_names:
         # A backend class is used as is.
@@ -364,15 +380,23 @@ def test_packed_push_compatibility_hash_uses_all_backends_in_stable_order(
 @pytest.mark.parametrize(
     "worker_cls", [NixlPullConnectorWorker, NixlPushConnectorWorker]
 )
-def test_compatibility_hash_ignores_indexer_backends(worker_cls):
-    """GLM-5.x builds an indexer on some layers only, so a PP stage starting
-    on a layer without one lists the sparse MLA backend first, or holds no
-    indexer at all, while its PP=1 peer starts with the indexer. All must
-    hash alike."""
-    indexer = DeepseekV32IndexerBackend
+@pytest.mark.parametrize(
+    "layer_kind, backend",
+    [
+        ("indexer_layer", DeepseekV32IndexerBackend),
+        ("mamba_layer", GDNAttentionBackend),
+    ],
+)
+def test_compatibility_hash_ignores_non_attention_backends(
+    worker_cls, layer_kind, backend
+):
+    """GLM-5.x builds an indexer on some layers only, and Mamba/SSM hybrids
+    interleave SSM with attention layers, so a PP stage may start on such a
+    layer, on an attention layer, or hold none of them. All must hash
+    alike."""
     cases = [
-        ({"IDX": (0, 64), "L0": (64, 128)}, (indexer, "FLASHMLA_SPARSE")),
-        ({"L0": (0, 128), "IDX": (128, 64)}, ("FLASHMLA_SPARSE", indexer)),
+        ({"X": (0, 64), "L0": (64, 128)}, (backend, "FLASHMLA_SPARSE")),
+        ({"L0": (0, 128), "X": (128, 64)}, ("FLASHMLA_SPARSE", backend)),
         ({"L0": (0, 128)}, ("FLASHMLA_SPARSE",)),
     ]
     hashes = {
@@ -380,8 +404,8 @@ def test_compatibility_hash_ignores_indexer_backends(worker_cls):
             layouts,
             192,
             backend_names=backends,
-            indexer_layer="IDX",
             worker_cls=worker_cls,
+            **{layer_kind: "X"},
         )[0].compat_hash
         for layouts, backends in cases
     }
