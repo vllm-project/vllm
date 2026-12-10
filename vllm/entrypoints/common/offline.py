@@ -31,7 +31,6 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.counter import Counter
-from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.tqdm_utils import maybe_tqdm
 from vllm.v1.engine.llm_engine import LLMEngine
 
@@ -192,7 +191,7 @@ class OfflineInferenceMixin:
                     continue_final_message=continue_final_message,
                     tools=tools,
                     tokenize=(
-                        is_mistral_tokenizer(renderer.tokenizer)
+                        renderer.is_mistral_tokenizer
                         or self.model_config.enable_prompt_embeds
                     ),
                 ),

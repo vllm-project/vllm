@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import meteorjson
 import numpy as np
-import orjson
 import pytest
 import pytest_asyncio
 from fastapi.responses import JSONResponse
@@ -39,8 +39,11 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.multimodal.utils import encode_image_url, encode_video_url
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
+from vllm.tokenizers import get_tokenizer
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
@@ -49,7 +52,9 @@ DEEPSEEK_V41_MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash"
 
 @pytest.mark.parametrize("multiple", [False, True])
 @pytest.mark.skip_global_cleanup
-def test_render_response_serializes_multimodal_data_with_orjson(monkeypatch, multiple):
+def test_render_response_serializes_multimodal_data_with_meteorjson(
+    monkeypatch, multiple
+):
     request = GenerateRequest(
         token_ids=[1, 2, 3],
         token_offsets=[(0, 1), (1, 2), (2, 3)],
@@ -69,8 +74,8 @@ def test_render_response_serializes_multimodal_data_with_orjson(monkeypatch, mul
     )
 
     expected = json.loads(JSONResponse(content=content).body)
-    encode_json = MagicMock(wraps=orjson.dumps)
-    monkeypatch.setattr(orjson, "dumps", encode_json)
+    encode_json = MagicMock(wraps=meteorjson.dumps)
+    monkeypatch.setattr(meteorjson, "dumps", encode_json)
     response = create_json_response(result)
 
     encode_json.assert_called_once()
@@ -89,14 +94,18 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     serving.default_sampling_params = {}
     serving.override_max_tokens = None
     serving.tool_server = MagicMock()
-    serving.online_renderer = MagicMock()
+    config = ChatTemplateConfig(trust_request_chat_template=True)
+    renderer = MagicMock(chat_template_config=config)
+    serving.online_renderer = MagicMock(renderer=renderer, chat_template_config=config)
     serving.online_renderer.create_error_response = (
         OnlineRenderer.create_error_response.__get__(serving.online_renderer)
     )
     serving.online_renderer.validate_chat_template = (
         OnlineRenderer.validate_chat_template.__get__(serving.online_renderer)
     )
-    serving.online_renderer.trust_request_chat_template = True
+    renderer.validate_chat_template = BaseRenderer.validate_chat_template.__get__(
+        renderer
+    )
     serving.online_renderer.parser = None
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
@@ -158,7 +167,7 @@ async def test_scale_out_reuses_token_counting_effort_probe(
     renderer = MagicMock()
     renderer.model_config.is_encoder_decoder = False
     renderer.model_config.get_diff_sampling_param.return_value = {}
-    renderer.chat_template = None
+    renderer.chat_template_config.chat_template = None
 
     async def render_chat(request, raw_request=None, **kwargs):
         if request.reasoning_effort == "none":
@@ -442,9 +451,19 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
     serving = _build_serving_render(monkeypatch)
     online = serving.online_renderer
     online.parser = MagicMock(reasoning_parser_cls=object)
-    online.chat_template = None
-    online.chat_template_content_format = "auto"
-    online.default_chat_template_kwargs = {"enable_thinking": True}
+    online.chat_template_config.chat_template = None
+    online.chat_template_config.chat_template_content_format = "auto"
+    online.chat_template_config.default_chat_template_kwargs = {"enable_thinking": True}
+    monkeypatch.setattr(
+        online.renderer,
+        "resolve_chat_params",
+        BaseRenderer.resolve_chat_params.__get__(online.renderer),
+    )
+    monkeypatch.setattr(
+        online.renderer,
+        "resolve_responses_chat_params",
+        BaseRenderer.resolve_responses_chat_params.__get__(online.renderer),
+    )
     monkeypatch.setattr(
         online,
         "effective_chat_template_kwargs",
@@ -1046,9 +1065,12 @@ async def test_completion_render_truncated_token_offsets(client):
     assert len(offsets) == len(token_ids)
 
     # Equal length is not enough: truncating from the left keeps the *last*
-    # tokens, so the surviving offsets must cover the end of the prompt.
+    # tokens, so the surviving offsets must cover the end of the prompt. The
+    # BOS token is kept as well, and it spans no characters of the prompt.
     assert offsets[-1][1] == len(prompt)
-    assert offsets[0][0] > 0
+    assert token_ids[0] == get_tokenizer(MODEL_NAME).bos_token_id
+    assert offsets[0] == [0, 0]
+    assert offsets[1][0] > 0
 
 
 @pytest.mark.asyncio
@@ -1185,6 +1207,25 @@ async def test_messages_render_error_invalid_model(client):
     assert response.status_code == 404
     data = response.json()
     assert "error" in data
+
+
+@pytest.mark.asyncio
+async def test_tokenize_matches_chat_render_with_empty_tools(client):
+    """`tools: []` renders like omitted tools in /tokenize, as on the chat route."""
+    body = {
+        "model": MODEL_NAME,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [],
+        "chat_template": (
+            "{% if tools is not none %}You can call tools.\n{% endif %}"
+            "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+        ),
+    }
+    render = await client.post("/v1/chat/completions/render", json=body)
+    tokenize = await client.post("/tokenize", json=body)
+
+    assert render.status_code == tokenize.status_code == 200
+    assert tokenize.json()["tokens"] == render.json()["token_ids"]
 
 
 @pytest.fixture(scope="module")

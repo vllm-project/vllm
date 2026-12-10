@@ -31,8 +31,8 @@ import random
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,6 +42,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
+from starlette.types import Receive, Scope, Send
 
 ###############################################################################
 # FastAPI app & global state
@@ -938,14 +939,20 @@ async def maybe_prefill(
     if p_url:
         logger.info("[%s] Processing through prefill: %s", req_id, p_url)
 
-        prefill_response = await process_prefill_stage(req_data, p_url, req_id, dp_rank)
-        # for nixl connector to facilitate kv transfer...
-        prefill_response_json = msgspec.json.decode(await prefill_response.read())
-        kv_transfer_params = prefill_response_json.get("kv_transfer_params", {})
+        kv_transfer_params = await process_prefill_stage(
+            req_data, p_url, req_id, dp_rank
+        )
         if kv_transfer_params:
             return {**req_data, "kv_transfer_params": kv_transfer_params}
 
     return req_data
+
+
+async def read_upstream_error(response: aiohttp.ClientResponse) -> str:
+    try:
+        return await response.text()
+    except (aiohttp.ClientError, TimeoutError, UnicodeError):
+        return "<unable to read upstream error body>"
 
 
 async def process_prefill_stage(
@@ -977,29 +984,28 @@ async def process_prefill_stage(
     if dp_rank is not None:
         headers["X-data-parallel-rank"] = str(dp_rank)
     try:
-        prefill_response = await prefill_session.post(
+        async with prefill_session.post(
             f"{p_url}/v1/chat/completions",
             data=msgspec.json.encode(prefill_request),
             headers=headers,
-        )
-        prefill_response.raise_for_status()
-
-        if prefill_response.status != 200:
-            error_text = await prefill_response.text()
-            logger.error(
-                "[%s] Prefill request failed with status %d: %s",
-                req_id,
-                prefill_response.status,
-                error_text,
-            )
-            raise HTTPException(
-                status_code=prefill_response.status,
-                detail={"error": "Prefill request failed", "message": error_text},
-            )
-        logger.info("[%s] Prefill request completed successfully", req_id)
-
-        return prefill_response
-
+        ) as response:
+            if response.status != 200:
+                detail = await read_upstream_error(response)
+                logger.error(
+                    "[%s] Prefill request failed with status %d: %s",
+                    req_id,
+                    response.status,
+                    detail,
+                )
+                raise HTTPException(
+                    status_code=response.status,
+                    detail={"error": "Prefill request failed", "message": detail},
+                )
+            body = msgspec.json.decode(await response.read())
+            logger.info("[%s] Prefill request completed successfully", req_id)
+            return body.get("kv_transfer_params", {})
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Prefill processing failed: %s", str(e))
         raise HTTPException(
@@ -1105,25 +1111,21 @@ async def prepare_for_decode(
     prefill_dp_rank: int | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
-    initial_encode: tuple[EncoderResult, float] | None = None,
 ) -> tuple[dict, float, float]:
     """Encode, rewrite and prefill, returning the body to send to decode.
 
     `req_data` is left untouched so a retry starts from the original media
     rather than from a body whose images are already metadata references.
     """
-    if initial_encode is None:
-        _t0 = time.perf_counter()
-        item_meta, ec_params = await fanout_encoder_primer(
-            req_data,
-            e_urls,
-            req_id,
-            consumer_zmq,
-            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-        )
-        encode_s = time.perf_counter() - _t0
-    else:
-        (item_meta, ec_params), encode_s = initial_encode
+    _t0 = time.perf_counter()
+    item_meta, ec_params = await fanout_encoder_primer(
+        req_data,
+        e_urls,
+        req_id,
+        consumer_zmq,
+        enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
+    )
+    encode_s = time.perf_counter() - _t0
     _t1 = time.perf_counter()
     prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
     if ec_params:
@@ -1175,7 +1177,7 @@ async def forward_non_stream(
                 headers=headers,
             ) as resp:
                 if resp.status >= 400:
-                    detail = await resp.text()
+                    detail = await read_upstream_error(resp)
                     # 500 is the decoder's retryable internal error, which
                     # includes an encoder embedding it could not obtain. Redoing
                     # the encode publishes the item again.
@@ -1226,6 +1228,24 @@ async def forward_non_stream(
         raise HTTPException(status_code=500, detail=f"Proxy error: {str(e)}") from e
 
 
+class DecodeStreamingResponse(StreamingResponse):
+    def __init__(self, upstream: AsyncGenerator[bytes, None], first_chunk: bytes):
+        self.upstream = upstream
+
+        async def replay() -> AsyncIterator[bytes]:
+            if first_chunk:
+                yield first_chunk
+            async for chunk in upstream:
+                yield chunk
+
+        super().__init__(replay(), media_type="text/event-stream")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The upstream is already open, including if the first send fails.
+        async with aclosing(self.upstream):
+            await super().__call__(scope, receive, send)
+
+
 async def start_streaming(
     request: Request,
     req_data: dict,
@@ -1243,33 +1263,10 @@ async def start_streaming(
         while (await request.receive())["type"] != "http.disconnect":
             pass
 
-    # The request body is already read. Listen for disconnects until the
-    # encoder finishes and StreamingResponse takes over.
-    start = time.perf_counter()
-    encode_task = asyncio.create_task(
-        fanout_encoder_primer(
-            req_data,
-            e_urls,
-            req_id,
-            consumer_zmq,
-            enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-        )
-    )
-    disconnect_task = asyncio.create_task(wait_for_disconnect())
-    tasks = (encode_task, disconnect_task)
-    try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        if disconnect_task.done():
-            disconnect_task.result()
-            return Response(status_code=499)
-        encoded = encode_task.result()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-    return StreamingResponse(
-        forward_stream(
+    # Check for upstream failures before sending SSE headers. Keep listening
+    # for disconnects until StreamingResponse takes over.
+    async with AsyncExitStack() as stack:
+        upstream = forward_stream(
             req_data,
             req_id,
             e_urls,
@@ -1279,10 +1276,24 @@ async def start_streaming(
             dp_rank,
             prefill_dp_rank,
             enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-            initial_encode=(encoded, time.perf_counter() - start),
-        ),
-        media_type="text/event-stream",
-    )
+        )
+        await stack.enter_async_context(aclosing(upstream))
+        first_chunk_task = asyncio.ensure_future(anext(upstream, b""))
+        disconnect_task = asyncio.create_task(wait_for_disconnect())
+        tasks = (first_chunk_task, disconnect_task)
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if disconnect_task.done():
+                disconnect_task.result()
+                return Response(status_code=499)
+            response = DecodeStreamingResponse(upstream, first_chunk_task.result())
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        stack.pop_all()  # DecodeStreamingResponse now owns the upstream.
+        return response
 
 
 async def forward_stream(
@@ -1296,12 +1307,10 @@ async def forward_stream(
     prefill_dp_rank: int | None = None,
     *,
     enable_per_video_kwargs_slicing: bool = False,
-    initial_encode: tuple[EncoderResult, float] | None = None,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     try:
         for attempt in range(DECODE_RETRIES + 1):
-            first_encode = initial_encode if attempt == 0 else None
-            _t0 = time.perf_counter() - (first_encode[1] if first_encode else 0)
+            _t0 = time.perf_counter()
             prepared, encode_s, rewrite_s = await prepare_for_decode(
                 req_data,
                 req_id,
@@ -1310,7 +1319,6 @@ async def forward_stream(
                 consumer_zmq,
                 prefill_dp_rank,
                 enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
-                initial_encode=first_encode,
             )
             _t2 = time.perf_counter()
 
@@ -1325,20 +1333,19 @@ async def forward_stream(
                 data=msgspec.json.encode(prepared),
                 headers=headers,
             ) as resp:
-                # Retry only before the first chunk: once anything reached the
-                # client the response cannot be replaced.
-                if resp.status == 500 and attempt < DECODE_RETRIES:
-                    detail = await resp.text()
-                    logger.warning(
-                        "[%s] Decode returned 500 before streaming, re-encoding "
-                        "and retrying (attempt %d/%d): %s",
-                        req_id,
-                        attempt + 1,
-                        DECODE_RETRIES,
-                        detail[:200],
-                    )
-                    continue
-                resp.raise_for_status()
+                if resp.status >= 400:
+                    detail = await read_upstream_error(resp)
+                    if resp.status == 500 and attempt < DECODE_RETRIES:
+                        logger.warning(
+                            "[%s] Decode returned 500 before streaming, re-encoding "
+                            "and retrying (attempt %d/%d): %s",
+                            req_id,
+                            attempt + 1,
+                            DECODE_RETRIES,
+                            detail[:200],
+                        )
+                        continue
+                    raise HTTPException(status_code=resp.status, detail=detail)
                 async for chunk in resp.content.iter_any():
                     if chunk:
                         if _first is None:

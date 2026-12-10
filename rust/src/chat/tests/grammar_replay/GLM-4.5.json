@@ -14,15 +14,23 @@
                 "type": "sequence",
                 "elements": [
                   {
-                    "type": "tag",
-                    "begin": "\n<think>",
-                    "content": {
-                      "type": "any_text",
-                      "excludes": [],
-                      "max_tokens": null,
-                      "max_chars": null
-                    },
-                    "end": "</think>"
+                    "type": "const_string",
+                    "value": "\n"
+                  },
+                  {
+                    "type": "token",
+                    "token": "<think>"
+                  },
+                  {
+                    "type": "any_tokens",
+                    "exclude_tokens": [
+                      "</think>"
+                    ],
+                    "max_tokens": null
+                  },
+                  {
+                    "type": "token",
+                    "token": "</think>"
                   },
                   {
                     "type": "const_string",
@@ -55,10 +63,6 @@
       },
       "generations": {
         "none_schema": {
-          "completion": "\n<think>Need call the weather and add tools.</think>\n{\"answer\":\"sunny\"}",
-          "generation_token_ids": [198, 151350, 23591, 1618, 279, 9101, 323, 912, 7375, 13, 151351, 198, 4913, 9214, 3252, 82, 27208, 9204, 151329]
-        },
-        "auto_schema_content": {
           "completion": "\n<think>Need call the weather and add tools.</think>\n{\"answer\":\"sunny\"}",
           "generation_token_ids": [198, 151350, 23591, 1618, 279, 9101, 323, 912, 7375, 13, 151351, 198, 4913, 9214, 3252, 82, 27208, 9204, 151329]
         }
