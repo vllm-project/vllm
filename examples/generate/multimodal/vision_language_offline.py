@@ -1557,7 +1557,7 @@ def run_phi3v(questions: list[str], modality: str) -> ModelRequestData:
     assert modality == "image"
 
     prompts = [
-        f"<|user|>\n<|image_1|>\n{question}<|end|>\n<|assistant|>\n"
+        f"<|user|>\n<|image|>\n{question}<|end|>\n<|assistant|>\n"
         for question in questions
     ]
 
@@ -1572,10 +1572,9 @@ def run_phi3v(questions: list[str], modality: str) -> ModelRequestData:
     # transform can be found below.
     #
     # https://huggingface.co/microsoft/Phi-3.5-vision-instruct#loading-the-model-locally
-    # https://huggingface.co/microsoft/Phi-3.5-vision-instruct/blob/main/processing_phi3_v.py#L194
+    # https://github.com/huggingface/transformers/blob/main/src/transformers/models/phi3_v/processing_phi3_v.py
     engine_args = EngineArgs(
         model="microsoft/Phi-3.5-vision-instruct",
-        trust_remote_code=True,
         max_model_len=4096,
         max_num_seqs=2,
         # Note - mm_processor_kwargs can also be passed to generate/chat calls

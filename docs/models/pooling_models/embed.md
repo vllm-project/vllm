@@ -296,7 +296,6 @@ and passing a list of `messages` in the request. Refer to the examples below for
 
     ```bash
     vllm serve TIGER-Lab/VLM2Vec-Full --runner pooling \
-      --trust-remote-code \
       --max-model-len 4096 \
       --chat-template examples/pooling/embed/template/vlm2vec_phi3v.jinja
     ```

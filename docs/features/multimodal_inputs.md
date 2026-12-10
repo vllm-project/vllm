@@ -96,13 +96,12 @@ To substitute multiple images inside the same text prompt, you can pass in a lis
 
     llm = LLM(
         model="microsoft/Phi-3.5-vision-instruct",
-        trust_remote_code=True,  # Required to load Phi-3.5-vision
         max_model_len=4096,  # Otherwise, it may not fit in smaller GPUs
         limit_mm_per_prompt={"image": 2},  # The maximum number to accept
     )
 
-    # Refer to the HuggingFace repo for the correct format to use
-    prompt = "<|user|>\n<|image_1|>\n<|image_2|>\nWhat is the content of each image?<|end|>\n<|assistant|>\n"
+    # One <|image|> per image, in the order of the images
+    prompt = "<|user|>\n<|image|>\n<|image|>\nWhat is the content of each image?<|end|>\n<|assistant|>\n"
 
     # Load the images using PIL.Image
     image1 = PIL.Image.open(...)
@@ -687,7 +686,7 @@ First, launch the OpenAI-compatible server:
 
 ```bash
 vllm serve microsoft/Phi-3.5-vision-instruct --runner generate \
-  --trust-remote-code --max-model-len 4096 --limit-mm-per-prompt.image 2
+  --max-model-len 4096 --limit-mm-per-prompt.image 2
 ```
 
 Then, you can use the OpenAI client as follows:

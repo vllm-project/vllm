@@ -669,7 +669,11 @@ _EMBEDDING_EXAMPLE_MODELS = {
     ),
     "LlavaNextForConditionalGeneration": _HfExamplesInfo("vllm/e5-v"),
     "Phi3VForCausalLM": _HfExamplesInfo(
-        "TIGER-Lab/VLM2Vec-Full", trust_remote_code=True
+        "TIGER-Lab/VLM2Vec-Full",
+        min_transformers_version="5.28.0",
+        transformers_version_reason={
+            "vllm": "Needs https://github.com/huggingface/transformers/pull/51214"
+        },
     ),
     "Qwen2VLForConditionalGeneration": _HfExamplesInfo("vllm/dse-qwen2-2b-mrl-v1"),
     "SiglipModel": _HfExamplesInfo("google/siglip-base-patch16-224"),
@@ -1336,11 +1340,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "Phi3VForCausalLM": _HfExamplesInfo(
         "microsoft/Phi-3-vision-128k-instruct",
-        trust_remote_code=True,
-        max_transformers_version="4.48",
+        min_transformers_version="5.28.0",
         transformers_version_reason={
-            "hf": "HF model use deprecated imports which have been removed."
-        },  # noqa: E501
+            "vllm": "Needs https://github.com/huggingface/transformers/pull/51214"
+        },
         extras={"phi3.5": "microsoft/Phi-3.5-vision-instruct"},
     ),
     "Phi4ForCausalLMV": _HfExamplesInfo(

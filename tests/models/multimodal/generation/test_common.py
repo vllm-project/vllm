@@ -898,12 +898,11 @@ VLM_TEST_SETTINGS = {
         prompt_formatter=lambda img_prompt: (
             f"<|user|>\n{img_prompt}<|end|>\n<|assistant|>\n"
         ),
-        img_idx_to_prompt=lambda idx: f"<|image_{idx}|>\n",
+        img_idx_to_prompt=lambda idx: "<|image|>\n",
         max_model_len=4096,
         max_num_seqs=2,
         runner="generate",
-        # use sdpa mode for hf runner since phi3v didn't work with flash_attn
-        hf_model_kwargs={"_attn_implementation": "sdpa"},
+        auto_cls=AutoModelForImageTextToText,
         use_tokenizer_eos=True,
         vllm_output_post_proc=model_utils.phi3v_vllm_to_hf_output,
         num_logprobs=10,

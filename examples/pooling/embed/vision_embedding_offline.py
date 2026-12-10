@@ -179,12 +179,11 @@ def run_vlm2vec_phi3v(seed: int):
         model="TIGER-Lab/VLM2Vec-Full",
         runner="pooling",
         max_model_len=4096,
-        trust_remote_code=True,
         mm_processor_kwargs={"num_crops": 4},
         limit_mm_per_prompt={"image": 1},
         seed=seed,
     )
-    image_token = "<|image_1|>"
+    image_token = "<|image|>"
 
     print("Text embedding output:")
     prompt_text = f"Find me an everyday image that matches the given caption: {text}"
