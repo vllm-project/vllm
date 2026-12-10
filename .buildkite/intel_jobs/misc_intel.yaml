@@ -28,6 +28,8 @@ steps:
       VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-FP8
       VLLM_TEST_TP_SIZE=2 pytest -v -s tests/v1/determinism/test_batch_invariance.py
       -k "test_logprobs_bitwise_batch_invariance_bs1_vs_bsN"
+    - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
+    - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py -k bs1_vs_bsN
     - bash .buildkite/scripts/hardware_ci/run-xpu-batch-invariance.sh
 
 - label: ":intel: (BMG) V1 Core"
@@ -139,12 +141,14 @@ steps:
     - vllm/v1/metrics/
     - vllm/v1/spec_decode/metrics.py
     - tests/v1/metrics
+    - tests/entrypoints/openai/correctness/test_lmeval.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s -m "not cpu_test" tests/v1/metrics
-      --deselect="tests/v1/metrics/test_ray_metrics.py::test_engine_log_metrics_ray[16-half-distilbert/distilgpt2]"'
+      --deselect="tests/v1/metrics/test_ray_metrics.py::test_engine_log_metrics_ray[16-half-distilbert/distilgpt2]" &&
+      pytest -v -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine'
 
 - label: ":intel: (BMG) V1 Sample + Logits"
   key: v1-sample-logits-intel
@@ -243,6 +247,36 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s tests/v1/kv_offload &&
       pytest -v -s tests/v1/kv_connector/unit/test_offloading_connector.py'
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
+
+- label: ":intel: (BMG) Simple KV Offload"
+  key: simple-kv-offload-intel
+  timeout_in_minutes: 45
+  optional: true
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/v1/simple_kv_offload/
+    - vllm/v1/core/
+    - vllm/v1/worker/
+    - tests/v1/simple_kv_offload/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+      pytest -v -s tests/v1/simple_kv_offload'
 
 - label: ":intel: (BMG) NixlConnector PD accuracy (4 GPUs)"
   key: nixlconnector-pd-accuracy-4-gpus
@@ -360,10 +394,12 @@ steps:
   - vllm/utils/
   - vllm/v1/
   - tests/v1/tracing
+  - tests/tracing/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest -v -s tests/v1/tracing'
+    'pytest -v -s tests/v1/tracing &&
+    pytest -v -s tests/tracing'
 
 - label: ":intel: (BMG) Async Engine, Inputs, Utils, Worker"
   key: async-engine-inputs-utils-worker
@@ -435,6 +471,10 @@ steps:
   - tests/utils_
   commands:
     - pytest -v -s tests/detokenizer/test_stop_strings.py
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) Fusion Unit Tests"
   key: fusion-unit-tests
@@ -459,6 +499,31 @@ steps:
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/compile/passes/test_qk_norm_rope_fusion.py &&
       pytest -v -s tests/compile/test_compile_ranges.py'
+
+- label: ":intel: (BMG) PyTorch Compilation Passes"
+  key: pytorch-compilation-passes-intel
+  timeout_in_minutes: 60
+  optional: true
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - tests/compile/passes/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -s -v tests/compile/passes
+      --ignore tests/compile/passes/distributed
+      --ignore tests/compile/passes/test_qk_norm_rope_fusion.py'
 
 - label: ":intel: (BMG) V1 Executor + Worker"
   key: v1-executor-worker-intel
@@ -506,3 +571,30 @@ steps:
       --deselect=tests/v1/worker/test_gpu_worker.py::test_startup_heap_frozen_before_weight_loading
       --deselect=tests/v1/worker/test_worker_memory_snapshot.py::test_init_distributed_is_called_before_memory_snapshot &&
       pytest -v -s tests/v1/streaming_input'
+
+- label: ":intel: (BMG) Examples"
+  key: examples-intel
+  timeout_in_minutes: 60
+  num_devices: 1
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/entrypoints
+    - vllm/multimodal
+    - examples/
+    - tests/examples/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+      uv pip install --no-deps tensorizer &&
+      pytest -v -s tests/examples/test_offline_examples.py -k "not llama2-13b"'

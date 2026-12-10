@@ -132,17 +132,15 @@ class MambaStateDtypeCalculator:
         """`(conv, ssm)`, plus the ReplaySSM `(d, k, g)` rings and the int32
         ring trackers when enabled.
 
-        The `d`/`k` rings use fp16 for bf16 activations; `g` is float32.
+        The state is rebuilt from the `d`/`k` rings, so they use the SSM state
+        dtype; `g` is float32.
         """
         base_dtypes = cls._mamba_state_dtype(
             model_dtype, mamba_cache_dtype, mamba_ssm_cache_dtype
         )
         if not use_replayssm:
             return base_dtypes
-        activation_dtype = get_kv_cache_torch_dtype("auto", model_dtype)
-        ring_dtype = (
-            torch.float16 if activation_dtype == torch.bfloat16 else activation_dtype
-        )
+        ring_dtype = base_dtypes[1]
         return (*base_dtypes, ring_dtype, ring_dtype, torch.float32, torch.int32)
 
     @classmethod

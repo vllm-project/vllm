@@ -287,6 +287,21 @@ class ECConnectorBase(ABC):
         """
         pass
 
+    def get_cache_publication_rows(
+        self, request: "Request", input_id: int
+    ) -> int | None:
+        """Return the row count of a ready or incompatible publication entry.
+
+        This lookup does not acquire a pin. Return None when neither applies.
+        """
+        return None
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        """Reserve publication entries used in the committed token range."""
+        return None
+
     def ensure_cache_available(
         self,
         request: "Request",
