@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::cli::{
     BackendKind, BenchServeArgs, DatasetName, LoraAssignment, RampUpStrategy, SpeedBenchConfig,
 };
-use crate::datasets::random_mm::{MmBucketKey, MmLimitPerPrompt, RandomMmImageShare};
+use crate::datasets::random_mm::{MmBucketKey, MmLimitPerPrompt, RandomMmShareConfig};
 use crate::error::{BenchError, Result};
 
 /// Parsed goodput SLO configuration.
@@ -214,7 +214,7 @@ pub struct BenchConfig {
     pub random_mm_num_mm_items_range_ratio: f64,
     pub random_mm_limit: MmLimitPerPrompt,
     pub random_mm_buckets: Vec<(MmBucketKey, f64)>,
-    pub random_mm_image_share: RandomMmImageShare,
+    pub random_mm_image_share: Option<RandomMmShareConfig>,
     /// Datasets that support it pre-build the chat `messages` array
     /// (text + multimodal parts) instead of prompt + separate mm content.
     pub enable_multimodal_chat: bool,
@@ -567,11 +567,7 @@ impl BenchConfig {
         };
 
         // Random-MM validation and config parsing
-        let random_mm_image_share = RandomMmImageShare::from_flags(
-            args.random_mm_share_image,
-            args.random_mm_share_image_uuid,
-            args.random_mm_hit_rate,
-        )?;
+        let random_mm_image_share = args.random_mm_share.resolve()?;
         let (random_mm_limit, random_mm_buckets) = if args.dataset_name == DatasetName::RandomMm {
             if args.backend != BackendKind::OpenaiChat {
                 return Err(BenchError::Config(
@@ -1794,58 +1790,20 @@ mod tests {
     }
 
     #[test]
-    fn test_random_mm_image_share_flags() {
-        let base = |extra: &[&str]| {
-            let mut argv = vec![
-                "vllm-bench",
-                "--model",
-                "test-model",
-                "--backend",
-                "openai-chat",
-                "--dataset-name",
-                "random-mm",
-            ];
-            argv.extend_from_slice(extra);
-            BenchConfig::from_args(&parse_args(argv))
-        };
-
+    fn test_random_mm_share_args_wired_into_config() {
+        let parse = |s: &str| BenchConfig::from_args(&parse_args(s.split_whitespace()));
+        let cfg = parse(
+            "vllm-bench --model m --backend openai-chat --dataset-name random-mm \
+             --random-mm-share-image --random-mm-share-image-uuid --random-mm-hit-rate 0.5",
+        )
+        .unwrap();
         assert_eq!(
-            base(&[]).unwrap().random_mm_image_share,
-            RandomMmImageShare::Unique
+            cfg.random_mm_image_share,
+            Some(RandomMmShareConfig {
+                hit_rate: 0.5,
+                with_uuid: true
+            })
         );
-        assert_eq!(
-            base(&["--random-mm-share-image"]).unwrap().random_mm_image_share,
-            RandomMmImageShare::SharedImage { hit_rate: 1.0 }
-        );
-        assert_eq!(
-            base(&["--random-mm-share-image", "--random-mm-share-image-uuid"])
-                .unwrap()
-                .random_mm_image_share,
-            RandomMmImageShare::SharedImageWithUuid { hit_rate: 1.0 }
-        );
-        assert_eq!(
-            base(&["--random-mm-share-image", "--random-mm-hit-rate", "0.5"])
-                .unwrap()
-                .random_mm_image_share,
-            RandomMmImageShare::SharedImage { hit_rate: 0.5 }
-        );
-        let err = base(&["--random-mm-share-image-uuid"]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("--random-mm-share-image-uuid requires --random-mm-share-image"),
-            "{err}"
-        );
-        let err = base(&["--random-mm-hit-rate", "0.5"]).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("--random-mm-hit-rate requires --random-mm-share-image"),
-            "{err}"
-        );
-        for bad in ["-0.1", "1.1", "NaN"] {
-            assert!(
-                base(&["--random-mm-share-image", "--random-mm-hit-rate", bad]).is_err(),
-                "expected error for hit_rate={bad}"
-            );
-        }
+        assert!(parse("vllm-bench --model m --random-mm-share-image-uuid").is_err());
     }
 }
