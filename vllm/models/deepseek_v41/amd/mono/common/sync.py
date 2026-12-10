@@ -96,14 +96,52 @@ class Mailbox:
 
     def __init__(self, tag):
         self.tag = tag
+        # (zone Int64 base address, local copy Int32, {region: logical byte offset})
+        self.dual = None
+
+    def enable_dual(self, zone, local, offs):
+        """Per-IOD dual-copy regions (ATOM numa/dual): `offs` region -> its byte
+        offset in the dual zone's logical space (< 1 MiB, one 2 MiB page at
+        `zone`). Logical byte x lives at zone + (x >> 13) * 16 KiB + copy * 8 KiB
+        + x % 8 KiB: copy 0 on the even 8 KiB runs, copy 1 on the odd ones, one
+        of them homed on each I/O die. A put writes both copies (same tag); a
+        poll reads the copy `local` (the one homed on the polling CTA's die)."""
+        self.dual = (zone, local, dict(offs))
+
+    def _dx(self, a):
+        """The logical byte offset of dual region `a`, or None."""
+        if self.dual is None or a.space is not Space.SCRATCH:
+            return None
+        return self.dual[2].get(a.region)
+
+    def _didx(self, x0, w, copy):
+        """Element (4 B word) index in the dual zone of the region word `w`
+        (traced Int32) of copy `copy` (0 / 1 / traced)."""
+        x = fx.Int32(x0) + w * fx.Int32(4)
+        return (
+            ((x >> fx.Int32(13)) << fx.Int32(12))
+            + (fx.Int32(copy) << fx.Int32(11))
+            + ((x & fx.Int32(8191)) >> fx.Int32(2))
+        )
+
+    def _store(self, a, w, vec, cm):
+        """Store `vec` at word index `w` of region `a`: both copies if dual."""
+        x0 = self._dx(a)
+        if const_expr(x0 is None):
+            bo.buffer_store(vec, rsrc(a.value), w, cache_modifier=cm)
+        else:
+            for c in range_constexpr(2):
+                bo.buffer_store(
+                    vec, rsrc(self.dual[0]), self._didx(x0, w, c), cache_modifier=cm
+                )
 
     def put(self, a, i, v):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
-        bo.buffer_store(
-            fx.Vector.from_elements([bits, self.tag], fx.Int32),
-            rsrc(a.value),
+        self._store(
+            a,
             i * 2,
-            cache_modifier=_SCOPE_CM[a.space],
+            fx.Vector.from_elements([bits, self.tag], fx.Int32),
+            _SCOPE_CM[a.space],
         )
 
     def put_bf(self, a, i, vs):
@@ -112,12 +150,7 @@ class Mailbox:
         words = []
         for j in range_constexpr(len(vs) // 2):
             words += [bf16_pair(vs[2 * j], vs[2 * j + 1]).bitcast(fx.Int32), self.tag]
-        bo.buffer_store(
-            fx.Vector.from_elements(words, fx.Int32),
-            rsrc(a.value),
-            i,
-            cache_modifier=_SCOPE_CM[a.space],
-        )
+        self._store(a, i, fx.Vector.from_elements(words, fx.Int32), _SCOPE_CM[a.space])
 
     def put_words(self, a, i, words):
         """Raw 32-bit words (1 or 2) at pairs i.. as (word, tag). Integer payloads
@@ -126,11 +159,8 @@ class Mailbox:
         vals = []
         for w in words:
             vals += [fx.Int32(w), self.tag]
-        bo.buffer_store(
-            fx.Vector.from_elements(vals, fx.Int32),
-            rsrc(a.value),
-            i * 2,
-            cache_modifier=_SCOPE_CM[a.space],
+        self._store(
+            a, i * 2, fx.Vector.from_elements(vals, fx.Int32), _SCOPE_CM[a.space]
         )
 
     def poll(self, specs, batch=POLL_MAX, mixed=False, between=None):
@@ -151,15 +181,21 @@ class Mailbox:
         assert mixed or len(spaces) == 1, f"one poll batch spans {spaces}"
         cms = [_SCOPE_CM[a.space] for a, _, _ in specs]
         bases = [a.value for a, _, _ in specs]
+        x0s = [self._dx(a) for a, _, _ in specs]
         tag = self.tag
 
         def load_all():
             words = []
-            for b, cm, (_, i, n) in zip(bases, cms, specs):
+            for b, cm, x0, (_, i, n) in zip(bases, cms, x0s, specs):
+                if const_expr(x0 is None):
+                    rs_, at_ = rsrc(b), fx.Int32(i) * 2
+                else:
+                    rs_ = rsrc(self.dual[0])
+                    at_ = self._didx(x0, fx.Int32(i) * 2, self.dual[1])
                 w = fx.Vector(
                     bo.buffer_load(
-                        rsrc(b),
-                        fx.Int32(i) * 2,
+                        rs_,
+                        at_,
                         vec_width=2 * n,
                         dtype=T.i32,
                         cache_modifier=cm,

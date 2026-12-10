@@ -630,13 +630,15 @@ def stage_norm(c, t, store, tail_barrier=True):
         # on it), then the three chunks' pairs in one poll batch: one round trip
         at = [fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
         wv = [ld_vec(a["norm_w"], at[ch] // 2, 4) for ch in range(3)]
-        got = c["poll"](
+        # (16 B two-pair loads: 6 a batch, not 12; the same words)
+        got2 = c["poll"](
             [
-                (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1)
+                (c["lin"], (t * HIDDEN + at[ch]) // 2 + 2 * h, 2)
                 for ch in range(3)
-                for k in range(4)
+                for h in range(2)
             ]
         )
+        got = [[w] for pair in got2 for w in pair]
     for ch in range_constexpr(3):
         base = t * HIDDEN + fx.min(cols[ch], HIDDEN - 8)
         if const_expr(c["tuned"]):
