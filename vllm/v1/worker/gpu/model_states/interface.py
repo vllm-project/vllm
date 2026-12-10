@@ -273,6 +273,24 @@ class ModelState(ABC):
         """Project the sampled hidden states to the logits fed to the sampler."""
         return cast(Any, self.model).compute_logits(hidden_states)
 
+    def select_sample_hidden_states(
+        self, hidden_states: torch.Tensor, input_batch: InputBatch
+    ) -> torch.Tensor:
+        """The rows of `hidden_states` that are projected to logits."""
+        return hidden_states[input_batch.logits_indices]
+
+    def take_draft_counts(
+        self, input_batch: InputBatch
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """(drafted, verified) draft tokens per request, when the custom sampler
+        already counted them for this step."""
+        return None
+
+    def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
+        """Whether the custom sampler already ran the runner's `post_update`
+        for these sampled tokens."""
+        return False
+
     def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
         """Run a model-specific sampler profiling pass.
 

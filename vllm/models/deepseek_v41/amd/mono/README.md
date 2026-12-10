@@ -169,6 +169,12 @@ every override defers to the parent.
   with batch-sharded sampling, trace replay, sampling masks, fp64 Gumbel noise,
   NaN counting, adaptive verification or FLy. Greedy ids equal vLLM's sampler;
   temperature rows reproduce `gumbel_sample`'s noise.
+  Without top-p rows the tail after the GEMM is `lm_head/merged.py` instead: one
+  launch picks and pushes each row's best candidate into every rank's mailbox,
+  a second polls it, verifies the drafts, counts them and does the runner's
+  `post_update` (the model runner skips its own). Steps with top-p rows, TP > 8
+  or no peer mapping use the all-gather path above. When every token is a logits
+  row, `select_sample_hidden_states` returns a view in place of the gather.
 - `glue.py`: the Engram masks, the aux-layer hidden-state means and the
   embedding gather as fewer launches (`amd/model.py`); an aux state that an
   amd_kernels mHC seam already emitted as a mean is kept as it is.

@@ -159,6 +159,26 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             return "logits are scaled or soft-capped"
         return None
 
+    def select_sample_hidden_states(
+        self, hidden_states: torch.Tensor, input_batch: Any
+    ) -> torch.Tensor:
+        if (
+            self._mono_head is not None
+            and input_batch.logits_indices.shape[0] == input_batch.num_tokens
+        ):
+            # Every token is a logits row, so logits_indices is arange(n): a
+            # view instead of a gather launch.
+            return hidden_states[: input_batch.num_tokens]
+        return super().select_sample_hidden_states(hidden_states, input_batch)
+
+    def take_draft_counts(self, input_batch: Any) -> Any:
+        head = self._mono_head
+        return head.take_draft_counts(input_batch) if head is not None else None
+
+    def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
+        head = self._mono_head
+        return head is not None and head.post_update_done(sampled_tokens)
+
     def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         head, batch, self._step_batch = self._mono_head, self._step_batch, None
         if (
