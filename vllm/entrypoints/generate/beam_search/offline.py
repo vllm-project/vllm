@@ -275,6 +275,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                             instances_batch,
                         ):
                             if s <= i < e:
+                                beam.finish_reason = "stop"
                                 inst.completed.append(beam)
                                 break
 
