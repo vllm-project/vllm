@@ -1140,16 +1140,18 @@ class Platform:
         )
         # Qwen4Exp has multiple Mamba state layouts with different sizes.
         if hasattr(model_cls, "get_mamba_specs_from_config"):
-            mamba_page_size = max(
+            mamba_page_sizes = [
                 spec.page_size_bytes
                 for spec in model_cls.get_mamba_specs_from_config(vllm_config)
-            )
+            ]
+            mamba_page_size = max(mamba_page_sizes)
         else:
             mamba_page_size = MambaSpec(
                 shapes=model_cls.get_mamba_state_shape_from_config(vllm_config),
                 dtypes=model_cls.get_mamba_state_dtype_from_config(vllm_config),
                 block_size=-1,
             ).page_size_bytes
+            mamba_page_sizes = [mamba_page_size]
 
         if mamba_page_size == 0:
             return
@@ -1228,7 +1230,8 @@ class Platform:
         attn_page_size = cache_config.block_size * attn_page_size_1_token
         assert attn_page_size >= mamba_page_size
 
-        if attn_page_size == mamba_page_size:
+        # Skip padding only when every Mamba layout already matches attn_page_size.
+        if attn_page_size == min(mamba_page_sizes):
             return
 
         if (
@@ -1236,15 +1239,22 @@ class Platform:
             or cache_config.mamba_page_size_padded != attn_page_size
         ):
             cache_config.mamba_page_size_padded = attn_page_size
-            mamba_padding_pct = (
-                100 * (attn_page_size - mamba_page_size) / mamba_page_size
-            )
-            logger.info(
-                "Padding mamba page size by %.2f%% to ensure "
-                "that mamba page size and attention page size are "
-                "exactly equal.",
-                mamba_padding_pct,
-            )
+            if attn_page_size > mamba_page_size:
+                mamba_padding_pct = (
+                    100 * (attn_page_size - mamba_page_size) / mamba_page_size
+                )
+                logger.info(
+                    "Padding mamba page size by %.2f%% to ensure "
+                    "that mamba page size and attention page size are "
+                    "exactly equal.",
+                    mamba_padding_pct,
+                )
+            else:
+                logger.info(
+                    "Padding smaller mamba page sizes to %d bytes to ensure "
+                    "that all mamba and attention page sizes are equal.",
+                    attn_page_size,
+                )
 
     @classmethod
     def verify_model_arch(cls, model_arch: str) -> None:

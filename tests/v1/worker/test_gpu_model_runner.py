@@ -367,6 +367,57 @@ def test_mamba_page_covers_a_drafter_with_more_kv_per_token(draft_kv_heads):
     assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
 
 
+@pytest.mark.parametrize(
+    ("small_divisor", "expect_padded"),
+    [
+        (4, True),
+        (1, False),
+    ],
+)
+def test_align_hybrid_block_size_pads_smaller_mamba_specs_when_largest_matches(
+    monkeypatch, small_divisor, expect_padded
+):
+    """Pad smaller Mamba layouts when the largest already matches attn_page_size."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+    model_config = vllm_config.model_config
+    attn_1_tok = AttentionSpec(
+        block_size=1,
+        num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
+        head_size=model_config.get_head_size(),
+        dtype=model_config.dtype,
+    ).page_size_bytes
+    # Pick a 16-aligned block size so the largest Mamba layout equals attn_page_size.
+    target_page = 32 * attn_1_tok
+    specs = [
+        MambaSpec(shapes=((size,),), dtypes=(torch.uint8,), block_size=-1)
+        for size in (target_page, target_page // small_divisor)
+    ]
+
+    model_cls, arch = ModelRegistry.resolve_model_cls(
+        model_config.architecture, model_config=model_config
+    )
+    monkeypatch.setattr(
+        model_cls,
+        "get_mamba_specs_from_config",
+        staticmethod(lambda _cfg: specs),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        ModelRegistry, "resolve_model_cls", lambda *a, **k: (model_cls, arch)
+    )
+
+    Platform._align_hybrid_block_size(vllm_config, _mock_backend([MultipleOf(16)]))
+
+    assert vllm_config.cache_config.block_size == 32
+    assert vllm_config.cache_config.mamba_page_size_padded == (
+        target_page if expect_padded else None
+    )
+
+
 def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
     # XPU's GDN rounding runs after super()'s check, so it must check again.
     try:
