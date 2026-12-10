@@ -20,7 +20,7 @@ from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.kv_events import KVEventsConfig, PublisherConfig
 from vllm.config.kv_transfer import KVTransferConfig
-from vllm.config.load import LoadConfig, WeightSharingConfig
+from vllm.config.load import LoadConfig
 from vllm.config.logging import LoggingConfig
 from vllm.config.lora import LoRAConfig
 from vllm.config.mamba import MambaConfig
@@ -65,6 +65,7 @@ from vllm.config.vllm import (
 )
 from vllm.config.watchdog_config import WatchdogConfig
 from vllm.config.watermarking import WatermarkConfig
+from vllm.config.weight_sharing import WeightSharingConfig
 from vllm.config.weight_transfer import WeightTransferConfig
 
 # __all__ should only contain classes and functions.
@@ -103,7 +104,6 @@ __all__ = [
     "KVTransferConfig",
     # From vllm.config.load
     "LoadConfig",
-    "WeightSharingConfig",
     # From vllm.config.logging
     "LoggingConfig",
     # From vllm.config.lora
@@ -160,6 +160,7 @@ __all__ = [
     "set_current_vllm_config",
     "get_layers_from_vllm_config",
     "WatchdogConfig",
+    "WeightSharingConfig",
     "WeightTransferConfig",
     "WatermarkConfig",
 ]

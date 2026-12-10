@@ -84,6 +84,7 @@ from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
 from vllm.preload.utils import ExternalWeightCharges
+from vllm.preload.weight_seed.engine import WeightSharingSession
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
     create_worker_profiler,
@@ -257,7 +258,7 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
-        self.weight_sharing_session: Any = None
+        self.weight_sharing_session: WeightSharingSession | None = None
 
     def _validate_triton(self) -> None:
         """Validate Triton availability for the runner used by this worker."""
@@ -621,14 +622,12 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        weight_sharing_config = self.load_config.weight_sharing_config
+        weight_sharing_config = self.vllm_config.weight_sharing_config
         if (
             not load_dummy_weights
             and weight_sharing_config is not None
             and weight_sharing_config.export
         ):
-            from vllm.preload.weight_seed.engine import WeightSharingSession
-
             self.weight_sharing_session = WeightSharingSession(self.vllm_config)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),

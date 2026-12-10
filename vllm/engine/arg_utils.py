@@ -838,7 +838,6 @@ class EngineArgs:
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
     shuffle_safetensors_files: bool = LoadConfig.shuffle_safetensors_files
-    weight_sharing_config: WeightSharingConfig | None = LoadConfig.weight_sharing_config
 
     logits_processors: list[str | type[LogitsProcessor]] | None = (
         ModelConfig.logits_processors
@@ -867,6 +866,11 @@ class EngineArgs:
     shutdown_timeout: int = 0
 
     watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
+
+    weight_sharing_config: WeightSharingConfig | None = get_field(
+        VllmConfig,
+        "weight_sharing_config",
+    )
 
     weight_transfer_config: WeightTransferConfig | None = get_field(
         VllmConfig,
@@ -1116,10 +1120,6 @@ class EngineArgs:
         load_group.add_argument(
             "--shuffle-safetensors-files",
             **load_kwargs["shuffle_safetensors_files"],
-        )
-        load_group.add_argument(
-            "--weight-sharing-config",
-            **load_kwargs["weight_sharing_config"],
         )
 
         # Attention arguments
@@ -1977,6 +1977,9 @@ class EngineArgs:
         )
         vllm_group.add_argument("--performance-mode", **vllm_kwargs["performance_mode"])
         vllm_group.add_argument(
+            "--weight-sharing-config", **vllm_kwargs["weight_sharing_config"]
+        )
+        vllm_group.add_argument(
             "--weight-transfer-config", **vllm_kwargs["weight_transfer_config"]
         )
 
@@ -2162,7 +2165,6 @@ class EngineArgs:
             use_tqdm_on_load=self.use_tqdm_on_load,
             pt_load_map_location=self.pt_load_map_location,
             shuffle_safetensors_files=self.shuffle_safetensors_files,
-            weight_sharing_config=self.weight_sharing_config,
         )
 
     def create_speculative_config(
@@ -3005,6 +3007,7 @@ class EngineArgs:
             additional_config=self.additional_config,
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
+            weight_sharing_config=self.weight_sharing_config,
             weight_transfer_config=self.weight_transfer_config,
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,

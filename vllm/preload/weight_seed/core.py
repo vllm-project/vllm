@@ -34,22 +34,18 @@ def parse_seed_backend(value: Any) -> SeedBackend:
     raise ValueError(f"Unknown weight-cache seed backend {value!r}")
 
 
-def acknowledge_lease(transport: Any, *, ignore_errors: bool = False) -> None:
+def acknowledge_lease(transport: Any) -> None:
     """Tell the source that this operation no longer needs its weights."""
     if transport is None:
         return
-    try:
-        response = transport.request({"kind": "weights", "acknowledge": True})
-        if response is None:
-            raise RuntimeError("Could not acknowledge weight-cache copy")
-        if response.get("status") != "ok":
-            raise RuntimeError(
-                f"Source daemon rejected weight-cache acknowledgement: "
-                f"{response.get('message', response)}"
-            )
-    except Exception:
-        if not ignore_errors:
-            raise
+    response = transport.request({"kind": "weights", "acknowledge": True})
+    if response is None:
+        raise RuntimeError("Could not acknowledge weight-cache copy")
+    if response.get("status") != "ok":
+        raise RuntimeError(
+            f"Source daemon rejected weight-cache acknowledgement: "
+            f"{response.get('message', response)}"
+        )
 
 
 class WeightMover(ABC):

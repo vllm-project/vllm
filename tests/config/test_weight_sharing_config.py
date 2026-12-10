@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from vllm.config import LoadConfig, SpeculativeConfig, VllmConfig, WeightSharingConfig
-from vllm.config.load import parse_peer_addresses
+from vllm.config.weight_sharing import parse_peer_addresses
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.model_loader import WeightSharingLoader, get_model_loader_cls
 from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -29,7 +29,7 @@ def test_weight_sharing_config_and_cli(tmp_path: Path):
     inline_config = WeightSharingConfig(token="secret123")
     assert inline_config.resolve_token() == "secret123"
     assert "secret123" not in repr(inline_config) + repr(
-        LoadConfig(weight_sharing_config=inline_config)
+        VllmConfig(weight_sharing_config=inline_config)
     )
     with pytest.raises(ValidationError, match="at most one"):
         WeightSharingConfig(token="a", token_file=str(token_file))
@@ -46,11 +46,13 @@ def test_weight_sharing_config_and_cli(tmp_path: Path):
             parse_peer_addresses(bad_address)
 
     multi_node_config = WeightSharingConfig(peers=["n0:10", "n1:20"], ranks_per_node=4)
-    loader = WeightSharingLoader(LoadConfig(weight_sharing_config=multi_node_config))
-    resolved = [loader._peer_address(rank) for rank in (0, 3, 4, 7)]
+    resolved = [
+        WeightSharingLoader._peer_address(rank, multi_node_config)
+        for rank in (0, 3, 4, 7)
+    ]
     assert resolved == [("n0", 10), ("n0", 13), ("n1", 20), ("n1", 23)]
     with pytest.raises(ValueError, match="No static peer address"):
-        loader._peer_address(8)
+        WeightSharingLoader._peer_address(8, multi_node_config)
 
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     flag = "--weight-sharing-config"
@@ -61,10 +63,16 @@ def test_weight_sharing_config_and_cli(tmp_path: Path):
         f"{flag}.fallback=false",
     ]
     dot_engine_args = EngineArgs.from_cli_args(parser.parse_args(dot_args))
-    assert dot_engine_args.create_load_config().load_format == "weight_sharing"
     dot_config = dot_engine_args.weight_sharing_config
     assert dot_config is not None and dot_config.port == 29800
     assert dot_config.resolve_token() == "file-secret"
+    assert (
+        VllmConfig(
+            load_config=dot_engine_args.create_load_config(),
+            weight_sharing_config=dot_config,
+        ).load_config.load_format
+        == "weight_sharing"
+    )
 
     json_engine_args = EngineArgs.from_cli_args(
         parser.parse_args([flag, '{"peers": ["a:1"], "token": "j"}'])
@@ -74,19 +82,31 @@ def test_weight_sharing_config_and_cli(tmp_path: Path):
         and json_engine_args.weight_sharing_config.resolve_token() == "j"
     )
     dict_engine_args = EngineArgs(weight_sharing_config={"peers": ["a:1"]})
-    assert dict_engine_args.create_load_config().load_format == "weight_sharing"
+    assert isinstance(dict_engine_args.weight_sharing_config, WeightSharingConfig)
+    assert (
+        VllmConfig(
+            weight_sharing_config=dict_engine_args.weight_sharing_config
+        ).load_config.load_format
+        == "weight_sharing"
+    )
 
     peer_config = WeightSharingConfig(peers=["a:1"])
-    assert LoadConfig("dummy", weight_sharing_config=peer_config).load_format == "dummy"
-    assert LoadConfig(weight_sharing_config=WeightSharingConfig()).load_format == "auto"
+    assert (
+        VllmConfig(
+            load_config=LoadConfig("dummy"), weight_sharing_config=peer_config
+        ).load_config.load_format
+        == "dummy"
+    )
+    assert (
+        VllmConfig(weight_sharing_config=WeightSharingConfig()).load_config.load_format
+        == "auto"
+    )
     assert get_model_loader_cls(LoadConfig("weight_sharing")) is WeightSharingLoader
 
     speculative_config = SpeculativeConfig(method="ngram", num_speculative_tokens=3)
-    load_config = LoadConfig(weight_sharing_config=peer_config)
-    draft_config = get_draft_load_config(
-        VllmConfig(load_config=load_config, speculative_config=speculative_config)
+    vllm_config = VllmConfig(
+        weight_sharing_config=peer_config, speculative_config=speculative_config
     )
-    assert (draft_config.load_format, draft_config.weight_sharing_config) == (
-        "auto",
-        None,
-    )
+    assert vllm_config.load_config.load_format == "weight_sharing"
+    draft_config = get_draft_load_config(vllm_config)
+    assert draft_config.load_format == "auto"

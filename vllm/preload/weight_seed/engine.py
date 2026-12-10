@@ -5,6 +5,12 @@
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.parallel_state import (
+    get_dp_group,
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.logger import init_logger
 from vllm.preload import protocol, utils
 from vllm.preload.ipc_backends.base import StorageRecord
@@ -16,14 +22,12 @@ logger = init_logger(__name__)
 
 
 def global_rank() -> int:
-    from vllm import distributed as dist
-
-    tp_size = dist.get_tensor_model_parallel_world_size()
-    pp_group = dist.get_pp_group()
+    tp_size = get_tensor_model_parallel_world_size()
+    pp_group = get_pp_group()
     dp_pp_rank = (
-        dist.get_dp_group().rank_in_group * pp_group.world_size + pp_group.rank_in_group
+        get_dp_group().rank_in_group * pp_group.world_size + pp_group.rank_in_group
     )
-    return dp_pp_rank * tp_size + dist.get_tensor_model_parallel_rank()
+    return dp_pp_rank * tp_size + get_tensor_model_parallel_rank()
 
 
 class WeightSharingSession:
@@ -32,7 +36,7 @@ class WeightSharingSession:
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config = vllm_config
-        weight_sharing_config = vllm_config.load_config.weight_sharing_config
+        weight_sharing_config = vllm_config.weight_sharing_config
         assert weight_sharing_config is not None
         self.config = weight_sharing_config
         self.cache_key = utils.build_weight_cache_key(

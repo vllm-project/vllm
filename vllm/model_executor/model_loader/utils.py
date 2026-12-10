@@ -59,7 +59,6 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
             load_config,
             load_format="auto",
             model_loader_extra_config={},
-            weight_sharing_config=None,
         )
     if load_config is not None and load_config.load_format != "ipc_cache":
         return load_config

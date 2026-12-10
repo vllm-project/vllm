@@ -30,7 +30,11 @@ import pytest
 import regex as re
 import torch
 
-from tests.utils import create_new_process_for_each_test, wait_for_gpu_memory_to_clear
+from tests.utils import (
+    RemoteOpenAIServer,
+    create_new_process_for_each_test,
+    wait_for_gpu_memory_to_clear,
+)
 from vllm import SamplingParams
 from vllm.assets.image import ImageAsset
 from vllm.platforms import current_platform
@@ -2365,8 +2369,6 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
 @pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
 def test_engine_weight_sharing_e2e(vllm_runner, monkeypatch, tmp_path):
     """Copy post-processed weights from a live serving engine over Mooncake."""
-    from tests.utils import RemoteOpenAIServer
-
     monkeypatch.setenv("MC_FORCE_TCP", "1")
     _wait_for_previous_engines()
     _set_visible_devices(monkeypatch, "1")

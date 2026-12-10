@@ -68,6 +68,7 @@ from .utils import (
 )
 from .watchdog_config import WatchdogConfig
 from .watermarking import WatermarkConfig, warn_watermarking_override
+from .weight_sharing import WeightSharingConfig
 from .weight_transfer import WeightTransferConfig
 
 if TYPE_CHECKING:
@@ -547,6 +548,9 @@ class VllmConfig:
     sizes (fine-grained CUDA graphs, latency-oriented kernels).
     'throughput' favors aggregate tokens/sec at high concurrency (larger CUDA
     graphs, more aggressive batching, throughput-oriented kernels)."""
+
+    weight_sharing_config: WeightSharingConfig | None = None
+    """Configuration for copying weights from live peer vLLM engines."""
 
     weight_transfer_config: WeightTransferConfig | None = None
     """The configurations for weight transfer during RL training."""
@@ -1695,6 +1699,14 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+
+        if (
+            self.weight_sharing_config is not None
+            and self.weight_sharing_config.peers
+            and self.load_config.load_format == "auto"
+        ):
+            logger.info("Weight sharing peers set; using load_format='weight_sharing'.")
+            self.load_config.load_format = "weight_sharing"
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
