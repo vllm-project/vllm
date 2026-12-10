@@ -7,6 +7,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.platforms.rocm import on_gfx9
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_draft_supports_eplb
 
@@ -59,6 +60,13 @@ def _resolve_dspark_attention_backend(
     # The DSpark draft reads its first KV page plus the last
     # ``dspark_draft_window`` tokens (2048 by default) through that layout.
     if target_kv_cache_dtype == "ultraquant_4bit":
+        # AITER FA only runs on CDNA (gfx9). Elsewhere keep the platform default.
+        if not on_gfx9():
+            logger.info_once(
+                "DSpark draft attention keeps the platform default: "
+                "ROCM_AITER_FA_DSPARK needs a gfx9 (CDNA) GPU."
+            )
+            return None
         if not rocm_aiter_ops.is_mha_enabled():
             logger.info_once(
                 "DSpark draft attention keeps the platform default: the target "

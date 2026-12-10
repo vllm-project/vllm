@@ -58,6 +58,7 @@ def _draft(model_type: str) -> SimpleNamespace:
 def test_qwen_ultraquant_target_selects_windowed_draft_with_aiter_mha(
     monkeypatch, mha_enabled, expected
 ):
+    monkeypatch.setattr(dspark_utils, "on_gfx9", lambda: True)
     monkeypatch.setattr(
         dspark_utils.rocm_aiter_ops, "is_mha_enabled", lambda: mha_enabled
     )
@@ -68,6 +69,20 @@ def test_qwen_ultraquant_target_selects_windowed_draft_with_aiter_mha(
         "ultraquant_4bit",
     )
     assert backend is expected
+
+
+def test_non_gfx9_ultraquant_target_keeps_platform_default(monkeypatch):
+    # AITER FA is CDNA-only, so the AITER default must not apply elsewhere even
+    # when AITER MHA reports enabled.
+    monkeypatch.setattr(dspark_utils, "on_gfx9", lambda: False)
+    monkeypatch.setattr(dspark_utils.rocm_aiter_ops, "is_mha_enabled", lambda: True)
+    backend = _resolve_dspark_attention_backend(
+        _draft("qwen3"),
+        None,
+        AttentionBackendEnum.ULTRAQUANT,
+        "ultraquant_4bit",
+    )
+    assert backend is None
 
 
 def test_explicit_draft_backend_is_kept():
