@@ -710,26 +710,40 @@ def validate_mamba_state_copy_funcs(
         )
 
 
+def _mamba2_ssm_scale_pages(spec: MambaSpec) -> int:
+    """Return 1 when a Mamba2 spec stores 8-bit SSM state with its scale page.
+
+    The FP32 `(heads, head_dim)` scale page directly follows the SSM state and
+    must move with it.
+    """
+    return int(
+        spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
+        and spec.dtypes[1] in (torch.int8, torch.float8_e4m3fn)
+    )
+
+
 def _get_mamba_gpu_state_copy_funcs(
     spec: MambaSpec,
     layer: Any,
     copy_funcs: MambaStateCopyFuncsByType,
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
+    scale_pages = _mamba2_ssm_scale_pages(spec)
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
             spec.mamba_type != MambaAttentionBackendEnum.MAMBA2
-            or len(spec.shapes) != 6
-            or len(spec.dtypes) != 6
+            or len(spec.shapes) != 6 + scale_pages
+            or len(spec.dtypes) != len(spec.shapes)
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
-                "ReplaySSM trackers require two canonical Mamba2 "
-                "states, three ring states and the ring trackers"
+                "ReplaySSM trackers require two canonical Mamba2 states, an "
+                "optional SSM scale page, three ring states and the ring trackers"
             )
-        # The rings and their trackers move together between block columns.
-        state_copy_funcs += (get_temporal_copy_spec,) * 4
-    return state_copy_funcs
+        # The scale page, the rings and their trackers move with the state
+        # between block columns.
+        return state_copy_funcs + (get_temporal_copy_spec,) * (4 + scale_pages)
+    return state_copy_funcs + (get_temporal_copy_spec,) * scale_pages
 
 
 @dataclasses.dataclass(slots=True)
@@ -961,7 +975,7 @@ class MambaSpecDecodeGPUContext:
                 if uses_replayssm_trackers:
                     if len(kv_caches) != len(state_copy_funcs):
                         raise ValueError(
-                            "ReplaySSM trackers require six bound Mamba2 states"
+                            "ReplaySSM trackers require all bound Mamba2 cache states"
                         )
                     mixers.append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
