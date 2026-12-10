@@ -5,9 +5,11 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import create_vllm_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
@@ -24,19 +26,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
-    GroupOffloadConfig,
     OffloadingConnectorScheduler,
+    _LookupProbe,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    GroupOffloadConfig,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheSpec,
-    KVCacheSpecKind,
-    MambaSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
 )
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheSpecKind,
+)
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -45,6 +50,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingKVEventsConfig,
     OffloadKey,
     ReqContext,
+    StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -105,35 +111,22 @@ def _group_config(
         tokens_per_hash = block_size
     tokens_per_chunk = block_size * blocks_per_chunk
     assert tokens_per_chunk % tokens_per_hash == 0
-    kv_spec: KVCacheSpec
     if mamba:
         # A recurrent group: one state per chunk, offloaded in align mode.
-        kv_spec = MambaSpec(
-            block_size=block_size,
-            shapes=((1, 1),),
-            dtypes=(torch.float32,),
-            mamba_cache_mode="align",
-        )
+        manager_config = MambaManager.config(enable_prefix_caching=True)
         sliding_window_size_in_chunks = 1
         event_spec = _MAMBA_EVENT_SPEC
     else:
-        kv_spec = FullAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-        )
+        manager_config = FullAttentionManager.config()
         event_spec = _FULL_ATTENTION_EVENT_SPEC
-    manager_cls = KVCacheSpecRegistry.get_manager_class(kv_spec)
-    assert manager_cls is not None
     return GroupOffloadConfig(
         group_idx=group_idx,
         tokens_per_block=block_size,
         tokens_per_chunk=tokens_per_chunk,
         hashes_per_chunk=tokens_per_chunk // tokens_per_hash,
         sliding_window_size_in_chunks=sliding_window_size_in_chunks,
-        kv_cache_spec=kv_spec,
-        manager_cls=manager_cls,
+        block_size=block_size,
+        manager_config=manager_config,
         kv_event_group_spec=event_spec,
         requires_cow_source=mamba,
     )
@@ -184,6 +177,8 @@ def _stored_event(
     locality: Locality | None = None,
     ownership: str | None = None,
     removal_expected: bool = False,
+    req_id: str | None = None,
+    positions: list[int | None] | None = None,
 ) -> OffloadingEvent:
     return OffloadingEvent(
         keys=keys,
@@ -192,6 +187,8 @@ def _stored_event(
         locality=locality,
         ownership=ownership,
         removal_expected=removal_expected,
+        req_id=req_id,
+        positions=positions,
     )
 
 
@@ -367,12 +364,10 @@ def test_store_uses_snapshot_or_request_context_for_removal(record_snapshot):
         block_hashes=block_hashes,
     )
     group_config = _group_config(block_size=4, blocks_per_chunk=2)
-    context = ReqContext(req_id=request.request_id)
     key = make_offload_key(block_hashes[1], group_config.group_idx)
-    context.set_offload_key_position(key, 8)
     tracker = _tracker()
     tracker.num_hash_lookahead_tokens = 5
-    tracker.on_new_request(context, request, (group_config,))
+    tracker.on_new_request(request, (group_config,))
     if record_snapshot:
         tracker.record_store(request, group_config, 0, key)
         # Reuse the existing snapshot instead of rebuilding from the request.
@@ -389,7 +384,8 @@ def test_store_uses_snapshot_or_request_context_for_removal(record_snapshot):
                 medium=Medium.CPU,
                 removed=False,
                 removal_expected=True,
-                req_context=context,
+                req_id="request",
+                positions=[8],
             )
         ]
     )
@@ -423,16 +419,18 @@ def test_mamba_store_uses_request_context():
     group_config = _group_config(
         group_idx=1, block_size=8, tokens_per_hash=4, mamba=True
     )
-    context = ReqContext(req_id=request.request_id)
     key = make_offload_key(block_hashes[3], group_config.group_idx)
-    context.set_offload_key_position(key, 16)
     tracker = _tracker()
-    tracker.on_new_request(context, request, (group_config,))
+    tracker.on_new_request(request, (group_config,))
 
     [stored] = tracker.take_events(
         [
             OffloadingEvent(
-                keys=[key], medium=Medium.CPU, removed=False, req_context=context
+                keys=[key],
+                medium=Medium.CPU,
+                removed=False,
+                req_id="request",
+                positions=[16],
             )
         ]
     )
@@ -441,6 +439,245 @@ def test_mamba_store_uses_request_context():
     assert stored.parent_block_hash == _wire_hash(block_hashes[1])
     assert stored.token_ids == []
     assert stored.kv_cache_spec_kind == KVCacheSpecKind.MAMBA.value
+
+
+def _real_request(
+    req_id: str,
+    token_ids: list[int],
+    block_hashes: list[BlockHash],
+) -> Request:
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=token_ids,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=block_hashes,
+    )
+
+
+def test_retired_request_context_survives_until_pruned():
+    block_hashes = [_hash(i) for i in range(4)]
+    request = _real_request("req", list(range(1, 17)), block_hashes)
+    group_config = _group_config(block_size=4, blocks_per_chunk=2)
+    key0 = make_offload_key(block_hashes[1], group_config.group_idx)
+    key1 = make_offload_key(block_hashes[3], group_config.group_idx)
+    tracker = _tracker()
+    tracker.on_new_request(request, (group_config,))
+    tracker.on_request_removed("req")
+
+    [stored] = tracker.take_events(
+        [_stored_event([key0], Medium.STORAGE, req_id="req", positions=[8])]
+    )
+    assert isinstance(stored, BlockStored)
+    assert stored.token_ids == list(range(1, 9))
+
+    tracker.prune_retired_requests()
+    [placeholder] = tracker.take_events(
+        [_stored_event([key1], Medium.STORAGE, req_id="req", positions=[16])]
+    )
+    assert isinstance(placeholder, BlockStored)
+    assert placeholder.block_size == 0
+    assert placeholder.token_ids == []
+
+
+def test_reused_req_id_clears_prior_retirement():
+    group_config = _group_config(block_size=4, blocks_per_chunk=1)
+    tracker = _tracker()
+    tracker.on_new_request(
+        _real_request("req", [1, 2, 3, 4], [_hash(0)]), (group_config,)
+    )
+    tracker.on_request_removed("req")
+    tracker.on_new_request(
+        _real_request("req", [11, 12, 13, 14], [_hash(1)]), (group_config,)
+    )
+    tracker.prune_retired_requests()
+
+    key = make_offload_key(_hash(1), group_config.group_idx)
+    [stored] = tracker.take_events([_stored_event([key], req_id="req", positions=[4])])
+    assert isinstance(stored, BlockStored)
+    assert stored.token_ids == [11, 12, 13, 14]
+
+
+def test_stale_event_after_reused_req_id_falls_back_to_placeholder():
+    group_config = _group_config(block_size=4, blocks_per_chunk=1)
+    old_key = make_offload_key(_hash(1), group_config.group_idx)
+    tracker = _tracker()
+    tracker.on_new_request(
+        _real_request("req", list(range(1, 9)), [_hash(0), _hash(1)]),
+        (group_config,),
+    )
+    tracker.on_request_removed("req")
+
+    # Reuse req_id with a shorter prompt: stale event at pos 8 must not crash.
+    tracker.on_new_request(
+        _real_request("req", [11, 12, 13, 14], [_hash(10)]),
+        (group_config,),
+    )
+    [shorter] = tracker.take_events(
+        [_stored_event([old_key], Medium.STORAGE, req_id="req", positions=[8])]
+    )
+    assert isinstance(shorter, BlockStored)
+    assert shorter.block_size == 0
+    assert shorter.token_ids == []
+
+    # Reuse req_id with a different prompt of equal length: hash mismatch must
+    # not publish the new request's tokens under the old key.
+    tracker.on_new_request(
+        _real_request("req", list(range(21, 29)), [_hash(20), _hash(21)]),
+        (group_config,),
+    )
+    [mismatched] = tracker.take_events(
+        [_stored_event([old_key], Medium.STORAGE, req_id="req", positions=[8])]
+    )
+    assert isinstance(mismatched, BlockStored)
+    assert mismatched.block_size == 0
+    assert mismatched.token_ids == []
+
+    # Non-positive position falls back to placeholder instead of asserting,
+    # even when the last block hash matches block_hashes[-1].
+    tail_key = make_offload_key(_hash(21), group_config.group_idx)
+    [zero_pos] = tracker.take_events(
+        [_stored_event([tail_key], Medium.STORAGE, req_id="req", positions=[0])]
+    )
+    assert isinstance(zero_pos, BlockStored)
+    assert zero_pos.block_size == 0
+    assert zero_pos.token_ids == []
+
+
+def test_key_without_position_falls_back_alone():
+    group_config = _group_config(block_size=4, blocks_per_chunk=1)
+    keys = [make_offload_key(_hash(i), group_config.group_idx) for i in range(2)]
+    tracker = _tracker()
+    tracker.on_new_request(
+        _real_request("req", list(range(1, 9)), [_hash(0), _hash(1)]),
+        (group_config,),
+    )
+
+    unpositioned, positioned = tracker.take_events(
+        [_stored_event(keys, Medium.STORAGE, req_id="req", positions=[None, 8])]
+    )
+    assert isinstance(unpositioned, BlockStored)
+    assert unpositioned.block_size == 0
+    assert isinstance(positioned, BlockStored)
+    assert positioned.token_ids == [5, 6, 7, 8]
+
+
+def test_retired_request_cap_applies_after_the_drain():
+    group_config = _group_config(block_size=4, blocks_per_chunk=1)
+    tracker = OffloadingEventsTracker(
+        OffloadingKVEventsConfig(
+            enable_kv_cache_events=True, self_describing_kv_events=True
+        ),
+        max_retired_request_contexts=1,
+    )
+    names = ("active", "old", "new")
+    for i, name in enumerate(names):
+        req = _real_request(name, [i * 10 + j for j in range(4)], [_hash(i)])
+        tracker.on_new_request(req, (group_config,))
+    tracker.on_request_removed("old")
+    tracker.on_request_removed("new")
+
+    def drain() -> list[BlockStored]:
+        events = tracker.take_events(
+            [
+                _stored_event(
+                    [make_offload_key(_hash(i), group_config.group_idx)],
+                    Medium.STORAGE,
+                    req_id=name,
+                    positions=[4],
+                )
+                for i, name in enumerate(names)
+            ]
+        )
+        return [event for event in events if isinstance(event, BlockStored)]
+
+    # Both removed contexts exceed the cap but still describe this drain.
+    active_ev, old_ev, new_ev = drain()
+    assert active_ev.token_ids == [0, 1, 2, 3]
+    assert old_ev.token_ids == [10, 11, 12, 13]
+    assert new_ev.token_ids == [20, 21, 22, 23]
+
+    active_ev, old_ev, new_ev = drain()
+    assert active_ev.token_ids == [0, 1, 2, 3]
+    assert old_ev.block_size == 0
+    assert new_ev.token_ids == [20, 21, 22, 23]
+
+
+def test_reset_keeps_request_contexts_for_post_reset_drain():
+    group_config = _group_config(block_size=4, blocks_per_chunk=1)
+    tracker = _tracker()
+    tracker.on_new_request(
+        _real_request("active", [1, 2, 3, 4], [_hash(0)]), (group_config,)
+    )
+    tracker.on_new_request(
+        _real_request("done", [5, 6, 7, 8], [_hash(1)]), (group_config,)
+    )
+    tracker.on_request_removed("done")
+    tracker.reset()
+
+    active_ev, done_ev = list(
+        tracker.take_events(
+            [
+                _stored_event(
+                    [make_offload_key(_hash(0), group_config.group_idx)],
+                    req_id="active",
+                    positions=[4],
+                ),
+                _stored_event(
+                    [make_offload_key(_hash(1), group_config.group_idx)],
+                    Medium.STORAGE,
+                    req_id="done",
+                    positions=[4],
+                ),
+            ]
+        )
+    )
+    assert isinstance(active_ev, BlockStored)
+    assert isinstance(done_ev, BlockStored)
+    assert active_ev.token_ids == [1, 2, 3, 4]
+    assert done_ev.token_ids == [5, 6, 7, 8]
+
+    tracker.prune_retired_requests()
+    [after_prune] = list(
+        tracker.take_events(
+            [
+                _stored_event(
+                    [make_offload_key(_hash(1), group_config.group_idx)],
+                    Medium.STORAGE,
+                    req_id="done",
+                    positions=[4],
+                )
+            ]
+        )
+    )
+    assert isinstance(after_prune, BlockStored)
+    assert after_prune.block_size == 0
+
+
+def test_offloading_event_serializes_with_msgpack():
+    event = OffloadingEvent(
+        keys=[make_offload_key(_hash(0), 0), make_offload_key(_hash(1), 0)],
+        medium=Medium.STORAGE,
+        removed=False,
+        locality=Locality.REMOTE,
+        ownership="fs",
+        removal_expected=True,
+        req_id="req-1",
+        positions=[16, 32],
+    )
+    encoded = msgspec.msgpack.encode(event)
+    assert msgspec.msgpack.decode(encoded, type=OffloadingEvent) == event
+
+
+def test_offloading_event_positions_mismatch_rejected():
+    tracker = _tracker()
+    event = _stored_event(
+        [make_offload_key(_hash(0), 0), make_offload_key(_hash(1), 0)],
+        req_id="req",
+        positions=[4],
+    )
+    with pytest.raises(AssertionError, match="positions"):
+        list(tracker.take_events([event]))
 
 
 def test_take_events_publishes_routable_block_stored():
@@ -786,13 +1023,16 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
 
     primary = CPUOffloadingManager(num_chunks=1, enable_events=True)
     ctx = ReqContext(req_id="promotion")
-    primary.prepare_store([key], ctx)
+    primary.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
+    # A present-but-unreadable chunk now counts as a hit; the commit/readiness
+    # layer is what defers the request.
     assert (
         OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [key], ctx, req, group, 0
+            scheduler, [key], ctx, req, group, 0, probe=_LookupProbe()
         )
-        is None
+        == 1
     )
     assert primary.lookup(key, ctx) is LookupResult.HIT_PENDING
     assert list(tracker.take_events(primary.take_events())) == []
@@ -809,7 +1049,7 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
         assert event.token_ids == req.all_token_ids
         assert event.block_hashes == [_wire_hash(_hash(0))]
 
-    primary.complete_store([key], ctx, success=success)
+    primary.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success)
     raw_events = list(primary.take_events())
     if success:
         assert raw_events[0].removal_expected
@@ -829,6 +1069,301 @@ def test_pending_promotion_captures_payload_before_inventory(history, success):
     assert key not in tracker._pending_event_metadata
 
 
+@pytest.mark.parametrize(
+    "history", ["never_seen", "evicted", "retained", "secondary_only"]
+)
+@pytest.mark.parametrize("success", [False, True])
+@pytest.mark.parametrize("recurrent", [False, True])
+def test_partial_tail_pending_promotion_captures_payload_before_inventory(
+    history, success, recurrent
+):
+    tracker = _tracker()
+    group = _group_config(block_size=16, blocks_per_chunk=1, mamba=recurrent)._replace(
+        hashes_per_chunk=4
+    )
+    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
+    boundary = 28
+    key = make_offload_key(req.block_hashes[6], group.group_idx)
+    if history != "never_seen":
+        tracker.record_partial_store(req, group, boundary, key)
+        if history == "evicted":
+            list(tracker.take_events([_removed_event([key])]))
+        elif history == "secondary_only":
+            list(
+                tracker.take_events(
+                    [
+                        _stored_event([key], ownership="kvcr", removal_expected=True),
+                        _removed_event([key]),
+                    ]
+                )
+            )
+
+    primary = CPUOffloadingManager(num_chunks=1, enable_events=True)
+    ctx = ReqContext(req_id="partial-tail-promotion")
+    primary.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    req_status = SimpleNamespace(
+        req=req,
+        req_context=ctx,
+        register_boundary_key=lambda group_idx, b: key,
+    )
+    scheduler = SimpleNamespace(
+        config=SimpleNamespace(kv_group_configs=[group]),
+        manager=primary,
+        _chunks_being_loaded=None,
+        _events_tracker=tracker,
+    )
+    # A present chunk counts as a hit even before it is readable.
+    assert OffloadingConnectorScheduler._lookup_partial_tail(
+        scheduler, req_status, boundary, bridge_pending=False, probe=_LookupProbe()
+    ) == (True, False)
+    assert primary.lookup(key, ctx) is LookupResult.HIT_PENDING
+    assert list(tracker.take_events(primary.take_events())) == []
+
+    if history == "secondary_only":
+        list(tracker.take_events([_removed_event([key], ownership="kvcr")]))
+
+    expected_hashes = (
+        [_wire_hash(_hash(6))]
+        if recurrent
+        else [_wire_hash(_hash(i)) for i in range(4, 7)]
+    )
+    expected_parent = _wire_hash(_hash(5 if recurrent else 3))
+    expected_tokens = [] if recurrent else list(range(17, 29))
+
+    if success:
+        [event] = tracker.take_events(
+            [_stored_event([key], ownership="kvcr", removal_expected=True)]
+        )
+        assert event.ownership == "kvcr"
+        assert event.block_size == 4
+        assert event.block_hashes == expected_hashes
+        assert event.parent_block_hash == expected_parent
+        assert event.token_ids == expected_tokens
+        if recurrent:
+            assert event.kv_cache_spec_kind == KVCacheSpecKind.MAMBA.value
+
+    primary.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success)
+    raw_events = list(primary.take_events())
+    if success:
+        assert raw_events[0].removal_expected
+    events = list(tracker.take_events(raw_events))
+    if success:
+        assert primary.lookup(key, ctx) is LookupResult.HIT
+        assert len(events) == 1 and isinstance(events[0], BlockStored)
+        assert events[0].block_size == 4
+        assert events[0].block_hashes == expected_hashes
+        assert events[0].parent_block_hash == expected_parent
+        assert events[0].token_ids == expected_tokens
+        list(
+            tracker.take_events(
+                [_removed_event([key]), _removed_event([key], ownership="kvcr")]
+            )
+        )
+    else:
+        assert primary.lookup(key, ctx) is LookupResult.MISS
+        assert events == []
+    assert key not in tracker._pending_event_metadata
+
+
+def test_partial_tail_lookup_retry_does_not_record_metadata():
+    tracker = _tracker()
+    group = _group_config(block_size=16, blocks_per_chunk=1)._replace(
+        hashes_per_chunk=4
+    )
+    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
+    key = make_offload_key(req.block_hashes[6], group.group_idx)
+    ctx = ReqContext(req_id="partial-tail-retry")
+
+    req_status = SimpleNamespace(
+        req=req,
+        req_context=ctx,
+        register_boundary_key=lambda group_idx, b: key,
+    )
+    scheduler = SimpleNamespace(
+        config=SimpleNamespace(kv_group_configs=[group]),
+        manager=SimpleNamespace(lookup=lambda k, c: LookupResult.RETRY),
+        _chunks_being_loaded=None,
+        _events_tracker=tracker,
+    )
+    assert OffloadingConnectorScheduler._lookup_partial_tail(
+        scheduler, req_status, boundary=28, bridge_pending=False, probe=_LookupProbe()
+    ) == (False, True)
+    assert key not in tracker._pending_event_metadata
+
+
+def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
+    tracker = _tracker()
+    group = _group_config(block_size=16, blocks_per_chunk=1)._replace(
+        hashes_per_chunk=4
+    )
+    req = _request(block_hashes=[_hash(i) for i in range(6)], token_count=24)
+    req.num_prompt_tokens = 24
+    bridge_key = make_offload_key(req.block_hashes[3], group.group_idx)
+    tail_key = make_offload_key(req.block_hashes[4], group.group_idx)
+
+    primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    ctx = ReqContext(req_id="bridge-promotion")
+    primary.prepare_store([bridge_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    group_state = SimpleNamespace(
+        offload_keys=[bridge_key],
+        lookup_hit_end_chunk_idx=0,
+    )
+    req_status = SimpleNamespace(
+        req=req,
+        req_context=ctx,
+        num_locally_computed_tokens=0,
+        max_load_tokens=None,
+        partial_tail_boundary=None,
+        group_states=[group_state],
+        register_boundary_key=lambda group_idx, b: tail_key,
+    )
+    scheduler = SimpleNamespace(
+        config=SimpleNamespace(
+            supports_partial_tail=True,
+            tokens_per_hash=4,
+            partial_tail_block_size=16,
+            kv_group_configs=[group],
+        ),
+        num_hash_lookahead_tokens=4,
+        manager=primary,
+        _chunks_being_loaded=None,
+        _events_tracker=tracker,
+        _lookup_partial_tail=lambda rs, boundary, bp, **_: (False, bp),
+    )
+
+    # A pending bridge chunk counts as present, so the search does not wait;
+    # the stubbed tail search finds no tail.
+    assert (
+        OffloadingConnectorScheduler._lookup_partial_tail_hit(
+            scheduler,
+            req_status,
+            complete_hit=0,
+            full_attention_hit_boundary=8,
+            max_num_new_tokens=None,
+            probe=_LookupProbe(),
+        )
+        == 0
+    )
+    primary.complete_store(
+        [bridge_key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+    )
+    [stored] = tracker.take_events(primary.take_events())
+    assert isinstance(stored, BlockStored)
+    assert stored.block_size == 16
+    assert stored.block_hashes == [_wire_hash(_hash(3))]
+    assert stored.token_ids == list(range(1, 17))
+    list(tracker.take_events([_removed_event([bridge_key])]))
+    assert bridge_key not in tracker._pending_event_metadata
+
+    fail_tracker = _tracker()
+    fail_primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    fail_ctx = ReqContext(req_id="bridge-promotion-fail")
+    fail_primary.prepare_store([bridge_key], fail_ctx, trigger=StoreTrigger.ON_COMPUTE)
+    fail_scheduler = SimpleNamespace(
+        config=scheduler.config,
+        num_hash_lookahead_tokens=4,
+        manager=fail_primary,
+        _chunks_being_loaded=None,
+        _events_tracker=fail_tracker,
+        _lookup_partial_tail=lambda rs, boundary, bp, **_: (False, bp),
+    )
+    assert (
+        OffloadingConnectorScheduler._lookup_partial_tail_hit(
+            fail_scheduler,
+            SimpleNamespace(
+                req=req,
+                req_context=fail_ctx,
+                num_locally_computed_tokens=0,
+                max_load_tokens=None,
+                partial_tail_boundary=None,
+                group_states=[group_state],
+                register_boundary_key=lambda group_idx, b: tail_key,
+            ),
+            complete_hit=0,
+            full_attention_hit_boundary=8,
+            max_num_new_tokens=None,
+            probe=_LookupProbe(),
+        )
+        == 0
+    )
+    fail_primary.complete_store(
+        [bridge_key], fail_ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+    )
+    assert list(fail_tracker.take_events(fail_primary.take_events())) == []
+    assert bridge_key not in fail_tracker._pending_event_metadata
+
+    retry_tracker = _tracker()
+    retry_scheduler = SimpleNamespace(
+        config=scheduler.config,
+        num_hash_lookahead_tokens=4,
+        manager=SimpleNamespace(lookup=lambda k, c: LookupResult.RETRY),
+        _chunks_being_loaded=None,
+        _events_tracker=retry_tracker,
+        _lookup_partial_tail=lambda rs, boundary, bp, **_: (False, bp),
+    )
+    assert (
+        OffloadingConnectorScheduler._lookup_partial_tail_hit(
+            retry_scheduler,
+            req_status,
+            complete_hit=0,
+            full_attention_hit_boundary=8,
+            max_num_new_tokens=None,
+            probe=_LookupProbe(),
+        )
+        is None
+    )
+    assert bridge_key not in retry_tracker._pending_event_metadata
+
+
+def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
+    tracker = _tracker()
+    group0 = _group_config(group_idx=0, block_size=16, blocks_per_chunk=1)._replace(
+        hashes_per_chunk=4
+    )
+    group1 = _group_config(
+        group_idx=1, block_size=16, blocks_per_chunk=1, mamba=True
+    )._replace(hashes_per_chunk=4)
+    req = _request(block_hashes=[_hash(i) for i in range(8)], token_count=32)
+    boundary = 28
+    key0 = make_offload_key(req.block_hashes[6], group0.group_idx)
+    key1 = make_offload_key(req.block_hashes[6], group1.group_idx)
+
+    primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
+    ctx = ReqContext(req_id="multigroup-partial")
+    primary.prepare_store([key0], ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    req_status = SimpleNamespace(
+        req=req,
+        req_context=ctx,
+        register_boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
+    )
+    scheduler = SimpleNamespace(
+        config=SimpleNamespace(kv_group_configs=[group0, group1]),
+        manager=primary,
+        _chunks_being_loaded=None,
+        _events_tracker=tracker,
+    )
+    assert OffloadingConnectorScheduler._lookup_partial_tail(
+        scheduler,
+        req_status,
+        boundary=boundary,
+        bridge_pending=False,
+        probe=_LookupProbe(),
+    ) == (False, False)
+
+    primary.complete_store([key0], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True)
+    [stored] = tracker.take_events(primary.take_events())
+    assert isinstance(stored, BlockStored)
+    assert stored.block_size == 4
+    assert stored.block_hashes == [_wire_hash(_hash(i)) for i in range(4, 7)]
+    assert stored.token_ids == list(range(17, 29))
+
+    list(tracker.take_events([_removed_event([key0])]))
+    assert tracker._pending_event_metadata == {}
+
+
 def test_failed_pending_chunk_does_not_remove_shared_ready_prefix():
     tracker = _tracker()
     group = _group_config(block_size=1600, blocks_per_chunk=2)
@@ -837,21 +1372,23 @@ def test_failed_pending_chunk_does_not_remove_shared_ready_prefix():
     ready_key, failed_key = [make_offload_key(_hash(i), 0) for i in (1, 2)]
     primary = CPUOffloadingManager(num_chunks=2, enable_events=True)
     ctx = ReqContext(req_id="shared-prefix")
-    primary.prepare_store([ready_key], ctx)
+    primary.prepare_store([ready_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
     tracker.record_store(ready_req, group, 0, ready_key)
-    primary.complete_store([ready_key], ctx)
+    primary.complete_store([ready_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
     [stored] = tracker.take_events(primary.take_events())
     assert stored.block_hashes == [_wire_hash(_hash(0)), _wire_hash(_hash(1))]
 
-    primary.prepare_store([failed_key], ctx)
+    primary.prepare_store([failed_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     assert (
         OffloadingConnectorScheduler._maximal_prefix_lookup(
-            scheduler, [failed_key], ctx, failed_req, group, 0
+            scheduler, [failed_key], ctx, failed_req, group, 0, probe=_LookupProbe()
         )
-        is None
+        == 1
     )
-    primary.complete_store([failed_key], ctx, success=False)
+    primary.complete_store(
+        [failed_key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+    )
     assert list(tracker.take_events(primary.take_events())) == []
     assert primary.lookup(ready_key, ctx) is LookupResult.HIT
     assert ready_key in tracker._pending_event_metadata
@@ -868,15 +1405,18 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
     ctx = ReqContext(req_id="retry")
     scheduler = SimpleNamespace(manager=primary, _events_tracker=tracker)
     for attempt in range(2):
-        primary.prepare_store([key], ctx)
+        primary.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+
         assert (
             OffloadingConnectorScheduler._maximal_prefix_lookup(
-                scheduler, [key], ctx, req, group, 0
+                scheduler, [key], ctx, req, group, 0, probe=_LookupProbe()
             )
-            is None
+            == 1
         )
         if attempt == 0:
-            primary.complete_store([key], ctx, success=False)
+            primary.complete_store(
+                [key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+            )
     # Drain the old failure only after the retry captured its metadata.
     old_cleanup = list(tracker.take_events(primary.take_events()))
     [inventory] = tracker.take_events(
@@ -886,7 +1426,7 @@ def test_failed_pending_retry_preserves_replacement_metadata(success):
     assert inventory.token_ids == req.all_token_ids
     assert old_cleanup == []
     assert primary.lookup(key, ctx) is LookupResult.HIT_PENDING
-    primary.complete_store([key], ctx, success=success)
+    primary.complete_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE, success=success)
     events = list(tracker.take_events(primary.take_events()))
     assert len(events) == int(success)
     assert key in tracker._pending_event_metadata
@@ -1054,9 +1594,9 @@ def test_tiering_accepts_self_describing_kv_events():
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["layer"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=4,
                     num_kv_heads=1,
                     head_size=1,
@@ -1096,9 +1636,9 @@ def _build_tiering_spec(secondary_tiers, *, top_level_backpressure=None):
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            make_kv_cache_group(
                 ["layer"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=4,
                     num_kv_heads=1,
                     head_size=1,
