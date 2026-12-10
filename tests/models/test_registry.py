@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
 import os
 import subprocess
 import sys
@@ -26,7 +27,9 @@ from vllm.model_executor.models.registry import (
     _LazyRegisteredModel,
     _ModelRegistry,
 )
+from vllm.models.model import HOOKS, LIFECYCLE, Model, overridden
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 from ..utils import create_new_process_for_each_test
 from .registry import HF_EXAMPLE_MODELS
@@ -83,6 +86,16 @@ def test_registry_imports(model_arch):
     # Ensure all model classes can be imported successfully
     model_cls = ModelRegistry._try_load_model_cls(model_arch)
     assert model_cls is not None
+
+    # Every hook override takes core's arguments as core passes them: required
+    # ones by position, defaulted ones by keyword (a stale one fails at runtime).
+    if issubclass(model_cls, Model):
+        for h in [h for h in HOOKS + LIFECYCLE if overridden(model_cls, h)]:
+            params = inspect.signature(getattr(ModelState, h)).parameters.values()
+            inspect.signature(getattr(model_cls, h)).bind(
+                *[p.name for p in params if p.default is p.empty],
+                **{p.name: p.name for p in params if p.default is not p.empty},
+            )
 
     if model_arch in _SPECULATIVE_DECODING_MODELS:
         return  # Ignore these models which do not have a unified format

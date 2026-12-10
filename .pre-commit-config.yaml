@@ -267,6 +267,11 @@ repos:
     pass_filenames: false
     additional_dependencies: [PyYAML, regex]
     verbose: true # `note:` lines are advisory, so the hook passes
+  - id: check-model-hooks
+    name: Check model hook overrides name their parameters
+    language: python
+    entry: python tools/pre_commit/check_model_hooks.py
+    files: ^vllm/(models|model_executor/models)/.*\.py$
   - id: check-buildkite-step-keys
     name: Check every Buildkite step declares an explicit key
     language: python
