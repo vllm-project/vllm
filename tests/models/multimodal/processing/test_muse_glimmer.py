@@ -391,3 +391,30 @@ def test_video_budget_fits_context_below_one_full_group(
     assert tokens is not None
     assert tokens["video"] == 1015
     assert dummy["mm_placeholders"]["video"][0].get_num_embeds() == 1015
+
+
+def test_profile_fills_tiny_context_with_small_frame_groups():
+    ctx = build_model_context(
+        MODEL_ID,
+        mm_processor_kwargs={"max_video_frame_tokens": 4},
+        model_config_kwargs={"max_model_len": 200},
+        limit_mm_per_prompt={"image": 0, "video": 4},
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=200,
+        max_num_batched_tokens=8192,
+        max_num_seqs=16,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    merge_size = budget.processor.info.get_hf_processor().video_processor.merge_size
+    profiled = [
+        int(item.get_data()["video_grid_thw"].prod()) // merge_size**2
+        for _, item in budget.get_dummy_encoder_profile_inputs()
+    ]
+
+    assert profiled == [64] * 48

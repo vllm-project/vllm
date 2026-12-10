@@ -238,6 +238,8 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         num_groups = -(-max_encoder_tokens // max_group_tokens)
         if not (video_kwargs["do_resize"] or _has_size_hint(overrides)):
             num_groups = 1
+        if num_groups >= len(text_tokens):
+            return seq_len
         num_text_tokens = text_tokens[num_groups]
         return min(seq_len, max_encoder_tokens + num_text_tokens)
 
