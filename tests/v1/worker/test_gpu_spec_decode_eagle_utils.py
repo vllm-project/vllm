@@ -2,12 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.eagle.utils import _should_share
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    _DRAFT_SOURCES,
+    check_lm_head_weight_reload,
+)
+from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+    _should_share,
+    share_target_lm_head,
+)
 
 
 class _UnquantizedHead(torch.nn.Module):
@@ -81,6 +89,54 @@ def test_draft_without_own_head_is_shared():
         _UnquantizedHead(torch.ones(4, 8)),
     )
     assert shared is True
+
+
+def _drafter():
+    drafter = torch.nn.Module()
+    drafter.has_own_lm_head = False
+    return drafter
+
+
+@pytest.mark.parametrize("mode", ["copy", "shared", "bf16-source"])
+def test_share_target_lm_head_installs_expected_head(monkeypatch, mode):
+    weight = torch.ones(4, 8, dtype=torch.bfloat16)
+    target, drafter = torch.nn.Module(), _drafter()
+    target.lm_head = expected = _UnquantizedHead(weight)
+    spec = None
+    if mode == "copy":
+        spec, expected = object(), object()
+    elif mode == "bf16-source":
+        target.lm_head = _QuantizedHead(weight)
+        monkeypatch.setitem(_DRAFT_SOURCES, target.lm_head, expected)
+    build_copy = Mock(return_value=expected)
+    monkeypatch.setattr(eagle_utils, "quantized_lm_head_copy", build_copy)
+
+    assert share_target_lm_head(drafter, target.lm_head, spec) is expected
+    assert drafter.lm_head is expected
+    if mode == "copy":
+        build_copy.assert_called_once_with(target.lm_head, spec, retain_source=True)
+    else:
+        build_copy.assert_not_called()
+    if mode == "bf16-source":
+        assert target.lm_head not in _DRAFT_SOURCES
+        for model in (target, drafter):
+            with pytest.raises(NotImplementedError, match="separate draft source"):
+                check_lm_head_weight_reload(model)
+
+
+def test_share_target_lm_head_rejects_a_copy_without_sharing():
+    """A quantized copy only exists for a drafter that shares the target head,
+    e.g. not one with its own vocabulary (can_share False in DSpark)."""
+    with pytest.raises(ValueError, match="needs a drafter that shares"):
+        share_target_lm_head(
+            _drafter(), _UnquantizedHead(torch.ones(4, 8)), object(), can_share=False
+        )
+    assert (
+        share_target_lm_head(
+            _drafter(), _UnquantizedHead(torch.ones(4, 8)), None, can_share=False
+        )
+        is None
+    )
 
 
 def _record_equal_device(monkeypatch, draft_w, target_w):

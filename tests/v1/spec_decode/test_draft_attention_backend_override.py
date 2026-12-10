@@ -63,6 +63,7 @@ class _VllmConfig:
     cache_config: _CacheConfig
     speculative_config: _SpeculativeConfig
     load_config: LoadConfig = field(default_factory=LoadConfig)
+    quant_config: None = None
     parallel_config: _ParallelConfig = field(default_factory=_ParallelConfig)
 
 

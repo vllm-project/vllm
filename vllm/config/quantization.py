@@ -178,18 +178,23 @@ class QuantSpec:
         return name
 
 
+# The synthetic name used by targets for private copies of shared heads.
+DRAFT_LM_HEAD_PREFIX = "draft_model.lm_head"
+_ROLE_FIELDS = ("linear", "moe", "lm_head", "draft_lm_head")
+
+
 @config
 class QuantizationConfigArgs:
     """User-facing quantization configuration.
 
     See `docs/features/quantization/online.md` for the schema and shorthand
-    string forms accepted on `linear` and `moe`.
+    string forms accepted on `linear`, `moe`, `lm_head`, and `draft_lm_head`.
     """
 
-    linear: QuantSpec | None = None
+    linear: QuantSpec | None = cast(QuantSpec | None, _UNSET)
     """Spec applied to `LinearBase` layers."""
 
-    moe: QuantSpec | None = None
+    moe: QuantSpec | None = cast(QuantSpec | None, _UNSET)
     """Spec applied to `FusedMoEFactory` layers."""
 
     ignore: list[str] = Field(default_factory=list)
@@ -202,10 +207,27 @@ class QuantizationConfigArgs:
     quantization. A target can map to an online shorthand name (see
     `_ONLINE_SHORTHANDS`) or a quantization spec containing `weight` and
     `activation` keys. A layer that matches no pattern is left unquantized.
-    Mutually exclusive with `linear` and `moe`.
+    Mutually exclusive with `linear`, `moe`, `lm_head`, and `draft_lm_head`.
     """
 
-    @field_validator("linear", "moe", mode="before")
+    lm_head: QuantSpec | None = cast(QuantSpec | None, _UNSET)
+    """Online quantization recipe for the target's `ParallelLMHead`."""
+
+    draft_lm_head: QuantSpec | None = cast(QuantSpec | None, _UNSET)
+    """Recipe for a private quantized draft head."""
+
+    fields_set: frozenset[str] = field(init=False, repr=False)
+    """Role fields explicitly provided, including null."""
+
+    def __post_init__(self) -> None:
+        self.fields_set = frozenset(
+            name for name in _ROLE_FIELDS if getattr(self, name) is not _UNSET
+        )
+        for name in _ROLE_FIELDS:
+            if name not in self.fields_set:
+                setattr(self, name, None)
+
+    @field_validator(*_ROLE_FIELDS, mode="before")
     @classmethod
     def _coerce_spec(cls, v: Any, info: ValidationInfo) -> Any:
         if not isinstance(v, str):
@@ -214,13 +236,37 @@ class QuantizationConfigArgs:
         field_name = info.field_name
         assert field_name is not None
         if v in _ONLINE_SHORTHANDS:
-            spec = getattr(_ONLINE_SHORTHANDS[v], field_name)
+            kind = (
+                "linear" if field_name in ("lm_head", "draft_lm_head") else field_name
+            )
+            spec = getattr(_ONLINE_SHORTHANDS[v], kind)
             if spec is None:
                 raise ValueError(
                     f"online shorthand {v!r} does not define a {field_name} spec"
                 )
             return spec
-        return QuantSpec(weight=_coerce_quant_key(v))
+        # `QuantSpec` resolves the name itself, weight-only names first.
+        return QuantSpec(weight=cast(QuantKey, v))
+
+    @field_validator("lm_head", "draft_lm_head")
+    @classmethod
+    def _validate_head_spec(cls, spec: QuantSpec | None) -> QuantSpec | None:
+        if spec is not None and spec.weight is None:
+            raise ValueError(
+                "An lm_head quantization recipe must specify a weight key."
+            )
+        return spec
+
+    def draft_lm_head_recipe(self) -> "tuple[str, QuantSpec] | None":
+        """The option selecting a private draft head copy, and its recipe."""
+        if self.draft_lm_head is not None:
+            return "quantization_config.draft_lm_head", self.draft_lm_head
+        target = (self.targets or {}).get(DRAFT_LM_HEAD_PREFIX)
+        if isinstance(target, str):
+            target = _ONLINE_SHORTHANDS[target].linear
+        if target is None or target.weight is None:
+            return None
+        return f"quantization_config.targets[{DRAFT_LM_HEAD_PREFIX!r}]", target
 
     @field_validator("targets", mode="before")
     @classmethod
@@ -261,14 +307,12 @@ class QuantizationConfigArgs:
 
     @model_validator(mode="after")
     def _validate_targets_exclusivity(self) -> "QuantizationConfigArgs":
-        if self.targets is None:
-            return self
-        if self.linear is not None or self.moe is not None:
+        if self.targets is not None and self.fields_set:
+            fields = ", ".join(
+                f"quantization_config.{k}" for k in sorted(self.fields_set)
+            )
             raise ValueError(
-                "quantization_config.targets is mutually exclusive with "
-                f"quantization_config.linear/moe, got "
-                f"targets={self.targets}, linear={self.linear}, "
-                f"moe={self.moe}."
+                f"quantization_config.targets is mutually exclusive with {fields}."
             )
         return self
 
@@ -413,11 +457,23 @@ def merge_quantization_config(
             | {name: getattr(override_spec, name) for name in override_spec.fields_set}
         )
 
+    def merge_role(name: str) -> QuantSpec | None:
+        if name in override.fields_set:
+            override_spec = getattr(override, name)
+            if override_spec is None:
+                return None
+            return merge_spec(getattr(base, name), override_spec)
+        return getattr(base, name)
+
+    roles: dict[str, Any] = {
+        name: merge_role(name)
+        for name in _ROLE_FIELDS
+        if name in base.fields_set or name in override.fields_set
+    }
     return QuantizationConfigArgs(
-        linear=merge_spec(base.linear, override.linear),
-        moe=merge_spec(base.moe, override.moe),
         ignore=override.ignore or base.ignore,
-        targets=override.targets or base.targets,
+        targets=override.targets if override.targets is not None else base.targets,
+        **roles,
     )
 
 

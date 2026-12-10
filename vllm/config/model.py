@@ -22,7 +22,10 @@ from vllm.config.multimodal import (
     MultiModalConfig,
 )
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS, PoolerConfig
-from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.quantization import (
+    DRAFT_LM_HEAD_PREFIX,
+    QuantizationConfigArgs,
+)
 from vllm.config.scheduler import RunnerType
 from vllm.config.utils import (
     CompileFactors,
@@ -85,15 +88,21 @@ logger = init_logger(__name__)
 
 
 def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
-    """Whether `args` quantizes any weights (not only activations)."""
+    """Whether `args` quantizes any verifier weights (not only activations).
+
+    A draft-only recipe (`draft_lm_head` or a `draft_model.lm_head` target)
+    copies the head for the drafter and leaves the verifier unquantized, so it
+    does not count here.
+    """
     return args is not None and (
         any(
             spec is not None and spec.weight is not None
-            for spec in (args.linear, args.moe)
+            for spec in (args.linear, args.moe, args.lm_head)
         )
         or any(
-            isinstance(target, str) or target.weight is not None
-            for target in (args.targets or {}).values()
+            name != DRAFT_LM_HEAD_PREFIX
+            and (isinstance(target, str) or target.weight is not None)
+            for name, target in (args.targets or {}).items()
         )
     )
 
@@ -1606,14 +1615,23 @@ class ModelConfig:
             online_args = resolve_quantization_config(
                 "online", self.quantization_config
             )
-            if not _quantizes_weights(online_args):
+            # A draft-only recipe still changes the drafter, but it must not
+            # select an online loader for the verifier.
+            has_online_weights = _quantizes_weights(online_args)
+            has_draft_copy = (
+                online_args is not None
+                and online_args.draft_lm_head_recipe() is not None
+            )
+            if not has_online_weights and not has_draft_copy:
                 raise ValueError(
                     "quantization_config quantizes no weights and the checkpoint "
                     "is not quantized, so it would have no effect. Give a weight "
-                    "spec in `linear`, `moe` or `targets`, or set `quantization`."
+                    "spec in `linear`, `moe`, `lm_head` or `targets`, or set "
+                    "`quantization`."
                 )
-            self.quantization = "online"
             self.quantization_config = online_args
+            if has_online_weights:
+                self.quantization = "online"
 
         if self.quantization is not None:
             if self.quantization not in supported_quantization:
@@ -1624,7 +1642,8 @@ class ModelConfig:
             online_args = resolve_quantization_config(
                 self.quantization, self.quantization_config
             )
-            # Activation-only overrides do not replace checkpoint weights.
+            # Activation-only overrides and draft-only recipes do not replace
+            # verifier checkpoint weights.
             has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
             # Without checkpoint metadata, mxfp4/mxfp8 may still be online
