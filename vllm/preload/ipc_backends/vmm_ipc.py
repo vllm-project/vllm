@@ -29,7 +29,7 @@ from vllm.utils.vmm_driver import (
 
 
 class VmmAllocation:
-    """Own a mapping; PyTorch's CUDA array interface retains its Python owner."""
+    """Own a mapping until `tensor()` takes it over."""
 
     def __init__(
         self,
@@ -55,7 +55,7 @@ class VmmAllocation:
                     self.size, device_index, MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
                 )
                 if shared_fd is None
-                else self.driver.import_fd(shared_fd.fileno())
+                else self.driver.import_fd(shared_fd.fileno(), self.size, device_index)
             )
             self.driver.map(self.ptr, self.size, self.handle)
             self.mapped = True
@@ -77,10 +77,21 @@ class VmmAllocation:
         }
 
     def tensor(self) -> torch.Tensor:
-        return torch.as_tensor(
-            self,
-            device=torch.device(current_platform.device_type, self.device_index),
+        """Uint8 tensor over the whole mapping. Call once."""
+        if self.driver.tensor_retains_owner:
+            return torch.as_tensor(
+                self,
+                device=torch.device(current_platform.device_type, self.device_index),
+            )
+        if not self.mapped:
+            raise RuntimeError("The mapping has already been handed to a tensor.")
+        tensor = self.driver.owning_tensor(
+            self.ptr, self.size, self.device_index, self.handle
         )
+        self.mapped = False
+        self.handle = 0
+        self.ptr = 0
+        return tensor
 
     def close(self) -> None:
         if not self.mapped and not self.handle and not self.ptr:
@@ -186,7 +197,10 @@ class VmmIPCBackend(IPCBackendBase):
         groups: dict[int, list[int]] = {}
         for index, record in enumerate(records):
             storage = record.storage
-            if not storage.is_cuda or not storage.nbytes():
+            if (
+                storage.device.type != current_platform.device_type
+                or not storage.nbytes()
+            ):
                 continue
             assert storage.device.index is not None
             groups.setdefault(storage.device.index, []).append(index)
@@ -227,7 +241,10 @@ class VmmIPCBackend(IPCBackendBase):
         return records
 
     def export_storage(self, record: StorageRecord) -> StorageEntry:
-        if not record.storage.is_cuda or not record.storage.nbytes():
+        if (
+            record.storage.device.type != current_platform.device_type
+            or not record.storage.nbytes()
+        ):
             return export_tensor(record)
 
         owner = cast(VmmAllocation, record.owner)

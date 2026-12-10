@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ctypes bindings for the CUDA (`cuMem*`) and HIP (`hipMem*`) virtual memory
-management APIs, used by `vllm.utils.extensible_tensor.ExtensibleTensor`.
+"""Bindings for the CUDA (`cuMem*`), HIP (`hipMem*`) and XPU (`vllm-xpu-kernels`)
+virtual memory management APIs, used by
+`vllm.utils.extensible_tensor.ExtensibleTensor`.
 """
 
 from __future__ import annotations
@@ -12,9 +13,12 @@ import os
 from collections.abc import Iterable
 from contextlib import suppress
 from functools import cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    import torch
 
 logger = init_logger(__name__)
 
@@ -106,6 +110,8 @@ class VmmDriver:
 
     # DLPack device type for tensors viewing driver-mapped memory.
     dlpack_device_type: int
+    # False when mappings are handed out via `owning_tensor` instead.
+    tensor_retains_owner: bool = True
     _lib_candidates: tuple[str, ...]
     _lib_search_name: str
     # Logical name -> library symbol.
@@ -284,7 +290,7 @@ class VmmDriver:
             raise
         return fd.value
 
-    def import_fd(self, fd: int) -> int:
+    def import_fd(self, fd: int, size: int, device_index: int) -> int:
         """Import a POSIX descriptor; the caller still owns and must close it."""
         handle = MemHandle()
         self._check(
@@ -295,6 +301,14 @@ class VmmDriver:
             )
         )
         return handle.value
+
+    def owning_tensor(
+        self, ptr: int, size: int, device_index: int, handle: int
+    ) -> torch.Tensor:
+        """Uint8 tensor over the mapping that unmaps, releases and frees it
+        when its last view dies.
+        """
+        raise NotImplementedError
 
 
 class CudaVmmDriver(VmmDriver):
@@ -548,10 +562,91 @@ def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -
         driver.free_reserved(base, sum(sizes))
 
 
+class XpuVmmDriver(VmmDriver):
+    """VMM through the `vllm-xpu-kernels` `_xpu_C.vmm_*` ops."""
+
+    dlpack_device_type = 14  # kDLOneAPI
+    tensor_retains_owner = False
+
+    def __init__(self) -> None:
+        import torch
+        import vllm_xpu_kernels._xpu_C  # noqa: F401
+
+        ops = torch.ops._xpu_C
+        required = (
+            "vmm_granularity",
+            "vmm_reserve",
+            "vmm_free_reserved",
+            "vmm_create",
+            "vmm_export_fd",
+            "vmm_import_fd",
+            "vmm_map",
+            "vmm_set_access",
+            "vmm_unmap",
+            "vmm_release",
+            "vmm_tensor_from_ptr",
+            "vmm_owning_tensor",
+        )
+        missing = [name for name in required if not hasattr(ops, name)]
+        if missing:
+            raise RuntimeError(
+                f"The installed vllm-xpu-kernels lacks the VMM ops {missing}; "
+                "upgrade vllm-xpu-kernels."
+            )
+        self._ops = ops
+
+    def error_string(self, code: int) -> str:
+        return f"Level Zero error {code:#x}"
+
+    def ensure_context(self, device_index: int) -> None:
+        return
+
+    def granularity(self, device_index: int, export_handle_types: int = 0) -> int:
+        exportable = bool(export_handle_types & MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+        return int(self._ops.vmm_granularity(device_index, exportable))
+
+    def reserve(self, size: int) -> int:
+        return int(self._ops.vmm_reserve(size))
+
+    def free_reserved(self, ptr: int, size: int) -> None:
+        self._ops.vmm_free_reserved(ptr, size)
+
+    def create(self, size: int, device_index: int, export_handle_types: int = 0) -> int:
+        exportable = bool(export_handle_types & MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+        return int(self._ops.vmm_create(size, device_index, exportable))
+
+    def map(self, ptr: int, size: int, handle: int) -> None:
+        self._ops.vmm_map(ptr, size, handle)
+
+    def set_access(self, ptr: int, size: int, device_index: int) -> None:
+        self._ops.vmm_set_access(ptr, size, device_index)
+
+    def unmap(self, ptr: int, size: int) -> None:
+        self._ops.vmm_unmap(ptr, size)
+
+    def release(self, handle: int) -> None:
+        self._ops.vmm_release(handle)
+
+    def export_fd(self, handle: int) -> int:
+        return int(self._ops.vmm_export_fd(handle))
+
+    def import_fd(self, fd: int, size: int, device_index: int) -> int:
+        return int(self._ops.vmm_import_fd(fd, size, device_index))
+
+    def owning_tensor(
+        self, ptr: int, size: int, device_index: int, handle: int
+    ) -> torch.Tensor:
+        return self._ops.vmm_owning_tensor(ptr, size, device_index, handle)
+
+
 @cache
 def get_vmm_driver() -> VmmDriver:
     import torch
 
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu():
+        return XpuVmmDriver()
     if torch.version.hip is not None:
         return HipVmmDriver()
     return CudaVmmDriver()
@@ -570,7 +665,7 @@ def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:
         import torch
 
         if not torch.accelerator.is_available():
-            return "no CUDA/ROCm device is available"
+            return "no CUDA/ROCm/XPU device is available"
         driver = get_vmm_driver()
         device_index = torch.accelerator.current_device_index()
         driver.ensure_context(device_index)
