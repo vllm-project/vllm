@@ -7,7 +7,7 @@
 //! while keeping `SingleTypeManager` and `KVCacheCoordinator` as Rust-internal
 //! implementation details.
 
-use pyo3::exceptions::{PyAssertionError, PyIndexError, PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -21,23 +21,6 @@ use crate::managers::mamba::PendingCheckpointGroup;
 use crate::managers::{ManagerConfig, StepOutputs};
 
 type BlockMetadata = (u32, Option<(usize, Py<PyBytes>)>, usize);
-
-fn py_err_to_kv_error(py: Python<'_>, err: PyErr) -> KVCacheError {
-    let msg = err.to_string();
-    if err.is_instance_of::<PyTypeError>(py) {
-        KVCacheError::type_err(msg)
-    } else if err.is_instance_of::<PyIndexError>(py) {
-        KVCacheError::index(msg)
-    } else if err.is_instance_of::<PyValueError>(py) {
-        KVCacheError::value(msg)
-    } else if err.is_instance_of::<PyKeyError>(py) {
-        KVCacheError::key(msg)
-    } else if err.is_instance_of::<PyAssertionError>(py) {
-        KVCacheError::assertion(msg)
-    } else {
-        KVCacheError::runtime(msg)
-    }
-}
 
 /// Zero-copy adapter implementing `BlockHashSource` over a Python sequence of
 /// `bytes`. Casts to `PyList` once at entry instead of per-block inside loops.
@@ -56,12 +39,8 @@ impl<'a, 'py> PyBlockHashes<'a, 'py> {
 
     fn get_item(&self, hash_idx: usize) -> CoreResult<Bound<'py, PyAny>> {
         match self {
-            Self::List(list) => {
-                list.get_item(hash_idx).map_err(|e| py_err_to_kv_error(list.py(), e))
-            }
-            Self::Sequence(seq) => {
-                seq.get_item(hash_idx).map_err(|e| py_err_to_kv_error(seq.py(), e))
-            }
+            Self::List(list) => list.get_item(hash_idx).map_err(KVCacheError::block_hash_source),
+            Self::Sequence(seq) => seq.get_item(hash_idx).map_err(KVCacheError::block_hash_source),
         }
     }
 }
@@ -70,7 +49,7 @@ impl BlockHashSource for PyBlockHashes<'_, '_> {
     fn len(&self) -> CoreResult<usize> {
         match self {
             Self::List(list) => Ok(list.len()),
-            Self::Sequence(seq) => seq.len().map_err(|e| py_err_to_kv_error(seq.py(), e)),
+            Self::Sequence(seq) => seq.len().map_err(KVCacheError::block_hash_source),
         }
     }
 
@@ -95,7 +74,7 @@ impl BlockHashSource for PyBlockHashes<'_, '_> {
         if let Ok(py_bytes) = item.cast::<PyBytes>() {
             Ok(lookup(py_bytes.as_bytes()))
         } else {
-            let owned: Vec<u8> = item.extract().map_err(|e| py_err_to_kv_error(item.py(), e))?;
+            let owned: Vec<u8> = item.extract().map_err(KVCacheError::block_hash_source)?;
             Ok(lookup(&owned))
         }
     }
@@ -105,7 +84,7 @@ impl BlockHashSource for PyBlockHashes<'_, '_> {
         if let Ok(py_bytes) = item.cast::<PyBytes>() {
             Ok(py_bytes.as_bytes().to_vec().into_boxed_slice())
         } else {
-            let owned: Vec<u8> = item.extract().map_err(|e| py_err_to_kv_error(item.py(), e))?;
+            let owned: Vec<u8> = item.extract().map_err(KVCacheError::block_hash_source)?;
             Ok(owned.into_boxed_slice())
         }
     }

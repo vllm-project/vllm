@@ -10,22 +10,27 @@ mod error;
 mod manager_core;
 mod managers;
 
-use pyo3::exceptions::{
-    PyAssertionError, PyIndexError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError,
-};
+use pyo3::exceptions::{PyAssertionError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+use thiserror_ext::AsReport;
 
-impl From<error::KVCacheError> for PyErr {
-    fn from(err: error::KVCacheError) -> Self {
-        let (kind, msg) = err.into_parts();
-        match kind {
-            error::ErrorKind::Value => PyValueError::new_err(msg),
-            error::ErrorKind::Assertion => PyAssertionError::new_err(msg),
-            error::ErrorKind::Key => PyKeyError::new_err(msg),
-            error::ErrorKind::Type => PyTypeError::new_err(msg),
-            error::ErrorKind::Index => PyIndexError::new_err(msg),
-            error::ErrorKind::Runtime => PyRuntimeError::new_err(msg),
+use crate::error::{ErrorKind, KVCacheError};
+
+impl From<KVCacheError> for PyErr {
+    fn from(err: KVCacheError) -> Self {
+        match err.into_inner() {
+            kind @ (ErrorKind::InvalidConfig { .. }
+            | ErrorKind::InvalidArgument { .. }
+            | ErrorKind::BlockIdOutOfRange { .. }
+            | ErrorKind::NoFreeBlocks) => PyValueError::new_err(kind.to_string()),
+            kind @ ErrorKind::UnknownRequest { .. } => PyKeyError::new_err(kind.to_string()),
+            kind @ ErrorKind::Invariant { .. } => PyAssertionError::new_err(kind.to_string()),
+            // Re-raise the caller's own exception with its type and traceback.
+            ErrorKind::BlockHashSource(source) => match source.downcast::<PyErr>() {
+                Ok(err) => *err,
+                Err(source) => PyRuntimeError::new_err(source.to_report_string()),
+            },
         }
     }
 }

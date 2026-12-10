@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockHashSource, BlockTable, ReqId};
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
@@ -39,14 +39,10 @@ impl SlidingWindowManager {
         max_admission_blocks: usize,
     ) -> Result<Self> {
         if block_size == 0 {
-            return Err(KVCacheError::value(format!(
-                "group {group_id} block size must be positive"
-            )));
+            bail_invalid_config!("group {group_id} block size must be positive");
         }
         if window_size == 0 {
-            return Err(KVCacheError::value(
-                "sliding-window groups require a positive window size",
-            ));
+            bail_invalid_config!("sliding-window groups require a positive window size");
         }
         Ok(Self {
             group_id,

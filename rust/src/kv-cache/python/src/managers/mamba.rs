@@ -11,7 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
@@ -98,9 +98,7 @@ impl MambaManager {
         max_admission_blocks: usize,
     ) -> Result<Self> {
         if block_size == 0 {
-            return Err(KVCacheError::value(format!(
-                "group {group_id} block size must be positive"
-            )));
+            bail_invalid_config!("group {group_id} block size must be positive");
         }
         Ok(Self {
             group_id,
@@ -528,9 +526,9 @@ impl SingleTypeManager for MambaManager {
                     }
                     let bid = state.table.get(block_idx).unwrap_or(0);
                     if !pool.is_block_writable(bid) {
-                        return Err(KVCacheError::assertion(
-                            "Speculative Mamba blocks must be exclusively owned and unhashed before relocation",
-                        ));
+                        bail_invariant!(
+                            "Speculative Mamba blocks must be exclusively owned and unhashed before relocation"
+                        );
                     }
                     state.table.push(bid);
                     state.table.set(block_idx, 0)?;
@@ -552,9 +550,9 @@ impl SingleTypeManager for MambaManager {
             1 + self.num_speculative_blocks
         };
         if num_table_new > max_table_new {
-            return Err(KVCacheError::assertion(format!(
+            bail_invariant!(
                 "Mamba allocated {num_table_new} table blocks, exceeding max {max_table_new}"
-            )));
+            );
         }
 
         let allocated = pool.allocate_n(num_new_blocks)?;
@@ -566,18 +564,14 @@ impl SingleTypeManager for MambaManager {
             table_slice = &allocated[1..];
             if blocks_allocated {
                 if state.table.get(block_idx) != Some(source_block_id) {
-                    return Err(KVCacheError::assertion(
-                        "Mamba producer CoW source block mismatch",
-                    ));
+                    bail_invariant!("Mamba producer CoW source block mismatch");
                 }
                 pool.move_block_hashes(source_block_id, cow_block_id)?;
                 outputs.pending_cow_copies.push((source_block_id, cow_block_id));
                 pool.inc_ref(source_block_id)?;
                 if let Some((marker_bid, boundary_tokens)) = state.producer_partial_tail.take() {
                     if marker_bid != source_block_id {
-                        return Err(KVCacheError::assertion(
-                            "Mamba producer tail marker mismatch",
-                        ));
+                        bail_invariant!("Mamba producer tail marker mismatch");
                     }
                     outputs.pending_boundary_state_offloads.push((
                         request_id.to_owned(),

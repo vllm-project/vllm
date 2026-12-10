@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
@@ -33,9 +33,7 @@ impl FullAttentionManager {
         max_admission_blocks: usize,
     ) -> Result<Self> {
         if block_size == 0 {
-            return Err(KVCacheError::value(format!(
-                "group {group_id} block size must be positive"
-            )));
+            bail_invalid_config!("group {group_id} block size must be positive");
         }
         Ok(Self {
             group_id,
@@ -404,9 +402,7 @@ impl RswaManager {
         max_admission_blocks: usize,
     ) -> Result<Self> {
         if rswa_window == 0 {
-            return Err(KVCacheError::value(
-                "R-SWA groups require a positive rswa_window",
-            ));
+            bail_invalid_config!("R-SWA groups require a positive rswa_window");
         }
         Ok(Self {
             inner: FullAttentionManager::new(group_id, block_size, max_admission_blocks)?,

@@ -8,7 +8,7 @@ use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
     AllocCheckContext, CoordConfig, SingleTypeManager, StepOutputs, capped_required_blocks,
     record_table_blocks_for_zeroing,
@@ -28,9 +28,7 @@ impl CrossAttentionManager {
         max_admission_blocks: usize,
     ) -> Result<Self> {
         if block_size == 0 {
-            return Err(KVCacheError::value(format!(
-                "group {group_id} block size must be positive"
-            )));
+            bail_invalid_config!("group {group_id} block size must be positive");
         }
         Ok(Self {
             group_id,
@@ -75,9 +73,7 @@ impl SingleTypeManager for CrossAttentionManager {
         _num_external_computed_tokens: usize,
     ) -> Result<()> {
         if !computed.is_empty() {
-            return Err(KVCacheError::assertion(
-                "CrossAttentionManager cannot receive computed blocks",
-            ));
+            bail_invariant!("CrossAttentionManager cannot receive computed blocks");
         }
         Ok(())
     }

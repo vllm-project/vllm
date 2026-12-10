@@ -1815,6 +1815,33 @@ def test_rust_failed_free_does_not_recycle_req_id():
     assert mgr._core.num_free_blocks == initial_free
 
 
+def test_rust_block_hash_errors_reach_the_caller_unchanged():
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    class HashReadError(Exception):
+        pass
+
+    class FailingHashes:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, idx):
+            raise HashReadError(f"hash {idx} is unavailable")
+
+    bs = 16
+    cfg = _make_hybrid_kv_cache_config(bs, num_blocks=16, spec_types=["full"])
+    mgr = RustKVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=256,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    with pytest.raises(HashReadError, match="^hash 0 is unavailable$"):
+        mgr._core.match_prefix(FailingHashes(), bs)
+
+
 def test_rust_allocate_slots_exercises_all_request_contract_fields():
     """Exercise every KVCacheRequest field read across the Python/Rust boundary
     (request_id, num_computed_tokens, num_prompt_tokens, num_in_flight_tokens,

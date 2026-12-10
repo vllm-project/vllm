@@ -7,7 +7,7 @@
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invariant};
 
 /// Compact copyable request identifier interned once at the engine boundary so
 /// independent `SingleTypeManager` instances each own their own per-request
@@ -111,9 +111,7 @@ impl BlockTable {
     pub(crate) fn set(&mut self, idx: usize, block_id: u32) -> Result<u32> {
         let total = self.blocks.len();
         let Some(slot) = self.blocks.get_mut(idx) else {
-            return Err(KVCacheError::assertion(format!(
-                "block index {idx} out of bounds for table length {total}"
-            )));
+            bail_invariant!("block index {idx} out of bounds for table length {total}");
         };
         let prev = std::mem::replace(slot, block_id);
         if block_id != 0 && idx < self.first_live {

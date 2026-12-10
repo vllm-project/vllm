@@ -15,7 +15,7 @@ pub(crate) mod sliding_window;
 
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId};
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invalid_argument, bail_invariant};
 use crate::managers::chunked_local::ChunkedLocalManager;
 use crate::managers::circular_buffer::CircularBufferManager;
 use crate::managers::cross_attention::CrossAttentionManager;
@@ -237,7 +237,7 @@ pub(crate) fn apply_consumer_cow(
         && source_block_id != 0
         && pool.ref_count(source_block_id) > 0;
     if !valid {
-        return Err(KVCacheError::assertion(err_msg));
+        bail_invariant!("{err_msg}");
     }
     table.set(block_idx, cow_bid)?;
     outputs.pending_cow_copies.push((source_block_id, cow_bid));
@@ -282,9 +282,7 @@ pub(crate) fn standard_blocks_to_allocate(
     );
     if is_cached_tracked {
         if !p.computed_blocks.is_empty() {
-            return Err(KVCacheError::assertion(
-                "a running request cannot add prefix-cache hits",
-            ));
+            bail_invariant!("a running request cannot add prefix-cache hits");
         }
         Ok(req.saturating_sub(table_len.max(unbacked)))
     } else {
@@ -314,9 +312,7 @@ pub(crate) fn adopt_local_blocks(
     target_table: &mut BlockTable,
 ) -> Result<(usize, Option<(usize, u32)>)> {
     if !target_table.is_empty() {
-        return Err(KVCacheError::assertion(
-            "add_local_computed_blocks called on non-empty request group",
-        ));
+        bail_invariant!("add_local_computed_blocks called on non-empty request group");
     }
     let remaining_len = computed.total_len().saturating_sub(num_skipped_blocks);
     let mut table = computed.clone();
@@ -326,9 +322,7 @@ pub(crate) fn adopt_local_blocks(
     if enable_caching {
         pool.touch(table.live_slice())?;
     } else if table.live_slice().iter().any(|&bid| bid != 0) {
-        return Err(KVCacheError::assertion(
-            "Computed blocks should be empty when prefix caching is disabled",
-        ));
+        bail_invariant!("Computed blocks should be empty when prefix caching is disabled");
     }
     let table_len = table.total_len();
     let mut cached_blocks = table_len;
@@ -401,9 +395,9 @@ where
 {
     let num_full_blocks = effective_tokens / block_size;
     if table.total_len() < num_full_blocks {
-        return Err(KVCacheError::assertion(format!(
-            "request {request_id:?} group {group_id} does not have {num_full_blocks} cacheable blocks",
-        )));
+        bail_invariant!(
+            "request {request_id:?} group {group_id} does not have {num_full_blocks} cacheable blocks"
+        );
     }
     let before = *cached_blocks;
     if before < num_full_blocks {
@@ -436,25 +430,19 @@ pub(crate) fn truncate_computed_table(
 ) -> Result<BlockTable> {
     if !is_cacheable {
         if !group.is_empty() {
-            return Err(KVCacheError::assertion(
-                "non-cacheable group must have no computed blocks",
-            ));
+            bail_invariant!("non-cacheable group must have no computed blocks");
         }
         return Ok(BlockTable::default());
     }
     if !num_computed_tokens.is_multiple_of(block_size) {
-        return Err(KVCacheError::value(
-            "num_computed_tokens must be block aligned",
-        ));
+        bail_invalid_argument!("num_computed_tokens must be block aligned");
     }
     let num_blocks = num_computed_tokens / block_size;
     let target = if clamp_to_len {
         num_blocks.min(group.total_len())
     } else {
         if num_blocks > group.total_len() {
-            return Err(KVCacheError::assertion(
-                "truncated block count exceeds computed blocks",
-            ));
+            bail_invariant!("truncated block count exceeds computed blocks");
         }
         num_blocks
     };
@@ -484,9 +472,9 @@ pub(crate) fn record_table_blocks_for_zeroing(
     outputs: &mut StepOutputs,
 ) -> Result<()> {
     if !start_token.is_multiple_of(block_size) {
-        return Err(KVCacheError::value(format!(
+        bail_invalid_argument!(
             "start_token {start_token} must be aligned to group {group_id} block size {block_size}"
-        )));
+        );
     }
     let start_idx = start_token / block_size;
     outputs

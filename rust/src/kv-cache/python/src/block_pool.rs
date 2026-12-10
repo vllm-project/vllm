@@ -7,7 +7,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::error::{KVCacheError, Result};
+use crate::error::{KVCacheError, Result, bail_invalid_config, bail_invariant};
 
 pub(crate) const METRIC_ALLOCATED: u8 = 0;
 pub(crate) const METRIC_ACCESSED: u8 = 1;
@@ -61,9 +61,7 @@ impl BlockPool {
         track_metrics: bool,
     ) -> Result<Self> {
         if num_blocks == 0 {
-            return Err(KVCacheError::value(
-                "the KV cache pool must include at least the null block",
-            ));
+            bail_invalid_config!("the KV cache pool must include at least the null block");
         }
         let mut blocks = (0..num_blocks).map(|_| BlockState::default()).collect::<Vec<_>>();
         for (block_id, state) in blocks.iter_mut().enumerate().skip(1) {
@@ -93,29 +91,22 @@ impl BlockPool {
     }
 
     fn state(&self, block_id: u32) -> Result<&BlockState> {
-        self.blocks.get(block_id as usize).ok_or_else(|| {
-            KVCacheError::value(format!(
-                "block ID {block_id} is outside a {}-block pool",
-                self.blocks.len()
-            ))
-        })
+        self.blocks
+            .get(block_id as usize)
+            .ok_or_else(|| KVCacheError::block_id_out_of_range(block_id, self.blocks.len()))
     }
 
     fn state_mut(&mut self, block_id: u32) -> Result<&mut BlockState> {
         let num_blocks = self.blocks.len();
-        self.blocks.get_mut(block_id as usize).ok_or_else(|| {
-            KVCacheError::value(format!(
-                "block ID {block_id} is outside a {num_blocks}-block pool"
-            ))
-        })
+        self.blocks
+            .get_mut(block_id as usize)
+            .ok_or_else(|| KVCacheError::block_id_out_of_range(block_id, num_blocks))
     }
 
     fn remove_free(&mut self, block_id: u32) -> Result<()> {
         let state = self.state(block_id)?;
         if !state.in_free_queue {
-            return Err(KVCacheError::assertion(format!(
-                "block {block_id} is not in the free queue"
-            )));
+            bail_invariant!("block {block_id} is not in the free queue");
         }
         let previous = state.previous_free;
         let next = state.next_free;
@@ -141,8 +132,7 @@ impl BlockPool {
     }
 
     fn pop_free(&mut self) -> Result<u32> {
-        let block_id =
-            self.free_head.ok_or_else(|| KVCacheError::value("no free KV cache blocks"))?;
+        let block_id = self.free_head.ok_or_else(KVCacheError::no_free_blocks)?;
         self.remove_free(block_id)?;
         Ok(block_id)
     }
@@ -249,10 +239,7 @@ impl BlockPool {
         }
         let state = &mut self.blocks[block_id as usize];
         if state.ref_count != 0 {
-            return Err(KVCacheError::assertion(format!(
-                "free block {block_id} has ref_count {}",
-                state.ref_count
-            )));
+            bail_invariant!("free block {block_id} has ref_count {}", state.ref_count);
         }
         state.ref_count = 1;
         if self.track_metrics {
@@ -326,9 +313,7 @@ impl BlockPool {
         let enable_caching = self.enable_caching;
         let state = self.state_mut(block_id)?;
         if state.ref_count == 0 {
-            return Err(KVCacheError::assertion(format!(
-                "cannot free unreferenced block {block_id}"
-            )));
+            bail_invariant!("cannot free unreferenced block {block_id}");
         }
         state.ref_count -= 1;
         if state.ref_count == 0 {
@@ -361,9 +346,7 @@ impl BlockPool {
             let enable_caching = self.enable_caching;
             let state = self.state_mut(block_id)?;
             if state.ref_count == 0 {
-                return Err(KVCacheError::assertion(format!(
-                    "cannot free unreferenced block {block_id}"
-                )));
+                bail_invariant!("cannot free unreferenced block {block_id}");
             }
             state.ref_count -= 1;
             if state.ref_count == 0 {
@@ -383,14 +366,12 @@ impl BlockPool {
         let mut released = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
-                return Err(KVCacheError::assertion("cannot unpin null block"));
+                bail_invariant!("cannot unpin null block");
             }
             let new_ref = {
                 let state = self.state_mut(block_id)?;
                 if state.ref_count == 0 {
-                    return Err(KVCacheError::assertion(format!(
-                        "cannot unpin unreferenced block {block_id}"
-                    )));
+                    bail_invariant!("cannot unpin unreferenced block {block_id}");
                 }
                 state.ref_count -= 1;
                 state.ref_count
@@ -460,10 +441,10 @@ impl BlockPool {
         if state.cache_key.is_some() {
             // Partial -> full promotion of the same cache block.
             if state.block_hash_num_tokens == 0 || state.block_hash_num_tokens >= num_tokens {
-                return Err(KVCacheError::assertion(format!(
+                bail_invariant!(
                     "uncached request block {block_id} already has a hash at {} tokens (new={num_tokens})",
                     state.block_hash_num_tokens
-                )));
+                );
             }
             self.clear_cached_hashes(block_id);
         }
@@ -501,9 +482,7 @@ impl BlockPool {
     pub(crate) fn move_block_hashes(&mut self, src_block_id: u32, dst_block_id: u32) -> Result<()> {
         let dst = self.state(dst_block_id)?;
         if dst.cache_key.is_some() || self.secondary_cache_keys.contains_key(&dst_block_id) {
-            return Err(KVCacheError::assertion(format!(
-                "destination block {dst_block_id} already has cached hashes"
-            )));
+            bail_invariant!("destination block {dst_block_id} already has cached hashes");
         }
         self.state(src_block_id)?;
         let Some(primary) = self.blocks[src_block_id as usize].cache_key.take() else {

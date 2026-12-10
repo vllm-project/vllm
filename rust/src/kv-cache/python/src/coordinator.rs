@@ -11,7 +11,9 @@ use crate::block_pool::BlockPool;
 use crate::block_table::{
     BlockHashSource, BlockTable, ReqId, ReqIdInterner, reusable_prefix_length,
 };
-use crate::error::{KVCacheError, Result};
+use crate::error::{
+    KVCacheError, Result, bail_invalid_argument, bail_invalid_config, bail_invariant,
+};
 use crate::managers::mamba::{MambaManager, PendingCheckpointGroup};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
@@ -71,9 +73,9 @@ impl KVCacheCoordinator {
             || hash_block_size == 0
             || !scheduler_block_size.is_multiple_of(hash_block_size)
         {
-            return Err(KVCacheError::value(
-                "scheduler and hash block sizes must be positive with hash dividing scheduler",
-            ));
+            bail_invalid_config!(
+                "scheduler and hash block sizes must be positive with hash dividing scheduler"
+            );
         }
 
         let group_count = manager_configs.len();
@@ -84,10 +86,10 @@ impl KVCacheCoordinator {
                 && mgr.as_prefix_cache().is_some_and(PrefixCacheManager::is_prefix_cache_enabled)
                 && !mgr.block_size().is_multiple_of(hash_block_size)
             {
-                return Err(KVCacheError::value(format!(
+                bail_invalid_config!(
                     "cacheable group {group_id} block size {} must be divisible by hash block size {hash_block_size}",
-                    mgr.block_size(),
-                )));
+                    mgr.block_size()
+                );
             }
             managers.push(mgr);
         }
@@ -182,10 +184,10 @@ impl KVCacheCoordinator {
 
     fn validate_group_count(&self, len: usize) -> Result<()> {
         if len != self.managers.len() {
-            return Err(KVCacheError::value(format!(
+            bail_invalid_argument!(
                 "KV cache engine requires {} block groups, got {len}",
-                self.managers.len(),
-            )));
+                self.managers.len()
+            );
         }
         Ok(())
     }
@@ -381,9 +383,7 @@ impl KVCacheCoordinator {
         num_computed_tokens: usize,
     ) -> Result<Vec<BlockTable>> {
         if groups.len() != self.managers.len() {
-            return Err(KVCacheError::value(
-                "NativeBlockView group count must match engine group count",
-            ));
+            bail_invalid_argument!("NativeBlockView group count must match engine group count");
         }
         let mut truncated = Vec::with_capacity(groups.len());
         for (mgr, group) in self.managers.iter().zip(groups) {
@@ -499,9 +499,7 @@ impl KVCacheCoordinator {
                 .any(|m| m.as_prefix_cache().is_some_and(|pc| pc.has_cached_entry(req_id)))
         {
             if computed_groups.is_some_and(|groups| groups.iter().any(|g| !g.is_empty())) {
-                return Err(KVCacheError::assertion(
-                    "a running request cannot add prefix-cache hits",
-                ));
+                bail_invariant!("a running request cannot add prefix-cache hits");
             }
             return Ok(req_id);
         }
@@ -690,9 +688,10 @@ impl KVCacheCoordinator {
         if !self.config.enable_caching || num_tokens == 0 {
             return Ok(());
         }
-        let req_id = self.req_ids.get(request_id).ok_or_else(|| {
-            KVCacheError::key(format!("request {request_id:?} has no allocated blocks"))
-        })?;
+        let req_id = self
+            .req_ids
+            .get(request_id)
+            .ok_or_else(|| KVCacheError::unknown_request(request_id))?;
         self.cache_blocks_by_id(
             outputs,
             req_id,
@@ -877,7 +876,7 @@ impl KVCacheCoordinator {
         let req_id = self
             .req_ids
             .get(request_id)
-            .ok_or_else(|| KVCacheError::key(format!("request {request_id:?} has no blocks")))?;
+            .ok_or_else(|| KVCacheError::unknown_request(request_id))?;
         for mgr in &self.managers {
             mgr.record_blocks_for_zeroing(req_id, start_token, outputs)?;
         }

@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{AllocCheckContext, CoordConfig, SingleTypeManager, StepOutputs};
 
 pub(crate) struct CircularBufferManager {
@@ -22,9 +22,7 @@ pub(crate) struct CircularBufferManager {
 impl CircularBufferManager {
     pub(crate) fn new(group_id: usize, block_size: usize) -> Result<Self> {
         if block_size == 0 {
-            return Err(KVCacheError::value(format!(
-                "group {group_id} block size must be positive"
-            )));
+            bail_invalid_config!("group {group_id} block size must be positive");
         }
         Ok(Self {
             block_size,
@@ -59,9 +57,7 @@ impl SingleTypeManager for CircularBufferManager {
         _num_external_computed_tokens: usize,
     ) -> Result<()> {
         if !computed.is_empty() {
-            return Err(KVCacheError::assertion(
-                "CircularBufferManager cannot receive computed blocks",
-            ));
+            bail_invariant!("CircularBufferManager cannot receive computed blocks");
         }
         Ok(())
     }

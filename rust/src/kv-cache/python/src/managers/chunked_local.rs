@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockHashSource, BlockTable, ReqId};
-use crate::error::{KVCacheError, Result};
+use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
@@ -35,14 +35,12 @@ impl ChunkedLocalManager {
         max_admission_blocks: usize,
     ) -> Result<Self> {
         if block_size == 0 {
-            return Err(KVCacheError::value(format!(
-                "group {group_id} block size must be positive"
-            )));
+            bail_invalid_config!("group {group_id} block size must be positive");
         }
         if chunk_size == 0 {
-            return Err(KVCacheError::value(
-                "chunked-local attention groups require a positive attention_chunk_size",
-            ));
+            bail_invalid_config!(
+                "chunked-local attention groups require a positive attention_chunk_size"
+            );
         }
         Ok(Self {
             group_id,

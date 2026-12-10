@@ -5424,6 +5424,8 @@ version = "0.1.0"
 dependencies = [
  "pyo3",
  "rustc-hash 1.1.0",
+ "thiserror 2.0.18",
+ "thiserror-ext",
 ]
 
 [[package]]
