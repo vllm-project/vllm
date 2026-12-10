@@ -613,7 +613,11 @@ def _chunked_packed_a2a_worker(env: dict[str, str]) -> None:
         init_distributed_environment,
         initialize_model_parallel,
     )
-    from vllm.v1.attention.ops.dcp import dcp_a2a_lse_reduce
+    from vllm.v1.attention.ops.dcp import (
+        _dcp_a2a_chunk_rows,
+        _dcp_a2a_lse_pack_dim,
+        dcp_a2a_lse_reduce,
+    )
 
     rank, world = int(env["RANK"]), int(env["WORLD_SIZE"])
     torch.accelerator.set_device_index(rank)
@@ -661,10 +665,22 @@ def _chunked_packed_a2a_worker(env: dict[str, str]) -> None:
                             query_start_loc=starts,
                         )
                         os.environ["VLLM_ROCM_DCP_A2A_CHUNK_ROWS"] = "0"
+                        os.environ["VLLM_DCP_A2A_CHUNK_MB"] = "0"
+                        _dcp_a2a_chunk_rows.cache_clear()
                         assert envs.VLLM_ROCM_DCP_A2A_CHUNK_ROWS == 0
                         expected = dcp_a2a_lse_reduce(partial, lse, group, **kwargs)
-                        os.environ["VLLM_ROCM_DCP_A2A_CHUNK_ROWS"] = str(chunk)
-                        assert chunk == envs.VLLM_ROCM_DCP_A2A_CHUNK_ROWS
+                        if env["TEST_A2A_BUDGET"] == "bytes":
+                            os.environ["VLLM_DCP_A2A_CHUNK_MB"] = "1"
+                            _dcp_a2a_chunk_rows.cache_clear()
+                            chunk = _dcp_a2a_chunk_rows(
+                                world,
+                                heads,
+                                dim + _dcp_a2a_lse_pack_dim(dtype),
+                                partial.element_size(),
+                            )
+                            assert 0 < 2 * chunk < rows
+                        else:
+                            os.environ["VLLM_ROCM_DCP_A2A_CHUNK_ROWS"] = str(chunk)
                         torch.accelerator.synchronize()
                         baseline = torch.accelerator.memory_allocated()
                         torch.accelerator.reset_peak_memory_stats()
@@ -700,11 +716,17 @@ def _chunked_packed_a2a_worker(env: dict[str, str]) -> None:
     torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs."
 )
 @pytest.mark.parametrize("use_pynccl", ["1", "0"])
-def test_chunked_a2a_reuses_peer_views_and_matches_one_shot(use_pynccl: str):
+@pytest.mark.parametrize("budget", ["rows", "bytes"])
+def test_chunked_a2a_reuses_peer_views_and_matches_one_shot(
+    use_pynccl: str, budget: str
+):
     _distributed_run(
         _chunked_packed_a2a_worker,
         world_size=2,
-        extra_env={"VLLM_DCP_A2A_USE_PYNCCL": use_pynccl},
+        extra_env={
+            "VLLM_DCP_A2A_USE_PYNCCL": use_pynccl,
+            "TEST_A2A_BUDGET": budget,
+        },
     )
 
 

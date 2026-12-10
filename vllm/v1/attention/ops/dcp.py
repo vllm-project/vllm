@@ -1129,7 +1129,15 @@ def dcp_a2a_lse_reduce(
             world_size, H_per_rank, D + lse_pack_dim, cp_attn_out.element_size()
         )
         if 0 < 2 * chunk_rows < B and not torch.cuda.is_current_stream_capturing():
-            return _dcp_a2a_lse_reduce_streamed(
+            # The streamed pipeline uses Torch distributed Work handles.
+            # Keep explicit PyNccl selection on the bounded exchange path so
+            # it does not initialize a second NCCL/RCCL communicator.
+            reduce_chunked = (
+                _dcp_a2a_lse_reduce_chunked
+                if _dcp_a2a_pynccl_comm(cp_group) is not None
+                else _dcp_a2a_lse_reduce_streamed
+            )
+            return reduce_chunked(
                 cp_attn_out,
                 cp_attn_lse,
                 cp_group,

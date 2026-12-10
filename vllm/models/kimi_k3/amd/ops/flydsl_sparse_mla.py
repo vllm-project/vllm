@@ -83,7 +83,12 @@ def _get_launcher(num_heads, has_invalid, return_lse):
 
 @functools.cache
 def _get_mh_launcher(
-    num_heads, config, return_lse, row_stride=0, q_fp8=False, kv_per_tensor=False
+    num_heads,
+    config: tuple[int, int],
+    return_lse,
+    row_stride=0,
+    q_fp8=False,
+    kv_per_tensor=False,
 ):
     return build_sparse_mla_fp8ds_mh_module(
         num_heads,
@@ -419,7 +424,7 @@ def warmup_per_tensor_mla(num_heads: int, device_index: int) -> None:
     indices = torch.zeros(1, dtype=torch.int32, device=dev)
     out = torch.empty((1, num_heads, 512), dtype=torch.bfloat16, device=dev)
     lse = torch.empty((1, num_heads), dtype=torch.float32, device=dev)
-    configs = ((1, 2),) if num_heads == 16 else (_MH_SPLIT_WG, _MH_ROW_WG)
+    configs = ((1, 2),) if num_heads == 16 else _MH_CONFIGS
     # Local-head KV gather has no LSE output; DCP partial attention needs it.
     variants = ((config, ret_lse) for config in configs for ret_lse in (False, True))
     for config, ret_lse in variants:
@@ -441,7 +446,7 @@ def warmup_per_tensor_mla(num_heads: int, device_index: int) -> None:
             1.0,
             torch.cuda.current_stream(dev),
         )
-    torch.cuda.synchronize(dev)
+    torch.accelerator.synchronize(dev)
 
 
 @functools.cache
@@ -452,7 +457,7 @@ def warmup_shardq_strided_mla(
     q_fp8: bool = False,
     kv_per_tensor: bool = False,
 ) -> bool:
-    """Compile both row-count launchers before serving/graph capture.
+    """Compile all row-count launchers before serving/graph capture.
 
     The pointer argument holds counts instead of CSR offsets. Counts must be
     in [0, row_stride], and the corresponding prefix must contain valid slots.
@@ -469,7 +474,7 @@ def warmup_shardq_strided_mla(
     counts = torch.ones(1, dtype=torch.int32, device=dev)
     indices = torch.zeros(row_stride, dtype=torch.int32, device=dev)
     out = torch.empty((1, num_heads, 512), dtype=torch.bfloat16, device=dev)
-    for config in (_MH_SPLIT_WG, _MH_ROW_WG):
+    for config in _MH_CONFIGS:
         _run_compiled(
             _get_mh_launcher(
                 num_heads, config, False, row_stride, q_fp8, kv_per_tensor
@@ -490,7 +495,7 @@ def warmup_shardq_strided_mla(
             1.0,
             torch.cuda.current_stream(dev),
         )
-    torch.cuda.synchronize(dev)
+    torch.accelerator.synchronize(dev)
     return True
 
 
