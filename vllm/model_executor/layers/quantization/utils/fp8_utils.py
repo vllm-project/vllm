@@ -143,8 +143,8 @@ def _silu_mul_quant_fp8_packed_kernel(
     input_ptr,
     output_q_ptr,
     output_scale_ptr,
+    expert_ids_ptr,
     expert_ends_ptr,
-    row_expert_ids_ptr,
     M,
     input_stride_m,
     output_q_stride_m,
@@ -161,8 +161,9 @@ def _silu_mul_quant_fp8_packed_kernel(
     PACKS_PER_CTA: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HAS_CLAMP: tl.constexpr,
+    HAS_EXPERT_IDS: tl.constexpr,
+    SKIP_EMPTY_ROW_TILES: tl.constexpr,
     EXPERT_ALIGNMENT: tl.constexpr,
-    USE_ROW_EXPERT_IDS: tl.constexpr,
     RELU2: tl.constexpr = False,
 ):
     GROUPS_PER_PACK: tl.constexpr = 4
@@ -190,20 +191,26 @@ def _silu_mul_quant_fp8_packed_kernel(
 
     # persistent with grid_m-stride loop
     while row_start < M:
-        if USE_ROW_EXPERT_IDS:
+        if SKIP_EMPTY_ROW_TILES:
             # Expert segments start on tile boundaries, with live rows first.
-            process_row = tl.load(row_expert_ids_ptr + row_start) >= 0
+            process_tile = tl.load(expert_ids_ptr + row_start) >= 0
         else:
-            process_row = True
-        if process_row:
+            process_tile = True
+
+        if process_tile:
             rows = row_start + row_offsets
             row_mask = rows < M
+            input_mask = row_mask
+            if HAS_EXPERT_IDS:
+                input_mask = input_mask & (
+                    tl.load(expert_ids_ptr + rows, mask=row_mask, other=-1) >= 0
+                )
             input_row_start = rows[:, None] * input_stride_m
             output_row_start = rows[:, None] * output_q_stride_m
             if RELU2:
                 x_flat = tl.load(
                     input_ptr + input_row_start + col_start + col_offsets[None, :],
-                    mask=row_mask[:, None] & col_mask[None, :],
+                    mask=input_mask[:, None] & col_mask[None, :],
                     other=0.0,
                 )
                 y = tl.reshape(x_flat, (BLOCK_M, groups_per_cta, GROUP_SIZE))
@@ -220,7 +227,7 @@ def _silu_mul_quant_fp8_packed_kernel(
             else:
                 gate_flat = tl.load(
                     input_ptr + input_row_start + col_start + col_offsets[None, :],
-                    mask=row_mask[:, None] & col_mask[None, :],
+                    mask=input_mask[:, None] & col_mask[None, :],
                     other=0.0,
                 )
                 up_flat = tl.load(
@@ -229,7 +236,7 @@ def _silu_mul_quant_fp8_packed_kernel(
                     + hidden_size
                     + col_start
                     + col_offsets[None, :],
-                    mask=row_mask[:, None] & col_mask[None, :],
+                    mask=input_mask[:, None] & col_mask[None, :],
                     other=0.0,
                 )
 
@@ -297,6 +304,7 @@ def silu_mul_quant_fp8_packed_triton(
     *,
     expert_ends: torch.Tensor | None = None,
     expert_alignment: int = 0,
+    expert_ids: torch.Tensor | None = None,
     row_expert_ids: torch.Tensor | None = None,
     relu2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -306,10 +314,10 @@ def silu_mul_quant_fp8_packed_triton(
     exclusive end of an expert's live rows, including earlier alignment gaps.
     An expert starts at the preceding end rounded up to `expert_alignment`.
     Padding outputs are left unwritten and must not be consumed as live rows.
-    Alternatively, `row_expert_ids` is the grouped scatter layout: each expert
-    starts on a row-tile boundary, with live rows followed by negative IDs.
-    Only tiles whose first ID is negative are skipped; mixed tiles are written.
-    With neither layout the kernel quantizes every row.
+    `expert_ids` instead marks live rows directly for already grouped input.
+    `row_expert_ids` is for tile-aligned expert segments with live rows first.
+    It skips tiles whose first ID is negative and writes mixed tiles in full.
+    Without either IDs tensor or `expert_ends`, every row is quantized.
 
     `relu2` applies the non-gated `relu(x)²` to all `N` columns instead of the
     gated SiLU, with the UE8M0 scale rounded up on its float bits.
@@ -319,6 +327,8 @@ def silu_mul_quant_fp8_packed_triton(
     assert not (relu2 and (clamp_limit is not None or alpha != 1.0 or beta != 0.0))
 
     M, N = input.shape
+    if expert_ids is not None:
+        assert expert_ids.shape == (M,) and expert_ids.is_contiguous()
     hidden_size = N if relu2 else N // 2
 
     assert hidden_size % group_size == 0
@@ -371,7 +381,7 @@ def silu_mul_quant_fp8_packed_triton(
         assert expert_alignment == 0
 
     if row_expert_ids is not None:
-        assert expert_ends is None
+        assert expert_ids is None and expert_ends is None
         assert row_expert_ids.shape == (M,) and row_expert_ids.dtype == torch.int32
         assert row_expert_ids.is_contiguous() and row_expert_ids.device == input.device
     has_clamp = clamp_limit is not None
@@ -379,8 +389,8 @@ def silu_mul_quant_fp8_packed_triton(
         input,
         output_q,
         output_scale_packed,
+        expert_ids if row_expert_ids is None else row_expert_ids,
         expert_ends,
-        row_expert_ids,
         M,
         input.stride(0),
         output_q.stride(0),
@@ -397,8 +407,9 @@ def silu_mul_quant_fp8_packed_triton(
         PACKS_PER_CTA=packs_per_cta,
         BLOCK_M=BM,
         HAS_CLAMP=has_clamp,
+        HAS_EXPERT_IDS=expert_ids is not None,
+        SKIP_EMPTY_ROW_TILES=row_expert_ids is not None,
         EXPERT_ALIGNMENT=expert_alignment,
-        USE_ROW_EXPERT_IDS=row_expert_ids is not None,
         RELU2=relu2,
         num_warps=num_warps,
         num_stages=num_stages,

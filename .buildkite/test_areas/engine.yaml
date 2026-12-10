@@ -340,10 +340,12 @@ steps:
         pytest -v -s tests/v1/e2e/test_replayssm_decode.py
         -k "decode_matches_baseline_tp2"
 
-- label: ":nvidia: (H100) [Nightly] ReplaySSM E2E Prefix Cache and MTP"
+# Single-GPU nightly ReplaySSM prefix-cache and MTP tests (9 of 12 active cases
+# are TP=1) run on 1x H100 instead of idling a second H100.
+- label: ":nvidia: (H100) [Nightly] ReplaySSM E2E Prefix Cache and MTP (1 GPU)"
   device: h100
-  num_devices: 2
-  key: replayssm-e2e-nightly
+  num_devices: 1
+  key: replayssm-e2e-nightly-1gpu
   optional: true
   automatic_shard: true
   timeout_in_minutes: 150
@@ -374,13 +376,71 @@ steps:
     - vllm/v1/worker/gpu_worker.py
   commands:
     - >-
-      VLLM_TEST_REQUIRE_REPLAYSSM=1
+      VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1
       pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+      -m "not distributed"
       -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
   mirror:
     amd:
       automatic_shard: true
-      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP"
+      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP (1 GPU)"
+      dind: false
+      device: mi355_1
+      num_devices: 1
+      timeout_in_minutes: 60
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      commands:
+      - >-
+        pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -m "not distributed"
+        -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
+
+- label: ":nvidia: (H100) [Nightly] ReplaySSM E2E Prefix Cache and MTP (TP2)"
+  device: h100
+  num_devices: 2
+  key: replayssm-e2e-nightly
+  optional: true
+  automatic_shard: true
+  timeout_in_minutes: 90
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+    - tests/v1/e2e/test_replayssm_decode.py
+    - tests/kernels/mamba/test_ssu_dispatch.py
+    - vllm/v1/core/sched/scheduler.py
+    - vllm/v1/worker/utils.py
+    - vllm/v1/kv_cache_interface.py
+    - vllm/config/cache.py
+    - vllm/config/vllm.py
+    - vllm/model_executor/layers/mamba/
+    - vllm/model_executor/models/nemotron_h.py
+    - vllm/model_executor/models/qwen3_5.py
+    - vllm/models/qwen3_5/
+    - vllm/models/qwen4_exp/
+    - vllm/third_party/flash_linear_attention/
+    - vllm/v1/attention/backends/gdn_attn.py
+    - vllm/model_executor/warmup/kernel_warmup.py
+    - vllm/model_executor/warmup/replayssm_warmup.py
+    - vllm/v1/attention/backends/mamba_attn.py
+    - vllm/v1/worker/mamba_utils.py
+    - vllm/v1/worker/replayssm_utils.py
+    - vllm/v1/worker/extensible_kv_cache.py
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/
+    - vllm/v1/worker/gpu_worker.py
+  commands:
+    - >-
+      VLLM_TEST_REQUIRE_REPLAYSSM=1
+      pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+      -m distributed
+      -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
+  mirror:
+    amd:
+      automatic_shard: true
+      label: ":amd: (MI355) [Nightly] ReplaySSM E2E Prefix Cache and MTP (TP2)"
       dind: false
       device: mi355_2
       num_devices: 2
@@ -393,6 +453,7 @@ steps:
       commands:
       - >-
         pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -m distributed
         -k "not ((matches_baseline and not prefix_cache and not tp2) or decode_matches_baseline_tp2)"
 
 - label: ":nvidia: (L4) [Nightly] V1 E2E"

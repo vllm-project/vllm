@@ -36,6 +36,7 @@ version gate, the way `capture_telemetry` does.
 from __future__ import annotations
 
 import itertools
+import os
 import threading
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -62,6 +63,17 @@ _EMPTY_POLL_RESULT: PollResult = PollResult(done=(), failed=())
 # Consecutive transfer-scope failures, with no success between, that fault
 # a peer (see "Failure model" in data/base.py).
 _MAX_CONSECUTIVE_TRANSFER_FAILURES = 3
+
+# UCX settings for the UCX-only agent, one KEY=VALUE per ','-separated item
+# (NIXL splits on ',', so a value cannot contain one).
+# - TLS=^rc_gda: the tier moves host memory only. UCX otherwise also wires up
+#   rc_gda GPU lanes to every peer, and their connect fails after a peer stalls
+#   or is replaced, leaving that peer unreachable until restart.
+# - REG_NONBLOCK_MEM_TYPES= (empty): pin the registered host region. UCX's
+#   ucx.conf turns on on-demand-paging registration of host memory on NVIDIA
+#   Grace and Vera CPUs, so pulls page-fault through the NIC. Empty is already
+#   the default on other CPUs.
+_UCX_ENGINE_CONFIG = "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES="
 
 # NIXL errors that fault the peer's registration at once, even when raised
 # at submission, by exception name → status: the remote endpoint is gone,
@@ -172,7 +184,11 @@ class NixlTransport(DataTransport):
         # the generation check and the publish are one atomic step.
         self._peer_lock = threading.Lock()
 
-        self._init(view)
+        try:
+            self._init(view)
+        except Exception:
+            self.close()
+            raise
 
     @property
     def available(self) -> bool:
@@ -199,11 +215,16 @@ class NixlTransport(DataTransport):
             )
         self._agent = _NixlAgent(self._agent_name, cfg)
         if not non_ucx_backends:
-            # The tier moves host memory only. UCX otherwise also wires up
-            # rc_gda GPU lanes to every peer, and their connect fails after a
-            # peer stalls or is replaced, leaving that peer unreachable until
-            # restart. UCX_* env vars win over engine_config.
-            params = {"engine_config": "TLS=^rc_gda"}
+            # UCX_* env vars win over engine_config.
+            env_reg_nb = os.environ.get("UCX_REG_NONBLOCK_MEM_TYPES")
+            if env_reg_nb is not None:
+                logger.info(
+                    "NixlTransport %s: UCX_REG_NONBLOCK_MEM_TYPES=%r from the "
+                    "environment overrides pinned host registration",
+                    self._agent_name,
+                    env_reg_nb,
+                )
+            params = {"engine_config": _UCX_ENGINE_CONFIG}
             if self._num_threads > 0:
                 params["num_threads"] = str(self._num_threads)
             self._agent.create_backend("UCX", params)

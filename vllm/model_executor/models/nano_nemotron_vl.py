@@ -931,6 +931,14 @@ class NanoNemotronVLDummyInputsBuilder(
         return {**dummy_image, **dummy_video, **dummy_audio}
 
 
+def _has_vision_final_layernorm(config: PreTrainedConfig) -> bool:
+    """Whether the vision projector starts with a LayerNorm, as in the HF model:
+    the config enables it, and checkpoints trained with MTP always have it."""
+    return bool(getattr(config, "vision_final_layernorm", False)) or (
+        (getattr(config.text_config, "num_nextn_predict_layers", 0) or 0) > 0
+    )
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     NanoNemotronVLMultiModalProcessor,
     info=NanoNemotronVLProcessingInfo,
@@ -947,8 +955,6 @@ class NemotronH_Nano_VL_V2(
     SupportsReplaySSM,
 ):
     supports_mm_device_do_normalize = True
-    requires_sequential_video_encoding = True
-    """Temporarily needed for dynamic res video w/ conv3d, doesn't support bs>1 yet"""
 
     # LoRA covers the language model only
     is_non_gated_moe = NemotronHForCausalLM.is_non_gated_moe
@@ -1025,13 +1031,12 @@ class NemotronH_Nano_VL_V2(
             vision_projection_hidden_size = config.projector_hidden_size
             llm_hidden_size = config.text_config.hidden_size
 
-            # Match the HF vision projector for checkpoints trained with MTP.
             self.vision_final_layernorm = (
                 nn.LayerNorm(
                     vit_hidden_size,
                     eps=getattr(vision_config, "layer_norm_eps", 1e-6),
                 ).to(llm_dtype)
-                if (getattr(config.text_config, "num_nextn_predict_layers", 0) or 0) > 0
+                if _has_vision_final_layernorm(config)
                 else None
             )
 
@@ -1805,11 +1810,6 @@ class NemotronH_Nano_VL_V2(
         )
 
         return RadioModel(config=radio_config)
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
-            batch_size
-        )
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: "VllmConfig"):
