@@ -222,7 +222,7 @@ pub(super) struct ToolChoice {
     #[serde(flatten)]
     pub(super) kind: ToolChoiceKind,
     #[serde(default)]
-    pub(super) disable_parallel_tool_use: bool,
+    pub(super) disable_parallel_tool_use: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,13 +376,10 @@ pub(super) struct ErrorDetail {
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "Variant names match the wire values"
-)]
 pub(super) enum ErrorType {
     InvalidRequestError,
     NotFoundError,
+    RequestTooLarge,
     OverloadedError,
     ApiError,
 }

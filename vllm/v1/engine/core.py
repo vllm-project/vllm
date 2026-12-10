@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
 from inspect import isclass, signature
@@ -48,7 +49,7 @@ from vllm.outputs import RequestError
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
-from vllm.utils import numa_utils, random_uuid
+from vllm.utils import numa_utils
 from vllm.utils.gc_utils import (
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
@@ -93,12 +94,14 @@ from vllm.v1.engine import (
     EngineCoreRequestType,
     EngineHealthState,
     FinishReason,
+    KVCacheGroupMetadata,
     PauseMode,
     PrefixHashConfig,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
     UtilityOutput,
     UtilityResult,
+    checkpoint_resources,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -111,8 +114,10 @@ from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     FT_UTILITY_METHOD,
     EngineCoreSentinel,
+    FaultTolerancePause,
     fault_tolerant_wrapper,
 )
+from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -145,6 +150,7 @@ class EngineCore:
         # Process checkpoint lifecycle (prepare/restore).
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
+        self._checkpoint_release_weights = False
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
 
@@ -536,29 +542,30 @@ class EngineCore:
         (e.g., Dynamo). This function has no call sites within vLLM but needs to
         be kept.
         """
+        return [asdict(group) for group in self._kv_cache_group_metadata()]
+
+    def _kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         kv_cache_config = getattr(self.scheduler, "kv_cache_config", None)
         if kv_cache_config is None:
             return []
 
         kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
         managers = kv_cache_manager.coordinator.single_type_managers
-        metadata: list[dict[str, int | str | None]] = []
-        for group_idx, (group, manager) in enumerate(
-            zip(kv_cache_config.kv_cache_groups, managers, strict=True)
-        ):
-            metadata.append(
-                {
-                    "group_idx": group_idx,
-                    "kind": get_kv_cache_kind(
-                        group.manager_config, group.distinct_specs
-                    ).value,
-                    "block_size": manager.block_size,
-                    "sliding_window": getattr(
-                        group.manager_config.params, "sliding_window", None
-                    ),
-                }
+        return [
+            KVCacheGroupMetadata(
+                group_idx=group_idx,
+                kind=get_kv_cache_kind(
+                    group.manager_config, group.distinct_specs
+                ).value,
+                block_size=manager.block_size,
+                sliding_window=getattr(
+                    group.manager_config.params, "sliding_window", None
+                ),
             )
-        return metadata
+            for group_idx, (group, manager) in enumerate(
+                zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+            )
+        ]
 
     def add_request(self, request: Request, request_wave: int = 0):
         """Add request to the scheduler.
@@ -1048,12 +1055,7 @@ class EngineCore:
                 if (metadata := aux_connector.flush_metadata()) is not None:
                     self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
-                self.release_kv_cache_memory()
-                # The scheduler-side connector stops first and restarts last.
-                if (kv_connector := self.scheduler.get_kv_connector()) is not None:
-                    kv_connector.checkpoint_prepare()
-                self.collective_rpc("checkpoint_prepare")
-                self.collective_rpc("synchronize_device")
+                checkpoint_resources.prepare(self, self._checkpoint_release_weights)
                 self._checkpoint_state = CheckpointState.PREPARED
         except Exception as e:
             if not preparing:
@@ -2100,6 +2102,14 @@ class EngineCoreProc(EngineCore):
             self._invoke_utility_method(method_name, get_result, output, enqueue_output)
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
             raise RuntimeError("Executor failed.")
+        elif request_type == EngineCoreRequestType.FT_PAUSE:
+            if self.ft_sentinel.pause_requested:
+                self.model_executor.collective_rpc(
+                    "handle_ft_command",
+                    args=(FaultToleranceRequest(instruction="pause", params={}),),
+                    timeout=self.ft_sentinel.engine_recovery_timeout_sec,
+                )
+                raise FaultTolerancePause
         else:
             logger.error(
                 "Unrecognized input request type encountered: %s", request_type
@@ -2284,10 +2294,21 @@ class EngineCoreProc(EngineCore):
                 self.vllm_config.kv_transfer_config is not None
                 and self.vllm_config.kv_transfer_config.is_kv_consumer
             ),
+            writes_aux_objects=(
+                self.vllm_config.aux_output_config.enabled
+                and self.vllm_config.aux_output_config.object_key_prefix is not None
+            ),
             max_mm_embeds_per_request=getattr(
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
+            kv_connectors=(
+                self.vllm_config.kv_transfer_config.connector_names()
+                if self.vllm_config.kv_transfer_config is not None
+                else []
+            ),
+            kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
+            kv_cache_groups=self._kv_cache_group_metadata(),
         )
 
     def process_input_sockets(
@@ -2603,10 +2624,14 @@ class EngineCoreProc(EngineCore):
         super().resume_scheduler()
         self.reject_new_requests = False
 
-    def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        """Drain with `mode`, then release the KV cache and what a process
-        checkpoint must not contain, such as communicator state. The state
-        becomes PREPARED once the drain completes. Repeating is a no-op.
+    def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        """Drain with `mode`, then release the KV cache (and model weights
+        when `release_weights` is True) and what a process checkpoint must not
+        contain, such as communicator state. The state becomes PREPARED once
+        the drain completes. Repeating with the same `release_weights` is a
+        no-op.
 
         Returns:
             Why the engine cannot prepare, with nothing changed, or None.
@@ -2614,6 +2639,12 @@ class EngineCoreProc(EngineCore):
         """
         state = self._checkpoint_state
         if state in (CheckpointState.PREPARING, CheckpointState.PREPARED):
+            if release_weights != self._checkpoint_release_weights:
+                return (
+                    f"Cannot prepare with release_weights={release_weights} "
+                    f"while checkpoint is {state} with "
+                    f"release_weights={self._checkpoint_release_weights}"
+                )
             return None
         if state != CheckpointState.RUNNING:
             return f"Cannot prepare while the checkpoint state is {state}"
@@ -2629,17 +2660,21 @@ class EngineCoreProc(EngineCore):
                 f"{type(kv_connector).__name__} does not support process "
                 "checkpoints with this configuration"
             )
+        if release_weights and any(self.collective_rpc("has_incomplete_weight_update")):
+            return "Preparing for a checkpoint requires completed weight updates"
         self._checkpoint_state = CheckpointState.PREPARING
+        self._checkpoint_release_weights = release_weights
         try:
             self.pause_generation(mode=mode, clear_cache=False)
         except Exception:
             # Raised for an invalid mode, before anything is paused.
             self._checkpoint_state = CheckpointState.RUNNING
+            self._checkpoint_release_weights = False
             raise
         return None
 
     def checkpoint_restore(self) -> None:
-        """Bring back what preparing released, wake the KV cache and resume
+        """Bring back what preparing released, wake memory and resume
         scheduling. Repeating is a no-op."""
         state = self._checkpoint_state
         if state.is_restored:
@@ -2649,16 +2684,12 @@ class EngineCoreProc(EngineCore):
         logger.info("Restoring from a process checkpoint")
         self._checkpoint_state = CheckpointState.RESTORING
         try:
-            args: tuple[str, ...] = ()
-            if (kv_transfer_config := self.vllm_config.kv_transfer_config) is not None:
-                # New KV engine to avoid caching on peers
-                engine_id = f"{self._startup_kv_engine_id}_{random_uuid()}"
-                kv_transfer_config.engine_id = engine_id
-                args = (engine_id,)
-            self.collective_rpc("checkpoint_restore", args=args)
-            if (kv_connector := self.scheduler.get_kv_connector()) is not None:
-                kv_connector.checkpoint_restore()
-            self.wake_up(["kv_cache"])
+            checkpoint_resources.restore(
+                self,
+                self._checkpoint_release_weights,
+                self._startup_kv_engine_id,
+            )
+            self._checkpoint_release_weights = False
         except Exception as e:
             self._fail_checkpoint(e)
             raise
@@ -3016,8 +3047,13 @@ class DPEngineCoreProc(EngineCoreProc):
             self.ignore_start_dp_wave = True
             self.pending_pause = False
             logger.debug("DP pause consensus reached, ignoring START_DP_WAVE.")
-        elif self.enable_fault_tolerance and self.ft_sentinel.coordinator_disabled:
-            # Coordinator disabled: never idle-pause; engines keep stepping.
+        elif (
+            self.enable_fault_tolerance
+            and self.ft_sentinel.coordinator_disabled
+            and not self.ignore_start_dp_wave
+        ):
+            # Coordinator disabled: never idle-pause; engines keep stepping
+            # unless generation is paused.
             return True
 
         return has_unfinished

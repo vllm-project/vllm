@@ -656,8 +656,9 @@ def test_nemotron_dynamic_cpu_pixels_are_patch_flat(default_vllm_config):
 
 @pytest.mark.parametrize("modality", ["image", "video"])
 def test_nemotron_processor_device_resize_sends_source_pixels(
-    modality: str, default_vllm_config
+    modality: str, monkeypatch: pytest.MonkeyPatch, default_vllm_config
 ):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
@@ -698,7 +699,10 @@ def test_nemotron_processor_device_resize_sends_source_pixels(
         assert torch.equal(raw_pixels, torch.from_numpy(source))
 
 
-def test_nemotron_device_resize_profiles_a_real_video_resize(default_vllm_config):
+def test_nemotron_device_resize_profiles_a_real_video_resize(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
