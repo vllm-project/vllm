@@ -99,6 +99,15 @@ def _fp8_channel_scale(amax: torch.Tensor) -> torch.Tensor:
     return _fp8_scale(amax).clamp_min(1.0 / (fp8_max * 512))
 
 
+def _fp8_channel_scale_ue8m0(amax: torch.Tensor) -> torch.Tensor:
+    """Per-channel scale rounded up to a power of two, for kernels whose fp8
+    GEMM encodes scales as UE8M0 exponents. Rounding up only gives up range
+    headroom and never clips a value."""
+    fp8_max = _fp8_max(amax.device)
+    ratio = _fp8_scale(amax).clamp_min(1.0 / (fp8_max * 512))
+    return 2.0 ** torch.ceil(torch.log2(ratio))
+
+
 # Chunk so the fp32 intermediate from the divide stays under ~64 MB, regardless
 # of how wide the weight is.
 _QUANT_CHUNK_ELEMS = 16 * 1024 * 1024
@@ -543,6 +552,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
             amax, _is_tp_sharded(layer, reduces_output_dim=False)
         )
         weight_scale = _fp8_channel_scale(amax)
+        if getattr(self.fp8_linear, "wants_ue8m0_weight_scale", False):
+            weight_scale = _fp8_channel_scale_ue8m0(amax)
         qweight = _fp8_quant_per_channel(weight, weight_scale)
 
         replace_parameter(layer, "weight", qweight.t())
