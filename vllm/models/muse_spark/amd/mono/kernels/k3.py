@@ -1350,8 +1350,12 @@ def build(key: Build):
             gpu.barrier()
 
     @traced
-    def dn_compute_c(ops, task, it, ubase, scratch, tag, rt, tid, lane, wave, al, red):
-        """Compact-A down task: B column n = pick n of the task's expert."""
+    def dn_compute_c(
+        ops, task, it, ubase, scratch, tag, rt, tid, lane, wave, al, red, span
+    ):
+        """Compact-A down task: B column n = pick n of the task's expert. span =
+        (tsplit, t0, t1, bid): this CTA's task range [t0, t1), the first task of its
+        second expert, and its block id."""
         u = task >> 8
         j = task & 255
         h = (u - ubase) & 1
@@ -1397,7 +1401,19 @@ def build(key: Build):
                 )
                 if rp == 0:
                     sa_ = rt["ssacc"] + (h * S + tt)
-                    fx.ptr_store(fx.ptr_load(sa_) + ss, sa_)
+                    ssn = fx.ptr_load(sa_) + ss
+                    fx.ptr_store(ssn, sa_)
+                    # the pick's partial goes out at the expert's last task in this
+                    # CTA, not after the CTA's other expert
+                    tsp, ta, tb, bid_ = span
+                    if (task + 1 == tsp) | (task + 1 == tb):
+                        cf = (u * 256) // (tb - ta)
+                        mb_put(
+                            tag,
+                            scratch + fx.Int64(lay["ss2"][0]),
+                            pick * 256 + (bid_ - cf),
+                            ssn,
+                        )
 
     @traced
     def stage_final(scratch, out, tag, health, rt, tid, bid, lane, zl):
@@ -2716,25 +2732,24 @@ def build(key: Build):
         gpu.barrier()
         tsplit = fx.min(t1, (u0 + 1) << 8)
         dn_c = lambda ops, t, i: dn_compute_c(
-            ops, t, i, u0, scratch, tag, rt, tid, lane, wave, sd.a.ptr, sd.red.ptr
+            ops,
+            t,
+            i,
+            u0,
+            scratch,
+            tag,
+            rt,
+            tid,
+            lane,
+            wave,
+            sd.a.ptr,
+            sd.red.ptr,
+            (tsplit, t0, t1, bid),
         )
         dq, task, it = task_ring(dn_ld, dn_c, dq, t0, fx.Int32(0), tsplit, UNR)
         dn_switch(scratch, tag, health, rt, tsplit, u0, u1, sd.a.ptr, tid)
         task_ring(dn_ld, dn_c, dq, task, it, t1, UNR)
         gpu.barrier()
-        if tid < 2 * S:
-            h2 = tid // S
-            tt = tid % S
-            u = u0 + h2
-            k = fx.ptr_load(rt["kof"] + (fx.min(u, EL - 1) * S + tt))
-            if ((h2 == 0) | (u1 != u0)) & (k >= 0):
-                cf = (u * 256) // (t1 - t0)
-                mb_put(
-                    tag,
-                    scratch + fx.Int64(lay["ss2"][0]),
-                    (tt * TOPK + k) * 256 + (bid - cf),
-                    fx.ptr_load(rt["ssacc"] + tid),
-                )
         # post_expert_proj weights in flight before the all-reduce wait (pp_early: before
         # the final stage's polls too)
         ppo = pp_loads(w_pp, bid, lane, wave)
