@@ -5392,6 +5392,8 @@ def test_copy_destination_keeps_the_block_key_of_its_owner(request_runner):
         scheduled_cached_reqs=SimpleNamespace(
             req_ids=[], new_block_ids=[], resumed_req_ids=set()
         ),
+        finished_req_ids=set(),
+        num_scheduled_tokens={},
         new_block_ids_to_zero=[],
         kv_cache_block_copies=[KVCacheBlockCopy(1, 5), KVCacheBlockCopy(2, 6)],
         mamba_prefill_checkpoints={},
@@ -10007,6 +10009,7 @@ class TestMambaHybridOffloadServing:
 
     def test_stored_mamba_checkpoint_is_reusable(self):
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
+
     def test_lazy_mode_leaves_the_mamba_boundary_to_the_handoff_handler(self):
         """The lazy mode needs no Mamba refusal: the layout adds the handoff
         handler for a mamba-align group, and that handler stores the group."""
@@ -10018,7 +10021,7 @@ class TestMambaHybridOffloadServing:
             StoreTrigger.ON_OVERWRITE,
         ]
         _as_mock(scheduler.manager.prepare_store).side_effect = (
-            lambda keys, ctx, trigger: (generate_store_output(list(keys)))
+            lambda keys, ctx, trigger: generate_store_output(list(keys))
         )
 
         request = MagicMock()

@@ -660,6 +660,8 @@ def test_cpu_offloading_lazy_store() -> None:
         assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
     finally:
         del llm
+
+
 @pytest.mark.parametrize("multiprocessing", [True, False])
 def test_sleep_keeps_offloaded_blocks_unless_reset(
     monkeypatch: pytest.MonkeyPatch, multiprocessing: bool

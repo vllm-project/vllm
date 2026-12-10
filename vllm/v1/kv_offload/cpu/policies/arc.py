@@ -90,9 +90,7 @@ class ARCCachePolicy(CachePolicy):
             self._running_by_request[req_context.req_id] = state
         return state
 
-    def _track_running(
-        self, key: OffloadKey, req_context: ReqContext | None
-    ) -> None:
+    def _track_running(self, key: OffloadKey, req_context: ReqContext | None) -> None:
         # A request-free store has no running position.
         if req_context is None:
             return
@@ -112,6 +110,7 @@ class ARCCachePolicy(CachePolicy):
             self._running[key] = {req_context.req_id: position}
         else:
             owners[req_context.req_id] = position
+
     def _reuse_t1(self, key: OffloadKey) -> None:
         """Apply one observed reuse of a T1 chunk.
 
