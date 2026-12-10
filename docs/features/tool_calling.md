@@ -522,8 +522,13 @@ Supported models:
 
 * `zai-org/GLM-4.7`
 * `zai-org/GLM-4.7-Flash`
+* `zai-org/GLM-5`
+* `zai-org/GLM-5.1`
+* `zai-org/GLM-5.2`
+* `zai-org/GLM-5.3`
+* `zai-org/GLM-5.3-Flash`
 
-Flags: `--tool-call-parser glm47`
+Flags: `--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47`
 
 ### FunctionGemma Models (`functiongemma`)
 
