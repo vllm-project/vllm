@@ -1018,6 +1018,7 @@ def test_replayssm_resumed_prefill_resets_history_before_decode(
         prefix="mixer",
         replayssm_buffer_len=16,
         mamba_config=MambaConfig(),
+        ssm_state_quantized=False,
         cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
     )
     spec = MambaSpec(
