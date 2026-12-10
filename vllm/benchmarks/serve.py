@@ -1349,6 +1349,14 @@ async def benchmark(
         failed_by_status = dict(sorted(counts.items()))
         summary = ", ".join(f"{code}={n}" for code, n in failed_by_status.items())
         print("{:<40} {}".format("Failures by HTTP status:", summary))
+
+    num_retried = sum(output.retried_on_stale_connection for output in outputs)
+    if num_retried:
+        print(
+            "{:<40} {:<10}".format(
+                "Requests retried on stale connections:", num_retried
+            )
+        )
     if max_concurrency is not None:
         print("{:<40} {:<10}".format("Maximum request concurrency:", max_concurrency))
     if request_rate != float("inf"):
