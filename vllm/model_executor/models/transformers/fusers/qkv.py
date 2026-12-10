@@ -204,7 +204,7 @@ class QKVFuser(StackedFuser):
         # Drop the consumed submodules so their (meta) params are not expected.
         for name in (self.q_name, self.k_name, self.v_name):
             delattr(module, name)
-        # If there is an output projection, we know it must be rowwise.
+        # If there is an output projection, it is rowwise unless TP is disabled
         if self.o_name is not None:
             o_proj_prefix = maybe_prefix(prefix, self.o_name)
             o_proj = module.get_submodule(self.o_name)

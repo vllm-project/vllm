@@ -242,7 +242,7 @@ class PackedQKVFuser(RewriteFuser):
         )
         setattr(module, self.qkv_name, merged)
         log_replacement(qkv_prefix, qkv, merged)
-        # If there is an output projection, we know it must be rowwise.
+        # If there is an output projection, it is rowwise unless TP is disabled
         if self.o_name is not None:
             o_prefix = maybe_prefix(prefix, self.o_name)
             o_proj = module.get_submodule(self.o_name)

@@ -208,7 +208,7 @@ class GLUFuser(MergedColumnParallelFuser):
         if self.fuses_act_quant:
             act_fn = ActAndMulQuant(act_fn)
         setattr(module, self.act_name, act_fn)
-        # If there is a down projection, we know it must be rowwise.
+        # If there is a down projection, it is rowwise unless TP is disabled
         if self.down_name is not None:
             down_prefix = maybe_prefix(prefix, self.down_name)
             down = module.get_submodule(self.down_name)
