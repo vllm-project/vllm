@@ -9,13 +9,17 @@ import torch
 import torch.nn as nn
 from transformers import BatchFeature
 
-from vllm.config import VllmConfig
+from vllm.config import MultiModalConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -40,6 +44,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.step3_vl import Step3VisionEncoderConfig
 from vllm.transformers_utils.processors.step3_vl import (
     MAX_IMAGE_SIZE,
+    STEP3_IMAGE_MEAN,
+    STEP3_IMAGE_STD,
     Step3VLImageProcessor,
     Step3VLProcessor,
 )
@@ -450,17 +456,32 @@ class Step3VisionEncoder(nn.Module):
         return hidden_states
 
 
+def build_step3_input_norm(
+    multimodal_config: MultiModalConfig | None,
+) -> FusedMMInputNorm | IdentityInputNorm:
+    if multimodal_config is not None and multimodal_config.mm_device_do_normalize:
+        return FusedMMInputNorm(
+            image_mean=STEP3_IMAGE_MEAN,
+            image_std=STEP3_IMAGE_STD,
+            rescale_factor=1 / 255,
+            layout="bchw",
+        )
+    return IdentityInputNorm()
+
+
 class Step3VisionTransformer(nn.Module):
     def __init__(
         self,
         config: Step3VisionEncoderConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        input_norm: FusedMMInputNorm | IdentityInputNorm | None = None,
     ):
         super().__init__()
         self.config = config
         self.use_data_parallel = is_vit_use_data_parallel()
         self.image_size = config.image_size
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
         self.embeddings = Step3VisionEmbeddings(config)
         self.transformer = Step3VisionEncoder(
             config,
@@ -472,6 +493,9 @@ class Step3VisionTransformer(nn.Module):
         self,
         pixel_values: torch.Tensor,
     ):
+        pixel_values = self.input_norm(
+            pixel_values, self.embeddings.patch_embedding.weight.dtype
+        )
         hidden_states = self.embeddings(pixel_values)
         if self.use_data_parallel:
             hidden_states = run_dp_sharded_vision_model(hidden_states, self.transformer)
@@ -488,6 +512,8 @@ class Step3VisionTransformer(nn.Module):
 class Step3VLForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.": "language_model.model.",
@@ -532,6 +558,7 @@ class Step3VLForConditionalGeneration(
                 config.vision_config,
                 None,
                 prefix=maybe_prefix(prefix, "vision_model"),
+                input_norm=build_step3_input_norm(multimodal_config),
             )
             self.vit_downsampler = Conv2dLayer(
                 config.vision_config.hidden_size,
@@ -626,8 +653,8 @@ class Step3VLForConditionalGeneration(
             assert isinstance(num_patches, torch.Tensor)
             return Step3VLImagePixelInputs(
                 type="pixel_values",
-                pixel_values=pixel_values.to(self.dtype),
-                patch_pixel_values=patch_pixel_values.to(self.dtype),
+                pixel_values=pixel_values,
+                patch_pixel_values=patch_pixel_values,
                 num_patches=num_patches,
             )
 
@@ -836,27 +863,28 @@ class Step3VLForConditionalGeneration(
         )
 
         assert path in ("global", "local")
+        input_dtype = self.vision_model.input_norm.input_dtype or dtype
         if path == "global":
             max_num_images = token_budget // self.img_output_tokens
             max_batch_size = min(max_batch_size, max_num_images)
-            dummy_pixel_values = torch.randn(
+            dummy_pixel_values = torch.zeros(
                 max_batch_size,
                 3,
                 self.config.vision_config.image_size,
                 self.config.vision_config.image_size,
                 device=device,
-                dtype=dtype,
+                dtype=input_dtype,
             )
             values = {"pixel_values": dummy_pixel_values}
         else:
             max_num_patches = token_budget // self.patch_output_tokens
-            dummy_patch_pixel_values = torch.randn(
+            dummy_patch_pixel_values = torch.zeros(
                 max_num_patches,
                 3,
                 504,
                 504,
                 device=device,
-                dtype=dtype,
+                dtype=input_dtype,
             )
             values = {"patch_pixel_values": dummy_patch_pixel_values}
 
