@@ -274,6 +274,25 @@ def test_store_creates_file_and_lookup_succeeds(fs_tier):
     assert os.path.exists(dest), f"Expected file at {dest}"
 
 
+def test_store_result_reports_when_the_job_finished(fs_tier):
+    """Backpressure latency must end when the store finished, not when the
+    scheduler polled it."""
+    tier, _ = fs_tier
+    jobs = [
+        make_job(1, [key(1), key(2), key(3)], [0, 1, 2]),
+        make_job(2, [key(4), key(5), key(6)], [3, 4, 5]),
+    ]
+    for job in jobs:
+        tier.submit_store(job)
+    tier._pool.wait_idle()
+    polled_at = time.monotonic()
+    results = {r.job_id: r for r in tier.get_finished_jobs()}
+    for job in jobs:
+        finished_at = results[job.job_id].finished_at
+        assert finished_at is not None
+        assert job.submit_time <= finished_at <= polled_at
+
+
 def test_store_marks_a_cached_miss_present(fs_tier):
     tier, _ = fs_tier
     block_key = key(1)
@@ -802,6 +821,30 @@ def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
         waiter.join(timeout=5.0)
 
 
+def test_finished_at_is_each_jobs_last_task():
+    """Each job is stamped when its own last task finishes, not its first
+    task and not another job's."""
+    pool = DualQueueThreadPool(n_read_threads=0, n_write_threads=2)
+    gate = threading.Event()
+    pool.enqueue_store(job_id=1, n_tasks=2, tasks=[lambda: None, gate.wait])
+    pool.enqueue_store(job_id=2, n_tasks=1, tasks=[lambda: None])
+    finished = {}
+    try:
+        deadline = time.monotonic() + 5.0
+        while 2 not in finished and time.monotonic() < deadline:
+            finished.update((f.job_id, f) for f in pool.get_finished())
+            time.sleep(0.001)
+        assert set(finished) == {2}
+        gate_opened_at = time.monotonic()
+        gate.set()
+        pool.wait_idle()
+        finished.update((f.job_id, f) for f in pool.get_finished())
+    finally:
+        gate.set()
+        pool.shutdown(wait=True)
+    assert finished[2].finished_at < gate_opened_at < finished[1].finished_at
+
+
 def test_batch_lookup_c_extension(tmp_path):
     """Validates batch_lookup_C: empty, single, all-existing, all-missing,
     mixed ordering, and input type validation."""
@@ -1108,9 +1151,9 @@ def test_successful_store_emits_stored_event(fs_tier_with_events):
     """A completed store job emits one stored event with the job's keys."""
     tier = fs_tier_with_events
     keys = [key(1), key(2)]
-    ctx = ReqContext(req_id="fs-writer")
-    ctx.set_offload_key_position(keys[0], 16)
-    ctx.set_offload_key_position(keys[1], 32)
+    ctx = ReqContext(
+        req_id="fs-writer", _offload_key_positions={keys[0]: 16, keys[1]: 32}
+    )
     tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
     assert all(r.success for r in drain(tier))
 
@@ -1285,9 +1328,10 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
     )
     try:
         keys = [key(1), key(2)]
-        req_ctx = ReqContext(req_id="cascade")
-        for i, k in enumerate(keys):
-            req_ctx.set_offload_key_position(k, (i + 1) * 16)
+        req_ctx = ReqContext(
+            req_id="cascade",
+            _offload_key_positions={k: (i + 1) * 16 for i, k in enumerate(keys)},
+        )
         manager.on_new_request(req_ctx)
         assert (
             manager.prepare_store(keys, req_ctx, trigger=StoreTrigger.ON_COMPUTE)

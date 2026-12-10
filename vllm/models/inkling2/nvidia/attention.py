@@ -23,7 +23,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.platforms import current_platform
@@ -310,7 +310,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             _INKLING2_FA4_REL_ATTENTION_KERNEL.register_warmup()
 
     def process_weights_after_loading(self) -> None:
-        self.rel_proj_shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
+        refill_derived(
+            self,
+            "rel_proj_shifted",
+            shift_rel_proj(self.rel_logits_proj, self.is_local),
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Inkling2AttentionBackend
