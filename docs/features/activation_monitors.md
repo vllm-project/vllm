@@ -74,8 +74,9 @@ A probe directory contains a `config.json` and a safetensors file:
 - `weights`: a relative path inside the probe directory, holding exactly the
   tensors listed below for the probe's architecture.
 - `weights_sha256` (optional): the SHA-256 of the weights file, checked at
-  load time. Weights must be finite, also after casting to `compute_dtype`
-  and folding normalization.
+  load time. Weights must be finite, also after casting to the dtypes the
+  probe computes in: `float32`, and `compute_dtype` for an MLP's feature
+  layer.
 - `weights_dtype` (optional): the dtype of every tensor in the weights file
   (`float32`, `float16` or `bfloat16`), checked at load time.
 - `base_model.id` (optional): the model the probe was trained on. Startup fails
@@ -87,8 +88,10 @@ A probe directory contains a `config.json` and a safetensors file:
   `base_model.id` to `null` to skip the check.
 - `base_model.revision` (optional): the commit of that model. Startup fails if
   the served model resolves to another commit, or if its commit cannot be
-  determined (for example, a plain local directory). Set it to `null` to skip
-  the check.
+  determined. vLLM ignores `--revision` for a local directory, so a local
+  model's commit comes only from its path: the `snapshots/<commit>` folder of
+  a Hugging Face cache snapshot. A plain local directory has no known commit.
+  Set it to `null` to skip the check.
 - `tap_ids`: `layer.N.input` is the residual entering decoder layer `N`, for `N`
   below the model's layer count (`layer.0.input` is the embeddings);
   `model.final_residual` is the residual before the final norm.
