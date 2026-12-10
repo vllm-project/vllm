@@ -509,7 +509,10 @@ def _split_kv_cache(
     head_size elements followed by V's block_size * head_size_v."""
     num_blocks, num_kv_heads, block_size, packed_size = kv_cache.size()
     head_size_v = packed_size - head_size
-    stride_0, stride_1 = kv_cache.stride(0), kv_cache.stride(1)
+    stride_0, stride_1, stride_2, stride_3 = kv_cache.stride()
+    assert stride_2 == packed_size and stride_3 == 1, (
+        "CPU_ATTN needs contiguous (block, head) KV cache regions"
+    )
     key_cache = kv_cache.as_strided(
         (num_blocks, num_kv_heads, block_size, head_size),
         (stride_0, stride_1, head_size, 1),

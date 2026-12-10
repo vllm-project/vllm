@@ -217,7 +217,8 @@ void cpu_attention_with_kv_cache(
   TORCH_CHECK_EQ(key_cache.stride(0), value_cache.stride(0));
   TORCH_CHECK_EQ(key_cache.stride(1), value_cache.stride(1));
   const int64_t head_dim_v = value_cache.size(3);
-  TORCH_CHECK(output.is_contiguous() && output.size(2) == head_dim_v);
+  TORCH_CHECK(output.is_contiguous() && output.size(2) == head_dim_v,
+              "output must be contiguous [num_tokens, num_heads, head_size_v]");
 
   const int64_t kv_cache_idx =
       static_cast<int64_t>(parse_fp8_kv_dtype(kv_cache_dtype));

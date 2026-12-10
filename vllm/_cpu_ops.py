@@ -977,7 +977,7 @@ def cpu_attn_get_scheduler_metadata(
         num_heads,
         num_kv_heads,
         head_dim,
-        head_dim if head_dim_v is None else head_dim_v,
+        head_dim_v or head_dim,
         seq_lens,
         dtype,
         query_start_loc,

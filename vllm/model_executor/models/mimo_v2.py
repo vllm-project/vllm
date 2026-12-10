@@ -331,7 +331,7 @@ class MiMoV2Attention(nn.Module):
                 if requested is not None:
                     logger.warning_once(
                         "%s cannot serve head_size_v=%d != head_size=%d; "
-                        "using the DiffKV auto-pick instead.",
+                        "using the auto-pick instead.",
                         requested.name,
                         self.v_head_dim,
                         self.head_dim,

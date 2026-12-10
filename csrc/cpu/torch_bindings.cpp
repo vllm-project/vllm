@@ -991,8 +991,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "get_scheduler_metadata(int num_req, int num_heads_q, int num_heads_kv, "
       "int head_dim, int head_dim_v, Tensor seq_lens, ScalarType dtype, "
       "Tensor query_start_loc, bool casual, int window_size, str isa_hint, "
-      "bool "
-      "enable_kv_split, Tensor? dynamic_causal, "
+      "bool enable_kv_split, Tensor? dynamic_causal, "
       "str kv_cache_dtype=\"auto\") -> Tensor",
       &get_scheduler_metadata);
   ops.def(

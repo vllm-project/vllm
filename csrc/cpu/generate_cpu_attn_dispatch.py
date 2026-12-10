@@ -14,7 +14,6 @@ HEAD_DIMS_16 = [48, 80, 112]
 # (head_dim, head_dim_v) pairs with a V head size different from Q/K's
 # (x86 only)
 HEAD_DIM_PAIRS = [(192, 128)]
-ISA_FOR_HEAD_DIM_PAIRS = ["AMX_FP8", "AMX", "VEC", "VEC16"]
 
 # ISA types
 ISA_TYPES = {
@@ -144,9 +143,7 @@ def generate_cases_for_isa_group(
         for head_dim, head_dim_v in HEAD_DIM_PAIRS:
             for kv_cache in kv_caches:
                 for isa in isa_list:
-                    if isa not in ISA_FOR_HEAD_DIM_PAIRS or (
-                        kv_cache != "auto" and isa not in ISA_FOR_FP8
-                    ):
+                    if kv_cache != "auto" and isa not in ISA_FOR_FP8:
                         continue
                     isa_override = None
                     if isa == "AMX_FP8" and (
