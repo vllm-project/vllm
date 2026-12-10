@@ -20,7 +20,7 @@ use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
-use crate::middleware::request_body_layer;
+use crate::middleware::{ApiKeyAuth, request_body_layer};
 use crate::render::{RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
 use crate::routes::health::HealthGenerateParams;
@@ -39,8 +39,8 @@ use crate::routes::openai::{
 };
 use crate::utils::{resolve_request_context, unix_timestamp};
 
-pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
-    Router::new()
+pub(crate) fn build_router(state: Arc<RenderState>, api_keys: &[String]) -> Router {
+    let router = Router::new()
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
@@ -61,7 +61,8 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         )
         .with_state(state)
         .layer(request_body_layer(Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))
-        .layer(from_fn(crate::middleware::track_http_metrics))
+        .layer(from_fn(crate::middleware::track_http_metrics));
+    ApiKeyAuth::new(api_keys).apply(router)
 }
 
 async fn health() -> StatusCode {

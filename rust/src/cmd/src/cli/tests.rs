@@ -198,6 +198,42 @@ fn render_args_build_config_without_tls() {
 }
 
 #[test]
+fn render_resolves_api_keys() {
+    const CHILD_ENV: &str = "VLLM_TEST_RENDER_API_KEYS_CHILD";
+    const ENV_KEY: &str = "render-env-test-key";
+    const CLI_KEY: &str = "render-cli-test-key";
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cli::tests::render_resolves_api_keys"])
+            .env(CHILD_ENV, "1")
+            .env("VLLM_API_KEY", ENV_KEY)
+            .status()
+            .unwrap();
+        assert!(status.success(), "renderer argument test failed: {status}");
+        return;
+    }
+
+    let render = ["vllm-rs", "render", "org/model"];
+    for (flags, expected) in [
+        ([].as_slice(), ENV_KEY),
+        (["--api-key", CLI_KEY].as_slice(), CLI_KEY),
+    ] {
+        let cli = Cli::try_parse_from(render.into_iter().chain(flags.iter().copied())).unwrap();
+        let Command::Render(args) = cli.command else {
+            panic!("expected render args");
+        };
+        assert!(!format!("{args:?}").contains(expected));
+        let config = args.into_config();
+        assert_eq!(config.api_keys, [expected]);
+        assert!(!format!("{config:?}").contains(expected));
+    }
+
+    let help = Cli::try_parse_from(["vllm-rs", "render", "--help"]).unwrap_err();
+    assert!(!help.to_string().contains(ENV_KEY));
+}
+
+#[test]
 fn render_args_allow_omitted_max_model_len() {
     let cli = Cli::try_parse_from(["vllm-rs", "render", "Qwen/Qwen2.5-0.5B-Instruct"]).unwrap();
 

@@ -280,6 +280,8 @@ pub struct RenderArgs {
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
+    #[command(flatten)]
+    api_keys: ApiKeyArgs,
 }
 
 impl RenderArgs {
@@ -324,6 +326,7 @@ impl RenderArgs {
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
             tls,
+            api_keys: self.api_keys.api_key,
         }
     }
 }
@@ -387,6 +390,23 @@ impl FromStr for MmProcessorCacheType {
             )),
         }
     }
+}
+
+#[serde_as]
+#[derive(Args, Clone, Default, Deserialize, Educe, PartialEq, Eq)]
+#[educe(Debug)]
+struct ApiKeyArgs {
+    /// Bearer keys accepted by protected HTTP endpoints.
+    #[arg(
+        long,
+        env = "VLLM_API_KEY",
+        value_delimiter = ' ',
+        hide_env_values = true
+    )]
+    #[serde_as(as = "DefaultOnNull<OneOrMany<_>>")]
+    #[serde(default)]
+    #[educe(Debug(ignore))]
+    api_key: Vec<String>,
 }
 
 /// Runtime arguments shared by both paths of the Rust frontend:
@@ -772,13 +792,10 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub fingerprint_value: Option<String>,
 
-    /// If provided, the server will require one of these keys to be presented
-    /// in the Authorization header.
+    #[command(flatten)]
+    #[serde(default, flatten)]
     #[educe(Debug(ignore))]
-    #[arg(long, env = "VLLM_API_KEY", value_delimiter = ' ')]
-    #[serde_as(as = "DefaultOnNull<OneOrMany<_>>")]
-    #[serde(default)]
-    pub api_key: Vec<String>,
+    api_keys: ApiKeyArgs,
 
     /// Disable periodic logging of engine statistics (throughput, queue depth,
     /// cache usage). Engines also stop recording stats, so metrics derived from
@@ -1220,7 +1237,7 @@ impl SharedRuntimeArgs {
             access_log: self.access_log_config(),
             tls: self.ssl.tls_config(),
             root_path: self.root_path.clone().filter(|root_path| !root_path.is_empty()),
-            api_keys: self.api_key.clone(),
+            api_keys: self.api_keys.api_key.clone(),
             shutdown_timeout: self.shutdown_timeout(),
             keep_alive_on_engine_death: self.keep_alive_on_engine_death,
             keep_alive_timeout: self.keep_alive_timeout(),

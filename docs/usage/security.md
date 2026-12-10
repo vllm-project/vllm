@@ -232,6 +232,10 @@ When `--api-key` is configured, the following endpoints require Bearer token aut
 - `/v2/embed` - Cohere Embed API
 - `/v2/rerank` - Cohere Rerank API
 
+The standalone Rust renderer (`vllm-rs render`) also requires a bearer token
+for its model listing and render endpoints when `--api-key` or
+`VLLM_API_KEY` is configured.
+
 ### Unprotected Endpoints (No API Key Required)
 
 The following endpoints **do not require authentication** even when `--api-key` is configured:

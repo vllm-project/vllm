@@ -68,10 +68,7 @@ use vllm_tokenizer::{Tokenizer as _, UnavailableTokenizer};
 use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
-use super::{
-    RouteGates, build_router, build_router_with_gates, render::build_router as build_render_router,
-    strip_root_path, with_root_path,
-};
+use super::{RouteGates, build_router, build_router_with_gates, strip_root_path, with_root_path};
 use crate::config::{
     AccessLogConfig, ApiServerOptions, CorsConfig, DEFAULT_REQUEST_BODY_LIMIT_BYTES, LoraModulePath,
 };
@@ -918,6 +915,10 @@ async fn test_chat_with_engine_outputs(
 
 async fn test_app() -> (axum::Router, MockEngineTask) {
     test_app_with_dev_mode(false).await
+}
+
+fn build_render_router(state: Arc<RenderState>) -> axum::Router {
+    super::render::build_router(state, &[])
 }
 
 fn test_render_app() -> axum::Router {
@@ -2865,6 +2866,60 @@ async fn render_completion_returns_one_generate_request_per_prompt() {
 }
 
 #[tokio::test]
+async fn render_server_applies_configured_api_key() {
+    let mut app =
+        super::render::build_router(Arc::new(test_render_state(Some(128))), &["secret".into()]);
+    let denied = StatusCode::UNAUTHORIZED;
+    let allowed = StatusCode::OK;
+
+    for (method, path, authorization, expected) in [
+        ("GET", "/v1/models", None, denied),
+        ("POST", "/v1/chat/completions/render", None, denied),
+        ("POST", "/v1/completions/render", None, denied),
+        ("POST", "/v1/messages/render", None, denied),
+        ("POST", "/v1/responses/render", None, denied),
+        ("GET", "/v1/models", Some("Bearer wrong"), denied),
+        ("GET", "/v1/models", Some("Bearer secret"), allowed),
+        (
+            "POST",
+            "/v1/chat/completions/render",
+            Some("Bearer secret"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/v1/completions/render",
+            Some("Bearer secret"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/v1/messages/render",
+            Some("Bearer secret"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/v1/responses/render",
+            Some("Bearer secret"),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("GET", "/health", None, allowed),
+        ("GET", "/health_generate", None, allowed),
+        ("GET", "/ping", None, allowed),
+        ("POST", "/ping", None, allowed),
+        ("GET", "/metrics", None, allowed),
+    ] {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(authorization) = authorization {
+            builder = builder.header("authorization", authorization);
+        }
+        let response = app.call(builder.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), expected, "{method} {path}");
+    }
+}
+
+#[tokio::test]
 async fn render_list_models_reports_configured_max_model_len() {
     for (configured, expected) in [(Some(128), json!(128)), (None, serde_json::Value::Null)] {
         let mut app = test_render_app_with_max_model_len(configured);
@@ -3899,6 +3954,74 @@ async fn api_key_auth_rejects_missing_token_on_guarded_route() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
     assert_eq!(json, json!({ "error": "Unauthorized" }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn api_key_auth_guards_engine_routes() {
+    let (chat, _engine_task) = test_chat_with_engine_outputs(
+        b"engine-openai-api-key-scale-out",
+        default_stream_output_specs(),
+    )
+    .await;
+    let mut app = build_router(Arc::new(
+        AppState::new(vec!["model".to_string()], chat)
+            .with_engine_core_client()
+            .with_api_keys(vec!["secret".to_string()])
+            .with_api_server_options(ApiServerOptions {
+                enable_scale_out: true,
+                allow_runtime_lora_updating: true,
+                ..Default::default()
+            }),
+    ));
+    let bad_request = StatusCode::BAD_REQUEST;
+    let not_found = StatusCode::NOT_FOUND;
+    let unsupported = StatusCode::NOT_IMPLEMENTED;
+
+    for (method, path, authorized_status) in [
+        ("GET", "/v1/models", StatusCode::OK),
+        ("POST", "/v1/completions", bad_request),
+        ("POST", "/v1/chat/completions", bad_request),
+        ("POST", "/v1/chat/completions/batch", unsupported),
+        ("POST", "/v1/messages", bad_request),
+        ("POST", "/v1/messages/count_tokens", bad_request),
+        ("POST", "/v1/responses", bad_request),
+        ("GET", "/v1/responses/response-id", not_found),
+        ("POST", "/v1/responses/response-id/cancel", not_found),
+        ("POST", "/v1/decisions", unsupported),
+        ("POST", "/v1/systemone", unsupported),
+        ("POST", "/v1/chat/completions/render", bad_request),
+        ("POST", "/v1/chat/completions/derender", unsupported),
+        ("POST", "/v1/completions/render", bad_request),
+        ("POST", "/v1/completions/derender", unsupported),
+        ("POST", "/v1/messages/render", bad_request),
+        ("POST", "/v1/responses/render", bad_request),
+        ("POST", "/v1/load_lora_adapter", bad_request),
+        ("POST", "/v1/unload_lora_adapter", bad_request),
+        ("POST", "/inference/v1/generate", bad_request),
+        ("POST", "/inference/v1/abort_requests", bad_request),
+    ] {
+        for (authorization, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Bearer secret"), authorized_status),
+        ] {
+            let mut builder = Request::builder().method(method).uri(path);
+            if let Some(authorization) = authorization {
+                builder = builder.header("authorization", authorization);
+            }
+            let response = app.call(builder.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), expected, "{method} {path}");
+
+            if expected == not_found {
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    json["error"]["message"],
+                    "Response with id 'response-id' not found."
+                );
+            }
+        }
+    }
 }
 
 /// The root path is stripped up to a path segment boundary, like Starlette's
