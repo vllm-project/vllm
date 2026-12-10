@@ -309,3 +309,45 @@ class TestMissingFunctionCallsWrapper:
         assert collect_function_name(results) == "fn"
         assert json.loads(collect_tool_arguments(results)) == {"k": "v"}
         assert "DSML" not in collect_content(results)
+
+
+@pytest.mark.parametrize("opener", ["<｜DSML｜function_call>", "<｜DSML｜tool_call>"])
+@pytest.mark.parametrize("streaming", [False, True], ids=["nonstream", "stream"])
+def test_singular_opener_before_invoke_preserves_preamble(
+    mock_tokenizer, mock_request, opener, streaming
+):
+    preamble = "Let me check. "
+    text = (
+        preamble
+        + opener
+        + "\n"
+        + _invoke("get_weather", _param("city", "true", "Seoul"))
+        + DSML_FUNC_END
+    )
+    parser = DeepSeekV32Parser(mock_tokenizer)
+
+    if streaming:
+        deltas = simulate_tool_streaming(parser, mock_request, list(text))
+        assert collect_function_name(deltas) == "get_weather"
+        assert json.loads(collect_tool_arguments(deltas)) == {"city": "Seoul"}
+        assert collect_content(deltas) == preamble
+    else:
+        result = parser.extract_tool_calls(text, mock_request)
+        assert [call.function.name for call in result.tool_calls] == ["get_weather"]
+        assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Seoul"}
+        assert result.content == preamble
+
+
+@pytest.mark.parametrize("opener", ["<｜DSML｜function_call>", "<｜DSML｜tool_call>"])
+def test_singular_opener_alone_is_ordinary_content(
+    mock_tokenizer, mock_request, opener
+):
+    text = f"The literal marker is {opener}. Keep this sentence."
+    result = DeepSeekV32Parser(mock_tokenizer).extract_tool_calls(text, mock_request)
+    assert not result.tools_called
+    assert result.content == text
+
+    parser = DeepSeekV32Parser(mock_tokenizer)
+    deltas = simulate_tool_streaming(parser, mock_request, list(text))
+    assert collect_content(deltas) == text
+    assert all(delta is None or not delta.tool_calls for delta, _ in deltas)
