@@ -437,9 +437,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
 
 class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
-    # Declared so the target keeps its input embedding on the last PP rank,
-    # where the draft runs (see `spec_decode_needs_target_embed`).
-    has_own_embed_tokens = False
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
