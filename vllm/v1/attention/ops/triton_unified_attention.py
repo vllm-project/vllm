@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops import triton_unified_attention_config as config_module
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
@@ -1510,11 +1511,7 @@ def unified_attention(
     if launch_num_stages is not None:
         launch_kwargs["num_stages"] = launch_num_stages
 
-    if is_xpu:
-        from vllm.v1.attention.ops import (
-            triton_unified_attention_config as config_module,
-        )
-
+    if is_xpu or config_module.is_tuning():
         key = config_module.make_attention_key(
             q=q,
             k=k,

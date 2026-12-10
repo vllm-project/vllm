@@ -174,6 +174,10 @@ def validate_config(
     return not static.dtypes[0].startswith("float8_") or config.tile_size >= 32
 
 
+def is_tuning() -> bool:
+    return _override is not None
+
+
 @contextmanager
 def override_config(config: AttentionConfig | None = None):
     """Capture a workload key and force a config; None selects the heuristic."""
@@ -278,15 +282,18 @@ def resolve_config(
         return config
     if not eligible or device.type != "xpu":
         return None
+    return load_config(key, device, os.environ.get("VLLM_TUNED_CONFIG_FOLDER"))
+
+
+def load_config(key: AttentionKey, device, folder: str | None = None):
+    """Select a saved config; the tuner can call this for CUDA explicitly."""
     static, workload = key
     index = device.index
     if index is None:
         import torch
 
         index = getattr(torch, device.type).current_device()
-    for tables in _load_profiles(
-        device.type, index, static, os.environ.get("VLLM_TUNED_CONFIG_FOLDER")
-    ):
+    for tables in _load_profiles(device.type, index, static, folder):
         table = tables.get(workload.regime())
         if table is None:
             continue
