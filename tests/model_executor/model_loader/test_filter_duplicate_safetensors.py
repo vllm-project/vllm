@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors import SafetensorError, safe_open
 from safetensors.torch import save_file
 
 from vllm.config.load import LoadConfig
@@ -130,6 +131,23 @@ def test_filter_by_weight_name_drops_shards_without_wanted_weights(mtp_checkpoin
     assert filter_safetensors_files_by_weight_name(files, _skip_non_mtp) == files[1:]
     # A rule that rejects everything must not leave the loader without files.
     assert filter_safetensors_files_by_weight_name(files, lambda _: True) == files
+
+
+@pytest.mark.parametrize("error_type", [OSError, SafetensorError])
+def test_filter_by_weight_name_keeps_all_shards_on_header_error(
+    mtp_checkpoint, monkeypatch, error_type
+):
+    files = sorted(str(f) for f in mtp_checkpoint.glob("*.safetensors"))
+
+    def open_header(path, *args, **kwargs):
+        if path == files[1]:
+            raise error_type("Cannot map checkpoint file")
+        return safe_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.weight_utils.safe_open", open_header
+    )
+    assert filter_safetensors_files_by_weight_name(files, _skip_non_mtp) == files
 
 
 def test_loader_does_not_read_shards_the_model_skips(mtp_checkpoint, monkeypatch):

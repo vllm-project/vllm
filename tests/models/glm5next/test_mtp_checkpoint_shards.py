@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from pathlib import Path
+
 import torch
 from safetensors.torch import save_file
 from transformers import Glm5NextConfig, Glm5NextTextConfig
@@ -13,12 +15,15 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.model_loader import get_model_loader
+from vllm.model_executor.model_loader import runai_streamer_loader as runai
 from vllm.models.glm5next.common.mtp import Glm5NextMTP
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 
-def test_runai_skips_target_only_glm5next_shard(dist_init, tmp_path):
+def test_runai_skips_target_only_glm5next_shard(
+    dist_init, workspace_init, tmp_path, monkeypatch
+):
     text_config = Glm5NextTextConfig(
         vocab_size=64,
         pad_token_id=0,
@@ -71,8 +76,17 @@ def test_runai_skips_target_only_glm5next_shard(dist_init, tmp_path):
     save_file({draft_name: draft_weight}, tmp_path / "draft.safetensors")
     save_file({embed_name: embed_weight}, tmp_path / "shared.safetensors")
 
+    streamed = []
+    stream_weights = runai.runai_safetensors_weights_iterator
+
+    def record_shards(files, *args, **kwargs):
+        streamed.extend(Path(file).name for file in files)
+        return stream_weights(files, *args, **kwargs)
+
+    monkeypatch.setattr(runai, "runai_safetensors_weights_iterator", record_shards)
     loader = get_model_loader(LoadConfig(load_format="runai_streamer"))
     weights = dict(loader.get_all_weights(config.model_config, model))
+    assert sorted(streamed) == ["draft.safetensors", "shared.safetensors"]
     assert weights.keys() == {draft_name, embed_name}
 
     norm = "model.layers.1.shared_head.norm.weight"
