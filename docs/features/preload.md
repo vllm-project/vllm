@@ -368,9 +368,9 @@ after warmup (`export=true`) on `port + (rank % ranks_per_node)`.
 
 ```bash
 # Source engine
-vllm serve <model> -tp 8 --weight-sharing-config.export true --weight-sharing-config.token_file /run/secrets/tok
+vllm serve <model> -tp 8 --weight-sharing-config.export true --weight-sharing-config.token_file /run/secrets/token
 # Target engine (pulls over RDMA, then exports to subsequent replicas)
-vllm serve <model> -tp 8 --weight-sharing-config.peers <source-host>:29700 --weight-sharing-config.token_file /run/secrets/tok
+vllm serve <model> -tp 8 --weight-sharing-config.peers <source-host>:29700 --weight-sharing-config.token_file /run/secrets/token
 ```
 
 Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),

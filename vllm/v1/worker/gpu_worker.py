@@ -621,8 +621,12 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        ws_cfg = self.load_config.weight_sharing_config
-        if not load_dummy_weights and ws_cfg is not None and ws_cfg.export:
+        weight_sharing_config = self.load_config.weight_sharing_config
+        if (
+            not load_dummy_weights
+            and weight_sharing_config is not None
+            and weight_sharing_config.export
+        ):
             from vllm.preload.weight_seed.engine import WeightSharingSession
 
             self.weight_sharing_session = WeightSharingSession(self.vllm_config)

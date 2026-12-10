@@ -7,13 +7,21 @@ from dataclasses import replace
 
 import torch
 
-from vllm.config import ModelConfig, VllmConfig, load
+from vllm.config import ModelConfig, VllmConfig
+from vllm.config.load import LoadConfig, WeightSharingConfig, parse_peer_addresses
+from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader import base_loader, default_loader, utils
-from vllm.preload import utils as preload_utils
+from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.utils import (
+    _load_device,
+    build_model_from_processed_weights,
+)
 from vllm.preload.protocol import check_weight_cache_loader_support
 from vllm.preload.transport import SeedConfig, SeedTransport
-from vllm.preload.weight_seed import core, engine
+from vllm.preload.utils import build_weight_cache_key
+from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
+from vllm.preload.weight_seed.engine import global_rank
 from vllm.preload.weight_seed.seed import WeightShard, WeightShardSeed
 from vllm.preload.weight_seed.utils import WeightsSeedPayload
 from vllm.tracing import instrument
@@ -30,46 +38,37 @@ def load_peer_model(
     is_draft: bool = False,
     payload: WeightsSeedPayload,
     transport: SeedTransport,
-    device: torch.device | None = None,
-    load_config: load.LoadConfig | None = None,
     ignore_ack_errors: bool = False,
 ) -> torch.nn.Module:
     manifest = payload["manifest"]
     seed = payload["seed"]
-    effective_load_config = load_config or vllm_config.load_config
     try:
         check_weight_cache_loader_support(vllm_config, model_config, is_draft=is_draft)
-        if device is None:
-            load_device, device_index = utils._load_device(
-                effective_load_config, vllm_config
-            )
-            device = torch.device(load_device.type, device_index)
-        mover = core.get_mover(seed["backend"])
-        tensors = mover.fill(manifest, seed, device)
+        load_device, device_index = _load_device(vllm_config.load_config, vllm_config)
+        device = torch.device(load_device.type, device_index)
+        tensors = get_mover(seed["backend"]).fill(manifest, seed, device)
     except BaseException:
-        core.acknowledge_lease(transport, ignore_errors=True)
+        acknowledge_lease(transport, ignore_errors=True)
         raise
-    core.acknowledge_lease(transport, ignore_errors=ignore_ack_errors)
-    aliases = dict(payload.get("aliases") or {})
-    attrs = dict(payload.get("attrs") or {})
-    model = utils.build_model_from_processed_weights(
+    acknowledge_lease(transport, ignore_errors=ignore_ack_errors)
+    model = build_model_from_processed_weights(
         vllm_config,
         model_config,
         prefix,
         tensors,
         manifest,
-        aliases=aliases,
-        attrs=attrs,
-        load_config=effective_load_config,
+        aliases=dict(payload.get("aliases") or {}),
+        attrs=dict(payload.get("attrs") or {}),
+        load_config=vllm_config.load_config,
     )
     logger.info("Loaded %d tensors from a peer over %s", len(tensors), seed["backend"])
     return model
 
 
-class WeightSharingLoader(base_loader.BaseModelLoader):
-    def __init__(self, load_config: load.LoadConfig) -> None:
+class WeightSharingLoader(BaseModelLoader):
+    def __init__(self, load_config: LoadConfig) -> None:
         super().__init__(load_config)
-        self.config = load_config.weight_sharing_config or load.WeightSharingConfig()
+        self.config = load_config.weight_sharing_config or WeightSharingConfig()
 
     def download_model(self, model_config: ModelConfig) -> None:
         return None
@@ -85,11 +84,11 @@ class WeightSharingLoader(base_loader.BaseModelLoader):
     ) -> torch.nn.Module:
         if vllm_config.parallel_config.enable_elastic_ep:
             raise ValueError("weight_sharing does not support elastic EP")
-        rank = engine.global_rank()
+        rank = global_rank()
         address = self._peer_address(rank)
         token = self.config.resolve_token()
         transport = SeedTransport(seed_config=SeedConfig(None, address, token))
-        cache_key = preload_utils.build_weight_cache_key(vllm_config, model_config)
+        cache_key = build_weight_cache_key(vllm_config, model_config)
         shard = WeightShard(cache_key, model_config.model, d2d=transport)
         payload = transport.fetch(WeightShardSeed(shard), None)
         if payload is None:
@@ -109,34 +108,36 @@ class WeightSharingLoader(base_loader.BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> torch.nn.Module:
-        self.config = vllm_config.load_config.weight_sharing_config or self.config
-        model: torch.nn.Module | None = None
-        error: Exception | None = None
         try:
-            model = self._load_from_peer(vllm_config, model_config, prefix)
+            model: torch.nn.Module | None = self._load_from_peer(
+                vllm_config, model_config, prefix
+            )
+            error: Exception | None = None
         except Exception as e:
-            error = e
-        try:
-            self._agree(error)
+            model, error = None, e
+
+        failure = self._agree(error)
+        if failure is None:
             assert model is not None
             return model
-        except Exception as e:
-            if not self.config.fallback:
-                raise
-            logger.warning("Peer weight copy failed (%s); loading from disk", e)
+        if not self.config.fallback:
+            raise error if error is not None else RuntimeError(failure)
+        logger.warning("Peer weight copy failed (%s); loading from disk", failure)
         model = None
         gc.collect()
         if torch.accelerator.is_available():
             torch.accelerator.empty_cache()
         fallback_load_config = replace(
-            self.load_config, load_format="auto", weight_sharing_config=None
+            self.load_config,
+            load_format="auto",
+            model_loader_extra_config={},
+            weight_sharing_config=None,
         )
-        fallback_load_config.model_loader_extra_config = {}
-        fallback_loader = default_loader.DefaultModelLoader(fallback_load_config)
+        fallback_loader = DefaultModelLoader(fallback_load_config)
         return fallback_loader.load_model(vllm_config, model_config, prefix)
 
     def _peer_address(self, rank: int) -> tuple[str, int]:
-        addresses = load.parse_peer_addresses(self.config.peers)
+        addresses = parse_peer_addresses(self.config.peers)
         if not addresses:
             raise ValueError("weight_sharing requires static `peers`")
         device_count = (
@@ -152,18 +153,19 @@ class WeightSharingLoader(base_loader.BaseModelLoader):
         return host, base_port + (rank % ranks_per_node)
 
     @staticmethod
-    def _agree(error: Exception | None) -> None:
-        from vllm.distributed.parallel_state import get_world_group
-
+    def _agree(error: Exception | None) -> str | None:
         world_group = get_world_group()
         if world_group.world_size <= 1:
-            if error is not None:
-                raise error
-            return
+            return (str(error) or repr(error)) if error is not None else None
         errors: list[str | None] = [None] * world_group.world_size
         torch.distributed.all_gather_object(
             errors, error and repr(error), world_group.cpu_group
         )
-        failed = [f"{r}: {e}" for r, e in enumerate(errors) if e is not None]
+        failed = [
+            f"{rank}: {message}"
+            for rank, message in enumerate(errors)
+            if message is not None
+        ]
         if failed:
-            raise RuntimeError("peer copy failed on rank(s) " + "; ".join(failed))
+            return "peer copy failed on rank(s) " + "; ".join(failed)
+        return None
