@@ -5117,6 +5117,8 @@ def test_copy_destination_keeps_the_block_key_of_its_owner(request_runner):
         scheduled_cached_reqs=SimpleNamespace(
             req_ids=[], new_block_ids=[], resumed_req_ids=set()
         ),
+        finished_req_ids=set(),
+        num_scheduled_tokens={},
         new_block_ids_to_zero=[],
         kv_cache_block_copies=[KVCacheBlockCopy(1, 5), KVCacheBlockCopy(2, 6)],
         mamba_prefill_checkpoints={},
