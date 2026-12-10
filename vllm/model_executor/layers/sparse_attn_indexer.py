@@ -1495,6 +1495,7 @@ class SparseAttnIndexer(CustomOp):
                     max_rows=_max_decode_logits_rows(
                         vllm_config.scheduler_config.max_num_batched_tokens
                     ),
+                    explicit=self.topk_backend == "aiter",
                 )
 
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():

@@ -1100,6 +1100,16 @@ def test_gfx942_dsa_topk_kernel_selection(
             [1, 3072],
             id="explicit-kpool",
         ),
+        pytest.param(
+            "gfx942",
+            dict(
+                width=_GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN - 1,
+                max_rows=3072,
+                explicit=True,
+            ),
+            [1, 3072],
+            id="explicit-dsa",
+        ),
         pytest.param("off", {"explicit": True}, [], id="explicit-gfx942-off"),
     ],
 )
@@ -1199,16 +1209,17 @@ def test_gfx942_explicit_aiter_kpool_topk_warmup_covers_decode(
     )
 
 
-@pytest.mark.parametrize("rows_per_length", [1, 20])
+@pytest.mark.parametrize("num_requests", [12, 76, 77, 151, 152, 153, 240])
 @pytest.mark.parametrize("next_n", [1, 2])
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
 @torch.inference_mode()
 def test_gfx942_explicit_aiter_kpool_decode_topk_matches_per_row(
-    monkeypatch, rows_per_length: int, next_n: int
+    monkeypatch, num_requests: int, next_n: int
 ) -> None:
     """GLM-5.3-Flash kpool decode (k=512 over 65,536 pools) on an explicit
     aiter backend: each row holds the in-tree kernel's indices first, then
-    -1. 160 rows and more reach FlyDSL's one-block body."""
+    -1. Rows up to 152 run FlyDSL's split kernel; 153 and more, its one-block
+    body."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 
@@ -1219,8 +1230,10 @@ def test_gfx942_explicit_aiter_kpool_decode_topk_matches_per_row(
     ):
         pytest.skip("Requires gfx942 at 304 CUs and AITER's FlyDSL top-k")
 
+    cycle = [0, 1, 511, 512, 513, 576, 32_767, 32_768, 32_769, 33_280]
+    cycle += [num_columns - 3, num_columns]
     lengths = torch.tensor(
-        [0, 1, 511, 512, 513, 576, num_columns - 3, num_columns] * rows_per_length,
+        [cycle[i % len(cycle)] for i in range(num_requests)],
         dtype=torch.int32,
         device="cuda",
     )
