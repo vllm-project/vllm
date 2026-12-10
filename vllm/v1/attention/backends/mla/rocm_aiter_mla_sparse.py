@@ -1401,6 +1401,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         if self.dcp_world_size > 1 and self.kv_cache_dtype == "mxfp4_mla":
             raise NotImplementedError("ROCm sparse DCP does not support mxfp4_mla")
         if self.kv_cache_dtype == "fp8_ds_mla":
+            # aiter's sparse_mla_fwd reads fp8_ds_mla with a bf16 query only,
+            # so the layer must not quantize q for it.
+            self.supports_quant_query_input = False
             # The fp8_ds_mla branch of forward_mqa routes to aiter's Triton
             # sparse_mla_fwd, which reads the fp8_dsv32_mla layout on gfx950
             # and, in gfx942's native fnuz, on gfx942.
