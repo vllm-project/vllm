@@ -737,11 +737,8 @@ def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, token
     assert torch.equal(actual.argmax(-1), expected.argmax(-1))
 
 
-def _write_mixed_safetensors_model(path, *, with_modelopt_config: bool) -> str:
-    """Write a tiny 2-layer mixed NVFP4 (layer 0) + MXFP8 (layer 1) safetensors
-    checkpoint with valid finite scales."""
-    from safetensors.torch import save_file
-
+def _write_mixed_model(path, *, with_modelopt_config: bool) -> str:
+    """Write a tiny 2-layer mixed NVFP4 (layer 0) + MXFP8 (layer 1) config."""
     path.mkdir(parents=True, exist_ok=True)
     cfg: dict[str, Any] = {**TINY_CONFIG}
     if with_modelopt_config:
@@ -772,91 +769,6 @@ def _write_mixed_safetensors_model(path, *, with_modelopt_config: bool) -> str:
             }
         )
     )
-
-    tc = Inkling2ModelConfig(**TINY_CONFIG["text_config"])
-    gen = torch.Generator().manual_seed(0)
-
-    def bf16(shape: tuple[int, ...], std: float = 0.02) -> torch.Tensor:
-        return (torch.randn(shape, generator=gen) * std).to(torch.bfloat16)
-
-    h, inter, n_experts = tc.hidden_size, tc.intermediate_size, tc.n_routed_experts
-    k_sconv = tc.sconv_kernel_size
-    local_ids = set(tc.local_layer_ids)
-    weights: dict[str, torch.Tensor] = {
-        "model.llm.embed.weight": bf16((tc.padded_vocab_size, h)),
-        "model.llm.embed_norm.weight": torch.ones(h, dtype=torch.bfloat16),
-        "model.llm.norm.weight": torch.ones(h, dtype=torch.bfloat16),
-        "model.llm.unembed.weight": bf16((tc.padded_vocab_size, h)),
-        "model.llm.attn_res.output_query": torch.zeros(1, h, dtype=torch.float32),
-    }
-    for i in range(1, tc.num_hidden_layers):
-        rows = 1 if i in local_ids else 3
-        weights[f"model.llm.attn_res.attn_queries.{i - 1}"] = torch.zeros(
-            rows, h, dtype=torch.float32
-        )
-    for i in range(tc.num_hidden_layers):
-        p = f"model.llm.layers.{i}"
-        weights[f"model.llm.attn_res.mlp_queries.{i}"] = torch.zeros(
-            1, h, dtype=torch.float32
-        )
-        is_local = i in local_ids
-        n_heads = tc.swa_num_attention_heads if is_local else tc.num_attention_heads
-        n_kv = tc.swa_num_key_value_heads if is_local else tc.num_key_value_heads
-        head_dim = tc.swa_head_dim if is_local else tc.head_dim
-        q_size, kv_size = n_heads * head_dim, n_kv * head_dim
-        rel_extent = tc.sliding_window_size if is_local else tc.rel_extent
-        if is_local:
-            weights[f"{p}.attn_norm.weight"] = torch.ones(h, dtype=torch.bfloat16)
-        else:
-            for norm in ("q_input_norm", "k_input_norm", "v_input_norm"):
-                weights[f"{p}.{norm}.weight"] = torch.ones(h, dtype=torch.bfloat16)
-        weights[f"{p}.mlp_norm.weight"] = torch.ones(h, dtype=torch.bfloat16)
-        weights[f"{p}.attn.wq_du.weight"] = bf16((q_size, h))
-        weights[f"{p}.attn.wr_du.weight"] = bf16((n_heads * tc.d_rel, h))
-        weights[f"{p}.attn.gate_attn.weight"] = bf16((q_size, h))
-        weights[f"{p}.attn.attn_sink_proj.weight"] = bf16((n_heads, h))
-        weights[f"{p}.attn.wk_dv.weight"] = bf16((kv_size, h))
-        weights[f"{p}.attn.wv_dv.weight"] = bf16((kv_size, h))
-        weights[f"{p}.attn.wo_ud.weight"] = bf16((h, q_size))
-        weights[f"{p}.attn.rel_logits_proj.proj"] = bf16((tc.d_rel, rel_extent))
-        weights[f"{p}.attn.q_l2_clip.scale"] = torch.ones(
-            n_heads, head_dim, dtype=torch.bfloat16
-        )
-        weights[f"{p}.attn.rel_l2_clip.scale"] = torch.ones(
-            n_heads, tc.d_rel, dtype=torch.bfloat16
-        )
-        for stream in ("k_sconv", "v_sconv"):
-            if is_local:
-                weights[f"{p}.attn.{stream}.weight"] = bf16((kv_size, 1, k_sconv))
-            else:
-                weights[f"{p}.attn.{stream}.static_w"] = bf16((k_sconv, kv_size))
-                weights[f"{p}.attn.{stream}.weight_proj"] = bf16((n_kv * k_sconv, h))
-        weights[f"{p}.attn_sconv.weight"] = bf16((h, 1, k_sconv))
-        weights[f"{p}.mlp_sconv.weight"] = bf16((h, 1, k_sconv))
-        weights[f"{p}.mlp.gate.weight"] = bf16((n_experts, h))
-        weights[f"{p}.mlp.gate.bias"] = torch.zeros(n_experts, dtype=torch.float32)
-        for name, (n, k) in (("w13", (2 * inter, h)), ("w2", (h, inter))):
-            if i == 0:
-                weights[f"{p}.mlp.experts.{name}_weight"] = torch.randint(
-                    0, 256, (n_experts, n, k // 2), generator=gen, dtype=torch.uint8
-                )
-                weights[f"{p}.mlp.experts.{name}_weight_scale"] = (
-                    0.25 + 0.75 * torch.rand((n_experts, n, k // 16), generator=gen)
-                ).to(torch.float8_e4m3fn)
-                weights[f"{p}.mlp.experts.{name}_weight_amax"] = torch.ones(
-                    n_experts, dtype=torch.float32
-                )
-                weights[f"{p}.mlp.experts.{name}_weight_outer_scale_denominator"] = (
-                    torch.tensor(2688.0, dtype=torch.float32)
-                )
-            else:
-                weights[f"{p}.mlp.experts.{name}_weight"] = (
-                    torch.randn((n_experts, n, k), generator=gen) * 0.5
-                ).to(torch.float8_e4m3fn)
-                weights[f"{p}.mlp.experts.{name}_weight_scale"] = torch.randint(
-                    123, 128, (n_experts, n, k // 32), generator=gen, dtype=torch.uint8
-                )
-    save_file(weights, str(path / "model.safetensors"))
     return str(path)
 
 
@@ -869,8 +781,8 @@ def _rocm_expert_modes(model: torch.nn.Module) -> list[tuple[bool, bool]]:
 @pytest.mark.skipif(not _is_rocm, reason="ROCm activation override serving test")
 @requires_hopper_or_blackwell
 def test_rocm_mixed_nvfp4_activation_override(tmp_path, monkeypatch):
-    """`--quantization-config` reaches Inkling2Experts through `LLM` on a real
-    mixed NVFP4/MXFP8 checkpoint, making NVFP4 W4A4 serving + HIP graph replay
+    """`--quantization-config` reaches Inkling2Experts through `LLM` on a mixed
+    NVFP4/MXFP8 checkpoint, making NVFP4 W4A4 serving + HIP graph replay
     reachable for both metadata layouts."""
     from vllm.engine.arg_utils import EngineArgs
     from vllm.models.inkling2.quant_config import Inkling2QuantConfig
@@ -884,12 +796,8 @@ def test_rocm_mixed_nvfp4_activation_override(tmp_path, monkeypatch):
 
     # Verify both metadata layouts (hf_quant_config.json only, and ModelOpt in
     # config.json + hf_quant_config.json) attach the override to Inkling2QuantConfig.
-    hf_only = _write_mixed_safetensors_model(
-        tmp_path / "hf_only", with_modelopt_config=False
-    )
-    released = _write_mixed_safetensors_model(
-        tmp_path / "released", with_modelopt_config=True
-    )
+    hf_only = _write_mixed_model(tmp_path / "hf_only", with_modelopt_config=False)
+    released = _write_mixed_model(tmp_path / "released", with_modelopt_config=True)
     for model_dir in (hf_only, released):
         vllm_cfg = EngineArgs(
             model=model_dir,
@@ -917,6 +825,7 @@ def test_rocm_mixed_nvfp4_activation_override(tmp_path, monkeypatch):
     def run(enforce_eager: bool) -> list[list[float]]:
         llm = LLM(
             model=released,
+            load_format="dummy",
             skip_tokenizer_init=True,
             tokenizer_mode="hf",
             gpu_memory_utilization=0.05,

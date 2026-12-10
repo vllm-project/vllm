@@ -192,10 +192,19 @@ class Inkling2Experts(nn.Module):
             self._register(f"{name}_weight_scale", (n, k // group), scale_dtype)
             if self.nvfp4:
                 self._register(f"{name}_weight_amax", (), torch.float32)
+                set_weight_attrs(
+                    getattr(self, f"{name}_weight_amax"), {"dummy_weight_value": 1.0}
+                )
                 param = nn.Parameter(
                     torch.empty(1, dtype=torch.float32), requires_grad=False
                 )
-                set_weight_attrs(param, {"weight_loader": default_weight_loader})
+                set_weight_attrs(
+                    param,
+                    {
+                        "weight_loader": default_weight_loader,
+                        "dummy_weight_value": 2688.0,
+                    },
+                )
                 self.register_parameter(f"{name}_weight_outer_scale_denominator", param)
 
         start = self.ep_rank * self.num_experts
