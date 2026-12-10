@@ -78,6 +78,9 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             self.impl, "supports_quant_query_input", True
         )
         self._fp8_kv_needs_view = self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla"
+        # Packed latent rows are written by the backend's store, not by the
+        # fused norm/rope kernel.
+        self._packed_latent_kv = self.kv_cache_dtype == "octave3_mla"
 
     def forward(  # type: ignore[override]
         self,
@@ -254,8 +257,13 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             mla_slot = None
             indexer_slot = None
         else:
-            # HiSparse writes the latent through its cache's write target.
-            mla_kv_cache = None if hisparse_cache is not None else self.kv_cache
+            # HiSparse writes the latent through its cache's write target, and
+            # packed latent rows (octave3_mla) through the backend's store.
+            mla_kv_cache = (
+                None
+                if hisparse_cache is not None or self._packed_latent_kv
+                else self.kv_cache
+            )
             mla_k_scale = self._k_scale
 
         use_mha = attn_metadata is not None and self._use_sparse_mha(attn_metadata)
@@ -268,7 +276,12 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 attn_metadata, forward_context.cudagraph_runtime_mode
             )
         )
-        need_kv_out = use_mha or self.use_pcp or hisparse_cache is not None
+        need_kv_out = (
+            use_mha
+            or self.use_pcp
+            or hisparse_cache is not None
+            or self._packed_latent_kv
+        )
         kv_c_out = torch.empty_like(kv_c) if need_kv_out else None
         k_pe_out = torch.empty_like(k_pe) if need_kv_out else None
 
@@ -303,7 +316,9 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
             index_k_out=index_k_out,
         )
 
-        if hisparse_cache is not None and mla_slot is not None:
+        if (
+            hisparse_cache is not None or self._packed_latent_kv
+        ) and mla_slot is not None:
             assert kv_c_out is not None and k_pe_out is not None
             self.update_kv_cache(
                 kv_c_out,
