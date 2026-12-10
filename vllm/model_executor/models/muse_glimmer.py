@@ -259,7 +259,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         budget = seq_len // max(num_videos, 1)
         max_groups = budget
         media_io_kwargs = self.ctx.get_mm_config().media_io_kwargs
-        loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames", 0))
+        loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames") or 0)
         if loader_frames >= 0:
             frames = max(int(video_processor.num_frames), loader_frames)
             max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size

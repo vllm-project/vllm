@@ -87,9 +87,7 @@ def test_video_budget_covers_loader_frames(loader_frames: int | None, num_frames
         MODEL_ID,
         model_config_kwargs={
             "max_model_len": 20480,
-            "media_io_kwargs": (
-                {"video": {"num_frames": loader_frames}} if loader_frames else {}
-            ),
+            "media_io_kwargs": {"video": {"num_frames": loader_frames}},
         },
         limit_mm_per_prompt={"image": 0, "video": 1},
     )
