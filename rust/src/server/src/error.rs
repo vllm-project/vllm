@@ -142,8 +142,8 @@ impl From<JsonRejection> for ApiError {
         if exceeds_body_limit(&error) {
             return Self::payload_too_large(error.body_text());
         }
-        // Bodies are deserialized by `JsonBody`, so this is a missing JSON
-        // content type or a body that could not be buffered.
+        // `crate::utils::Json` deserializes bodies itself, so this is a
+        // missing JSON content type or a body that could not be buffered.
         Self::json_parse_error(error.body_text(), None)
     }
 }
