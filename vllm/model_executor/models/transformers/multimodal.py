@@ -1231,6 +1231,12 @@ def requires_cu_seqlens(module: torch.nn.Module) -> bool:
     return param is not None and param.default is param.empty
 
 
+def is_packed_attention(module: Any) -> bool:
+    """Is `module` an encoder attention which requires `cu_seqlens`?"""
+    has_heads = hasattr(module, "num_heads") and hasattr(module, "head_dim")
+    return has_heads and requires_cu_seqlens(module)
+
+
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
@@ -1472,7 +1478,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # Transformers can't build a model from a config with this implementation, so
         # set it afterwards, on a copy as `self.config` may be used to build others
         for module in model.modules():
-            if not self._is_packed_attention(module):
+            if not is_packed_attention(module):
                 continue
             config = module.config
             if config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL:
@@ -1489,18 +1495,12 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                     other.config = packed_config
         return model
 
-    @staticmethod
-    def _is_packed_attention(module: Any) -> bool:
-        """Is `module` an encoder attention which requires `cu_seqlens`?"""
-        has_heads = hasattr(module, "num_heads") and hasattr(module, "head_dim")
-        return has_heads and requires_cu_seqlens(module)
-
     def _create_attention_instances(self, prefix: str = ""):
         super()._create_attention_instances(prefix)
         modules: Iterable[tuple[str, Any]] = self.model.named_modules(prefix="model")
         for name, module in modules:
             if (
-                self._is_packed_attention(module)
+                is_packed_attention(module)
                 and module.config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL
             ):
                 kv_groups = getattr(module, "num_key_value_groups", 1)
