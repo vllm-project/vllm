@@ -67,10 +67,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     RegisterWorkerPayload,
 )
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -4320,3 +4322,68 @@ async def test_far_worker_cancel_idle_and_inflight():
         release.set()
         await asyncio.wait_for(pull, timeout=5)
         assert w.get_finished()[0] == {"p-req-1"}
+
+
+@pytest.mark.cpu_test
+def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
+    cfg = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
+    cfg.scheduler_config.async_scheduling = False
+    block_size = cfg.cache_config.block_size
+    mla_spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    mamba_spec = MambaSpec(
+        shapes=((4, 3), (2, 8, 8)),
+        dtypes=(torch.float16, torch.float32),
+        block_size=block_size,
+    )
+    kv_cfg = KVCacheConfig(
+        num_blocks=10000,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["mla.0"], mla_spec),
+            make_kv_cache_group(
+                ["kda.0"],
+                mamba_spec,
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        hash_block_size=block_size,
+    )
+    cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+    with patch.object(mooncake_connector, "current_platform", cuda):
+        sched = create_scheduler(
+            cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=block_size
+        )
+    assert not sched.connector.sends_kv_before_finish
+
+    req = _far_mc_req(4, 150)
+    sched.add_request(req)
+    assert req.num_prompt_tokens == 149
+    metas: list[MooncakeConnectorMetadata] = []
+    while True:
+        out = sched.schedule()
+        assert isinstance(out.kv_connector_metadata, MooncakeConnectorMetadata)
+        metas.append(out.kv_connector_metadata)
+        assert out.kv_connector_metadata.reqs_to_arm == {}
+        if req.num_computed_tokens >= req.num_prompt_tokens:
+            break
+        assert len(metas) < 10
+    assert len(metas) >= 3
+    assert metas[0].reqs_to_send == {"id-4": ("xfer-4", [])}
+    assert all(m.reqs_to_send == {} for m in metas[1:])
+
+    expected_blocks = [
+        list(blocks) for blocks in sched.kv_cache_manager.get_block_ids(req.request_id)
+    ]
+    assert len(expected_blocks) == 2
+    assert len(expected_blocks[0]) == 10 and len(expected_blocks[1]) > 0
+
+    sched.update_from_output(out, create_model_runner_output([req]))
+    meta = sched.schedule().kv_connector_metadata
+    assert isinstance(meta, MooncakeConnectorMetadata)
+    assert meta.reqs_to_arm == {} and meta.reqs_to_commit == set()
+    assert meta.reqs_to_send == {"id-4": ("xfer-4", expected_blocks)}
