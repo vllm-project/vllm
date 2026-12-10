@@ -95,34 +95,9 @@ def map_names(model, names):
     return [(name, getattr(w, "shard_id", None)) for name, w in mapped]
 
 
-def test_nemotron_h_maps_per_slice_in_proj_with_generic_entries():
-    """Layers that group the slices alike share the generic `.mixer.` entries, so
-    name mapping does not grow with the number of layers."""
-    quant_config = ModelOptFp8Config("FP8", True, None, ["*.z_proj"])
-    model = make_nemotron_h(quant_config, {1: Z_ALONE, 3: Z_ALONE})
-    stacked = model.hf_to_vllm_mapper.orig_to_new_stacked
-    assert [key for key in stacked if ".mixer." in key] == [
-        ".mixer.x_proj.",
-        ".mixer.B_proj.",
-        ".mixer.C_proj.",
-        ".mixer.dt_proj.",
-    ]
-    names = [
-        "backbone.layers.1.mixer.z_proj.weight",
-        "backbone.layers.3.mixer.C_proj.weight",
-        # Attention q/k/v still stack.
-        "backbone.layers.2.mixer.q_proj.weight",
-    ]
-    assert map_names(model, names) == [
-        ("model.layers.1.mixer.z_proj.weight", None),
-        ("model.layers.3.mixer.x_B_C_dt_proj.weight", 2),
-        ("model.layers.2.mixer.qkv_proj.weight", "q"),
-    ]
-
-
-def test_nemotron_h_maps_per_slice_in_proj_per_layer_when_groups_differ():
-    """With different groupings each layer maps by its own groups: generic entries
-    from layer 3 would send layer 1's z_proj, kept alone, into an in_proj."""
+def test_nemotron_h_maps_per_slice_in_proj_per_layer():
+    """Each layer maps its slices by its own groups, so layer 1's z_proj, kept
+    alone, does not stack into an in_proj like layer 3's."""
     quant_config = ModelOptFp8Config("FP8", True, None, ["*.layers.1.mixer.z_proj"])
     model = make_nemotron_h(quant_config, {1: Z_ALONE, 3: FUSED})
     names = [

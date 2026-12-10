@@ -240,12 +240,9 @@ class ModelOptQuantConfigBase(QuantizationConfig):
         if len(self.exclude_modules) == 0:
             return False
 
-        # A fused layer is excluded when all its shards are, by any rule: vLLM
-        # fuses Mamba2 in_proj slices that a checkpoint may exclude in different
-        # ways. When its shards are unquantized but not all excluded
-        # (MIXED_PRECISION shards missing from quantized_layers), only its own
-        # name can exclude it. Shards are never fused layers themselves (identity
-        # entries such as "w1": ["w1"] are skipped), so this recurses once.
+        # A fused layer is excluded when all its shards are, by any rule. If its
+        # shards are only absent from MIXED_PRECISION quantized_layers, only its
+        # own name excludes it.
         base, _, proj_name = prefix.rpartition(".")
         shards = [
             f"{base}.{shard}"
@@ -2614,43 +2611,6 @@ class QuantKeyScheme:
         layer.register_parameter(name, p)
 
 
-# Relative spread of the shards' weight_scale_2 tolerated in one fused NVFP4 GEMM.
-NVFP4_GLOBAL_SCALE_RTOL = 1e-6
-
-
-def check_shared_nvfp4_weight_global_scale(
-    layer: torch.nn.Module, weight_global_scale: torch.Tensor
-) -> None:
-    """A fused NVFP4 GEMM applies one global weight scale, the max over its shards.
-    A shard quantized with a smaller global scale then runs with its weights
-    scaled up by max / its own scale, so exporters must share the amax (and so
-    weight_scale_2) across the shards of a fused layer. Existing fused checkpoints
-    keep loading with a warning; layers that set
-    `requires_shared_weight_global_scale` (the Mamba2 in_proj format groups, which
-    have no such checkpoints) reject the mismatch."""
-    scales = layer.weight_scale_2.float()
-    spread = ((weight_global_scale - scales.min()) / weight_global_scale).item()
-    if not spread > NVFP4_GLOBAL_SCALE_RTOL:
-        return
-    name = getattr(layer, "prefix", "") or type(layer).__name__
-    message = (
-        f"NVFP4 layer {name!r} fuses shards whose global weight scales "
-        f"(weight_scale_2) differ by up to {spread:.2%}. The fused GEMM uses their "
-        "max, which scales up the weights of the other shards. Export the shards "
-        "of a fused layer with a shared amax."
-    )
-    if getattr(layer, "requires_shared_weight_global_scale", False):
-        raise ValueError(message)
-    # warning_once dedupes by text, so keep the per-layer details at debug level.
-    logger.warning_once(
-        "NVFP4 fused layers have shards with different global weight scales "
-        "(weight_scale_2). The fused GEMM uses their max, which scales up the "
-        "weights of the other shards. Export the shards of a fused layer with a "
-        "shared amax."
-    )
-    logger.debug(message)
-
-
 class KNvfp4Static(QuantKeyScheme):
     """NVFP4 weight scheme (W4A4 and W4A16 share it). Weight-role only today."""
 
@@ -2720,9 +2680,22 @@ class KNvfp4Static(QuantKeyScheme):
                 "constructing this layer, or add it to the quantization "
                 "ignore list."
             )
+        if torch.unique(layer.weight_scale_2).numel() != 1:
+            # Mamba2 in_proj slice groups have no fused checkpoints to keep loading.
+            if getattr(layer, "requires_shared_weight_global_scale", False):
+                raise ValueError(
+                    f"NVFP4 layer {layer.prefix!r} fuses slices with different "
+                    "global weight scales (weight_scale_2); export them with a "
+                    "shared amax."
+                )
+            logger.warning_once(
+                "In NVFP4 linear, the global weight scale differs across "
+                "parallel layers (e.g. q_proj, k_proj, v_proj). This will "
+                "likely reduce accuracy. Consider a checkpoint with the same "
+                "global NVFP4 scale for fused weights."
+            )
         # Raw max, no reciprocation — Marlin/cutlass want ModelOpt's amax/2688.
         weight_global_scale = layer.weight_scale_2.max().to(torch.float32)
-        check_shared_nvfp4_weight_global_scale(layer, weight_global_scale)
         replace_parameter(layer, "weight_global_scale", weight_global_scale)
         # Kernels read weight_global_scale; the loaded param keeps its data.
         retire_parameter(layer, "weight_scale_2")

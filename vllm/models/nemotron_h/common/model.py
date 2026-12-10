@@ -861,11 +861,6 @@ class NemotronHForCausalLM(
                 for name, module in self.model.named_modules()
                 if isinstance(module, MambaMixer2)
             }
-            # When all layers group the slices alike, the generic `.mixer.` entries
-            # are enough. Otherwise each layer needs its own, as generic ones would
-            # also stack a slice that another layer keeps alone (e.g. z_proj).
-            if len(set(groupings.values())) == 1:
-                groupings = {"mixer": next(iter(groupings.values()))}
             stacked = {
                 key: value
                 for name, groups in groupings.items()

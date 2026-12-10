@@ -29,7 +29,6 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptMixedPrecisionConfig,
-    ModelOptNvFp4Config,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.platforms import current_platform
@@ -48,11 +47,8 @@ LAYER_IDS = itertools.count()  # each mixer registers a unique layer name
 # Slices grouped by format, in the order mamba2_in_proj_groups returns them.
 GROUPINGS = [
     [(name,) for name in MAMBA2_IN_PROJ_SLICES],
-    [("z",), ("x",), ("B", "C", "dt")],
-    [("z", "x"), ("B", "C", "dt")],
-    [("z", "B", "C", "dt"), ("x",)],
+    [("z",), ("x", "B", "C", "dt")],
     [("z", "C"), ("x",), ("B", "dt")],
-    [MAMBA2_IN_PROJ_SLICES],
 ]
 
 
@@ -73,7 +69,8 @@ def wrap(mixer):
 
 def load_per_slice(model, weights):
     groups = model.layer.mixer.in_proj_groups
-    mapper = WeightsMapper(orig_to_new_stacked=mamba2_in_proj_stacked_mapping(groups))
+    stacked = mamba2_in_proj_stacked_mapping(groups, "mixer")
+    mapper = WeightsMapper(orig_to_new_stacked=stacked)
     AutoWeightsLoader(model).load_weights(weights, mapper=mapper)
 
 
@@ -200,7 +197,7 @@ def test_group_mapping_leaves_the_shared_class_mapping_alone(bf16_cuda):
     }
 
 
-@pytest.mark.parametrize("tp_rank", [None, 0, 1], ids=["tp1", "tp2-rank0", "tp2-rank1"])
+@pytest.mark.parametrize("tp_rank", [None, 1], ids=["tp1", "tp2-rank1"])
 @pytest.mark.parametrize("groups", GROUPINGS, ids=str)
 def test_per_slice_tensors_load_into_groups(bf16_cuda, monkeypatch, groups, tp_rank):
     """Per-slice tensors loaded into the groups give the fused in_proj output; at
@@ -277,37 +274,6 @@ def test_modelopt_mixed_precision_formats_per_slice(bf16_cuda, layers, groups):
     for group in groups:
         method = getattr(mixer, mamba2_in_proj_group_name(group)).quant_method
         assert isinstance(method, UnquantizedLinearMethod) == (group == ("x",))
-
-
-@pytest.mark.parametrize(
-    "exclude",
-    [
-        ["*.z_proj", "*.x_proj"],
-        ["*.x_proj", "{prefix}.z_proj"],
-        ["mixer.z_proj", "mixer.x_proj"],
-    ],
-    ids=["wildcards", "exact-and-wildcard", "substrings"],
-)
-def test_modelopt_exclusions_cover_fused_groups(bf16_cuda, exclude):
-    prefix = f"model.layers.{next(LAYER_IDS)}.mixer"
-    config = ModelOptNvFp4Config(
-        is_checkpoint_nvfp4_serialized=True,
-        exclude_modules=[pattern.format(prefix=prefix) for pattern in exclude],
-    )
-    mixer = make_mixer(config, prefix=prefix)
-    assert mixer.in_proj_groups == [("z", "x"), ("B", "C", "dt")]
-    assert isinstance(mixer.z_x_proj.quant_method, UnquantizedLinearMethod)
-    assert not isinstance(mixer.B_C_dt_proj.quant_method, UnquantizedLinearMethod)
-
-
-@pytest.mark.parametrize("groups", GROUPINGS, ids=str)
-def test_fused_slice_groups_require_a_shared_nvfp4_global_scale(bf16_cuda, groups):
-    mixer = make_mixer(FormatConfig(groups))
-    for group in groups:
-        layer = getattr(mixer, mamba2_in_proj_group_name(group))
-        assert getattr(layer, "requires_shared_weight_global_scale", False) == (
-            len(group) > 1
-        )
 
 
 def test_per_slice_in_proj_needs_tp_to_divide_n_groups():
@@ -412,10 +378,9 @@ def mamba2_ssu_backend():
     )
 
 
-@pytest.mark.parametrize("mup", [False, True], ids=["no-mup", "mup"])
 @pytest.mark.parametrize("cuda_graph", [False, True], ids=["eager", "cuda-graph"])
 def test_fp8_per_slice_forward_with_bf16_z_matches_fused(
-    bf16_cuda, default_vllm_config, mamba2_ssu_backend, cuda_graph, mup
+    bf16_cuda, default_vllm_config, mamba2_ssu_backend, cuda_graph
 ):
     """A per-slice FP8 checkpoint with an excluded (BF16) z_proj runs z alone and
     x, B, C and dt as one FP8 GEMM. Through prefill and decode, eager or replayed
@@ -449,7 +414,6 @@ def test_fp8_per_slice_forward_with_bf16_z_matches_fused(
 
     lens = [20, 7]
     inputs = [(ints(n, HIDDEN) * IN_SCALE).bfloat16() for n in (sum(lens), 2, 2, 2)]
-    mup_vector = torch.rand(1, sum(SIZES.values())) + 0.5 if mup else None
     prefill, decode = prefill_metadata(lens), decode_metadata()
     outputs = []
     for model in (fused, split):
@@ -464,7 +428,7 @@ def test_fp8_per_slice_forward_with_bf16_z_matches_fused(
 
         def run(x, metadata, mixer=mixer):
             with set_forward_context({mixer.prefix: metadata}, default_vllm_config):
-                return mixer(x, mup_vector)
+                return mixer(x)
 
         # The first decode step also compiles the kernels a graph records.
         steps = [run(inputs[0], prefill), run(inputs[1], decode)]

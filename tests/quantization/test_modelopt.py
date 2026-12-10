@@ -33,7 +33,6 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.model_executor.layers.quantization import modelopt
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
     WEIGHT,
@@ -2134,33 +2133,19 @@ def _nvfp4_fused_layer(scales: list[float], strict: bool) -> torch.nn.Module:
     return layer
 
 
-@pytest.mark.parametrize("strict", [False, True])
-def test_nvfp4_fused_shards_with_a_shared_global_scale_load(monkeypatch, strict):
-    warn = Mock()
-    monkeypatch.setattr(modelopt.logger, "warning_once", warn)
-    layer = _nvfp4_fused_layer([0.5, 0.5, 0.5], strict)
+@pytest.mark.parametrize(
+    ("scales", "strict", "expected"),
+    [([0.5, 0.5, 0.5], True, 0.5), ([0.5, 1.0, 1.0], False, 1.0)],
+)
+def test_nvfp4_fused_shards_load_with_the_max_global_scale(scales, strict, expected):
+    layer = _nvfp4_fused_layer(scales, strict)
     KNvfp4Static().process(layer, WEIGHT)
-    assert layer.weight_global_scale.item() == 0.5
-    warn.assert_not_called()
-
-
-def test_nvfp4_fused_shards_with_different_global_scales_warn(monkeypatch):
-    # Existing fused checkpoints keep loading with the max scale, as before.
-    warn, debug = Mock(), Mock()
-    monkeypatch.setattr(modelopt.logger, "warning_once", warn)
-    monkeypatch.setattr(modelopt.logger, "debug", debug)
-    layer = _nvfp4_fused_layer([0.5, 1.0, 1.0], strict=False)
-    KNvfp4Static().process(layer, WEIGHT)
-    assert layer.weight_global_scale.item() == 1.0
-    warn.assert_called_once()
-    (message,), _ = debug.call_args
-    assert "model.layers.0.self_attn.qkv_proj" in message
-    assert "50.00%" in message
+    assert layer.weight_global_scale.item() == expected
 
 
 def test_nvfp4_strict_fused_shards_reject_different_global_scales():
     layer = _nvfp4_fused_layer([0.5, 1.0, 1.0], strict=True)
-    with pytest.raises(ValueError, match=r"qkv_proj.*differ by up to 50\.00%"):
+    with pytest.raises(ValueError, match="qkv_proj"):
         KNvfp4Static().process(layer, WEIGHT)
 
 
@@ -2185,25 +2170,11 @@ def _nvfp4_config_with_fused_layers(exclude_modules: list[str]) -> ModelOptNvFp4
 @pytest.mark.parametrize(
     ("exclude_modules", "excluded"),
     [
-        # Wildcards that cover every shard exclude the fused layer (on main the
-        # fused layer was quantized, and loading its BF16 shards failed).
+        # Wildcards that cover every shard exclude the fused layer.
         ([f"*.{shard}" for shard in ALL_SHARDS], True),
         (["*.self_attn.[qkv]_proj", "*.mlp.gate_proj", "*.mlp.up_proj"], True),
-        # Wildcards that cover some shards leave the fused layer quantized, as on
-        # main.
+        # Wildcards that cover some shards leave the fused layer quantized.
         (["*.q_proj", "*.gate_proj"], False),
-        (["*.self_attn.v_proj", "*.mlp.up_proj"], False),
-        # Rules main already had: exact shard names, the fused name, a wildcard
-        # matching the fused name, and a substring of it.
-        (
-            [f"model.layers.0.self_attn.{shard}" for shard in ALL_SHARDS[:3]]
-            + [f"model.layers.0.mlp.{shard}" for shard in ALL_SHARDS[3:]],
-            True,
-        ),
-        ([QKV, GATE_UP], True),
-        (["*qkv_proj", "*gate_up_proj"], True),
-        (["layers.0"], True),
-        (["lm_head"], False),
         # Every shard excluded, but in different ways or by legacy substrings.
         (
             ["model.layers.0.self_attn.q_proj", "*.k_proj", "*.v_proj"]

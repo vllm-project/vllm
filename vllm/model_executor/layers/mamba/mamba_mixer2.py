@@ -301,7 +301,7 @@ def mamba2_in_proj_groups(
 
 
 def mamba2_in_proj_stacked_mapping(
-    groups: Sequence[Sequence[str]], mixer_name: str = "mixer"
+    groups: Sequence[Sequence[str]], mixer_name: str
 ) -> dict[str, tuple[str, int]]:
     """`WeightsMapper.orig_to_new_stacked` entries that load per-slice tensors into
     their group, e.g. `.mixer.C_proj.` -> (`.mixer.B_C_dt_proj.`, 1)."""
@@ -338,13 +338,11 @@ def mamba2_per_slice_in_proj_error(
 
 
 def mamba2_reject_per_slice_in_proj(
-    weights: Iterable[tuple[str, torch.Tensor]],
-    reason: str,
-    mixer_name: str = "mixer",
+    weights: Iterable[tuple[str, torch.Tensor]], reason: str
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Passes `weights` through, raising on a per-slice in_proj tensor (e.g.
     `.mixer.x_proj.`), with `reason` from `mamba2_per_slice_in_proj_error`."""
-    patterns = [f".{mixer_name}.{s}_proj." for s in MAMBA2_IN_PROJ_SLICES]
+    patterns = [f".mixer.{s}_proj." for s in MAMBA2_IN_PROJ_SLICES]
     for name, weight in weights:
         if any(pattern in name for pattern in patterns):
             raise ValueError(
@@ -485,9 +483,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     ),
                 )
             )
-            self._in_proj_local_sizes = {
-                name: size // self.tp_size for name, size in slice_sizes.items()
-            }
             for group in self.in_proj_groups:
                 self._make_group(
                     group,
@@ -771,10 +766,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
         slices: dict[str, torch.Tensor] = {}
         outputs: dict[tuple[str, ...], torch.Tensor] = {}
         for group in self.in_proj_groups:
-            output, _ = getattr(self, mamba2_in_proj_group_name(group))(hidden_states)
-            outputs[group] = output
-            sizes = [self._in_proj_local_sizes[name] for name in group]
-            slices.update(zip(group, output.split(sizes, dim=-1)))
+            layer = getattr(self, mamba2_in_proj_group_name(group))
+            outputs[group], _ = layer(hidden_states)
+            sizes = layer.output_partition_sizes
+            slices.update(zip(group, outputs[group].split(sizes, dim=-1)))
         rest = MAMBA2_IN_PROJ_SLICES[1:]
         if rest in outputs:
             # x, B, C and dt come out of one GEMM, already in row order.
@@ -789,14 +784,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # 1. Gated MLP's linear projection
         gate, projected_states = self._project_in(hidden_states)
         if mup_vector is not None:
-            if projected_states.shape[-1] == mup_vector.shape[-1]:
-                projected_states = projected_states * mup_vector
-                gate = projected_states[..., : self.tped_intermediate_size]
-            else:
-                gate = gate * mup_vector[..., : self.tped_intermediate_size]
-                projected_states = (
-                    projected_states * mup_vector[..., self.tped_intermediate_size :]
-                )
+            assert len(self.in_proj_groups) == 1, "mup_vector needs a fused in_proj"
+            projected_states = projected_states * mup_vector
+            gate = projected_states[..., : self.tped_intermediate_size]
 
         # 2. Prepare inputs for conv + SSM
         ssm_output = torch.empty(
@@ -972,7 +962,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         projected_states: torch.Tensor,
         output: torch.Tensor,
     ):
-        if projected_states.shape[-1] != self.tped_conv_size + self.tped_dt_size:
+        if len(self.in_proj_groups) == 1:
             # The fused in_proj output still holds the gate (z) up front.
             projected_states = projected_states[..., self.tped_intermediate_size :]
         hidden_states_B_C, dt = torch.split(
