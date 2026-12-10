@@ -673,6 +673,15 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor w_down) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_QWEN4_EXP_PLE_PINNED_LOOKUP
+  // Impl registration is in csrc/qwen4_exp/ple_pinned_lookup.cu.
+  ops.def(
+      "qwen4_exp_ple_pinned_lookup("
+      "Tensor uva_weight, Tensor ids, Tensor! output, "
+      "int row_bytes, int shard_start, int shard_end, "
+      "int max_ctas=0, bool streaming=False) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.def(
       "kimi_k3_attn_res("
