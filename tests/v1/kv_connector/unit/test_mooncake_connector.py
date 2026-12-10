@@ -4174,3 +4174,268 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     await asyncio.sleep(0)
     other_tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert other_tasks == []
+
+
+@pytest.mark.asyncio
+async def test_peer_channel_multiplexes_400_concurrent_pulls_and_heartbeats():
+    """Over 341 concurrent pulls must reuse one DEALER channel without EMFILE."""
+    ctx = zmq.asyncio.Context()
+    router = ctx.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    addr = f"tcp://127.0.0.1:{port}"
+    encoder = msgspec.msgpack.Encoder()
+    meta_dec = msgspec.msgpack.Decoder(MooncakeXferMetadata)
+    hb_dec = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
+
+    async def router_server():
+        delayed: list[tuple[bytes, MooncakeXferMetadata]] = []
+        while True:
+            try:
+                ident, payload = await router.recv_multipart()
+            except (asyncio.CancelledError, zmq.ContextTerminated):
+                return
+            hb = hb_dec.decode(payload)
+            if hb.lease_transfer_ids:
+                resp = MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.FINISH, pull_id=hb.pull_id
+                )
+                await router.send_multipart((ident, encoder.encode(resp)))
+                continue
+            meta = meta_dec.decode(payload)
+            if "probe" in meta.req_blocks:
+                resp = MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.FINISH,
+                    ok_reqs=list(meta.req_blocks),
+                    layout_id=meta.layout_id,
+                    pull_id=meta.pull_id,
+                )
+                await router.send_multipart((ident, encoder.encode(resp)))
+            else:
+                delayed.append((ident, meta))
+                # Release all 400 pulls out-of-order once all have arrived!
+                if len(delayed) == 400:
+                    for c_ident, c_meta in reversed(delayed):
+                        resp = MooncakeXferResponse(
+                            status=MooncakeXferResponseStatus.FINISH,
+                            ok_reqs=list(c_meta.req_blocks),
+                            layout_id=c_meta.layout_id,
+                            pull_id=c_meta.pull_id,
+                        )
+                        await router.send_multipart((c_ident, encoder.encode(resp)))
+                    delayed.clear()
+
+    srv_task = asyncio.create_task(router_server())
+    vllm_config = _make_worker_vllm_config(
+        "kv_consumer", kv_connector_extra_config={"kv_lease_duration": 30.0}
+    )
+    socket_opens = 0
+    orig_make = make_zmq_socket
+
+    @contextlib.contextmanager
+    def counting_make_zmq_socket(*args, **kwargs):
+        nonlocal socket_opens
+        socket_opens += 1
+        with orig_make(*args, **kwargs) as s:
+            yield s
+
+    try:
+        with (
+            set_current_vllm_config(vllm_config),
+            patch_worker_dependencies(),
+            patch.object(
+                mooncake_connector, "make_zmq_socket", counting_make_zmq_socket
+            ),
+        ):
+            worker = MooncakeConnector(
+                vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            ).connector_worker
+            assert worker is not None
+            # 1) Probe pull negotiates mux support.
+            probe = {
+                "probe": PullReqMeta(
+                    d_req_id="probe",
+                    transfer_id="tx-probe",
+                    local_block_ids=[[1]],
+                    remote_engine_id="p0",
+                    remote_bootstrap_addr="http://bootstrap:1",
+                    pull_tasks_count=1,
+                )
+            }
+            await worker.receive_kv_from_single_worker(addr, probe)
+            assert addr in worker._mux_peers
+
+            # 2) Launch 400 concurrent pulls (> 1023/3=341 default ZMQ limit)
+            # plus 5 lease heartbeats all over ONE persistent _PeerChannel!
+            pulls = [
+                {
+                    f"r-{i}": PullReqMeta(
+                        d_req_id=f"r-{i}",
+                        transfer_id=f"tx-{i}",
+                        local_block_ids=[[i + 1]],
+                        remote_engine_id="p0",
+                        remote_bootstrap_addr="http://bootstrap:1",
+                        pull_tasks_count=1,
+                    )
+                }
+                for i in range(400)
+            ]
+            tasks = [
+                asyncio.create_task(worker.receive_kv_from_single_worker(addr, p))
+                for p in pulls
+            ]
+            hb_tasks = [
+                asyncio.create_task(worker._send_heartbeat_to_worker(addr, [f"tx-{i}"]))
+                for i in range(5)
+            ]
+            await asyncio.wait_for(asyncio.gather(*tasks, *hb_tasks), timeout=15)
+
+            # Exactly 2 DEALER sockets opened total: 1 probe + 1 persistent mux channel.
+            assert socket_opens == 2
+            assert list(worker._peer_channels) == [addr]
+            assert len(worker.finished_recving_reqs) == 401
+            assert worker.get_block_ids_with_load_errors() == set()
+            worker.shutdown()
+    finally:
+        srv_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await srv_task
+        router.close(linger=0)
+        ctx.term()
+
+
+@pytest.mark.asyncio
+async def test_peer_channel_handles_layout_miss_and_peer_disconnect():
+    """LAYOUT_MISS retries on the same channel; peer drop fails all waiters."""
+    ctx = zmq.asyncio.Context()
+    router = ctx.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    addr = f"tcp://127.0.0.1:{port}"
+    encoder = msgspec.msgpack.Encoder()
+    meta_dec = msgspec.msgpack.Decoder(MooncakeXferMetadata)
+    miss_sent = False
+    drop_waiters_ready = asyncio.Event()
+    dropped_received = 0
+
+    async def router_server():
+        nonlocal miss_sent, dropped_received
+        while True:
+            try:
+                ident, payload = await router.recv_multipart()
+            except (asyncio.CancelledError, zmq.ContextTerminated):
+                return
+            meta = meta_dec.decode(payload)
+            req_id = next(iter(meta.req_blocks))
+            if req_id == "r-miss" and not miss_sent:
+                miss_sent = True
+                resp = MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.LAYOUT_MISS,
+                    pull_id=meta.pull_id,
+                )
+                await router.send_multipart((ident, encoder.encode(resp)))
+            elif req_id.startswith("r-drop"):
+                dropped_received += 1
+                if dropped_received == 2:
+                    drop_waiters_ready.set()
+            else:
+                resp = MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.FINISH,
+                    ok_reqs=list(meta.req_blocks),
+                    layout_id=meta.layout_id,
+                    pull_id=meta.pull_id,
+                )
+                await router.send_multipart((ident, encoder.encode(resp)))
+
+    srv_task = asyncio.create_task(router_server())
+    vllm_config = _make_worker_vllm_config("kv_consumer")
+    try:
+        with (
+            set_current_vllm_config(vllm_config),
+            patch_worker_dependencies(),
+            patch.object(mooncake_connector, "make_zmq_socket", make_zmq_socket),
+            patch.object(mooncake_connector, "_PULL_HEARTBEAT_IVL_MS", 100),
+            patch.object(mooncake_connector, "_PULL_HEARTBEAT_TIMEOUT_MS", 500),
+        ):
+            worker = MooncakeConnector(
+                vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            ).connector_worker
+            assert worker is not None
+            worker._kv_layout_id = 0xBEEF
+            worker._mux_peers.add(addr)
+            worker._acked_layout_peers.add(addr)
+            worker._remote_agents = {"p0": {0: {0: addr}}}
+
+            # 1) LAYOUT_MISS retries with layout on the same multiplexed channel.
+            m_miss = {
+                "r-miss": PullReqMeta(
+                    d_req_id="r-miss",
+                    transfer_id="tx-miss",
+                    local_block_ids=[[10]],
+                    remote_engine_id="p0",
+                    remote_bootstrap_addr="http://bootstrap:1",
+                    pull_tasks_count=1,
+                )
+            }
+            await asyncio.wait_for(
+                worker.receive_kv_from_single_worker(addr, m_miss), timeout=5
+            )
+            assert miss_sent
+            assert "r-miss" in worker.finished_recving_reqs
+            assert addr in worker._acked_layout_peers
+
+            # 2) Two concurrent pulls are in-flight when peer closes -> both fail.
+            d1 = {
+                "r-drop-1": PullReqMeta(
+                    d_req_id="r-drop-1",
+                    transfer_id="tx-d1",
+                    local_block_ids=[[21]],
+                    remote_engine_id="p0",
+                    remote_bootstrap_addr="http://bootstrap:1",
+                    pull_tasks_count=1,
+                )
+            }
+            d2 = {
+                "r-drop-2": PullReqMeta(
+                    d_req_id="r-drop-2",
+                    transfer_id="tx-d2",
+                    local_block_ids=[[22]],
+                    remote_engine_id="p0",
+                    remote_bootstrap_addr="http://bootstrap:1",
+                    pull_tasks_count=1,
+                )
+            }
+            t1 = asyncio.create_task(worker.receive_kv_from_single_worker(addr, d1))
+            t2 = asyncio.create_task(worker.receive_kv_from_single_worker(addr, d2))
+            await asyncio.wait_for(drop_waiters_ready.wait(), timeout=5)
+            srv_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await srv_task
+            router.close(linger=0)
+
+            await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5)
+            assert worker.get_block_ids_with_load_errors() == {21, 22}
+            assert addr not in worker._peer_channels
+            assert addr not in worker._mux_peers
+            assert addr not in worker._acked_layout_peers
+            assert "p0" not in worker._remote_agents
+            worker.shutdown()
+    finally:
+        if not srv_task.done():
+            srv_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await srv_task
+        if not router.closed:
+            router.close(linger=0)
+        ctx.term()
+
+
+@pytest.mark.asyncio
+async def test_peer_channel_fallback_for_legacy_producer_without_pull_id():
+    """A producer returning pull_id=0 never promotes the peer to mux mode."""
+    worker, _, _, _ = _register_sliced_packed_mla([0])
+    addr = "tcp://legacy-peer:1"
+    finish = MooncakeXferResponse(
+        status=MooncakeXferResponseStatus.FINISH, ok_reqs=["d"], pull_id=0
+    )
+    await _pull_once(worker, addr, [finish])
+    assert addr not in worker._mux_peers
+    assert addr not in worker._peer_channels
