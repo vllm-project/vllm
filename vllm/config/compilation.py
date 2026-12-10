@@ -539,8 +539,6 @@ class CompilationConfig:
         [vllm.config.CompilationConfig.max_decode_cudagraph_capture_requests]
         - [`cudagraph_num_of_warmups`]
         [vllm.config.CompilationConfig.cudagraph_num_of_warmups]
-        - [`cudagraph_copy_inputs`]
-        [vllm.config.CompilationConfig.cudagraph_copy_inputs]
     - Inductor compilation:
         - [`compile_sizes`][vllm.config.CompilationConfig.compile_sizes]
         - [`compile_ranges_endpoints`]
@@ -858,13 +856,8 @@ class CompilationConfig:
     token-keyed graphs. None (default): 8192 on SM100 GPUs, otherwise no budget.
     Wider decode graphs take memory from the KV cache."""
     cudagraph_copy_inputs: bool = False
-    """Whether to copy input tensors for
-    cudagraph. If the caller can guarantee that the same input buffers
-    are always used, it can set this to False. Otherwise, it should
-    set this to True, and the compiler will copy the input to an
-    internally managed buffer. Default is False.
-    Note that this flag is only effective when cudagraph_mode is PIECEWISE.
-    """
+    """Deprecated: has no effect and will be removed in v0.37.0. The model runner
+    already passes persistent input buffers to CUDA graphs."""
     cudagraph_specialize_lora: bool = True
     """Whether to create separate cuda graphs for cases with and without active
     LoRA adapters. When set to False, the LoRA-enabled cuda graph will be used
@@ -925,7 +918,7 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
-    local_cache_dir: str = field(default=None, init=False)  # type: ignore
+    local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
     fast_moe_cold_start: bool | None = None
@@ -981,11 +974,6 @@ class CompilationConfig:
         "vllm::mamba_mixer2",
         "vllm::short_conv",
         "vllm::zaya_cca",
-        # Qwen4Exp's AMD backend still uses these splitting ops.
-        "vllm::qwen4_exp_ple_short_conv",
-        "vllm::qwen4_exp_qsa_with_output",
-        # The fused prepare calls this op instead of the one above.
-        "vllm::qwen4_exp_qsa_prepare_with_output",
         "vllm::linear_attention",
         "vllm::qwen_gdn_attention_core",
         "vllm::qwen_gdn_attention_core_fused_norm_packed",
@@ -1022,8 +1010,20 @@ class CompilationConfig:
             "enabled_custom_ops",
             "disabled_custom_ops",
             "static_forward_context",
+            "cudagraph_copy_inputs",
         }
 
+        if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:
+            # Custom Inductor passes can read their source from disk in uuid().
+            ignored_factors.update(
+                {
+                    "compile_cache_save_format",
+                    "compile_ranges_endpoints",
+                    "dynamic_shapes_config",
+                    "inductor_passes",
+                    "inductor_compile_config",
+                }
+            )
         return get_compile_factors(self, ignored_factors)
 
     def __repr__(self) -> str:
@@ -1102,7 +1102,6 @@ class CompilationConfig:
         return value
 
     @field_validator(
-        "level",
         "mode",
         "cudagraph_mode",
         "max_cudagraph_capture_size",
@@ -1118,6 +1117,12 @@ class CompilationConfig:
         return handler(value)
 
     def __post_init__(self) -> None:
+        if self.cudagraph_copy_inputs:
+            logger.warning_once(
+                "`cudagraph_copy_inputs` is deprecated, has no effect and will be "
+                "removed in v0.37.0."
+            )
+
         # TODO(zou3519/luka): There are 2 issues with auto-functionalization V2:
         # 1. A bug in PyTorch, fixed in 2.7:
         #    https://github.com/pytorch/pytorch/issues/147924
@@ -1278,8 +1283,7 @@ class CompilationConfig:
         if self.mode is None:
             raise ValueError(
                 "No compilation mode is set. This method should only be "
-                "called via vllm config where the level is set if none is "
-                "provided."
+                "called via vllm config where the mode is set if none is provided."
             )
         if self.mode == CompilationMode.NONE:
             raise ValueError("No compilation mode is set.")
@@ -1327,7 +1331,7 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
-        self.compile_sizes = computed_compile_sizes  # type: ignore
+        self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
         self.cudagraph_capture_sizes.sort()
@@ -1733,3 +1737,11 @@ class CompilationConfig:
             return []
         endpoints = sorted(set(self.compile_ranges_endpoints))
         return [Range(s + 1, e) for s, e in zip([0] + endpoints[:-1], endpoints)]
+
+    def find_compile_range(
+        self, num_tokens: int, compile_ranges: Iterable[Range]
+    ) -> Range | None:
+        """Exact compile size if listed, else the containing compile range."""
+        if self.compile_sizes and num_tokens in self.compile_sizes:
+            return Range(start=num_tokens, end=num_tokens)
+        return next((r for r in compile_ranges if num_tokens in r), None)
