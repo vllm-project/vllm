@@ -60,6 +60,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_sliding_window_size_in_chunks,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+    _RequestEventContext,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
@@ -3902,13 +3905,19 @@ def _make_lazy_runner_with_groups(
     async_scheduling: bool,
     num_gpu_blocks: int,
     kv_cache_groups=None,
+    blocks_per_chunk: int = 1,
+    self_describing: bool = False,
 ):
+    extra_config = dict(_LAZY_EXTRA_CONFIG)
+    if self_describing:
+        extra_config["self_describing_kv_events"] = True
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=num_gpu_blocks,
+        blocks_per_chunk=blocks_per_chunk,
         async_scheduling=async_scheduling,
         kv_cache_groups=kv_cache_groups,
-        extra_config_overrides=_LAZY_EXTRA_CONFIG,
+        extra_config_overrides=extra_config,
     )
     offers: list[tuple[list, ReqContext | None, StoreTrigger]] = []
 
@@ -3941,13 +3950,12 @@ def _offered_keys(offers, trigger: StoreTrigger) -> list:
 @pytest.mark.parametrize(
     "extra_config",
     [
-        {"store_when": ["on_overwrite"]},
         {"store_when": []},
         {"store_when": ["on_compute", "on_compute"]},
     ],
 )
 def test_unsupported_store_triggers_raise(request_runner, extra_config):
-    """Self-describing events with lazy stores, or bad manager triggers."""
+    """Bad manager trigger lists are refused."""
     with pytest.raises(ValueError):
         request_runner(
             block_size=4,
@@ -4692,6 +4700,209 @@ def test_lazy_offers_loaded_chunks_at_overwrite(request_runner, async_scheduling
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
 
     assert set(loaded_keys) <= set(_offered_keys(offers, StoreTrigger.ON_OVERWRITE))
+
+
+def _first_request_event_context(runner) -> _RequestEventContext:
+    """The event snapshot that the first request's recorded chunks retain."""
+    overwrite_map = _on_overwrite(runner.connector_scheduler)._overwrite_map
+    chunk = next(
+        chunk for chunks in overwrite_map.by_block.values() for chunk in chunks
+    )
+    state = chunk.req_context.get_state(_RequestEventContext)
+    assert state is not None
+    return state
+
+
+def _run_first_request_then_take_its_blocks(
+    request_runner, before_second_request: Callable[[Any], None] | None = None
+):
+    """Finish a request, then run a second one that needs every GPU block.
+
+    The pool gives the cached blocks of the first request to the second, so
+    the lazy handler offers the first request's chunks after its request
+    ended. Returns the runner, the mocked manager's raw events, the first
+    request's tokens and hashes, and the offered ON_OVERWRITE keys.
+    """
+    runner, offers, _ = _make_lazy_runner_with_groups(
+        request_runner,
+        async_scheduling=False,
+        num_gpu_blocks=8,
+        blocks_per_chunk=2,
+        self_describing=True,
+    )
+    raw_events: list[OffloadingEvent] = []
+    _report_raw_events(runner.manager, raw_events)
+    first_tokens = list(range(16))
+    runner.new_request(token_ids=first_tokens)
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    assert not _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    first_hashes = list(_first_request_event_context(runner).block_hashes)
+
+    if before_second_request is not None:
+        before_second_request(runner)
+    offers.clear()
+    # The 28 prompt tokens and the EOS decode need all 8 blocks of the pool.
+    runner.new_request(token_ids=list(range(100, 128)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    dying_keys = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert dying_keys
+    return runner, raw_events, first_tokens, first_hashes, dying_keys
+
+
+def _stored_events(runner, raw_events, dying_keys) -> list[BlockStored]:
+    """Report the manager's stored event for the offered keys, then drain."""
+    raw_events.append(
+        OffloadingEvent(
+            keys=dying_keys, medium=Medium.CPU, removed=False, removal_expected=True
+        )
+    )
+    events = list(runner.connector_scheduler.take_events())
+    assert events
+    assert all(isinstance(event, BlockStored) for event in events)
+    return events
+
+
+def test_lazy_overwrite_store_emits_the_full_payload(request_runner):
+    """A lazy store fires after its request finished, so the payload is
+    recorded when the offer is accepted, from the request context that the
+    recorded chunk retains."""
+    runner, raw_events, first_tokens, first_hashes, dying_keys = (
+        _run_first_request_then_take_its_blocks(request_runner)
+    )
+    assert len(set(dying_keys)) == 2
+
+    events = _stored_events(runner, raw_events, dying_keys)
+    assert len(events) == 2
+    # The two chunks hold tokens [0:8] and [8:16] of the first request.
+    events_by_tokens = {tuple(event.token_ids): event for event in events}
+    assert set(events_by_tokens) == {
+        tuple(first_tokens[:8]),
+        tuple(first_tokens[8:16]),
+    }
+    shallow = events_by_tokens[tuple(first_tokens[:8])]
+    deep = events_by_tokens[tuple(first_tokens[8:16])]
+    # The full payload, not the placeholder of a single offload-key hash.
+    assert shallow.block_hashes == [
+        maybe_convert_block_hash(hash) for hash in first_hashes[:2]
+    ]
+    assert shallow.parent_block_hash is None
+    assert deep.block_hashes == [
+        maybe_convert_block_hash(hash) for hash in first_hashes[2:4]
+    ]
+    assert deep.parent_block_hash == maybe_convert_block_hash(first_hashes[1])
+    for event in events:
+        assert event.block_size == 4
+        assert event.group_idx == 0
+        assert event.medium == MEDIUM_CPU
+        assert event.token_ids
+
+
+def test_lazy_store_removal_expands_to_constituent_hashes(request_runner):
+    """The CPU eviction of a lazily stored chunk removes its constituent block
+    hashes, not the single offload-key hash."""
+    runner, raw_events, _, _, dying_keys = _run_first_request_then_take_its_blocks(
+        request_runner
+    )
+    _stored_events(runner, raw_events, dying_keys)
+    tracker = runner.connector_scheduler._events_tracker
+    assert all(key in tracker._pending_event_metadata for key in dying_keys)
+
+    raw_events.append(OffloadingEvent(keys=dying_keys, medium=Medium.CPU, removed=True))
+    [removal] = runner.connector_scheduler.take_events()
+    assert isinstance(removal, BlockRemoved)
+    assert removal.medium == MEDIUM_CPU
+    assert len(removal.block_hashes) == 2 * len(dying_keys)
+    assert all(key not in tracker._pending_event_metadata for key in dying_keys)
+
+
+def test_lazy_overwrite_restores_a_loaded_chunk_with_the_full_payload(
+    request_runner,
+):
+    """A chunk that a load brought back to GPU keeps the request context of
+    the request that loaded it, so its re-store also carries the full
+    payload."""
+    runner, offers, _ = _make_lazy_runner_with_groups(
+        request_runner,
+        async_scheduling=False,
+        num_gpu_blocks=8,
+        blocks_per_chunk=2,
+        self_describing=True,
+    )
+    raw_events: list[OffloadingEvent] = []
+    _report_raw_events(runner.manager, raw_events)
+    scheduler = runner.connector_scheduler
+    loaded_keys: list = []
+    prepare_load = runner.manager.prepare_load
+
+    def record_prepare_load(keys, req_context):
+        loaded_keys.extend(keys)
+        return prepare_load(keys, req_context)
+
+    runner.manager.prepare_load = record_prepare_load
+    # The forced lookup bypasses the tracker's record_lookup, so the payload
+    # of the loaded chunks can only come from the lazy store's offer.
+    scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    first_tokens = list(range(16))
+    runner.new_request(token_ids=first_tokens)
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    del scheduler._maximal_prefix_lookup
+    assert len(loaded_keys) == 2
+    assert not scheduler._events_tracker._pending_event_metadata
+
+    offers.clear()
+    runner.new_request(token_ids=list(range(100, 128)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    dying_keys = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert set(loaded_keys) <= set(dying_keys)
+
+    events = _stored_events(runner, raw_events, dying_keys)
+    events_by_tokens = {tuple(event.token_ids): event for event in events}
+    assert set(events_by_tokens) >= {
+        tuple(first_tokens[:8]),
+        tuple(first_tokens[8:16]),
+    }
+    for event in events:
+        assert event.block_size == 4
+        assert event.token_ids
+        assert len(event.block_hashes) == 2
+    assert events_by_tokens[tuple(first_tokens[8:16])].parent_block_hash is not None
+
+
+def test_lazy_mode_supports_self_describing_events(request_runner):
+    """Lazy stores and self-describing events construct together; the payload
+    is captured when the store is offered."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        extra_config_overrides={"store_when": ["on_overwrite"]},
+    )
+    assert _on_overwrite(runner.connector_scheduler)
+
+
+def test_lazy_store_falls_back_to_the_placeholder_after_hash_truncation(
+    request_runner,
+):
+    """Another connector can truncate the finished request's block hashes
+    before the lazy store is offered. The offer then emits the placeholder
+    payload instead of failing the store batch."""
+
+    def truncate_the_snapshot(runner):
+        state = _first_request_event_context(runner)
+        del state.block_hashes[1:]
+
+    runner, raw_events, _, _, dying_keys = _run_first_request_then_take_its_blocks(
+        request_runner, before_second_request=truncate_the_snapshot
+    )
+
+    events = _stored_events(runner, raw_events, dying_keys)
+    assert len(events) == len(dying_keys)
+    for key, event in zip(dying_keys, events):
+        assert event.block_size == 0
+        assert event.token_ids == []
+        assert event.block_hashes == [
+            maybe_convert_block_hash(BlockHash(get_offload_block_hash(key)))
+        ]
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])

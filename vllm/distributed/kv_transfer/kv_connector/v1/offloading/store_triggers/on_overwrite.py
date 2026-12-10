@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
@@ -33,9 +33,9 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     OffloadKey,
     OffloadPolicy,
+    ReqContext,
     StoreTrigger,
 )
-from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -57,6 +57,10 @@ class GpuChunk:
     block_ids: tuple[int, ...]
     # The key of the data in each block of block_ids, or None for a null block.
     block_keys: tuple[OffloadKey | None, ...]
+    # The context of the request that computed or loaded the chunk, for the
+    # self-describing event payload of an ON_OVERWRITE store. Not compared:
+    # two chunks with the same key hold the same data, from any request.
+    req_context: ReqContext | None = field(default=None, compare=False)
 
 
 class OverwriteMap:
@@ -160,14 +164,6 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         events_tracker: OffloadingEventsTracker,
     ) -> None:
         """Refuse a config that an ON_OVERWRITE store cannot serve."""
-        if events_tracker.self_describing_enabled:
-            # A self-describing payload carries the tokens and the parent hash
-            # of the chunk, read from the request that stored it. The request
-            # of this store is usually finished by the time its block is
-            # reused, so the payload cannot be built.
-            raise ValueError(
-                "self_describing_kv_events is not supported with ON_OVERWRITE stores"
-            )
         if kv_cache_config.needs_kv_cache_zeroing or config.partial_hash_hits_enabled:
             # The model runner writes to a reused block in update_requests,
             # before handle_preemptions flushes the ON_OVERWRITE jobs. A store
@@ -262,7 +258,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             for chunk_idx in range(start, end):
                 loaded_chunks.append(
                     self._make_gpu_chunk(
-                        req,
+                        req_status,
                         config_idx,
                         chunk_idx,
                         offload_keys[chunk_idx],
@@ -357,10 +353,9 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
             candidates = select_store_candidates(
                 self._config, scheduler_output, req_status, start_chunk_idxs
             )
-            req = req_status.req
             chunks = [
                 self._make_gpu_chunk(
-                    req,
+                    req_status,
                     config_idx,
                     chunk_idx,
                     key,
@@ -380,13 +375,14 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
 
     def _make_gpu_chunk(
         self,
-        req: Request,
+        req_status: RequestOffloadState,
         config_idx: int,
         chunk_idx: int,
         key: OffloadKey,
         group_block_ids: Sequence[int],
     ) -> GpuChunk:
         """The chunk at a position, with 0 for each null GPU block."""
+        req = req_status.req
         start = chunk_idx * self._config.blocks_per_chunk
         block_idxs = range(start, start + self._config.blocks_per_chunk)
         group_config = self._config.kv_group_configs[config_idx]
@@ -399,6 +395,7 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
                 block_key(req, group_config, idx) if group_block_ids[idx] else None
                 for idx in block_idxs
             ),
+            req_context=req_status.req_context,
         )
 
     def _build_overwrite_store_jobs(self, sink: StoreJobSink) -> None:
@@ -424,6 +421,13 @@ class OnOverwriteStoreHandler(StoreTriggerHandler):
         accepted = [chunk for chunk in chunks if chunk.key in accepted_keys]
         if not accepted:
             return
+        for chunk in accepted:
+            self._events_tracker.record_lazy_store(
+                chunk.req_context,
+                self._config.kv_group_configs[chunk.config_idx],
+                chunk.chunk_idx,
+                chunk.key,
+            )
         sink.add_job(
             req_id=None,
             keys=[chunk.key for chunk in accepted],

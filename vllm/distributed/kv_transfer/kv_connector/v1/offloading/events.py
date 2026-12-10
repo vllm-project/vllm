@@ -254,6 +254,44 @@ class OffloadingEventsTracker:
             meta.active_residencies |= existing.active_residencies
         self._pending_event_metadata[offload_key] = meta
 
+    def record_lazy_store(
+        self,
+        req_context: ReqContext | None,
+        group_config: "GroupOffloadConfig",
+        chunk_idx: int,
+        offload_key: OffloadKey,
+    ) -> None:
+        """Snapshot the payload for a store offered after its request ended.
+
+        Reads the `_RequestEventContext` that `on_new_request` retained. The
+        snapshot holds live lists, so a request that another connector
+        truncated since falls back to the placeholder payload instead of
+        failing the store batch.
+        """
+        if not self.self_describing_enabled:
+            return
+        if not describes_group(group_config):
+            return
+        if req_context is None:
+            return
+        state = req_context.get_state(_RequestEventContext)
+        if state is None:
+            return
+        # Guard the bounds that _build_event_metadata asserts.
+        last_hash_idx = (chunk_idx + 1) * group_config.hashes_per_chunk
+        if len(state.block_hashes) < last_hash_idx:
+            return
+        if len(state.all_token_ids) < (chunk_idx + 1) * group_config.tokens_per_chunk:
+            return
+        # Same refusal that _metadata_for applies on the manager-side path;
+        # the lazy path has no fallback that could rebuild the payload.
+        if state.resumable or (state.kv_transfer_params or {}).get("_p_side_truncated"):
+            return
+        meta = self._build_event_metadata(state, group_config, chunk_idx)
+        if existing := self._pending_event_metadata.get(offload_key):
+            meta.active_residencies |= existing.active_residencies
+        self._pending_event_metadata[offload_key] = meta
+
     def record_lookup(
         self,
         req: Request,
