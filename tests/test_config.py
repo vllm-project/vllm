@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import json
 import logging
 import os
@@ -4360,22 +4361,42 @@ _ROPE = {"rope_type": "default", "rope_theta": 2_000_000.0}
 
 
 @pytest.mark.parametrize(
-    ("model", "hf_overrides", "warns"),
+    ("overrides", "warns"),
     [
-        # Composite config: the LM reads rope_parameters from text_config.
-        ("Qwen/Qwen2-VL-2B-Instruct", {"rope_parameters": _ROPE}, True),
-        (
-            "Qwen/Qwen2-VL-2B-Instruct",
-            {"text_config": {"rope_parameters": _ROPE}},
-            False,
-        ),
-        ("Qwen/Qwen3-0.6B", {"rope_parameters": _ROPE}, False),
+        # The LM of a composite config reads rope_parameters from text_config.
+        ({"rope_parameters": _ROPE}, True),
+        ({"text_config": {"rope_parameters": _ROPE}}, False),
+        # Other top-level keys may be read there (e.g. quantization config),
+        # so they never warn.
+        ({"hidden_act": "gelu"}, False),
     ],
 )
-def test_hf_override_only_on_text_config_warns(caplog_vllm, model, hf_overrides, warns):
+def test_top_level_rope_override_on_composite_config_warns(
+    caplog_vllm, overrides, warns
+):
+    from transformers import Qwen2VLConfig
+
+    hf_config = Qwen2VLConfig()
+    text_rope = hf_config.text_config.rope_parameters
     with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
-        ModelConfig(model, hf_overrides=hf_overrides)
+        ModelConfig._apply_dict_overrides(hf_config, copy.deepcopy(overrides))
     assert (_TOP_LEVEL_ROPE_WARNING in caplog_vllm.text) == warns
+    if "rope_parameters" in overrides:
+        # The override lands on the top level, not where the LM reads it.
+        assert hf_config.rope_parameters == _ROPE
+        assert hf_config.text_config.rope_parameters == text_rope
+    elif "text_config" in overrides:
+        assert hf_config.text_config.rope_parameters == _ROPE
+
+
+def test_top_level_rope_override_on_plain_config_does_not_warn(caplog_vllm):
+    from transformers import Qwen3Config
+
+    hf_config = Qwen3Config()
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        ModelConfig._apply_dict_overrides(hf_config, {"rope_parameters": _ROPE})
+    assert _TOP_LEVEL_ROPE_WARNING not in caplog_vllm.text
+    assert hf_config.rope_parameters == _ROPE
 
 
 def test_model_class_overrides_registers_target():
