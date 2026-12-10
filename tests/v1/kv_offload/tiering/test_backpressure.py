@@ -663,14 +663,14 @@ class TestBackpressure:
         statuses = [self.primary._policy.get(k) for k in keys]
         assert all(s is not None and s.ref_cnt == 0 for s in statuses)
 
-    def _fail_stores_with(self, fail_errno, num_stores):
+    def _fail_stores_with(self, fail_errno, num_stores, first_key=920):
         bp = _ema_detector(self.tier)
         bp._decay_half_life_s = 0.0
         bp._completions = _BP_WARMUP
         self.tier.fail_stores = True
         self.tier.fail_errno = fail_errno
         for i in range(num_stores):
-            self._store_and_complete(to_keys([920 + i]))
+            self._store_and_complete(to_keys([first_key + i]))
         return bp
 
     @pytest.mark.parametrize("fail_errno", [errno.ENOSPC, errno.EDQUOT, errno.EIO])
@@ -699,6 +699,20 @@ class TestBackpressure:
         assert bp.is_under_pressure() is False
         self._store_and_complete(to_keys([999]))
         assert bp.is_under_pressure() is True
+
+    @pytest.mark.parametrize("interrupt_errno", [None, errno.EIO])
+    def test_transient_run_restarts_after_another_outcome(self, setup, interrupt_errno):
+        """A successful store (None), or a failure that counts anyway, ends a
+        run of transient failures, so the next run is tolerated in full again."""
+        n = _TRANSIENT_STORE_FAILURES_IGNORED
+        self._fail_stores_with(errno.EMFILE, n)
+        if interrupt_errno is None:
+            self.tier.fail_stores = False
+            self._store_and_complete(to_keys([950]))
+        else:
+            self._fail_stores_with(interrupt_errno, 1, first_key=950)
+        bp = self._fail_stores_with(errno.EMFILE, n, first_key=960)
+        assert bp.is_under_pressure() is False
 
 
 class TestStoreFailures:
