@@ -72,22 +72,23 @@ direct_register_custom_op(
 class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
     """Dense software NVFP4 with fused half-precision WMMA."""
 
+    @staticmethod
+    def is_gfx1151_device() -> bool:
+        from vllm.platforms.rocm import on_gfx1151
+
+        # Keep early capability probes free of HIP context initialization.
+        if torch.cuda.is_initialized():
+            arch = torch.cuda.get_device_properties("cuda").gcnArchName
+            return arch.partition(":")[0] == "gfx1151"
+        return on_gfx1151()
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "FlyDSL NVFP4 requires ROCm"
-
-        from vllm.platforms.rocm import on_gfx1151
-
-        # Keep early capability probes free of HIP context initialization.
-        if torch.cuda.is_initialized():
-            arch = torch.cuda.get_device_properties("cuda").gcnArchName
-            supported = arch.partition(":")[0] == "gfx1151"
-        else:
-            supported = on_gfx1151()
-        if not supported:
+        if not cls.is_gfx1151_device():
             return False, "FlyDSL NVFP4 requires gfx1151"
         if not _has_flydsl():
             return False, "FlyDSL NVFP4 requires flydsl >= 0.4.1"
