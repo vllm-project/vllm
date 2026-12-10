@@ -168,7 +168,14 @@ recomputed window rebuilds the draft's cache too.
 
 ## Limitations
 
-- Pipeline parallelism is rejected.
+- Pipeline parallelism is supported in `standalone` mode when every stage
+  holds layers of every prefix-cacheable, transferable cache group. Other modes
+  and a stage missing a required group are rejected at startup. With an automatic
+  `key_namespace`, workers combine all stages' layout fingerprints into one
+  namespace; keys also include the pipeline rank. On multiple nodes the
+  scheduler queries its local UMBP server, so objects stored only on a remote
+  stage's server cannot produce a complete prefix hit; workers log a warning at
+  startup when the stages span nodes.
 - Stores are submitted once per step after the forward pass.
 
 With KV events enabled, the scheduler verifies residency on every rank before
@@ -200,3 +207,18 @@ the monokernel execution path:
 All other monokernel deployment requirements still apply.
 See the monokernel documentation for supported checkpoints,
 quantization, execution modes, and kernel selection.
+
+## Model notes
+
+### Qwen3.8-Flash-Next
+
+`Qwen/Qwen3.8-Flash-Next-FP8` is validated with `UMBPStoreConnector` on ROCm
+(4x MI350X, TP4) in embedded and standalone modes, with the default KV cache
+dtype. Octave KV cache dtypes and MTP speculative decoding are not validated.
+
+Like other hybrid models, its recurrent state is checkpointed on block
+boundaries when prefix caching is enabled, so a prefix is reused in whole
+blocks: 832 tokens in the validated configuration (see the
+`Setting attention block size` startup log). With default options, a prompt
+shorter than one block is not restored, and the tokens after a prompt's last
+full block are recomputed.

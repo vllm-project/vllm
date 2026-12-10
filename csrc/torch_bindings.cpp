@@ -429,8 +429,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "
       "int num_heads_k, int num_heads_v, int head_dim, float eps, "
-      "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, "
-      "bool is_neox, Tensor position_ids, "
+      "Tensor q_weight, Tensor k_weight, Tensor? cos_sin_cache, "
+      "bool is_neox, Tensor? position_ids, "
       "int forced_token_heads_per_warp=-1) -> ()");
 
   // q_head_padded is the padded Q head count of the returned tensor, or 0 to
@@ -542,8 +542,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, "
       "Tensor? slot_mapping, Tensor!? kv_cache, int block_size, "
       "str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, "
-      "Tensor!? q_fp8_out=None, Tensor? q_scale=None) "
-      "-> ()");
+      "Tensor!? q_fp8_out=None, Tensor? q_scale=None, "
+      "Tensor? q_weight=None, Tensor? k_weight=None) -> ()");
 
   // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE + KV-insert.
   ops.def(
@@ -587,7 +587,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
       "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
       "float scale, float norm_eps=1e-5, "
-      "str output_gate_activation='silu') -> ()");
+      "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
@@ -1124,7 +1124,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                             Tensor? kv_scales=None,"
       "                             str kv_cache_dtype='auto') -> ()");
 
-#ifndef USE_ROCM
   ops.def(
       "hisparse_resolve_residency(Tensor host_cache,"
       "                 Tensor! hot_cache,"
@@ -1134,20 +1133,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                 Tensor! device_global_indices,"
       "                 Tensor! lru_slots,"
       "                 Tensor? request_state_indices,"
-      "                 int region_stride,"
+      "                 int hot_buffer_stride,"
       "                 int max_union_rows,"
       "                 Tensor(a!)? stats=None,"
       "                 Tensor(b!)? attention_indices=None,"
       "                 int attention_block_stride=0,"
       "                 Tensor? request_ids=None,"
-      "                 Tensor? source_block_table=None,"
-      "                 int source_block_size=0,"
+      "                 Tensor? host_block_table=None,"
+      "                 int host_block_size=0,"
       "                 Tensor(c!)? valid_counts=None,"
       "                 Tensor(d!)? swap_host_physical_rows=None,"
       "                 Tensor(e!)? swap_device_physical_rows=None,"
       "                 Tensor(f!)? swap_counts=None,"
-      "                 Tensor? resident_block_table=None,"
-      "                 int resident_block_size=0,"
+      "                 Tensor? device_block_table=None,"
+      "                 int device_block_size=0,"
       "                 Tensor? num_valid_rows=None) -> ()");
 
   ops.def(
@@ -1156,7 +1155,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                                   Tensor req_id_per_token,"
       "                                   Tensor written_slots,"
       "                                   int num_state_rows,"
-      "                                   int region_stride) -> ()");
+      "                                   int hot_buffer_stride) -> ()");
 
   ops.def(
       "hisparse_gather_plan(Tensor host_cache,"
@@ -1171,8 +1170,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                        Tensor miss_global_indices,"
       "                        Tensor miss_hot_indices,"
       "                        Tensor miss_counts) -> ()");
-
-#endif  // !USE_ROCM
 
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(
@@ -1281,14 +1278,12 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
   ops.impl("concat_and_cache_mla_grouped",
            TORCH_BOX(&concat_and_cache_mla_grouped));
 
-#ifndef USE_ROCM
   ops.impl("hisparse_resolve_residency",
            TORCH_BOX(&hisparse_resolve_residency));
   ops.impl("hisparse_invalidate_written_slots",
            TORCH_BOX(&hisparse_invalidate_written_slots));
   ops.impl("hisparse_gather_plan", TORCH_BOX(&hisparse_gather_plan));
   ops.impl("hisparse_gather_compact", TORCH_BOX(&hisparse_gather_compact));
-#endif  // !USE_ROCM
   ops.impl("concat_and_cache_mla_rope_fused",
            TORCH_BOX(&concat_and_cache_mla_rope_fused));
   ops.impl("convert_fp8", TORCH_BOX(&convert_fp8));

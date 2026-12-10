@@ -31,7 +31,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
     deserialize_mem_descriptor,
-    serialize_mem_descriptor,
+    serialize_region_layout,
 )
 
 _NIXL_PATH = "vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl"
@@ -52,7 +52,7 @@ def _make_nixl_mock(prep_side_effect=None) -> MagicMock:
     return nixl
 
 
-def _make_transport(nixl_mock=None):
+def _make_transport(nixl_mock=None, base_ptr=0, num_blocks=4, block_size=64):
     from vllm.distributed.ec_transfer.ec_connector.cpu.data.nixl import (
         NixlDataTransport,
     )
@@ -62,9 +62,25 @@ def _make_transport(nixl_mock=None):
         patch(f"{_NIXL_PATH}.NixlWrapper", return_value=mock),
         patch(f"{_NIXL_PATH}.nixl_agent_config", return_value=MagicMock()),
     ):
-        t = NixlDataTransport("agent", 0, 4, 64, 256)
+        t = NixlDataTransport(
+            "agent", base_ptr, num_blocks, block_size, num_blocks * block_size
+        )
     t._nixl = mock
     return t
+
+
+def _make_recording_nixl_mock() -> MagicMock:
+    """A NIXL mock whose prepped dlists are the descriptor lists behind them."""
+
+    def _rows(descs):
+        # descs may be the Nx3 array form or a tuple list; rows make both
+        # comparable with ==
+        return [tuple(r) for r in descs]
+
+    nixl = _make_nixl_mock()
+    nixl.get_xfer_descs.side_effect = lambda descs, mem_type: _rows(descs)
+    nixl.prep_xfer_dlist.side_effect = lambda agent, descs: (agent, descs)
+    return nixl
 
 
 # ── ABC ───────────────────────────────────────────────────────────────────────
@@ -130,13 +146,65 @@ def test_get_mem_descriptor_roundtrips_block_descs():
     assert isinstance(raw, bytes) and len(raw) > 0
 
 
+@pytest.mark.parametrize(
+    "base_ptr,num_blocks,block_size",
+    [(0x7F00_0000_0000, 5, 4096), (4096, 3, 64)],
+)
+def test_peer_preps_the_same_dlist_the_producer_registered(
+    base_ptr, num_blocks, block_size
+):
+    """A peer rebuilds the producer's per-block dlist from get_mem_descriptor alone.
+
+    Breaks if the producer's local dlist stops being what the layout describes
+    (blocks that are not contiguous or not equal in size, a different device id),
+    or if the layout's fields are encoded and decoded in different orders.
+    """
+    producer_nixl = _make_recording_nixl_mock()
+    consumer_nixl = _make_recording_nixl_mock()
+    producer = _make_transport(producer_nixl, base_ptr, num_blocks, block_size)
+    consumer = _make_transport(consumer_nixl)
+
+    agent = consumer.add_remote_peer(
+        producer.get_agent_metadata(), producer.get_mem_descriptor()
+    )
+
+    _, producer_dlist = producer._local_xfer_handle
+    _, consumer_dlist = consumer._peer_handles[agent]
+    assert consumer_dlist == producer_dlist
+    assert len(consumer_dlist) == num_blocks
+
+
+def test_nixl_mem_descriptor_size_does_not_grow_with_the_region():
+    """The descriptor travels with every grant, so it must not scale with blocks."""
+    small = _make_transport(num_blocks=1, block_size=4096)
+    large = _make_transport(num_blocks=100_000, block_size=4096)
+    assert len(large.get_mem_descriptor()) <= len(small.get_mem_descriptor()) + 4
+
+
+def test_nixl_transport_builds_dlists_from_the_array_form():
+    """Both dlists must come from the vectorized Nx3 form, not the per-block
+    tuple list, which stalls the scheduler thread at large EC regions."""
+    import numpy as np
+
+    nixl = _make_nixl_mock()
+    t = _make_transport(nixl, num_blocks=7, block_size=4096)
+    local_descs = nixl.get_xfer_descs.call_args[0][0]
+    assert isinstance(local_descs, np.ndarray)
+    assert local_descs.shape == (7, 3)
+
+    t.add_remote_peer(b"meta", serialize_region_layout((0x7F00, 5, 4096, 0)))
+    remote_descs = nixl.get_xfer_descs.call_args[0][0]
+    assert isinstance(remote_descs, np.ndarray)
+    assert remote_descs.shape == (5, 3)
+
+
 # ── add_remote_peer ───────────────────────────────────────────────────────────
 
 
 def test_add_remote_peer_returns_agent_name_and_stores_handle_internally():
     nixl = _make_nixl_mock(prep_side_effect=[77, 88])
     t = _make_transport(nixl)
-    mem_desc = serialize_mem_descriptor([(0, 64, 0)])
+    mem_desc = serialize_region_layout((0, 1, 64, 0))
     agent_name = t.add_remote_peer(b"meta", mem_desc)
     assert agent_name == "remote-agent-1"
     # Dlist handle stored internally; accessible via _peer_handles.
@@ -146,7 +214,7 @@ def test_add_remote_peer_returns_agent_name_and_stores_handle_internally():
 def test_add_remote_peer_registers_remote_agent():
     nixl = _make_nixl_mock(prep_side_effect=[77, 88])
     t = _make_transport(nixl)
-    mem_desc = serialize_mem_descriptor([(0, 64, 0)])
+    mem_desc = serialize_region_layout((0, 1, 64, 0))
     t.add_remote_peer(b"fresh-meta", mem_desc)
     nixl.add_remote_agent.assert_called_once_with(b"fresh-meta")
 
@@ -172,7 +240,7 @@ def test_remove_remote_peer_swallows_exceptions():
 def test_post_read_raises_on_index_count_mismatch():
     nixl = _make_nixl_mock(prep_side_effect=[77, 88])
     t = _make_transport(nixl)
-    mem_desc = serialize_mem_descriptor([(0, 64, 0)])
+    mem_desc = serialize_region_layout((0, 1, 64, 0))
     agent = t.add_remote_peer(b"meta", mem_desc)
     with pytest.raises(ValueError, match="mismatch"):
         t.post_read([0, 1], agent, [5], notif_msg=b"sid")
@@ -181,7 +249,7 @@ def test_post_read_raises_on_index_count_mismatch():
 def test_post_read_calls_make_prepped_xfer_and_transfer():
     nixl = _make_nixl_mock(prep_side_effect=[77, 88])
     t = _make_transport(nixl)
-    mem_desc = serialize_mem_descriptor([(0, 64, 0)])
+    mem_desc = serialize_region_layout((0, 1, 64, 0))
     agent = t.add_remote_peer(b"meta", mem_desc)
     nixl.make_prepped_xfer.return_value = 999
     handle = t.post_read([0, 1], agent, [5, 6], notif_msg=b"sid")
