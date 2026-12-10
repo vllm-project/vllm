@@ -278,8 +278,8 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s tests/v1/simple_kv_offload'
 
-- label: ":intel: (BMG) NixlConnector PD accuracy (4 GPUs)"
-  key: nixlconnector-pd-accuracy-4-gpus
+- label: ":intel: (BMG) NixlConnector PD accuracy ze_ipc (4 GPUs)"
+  key: nixlconnector-pd-accuracy-ze-ipc-4-gpus
   timeout_in_minutes: 60
   device: intel_gpu_k8s
   num_devices: 4
@@ -293,6 +293,9 @@ steps:
     - vllm/platforms/xpu.py
   commands:
     - UCX_PROTO_INFO=y bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=1 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - PREFILLER_TP_SIZE=1 DECODER_TP_SIZE=2 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
+    - PREFILLER_TP_SIZE=2 DECODER_TP_SIZE=2 bash tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh
 
 - label: ":intel: (BMG) Hybrid SSM NixlConnector PD prefix cache (2 GPUs)"
   key: xpu-hybrid-ssm-nixlconnector-pd-prefix-cache-2-gpus

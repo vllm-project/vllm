@@ -19,7 +19,7 @@
 #   MODEL_NAMES              - model to test (default: Qwen/Qwen3-0.6B)
 #   GPU_MEMORY_UTILIZATION   - GPU memory fraction (default: 0.6)
 #   MAX_MODEL_LEN            - maximum model context length
-#   KV_BUFFER_DEVICE         - NIXL KV buffer device (default: cuda; use xpu for XPU)
+#   KV_BUFFER_DEVICE         - NIXL KV buffer device (auto-detected: xpu on XPU, cuda otherwise)
 #   NUM_CONCURRENT           - lm-eval request concurrency (default: 100)
 #   ATTENTION_BACKEND        - optional attention backend for vllm serve
 #   VLLM_SERVE_EXTRA_ARGS    - comma-separated extra args for vllm serve
