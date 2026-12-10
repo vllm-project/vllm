@@ -104,6 +104,11 @@ def _octave_mid_o_capacity(vllm_config: VllmConfig, *, wmma: bool = False) -> in
 # two) of every stored token and of each sequence's leading positions; the
 # kernels keep the last 64 and the first 4 selected positions exact.
 _OCTAVE_WINDOW_ENTRIES = 16384
+# A prefill step dequantizes its requests' pages once (~9 ns a row on MI355X)
+# instead of unpacking every selected row per query in the sparse decode
+# (~0.4 us a query more than the BF16 kernel): worth it from about one
+# prefill token per 48 context tokens.
+_OCTAVE_PREFILL_ROWS_PER_TOKEN = 48
 _OCTAVE_SINK_ENTRIES = 2048
 
 
@@ -377,6 +382,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             return
         if positions is not None:
             self._octave_positions = positions[:n].to(torch.int32)
+        self._octave_kv = (key[:n], value[:n])  # exact rows for a prefill step
         signs = self._octave_sign_bits(key.device)
         if self._octave_rdna4 is not None:
             self._octave_rdna4.store(
@@ -408,6 +414,52 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             self._slocks,
         )
 
+    def _octave_prefill(
+        self,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        token_to_req: torch.Tensor,
+        logical_indices: torch.Tensor,
+        output: torch.Tensor,
+        im: QSAIndexerMetadata,
+        signs: torch.Tensor,
+    ) -> None:
+        """The prefill tokens of a step: their requests' pages dequantized once
+        to BF16 (this step's own rows exact) and attended with the BF16 kernel."""
+        from .ops.qsa import qsa_sparse_paged_attention
+        from .ops.qsa_octave import octave_prefill_cache
+
+        assert self.octave_fmt is not None
+        lo, hi = im.num_decode_tokens, im.num_actual_tokens
+        k, v, table = octave_prefill_cache(
+            kv_cache,
+            block_table,
+            im.num_decodes,
+            im.num_prefills,
+            im.max_seq_len,
+            self.octave_fmt,
+            signs,
+            query.dtype,
+        )
+        key, value = self._octave_kv
+        page = k.shape[1]
+        req = token_to_req[lo:hi].long()
+        assert self._octave_positions is not None
+        pos = self._octave_positions[lo:hi].long()
+        rows = table[req, pos // page].long() * page + pos % page
+        k.view(-1, *k.shape[2:])[rows] = key[lo:hi]
+        v.view(-1, *v.shape[2:])[rows] = value[lo:hi]
+        qsa_sparse_paged_attention(
+            query[lo:hi],
+            k,
+            v,
+            logical_indices[lo:hi],
+            table,
+            token_to_req[lo:hi],
+            output[lo:hi],
+        )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -417,6 +469,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         output: torch.Tensor,
         *,
         token_to_req: torch.Tensor,
+        indexer_metadata: QSAIndexerMetadata | None = None,
     ) -> torch.Tensor:
         """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -432,6 +485,30 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         if self.octave_fmt is not None:
             assert self._octave_positions is not None
             signs = self._octave_sign_bits(query.device)
+            im = indexer_metadata
+            if (
+                im is not None
+                and self._octave_rdna4 is None
+                and im.num_prefills > 0
+                and im.num_prefill_tokens * _OCTAVE_PREFILL_ROWS_PER_TOKEN
+                >= im.num_prefills * im.max_seq_len
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                num_tokens = im.num_decode_tokens
+                self._octave_prefill(
+                    query,
+                    kv_cache,
+                    attn_metadata.block_table,
+                    token_to_req,
+                    logical_indices,
+                    output,
+                    im,
+                    signs,
+                )
+                if num_tokens == 0:
+                    return output
+                token_to_req = token_to_req[:num_tokens]
+                logical_indices = logical_indices[:num_tokens]
             mid_o, splits, fp32_output = self._octave_buffers(num_tokens, query.device)
             if self._octave_rdna4 is not None:
                 assert fp32_output is not None
@@ -753,6 +830,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             main_metadata,
             output,
             token_to_req=indexer_metadata.token_to_req,
+            indexer_metadata=indexer_metadata,
         )
 
     def attend_gated(
