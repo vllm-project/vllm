@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use rand::distr::{Alphanumeric, SampleString as _};
-use serde_json::{Value, json};
 use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, opt, seq};
@@ -15,9 +14,7 @@ use xgrammar_structural_tag::format::{
     Format, TagFormat, TokenBoundary, TokenFormat, TokenTriggeredTagsFormat, TokenValue,
     TriggeredTagsFormat,
 };
-use xgrammar_structural_tag::tool::{
-    BuilderToolChoice, FunctionDefinition, FunctionToolParam, function_parameters,
-};
+use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam, function_parameters};
 
 use super::{
     JsonToolCallConfig, JsonToolCallEvent, JsonToolCallWhitespace, JsonToolInput,
@@ -294,18 +291,9 @@ fn pre_v11_call_format(tool: &FunctionToolParam) -> Format {
     let encoded_name = serde_json::to_string(&tool.function.name).expect("valid JSON string");
     Format::tag(
         format!(r#"{{"name": {encoded_name}, "arguments": "#),
-        Format::json_schema(tool_arguments_schema(&tool.function)),
+        Format::json_schema(function_parameters(&tool.function)),
         "}",
     )
-}
-
-/// Return the JSON schema constraining a pre-v11 Mistral tool's arguments.
-fn tool_arguments_schema(function: &FunctionDefinition) -> Value {
-    if function.strict == Some(false) {
-        json!({ "type": "object" })
-    } else {
-        function_parameters(function)
-    }
 }
 
 /// Parse a text-mode event up to or across a `[TOOL_CALLS]` marker.
