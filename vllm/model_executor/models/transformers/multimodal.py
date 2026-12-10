@@ -16,6 +16,7 @@
 # limitations under the License.
 """Transformers modeling backend mixin for multi-modal models."""
 
+import copy
 import inspect
 import math
 from collections import defaultdict
@@ -42,6 +43,7 @@ from vllm.model_executor.models.interfaces import (
     _require_is_multimodal,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.vision import get_vit_attn_backend
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, MultiModalDataParser
@@ -1463,17 +1465,43 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                     is_encoder=True,
                 )
 
+    def _create_model(self) -> "PreTrainedModel":
+        """Encoders batching images by `cu_seqlens` are switched to attend to them all
+        in one call, as by default they sync to split them and call once per image."""
+        model = super()._create_model()
+        # Transformers can't build a model from a config with this implementation, so
+        # set it afterwards, on a copy as `self.config` may be used to build others
+        for module in model.modules():
+            if not self._is_packed_attention(module):
+                continue
+            config = module.config
+            if config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL:
+                continue
+            # FlashInfer needs a `cu_seqlens` layout only native models precompute
+            backend = get_vit_attn_backend(module.head_dim, torch.get_default_dtype())
+            if backend == AttentionBackendEnum.FLASHINFER:
+                continue
+            packed_config = copy.deepcopy(config)
+            packed_config._attn_implementation = VLLM_MM_ENCODER_ATTN_IMPL
+            # The whole encoder shares it, to compute `max_seqlen` once for all layers
+            for other in model.modules():
+                if getattr(other, "config", None) is config:
+                    other.config = packed_config
+        return model
+
+    @staticmethod
+    def _is_packed_attention(module: Any) -> bool:
+        """Is `module` an encoder attention which requires `cu_seqlens`?"""
+        has_heads = hasattr(module, "num_heads") and hasattr(module, "head_dim")
+        return has_heads and requires_cu_seqlens(module)
+
     def _create_attention_instances(self, prefix: str = ""):
         super()._create_attention_instances(prefix)
-        # Encoders batching images by `cu_seqlens` split them with `.tolist()` unless
-        # they dispatch to a flash attention implementation, which is faster in eager
-        # mode and which compile can trace
         modules: Iterable[tuple[str, Any]] = self.model.named_modules(prefix="model")
         for name, module in modules:
             if (
-                hasattr(module, "num_heads")
-                and hasattr(module, "head_dim")
-                and requires_cu_seqlens(module)
+                self._is_packed_attention(module)
+                and module.config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL
             ):
                 kv_groups = getattr(module, "num_key_value_groups", 1)
                 attn = MMEncoderAttention(
@@ -1482,10 +1510,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                     num_kv_heads=module.num_heads // kv_groups,
                     prefix=f"{name}.{VLLM_ATTN_ATTR}",
                 )
-                # FlashInfer needs a `cu_seqlens` layout only native models precompute
-                if attn.attn_backend == AttentionBackendEnum.FLASHINFER:
-                    continue
-                module.config._attn_implementation = VLLM_MM_ENCODER_ATTN_IMPL
                 setattr(module, VLLM_ATTN_ATTR, attn)
 
     def get_language_model(self) -> torch.nn.Module:

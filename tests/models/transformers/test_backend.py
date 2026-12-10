@@ -1867,3 +1867,7 @@ def test_mm_encoder_attention_gqa(tmp_path, tp_init):
             num_image_tokens=grid_thw.prod(-1) // vision_config.spatial_merge_size**2,
         )
     torch.testing.assert_close(actual, [e.to(device) for e in expected])
+
+    # Other models can still be built from the config (e.g. for classification)
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
+        AutoModelForMultimodalLM.from_config(model.config)
