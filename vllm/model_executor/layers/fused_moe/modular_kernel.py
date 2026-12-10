@@ -711,6 +711,18 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("hash routing")
         elif moe_config.require_decomposed_backend and cls.is_monolithic():
             return False, _make_reason("routes adjusted after routing")
+        elif (
+            moe_config.require_partial_expert_execution
+            and cls.is_monolithic()
+            and not cls.supports_partial_expert_execution(moe_config)
+        ):
+            return False, _make_reason("partial expert execution")
+        elif (
+            moe_config.require_routing_replay_capture
+            and cls.is_monolithic()
+            and not cls.supports_routing_replay_capture()
+        ):
+            return False, _make_reason("routing replay capture")
         elif not cls._supports_routing_method(
             moe_config.routing_method, weight_key, executed_key
         ):
@@ -737,6 +749,26 @@ class FusedMoEExperts(ABC):
         ):
             return False, reason
         return True, None
+
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        """Whether monolithic routing can execute only a local expert range.
+
+        Route over `global_num_experts`, but access weights/scales only for
+        the configured local range. Selected experts outside that range add
+        zero without changing the original routing weights. An entirely
+        nonlocal selection must produce zero output, without dummy weights.
+        """
+        return False
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        """Whether the kernel can capture its selected logical expert IDs.
+
+        Monolithic kernels exposing `routing_replay_out` should override.
+        Captured IDs must include selections outside the local expert range.
+        """
+        return False
 
     @staticmethod
     @abstractmethod
@@ -1166,14 +1198,6 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
     @staticmethod
     def is_monolithic() -> bool:
         return True
-
-    def supports_routing_replay_capture(self) -> bool:
-        """Whether this expert supports routing replay capture.
-
-        Subclasses backed by a kernel that exposes routed expert IDs
-        (e.g. FlashInfer's `routing_replay_out`) should override.
-        """
-        return False
 
     def supports_precomputed_routing(self) -> bool:
         """Whether `apply_precomputed_routing` is implemented."""

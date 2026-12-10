@@ -878,7 +878,10 @@ class TieringOffloadingManager(OffloadingManager):
                 if completed_job.transfer_bytes is not None
                 else len(tj.keys) * tier.block_size_bytes
             )
-            detector.update(tj.submit_time, num_bytes)
+            finished_at = completed_job.finished_at
+            if finished_at is None:
+                finished_at = time.monotonic()
+            detector.update(finished_at - tj.submit_time, num_bytes)
         else:
             detector.on_store_failed()
         if detector.is_under_pressure() != was_under_pressure:
@@ -1316,6 +1319,7 @@ class TieringOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare chunks to be stored from GPU to primary tier.
 
@@ -1330,6 +1334,7 @@ class TieringOffloadingManager(OffloadingManager):
             keys: Chunks to prepare for storing.
             req_context: Per-request context.
             trigger: Why the connector asks for the store.
+            drain: Whether the store continues a finished request's tail.
 
         Returns:
             PrepareStoreOutput describing where to store chunks and what was
@@ -1358,7 +1363,7 @@ class TieringOffloadingManager(OffloadingManager):
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
         primary_result = self.primary_tier.prepare_store(
-            keys, req_context, trigger=trigger
+            keys, req_context, trigger=trigger, drain=drain
         )
 
         if primary_result is None:
