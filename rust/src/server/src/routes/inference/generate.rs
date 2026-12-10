@@ -18,8 +18,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
-use tracing::{error, info};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, error, info};
 use vllm_chat::multimodal::MultimodalInput;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_llm::FinishReason;
@@ -53,7 +52,10 @@ use crate::routes::openai::utils::validate_n_limit;
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
 use crate::utils::npy_base64;
-use crate::utils::{openai_sse_stream, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    InstrumentStreamExt as _, openai_sse_stream, resolve_request_context, sse_response,
+    unix_timestamp,
+};
 
 /// Validate one token-in/token-out request and proxy it into the shared
 /// `vllm-text` stack.
@@ -97,6 +99,10 @@ pub async fn generate(
         .flatten();
 
     let prepared = prepare_generate_request(body, &lora_resolution, request_context, mm_features)?;
+    validate::reject_stop_strings_with_aux_objects(
+        &prepared.text_request.decode_options,
+        state.llm().info(),
+    )?;
     let request_span = tracing::info_span!(
         "generate",
         request_id = %prepared.request_id,
@@ -154,7 +160,7 @@ pub async fn generate(
             prompt_sent |= chunk.prompt_token_ids.is_some();
             chunk
         });
-        let sse_stream = openai_sse_stream(chunk_stream).instrument(request_span);
+        let sse_stream = openai_sse_stream(chunk_stream).instrument_stream(request_span);
 
         return Ok(sse_response(
             sse_stream,
@@ -329,9 +335,9 @@ async fn generate_chunk_stream(
             None
         };
 
-        // Like Python, the spans and the routed-expert rows cover the whole
-        // request on the final chunk only.
-        let (finish_reason, weight_versions, routed_experts) = match finished {
+        // Like Python, the spans, the routed-expert rows and the object
+        // listing cover the whole request on the final chunk only.
+        let (finish_reason, weight_versions, routed_experts, aux_objects) = match finished {
             Some(finished) => {
                 let Finished {
                     usage: final_usage,
@@ -339,13 +345,19 @@ async fn generate_chunk_stream(
                     spec_decode_metrics: metrics,
                     weight_versions,
                     routed_experts,
+                    aux_objects,
                     ..
                 } = *finished;
                 usage = Some(final_usage);
                 spec_decode_metrics = metrics.map(SpeculativeDecodingMetrics::from);
-                (Some(finish_reason), weight_versions, routed_experts)
+                (
+                    Some(finish_reason),
+                    weight_versions,
+                    routed_experts,
+                    aux_objects,
+                )
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         let stop_reason =
             finish_reason.as_ref().and_then(|reason| reason.as_stop_reason().cloned());
@@ -366,6 +378,7 @@ async fn generate_chunk_stream(
                 routed_experts: routed_experts.as_deref().map(npy_base64).transpose()?,
                 sampling_mask: sampling_mask.map(|mask| mask.rows),
                 weight_versions,
+                aux_objects,
             }],
             usage: include_continuous_usage.then(|| continuous_usage.to_usage()),
             mm_placeholders,
@@ -499,6 +512,7 @@ fn collect_generate(
             routed_experts: collected.routed_experts.as_ref().map(npy_base64).transpose()?,
             sampling_mask: collected.sampling_mask.map(|mask| mask.rows),
             weight_versions: collected.weight_versions,
+            aux_objects: collected.aux_objects,
         }],
         prompt_logprobs,
         prompt_token_id_logprobs: collected
@@ -901,6 +915,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions,
             routed_experts: Default::default(),
+            aux_objects: None,
             timestamps: Default::default(),
         }
     }
@@ -945,6 +960,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
         }
     }
 
