@@ -1100,9 +1100,9 @@ def test_qwen4_exp_sm80_selected_shapes(
         pytest.skip("SM80+ CUDA is required")
     if not qwen4_exp_gemm.shape_dynamic_skinny_gemm.is_available():
         pytest.skip("CuTe DSL is not available")
-    torch.manual_seed(42 + num_tokens)
-    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda")
-    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(42 + num_tokens)
+    x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device="cuda", generator=gen)
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda", generator=gen)
 
     selected = qwen4_exp_gemm.QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY[(8, 0)][(n, k)][
         num_tokens
