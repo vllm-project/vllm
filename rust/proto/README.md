@@ -111,8 +111,8 @@ Where the engine times iterations on the GPU, the default on CUDA, it reports
 an iteration once its timing has completed, with later stats. The last
 iterations before the engine goes idle therefore arrive after it resumes.
 
-A subscriber that falls more than 1024 messages behind loses some, which
-nothing in the messages would show, so its stream ends with `DATA_LOSS`;
-subscribing again starts from the current idle state. Under
+A subscriber that falls more than 1024 messages behind loses the messages it
+has not read: its stream skips them and starts again from the current idle
+state, as a new one does. Under
 `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`, a failed engine leaves its streams open and
 silent; the `liveness` health service reports the failure.

@@ -4371,7 +4371,7 @@ async fn iteration_details_require_a_connected_engine_that_reports_them() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn iteration_details_stream_ends_for_a_subscriber_that_falls_behind() {
+async fn iteration_details_stream_skips_ahead_for_a_subscriber_that_falls_behind() {
     let (service, engine_stats, _shutdown, _engine_task) = iteration_details_service(true).await;
     let mut slow = subscribe_iteration_details(&service, 0).await.unwrap();
     let mut prompt = subscribe_iteration_details(&service, 0).await.unwrap();
@@ -4395,12 +4395,20 @@ async fn iteration_details_stream_ends_for_a_subscriber_that_falls_behind() {
         next_scheduler_stats(&mut prompt).await.unwrap();
     }
 
-    let status = next_scheduler_stats(&mut slow).await.unwrap_err();
-    assert_eq!(status.code(), Code::DataLoss);
-    assert!(slow.next().await.is_none());
-    let mut resubscribed = subscribe_iteration_details(&service, 0).await.unwrap();
+    // `slow` skips all it has not read, not only the report it lost.
     assert_eq!(
-        next_scheduler_stats(&mut resubscribed).await.unwrap(),
+        next_scheduler_stats(&mut slow).await.unwrap(),
         idle_state(true)
     );
+    let resume_report = SchedulerStats {
+        engine_idle: Some(false),
+        ..Default::default()
+    };
+    engine_stats.send(resume_report).unwrap();
+    for stream in [&mut slow, &mut prompt] {
+        assert_eq!(
+            next_scheduler_stats(stream).await.unwrap(),
+            idle_state(false)
+        );
+    }
 }

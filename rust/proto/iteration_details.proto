@@ -18,10 +18,12 @@ service IterationDetails {
   // the last iterations before it stops stepping follow only after it
   // resumes.
   //
+  // A subscriber that falls too far behind loses the messages it has not
+  // read: the stream skips them and starts again, with a message that
+  // carries only the current `engine_idle`.
+  //
   // INVALID_ARGUMENT: the rank is not connected to this server.
   // FAILED_PRECONDITION: the engine does not report iteration details.
-  // DATA_LOSS: the subscriber fell too far behind and lost messages;
-  //   subscribing again starts from the current `engine_idle`.
   // UNAVAILABLE: the server is shutting down.
   rpc SubscribeIterationDetails (SubscribeIterationDetailsRequest) returns (stream SchedulerStats) {}
 }
@@ -37,12 +39,12 @@ message SchedulerStats {
   // often none.
   repeated SchedulerIterationDetails iteration_records = 1;
   // The waiting requests when these stats were made, which is later than the
-  // iterations in `iteration_records` ran. Set on every message but the
-  // first.
+  // iterations in `iteration_records` ran. Set on every message but those
+  // that carry only `engine_idle`.
   QueuedWorkload queued_workload = 2;
-  // Set on the first message, and on the stats the engine sends when it
-  // stops stepping (true) and when it resumes (false). A paused engine is
-  // idle even with requests queued.
+  // Set on the first message and after a skip, and on the stats the engine
+  // sends when it stops stepping (true) and when it resumes (false). A
+  // paused engine is idle even with requests queued.
   optional bool engine_idle = 3;
 }
 
