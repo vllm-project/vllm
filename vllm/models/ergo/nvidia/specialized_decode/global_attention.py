@@ -360,14 +360,25 @@ class ErgoGlobalAttnKernel:
         # has arrived. slot and recv reuse the FP8 ring and BF16 K: the TMA,
         # dequant and MMA warps (their writers and readers) arrive only when
         # done.
-        tma_args = (ring, kv_tmap.get_ptr(), block_table, num_tiles, first_tile)
+        # K and V each: FP8 ring full / empty, then BF16 stage full / empty.
+        k_mbars = (fp8_k_full_mbar, fp8_k_empty_mbar, k_full_mbar, k_empty_mbar)
+        v_mbars = (fp8_v_full_mbar, fp8_v_empty_mbar, v_full_mbar, v_empty_mbar)
+        tma_args = (
+            ring,
+            kv_tmap.get_ptr(),
+            block_table,
+            num_tiles,
+            first_tile,
+            new_from,
+        )
+        dequant_args = (ring, lane, num_tiles, first_tile, seq_len)
         if warp == Int32(TMA_K_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            self._tma_loop(*tma_args, new_from, fp8_k_full_mbar, fp8_k_empty_mbar, 0)
+            self._tma_loop(*tma_args, k_mbars, 0)
             cute.arch.cluster_arrive()
         elif warp == Int32(TMA_V_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            self._tma_loop(*tma_args, new_from, fp8_v_full_mbar, fp8_v_empty_mbar, 1)
+            self._tma_loop(*tma_args, v_mbars, 1)
             cute.arch.cluster_arrive()
         elif warp == Int32(MMA_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
@@ -401,38 +412,14 @@ class ErgoGlobalAttnKernel:
             cute.arch.cluster_arrive_relaxed()
         elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
-            self._dequant_loop(
-                ring,
-                v_smem,
-                warp - Int32(SOFTMAX_WARPS + DEQUANT_WARPS),
-                lane,
-                num_tiles,
-                first_tile,
-                seq_len,
-                fp8_v_full_mbar,
-                fp8_v_empty_mbar,
-                v_full_mbar,
-                v_empty_mbar,
-                1,
-            )
+            dw = warp - Int32(SOFTMAX_WARPS + DEQUANT_WARPS)
+            self._dequant_loop(*dequant_args, v_smem, dw, v_mbars, 1)
             cute.arch.fence_view_async_shared()
             cute.arch.cluster_arrive()
         elif warp >= Int32(SOFTMAX_WARPS):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
-            self._dequant_loop(
-                ring,
-                k_smem,
-                warp - Int32(SOFTMAX_WARPS),
-                lane,
-                num_tiles,
-                first_tile,
-                seq_len,
-                fp8_k_full_mbar,
-                fp8_k_empty_mbar,
-                k_full_mbar,
-                k_empty_mbar,
-                0,
-            )
+            dw = warp - Int32(SOFTMAX_WARPS)
+            self._dequant_loop(*dequant_args, k_smem, dw, k_mbars, 0)
             cute.arch.fence_view_async_shared()
             cute.arch.cluster_arrive()
         elif warp >= Int32(self.softmax_warps):  # idle: q_rows fill fewer warps
@@ -554,17 +541,9 @@ class ErgoGlobalAttnKernel:
 
     @cute.jit
     def _tma_loop(
-        self,
-        ring,
-        tmap_ptr,
-        block_table,
-        num_tiles,
-        first_tile,
-        new_from,
-        full_mbar,
-        empty_mbar,
-        kv: cutlass.Constexpr[int],
+        self, ring, tmap_ptr, block_table, num_tiles, first_tile, new_from, mbars, kv
     ) -> None:
+        full_mbar, empty_mbar = mbars[0], mbars[1]  # the FP8 ring's
         kv_tmap = tmap_ptr.toint()
         waited = Int32(0)
         for i in range(num_tiles):
@@ -591,24 +570,13 @@ class ErgoGlobalAttnKernel:
 
     @cute.jit
     def _dequant_loop(
-        self,
-        ring,
-        dst_smem,
-        dw,
-        lane,
-        num_tiles,
-        first_tile,
-        seq_len,
-        fp8_full_mbar,
-        fp8_empty_mbar,
-        full_mbar,
-        empty_mbar,
-        kv: cutlass.Constexpr[int],
+        self, ring, lane, num_tiles, first_tile, seq_len, dst_smem, dw, mbars, kv
     ) -> None:
         """Warp dw converts keys 32 dw + 4 j + lane // 8 (j < 8). The 8 lanes of
         a key take one 16 B FP8 chunk each (16 dims) and write it to the two
         BF16 chunks of its 64-dim half; with the SW128 XOR (chunk ^ key % 8)
         every 8-lane phase hits 8 distinct bank groups on load and store."""
+        fp8_full_mbar, fp8_empty_mbar, full_mbar, empty_mbar = mbars
         stages = K_STAGES if const_expr(kv == 0) else V_STAGES
 
         # Both as 16 B chunks of SW128 rows: the ring's K or V half
