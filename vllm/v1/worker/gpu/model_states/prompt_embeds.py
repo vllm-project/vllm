@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.utils.platform_utils import is_uva_available
+from vllm.utils.platform_utils import is_pin_memory_available, is_uva_available
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
@@ -41,7 +41,8 @@ class PromptEmbedsState:
         self.dtype = dtype
         self.device = device
 
-        self.use_uva = is_uva_available()
+        # UVA is also reported as available on CPU, which cannot pin memory.
+        self.use_uva = is_pin_memory_available() and is_uva_available()
         # req_id -> (embeds, is_token_ids mask or None). Holds the references
         # that keep the pointer table below valid.
         self.tensors: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
