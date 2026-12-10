@@ -141,6 +141,7 @@ class EngineCoreOutput(
     watermarking: bool | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
     remaining_prefill_tokens: object | None = None
+    streaming_update_dropped: bool = False
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -303,6 +304,7 @@ outputs = EngineCoreOutputs(
             watermarking=True,
             aux_objects=[("job/@none/ab", 0, 16)],
             remaining_prefill_tokens=4,
+            streaming_update_dropped=True,
             routed_experts=[
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
