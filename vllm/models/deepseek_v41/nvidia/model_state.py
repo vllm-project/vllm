@@ -166,6 +166,49 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
         return {}
 
 
+def _num_prompt_tokens(new_req_data: NewRequestData) -> int:
+    if new_req_data.prompt_token_ids is not None:
+        return len(new_req_data.prompt_token_ids)
+    if new_req_data.prompt_embeds is not None:
+        return new_req_data.prompt_embeds.shape[0]
+    return len(new_req_data.prefill_token_ids)
+
+
+def _keep_cached_swa_tails(
+    kv_floor: np.ndarray,
+    chunk_starts: np.ndarray,
+    chunk_ends: np.ndarray,
+    prompt_lens: np.ndarray,
+    prefill_lens: np.ndarray,
+    window: int,
+    alignment: int | None,
+) -> np.ndarray:
+    """Lower each prefill chunk's replay-layer floor to the rows of the
+    sliding-window tails prefix caching may store, so none holds unwritten KV.
+
+    Under `prefix_cache_retention_interval=0` the cache stores the tail ending
+    at the prompt's replay boundary (`num_prompt - 1`, aligned down) and the
+    decode-resume tail, which ends at or past the prefill's end (aligned down).
+    A tail is `cdiv(window - 1, block_size)` blocks, at most `window` rounded up
+    to the hit alignment. The kept rows are a suffix of the chunk, so a chunk
+    holding any row of a tail keeps every row from that tail's start (or its own
+    start) on."""
+    if not alignment:
+        # No alignment: every block may serve a hit; keep the whole chunk.
+        return np.minimum(kv_floor, chunk_starts)
+    tail_tokens = -(-(window - 1) // alignment) * alignment
+    for boundary in (prompt_lens - 1, prefill_lens):
+        tail_end = boundary // alignment * alignment
+        tail_start = tail_end - tail_tokens
+        in_chunk = (tail_end > chunk_starts) & (tail_start < chunk_ends)
+        kv_floor = np.where(
+            in_chunk,
+            np.minimum(kv_floor, np.maximum(chunk_starts, tail_start)),
+            kv_floor,
+        )
+    return kv_floor
+
+
 def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None:
     """How many of a prompt's last tokens replay; None turns this off. A chunk ending
     before them replays one row (DeepInfer's clip_prefix), and rows they hold read
@@ -270,6 +313,15 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             # Requests whose every prompt row is read (prompt logprobs) never trim.
             self._keeps_rows_np = np.zeros(self.max_num_reqs, dtype=np.bool_)
+            # With the sliding-window KV prefix-cached (no bounded replay), the
+            # rows of every tail the cache may store are kept; see
+            # `_keep_cached_swa_tails`.
+            cache_config = vllm_config.cache_config
+            self._caches_swa_tails = (
+                cache_config.enable_prefix_caching is True
+                and cache_config.swa_bounded_replay is False
+            )
+            self._prompt_len_np = np.zeros(self.max_num_reqs, dtype=np.int32)
             self._dropped_before = UvaBufferPool(max_local_reqs + 1, torch.int32)
             self._kv_floor = UvaBufferPool(max_local_reqs, torch.int32)
             # The replay batch's inputs: its rows of the batch, query offsets,
@@ -329,6 +381,8 @@ class DeepseekV41ModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start
         if self.decoder_replay_layers is not None:
+            if self._caches_swa_tails:
+                self._prompt_len_np[req_index] = _num_prompt_tokens(new_req_data)
             params = new_req_data.sampling_params
             self._keeps_rows_np[req_index] = (
                 params is not None
@@ -592,6 +646,20 @@ class DeepseekV41ModelState(DefaultModelState):
                 kv_floor = np.where(
                     prefilling & ~keeps_rows,
                     np.minimum(np.maximum(kv_floor, tail_start), seq_lens - 1),
+                    kv_floor,
+                )
+            if self._caches_swa_tails:
+                kv_floor = np.where(
+                    prefilling & ~keeps_rows,
+                    _keep_cached_swa_tails(
+                        kv_floor,
+                        input_batch.num_computed_prefill_tokens_np[:num_reqs],
+                        seq_lens,
+                        self._prompt_len_np[idx_mapping_np],
+                        input_batch.prefill_len_np[:num_reqs],
+                        layers.window,
+                        self.vllm_config.cache_config.cache_hit_alignment_tokens,
+                    ),
                     kv_floor,
                 )
             kept_lens = np.where(

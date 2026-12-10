@@ -20,7 +20,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
 )
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
-from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
+from vllm.models.deepseek_v41.nvidia.model_state import (
+    DeepseekV41ModelState,
+    _keep_cached_swa_tails,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -636,3 +639,63 @@ def test_skipped_tails_stay_out_of_graphs(override, min_remaining):
     parts = ("model", "compilation", "scheduler", "speculative")
     cfg = SimpleNamespace(**{f"{part}_config": config for part in parts})
     assert model_state._skip_tail_min_remaining(cfg, WINDOW) == min_remaining
+
+
+@pytest.mark.parametrize(
+    ("chunk", "prompt_len", "prefill_len", "floor", "expected"),
+    [
+        # One-chunk prompt: the replay-boundary tail [3840, 3968) sits below
+        # the last window.
+        ((0, 4096), 4096, 4096, 3968, 3840),
+        # A short chunk keeps every row already.
+        ((4352, 4384), 4384, 4384, 0, 0),
+        # A chunk before both tails keeps its floor; the last one keeps them.
+        ((0, 4000), 5000, 5000, 3999, 3999),
+        ((4000, 5000), 5000, 5000, 4872, 4864),
+        # A tail across two chunks: the second keeps all of its rows.
+        ((0, 5000), 5200, 5200, 4872, 4872),
+        ((5000, 5200), 5200, 5200, 5072, 5000),
+        # A resumed re-prefill keeps the prompt's replay-boundary tail too.
+        ((0, 4300), 4096, 4300, 4172, 3840),
+    ],
+)
+def test_keep_cached_swa_tails(chunk, prompt_len, prefill_len, floor, expected):
+    kv_floor = _keep_cached_swa_tails(
+        np.array([floor]),
+        np.array([chunk[0]]),
+        np.array([chunk[1]]),
+        np.array([prompt_len]),
+        np.array([prefill_len]),
+        WINDOW,
+        128,
+    )
+    assert kv_floor.tolist() == [expected]
+
+
+def test_keep_cached_swa_tails_without_alignment_keeps_the_chunk():
+    kv_floor = _keep_cached_swa_tails(
+        np.array([3968]),
+        np.array([100]),
+        np.array([4096]),
+        np.array([4096]),
+        np.array([4096]),
+        WINDOW,
+        None,
+    )
+    assert kv_floor.tolist() == [100]
+
+
+def test_prefix_cached_swa_keeps_replay_boundary_tail(state):
+    """With the sliding-window KV prefix-cached, a prefill keeps the rows of the
+    tail ending at its replay boundary (299 aligned down to 256)."""
+    state._caches_swa_tails = True
+    state.vllm_config.cache_config.cache_hit_alignment_tokens = WINDOW
+    state._prompt_len_np[0] = 300
+    batch = replace(
+        _input_batch([300], [300], [True]),
+        prefill_len_np=np.array([300], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([0], dtype=np.int32),
+    )
+    replay, build = _prepare(state, batch, CUDAGraphMode.NONE)
+    assert replay.rows.tolist() == list(range(WINDOW, 300))
+    assert build.replay_start.tolist() == [WINDOW]

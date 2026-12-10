@@ -144,6 +144,28 @@ if typing.TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _decoder_replay_with_swa_prefix_caching(vllm_config: VllmConfig) -> bool:
+    """Whether decoder-side replay may run although the sliding-window KV takes
+    part in prefix caching (no bounded replay).
+
+    The replay layers write no window KV below a prefill's kept rows. Under
+    `prefix_cache_retention_interval=0` the only cached sliding-window tails end
+    at the prompt's replay boundary or past the prefill, and the model state
+    keeps their rows (`_keep_cached_swa_tails`); denser retention would cache
+    tails inside trimmed rows."""
+    cache_config = vllm_config.cache_config
+    if (
+        cache_config.enable_prefix_caching
+        and cache_config.prefix_cache_retention_interval != 0
+    ):
+        logger.warning_once(
+            "Decoder SWA bounded replay is off: with sliding-window prefix "
+            "caching it requires prefix_cache_retention_interval=0."
+        )
+        return False
+    return True
+
+
 class DeepseekV4MoE(DeepseekV4MoEBase):
     def __init__(
         self,
@@ -1079,7 +1101,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if (
             cut < self.end_layer - 1
             and self._decoder_replay_supported(vllm_config, cut)
-            and self.layers[cut].attn.swa_cache_layer.bounded_replay
+            and (
+                self.layers[cut].attn.swa_cache_layer.bounded_replay
+                or _decoder_replay_with_swa_prefix_caching(vllm_config)
+            )
             and vllm_config.lora_config is None
         ):
             assert self.layers[cut].attn.compress_ratio <= 1
