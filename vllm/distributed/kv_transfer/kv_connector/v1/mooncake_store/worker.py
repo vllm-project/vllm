@@ -2640,7 +2640,10 @@ class MooncakeStoreWorker:
             The store's return code, or 0 while disconnected.
 
         """
-        return self.store.register_buffer(addr, length) if self._connected else 0
+        if not self._connected:
+            return 0
+        assert self.store is not None
+        return self.store.register_buffer(addr, length)
 
     def unregister_kv_caches(self) -> None:
         """Unregister device KV buffers after the engine has drained transfers."""
@@ -2664,6 +2667,7 @@ class MooncakeStoreWorker:
         transfers and unregistered the KV cache."""
         if self._connected:
             self._connected = False
+            assert self.store is not None
             if self.store.close() != 0:
                 raise RuntimeError("Mooncake store close failed")
         self._released_regions.update(self._device_regions)
@@ -2705,6 +2709,7 @@ class MooncakeStoreWorker:
         )
         if not self._connected:
             logger.error("Mooncake store unreachable; serving without it")
+            assert self.store is not None
             if connected and self.store.close() != 0:
                 raise RuntimeError("Mooncake store close failed")
 
@@ -3212,6 +3217,7 @@ class LookupKeyServer:
             # flat key space, clearing every (group_id, hash) entry.
             if self.store_worker.kv_send_thread is not None:
                 self.store_worker.kv_send_thread.request_queue.join()
+            assert self.store_worker.store is not None
             self.store_worker.store.remove_all(force=True)
             logger.info("Mooncake store reset via remove_all succeeded.")
             return RESP_OK
