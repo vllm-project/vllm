@@ -392,6 +392,7 @@ def _nvfp4_quant_dequant_kernel(
     BLOCK_SIZE: tl.constexpr,
     FP4_MAX_RECIPROCAL: tl.constexpr,
     TILE_BLOCKS: tl.constexpr,
+    PER_TOKEN: tl.constexpr,
 ):
     """Fused NVFP4 quantize-dequantize kernel.
 
@@ -401,7 +402,8 @@ def _nvfp4_quant_dequant_kernel(
     """
     row_idx = tl.program_id(0)
     tile_idx = tl.program_id(1)
-    global_scale = tl.load(global_scale_ptr).to(tl.float32)
+    global_scale = tl.load(global_scale_ptr + (row_idx if PER_TOKEN else 0))
+    global_scale = global_scale.to(tl.float32)
     row_offset = row_idx * k
 
     start_block = tile_idx * TILE_BLOCKS
@@ -467,6 +469,7 @@ def _triton_nvfp4_quant_dequant(
         block_size,
         FLOAT4_E2M1_MAX_RECIPROCAL,
         tile_blocks,
+        PER_TOKEN=global_scale.ndim == 1,
     )
 
     return output
@@ -810,10 +813,20 @@ def ref_nvfp4_quant_dequant(
 ) -> torch.Tensor:
     """NVFP4 quantize-dequantize operation.
 
-    `global_scale` is expected to have a single element.
+    `global_scale` is a scalar or a vector of FP32 quantization multipliers
+    with one entry per row of `x`.
     """
+    global_scale = global_scale.reshape(-1)
+    if global_scale.numel() == 1:
+        global_scale = global_scale.squeeze(0)
+    else:
+        assert global_scale.numel() == x.shape[0]
+    if x.shape[0] == 0:
+        return x
     if current_platform.is_cuda_alike():
         return _triton_nvfp4_quant_dequant(x, global_scale, block_size)
+    if global_scale.ndim == 1:
+        global_scale = global_scale[:, None, None]
 
     x_m, x_k = x.shape
     output_dtype = x.dtype
@@ -827,6 +840,17 @@ def ref_nvfp4_quant_dequant(
     x_dq = (x_fp4 * x_blockscale).reshape(x_m, x_k).to(output_dtype)
 
     return x_dq
+
+
+def nvfp4_per_token_quant_dequant(x: torch.Tensor) -> torch.Tensor:
+    """Emulate NVFP4 with one dynamic FP32 outer scale per activation row."""
+    row_amax = x.abs().amax(dim=-1).float()
+    # 448 * 6 is the largest product of an E4M3 scale and E2M1 value.
+    # Use a finite encode multiplier for zero and tiny rows.
+    global_scale = ((448.0 * FLOAT4_E2M1_MAX) / row_amax).clamp_max(
+        torch.finfo(torch.float32).max
+    )
+    return ref_nvfp4_quant_dequant(x, global_scale, block_size=16)
 
 
 def run_nvfp4_emulations(
