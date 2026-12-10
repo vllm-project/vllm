@@ -1009,6 +1009,9 @@ steps:
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/determinism
   - vllm/v1/worker/gpu/sample
+  - vllm/v1/engine
+  - vllm/v1/executor
+  - vllm/v1/worker/worker_base.py
   - tests/v1/determinism/
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
@@ -1032,6 +1035,9 @@ steps:
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
     - vllm/v1/worker/gpu/sample
+    - vllm/v1/engine
+    - vllm/v1/executor
+    - vllm/v1/worker/worker_base.py
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1060,6 +1066,9 @@ steps:
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
       - vllm/v1/worker/gpu/sample
+      - vllm/v1/engine
+      - vllm/v1/executor
+      - vllm/v1/worker/worker_base.py
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -1085,6 +1094,9 @@ steps:
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
     - vllm/v1/worker/gpu/sample
+    - vllm/v1/engine
+    - vllm/v1/executor
+    - vllm/v1/worker/worker_base.py
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1115,6 +1127,9 @@ steps:
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
       - vllm/v1/worker/gpu/sample
+      - vllm/v1/engine
+      - vllm/v1/executor
+      - vllm/v1/worker/worker_base.py
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
