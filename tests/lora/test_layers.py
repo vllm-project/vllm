@@ -14,6 +14,7 @@ from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 from compressed_tensors.quantization import QuantizationArgs
 
 from vllm.config.lora import LoRAConfig
+from vllm.forward_context import create_forward_context, override_forward_context
 from vllm.lora.layers import (
     BaseLayerWithLoRA,
     ColumnParallelLinearWithLoRA,
@@ -903,6 +904,63 @@ def test_linear_replicated(
 
 
 @torch.inference_mode()
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="dual-stream LoRA is CUDA-only")
+def test_lora_linear_async_3d_input(
+    default_vllm_config, dist_init, maybe_enable_lora_dual_stream
+) -> None:
+    """Regression test for #72983: with VLLM_LORA_ENABLE_DUAL_STREAM and a 3D
+    input (B, S, H), _apply_async_impl computed num_tokens as x.size(1) (S) but
+    flattened the input to (B*S, H), so the lora_output buffer had only S rows
+    while B*S were written — an out-of-bounds GPU write.
+
+    The async (dual-stream) path must produce the same result as the sync path
+    for a 3D input with B > 1.
+    """
+    device = "cuda:0"
+    torch.accelerator.set_device_index(device)
+    torch.set_default_device(device)
+
+    max_loras = 8
+    lora_config = LoRAConfig(
+        max_loras=max_loras, max_lora_rank=8, lora_dtype=torch.float16
+    )
+    punica_wrapper = get_punica_wrapper(8192, 256, device, lora_config=lora_config)
+
+    linear = ReplicatedLinear(
+        4096, 4096, bias=False, params_dtype=torch.float16, prefix="layer_3d"
+    )
+    linear.weight.data = torch.rand_like(linear.weight.data)
+    lora_linear = ReplicatedLinearWithLoRA(linear)
+    lora_linear.create_lora_weights(max_loras, lora_config)
+    lora_linear.set_mapping(punica_wrapper)
+
+    id_to_index = get_random_id_to_index(1, max_loras)
+    lora_dict, _ = populate_loras(
+        id_to_index, layer=lora_linear, layer_weights=linear.weight
+    )
+
+    # 3D input (B, S, H) with B > 1 so S != B*S.
+    batch, seq_len = 2, 4
+    x_3d = torch.rand((batch, seq_len, 4096), dtype=torch.float16, device=device)
+    # Every token belongs to the active LoRA.
+    index_mapping = [1] * (batch * seq_len)
+    prompt_mapping = [1] * (batch * seq_len)
+    lora_mapping = LoRAMapping(index_mapping, prompt_mapping, is_prefill=True)
+    punica_wrapper.update_metadata(lora_mapping, id_to_index, max_loras, 512)
+
+    # Sync path: no forward context -> _apply_sync.
+    expected = lora_linear(x_3d)[0]
+
+    # Async path: a forward context routes through _apply_async_impl.
+    ctx = create_forward_context(attn_metadata=None, vllm_config=default_vllm_config)
+    with override_forward_context(ctx):
+        async_result = lora_linear(x_3d)[0]
+
+    rtol, atol = TOLERANCES[torch.float16]
+    torch.testing.assert_close(async_result, expected, rtol=rtol, atol=atol)
+    assert async_result.shape == (batch, seq_len, 4096)
+
+
 @pytest.mark.parametrize("num_loras", [1, 2, 4])
 @pytest.mark.parametrize("orientation", ["row", "column"])
 @pytest.mark.parametrize("fully_shard", [True, False])

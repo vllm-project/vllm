@@ -254,7 +254,9 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         """
         assert envs.VLLM_LORA_ENABLE_DUAL_STREAM
         assert x.ndim in (2, 3)
-        num_tokens = x.size(0) if x.ndim == 2 else x.size(1)
+        # x is flattened to (B*S, H) below for the punica wrapper, so the
+        # lora_output buffer must hold B*S rows — not just S.
+        num_tokens = x.size(0) if x.ndim == 2 else x.size(0) * x.size(1)
         output_size = sum(self.output_slices)
 
         def base_fn() -> torch.Tensor:
