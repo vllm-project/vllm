@@ -6,6 +6,7 @@ Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -791,38 +792,52 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert rows == [0, 0, 0, 1]
 
 
+_B300 = SimpleNamespace(
+    major=10, minor=3, multi_processor_count=148, name="NVIDIA B300 SXM6 AC"
+)
+_RTX_5090 = SimpleNamespace(
+    major=12, minor=0, multi_processor_count=170, name="NVIDIA GeForce RTX 5090"
+)
+
+
 @pytest.mark.parametrize(
-    ("num_prefill_tokens", "num_prefills", "takes_cp"),
+    ("props", "tokens", "prefills", "rows", "heads", "takes_cp"),
     [
-        (8192, 1, True),
-        (8191, 1, False),  # below the CP route's fixed-cost threshold
-        (8450, 2, True),
-        (65536, 3, False),  # 3 x 64 heads is not fewer than 170 SMs
+        # One long prefill at TP4 on RTX 5090: 3 * 16 < 170.
+        (_RTX_5090, 8192, 1, 1, 16, True),
+        # Below the layer's fixed-cost threshold.
+        (_RTX_5090, 8191, 1, 1, 16, False),
+        # The layer allows CP (64 < 170), FlashInfer does not (3 * 64 >= 170).
+        (_RTX_5090, 65536, 1, 1, 64, False),
+        # A zero-length row counts for FlashInfer: 3 * 3 * 16 < 170, but
+        # 3 * 4 * 16 >= 170.
+        (_RTX_5090, 9000, 3, 3, 16, True),
+        (_RTX_5090, 9000, 3, 4, 16, False),
+        # #69401's B300 case: the layer allows 3 x 48 = 144 < 148 tiles, but
+        # FlashInfer needs 4 * 144 < 148, so the slots stay.
+        (_B300, 15680, 3, 3, 48, False),
     ],
 )
-def test_builder_and_layer_share_the_cp_predicate(
-    monkeypatch, num_prefill_tokens, num_prefills, takes_cp
+def test_builder_drops_slots_only_where_cp_runs(
+    monkeypatch, props, tokens, prefills, rows, heads, takes_cp
 ):
-    """The builder drops slots only where the layer takes the CP route."""
+    pytest.importorskip("flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper")
     from vllm.v1.attention.backends import gdn_attn
 
     monkeypatch.setattr(
-        gdn_attn.current_platform, "num_compute_units", lambda device_id=None: 170
+        gdn_attn.current_platform,
+        "num_compute_units",
+        lambda device_id=None: props.multi_processor_count,
     )
-    device = torch.device("cuda", 0)
-    assert (
-        gdn_attn.flashinfer_gdn_prefill_takes_cp(
-            num_prefill_tokens, num_prefills, 64, device
-        )
-        is takes_cp
-    )
-
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
     builder = object.__new__(GDNAttentionMetadataBuilder)
-    builder.device = device
-    builder._flashinfer_heads_per_rank = 64
-    assert builder._flashinfer_takes_cp(num_prefill_tokens, num_prefills) is takes_cp
+    builder.device = torch.device("cuda", 0)
+    builder._flashinfer_heads_per_rank = heads
+    builder._flashinfer_auto_cp_cache = {}
+
+    assert builder._flashinfer_takes_cp(tokens, prefills, rows) is takes_cp
     builder._flashinfer_heads_per_rank = 0  # unknown head count keeps slots
-    assert not builder._flashinfer_takes_cp(num_prefill_tokens, num_prefills)
+    assert not builder._flashinfer_takes_cp(tokens, prefills, rows)
 
 
 def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():

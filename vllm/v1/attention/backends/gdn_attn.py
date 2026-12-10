@@ -118,6 +118,32 @@ def flashinfer_gdn_prefill_takes_cp(
     )
 
 
+def flashinfer_gdn_auto_takes_cp(num_rows: int, num_heads: int, device) -> bool:
+    """Whether FlashInfer's `use_cp="auto"` picks CP for `num_rows` prefill rows
+    (zero-length rows included, as in `cu_seqlens`) of `num_heads` heads.
+
+    Its threshold is per device, e.g. `4 * work < SMs` on SM100/103 and
+    `3 * work < SMs` on GDDR cards. On any error, e.g. if this private
+    FlashInfer helper moves, CP is assumed off, which keeps slots (#69401).
+    """
+    try:
+        from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+            should_use_cp_host,
+        )
+
+        props = torch.cuda.get_device_properties(device)
+        return props.major in (9, 10, 12) and bool(
+            should_use_cp_host(
+                num_rows * num_heads,
+                props.multi_processor_count,
+                props.name,
+                device_capability=(props.major, props.minor),
+            )
+        )
+    except Exception:
+        return False
+
+
 def dense_flashinfer_checkpoint_rows(
     offsets: list[int], every_n_tokens: int, cu_starts: list[int]
 ) -> list[int]:
@@ -313,6 +339,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # rank, `(v_heads, head_v_dim, head_k_dim)`. 0 (unknown) keeps slots.
         shapes = kv_cache_spec.shapes
         self._flashinfer_heads_per_rank = shapes[1][0] if len(shapes) > 1 else 0
+        self._flashinfer_auto_cp_cache: dict[int, bool] = {}
 
         if self.speculative_config:
             assert self.speculative_config.num_speculative_tokens is not None
@@ -477,22 +504,29 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             ),
         )
 
-    def _flashinfer_takes_cp(self, num_prefill_tokens: int, num_prefills: int) -> bool:
-        """Whether the layer would take FlashInfer's CP route without slots.
+    def _flashinfer_takes_cp(
+        self, num_prefill_tokens: int, num_prefills: int, num_prefill_rows: int
+    ) -> bool:
+        """Whether this step would run FlashInfer's CP route without slots:
+        the layer allows it, and FlashInfer's own `use_cp="auto"` picks it.
 
-        Checkpoint slots force the non-CP route. Where the layer would take CP,
-        writing every emitted state is cheaper than giving it up.
+        Checkpoint slots force the non-CP route. Where CP would run, writing
+        every emitted state is cheaper than giving it up.
         """
-        return (
-            self.device.type == "cuda"
-            and self._flashinfer_heads_per_rank > 0
-            and flashinfer_gdn_prefill_takes_cp(
-                num_prefill_tokens,
-                num_prefills,
-                self._flashinfer_heads_per_rank,
-                self.device,
+        heads = self._flashinfer_heads_per_rank
+        if self.device.type != "cuda" or heads <= 0:
+            return False
+        if not flashinfer_gdn_prefill_takes_cp(
+            num_prefill_tokens, num_prefills, heads, self.device
+        ):
+            return False
+        takes_cp = self._flashinfer_auto_cp_cache.get(num_prefill_rows)
+        if takes_cp is None:
+            takes_cp = flashinfer_gdn_auto_takes_cp(
+                num_prefill_rows, heads, self.device
             )
-        )
+            self._flashinfer_auto_cp_cache[num_prefill_rows] = takes_cp
+        return takes_cp
 
     def build(  # type: ignore[override]
         self,
@@ -815,7 +849,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 checkpoint.offsets, checkpoint.query_lens[-num_prefill_rows:]
             )
             if slots is not None and self._flashinfer_takes_cp(
-                num_prefill_tokens, num_prefills
+                num_prefill_tokens, num_prefills, num_prefill_rows
             ):
                 # Slots force FlashInfer's non-CP route, so write every state.
                 rows = dense_flashinfer_checkpoint_rows(
