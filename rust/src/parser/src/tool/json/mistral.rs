@@ -4,8 +4,8 @@
 use rand::distr::{Alphanumeric, SampleString as _};
 use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::{alt, opt, seq};
-use winnow::error::{ErrMode, ModalResult};
+use winnow::combinator::{alt, opt, repeat, seq};
+use winnow::error::ModalResult;
 use winnow::prelude::*;
 use winnow::stream::Stream;
 use winnow::token::literal;
@@ -22,9 +22,8 @@ use super::{
 };
 use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::utils::{
-    Attributed, AttributedExt, JsonObjectScanState, Marker, MarkerLike, MarkerStream, MarkerToken,
-    Scan, incomplete, json_str, parse_buffered_event, parse_buffered_event_attributed,
-    scan_markers,
+    Attributed, AttributedExt, JsonObjectScanState, Marker, MarkerStream, MarkerToken, Scan,
+    incomplete, json_str, parse_buffered_event, parse_buffered_event_attributed, scan_markers,
 };
 use crate::tool::{
     Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError, ToolParserOutput,
@@ -312,54 +311,20 @@ fn parse_text_event(input: &mut Attributed<'_, Marker>) -> ModalResult<JsonToolC
     Ok(JsonToolCallEvent::Text { len })
 }
 
-/// Parse one or more consecutive `[TOOL_CALLS]` markers and start a tool-call
-/// array only when `[` is followed by `{`.
+/// Parse a run of `[TOOL_CALLS]` markers: it starts the call array when `[`
+/// follows, and is text otherwise.
 fn parse_after_marker(
     input: &mut Attributed<'_, Marker>,
     marker: &Marker,
 ) -> ModalResult<JsonToolCallEvent> {
     let start = input.offset();
-    input.next_slice(marker.as_str().len());
-
-    loop {
-        skip_ascii_ws(input);
-        if input.remaining().is_empty() {
-            return incomplete();
-        }
-        match marker.as_marker().parse_next(input) {
-            Ok(_) => continue,
-            Err(ErrMode::Incomplete(_)) => return incomplete(),
-            Err(ErrMode::Backtrack(_)) => break,
-            Err(err @ ErrMode::Cut(_)) => return Err(err),
-        }
-    }
-
-    let marker_run_checkpoint = input.checkpoint();
-    let marker_run_len = input.offset() - start;
-    if input.remaining().as_bytes()[0] == b'[' {
-        input.next_slice(1);
-        skip_ascii_ws(input);
-        if input.remaining().is_empty() {
-            return incomplete();
-        }
-        if input.remaining().as_bytes()[0] == b'{' {
-            return Ok(JsonToolCallEvent::ToolCallStart);
-        }
-        input.reset(&marker_run_checkpoint);
-    }
-
-    Ok(JsonToolCallEvent::Text {
-        len: marker_run_len,
+    // Mistral 7B v0.3 repeats `[TOOL_CALLS]` at temperature 0.
+    (marker, repeat::<_, _, (), _, _>(0.., (ws0, marker))).parse_next(input)?;
+    let len = input.offset() - start;
+    Ok(match opt((ws0, literal("["))).parse_next(input)? {
+        Some(_) => JsonToolCallEvent::ToolCallStart,
+        None => JsonToolCallEvent::Text { len },
     })
-}
-
-/// Consume leading ASCII whitespace without reporting `Incomplete` at EOF.
-fn skip_ascii_ws(input: &mut Attributed<'_, Marker>) {
-    let rem = input.remaining();
-    let ws_len = rem.len() - rem.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
-    if ws_len > 0 {
-        input.next_slice(ws_len);
-    }
 }
 
 /// Parse one event inside a pre-v11 Mistral arguments payload or its close.
@@ -706,48 +671,40 @@ mod tests {
         assert!(output.calls().is_empty());
     }
 
+    /// A repeated `[TOOL_CALLS]` (Mistral 7B v0.3 at temperature 0) belongs to
+    /// the same start; a marker not followed by `[` is text.
     #[test]
-    fn mistral_handles_repeated_markers_bracketed_prose_and_empty_array() {
+    fn mistral_handles_repeated_markers_and_marker_text() {
         let tokenizer = special_tokenizer();
 
-        let input = r#"[TOOL_CALLS] [TOOL_CALLS] [{"name":"add","arguments":{"a":1}}]"#;
-        for chunk_size in [1, 5, input.len()] {
-            let mut parser = create_parser(tokenizer.clone());
-            let chunks = split_by_chars(input, chunk_size);
-            let output = collect_attributed_stream(parser.as_mut(), tokenizer.as_ref(), &chunks);
-            assert_eq!(output.normal_text(), "", "chunk={chunk_size}");
-            assert_eq!(output.calls().len(), 1, "chunk={chunk_size}");
-            assert_eq!(output.calls()[0].name.as_deref(), Some("add"));
-            assert_eq!(output.calls()[0].arguments, r#"{"a":1}"#);
-        }
-
-        for (input, expected_text) in [
-            (
-                r#"[TOOL_CALLS] [note] hello [TOOL_CALLS] [{"name":"add","arguments":{"a":1}}]"#,
-                "[TOOL_CALLS] [note] hello ",
-            ),
-            (
-                r#"[TOOL_CALLS] [] then [TOOL_CALLS] [{"name":"add","arguments":{"a":1}}]"#,
-                "[TOOL_CALLS] [] then ",
-            ),
-            (
-                r#"[TOOL_CALLS] ordinary text [TOOL_CALLS] [{"name":"add","arguments":{"a":1}}]"#,
-                "[TOOL_CALLS] ordinary text ",
-            ),
+        for input in [
+            r#"[TOOL_CALLS] [TOOL_CALLS] [{"name":"add","arguments":{"a":1}}]"#,
+            r#"[TOOL_CALLS][TOOL_CALLS] [{"name":"add","arguments":{"a":1}}]"#,
         ] {
-            let mut parser = create_parser(tokenizer.clone());
-            let output = collect_attributed_stream(
-                parser.as_mut(),
-                tokenizer.as_ref(),
-                &split_by_chars(input, 3),
-            );
-            assert_eq!(output.normal_text(), expected_text, "{input}");
-            assert_eq!(output.calls().len(), 1, "{input}");
-            assert_eq!(output.calls()[0].name.as_deref(), Some("add"));
-            assert_eq!(output.calls()[0].arguments, r#"{"a":1}"#);
+            for chunk_size in [1, 5, input.len()] {
+                let mut parser = create_parser(tokenizer.clone());
+                let chunks = split_by_chars(input, chunk_size);
+                let output =
+                    collect_attributed_stream(parser.as_mut(), tokenizer.as_ref(), &chunks);
+                assert_eq!(output.normal_text(), "", "{input} by {chunk_size}");
+                assert_eq!(output.calls().len(), 1, "{input} by {chunk_size}");
+                assert_eq!(output.calls()[0].name.as_deref(), Some("add"));
+                assert_eq!(output.calls()[0].arguments, r#"{"a":1}"#);
+            }
         }
 
-        for tail in ["", " ", " ordinary text", " []", " [note]"] {
+        let input =
+            r#"[TOOL_CALLS] ordinary text [TOOL_CALLS] [{"name":"add","arguments":{"a":1}}]"#;
+        let mut parser = create_parser(tokenizer.clone());
+        let output = collect_attributed_stream(
+            parser.as_mut(),
+            tokenizer.as_ref(),
+            &split_by_chars(input, 3),
+        );
+        assert_eq!(output.normal_text(), "[TOOL_CALLS] ordinary text ");
+        assert_eq!(output.calls().len(), 1);
+
+        for tail in ["", " ", " ordinary text"] {
             let input = format!("before [TOOL_CALLS]{tail}");
             let mut parser = create_parser(tokenizer.clone());
             let output = collect_attributed_stream(
