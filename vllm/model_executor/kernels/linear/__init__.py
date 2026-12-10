@@ -294,6 +294,10 @@ from vllm.platforms import PlatformEnum, current_platform
 logger = init_logger(__name__)
 
 
+class NoLinearKernelError(ValueError):
+    """No registered linear kernel can implement the layer."""
+
+
 _LINEAR_BACKEND_OVERRIDE: ContextVar[str | None] = ContextVar(
     "_LINEAR_BACKEND_OVERRIDE", default=None
 )
@@ -316,6 +320,20 @@ def override_linear_backend(backend: str | None) -> Iterator[None]:
         yield
     finally:
         _LINEAR_BACKEND_OVERRIDE.reset(token)
+
+
+def current_linear_backend() -> str:
+    """The --linear-backend in effect here, including override_linear_backend.
+
+    Per-quantization overrides are not resolved: kernel selection applies them
+    itself.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    if (backend := _LINEAR_BACKEND_OVERRIDE.get()) is not None:
+        return backend
+    config = get_current_vllm_config_or_none()
+    return "auto" if config is None else config.kernel_config.linear_backend
 
 
 def _get_linear_backend(*, quantization: str) -> str:
@@ -896,7 +914,7 @@ def choose_scaled_mm_linear_kernel(
             failure_reason = fallback_reason
         failure_reason_list.append(failure_reason)
 
-    raise ValueError(
+    raise NoLinearKernelError(
         "Failed to find a kernel that can implement the "
         "FP8 or INT8 linear layer. Reasons: \n" + "\n".join(failure_reason_list)
     )
@@ -1125,7 +1143,7 @@ def choose_mp_linear_kernel(
                 f" {kernel.__name__} cannot implement due to: {failure_reason}"
             )
 
-    raise ValueError(
+    raise NoLinearKernelError(
         "Failed to find a kernel that can implement the "
         "WNA16 linear layer. Reasons: \n" + "\n".join(failure_reasons)
     )
@@ -1191,7 +1209,7 @@ def init_mxfp8_linear_kernel(
         logger.debug_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
-    raise ValueError(
+    raise NoLinearKernelError(
         "Failed to find a kernel that can implement the "
         "MXFP8 linear layer. Reasons: \n" + "\n".join(failure_reasons)
     )
@@ -1277,7 +1295,7 @@ def init_mxfp4_linear_kernel(
         logger.debug_once("Using %s for MXFP4 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
-    raise ValueError(
+    raise NoLinearKernelError(
         "Failed to find a kernel that can implement the "
         "MXFP4 linear layer. Reasons: \n" + "\n".join(failure_reasons)
     )
@@ -1322,7 +1340,7 @@ def init_mxfp6_linear_kernel(
         logger.debug_once("Using %s for MXFP6 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
-    raise ValueError(
+    raise NoLinearKernelError(
         "Failed to find a kernel that can implement the "
         "MXFP6 linear layer. Reasons: \n" + "\n".join(failure_reasons)
     )
@@ -1487,7 +1505,7 @@ def init_nvfp4_linear_kernel(
         logger.debug_once("Using %s for NVFP4 GEMM", kernel_cls.__name__)
         return kernel_cls(config)
 
-    raise ValueError(
+    raise NoLinearKernelError(
         "Failed to find a kernel that can implement the "
         "NVFP4 linear layer. Reasons: \n" + "\n".join(failure_reasons)
     )
@@ -1555,6 +1573,8 @@ __all__ = [
     "init_nvfp4_linear_kernel",
     "choose_mp_linear_kernel",
     "override_linear_backend",
+    "current_linear_backend",
+    "NoLinearKernelError",
     "register_linear_kernel",
     "init_wfp8_a16_linear_kernel",
     "Fp8LinearKernel",

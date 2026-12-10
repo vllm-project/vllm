@@ -16,9 +16,11 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
+    current_linear_backend,
     init_fp8_linear_kernel,
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
+    override_linear_backend,
 )
 from vllm.model_executor.kernels.linear.fp8 import (
     CutlassFp8LinearKernel,
@@ -3307,6 +3309,10 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
 
         rt = RuntimeDtypes(self.input_dtype, self.out_dtype)
+        # Weight post-processing runs outside the config the layer is built
+        # under, e.g. a drafter's speculative_config.linear_backend, so a
+        # kernel reselected there must use the backend captured here.
+        self._linear_backend = current_linear_backend()
         self.kernel = select_linear_kernel(
             self.spec,
             layer,
@@ -3323,13 +3329,17 @@ class ModelOptLinearMethod(LinearMethodBase):
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
         expose_input_quant_key(layer, self.kernel)
 
-    def process_weights_after_loading(self, layer) -> None:
-        if self.spec.weight == kMxfp8Static and getattr(layer, "is_bmm", False):
-            self.kernel = init_mxfp8_linear_kernel(
+    def _select_bmm_kernel(self, layer):
+        with override_linear_backend(getattr(self, "_linear_backend", None)):
+            return init_mxfp8_linear_kernel(
                 weight_shape=(layer.weight.shape[-2], layer.weight.shape[-1]),
                 bmm_batch_size=layer.bmm_batch_size,
                 activation_quant_key=self.spec.activation,
             )
+
+    def process_weights_after_loading(self, layer) -> None:
+        if self.spec.weight == kMxfp8Static and getattr(layer, "is_bmm", False):
+            self.kernel = self._select_bmm_kernel(layer)
         if is_weights_pre_processed():
             if not self.supports_pre_processed_weights:
                 raise RuntimeError(

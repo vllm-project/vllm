@@ -38,6 +38,11 @@ NVFP4 = pytest.param("nvfp4", marks=requires_nvfp4)
 requires_b12x_platform = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="b12x is CUDA-only"
 )
+# The automatic baseline for the fp8 copy needs per-token FP8.
+requires_fp8 = pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.supports_fp8()),
+    reason="needs per-token FP8 on CUDA",
+)
 
 
 def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
@@ -246,7 +251,7 @@ def test_forced_linear_backend_error_names_drafter_option(
         quantized_lm_head_copy(head, "fp8")
 
 
-@requires_cuda
+@requires_fp8
 def test_drafter_linear_backend_selects_copy_kernel(
     default_vllm_config, dist_init, monkeypatch
 ):
@@ -299,3 +304,26 @@ def test_unrelated_per_quant_override_keeps_drafter_hint(
         pytest.raises(ValueError, match="Set speculative_config.linear_backend"),
     ):
         quantized_lm_head_copy(head, "fp8")
+
+
+@requires_nvfp4
+def test_nvfp4_width_error_is_not_blamed_on_per_quant_entry(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """NVFP4 rejects a width not divisible by 16 before selecting a kernel, so
+    a valid linear_backend_per_quant entry is not blamed for it."""
+    model_config = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=model_config),
+    )
+    head = ParallelLMHead(VOCAB, HIDDEN + 8, disable_tp=True).to("cuda", torch.bfloat16)
+    config = VllmConfig(
+        kernel_config=KernelConfig(linear_backend_per_quant={"nvfp4_w4a16": "marlin"})
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match="divisible by") as exc,
+    ):
+        quantized_lm_head_copy(head, "nvfp4")
+    assert "linear_backend_per_quant" not in str(exc.value)

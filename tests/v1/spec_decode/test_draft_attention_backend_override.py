@@ -45,7 +45,9 @@ class _SpeculativeConfig:
     draft_load_config: object = None
 
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
-    apply_draft_kernel_overrides = SpeculativeConfig.apply_draft_kernel_overrides
+    apply_draft_linear_and_eplb_overrides = (
+        SpeculativeConfig.apply_draft_linear_and_eplb_overrides
+    )
     apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
 
 
@@ -144,8 +146,8 @@ def test_draft_attn_builders_get_overrides_and_keep_resolved_cache_state():
 
 
 def test_kernel_overrides_leave_attention_kv_cache_and_moe_to_the_drafter():
-    """DFlash and Gemma4 pick their own attention backend and KV cache dtype,
-    and are dense, so they take only the linear_backend override."""
+    """DFlash and Gemma4 keep their attention backend, KV cache dtype and MoE
+    behavior, so they take only the linear_backend override."""
     cfg = _VllmConfig(
         attention_config=_AttentionConfig(backend="FLASHINFER"),
         kernel_config=_KernelConfig(),
@@ -157,7 +159,7 @@ def test_kernel_overrides_leave_attention_kv_cache_and_moe_to_the_drafter():
             kv_cache_dtype="fp8",
         ),
     )
-    used = cfg.speculative_config.apply_draft_kernel_overrides(cfg)
+    used = cfg.speculative_config.apply_draft_linear_and_eplb_overrides(cfg)
 
     assert used.kernel_config.moe_backend is None
     assert used.kernel_config.linear_backend == "cutlass"

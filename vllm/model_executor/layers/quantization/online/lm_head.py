@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
     MPLinearLayerConfig,
+    NoLinearKernelError,
     choose_mp_linear_kernel,
     override_linear_backend,
 )
@@ -306,7 +307,9 @@ def _quantize_copy(
                 disable_tp=lm_head.disable_tp,
                 quant_method=_LM_HEAD_METHODS[quantization](),
             )
-    except ValueError as err:
+    except NoLinearKernelError as err:
+        # Only selection failures: e.g. NVFP4's width check fails before any
+        # backend is consulted and keeps its own error.
         if (entry := _per_quant_override(quantization)) is not None:
             # The entry takes precedence over the drafter's backend, so naming
             # speculative_config would point at an option that cannot fix it.

@@ -1989,14 +1989,17 @@ class SpeculativeConfig:
         vllm_config = _overlay_draft_overrides(self, vllm_config, None)
         return self.apply_draft_eplb_overrides(vllm_config)
 
-    def apply_draft_kernel_overrides(self, vllm_config: VllmConfig) -> VllmConfig:
+    def apply_draft_linear_and_eplb_overrides(
+        self, vllm_config: VllmConfig
+    ) -> VllmConfig:
         """Like apply_draft_overrides, but only linear_backend plus draft EPLB
         settings.
 
-        For drafters that choose their own attention backend and KV cache
-        dtype, such as DFlash and Gemma4. moe_backend is left out: these
-        drafters are dense, and rebuilding the config with a draft MoE backend
-        can fail validation against the target's resolved all-to-all backend.
+        For DFlash, which resolves its own attention backend and KV cache
+        dtype, and Gemma4, which keeps the target's. moe_backend keeps its
+        existing behavior there: it was never applied to these drafters, and
+        rebuilding the config with it can fail validation against the target's
+        resolved all-to-all backend.
         """
         vllm_config = _overlay_draft_overrides(self, vllm_config, ("linear_backend",))
         return self.apply_draft_eplb_overrides(vllm_config)

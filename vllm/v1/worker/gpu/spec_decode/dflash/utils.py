@@ -40,7 +40,7 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         ),
         load_config=get_draft_load_config(vllm_config),
     )
-    draft_vllm_config = speculative_config.apply_draft_kernel_overrides(
+    draft_vllm_config = speculative_config.apply_draft_linear_and_eplb_overrides(
         draft_vllm_config
     )
     with set_model_tag("dflash_head"):
