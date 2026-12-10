@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use itertools::{Either, izip};
@@ -118,6 +118,17 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
             replacement: local.replacement,
         }
     }
+}
+
+/// Which media sources a request may name besides inline data.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct MediaAccess {
+    /// Hosts media URLs may name, every redirect hop included, private or
+    /// loopback ones too; `None` is any public host.
+    pub allowed_domains: Option<Vec<String>>,
+    /// Directory whose files `file:` URLs may name; `None` refuses every
+    /// `file:` URL.
+    pub allowed_local_media_path: Option<PathBuf>,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -558,6 +569,7 @@ impl MultimodalModelInfo {
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+        media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let config = match files.config {
@@ -633,6 +645,7 @@ impl MultimodalModelInfo {
                 "audio_kwargs",
             )?,
             limit_mm_per_prompt,
+            media_access,
             registry,
         )
     }
@@ -646,6 +659,7 @@ impl MultimodalModelInfo {
         video_preprocessor_config: PreProcessorConfig,
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
+        media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let (image, video) = Self::resolve_vision_lanes(
@@ -702,7 +716,23 @@ impl MultimodalModelInfo {
             return Ok(None);
         }
 
-        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig::default())?);
+        if let Some(path) = &media_access.allowed_local_media_path
+            && !path.is_dir()
+        {
+            bail_multimodal!(
+                "--allowed-local-media-path {} is not an existing directory",
+                path.display()
+            );
+        }
+        // Hosts the operator listed may be private or loopback, as in Python.
+        let allowed_domains =
+            llm_multimodal::effective_allowed_domains(media_access.allowed_domains.as_deref());
+        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig {
+            allow_private_hosts: allowed_domains.is_some(),
+            allowed_domains,
+            allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            ..MediaConnectorConfig::default()
+        })?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -1557,6 +1587,7 @@ mod tests {
             video_preprocessor_config,
             audio_preprocessor_config,
             limit_mm_per_prompt,
+            &MediaAccess::default(),
             &registry,
         )
     }
@@ -2506,6 +2537,7 @@ mod tests {
             Arc::new(muse_spark_tokenizer()),
             HashMap::new(),
             &std::collections::HashMap::new(),
+            &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
         .unwrap()
@@ -2678,6 +2710,7 @@ mod tests {
             Arc::new(qwen3_vl_tokenizer()),
             limit_mm_per_prompt,
             &HashMap::new(),
+            &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
     }

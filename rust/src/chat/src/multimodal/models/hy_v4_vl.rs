@@ -1496,6 +1496,7 @@ mod tests {
             PreProcessorConfig::default(),
             PreProcessorConfig::default(),
             HashMap::new(),
+            &Default::default(),
             &registry,
         )
         .unwrap()

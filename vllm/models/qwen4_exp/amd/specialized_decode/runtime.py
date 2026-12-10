@@ -14,7 +14,7 @@ mix, router and MoE, and closes with the next QSA layer's attention mix
 modules run the embedding, the PLE block (on the input of the launch that starts
 with its layer), the QSA attention up to its output gate and the final mixer,
 eagerly (a FULL graph captures them). Every other step (prefill, mixed, wider,
-PIECEWISE) runs the stock compiled forward.
+PIECEWISE) runs the stock forward.
 
 The full mode (whenever the loaded model fits it; else the split plan above) runs
 the QSA layers whole in the launches too (`att`: projections, QK norms, RoPE,
@@ -86,6 +86,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     from vllm.platforms import current_platform
 
     from .mono import config as C
+    from .mono.common.plan import BLOCKS
 
     reasons = []
     pc, mc, cc = (
@@ -99,6 +100,9 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         arch = torch.cuda.get_device_properties(0).gcnArchName
         if "gfx950" not in arch:
             reasons.append(f"GPU {arch} (gfx950 only)")
+        cus = torch.cuda.get_device_properties(0).multi_processor_count
+        if cus < BLOCKS:
+            reasons.append(f"{cus} CUs (a launch needs {BLOCKS}, a whole GPU)")
     try:
         import flydsl  # noqa: F401
     except ImportError:

@@ -1700,7 +1700,7 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
 @create_new_process_for_each_test("spawn")
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> None:
-    """Host and resident pool sizes must reuse the warmed logical-index kernel."""
+    """Host and device pool sizes must reuse the warmed logical-index kernel."""
     from vllm.triton_utils import triton
 
     if fp8 and not current_platform.has_device_capability(89):
@@ -2583,9 +2583,9 @@ def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("all_context_pages_resident", [False, True])
+@pytest.mark.parametrize("all_context_pages_on_device", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
-    tmp_path, dist_init, workspace_init, all_context_pages_resident: bool
+    tmp_path, dist_init, workspace_init, all_context_pages_on_device: bool
 ) -> None:
     """Unequal active lengths and reordered state slots keep the right KV rows."""
     from dataclasses import replace
@@ -2659,17 +2659,17 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     original[6].fill_(17)
     original[7].fill_(-19)
     backing = original.flatten().clone()
-    source_table = torch.tensor(
+    host_table = torch.tensor(
         [[1, 2, 0], [3, 4, 5], [6, 6, 6], [7, 7, 7]],
         device="cuda",
         dtype=torch.int32,
     )
-    resident_table = source_table.clone()
-    if not all_context_pages_resident:
-        resident_table[1, 0] = 0
+    device_table = host_table.clone()
+    if not all_context_pages_on_device:
+        device_table[1, 0] = 0
     # Residency uses persistent state rows, independent of this batch's order.
     state_indices = torch.tensor([1, 0, 2, 3], device="cuda", dtype=torch.int32)
-    resident_table = resident_table.index_select(0, state_indices)
+    device_table = device_table.index_select(0, state_indices)
     slots = torch.tensor([31, 32, 79, 80], device="cuda", dtype=torch.int64)
     requests = torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.int32)
     positions = torch.tensor([15, 16, 31, 32], device="cuda", dtype=torch.int64)
@@ -2699,7 +2699,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         max_seq_len=33,
         seq_lens=torch.tensor([17, 33], device="cuda", dtype=torch.int32),
         seq_lens_cpu_upper_bound=torch.tensor([17, 33], dtype=torch.int32),
-        block_table_tensor=source_table[:2],
+        block_table_tensor=host_table[:2],
         slot_mapping=slots,
     )
     builder = owner.get_attn_backend().get_builder_cls()(
@@ -2711,7 +2711,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     all_metadata = {owner.layer_name: builder.build(0, common)}
     for side_cache, table in (
         (owner.indexer.raw_key_cache, torch.tensor([[1], [2]], dtype=torch.int32)),
-        (owner.indexer.compressed_key_cache, source_table[:2]),
+        (owner.indexer.compressed_key_cache, host_table[:2]),
     ):
         spec = side_cache.get_kv_cache_config(vllm_config).spec
         assert isinstance(spec, AttentionSpec)
@@ -2732,20 +2732,20 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         block_stride=block_size * row_width * backing.element_size(),
         num_blocks=num_blocks,
         block_size=block_size,
-        block_table=resident_table,
+        block_table=device_table,
         slot_mapping=slots,
     )
     assert cache.view is not None
-    cache.source_block_table = source_table
+    cache.host_block_table = host_table
     runtime.request_state_indices = state_indices
-    cache.all_context_pages_resident = all_context_pages_resident
+    cache.all_context_pages_on_device = all_context_pages_on_device
     owner.bind_kv_cache(original.transpose(1, 2))
     host, registered = allocate_pinned_host_pool(original.nbytes)
     try:
         host_rows = host.view(original.dtype).view(-1, row_width)
         host_rows.copy_(original.flatten(2).reshape(-1, row_width).cpu())
-        runtime.bind_source_cache(host_rows, registered_host_pool=registered)
-        if not all_context_pages_resident:
+        runtime.bind_host_cache(host_rows, registered_host_pool=registered)
+        if not all_context_pages_on_device:
             # Only host retains this selected history page.
             cache.view.cache[3].fill_(29)
         new_rows = torch.cat((key, value), dim=-1)
@@ -2758,7 +2758,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
                 reference_k,
                 reference_v,
                 selection,
-                source_table[:2],
+                host_table[:2],
                 requests,
                 dim**-0.5,
             )
@@ -2781,7 +2781,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
             rtol=0,
             atol=0,
         )
-        if not all_context_pages_resident:
+        if not all_context_pages_on_device:
             assert torch.all(cache.view.cache[3] == 29)
     finally:
         release_pinned_state([registered])
