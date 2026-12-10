@@ -256,7 +256,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return _OfferResult(True, dropped)
 
         store_output = sink.prepare_store(
-            new_offload_keys, req_status.req_context, drain=drain
+            new_offload_keys, req_status.make_req_context(), drain=drain
         )
         if store_output is None:
             if not drain:
