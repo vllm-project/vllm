@@ -14,6 +14,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -63,7 +64,10 @@ def _create_dflash_scheduler(
         enable_prefix_caching=enable_prefix_caching,
     )
     kv_transfer_config = None
-    if speculative_config.prefill_context_kv_only:
+    if (
+        speculative_config.prefill_context_kv_only
+        or speculative_config.prefill_skip_draft_verification
+    ):
         kv_transfer_config = KVTransferConfig(
             kv_connector="ExampleConnector",
             kv_role="kv_producer",
@@ -147,13 +151,19 @@ def test_dflash_prefill_context_kv_only_schedules_no_drafts(
     assert len(output.scheduled_new_reqs[0].block_ids[0]) == num_blocks
 
 
-def test_prefill_context_kv_only_full_prefix_hit_is_not_padded():
-    # A full prefix-cache hit leaves one token to compute. With no drafts to
-    # verify, it isn't padded to 1 + K rows.
+@pytest.mark.parametrize(
+    ("context_kv_only", "skip_verification", "scratch", "lookahead"),
+    [(True, False, 3, 0), (False, True, 0, 4), (True, True, 0, 0)],
+)
+def test_prefill_full_prefix_hit_is_not_padded(
+    context_kv_only, skip_verification, scratch, lookahead
+):
+    """DFlash context KV and target Mamba scratch are independent reservations."""
     scheduler = _create_dflash_scheduler(
         NUM_SPECULATIVE_TOKENS,
         enable_prefix_caching=True,
-        prefill_context_kv_only=True,
+        prefill_context_kv_only=context_kv_only,
+        prefill_skip_draft_verification=skip_verification,
     )
     first, second = create_requests(
         num_requests=2,
@@ -169,6 +179,8 @@ def test_prefill_context_kv_only_full_prefix_hit_is_not_padded():
 
     assert output.num_scheduled_tokens[second.request_id] == 1
     assert not output.scheduled_spec_decode_tokens
+    assert get_mamba_num_speculative_blocks(scheduler.vllm_config) == scratch
+    assert scheduler.num_lookahead_tokens == lookahead
 
 
 def test_prefill_context_kv_only_config():

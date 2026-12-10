@@ -246,7 +246,8 @@ def unify_kv_cache_spec_page_size(
         layer_spec = layer_config.spec
         if layer_spec.page_size_bytes == max_page_size:
             new_layer_configs[layer_name] = layer_config
-        elif isinstance(layer_spec, MambaSpec):
+            continue
+        if isinstance(layer_spec, MambaSpec):
             # MambaSpec's page size is determined by its state shapes and does
             # not scale with block_size, so pad the page instead. This is the
             # same padding mechanism the platform uses to align Mamba pages
@@ -254,26 +255,41 @@ def unify_kv_cache_spec_page_size(
             # when another layer (e.g. from a draft model) has a larger page
             # than the already-aligned Mamba page.
             new_spec: KVCacheSpec = replace(layer_spec, page_size_padded=max_page_size)
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        elif isinstance(layer_spec, AttentionSpec) and not isinstance(
+            layer_spec, MLAAttentionSpec
+        ):
+            # Re-evaluate from the unpadded page first so prior page_size_padded
+            # alignment neither blocks integer scaling nor amplifies waste.
+            unpadded_page_size = layer_spec.unpadded_page_size_bytes
+            if max_page_size % unpadded_page_size == 0:
+                ratio = max_page_size // unpadded_page_size
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=None,
+                )
+            elif max_page_size % layer_spec.page_size_bytes == 0:
+                ratio = max_page_size // layer_spec.page_size_bytes
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=max_page_size,
+                )
+            else:
+                new_spec = replace(layer_spec, page_size_padded=max_page_size)
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
                 ratio = max_page_size // layer_page_size
-                new_block_size = layer_spec.block_size * ratio
-                new_spec = replace(layer_spec, block_size=new_block_size)
-            elif isinstance(layer_spec, AttentionSpec) and not isinstance(
-                layer_spec, MLAAttentionSpec
-            ):
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
+                new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
             else:
                 raise NotImplementedError(
                     f"Layer {layer_name}: page size is not divisible by the "
                     "maximum page size and cannot be padded. Padding is only "
                     "supported for non-MLA attention layers."
                 )
-            assert new_spec.page_size_bytes == max_page_size
-            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+        assert new_spec.page_size_bytes == max_page_size
+        new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
     return new_layer_configs
 
 
