@@ -948,6 +948,14 @@ class CompressedTensorsConfig(QuantizationConfig):
             )
 
         if self._is_mxfp4(weight_quant):
+            # Weight-only checkpoints keep 16-bit activations on ROCm GPUs
+            # without native MX, where MXFP4 activations are only emulated.
+            if (
+                input_quant is None
+                and current_platform.is_rocm()
+                and not current_platform.supports_mx()
+            ):
+                return CompressedTensorsW4A4Mxfp4(activation_quant_key=None)
             return CompressedTensorsW4A4Mxfp4()
 
         if self._is_mxfp6(weight_quant):

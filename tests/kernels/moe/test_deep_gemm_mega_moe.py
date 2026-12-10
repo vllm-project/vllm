@@ -103,6 +103,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
     experts.shared_spec = None
     experts.weight_format = MEGA_MOE_MXFP4
     experts._kernel_kwargs = {}
+    experts._block_m_from_mean_tokens = False
     monkeypatch.setattr(
         experts,
         "get_symm_buffer",
@@ -1035,6 +1036,114 @@ def test_deep_gemm_mega_moe_adds_unfused_shared_expert_once(monkeypatch, fused):
 
     assert torch.all(output == (1 if fused else 3))
     assert ("shared_l1_weights" in launches[-1]) == fused
+
+
+@pytest.mark.parametrize("dp_num_tokens", [None, [0, 2, 4, 3]])
+@pytest.mark.parametrize("build", ["new", "old", "upstream_only"])
+@pytest.mark.parametrize(
+    "weight_format,shared_dtype",
+    [
+        (MEGA_MOE_MXFP4, torch.float8_e4m3fn),
+        (MEGA_MOE_NVFP4, torch.float8_e4m3fn),
+        (MEGA_MOE_NVFP4, torch.bfloat16),
+        (MEGA_MOE_BF16, torch.bfloat16),
+    ],
+)
+def test_deep_gemm_mega_moe_block_m_follows_mean_tokens_per_rank(
+    monkeypatch, weight_format, shared_dtype, build, dp_num_tokens
+):
+    """Each rank's experts receive the tokens of every rank, so with uneven DP
+    ranks the kernel picks BLOCK_M from the mean tokens per EP rank
+    (`num_tokens_for_block_m`), and scaled shared-expert inputs are laid out by
+    the BLOCK_M of the same count. Builds whose SM100 kernels do not run the
+    argument keep this rank's count: older ones, and ones with only upstream's
+    `*_inference` argument, whose `fp8_fp4_mega_moe` still asserts SM90."""
+    monkeypatch.setattr(
+        DeepGemmMegaMoEExperts, "_kernel_fuses_shared_experts", lambda self, spec: True
+    )
+    launches, block_m_num_tokens, staged_block_m = [], [], []
+
+    def with_hint(y, l1, l2, symm_buffer, num_tokens_for_block_m=None, **kwargs):
+        launches.append(num_tokens_for_block_m)
+
+    def sm90_hint(y, l1, l2, symm_buffer, num_tokens_for_block_m=None, **kwargs):
+        assert is_sm90 or num_tokens_for_block_m is None, "SM90-only"
+        launches.append(num_tokens_for_block_m)
+
+    def without_hint(y, l1, l2, symm_buffer, **kwargs):
+        assert "num_tokens_for_block_m" not in kwargs
+        launches.append(None)
+
+    def get_block_m(num_ranks, num_experts, num_max_tokens, num_tokens, *args):
+        block_m_num_tokens.append(num_tokens)
+        return 8
+
+    def stage(*args, shared_block_m=None, **kwargs):
+        staged_block_m.append(shared_block_m)
+
+    new = build == "new"
+    monkeypatch.setattr(
+        "vllm.utils.deep_gemm._import_deep_gemm",
+        lambda: SimpleNamespace(
+            fp8_fp4_mega_moe=with_hint if new else sm90_hint,
+            fp8_fp4_mega_moe_inference=without_hint if build == "old" else with_hint,
+            bf16_mega_moe=with_hint if new else without_hint,
+            nvfp4_mega_moe=with_hint if new else without_hint,
+            get_block_m_for_mega_moe=get_block_m,
+            get_block_m_for_nvfp4_mega_moe=get_block_m,
+        ),
+    )
+    module = "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe"
+    dp_metadata = None
+    if dp_num_tokens is not None:
+        dp_metadata = SimpleNamespace(
+            num_tokens_across_dp_cpu=torch.tensor(dp_num_tokens)
+        )
+    forward_context = SimpleNamespace(dp_metadata=dp_metadata, is_padding=None)
+    monkeypatch.setattr(f"{module}.prepare_megamoe_inputs", stage)
+    monkeypatch.setattr(f"{module}.prepare_megamoe_nvfp4_inputs", stage)
+    monkeypatch.setattr(f"{module}.is_forward_context_available", lambda: True)
+    monkeypatch.setattr(f"{module}.get_forward_context", lambda: forward_context)
+    monkeypatch.setattr(f"{module}.get_ep_group", lambda: SimpleNamespace(world_size=4))
+    scaled = shared_dtype == torch.float8_e4m3fn
+    experts = _make_experts(
+        num_experts=8,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=1,
+        hidden_size=128,
+        intermediate_size=128,
+        weight_format=weight_format,
+        shared_experts=_shared_mlp(
+            128, 128, shared_dtype, torch.float8_e8m0fnu if scaled else None
+        ),
+    )
+    assert experts.has_fused_shared_experts
+    symm_buffer = SimpleNamespace(
+        x=torch.empty(4, 128),
+        x_sf=torch.empty(4, 1),
+        x_scales=torch.empty(4),
+        topk_idx=torch.empty(4, 1),
+        topk_weights=torch.empty(4, 1),
+        shared_l1_acts=torch.empty(4, 128),
+        shared_l1_acts_sf=torch.empty(128, 1),
+        num_max_tokens_per_rank=4,
+    )
+    monkeypatch.setattr(experts, "get_symm_buffer", lambda: symm_buffer)
+    monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
+
+    hidden_states = torch.zeros(2, 128, dtype=torch.bfloat16)
+    experts(hidden_states, torch.ones(2, 1), torch.zeros(2, 1, dtype=torch.int64))
+
+    # SM90 hosts run the SM90 kernel, which always takes the hint
+    takes_hint = new or experts.weight_format.sm90
+    assert experts._block_m_from_mean_tokens == takes_hint
+    # 2 local tokens; cdiv(0 + 2 + 4 + 3, 4 EP ranks) = 3 with DP metadata
+    mean_num_tokens = 2 if dp_num_tokens is None else 3
+    assert launches == [mean_num_tokens if takes_hint else None]
+    expected = [mean_num_tokens if takes_hint else 2] if scaled else []
+    assert block_m_num_tokens == expected
+    assert staged_block_m == [8 if scaled else None]
 
 
 def _reference_fp8_cast(x: torch.Tensor, hidden_quant):

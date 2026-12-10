@@ -29,8 +29,8 @@ steps:
   - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
   - tests/entrypoints/openai/completion/test_token_in_token_out.py
   - tests/entrypoints/openai/test_chunked_prompt.py
-
-  # - tests/entrypoints/openai/completion/test_prompt_validation.py
+  - tests/entrypoints/openai/completion/test_prompt_validation.py
+  - tests/entrypoints/openai/chat_completion/test_batched_chat_completions.py
   - tests/entrypoints/launchers/test_shutdown.py
   - tests/entrypoints/openai/test_return_token_ids.py
   - tests/entrypoints/openai/test_return_tokens_as_ids.py
@@ -54,13 +54,13 @@ steps:
   - pytest -v -s tests/entrypoints/openai/chat_completion/test_thinking_token_budget.py -k "not qwen35"
   - pytest -v -s tests/entrypoints/openai/chat_completion/test_root_path.py
   - pytest -v -s tests/entrypoints/openai/chat_completion/test_enable_force_include_usage.py
-  # test_batch_completions also sends beam search, which the Rust frontend rejects.
-  - pytest -v -s tests/entrypoints/openai/completion/test_completion.py -k "not test_batch_completions"
+  - pytest -v -s tests/entrypoints/openai/completion/test_completion.py
   - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
   - pytest -v -s tests/entrypoints/openai/completion/test_token_in_token_out.py
   - pytest -v -s tests/entrypoints/openai/test_chunked_prompt.py
-
-  # - pytest -v -s entrypoints/openai/completion/test_prompt_validation.py -k "not prompt_embeds"
+  - pytest -v -s tests/entrypoints/openai/completion/test_prompt_validation.py -k "not prompt_embeds"
+  # The Rust frontend does not serve /v1/chat/completions/batch.
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_batched_chat_completions.py -k "test_inference_invalid_model_error_is_bounded and not batch-chat"
   # test_shutdown_on_engine_failure launches the Python API server directly, not the Rust frontend.
   - pytest -v -s tests/entrypoints/launchers/test_shutdown.py -k "not engine_failure"
   - pytest -v -s tests/entrypoints/openai/test_return_token_ids.py
@@ -100,6 +100,8 @@ steps:
       - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
       - tests/entrypoints/openai/completion/test_token_in_token_out.py
       - tests/entrypoints/openai/test_chunked_prompt.py
+      - tests/entrypoints/openai/completion/test_prompt_validation.py
+      - tests/entrypoints/openai/chat_completion/test_batched_chat_completions.py
       - tests/entrypoints/launchers/test_shutdown.py
       - tests/entrypoints/openai/test_return_token_ids.py
       - tests/entrypoints/openai/test_return_tokens_as_ids.py
@@ -124,6 +126,7 @@ steps:
   - tests/utils.py
   - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
   - tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
+  - tests/entrypoints/scale_out/token_in_token_out/test_serving_multimodal_tokens.py
   - tests/entrypoints/serve/instrumentator/test_basic.py
   - tests/entrypoints/serve/instrumentator/test_metrics.py
   - tests/entrypoints/serve/lora/test_lora_adapters.py
@@ -143,15 +146,17 @@ steps:
   - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
   - pytest -v -s tests/entrypoints/serve/instrumentator/test_basic.py
   - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
+  # The Rust frontend has no multimodal processor cache, so it rejects cache-only features, and
+  # it does not implement --mm-tensor-refs-config (S3 kwargs_refs).
+  - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_multimodal_tokens.py -k "not kwargs_refs and not bad_reference" --deselect "tests/entrypoints/scale_out/token_in_token_out/test_serving_multimodal_tokens.py::test_features_with_content_parts[True]"
   # run_batch drives the Python batch runner, not a server. The multimodal model (SmolVLM,
   # Idefics3) has no Rust processor, so the Rust frontend refuses to start it.
   - pytest -v -s tests/entrypoints/serve/instrumentator/test_metrics.py -k "not run_batch and not multimodal"
   # The Rust frontend does not implement /tokenizer_info.
   - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
   - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenize_matches_chat.py
-  # The Rust frontend loads runtime LoRA paths only under VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES and
-  # rejects beam search.
-  - VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=/ pytest -v -s tests/entrypoints/serve/lora/test_lora_adapters.py -k "not test_beam_search_with_lora_adapters"
+  # The Rust frontend loads runtime LoRA paths only under VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES.
+  - VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=/ pytest -v -s tests/entrypoints/serve/lora/test_lora_adapters.py
   # test_v2_endpoint_accepts_valid_api_token calls /v2/embed; the Rust frontend serves no pooling routes.
   - pytest -v -s tests/entrypoints/serve/middleware/test_optional_middleware.py -k "not test_v2_endpoint_accepts_valid_api_token"
   # The Rust frontend ignores --api-server-count and runs one server, so this only checks the flag is accepted.
@@ -179,6 +184,7 @@ steps:
       - tests/utils.py
       - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
       - tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
+      - tests/entrypoints/scale_out/token_in_token_out/test_serving_multimodal_tokens.py
       - tests/entrypoints/serve/instrumentator/test_basic.py
       - tests/entrypoints/serve/instrumentator/test_metrics.py
       - tests/entrypoints/serve/lora/test_lora_adapters.py
@@ -197,7 +203,7 @@ steps:
 - label: ":nvidia: (H200 MIG 18GB) Rust Frontend Core Correctness"
   key: rust-frontend-core-correctness
   automatic_shard: true
-  timeout_in_minutes: 20
+  timeout_in_minutes: 25
   device: h200_18gb
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
@@ -206,11 +212,13 @@ steps:
   - tests/utils.py
   - tests/entrypoints/openai/correctness/test_lmeval.py
   - tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+  - tests/v1/determinism/test_online_batch_invariance.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
   - pytest -v -s tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+  - pytest -v -s tests/v1/determinism/test_online_batch_invariance.py
   mirror:
     amd:
       automatic_shard: true
@@ -226,6 +234,7 @@ steps:
       - tests/utils.py
       - tests/entrypoints/openai/correctness/test_lmeval.py
       - tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+      - tests/v1/determinism/test_online_batch_invariance.py
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) Rust Frontend Chat Completions"
@@ -284,6 +293,8 @@ steps:
     tests/tool_use
     --ignore=tests/tool_use/mistral
     --models=llama3.2
+  # Hermes 3's chat template takes the length of an undefined `tools`.
+  - pytest -v -s tests/tool_use/test_chat_completions.py --models=hermes -k "without_tools or with_empty_tools"
   - pytest -v -s tests/entrypoints/openai/chat_completion/test_completion_with_function_calling.py
   - pytest -v -s tests/entrypoints/tool_parsers/test_granite4_tool_parser.py
   - pytest -v -s tests/entrypoints/tool_parsers/test_hermes_tool_parser.py
@@ -318,6 +329,7 @@ steps:
   - vllm/entrypoints/openai/
   - tests/utils.py
   - tests/entrypoints/openai/responses
+  - tests/entrypoints/multimodal/openai/responses/test_image.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -331,6 +343,10 @@ steps:
   - pytest -v -s tests/entrypoints/openai/responses/test_namespace_tool_separator.py
   - pytest -v -s tests/entrypoints/openai/responses/test_structured_output.py
   - pytest -v -s tests/entrypoints/openai/responses/test_simple.py -k "not enable_response_messages and not streaming_logprobs"
+  # The base64 cases are the successful data-URL requests. The URL cases fetch from a local
+  # asset server, and the Rust frontend does not fetch media from loopback hosts;
+  # test_hf_processor_error_reason matches the Python HF processor's error text.
+  - pytest -v -s tests/entrypoints/multimodal/openai/responses/test_image.py -k base64encoded
   mirror:
     amd:
       automatic_shard: true
@@ -345,6 +361,7 @@ steps:
       - vllm/entrypoints/openai/
       - tests/utils.py
       - tests/entrypoints/openai/responses
+      - tests/entrypoints/multimodal/openai/responses/test_image.py
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (L4) [Nightly] Rust Frontend Distributed"

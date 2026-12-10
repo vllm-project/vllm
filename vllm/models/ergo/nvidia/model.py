@@ -7,6 +7,7 @@ projection inputs. Module names follow the checkpoint.
 """
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -31,6 +32,12 @@ from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.norm import residual_norm
+from .specialized_decode import specialized_decode_config
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+    from .specialized_decode.decode import SpecializedDecode
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -212,6 +219,27 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         # The shared expert is never a routed (EPLB) expert slot.
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
+        # decode_backend=latency_specialized: a specialized decode executor
+        # over self.model, built by the model state once the weights are loaded.
+        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        self.specialized_decode: SpecializedDecode | None = None
+
+    def build_specialized_decode(self) -> None:
+        from .specialized_decode.decode import SpecializedDecode
+
+        assert self.specialized_decode_config is not None
+        self.specialized_decode = SpecializedDecode(
+            self.model, self.specialized_decode_config
+        )
+
+    def get_model_state_cls(self) -> "type[ModelState]":
+        if self.specialized_decode_config is None:
+            from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+            return DefaultModelState
+        from .model_state import ErgoModelState
+
+        return ErgoModelState
 
     def update_physical_experts_metadata(
         self,
@@ -230,6 +258,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        decode = self.specialized_decode
+        if decode is not None and decode.plan(positions):
+            return decode.run(positions, input_ids, inputs_embeds)
         return self.model(input_ids, positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
