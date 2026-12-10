@@ -8,6 +8,12 @@ import torch
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
+    shape_dynamic_skinny_fp8_block_gemm,
+)
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm_plans import (
+    get_skinny_fp8_block_gemm_plan,
+)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
@@ -347,7 +353,7 @@ _dynamic_flashinfer_deepgemm_blockscale_gemm_op = eager_bypass_custom_op(
 
 
 class FlashInferTrtllmFp8BlockLinearKernel(CutlassFp8BlockLinearKernel):
-    """CUTLASS block-FP8 GEMM that runs FlashInfer's TRT-LLM kernel for small M."""
+    """CUTLASS block-FP8 GEMM that runs a planned skinny or TRT-LLM GEMM for small M."""
 
     @classmethod
     def is_supported(cls, compute_capability=None):
@@ -374,6 +380,13 @@ class FlashInferTrtllmFp8BlockLinearKernel(CutlassFp8BlockLinearKernel):
             return False, "Supports only 128x128 weight blocks."
         return True, None
 
+    def process_weights_after_loading(self, layer: torch.nn.Module):
+        super().process_weights_after_loading(layer)
+        plan = get_skinny_fp8_block_gemm_plan(*self.config.weight_shape)
+        if plan is not None:
+            # Compiled during JIT warm-up, before CUDA graph capture.
+            shape_dynamic_skinny_fp8_block_gemm.register_warmup(tuple(plan.values()))
+
     def apply_block_scaled_mm(
         self,
         A: torch.Tensor,
@@ -389,6 +402,9 @@ def _trtllm_cutlass_fp8_block_gemm_impl(
 ) -> torch.Tensor:
     m, k = A.shape
     n = B.shape[0]
+    config = (get_skinny_fp8_block_gemm_plan(n, k) or {}).get(m)
+    if config is not None and (m == 1 or As.stride(0) == 1) and Bs.is_contiguous():
+        return shape_dynamic_skinny_fp8_block_gemm(A, As, B, Bs, config)
     # TRT-LLM has no config for K % 256 != 0. On SM100 it is 1.03-1.54x faster than
     # CUTLASS for m * n <= 2^18 and 1-4% slower at K >= 7168 with 6144 <= N <= 8192.
     if (

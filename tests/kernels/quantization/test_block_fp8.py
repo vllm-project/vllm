@@ -20,6 +20,9 @@ from vllm.model_executor.kernels.linear import (
     CutlassFp8BlockLinearKernel,
     Fp8LinearLayerConfig,
 )
+from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm_plans import (
+    SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
+)
 from vllm.model_executor.kernels.linear.fp8.b12x import (
     B12xFp8BlockLinearKernel,
     _run_b12x_fp8_block_scaled_mm,
@@ -581,7 +584,7 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
     not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
     reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
 )
-@pytest.mark.parametrize("M", [1, 7, 32, 33, 64, 512])
+@pytest.mark.parametrize("M", [1, 2, 4, 7, 16, 32, 33, 64, 512])
 @pytest.mark.parametrize(
     "N,K",
     [
@@ -589,15 +592,26 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
         (2048, 4096),
         (1024, 2048),
         (2048, 512),
+        (512, 2048),
+        (6144, 2048),
+        (4608, 2048),
+        (2048, 2048),
         (4096, 256),
         (2048, 384),  # K % 256 != 0: falls back to CUTLASS
         (576, 7168),
         (8192, 7168),
     ],
 )
+@pytest.mark.parametrize("skinny_plans", [False, True])
 @torch.inference_mode()
-def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
-    """The TRT-LLM / CUTLASS block-FP8 op must equal `cutlass_scaled_mm` bit for bit."""
+def test_w8a8_block_fp8_trtllm_matmul(M, N, K, skinny_plans, monkeypatch):
+    """The op runs the planned skinny GEMM, else equals `cutlass_scaled_mm` exactly."""
+    plans = SM103_SKINNY_FP8_BLOCK_GEMM_PLANS if skinny_plans else {}
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.fp8.flashinfer."
+        "get_skinny_fp8_block_gemm_plan",
+        lambda n, k: plans.get((n, k)),
+    )
     torch.manual_seed(0)
     fp8 = torch.float8_e4m3fn
     A = (torch.randn(M, K, device="cuda") / 4).to(fp8)
@@ -607,5 +621,14 @@ def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
     ref = ops.cutlass_scaled_mm(
         A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
     )
-    out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
-    assert torch.equal(out, ref)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as p:
+        out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
+        torch.accelerator.synchronize()
+    ran_skinny = any("CuteSkinnyFp8BlockGemm" in e.name for e in p.events())
+    assert ran_skinny == (M in plans.get((N, K), {}))
+    if ran_skinny:
+        # Same operands; only the FP32 summation order differs.
+        atol = ref.float().abs().max().item() * 2**-8
+        torch.testing.assert_close(out, ref, rtol=2**-7, atol=atol)
+    else:
+        assert torch.equal(out, ref)
