@@ -521,6 +521,9 @@ def build(key: Build):
     lay, _ = scratch_layout(S)
     play, _ = peer_layout(S)
     PF_GU = 2 if S == 8 else 1  # gate_up tasks in flight
+    # 8 rows build without LLVM's IR load/store vectorizer (see the launcher), so
+    # the LDS reads it would merge are written as vectors where they matter
+    NO_LSV = S == 8
     # 16 rows: CTAs ER_CTA .. ER_CTA + ER_NR - 1 route (one token a wave) and publish the
     # table; every CTA issues its h_raw loads before it waits for the table
     ER = S == 16
@@ -1189,10 +1192,24 @@ def build(key: Build):
             sss.append(ss)
         tok_sums(sss, tok, lane, wave)
         gpu.barrier()
+        tots = []
         for t in range_constexpr(S):
-            tot = fx.Float32(0.0)
-            for w in range_constexpr(WAVES):
-                tot = tot + fx.ptr_load(tok + (w * S + t))
+            if const_expr(NO_LSV):
+                # the wave partials of 4 tokens as one 16-byte read a wave (same
+                # summation order per token)
+                if const_expr(t % 4 == 0):
+                    tots = [fx.Float32(0.0) for _ in range(4)]
+                    for w in range_constexpr(WAVES):
+                        v4 = fx.ptr_load(
+                            tok + (w * S + t), fx.Vector.make_type(4, fx.Float32)
+                        )
+                        for j in range_constexpr(4):
+                            tots[j] = tots[j] + v4[j]
+                tot = tots[t % 4]
+            else:
+                tot = fx.Float32(0.0)
+                for w in range_constexpr(WAVES):
+                    tot = tot + fx.ptr_load(tok + (w * S + t))
             rs = hw_rsq(tot * fx.Float32(1.0 / DM) + fx.Float32(PRE_EPS))
             outw = []
             for d in range_constexpr(4):
@@ -2960,6 +2977,16 @@ def build(key: Build):
             (w_pre_s, w_pp_s, w_qkvg_s) if F8 else (),
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
+    if NO_LSV:
+        # The IR load/store vectorizer merges neighbouring kernel-argument loads into
+        # 8-16 dword scalar tuples. Under the kernel's SGPR pressure those tuples are
+        # spilled to VGPR lanes and read back with v_readlane, while single 2-dword
+        # argument loads are instead re-issued next to their uses. That trade favours
+        # the 8-row build; at 16 rows the re-issued loads sit on the critical path.
+        launch.compile_hints["llvm_options"] = {
+            **launch.compile_hints.get("llvm_options", {}),
+            "amdgpu-load-store-vectorizer": False,
+        }
     _BUILDS[key] = compiled_once(launch)
     return _BUILDS[key]
 
