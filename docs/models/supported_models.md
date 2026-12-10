@@ -802,9 +802,7 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
     LoRA and `--enable-return-routed-experts` are not supported on ROCm.
     MXFP8 experts quantize their activations on CDNA3 and CDNA4 (W8A8); NVFP4 experts,
-    and every expert on RDNA4, use bf16 activations (W4A16/W8A16). Set
-    `VLLM_INKLING2_ROCM_ACT_QUANT=1` to quantize the activations of every expert
-    (matching the NVIDIA Blackwell path), or `0` to keep all of them in bf16.
+    and every expert on RDNA4, use bf16 activations (W4A16/W8A16).
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
