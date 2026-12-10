@@ -11,6 +11,7 @@ Planar head-major sub-block layout `(num_blocks, n_sub, Hk, sub_bytes)`:
 from __future__ import annotations
 
 import os
+import weakref
 from dataclasses import dataclass, replace
 
 import torch
@@ -65,6 +66,26 @@ _POS_CB: dict[int, tuple[float, ...]] = {
 _LM_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 _CB_FP16_CACHE: dict[tuple[int, str], torch.Tensor] = {}
 _UNPACK_CB5_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
+_R_CAST_CACHE: dict[
+    tuple[int, str, torch.dtype],
+    tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor],
+] = {}
+
+
+def _cast_r(R: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if R.device == device and R.dtype == dtype:
+        return R
+    key = (id(R), str(device), dtype)
+    entry = _R_CAST_CACHE.get(key)
+    if entry is not None and entry[0]() is R:
+        return entry[1]
+    out = R.to(device=device, dtype=dtype).contiguous()
+    if len(_R_CAST_CACHE) >= 128:
+        _R_CAST_CACHE.clear()
+    _R_CAST_CACHE[key] = (weakref.ref(R), out)
+    return out
+
+
 _ATTN_LAYER_TYPES = frozenset(
     {"full_attention", "attention", "sliding_attention", "swa"}
 )
@@ -459,16 +480,10 @@ def _choose_num_splits(
     n_tiles = max(1, (max_seq_len + tile_t - 1) // tile_t)
     if n_tiles <= 2:
         return 1
-    if max_seq_len < 1024:
-        ns = 8 if B * Hk <= 32 else 4
-    elif max_seq_len < 4096:
-        ns = 16 if B * Hk <= 32 else 8
-    elif max_seq_len < 65536:
-        ns = 32 if (B * Hk <= 64 or is_xpu) else 16
-    else:
-        ns = 64 if (B * Hk <= 64 or is_xpu) else 32
-    m = min(ns, n_tiles)
-    return 1 << (m.bit_length() - 1)
+    target = 512 if is_xpu else 256
+    cap = 64 if max_seq_len >= 65536 else 32
+    ns = min(cap, max(1, target // max(1, B * Hk)), n_tiles)
+    return 1 << (ns.bit_length() - 1)
 
 
 if HAVE_TRITON:
@@ -1233,7 +1248,7 @@ if HAVE_TRITON:
         )
 
     @triton.jit
-    def _manifold_tail_append_kernel(
+    def _manifold_tail_update_and_flush_kernel(
         k_rot_ptr,
         v_rot_ptr,
         block_table_ptr,
@@ -1243,6 +1258,9 @@ if HAVE_TRITON:
         sink_v_ptr,
         kv_bf16_ptr,
         tail_blk_table_ptr,
+        kv_sub_ptr,
+        cb_ptr,
+        thr_ptr,
         stride_kb,
         stride_kh,
         stride_vb,
@@ -1254,54 +1272,6 @@ if HAVE_TRITON:
         stride_ts,
         stride_tt,
         stride_th,
-        HEAD_DIM: tl.constexpr,
-        HAS_EXACT_SINKS: tl.constexpr,
-        TOKS_PER_BLK: tl.constexpr,
-        STRIDE_TBT: tl.constexpr,
-        HK_CONST: tl.constexpr,
-    ):
-        pid_b, pid_h = tl.program_id(0), tl.program_id(1)
-        seq_len = tl.load(seq_lens_ptr + pid_b)
-        if seq_len <= 0:
-            return
-        pos = seq_len - 1
-        off = pos & 63
-        offs_d = tl.arange(0, HEAD_DIM)
-        kv = tl.load(k_rot_ptr + pid_b * stride_kb + pid_h * stride_kh + offs_d).to(
-            tl.bfloat16
-        )
-        vv = tl.load(v_rot_ptr + pid_b * stride_vb + pid_h * stride_vh + offs_d).to(
-            tl.bfloat16
-        )
-        if HAS_EXACT_SINKS and pos < 4:
-            blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
-            s_slot = tl.load(blk_to_sink_ptr + blk0)
-            if s_slot >= 0:
-                sk_off = s_slot * stride_sks + pos * stride_skt + pid_h * stride_skh
-                tl.store(sink_k_ptr + sk_off + offs_d, kv)
-                tl.store(sink_v_ptr + sk_off + offs_d, vv)
-        tb_i = off // TOKS_PER_BLK
-        tb_off = off - tb_i * TOKS_PER_BLK
-        t_phys = tl.load(tail_blk_table_ptr + pid_b * STRIDE_TBT + tb_i).to(tl.int64)
-        if t_phys <= 0:
-            return
-        kt = kv_bf16_ptr + t_phys * stride_ts + tb_off * stride_tt + pid_h * stride_th
-        tl.store(kt + offs_d, kv)
-        tl.store(kt + HK_CONST * HEAD_DIM + offs_d, vv)
-
-    @triton.jit
-    def _manifold_tail_flush_kernel(
-        block_table_ptr,
-        seq_lens_ptr,
-        kv_bf16_ptr,
-        tail_blk_table_ptr,
-        kv_sub_ptr,
-        cb_ptr,
-        thr_ptr,
-        stride_btb,
-        stride_ts,
-        stride_tt,
-        stride_th,
         stride_cb,
         stride_cs,
         stride_ch,
@@ -1309,22 +1279,64 @@ if HAVE_TRITON:
         HEAD_DIM: tl.constexpr,
         BITS: tl.constexpr,
         V_USE_PROJ_EXACT: tl.constexpr,
+        DO_APPEND: tl.constexpr,
+        HAS_EXACT_SINKS: tl.constexpr,
         TOKS_PER_BLK: tl.constexpr,
         STRIDE_TBT: tl.constexpr,
         HK_CONST: tl.constexpr,
     ):
+        """Fused single-launch BlockPool tail append + conditional 64-tok DC flush."""
+        pid_b, pid_h = tl.program_id(0), tl.program_id(1)
+        seq_len = tl.load(seq_lens_ptr + pid_b)
+        if seq_len <= 0:
+            return
+        offs_d = tl.arange(0, HEAD_DIM)
+        if DO_APPEND:
+            pos = seq_len - 1
+            off = pos & 63
+            kv = tl.load(k_rot_ptr + pid_b * stride_kb + pid_h * stride_kh + offs_d).to(
+                tl.bfloat16
+            )
+            vv = tl.load(v_rot_ptr + pid_b * stride_vb + pid_h * stride_vh + offs_d).to(
+                tl.bfloat16
+            )
+            if HAS_EXACT_SINKS and pos < 4:
+                blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
+                s_slot = tl.load(blk_to_sink_ptr + blk0)
+                if s_slot >= 0:
+                    sk_off = s_slot * stride_sks + pos * stride_skt + pid_h * stride_skh
+                    tl.store(sink_k_ptr + sk_off + offs_d, kv)
+                    tl.store(sink_v_ptr + sk_off + offs_d, vv)
+            tb_i = off // TOKS_PER_BLK
+            tb_off = off - tb_i * TOKS_PER_BLK
+            t_phys = tl.load(tail_blk_table_ptr + pid_b * STRIDE_TBT + tb_i).to(
+                tl.int64
+            )
+            if t_phys <= 0:
+                return
+            kt_a = (
+                kv_bf16_ptr
+                + t_phys * stride_ts
+                + tb_off * stride_tt
+                + pid_h * stride_th
+            )
+            tl.store(kt_a + offs_d, kv)
+            tl.store(kt_a + HK_CONST * HEAD_DIM + offs_d, vv)
+            if (seq_len & 63) != 0:
+                return
+            tl.debug_barrier()
+        else:
+            if (seq_len & 63) != 0:
+                return
+            if tl.load(tail_blk_table_ptr + pid_b * STRIDE_TBT) <= 0:
+                return
+
         PACK_D: tl.constexpr = (HEAD_DIM * BITS) // 8
         V_OFF: tl.constexpr = 64 * PACK_D
         KSC_OFF: tl.constexpr = 2 * V_OFF
         VSC_OFF: tl.constexpr = KSC_OFF + 128
         KMU_OFF: tl.constexpr = VSC_OFF + 128
         VMU_OFF: tl.constexpr = KMU_OFF + HEAD_DIM * 2
-        pid_b, pid_h = tl.program_id(0), tl.program_id(1)
-        seq_len = tl.load(seq_lens_ptr + pid_b)
-        if seq_len <= 0 or (seq_len & 63) != 0:
-            return
-        if tl.load(tail_blk_table_ptr + pid_b * STRIDE_TBT) <= 0:
-            return
         pos_last = seq_len - 1
         sub_idx = pos_last // 64
         blk_idx = pos_last // BLOCK_SIZE
@@ -1336,7 +1348,6 @@ if HAVE_TRITON:
             + sub_in_blk * stride_cs
             + pid_h * stride_ch
         )
-        offs_d = tl.arange(0, HEAD_DIM)
         is_sub0 = sub_idx == 0
         inv_cnt = tl.where(is_sub0, 1.0 / 60.0, 1.0 / 64.0)
         TILE_T: tl.constexpr = 8 if HEAD_DIM >= 256 else 16
@@ -1459,10 +1470,8 @@ if HAVE_TRITON:
             denom = denom + tl.where(valid_any, tl.exp(sink_v - max_lse), 0.0)
         w = ex * tl.where(denom > 0.0, 1.0 / tl.maximum(denom, 1e-30), 0.0)
         mo_base = mid_o_ptr + pid_bq * stride_moq + pid_h * stride_moh
-        acc = tl.zeros((HEAD_DIM,), dtype=tl.float32)
-        for s in tl.static_range(NUM_SPLITS):
-            ws = tl.sum(tl.where(offs_s == s, w, 0.0), axis=0)
-            acc += ws * tl.load(mo_base + s * stride_mos + offs_d)
+        mo = tl.load(mo_base + offs_s[:, None] * stride_mos + offs_d[None, :])
+        acc = tl.sum(w[:, None] * mo, axis=0)
         tl.store(out_rot_ptr + pid_bq * stride_oq + pid_h * stride_oh + offs_d, acc)
 
     @triton.jit
@@ -2203,7 +2212,7 @@ def _compute_full_subblock_dc(
     sorted_idx = full_tok_idx[order].view(M, sub_blk)
     sorted_subs = full_sub_of_tok[order].view(M, sub_blk)[:, 0]
 
-    k_grp, v_grp = k_rot[sorted_idx], v_rot[sorted_idx]
+    k_grp, v_grp = k_rot[sorted_idx].float(), v_rot[sorted_idx].float()
     if sink_token_mask is not None:
         w = (~sink_token_mask[sorted_idx]).float().unsqueeze(-1).unsqueeze(-1)
     else:
@@ -2233,8 +2242,12 @@ def _compute_full_subblock_dc(
     k_gate = torch.zeros((N, Hk), device=device, dtype=torch.uint8)
     v_gate = torch.zeros((N, Hk), device=device, dtype=torch.uint8)
     flat_idx = sorted_idx.reshape(-1)
-    k_rot[flat_idx] = torch.where(gk.unsqueeze(-1), kd, k_grp).reshape(-1, Hk, D)
-    v_rot[flat_idx] = torch.where(gv.unsqueeze(-1), vd, v_grp).reshape(-1, Hk, D)
+    k_rot[flat_idx] = (
+        torch.where(gk.unsqueeze(-1), kd, k_grp).reshape(-1, Hk, D).to(k_rot.dtype)
+    )
+    v_rot[flat_idx] = (
+        torch.where(gv.unsqueeze(-1), vd, v_grp).reshape(-1, Hk, D).to(v_rot.dtype)
+    )
     k_gate[flat_idx] = gk.reshape(-1, Hk).to(torch.uint8)
     v_gate[flat_idx] = gv.reshape(-1, Hk).to(torch.uint8)
     return k_gate, v_gate
@@ -2309,20 +2322,21 @@ def manifold_store(
         )
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
     layout = subblock_layout(D, preset, sub_blk=sub_blk)
-    R_v = R_mat.to(device=key.device, dtype=torch.float32)
-    R_k = (
-        R_k_mat.to(device=key.device, dtype=torch.float32)
-        if R_k_mat is not None
-        else R_v
+    on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
+    work_dtype = (
+        key.dtype if key.dtype in (torch.bfloat16, torch.float16) else torch.float32
     )
-    k_rot = torch.matmul(key.float(), R_k).contiguous()
-    v_rot = torch.matmul(value.float(), R_v).contiguous()
+    R_v = _cast_r(R_mat, key.device, work_dtype)
+    R_k = _cast_r(R_k_mat, key.device, work_dtype) if R_k_mat is not None else R_v
+    k_in = key if key.dtype == work_dtype else key.to(work_dtype)
+    v_in = value if value.dtype == work_dtype else value.to(work_dtype)
+    k_rot = torch.matmul(k_in, R_k).contiguous()
+    v_rot = torch.matmul(v_in, R_v).contiguous()
     sm = (
         slot_mapping
         if slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous()
         else slot_mapping.to(torch.int64).contiguous()
     )
-    on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
     can_triton = (
         HAVE_TRITON and on_gpu and (D & (D - 1)) == 0 and preset.k_bits == preset.v_bits
     )
@@ -2656,7 +2670,7 @@ def manifold_unpack_paged_to_bf16(
             v_out[:ns].copy_(sink_v[s_slot, :ns].to(v_out.dtype))
 
 
-def _launch_tail_flush(
+def _launch_tail_op(
     kv_cache: torch.Tensor,
     bt: torch.Tensor,
     sl: torch.Tensor,
@@ -2664,6 +2678,11 @@ def _launch_tail_flush(
     head_dim: int,
     preset: ManifoldPreset,
     toks_per_blk: int,
+    k_rot: torch.Tensor | None = None,
+    v_rot: torch.Tensor | None = None,
+    blk_to_sink: torch.Tensor | None = None,
+    sink_k: torch.Tensor | None = None,
+    sink_v: torch.Tensor | None = None,
 ) -> None:
     _, block_size, Hk, ss = kv_cache.shape
     kv_sub4d = as_planar_subblocks(kv_cache, TAIL_SUB_BLK)
@@ -2672,15 +2691,39 @@ def _launch_tail_flush(
         if preset.k_bits == 5
         else get_lloyd_max_codebook(preset.k_bits, kv_cache.device)
     )
-    _manifold_tail_flush_kernel[(bt.shape[0], Hk)](
+    do_append = k_rot is not None and v_rot is not None
+    kr = k_rot if k_rot is not None else cb
+    vr = v_rot if v_rot is not None else cb
+    has_sinks = (
+        do_append
+        and blk_to_sink is not None
+        and sink_k is not None
+        and sink_v is not None
+    )
+    b2s_p = blk_to_sink if blk_to_sink is not None and has_sinks else sl
+    sk_p = sink_k if sink_k is not None and has_sinks else kr
+    sv_p = sink_v if sink_v is not None and has_sinks else vr
+    _manifold_tail_update_and_flush_kernel[(bt.shape[0], Hk)](
+        kr,
+        vr,
         bt,
         sl,
+        b2s_p,
+        sk_p,
+        sv_p,
         kv_cache.view(torch.bfloat16),
         tbt,
         kv_sub4d,
         cb,
         thr,
+        kr.stride(0) if do_append else 0,
+        kr.stride(1) if do_append else 0,
+        vr.stride(0) if do_append else 0,
+        vr.stride(1) if do_append else 0,
         bt.stride(0),
+        sk_p.stride(0) if has_sinks else 0,
+        sk_p.stride(1) if has_sinks else 0,
+        sk_p.stride(2) if has_sinks else 0,
         (block_size * Hk * ss) // 2,
         2 * Hk * head_dim,
         head_dim,
@@ -2691,6 +2734,8 @@ def _launch_tail_flush(
         HEAD_DIM=head_dim,
         BITS=preset.k_bits,
         V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+        DO_APPEND=do_append,
+        HAS_EXACT_SINKS=has_sinks,
         TOKS_PER_BLK=toks_per_blk,
         STRIDE_TBT=tbt.stride(0),
         HK_CONST=Hk,
@@ -2711,7 +2756,7 @@ def manifold_tail_update_and_flush(
     sink_k: torch.Tensor | None = None,
     sink_v: torch.Tensor | None = None,
 ) -> None:
-    B, Hk, D = key.shape
+    B, _, D = key.shape
     block_size, ss = kv_cache.shape[1], kv_cache.shape[3]
     if tail_blk_table is None or B == 0 or dc_subblock_size(block_size) != TAIL_SUB_BLK:
         return
@@ -2728,47 +2773,46 @@ def manifold_tail_update_and_flush(
         )
     ):
         return
+    work_dtype = (
+        key.dtype if key.dtype in (torch.bfloat16, torch.float16) else torch.float32
+    )
     k_rot = torch.matmul(
-        key.float(), R_k.to(device=key.device, dtype=torch.float32)
+        key if key.dtype == work_dtype else key.to(work_dtype),
+        _cast_r(R_k, key.device, work_dtype),
     ).contiguous()
     v_rot = torch.matmul(
-        value.float(), R_v.to(device=key.device, dtype=torch.float32)
+        value if value.dtype == work_dtype else value.to(work_dtype),
+        _cast_r(R_v, key.device, work_dtype),
     ).contiguous()
-    bt = block_table.to(torch.int32).contiguous()
-    sl = seq_lens.to(torch.int32).contiguous()
-    tbt = tail_blk_table.to(torch.int32).contiguous()
-    has_sinks = blk_to_sink is not None and sink_k is not None and sink_v is not None
-    b2s_p = blk_to_sink if blk_to_sink is not None and has_sinks else sl
-    sk_p = sink_k if sink_k is not None and has_sinks else k_rot
-    sv_p = sink_v if sink_v is not None and has_sinks else v_rot
-    _manifold_tail_append_kernel[(B, Hk)](
-        k_rot,
-        v_rot,
+    bt = (
+        block_table
+        if block_table.dtype == torch.int32 and block_table.is_contiguous()
+        else block_table.to(torch.int32).contiguous()
+    )
+    sl = (
+        seq_lens
+        if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+        else seq_lens.to(torch.int32).contiguous()
+    )
+    tbt = (
+        tail_blk_table
+        if tail_blk_table.dtype == torch.int32 and tail_blk_table.is_contiguous()
+        else tail_blk_table.to(torch.int32).contiguous()
+    )
+    _launch_tail_op(
+        kv_cache,
         bt,
         sl,
-        b2s_p,
-        sk_p,
-        sv_p,
-        kv_cache.view(torch.bfloat16),
         tbt,
-        k_rot.stride(0),
-        k_rot.stride(1),
-        v_rot.stride(0),
-        v_rot.stride(1),
-        bt.stride(0),
-        sk_p.stride(0) if has_sinks else 0,
-        sk_p.stride(1) if has_sinks else 0,
-        sk_p.stride(2) if has_sinks else 0,
-        (block_size * Hk * ss) // 2,
-        2 * Hk * D,
         D,
-        HEAD_DIM=D,
-        HAS_EXACT_SINKS=has_sinks,
-        TOKS_PER_BLK=toks_per_blk,
-        STRIDE_TBT=tbt.stride(0),
-        HK_CONST=Hk,
+        preset,
+        toks_per_blk,
+        k_rot=k_rot,
+        v_rot=v_rot,
+        blk_to_sink=blk_to_sink,
+        sink_k=sink_k,
+        sink_v=sink_v,
     )
-    _launch_tail_flush(kv_cache, bt, sl, tbt, D, preset, toks_per_blk)
 
 
 def manifold_tail_flush_subblock(
@@ -2794,7 +2838,7 @@ def manifold_tail_flush_subblock(
     k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, head_dim)
     if k_tail <= 0 or toks_per_blk <= 0:
         return
-    _launch_tail_flush(
+    _launch_tail_op(
         kv_cache,
         block_table_row.unsqueeze(0).to(torch.int32).contiguous(),
         torch.tensor([completed_seq_len], device=kv_cache.device, dtype=torch.int32),
@@ -2925,32 +2969,37 @@ def _launch_splitk(
         num_warps=4,
     )
 
-    out_rot = torch.empty((B, q_len, Hq, D), device=q_rot.device, dtype=torch.float32)
-    mo_f = mid_o.view(B * q_len, Hq, ns, D)
-    ml_f = mid_lse.view(B * q_len, Hq, ns)
-    or_f = out_rot.view(B * q_len, Hq, D)
-    s_ptr = (
-        sinks.to(device=q_rot.device, dtype=torch.float32).contiguous()
-        if sinks is not None
-        else ml_f
-    )
-    _manifold_splitk_combine_kernel[(B * q_len, Hq)](
-        mo_f,
-        ml_f,
-        s_ptr,
-        or_f,
-        mo_f.stride(0),
-        mo_f.stride(1),
-        mo_f.stride(2),
-        ml_f.stride(0),
-        ml_f.stride(1),
-        or_f.stride(0),
-        or_f.stride(1),
-        NUM_SPLITS=ns,
-        HEAD_DIM=D,
-        HAS_SINKS=sinks is not None,
-        num_warps=4,
-    )
+    if ns == 1 and sinks is None:
+        out_rot = mid_o.squeeze(3)
+    else:
+        out_rot = torch.empty(
+            (B, q_len, Hq, D), device=q_rot.device, dtype=torch.float32
+        )
+        mo_f = mid_o.view(B * q_len, Hq, ns, D)
+        ml_f = mid_lse.view(B * q_len, Hq, ns)
+        or_f = out_rot.view(B * q_len, Hq, D)
+        s_ptr = (
+            sinks.to(device=q_rot.device, dtype=torch.float32).contiguous()
+            if sinks is not None
+            else ml_f
+        )
+        _manifold_splitk_combine_kernel[(B * q_len, Hq)](
+            mo_f,
+            ml_f,
+            s_ptr,
+            or_f,
+            mo_f.stride(0),
+            mo_f.stride(1),
+            mo_f.stride(2),
+            ml_f.stride(0),
+            ml_f.stride(1),
+            or_f.stride(0),
+            or_f.stride(1),
+            NUM_SPLITS=ns,
+            HEAD_DIM=D,
+            HAS_SINKS=sinks is not None,
+            num_warps=4,
+        )
     return torch.matmul(out_rot, R_v.T).to(out_dtype)
 
 
@@ -2975,12 +3024,8 @@ def manifold_paged_verify_attention(
         if (sliding_window is not None and sliding_window > 0)
         else 0
     )
-    R_v = R_mat.to(device=query.device, dtype=torch.float32)
-    R_q = (
-        R_q_mat.to(device=query.device, dtype=torch.float32)
-        if R_q_mat is not None
-        else R_v
-    )
+    R_v = _cast_r(R_mat, query.device, torch.float32)
+    R_q = _cast_r(R_q_mat, query.device, torch.float32) if R_q_mat is not None else R_v
     sl = (
         seq_len_tensor
         if seq_len_tensor is not None
@@ -3033,12 +3078,8 @@ def manifold_paged_decode_attention(
         else 0
     )
     on_gpu = query.is_cuda or getattr(query, "is_xpu", False)
-    R_v = R_mat.to(device=query.device, dtype=torch.float32)
-    R_q = (
-        R_q_mat.to(device=query.device, dtype=torch.float32)
-        if R_q_mat is not None
-        else R_v
-    )
+    R_v = _cast_r(R_mat, query.device, torch.float32)
+    R_q = _cast_r(R_q_mat, query.device, torch.float32) if R_q_mat is not None else R_v
     if (
         HAVE_TRITON
         and on_gpu

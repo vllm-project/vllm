@@ -677,10 +677,14 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         )
         if k_tail <= 0 or toks_per_blk <= 0:
             return
-        R_f32 = R.to(device=key.device, dtype=torch.float32)
-        R_k_f32 = getattr(layer, "_mkv_R_k", R_f32).to(
-            device=key.device, dtype=torch.float32
-        )
+        R_v_bf16 = getattr(layer, "_mkv_R_v_bf16", None)
+        if R_v_bf16 is None:
+            R_v_bf16 = R.to(device=key.device, dtype=torch.bfloat16)
+        R_k_bf16 = getattr(layer, "_mkv_R_k_bf16", None)
+        if R_k_bf16 is None:
+            R_k_bf16 = getattr(layer, "_mkv_R_k", R).to(
+                device=key.device, dtype=torch.bfloat16
+            )
         t_blk0_list = self._get_tail_blk0_list(attn_metadata, tail_blk_table)
 
         for r in range(num_reqs):
@@ -699,12 +703,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
                 c_rem = cached_len & 63
                 need = 64 - c_rem
                 take = min(need, q_len)
-                k_add = torch.matmul(key[s : s + take].float(), R_k_f32).to(
-                    torch.bfloat16
-                )
-                v_add = torch.matmul(value[s : s + take].float(), R_f32).to(
-                    torch.bfloat16
-                )
+                k_add = torch.matmul(key[s : s + take].to(torch.bfloat16), R_k_bf16)
+                v_add = torch.matmul(value[s : s + take].to(torch.bfloat16), R_v_bf16)
                 bp_tail_write_slice(kv_cache, t_row, c_rem, k_add, v_add, toks_per_blk)
                 if take == need:
                     manifold_tail_flush_subblock(
@@ -720,12 +720,8 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
 
             rem = kv_len & 63
             if rem > 0 and q_len >= rem:
-                k_tail_s = torch.matmul(key[e - rem : e].float(), R_k_f32).to(
-                    torch.bfloat16
-                )
-                v_tail_s = torch.matmul(value[e - rem : e].float(), R_f32).to(
-                    torch.bfloat16
-                )
+                k_tail_s = torch.matmul(key[e - rem : e].to(torch.bfloat16), R_k_bf16)
+                v_tail_s = torch.matmul(value[e - rem : e].to(torch.bfloat16), R_v_bf16)
                 bp_tail_write_slice(
                     kv_cache, t_row, 0, k_tail_s, v_tail_s, toks_per_blk
                 )

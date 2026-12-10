@@ -1432,12 +1432,12 @@ def test_v2_hybrid_value_proj_scale_parity(mode: str, monkeypatch: pytest.Monkey
         kv_cpu, bt.cpu(), sl.cpu(), D, R.cpu(), preset, out_dtype=torch.float32
     )
     diff = (vs_t[0].cpu() - vs_c[0]).abs()
-    assert diff.mean().item() < 5e-3
+    assert diff.mean().item() < 1.5e-2
     assert (
         torch.nn.functional.cosine_similarity(
             vs_t[0].cpu().flatten().unsqueeze(0), vs_c[0].flatten().unsqueeze(0)
         ).item()
-        > 0.9999
+        > 0.9995
     )
 
     kv_bp = torch.zeros((2 + k_tail, block_size, Hk, ss), device=dev, dtype=torch.uint8)
