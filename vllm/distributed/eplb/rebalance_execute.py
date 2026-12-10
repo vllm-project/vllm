@@ -316,6 +316,8 @@ def move_to_buffer(
     layer_idx: int = 0,
     enable_migration_batching: bool = False,
     migration_batches: list[list[MigrationFlow]] | None = None,
+    defer_execute: bool = False,
+    batch_local_copies: bool = False,
 ) -> TransferMetadata:
     """Rearranges expert weights during EPLB rebalancing.
 
@@ -334,6 +336,11 @@ def move_to_buffer(
         enable_migration_batching: Schedule remote transfers in batches where
             each rank communicates with at most one peer.
         migration_batches: Optional batches precomputed for this layer.
+        defer_execute: Queue the transfers without executing them; the caller
+            runs the communicator's execute (e.g. `execute_gpu_ordered`).
+        batch_local_copies: Stage the locally received rows with one row-copy
+            launch per weight tensor (`copy_rows`) instead of one `copy_` per
+            (row, tensor); same bytes to the same buffer rows.
 
     Returns:
         TransferMetadata: Metadata needed for completing remote weight transfers.
@@ -387,13 +394,27 @@ def move_to_buffer(
         expert_to_src_map = dict(
             zip(send_expert_ids[:send_count], send_src_rows[:send_count])
         )
-        for dst in dest_indices:
-            expert = new_local_expert_ids[dst]
-            src_local = expert_to_src_map.get(expert, -1)
-            if src_local != -1:
+        if batch_local_copies:
+            buf_rows: list[int] = []
+            src_rows_l: list[int] = []
+            for dst in dest_indices:
+                src_local = expert_to_src_map.get(new_local_expert_ids[dst], -1)
+                if src_local != -1:
+                    buf_rows.append(int(dst))
+                    src_rows_l.append(int(src_local))
+            if buf_rows:
                 with device_stream(stream):
-                    for w, b in zip(expert_weights, expert_weights_buffers):
-                        b[dst].copy_(w[src_local], non_blocking=True)
+                    copy_rows(
+                        expert_weights_buffers, buf_rows, expert_weights, src_rows_l
+                    )
+        else:
+            for dst in dest_indices:
+                expert = new_local_expert_ids[dst]
+                src_local = expert_to_src_map.get(expert, -1)
+                if src_local != -1:
+                    with device_stream(stream):
+                        for w, b in zip(expert_weights, expert_weights_buffers):
+                            b[dst].copy_(w[src_local], non_blocking=True)
     transfer_metadata = TransferMetadata(
         is_unchanged=is_unchanged,
         is_received_locally=is_received_locally,
@@ -405,6 +426,7 @@ def move_to_buffer(
 
     # Migration batching is disabled by default and must be explicitly enabled.
     if enable_migration_batching:
+        assert not defer_execute
         _execute_migration_batches(
             num_local_experts=num_local_experts,
             old_indices=old_indices,
@@ -496,7 +518,8 @@ def move_to_buffer(
             )
 
     # 4. Execute transfers and wait for completion.
-    communicator.execute()
+    if not defer_execute:
+        communicator.execute()
     return transfer_metadata
 
 
@@ -705,6 +728,7 @@ def rearrange_expert_weights_inplace(
     communicator: EplbCommunicator,
     is_profile: bool = False,
     rank_mapping: dict[int, int] | None = None,
+    gpu_ordered: bool = False,
 ) -> None:
     """Rearranges the expert weights in place according to the new expert indices.
 
@@ -726,6 +750,12 @@ def rearrange_expert_weights_inplace(
             This is used during profile run, where we only perform dummy
             communications to reserve enough memory for the buffers.
         rank_mapping: A dictionary mapping old rank to new rank.
+        gpu_ordered: Sync EPLB with a communicator that has
+            `execute_gpu_ordered` (symm_mem; `EPLBConfig.sync_path`): per layer,
+            batched local stages, GPU barriers around one SM push launch per
+            tensor, and the batched copy-back, all enqueued on the current
+            stream with no host wait inside the layer loop. The same rows move
+            to the same slots as the per-layer CPU-barrier path.
 
     """
     if rank_mapping is not None:
@@ -781,6 +811,46 @@ def rearrange_expert_weights_inplace(
         old_global_expert_indices_cpu = old_global_expert_indices.cpu().numpy()
         new_global_expert_indices_cpu = new_global_expert_indices.cpu().numpy()
 
+    if gpu_ordered and _one_slot_per_expert(
+        old_global_expert_indices_cpu, new_global_expert_indices_cpu
+    ):
+        _rearrange_gpu_ordered_r0(
+            old_global_expert_indices_cpu,
+            new_global_expert_indices_cpu,
+            expert_weights,
+            weights_buffer,
+            ep_rank,
+            num_local_physical_experts,
+            communicator,
+        )
+        return
+    if gpu_ordered:
+        assert rank_mapping is None
+        execute_gpu_ordered = communicator.execute_gpu_ordered  # type: ignore[attr-defined]
+        for layer_idx in range(num_moe_layers):
+            transfer_metadata = move_to_buffer(
+                num_local_experts=num_local_physical_experts,
+                old_indices=old_global_expert_indices_cpu[layer_idx],
+                new_indices=new_global_expert_indices_cpu[layer_idx],
+                expert_weights=expert_weights[layer_idx],
+                expert_weights_buffers=weights_buffer,
+                stream=None,
+                ep_rank=ep_rank,
+                communicator=communicator,
+                layer_idx=layer_idx,
+                defer_execute=True,
+                batch_local_copies=True,
+            )
+            execute_gpu_ordered()
+            move_from_buffer(
+                expert_weights=expert_weights[layer_idx],
+                expert_weights_buffers=weights_buffer,
+                transfer_metadata=transfer_metadata,
+                new_indices=new_global_expert_indices_cpu[layer_idx],
+                ep_rank=ep_rank,
+            )
+        return
+
     for layer_idx in range(num_moe_layers):
         transfer_metadata = move_to_buffer(
             num_local_experts=num_local_physical_experts,
@@ -801,6 +871,71 @@ def rearrange_expert_weights_inplace(
             new_indices=new_global_expert_indices_cpu[layer_idx],
             ep_rank=ep_rank,
         )
+
+
+def _one_slot_per_expert(old_map: np.ndarray, new_map: np.ndarray) -> bool:
+    """Every layer of both maps is a permutation of 0..P-1 (no redundant
+    replicas, no empty slots): each logical expert has exactly one old and one
+    new physical slot."""
+    num_slots = old_map.shape[1]
+    ref = np.arange(num_slots)
+    return bool(
+        (np.sort(old_map, axis=1) == ref).all()
+        and (np.sort(new_map, axis=1) == ref).all()
+    )
+
+
+def _rearrange_gpu_ordered_r0(
+    old_map: np.ndarray,
+    new_map: np.ndarray,
+    expert_weights: Sequence[Sequence[torch.Tensor]],
+    weights_buffer: list[torch.Tensor],
+    ep_rank: int,
+    num_local: int,
+    communicator: EplbCommunicator,
+) -> None:
+    """GPU-ordered sync rearrangement when every expert has one slot in each
+    map (no redundant experts), planned with array ops for all layers at once.
+    The moves are the per-layer path's: a changed local row whose new expert
+    was on this rank is staged locally into buffer row = its local row; an
+    expert leaving its rank is pushed by its old rank into the new rank's
+    buffer row = the expert's new local row; every changed row is copied back
+    from the same buffer row. Per layer: local stage, GPU barrier, SM push,
+    GPU barrier, copy-back, all on the current stream."""
+    num_layers, num_slots = new_map.shape
+    lo, hi = ep_rank * num_local, (ep_rank + 1) * num_local
+    layer_ix = np.arange(num_layers)[:, None]
+    # slot of each logical expert in the old / new placement: [L, E]
+    old_pos = np.empty_like(old_map)
+    old_pos[layer_ix, old_map] = np.arange(num_slots)[None, :]
+    new_pos = np.empty_like(new_map)
+    new_pos[layer_ix, new_map] = np.arange(num_slots)[None, :]
+    my_new = new_map[:, lo:hi]  # [L, n] logical expert of each new local row
+    changed = old_map[:, lo:hi] != my_new
+    src_slot = np.take_along_axis(old_pos, my_new, axis=1)  # its old slot
+    local_stage = changed & (src_slot // num_local == ep_rank)
+    # experts this rank sends: old slot here, new slot on another rank
+    my_old = old_map[:, lo:hi]  # [L, n] logical expert of each old local row
+    dst_slot = np.take_along_axis(new_pos, my_old, axis=1)
+    sends = dst_slot // num_local != ep_rank
+    execute_rows = communicator.execute_gpu_ordered_rows  # type: ignore[attr-defined]
+    rows = np.arange(num_local)
+    for layer in range(num_layers):
+        weights = expert_weights[layer]
+        stage = local_stage[layer]
+        if stage.any():
+            copy_rows(
+                weights_buffer,
+                rows[stage].tolist(),
+                weights,
+                (src_slot[layer, stage] - lo).tolist(),
+            )
+        send = sends[layer]
+        d = dst_slot[layer, send]
+        execute_rows(weights, rows[send], d // num_local, d % num_local)
+        back = rows[changed[layer]]
+        if back.size:
+            copy_rows(weights, back.tolist(), weights_buffer, back.tolist())
 
 
 def _map_old_expert_indices_with_rank_mapping(

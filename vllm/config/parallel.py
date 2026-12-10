@@ -244,6 +244,19 @@ class EPLBConfig:
       on CUDA, falls back to "torch_gloo")
     """
 
+    sync_path: Literal["per_layer", "gpu_ordered"] = "gpu_ordered"
+    """Transfer path of a synchronous rearrangement (`use_async=False`):
+    - "gpu_ordered" (default): with the "symm_mem" communicator only: per
+      layer, batched local stages, symmetric-memory GPU barriers around one SM
+      push launch per weight tensor and the batched copy-back, all enqueued on
+      the current stream with no host wait inside the layer loop. Other
+      communicators (and async EPLB) run "per_layer". Measured on a DP4xDCP4
+      EP16 decode: 0.3 s vs 0.9 s per rearrangement (every EP rank stalls);
+      DEP16 prefill 0.16 s vs 0.76-0.91 s.
+    - "per_layer": per layer, a CPU barrier pair around one `copy_` per
+      (row, tensor) (the communicator's `execute`).
+    Both move the same rows to the same slots (bitwise the same weights)."""
+
     initial_placement: str | None = None
     """Expert placement the MoE layers start from: a `.npz` plan holding the
     logical expert of every physical slot per layer (`phys2log`, `layer_ids`,

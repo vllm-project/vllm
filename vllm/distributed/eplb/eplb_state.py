@@ -733,6 +733,12 @@ class EplbState:
                 expert_buffer=expert_buffer,
             )
             expert_buffer = communicator.owned_expert_buffer or expert_buffer
+            if _gpu_ordered_wanted(eplb_config, communicator):
+                # Compile the push kernel and initialize the GPU barrier now.
+                communicator.warmup_gpu_ordered()  # type: ignore[attr-defined]
+                logger.info_once(
+                    "EPLB sync path gpu_ordered: GPU-ordered transfer warmed up."
+                )
             # Compile the copy-back kernels now rather than mid-serving.
             copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
         else:
@@ -1485,6 +1491,14 @@ class EplbState:
                         eplb_model_state.communicator,
                         is_profile,
                         rank_mapping,
+                        gpu_ordered=(
+                            not is_profile
+                            and rank_mapping is None
+                            and _gpu_ordered_wanted(
+                                self.parallel_config.eplb_config,
+                                eplb_model_state.communicator,
+                            )
+                        ),
                     )
 
                     if not is_profile:
@@ -1964,3 +1978,15 @@ def _pad_out_tensor(src: torch.Tensor, dst: torch.Tensor) -> None:
     padded = torch.full(dst.shape, -1, dtype=dst.dtype, pin_memory=PIN_MEMORY)
     padded[..., : src.shape[-1]] = src
     dst.copy_(padded, non_blocking=True)
+
+
+def _gpu_ordered_wanted(eplb_config, communicator) -> bool:
+    """`EPLBConfig.sync_path == "gpu_ordered"` on a sync (not async) EPLB whose
+    communicator offers the GPU-ordered transfer (symm_mem)."""
+    from .eplb_communicator import SymmMemEplbCommunicator
+
+    return (
+        getattr(eplb_config, "sync_path", "per_layer") == "gpu_ordered"
+        and not eplb_config.use_async
+        and isinstance(communicator, SymmMemEplbCommunicator)
+    )

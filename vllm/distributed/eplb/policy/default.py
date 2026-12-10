@@ -16,6 +16,12 @@ import torch
 
 from .abstract import AbstractEplbPolicy, EplbStats
 
+# Packing form. The layer-vectorized greedy (`_balanced_packing_layers`) equals the
+# per-layer loop exactly (tests/distributed/test_eplb_sync_fast.py) and takes the
+# per-layer Python loop out of a sync rearrangement's policy phase; the loop stays
+# as the reference (tests set REFERENCE_PACKING = True).
+REFERENCE_PACKING = False
+
 
 class DefaultEplbPolicy(AbstractEplbPolicy):
     @classmethod
@@ -45,6 +51,8 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
 
         # Sort and get indices in descending order
         indices = np.argsort(-weight, axis=-1)
+        if not REFERENCE_PACKING:
+            return cls._balanced_packing_layers(weight, indices, num_packs)
 
         pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
         rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
@@ -69,6 +77,34 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
                     # Mark as unavailable for future selections.
                     weights_row[pack] = np.inf
 
+        return pack_index, rank_in_pack
+
+    @staticmethod
+    def _balanced_packing_layers(
+        weight: np.ndarray, indices: np.ndarray, num_packs: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`balanced_packing` with the greedy step for every layer at once: item
+        position k of every layer is placed in one numpy step. Each layer sees the
+        same item order (`indices`), the same float64 pack-weight sums in the same
+        order and the same first-minimum tie break, so the result equals the
+        per-layer loop exactly."""
+        num_layers, num_groups = weight.shape
+        groups_per_pack = num_groups // num_packs
+        rows = np.arange(num_layers)
+        pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
+        rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
+        pack_weights = np.zeros((num_layers, num_packs), dtype=np.float64)
+        pack_items = np.zeros((num_layers, num_packs), dtype=np.int64)
+        for k in range(num_groups):
+            group = indices[:, k]
+            pack = np.argmin(pack_weights, axis=1)
+            pack_index[rows, group] = pack
+            rank_in_pack[rows, group] = pack_items[rows, pack]
+            pack_weights[rows, pack] += weight[rows, group]
+            pack_items[rows, pack] += 1
+            full = pack_items[rows, pack] == groups_per_pack
+            if full.any():
+                pack_weights[rows[full], pack[full]] = np.inf
         return pack_index, rank_in_pack
 
     @classmethod

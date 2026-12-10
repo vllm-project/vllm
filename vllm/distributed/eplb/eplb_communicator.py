@@ -36,7 +36,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -853,6 +853,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         self._group_coordinator = group_coordinator
         self._recv_rows: Sequence[dict[int, int]] = []
         self._sends: list[tuple[list[torch.Tensor], int, int]] = []
+        self._peer_base: np.ndarray | None = None
         self._log_initialized()
 
     @property
@@ -897,10 +898,135 @@ class SymmMemEplbCommunicator(EplbCommunicator):
             self._barrier()  # Every push has landed in its receiver's buffer.
         self._sends.clear()
 
+    def _push_sm(self) -> None:
+        """One SM copy launch per weight tensor over all (src row, peer row)
+        pairs: plain loads/stores through the symmetric-memory peer mappings.
+        Tensors whose rows are not whole 4-byte words go through copy_."""
+        if not self._sends:
+            return
+        dev = self._buffer[0].device
+        for t in range(len(self._buffer)):
+            src_ptrs = [s[0][t].data_ptr() for s in self._sends]
+            dst_ptrs = [
+                self._peer_buffers[d][t][row].data_ptr() for _, d, row in self._sends
+            ]
+            nbytes = self._sends[0][0][t].nbytes
+            if nbytes % 4 or any(p % 4 for p in src_ptrs + dst_ptrs):
+                for tensors, dst_rank, row in self._sends:
+                    self._peer_buffers[dst_rank][t][row].copy_(
+                        tensors[t], non_blocking=True
+                    )
+                continue
+            # Pinned staging: a pageable host tensor would make the H2D copy
+            # (and so the launch) wait for the stream.
+            ptrs = async_tensor_h2d(src_ptrs + dst_ptrs, dev, torch.int64)
+            _launch_ptr_copy(ptrs, len(src_ptrs), nbytes)
+
+    def execute_gpu_ordered(self) -> None:
+        """`execute` with no host synchronization (sync EPLB, sync_path
+        "gpu_ordered"): the two barriers are symmetric-memory GPU barriers on
+        the current stream and the pushes are one SM pointer-copy launch per
+        weight tensor, so a whole rearrangement is enqueued without the host
+        waiting on the device. Same rows to the same buffer rows as `execute`.
+
+        Only for sync rearrangement: every EP rank runs the same sequence of
+        executes on its main stream, after its last forward, so a GPU barrier
+        cannot wait on a peer's cooperative MegaMoE launch."""
+        self._handle.barrier()  # every peer has applied its previous layer
+        self._push_sm()
+        self._handle.barrier()  # every push has landed in its receiver's buffer
+        self._sends.clear()
+
+    def execute_gpu_ordered_rows(
+        self,
+        weights: Sequence[torch.Tensor],
+        src_rows: np.ndarray,
+        dst_ranks: np.ndarray,
+        dst_rows: np.ndarray,
+    ) -> None:
+        """`execute_gpu_ordered` for row sends given as index arrays: push
+        `weights[t][src_rows[i]]` into buffer row `dst_rows[i]` of rank
+        `dst_ranks[i]` for every tensor `t`. Pointers come from the tensors'
+        base addresses (contiguous rows): no per-row views or Python loops,
+        one pinned H2D for all tensors."""
+        self._handle.barrier()  # every peer has applied its previous layer
+        n = int(src_rows.shape[0])
+        if n:
+            if self._peer_base is None:
+                self._peer_base = np.array(
+                    [[b.data_ptr() for b in peer] for peer in self._peer_buffers],
+                    dtype=np.int64,
+                )
+            row_bytes = [b.nbytes // b.shape[0] for b in self._buffer]
+            fast = [
+                w.is_contiguous()
+                and w.nbytes // w.shape[0] == rb
+                and rb % 4 == 0
+                and w.data_ptr() % 4 == 0
+                and not (self._peer_base[:, t] % 4).any()
+                for t, (w, rb) in enumerate(zip(weights, row_bytes))
+            ]
+            ptrs_np = np.empty((len(weights), 2 * n), dtype=np.int64)
+            for t, (w, rb) in enumerate(zip(weights, row_bytes)):
+                ptrs_np[t, :n] = w.data_ptr() + src_rows * rb
+                ptrs_np[t, n:] = self._peer_base[dst_ranks, t] + dst_rows * rb
+            ptrs = async_tensor_h2d(ptrs_np, weights[0].device, torch.int64)
+            for t, (w, rb) in enumerate(zip(weights, row_bytes)):
+                if fast[t]:
+                    _launch_ptr_copy(ptrs[t], n, rb)
+                else:  # rows that are not whole 4-byte words: copy engine
+                    for i in range(n):
+                        self._peer_buffers[int(dst_ranks[i])][t][
+                            int(dst_rows[i])
+                        ].copy_(w[int(src_rows[i])], non_blocking=True)
+        self._handle.barrier()  # every push has landed in its receiver's buffer
+
+    def warmup_gpu_ordered(self) -> None:
+        """Compile the push kernel and initialize the GPU barrier (collective;
+        once at communicator creation, before serving): a one-row copy of this
+        rank's own buffer row onto itself, between two barriers."""
+        row = self._buffer[0][0]
+        if row.nbytes % 4 == 0 and row.data_ptr() % 4 == 0:
+            ptrs = async_tensor_h2d(
+                [row.data_ptr(), row.data_ptr()], row.device, torch.int64
+            )
+            _launch_ptr_copy(ptrs, 1, row.nbytes)
+        self._handle.barrier()
+        self._handle.barrier()
+
     def _barrier(self) -> None:
         with gpu_sync_allowed():
             torch.accelerator.current_stream().synchronize()
         self._group_coordinator.cpu_all_reduce_(torch.zeros(1, dtype=torch.int32))
+
+
+_PTR_COPY_KERNEL = None
+
+
+def _launch_ptr_copy(ptrs: torch.Tensor, n: int, nbytes: int) -> None:
+    """Copy `nbytes` from ptrs[i] to ptrs[n + i] for i < n, one launch."""
+    global _PTR_COPY_KERNEL
+    from vllm.triton_utils import tl, triton
+
+    if _PTR_COPY_KERNEL is None:
+        # n and nwords vary per call: no value specialization, so the kernel
+        # compiled at warmup is the one every rearrangement runs (specializing
+        # on n == 1 / nwords % 16 re-JITs 0.2-0.4 s inside a rearrangement).
+        @triton.jit(do_not_specialize=["n", "nwords"])
+        def _ptr_copy(ptrs, n, nwords, BLOCK: tl.constexpr):
+            i = tl.program_id(0)
+            offs = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < nwords
+            src = tl.load(ptrs + i).to(tl.pointer_type(tl.int32))
+            dst = tl.load(ptrs + n + i).to(tl.pointer_type(tl.int32))
+            v = tl.load(src + offs, mask=mask)
+            tl.store(dst + offs, v, mask=mask)
+
+        _PTR_COPY_KERNEL = _ptr_copy
+    assert nbytes % 4 == 0, nbytes  # 4-byte words
+    nwords = nbytes // 4
+    block = 4096  # 16 KiB per program
+    _PTR_COPY_KERNEL[(n, triton.cdiv(nwords, block))](ptrs, n, nwords, BLOCK=block)
 
 
 def create_eplb_communicator(
