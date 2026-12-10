@@ -17,8 +17,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
-use tracing::{debug, error, info};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, debug, error, info};
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream, ChatEventStreamTrait,
     ChatRequest, CollectedAssistantMessage, FinishReason,
@@ -30,7 +29,9 @@ use vllm_text::DecodedLogprobs;
 use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
+use crate::error::{
+    ApiError, bail_invalid_request, bail_server_error, chat_request_error, engine_error,
+};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
@@ -56,16 +57,26 @@ use crate::routes::output_log::{
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
-    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp,
+    InstrumentStreamExt as _, ResolvedRequestContext, openai_sse_stream, resolve_request_context,
+    sse_response, unix_timestamp,
 };
 
+/// Lower a chat completion request for `/v1/chat/completions/render`.
+///
+/// Render-only: rejects beam search, which a `GenerateRequest` cannot carry.
 pub(crate) fn lower_chat_request(
     request: ChatCompletionRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<ChatRequest, ApiError> {
-    prepare_chat_request(request, lora_resolution, ctx).map(|prepared| prepared.chat_request)
+    let prepared = prepare_chat_request(request, lora_resolution, ctx)?;
+    if prepared.beam_search.is_some() {
+        bail_invalid_request!(
+            param = "use_beam_search",
+            "Beam search is not supported by the render endpoint"
+        );
+    }
+    Ok(prepared.chat_request)
 }
 
 /// Validate one chat completion request and proxy it into the shared
@@ -135,8 +146,8 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream =
-            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
+        let sse_stream = openai_sse_stream(merge_choice_chunk_streams(chunk_streams))
+            .instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,
