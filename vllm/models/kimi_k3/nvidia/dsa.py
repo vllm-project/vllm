@@ -268,8 +268,12 @@ class KimiK3DSAIndexer(nn.Module):
         self.dcp_local_topk = init_dcp_topk_merge(vllm_config, index_topk)
         register_one_round_exchange(vllm_config, index_topk, self.dcp_local_topk)
         # The extensible KV cache sizing keeps the eager decode logits peak
-        # free (the configured interleave; the lazy property above finalizes
-        # the same value before warmup).
+        # free, at the largest interleave the engine can still resolve to (a
+        # NIXL P/D instance's is raised to the KV block after this build; the
+        # lazy property above reads the final one).
+        from vllm.models.kimi_k3.nvidia import dcp_interleave
+
+        self.dcp_interleave_bound = dcp_interleave.bound(vllm_config)
         register_decode_logits_workspace(
             vllm_config,
             self.max_model_len,
@@ -278,7 +282,7 @@ class KimiK3DSAIndexer(nn.Module):
             index_topk,
             self.use_pcp,
             self.dcp_world_size,
-            self._parallel_config.cp_kv_cache_interleave_size,
+            self.dcp_interleave_bound,
         )
         # Decode steps the one-round merge does not cover take the generic
         # merge: warm its kernels as the stock SparseAttnIndexer does, or the

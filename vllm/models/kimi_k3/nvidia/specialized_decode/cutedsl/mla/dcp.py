@@ -834,7 +834,13 @@ class DcpBox:
         partials=True,
     ):
         self.size, self.rank, self.heads, self.cap = size, rank, heads, cap
-        self.interleave, self.group = interleave, group
+        from vllm.models.kimi_k3.nvidia.dcp_interleave import LiveInterleave
+
+        # An int, or the parallel config read at each use (`interleave`): the
+        # engine may still raise a P/D instance's interleave after the box is built
+        # (dcp_interleave), before any decode runs.
+        self._interleave = LiveInterleave(interleave)
+        self.group = group
         self.layout = dict(q_heads=q_heads, q_bf16=q_bf16)  # (``widened`` keeps it)
         self.wide: dict[int, DcpBox] = {}  # ``widened``
         empty = symm_mem.empty
@@ -874,6 +880,11 @@ class DcpBox:
             self.add_partials(sync=False)
         torch.accelerator.synchronize(device)
         torch.distributed.barrier(group=group)
+
+    @property
+    def interleave(self) -> int:
+        """The KV cache's DCP interleave now (final before the first decode)."""
+        return int(self._interleave)
 
     def add_partials(self, sync=True):
         """The BF16 partial [2, DCP, CAP, H, 512] / LSE [2, DCP, CAP, H] mailboxes
@@ -923,7 +934,7 @@ class DcpBox:
             device = self.q.device
             args = self.group, device, self.size, self.rank, self.heads, cap
             self.wide[cap] = DcpBox(
-                *args, interleave=self.interleave, partials=partials, **self.layout
+                *args, interleave=self._interleave, partials=partials, **self.layout
             )
         elif partials:
             self.wide[cap].add_partials()

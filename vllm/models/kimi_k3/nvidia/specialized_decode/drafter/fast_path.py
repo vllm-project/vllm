@@ -854,11 +854,15 @@ class DraftFastPath:
 
                 draft_cfg = vllm_config.speculative_config.draft_model_config
                 causal = not dflash_has_any_non_causal(draft_cfg.hf_config)
+                from vllm.models.kimi_k3.nvidia import dcp_interleave
+
+                # The interleave read at use, sized by its bound: a NIXL P/D
+                # instance's is raised to the KV block after this build.
                 prepared_dcp = DraftDcp(
                     attentions, group.device_group, tp, rank, rows, steps,
                     vllm_config.model_config.max_model_len,
-                    vllm_config.parallel_config.cp_kv_cache_interleave_size,
-                    causal,
+                    vllm_config.parallel_config, causal,
+                    interleave_bound=dcp_interleave.bound(vllm_config),
                 )  # fmt: skip
                 prepared_dcp.strict = attention_strict  # no fallback
                 served = (*prepared_dcp.rows, *prepared_dcp.wide)

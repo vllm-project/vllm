@@ -1555,8 +1555,9 @@ def dcp_box(runtime, heads, dsa=False, flashinfer=False):
         from vllm.config import get_current_vllm_config
 
         args = group.device_group, runtime.device, group.world_size, group.rank_in_group
-        parallel = get_current_vllm_config().parallel_config
-        interleave = parallel.cp_kv_cache_interleave_size
+        # The box reads the interleave at each use: a NIXL P/D instance's is
+        # raised to the KV block after the model is built (dcp_interleave).
+        interleave = get_current_vllm_config().parallel_config
         q_heads = None
         if dsa and flashinfer:
             q_heads = trtllm_gen_query_heads(group.world_size * heads)

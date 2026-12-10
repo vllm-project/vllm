@@ -394,12 +394,19 @@ class DraftDcp:
     """The drafter layers' shared DcpBox and per-(rows) kernels; `rows`: the drafter
     graphs' query rows (requests x draft length); `max_context` bounds the local KV
     shard (the folded core's split count), `interleave`: the KV cache's DCP
-    interleave."""
+    interleave, an int or the parallel config read at use (a NIXL P/D instance's
+    is raised to the KV block after the drafter is built: dcp_interleave);
+    `interleave_bound` (default: `interleave` now) bounds it for the split sizing."""
 
     def __init__(
         self, attentions, group, size, rank, rows, steps, max_context=None,
-        interleave=1, causal=False,
+        interleave=1, causal=False, interleave_bound=None,
     ):  # fmt: skip
+        from vllm.models.kimi_k3.nvidia.dcp_interleave import LiveInterleave
+
+        interleave = LiveInterleave(interleave)
+        if interleave_bound is None:
+            interleave_bound = int(interleave)
         first = attentions[0]
         # No fallback: set by drafter.fast_path on the target topology: a captured
         # drafter graph of a served row raises instead of running stock attention.
@@ -464,7 +471,9 @@ class DraftDcp:
         self.quants: dict = {}
         # No fallback: rows left unfolded -> why (the coverage log's ``core_of``).
         self.unfolded: dict[int, str] = {}
-        self.max_seq = local_max(max_context or 1 << 17, size, interleave)
+        # (an upper bound of the final interleave's local shard: dcp.local_max is
+        # non-decreasing along the divisors the engine resolves to)
+        self.max_seq = local_max(max_context or 1 << 17, size, interleave_bound)
         # Whether MlaQuery can gather this layer's q rows (under DCP: not at
         # mla.query UNGATHERED_HEADS heads per rank, C512's 24).
         from ...cutedsl.mla.query import UNGATHERED_HEADS
@@ -508,6 +517,7 @@ class DraftDcp:
         # kernel); the per-row metadata (block table rows, local and global lengths)
         # is written once per forward by the first layer (``row_meta``).
         self.row_modes, self.row_meta, self.forks = {}, {}, {}
+        self.rows_interleave = int(interleave)  # (compile_rows': rebind_interleave)
         # Rows-mode metadata buffers by (rows, block-table width) (``rows_tables``).
         self.row_tables: dict = {}
         for r in self.rows:
@@ -530,7 +540,9 @@ class DraftDcp:
                 lse_split=True, out_scale=self.scales[1], valid_box=bool(valid),
             )  # fmt: skip
             split_workspace_ts(self.device, heads, padded, split)
-            meta = compile_rows(steps, padded, size, rank, interleave, self.causal)
+            meta = compile_rows(
+                steps, padded, size, rank, self.rows_interleave, self.causal
+            )
             self.row_modes[r] = (padded, split, value, meta)
             if r in self.fork_rows:  # per parity: the fork's q mailbox / x table
                 qbox = self.box.mailbox(bool(valid))
@@ -765,6 +777,20 @@ class DraftDcp:
         boxes = self.valid_mailboxes if valid else self.mailboxes
         return boxes[parity], self.box.mc(parity, valid)
 
+    def rebind_interleave(self):
+        """Rows mode: recompile the row metadata kernels (`compile_rows` bakes the
+        interleave in) when the interleave changed since the build. The cores
+        (`bind`) read it through `cp`, the box at use."""
+        interleave = self.box.interleave
+        if interleave == self.rows_interleave:
+            return
+        for rows, (padded, split, value, _) in self.row_modes.items():
+            meta = compile_rows(
+                self.steps, padded, self.size, self.rank, interleave, self.causal
+            )
+            self.row_modes[rows] = (padded, split, value, meta)
+        self.rows_interleave = interleave
+
     def cp(self):
         """The local KV shard's (world, rank, interleave), as tokenspeed takes it."""
         return self.size, self.rank, self.box.interleave
@@ -773,6 +799,7 @@ class DraftDcp:
         """Compile the folded cores for a bound cache [blocks, page, 576]."""
         if cache.dim() != 3:
             return
+        self.rebind_interleave()
         heads, page = self.size * self.heads, cache.shape[1]
         for rows, split in self.folds.items():
             if (rows, page) in self.fold_cores:

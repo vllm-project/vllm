@@ -1147,6 +1147,17 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
 
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
+    # Spec verify rows under DCP at any interleave: the sparse decode applies no
+    # positional mask of its own (an all-sentinel row is the merge identity), so a
+    # verify row's causality is its top-k list alone, which the indexer bounds per
+    # row: `_indexer_decode_metadata_kernel` gives row j of a request its own
+    # causal length `S - q + j + 1`, localized with `_dcp_local_seq_len(..,
+    # interleave)`; a rank stores its tokens in global order, so the local
+    # positions below that length are exactly its tokens of the causal prefix
+    # (`dcp_interleave.local_len`). The global ids of every top-k merge (stock
+    # pack, DcpExchange, the #63 merge) and the slot filter map with the same
+    # interleave. (FlashMLA sparse declares the same.)
+    supports_mtp_with_cp_non_trivial_interleave_size: bool = True
     lse_base_on_e: bool = False
     supports_shardq: ClassVar[bool] = True
     supports_dcp_shardq: ClassVar[bool] = True

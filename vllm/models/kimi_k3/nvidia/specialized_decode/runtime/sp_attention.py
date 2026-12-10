@@ -468,7 +468,7 @@ class SpStep:
             parallel = get_current_vllm_config().parallel_config
             self.dsa_box = sp_dsa_box(
                 runtime.group, self.device, ctx.rank, heads=ctx.heads_per_rank,
-                cap=rows[-1], interleave=parallel.cp_kv_cache_interleave_size,
+                cap=rows[-1], interleave=parallel,  # (read at use: dcp_interleave)
             )  # fmt: skip
             self.dsa_scratch = sp_dsa_scratch(self.device, rows[-1])
         self.records = "none"

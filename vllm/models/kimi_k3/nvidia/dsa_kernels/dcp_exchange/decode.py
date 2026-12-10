@@ -252,11 +252,10 @@ class DcpxDecode:
         rows = getattr(compile_cfg, "max_cudagraph_capture_size", None) or 0
         rows = max(rows, min(sched.max_num_seqs * q, sched.max_num_batched_tokens))
         self.cap = min(max(rows, 64), 2048)
-        parallel = vllm_config.parallel_config
-        self.interleave = parallel.cp_kv_cache_interleave_size
-        model_len = vllm_config.model_config.max_model_len
-        span = self.W * self.interleave
-        self.max_local_len = -(-model_len // span) * self.interleave
+        # The interleave is read at each call (`interleave`): a NIXL P/D instance's
+        # is raised to the KV block after the model is built (dcp_interleave).
+        self.parallel = vllm_config.parallel_config
+        self.model_len = vllm_config.model_config.max_model_len
         self.K = topk
         # Every row takes one NVLink round: each rank sends 16-bit counts of a 256-key
         # window centred at its local estimate of the K-th key (its local
@@ -284,7 +283,7 @@ class DcpxDecode:
             heads=heads,
             o_dims=(),
             topk=topk,
-            interleave=self.interleave,  # global ids (ties by global id)
+            interleave=self.interleave,  # (each call passes the live value)
         )
         props = torch.cuda.get_device_properties(device)
         self.sms = props.multi_processor_count
@@ -329,6 +328,19 @@ class DcpxDecode:
             self.topk_cap,
             cap1,
         )
+
+    @property
+    def interleave(self) -> int:
+        """The KV cache's DCP interleave now (final before the first decode)."""
+        from vllm.models.kimi_k3.nvidia.dcp_interleave import live
+
+        return live(self.parallel)
+
+    @property
+    def max_local_len(self) -> int:
+        from vllm.models.kimi_k3.nvidia.dcp_interleave import local_max_len
+
+        return local_max_len(self.model_len, self.W, self.interleave)
 
     # ------------------------------------------------------------------ policy
     def topk_active(self, prefix: str, rows: int) -> bool:
@@ -416,6 +428,7 @@ class DcpxDecode:
             block_size=md.block_size,
             block_stride=stride,
             req_of_row=md.req_id_per_token[:rows],
+            interleave=self.interleave,  # global ids (ties by global id)
         )
         words = int(ext.topk_v2_rp_ptr(rows)) if rp else 0
         ext.set_topk_rowpipe(0)

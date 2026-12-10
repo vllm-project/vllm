@@ -320,7 +320,7 @@ class PreparedMla:
         # 128-token passes).
         self.custom_cores = core == "auto"
         # The split count only depends on this bound; seq_lens bound the work.
-        self.max_seq = max_context or 1 << 17
+        self.max_seq = self.max_context = max_context or 1 << 17
         self.dcp, self.parity = dcp, parity
         self.polled_out = tuple(polled_out) if dcp is not None else ()
         if dcp is None:  # tokenspeed_rubin: DCP decode only
@@ -401,6 +401,11 @@ class PreparedMla:
         return shared_list(batch // q, tiles, split, long, sms // 2, kv.device)
 
     def prepare_cache(self, kv):
+        if self.dcp is not None:
+            # The interleave is final once the KV cache is bound (a NIXL P/D
+            # instance's is raised to the KV block after the build: dcp_interleave).
+            box = self.dcp
+            self.max_seq = local_max(self.max_context, box.size, box.interleave)
         specs = tuple(layout(w) for w in (*self.weights, kv.view(torch.uint8)))
         # Shapes whose DcpValue reads split_workspace_ts: their arguments are prepared
         # again after every shape has sized the shared (heads, split) buffer, so they
