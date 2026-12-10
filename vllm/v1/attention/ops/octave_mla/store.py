@@ -28,13 +28,16 @@ def lut3(code):
 @triton.jit
 def _octave3_mla_store_kernel(
     kv_ptr,  # [num_tokens, LATENT] fp32, already rotated
+    pe_ptr,  # [num_tokens, ROPE] rope dims (unused when ROPE == 0)
     slot_mapping_ptr,
     cache_ptr,
     kv_stride_token,
+    pe_stride_token,
     num_slots,
     block_size,
     block_stride_rows,
     LATENT: tl.constexpr,
+    ROPE: tl.constexpr,
     GROUP: tl.constexpr,
     ROW_BYTES: tl.constexpr,
 ):
@@ -82,30 +85,53 @@ def _octave3_mla_store_kernel(
     tl.store(rp + LATENT // 16 + tl.arange(0, LATENT // 32), w1)
     sp = (row + 3 * (LATENT // 8)).to(tl.pointer_type(tl.float16))
     tl.store(sp + tl.arange(0, NG), scale.to(tl.float16))
+    if ROPE > 0:
+        pe_offs = token * pe_stride_token + tl.arange(0, ROPE)
+        pe = tl.load(pe_ptr + pe_offs).to(tl.float32)
+        pe_scale = tl.maximum(tl.max(tl.abs(pe), axis=0) / 448.0, 1e-30)
+        pe_row = row + 3 * (LATENT // 8) + 2 * NG
+        tl.store(
+            pe_row + tl.arange(0, ROPE),
+            (pe / pe_scale).to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+        )
+        tl.store((pe_row + ROPE).to(tl.pointer_type(tl.float32)), pe_scale)
 
 
 def store_octave3_mla(
-    kv_c_normed: torch.Tensor, slot_mapping: torch.Tensor, cache: torch.Tensor
+    kv_c_normed: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    cache: torch.Tensor,
+    k_pe: torch.Tensor | None = None,
 ) -> None:
-    """Rotate, quantize and write the latent into the paged uint8 cache
-    (`[num_blocks, block_size, row_bytes]`, block stride may exceed a block)."""
+    """Rotate, quantize and write the latent (and fp8 rope dims, if any) into
+    the paged uint8 cache (`[num_blocks, block_size, row_bytes]`, block stride
+    may exceed a block)."""
     num_tokens, latent = kv_c_normed.shape
     if num_tokens == 0:
         return
-    pitch = row_bytes(latent)
+    rope = 0 if k_pe is None else k_pe.shape[-1]
+    if k_pe is None or rope == 0:
+        k_pe = None
+    else:
+        k_pe = k_pe.reshape(num_tokens, rope)
+        assert k_pe.stride(1) == 1
+    pitch = row_bytes(latent + rope)
     num_blocks, block_size, width = cache.shape
     assert width == pitch and cache.stride()[1:] == (pitch, 1)
     assert cache.stride(0) % pitch == 0
     kv_rot = kv_c_normed.float() @ rotation(latent, kv_c_normed.device)
     _octave3_mla_store_kernel[(num_tokens,)](
         kv_rot,
+        kv_rot if k_pe is None else k_pe,
         slot_mapping,
         cache,
         kv_rot.stride(0),
+        0 if k_pe is None else k_pe.stride(0),
         num_blocks * block_size,
         block_size,
         cache.stride(0) // pitch,
         LATENT=latent,
+        ROPE=rope,
         GROUP=SCALE_GROUP,
         ROW_BYTES=pitch,
         num_warps=4,
