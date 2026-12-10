@@ -1556,9 +1556,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ["FP", "INT8", "INT6", "INT4", "INT3", "NONE"],
     ),
     # Custom quick allreduce kernel for MI3* cards
-    # Due to the lack of the bfloat16 asm instruction, bfloat16
-    # kernels are slower than fp16,
-    # If environment variable is set to 1, the input is converted to fp16
+    # Due to the lack of the bfloat16 asm instruction, the plain bfloat16
+    # kernels are slower than fp16.
+    # If environment variable is set to 1, bfloat16 inputs use the range-safe
+    # kernels, which run at fp16 speed with fp32 math instead of converting
+    # to fp16, so values beyond the fp16 range do not saturate.
+    # AITER's QuickReduce kernels (FlyDSL INT4, fused all-reduce + RMSNorm)
+    # are separate and keep their own fp16 conversion.
     "VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16": lambda: (
         os.getenv("VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", "True").lower()
         in ("true", "1")

@@ -49,45 +49,44 @@ allreduce_prototype_twoshot(T const* A, T* B, uint32_t N, uint32_t num_blocks,
   }
 }
 
-#define TWOSHOT_DISPATCH(__codec)                                           \
-  if (world_size == 2) {                                                    \
-    using LineCodec = __codec<T, 2>;                                        \
-    using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>;   \
-    hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
-                       dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
-                       num_blocks, rank, dbuffer_list, data_offset,         \
-                       d_flag_counters, this->kMaxProblemSize);             \
-  } else if (world_size == 4) {                                             \
-    using LineCodec = __codec<T, 4>;                                        \
-    using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>;   \
-    hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
-                       dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
-                       num_blocks, rank, dbuffer_list, data_offset,         \
-                       d_flag_counters, this->kMaxProblemSize);             \
-  } else if (world_size == 8) {                                             \
-    using LineCodec = __codec<T, 8>;                                        \
-    using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>;   \
+#define TWOSHOT_LAUNCH(__kernel, __codec, __world_size)                     \
+  {                                                                         \
+    using LineCodec = __codec<T, __world_size>;                             \
+    using AllReduceKernel = __kernel<T, LineCodec>;                         \
     hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
                        dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
                        num_blocks, rank, dbuffer_list, data_offset,         \
                        d_flag_counters, this->kMaxProblemSize);             \
   }
 
+// BF16 inputs with range_safe use the range-safe codec.
+#define TWOSHOT_LAUNCH_CODEC(__codec, __range_safe_codec, __world_size) \
+  if constexpr (range_safe) {                                           \
+    TWOSHOT_LAUNCH(AllReduceTwoshotRangeSafe, __range_safe_codec,       \
+                   __world_size)                                        \
+  } else {                                                              \
+    TWOSHOT_LAUNCH(AllReduceTwoshot, __codec, __world_size)             \
+  }
+
+#define TWOSHOT_DISPATCH(__codec, __range_safe_codec)    \
+  if (world_size == 2) {                                 \
+    TWOSHOT_LAUNCH_CODEC(__codec, __range_safe_codec, 2) \
+  } else if (world_size == 4) {                          \
+    TWOSHOT_LAUNCH_CODEC(__codec, __range_safe_codec, 4) \
+  } else if (world_size == 8) {                          \
+    TWOSHOT_LAUNCH_CODEC(__codec, __range_safe_codec, 8) \
+  }
+
 // INT3 only retains good performance on TP2 (world_size == 2). On TP4/TP8
 // the 3-bit codec's pack/unpack overhead outweighs the reduced communication
 // volume, so INT3 is restricted to a TP2-only dispatch here.
-#define TWOSHOT_DISPATCH_TP2_ONLY(__codec)                                  \
-  if (world_size == 2) {                                                    \
-    using LineCodec = __codec<T, 2>;                                        \
-    using AllReduceKernel = AllReduceTwoshot<T, LineCodec, cast_bf2half>;   \
-    hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
-                       dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
-                       num_blocks, rank, dbuffer_list, data_offset,         \
-                       d_flag_counters, this->kMaxProblemSize);             \
-  } else {                                                                  \
-    throw std::runtime_error(                                               \
-        "INT3 quick all-reduce is only supported for world_size == 2 "      \
-        "(TP2); use INT4/NONE for larger world sizes.");                    \
+#define TWOSHOT_DISPATCH_TP2_ONLY(__codec, __range_safe_codec)         \
+  if (world_size == 2) {                                               \
+    TWOSHOT_LAUNCH_CODEC(__codec, __range_safe_codec, 2)               \
+  } else {                                                             \
+    throw std::runtime_error(                                          \
+        "INT3 quick all-reduce is only supported for world_size == 2 " \
+        "(TP2); use INT4/NONE for larger world sizes.");               \
   }
 
 enum QuickReduceQuantLevel {
@@ -210,9 +209,12 @@ struct DeviceComms {
                         world_size * sizeof(uint8_t*), hipMemcpyHostToDevice));
   }
 
-  template <typename T, bool cast_bf2half>
+  // range_safe (BF16 only) keeps values and partial sums beyond the FP16
+  // range, at the speed of the FP16 kernels.
+  template <typename T, bool range_safe>
   void allreduce(T const* A, T* B, uint32_t N, int quant_level,
                  hipStream_t stream) {
+    static_assert(!range_safe || std::is_same<T, nv_bfloat16>::value);
     if (world_size != 2 && world_size != 4 && world_size != 8) {
       throw std::runtime_error("All Reduce not supported for world_size = " +
                                std::to_string(world_size));
@@ -225,19 +227,19 @@ struct DeviceComms {
     auto quant_level_ = static_cast<QuickReduceQuantLevel>(quant_level);
     switch (quant_level_) {
       case QuickReduceQuantLevel::INT8:
-        TWOSHOT_DISPATCH(CodecQ8)
+        TWOSHOT_DISPATCH(CodecQ8, CodecRangeSafeQ8)
         break;
       case QuickReduceQuantLevel::INT6:
-        TWOSHOT_DISPATCH(CodecQ6)
+        TWOSHOT_DISPATCH(CodecQ6, CodecRangeSafeQ6)
         break;
       case QuickReduceQuantLevel::INT4:
-        TWOSHOT_DISPATCH(CodecQ4)
+        TWOSHOT_DISPATCH(CodecQ4, CodecRangeSafeQ4)
         break;
       case QuickReduceQuantLevel::INT3:
-        TWOSHOT_DISPATCH_TP2_ONLY(CodecQ3)
+        TWOSHOT_DISPATCH_TP2_ONLY(CodecQ3, CodecRangeSafeQ3)
         break;
       default:
-        TWOSHOT_DISPATCH(CodecFP)
+        TWOSHOT_DISPATCH(CodecFP, CodecRangeSafeFP)
         break;
     }
     HIP_CHECK(cudaGetLastError());

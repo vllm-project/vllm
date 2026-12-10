@@ -172,9 +172,11 @@ class QuickAllReduce:
         self.init_quick_all_reduce()
 
     def init_quick_all_reduce(self):
-        # On RocM, bfloat16 kernels are slower than fp16
-        # due to slower match operations
-        # If environment variable is set to 1, we convert input to fp16
+        # On RocM, the plain bfloat16 kernels are slower than fp16 due to
+        # slower math operations. If the environment variable is set to 1,
+        # bfloat16 inputs use the range-safe kernels instead: they run at fp16
+        # speed (so they share the fp16 size thresholds) without converting to
+        # fp16, so values beyond the fp16 range are reduced correctly.
         self.use_fp16_kernels = envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16
         regime_str = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
         if regime_str not in QuickReduceRegime.__members__:
@@ -229,10 +231,10 @@ class QuickAllReduce:
 
             if dtype == torch.bfloat16 and self.use_fp16_kernels:
                 logger.info(
-                    "Custom quick allreduce: BF16 inputs will be converted "
-                    "to FP16 to improve performance. set "
+                    "Custom quick allreduce: BF16 inputs use the range-safe "
+                    "kernels. set "
                     "envs.VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=0 "
-                    "to turn off."
+                    "to use the plain BF16 kernels."
                 )
 
         # VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB is specified in MB
