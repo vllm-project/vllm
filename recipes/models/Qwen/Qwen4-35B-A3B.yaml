@@ -86,6 +86,12 @@ features:
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":3}'
+  dflash2:
+    label: "DFlash2"
+    description: "External DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2). method is dflash; DFlash2 is selected by the draft architecture. num_speculative_tokens must be 7 (block_size 8 minus one)."
+    args:
+      - "--speculative-config"
+      - '{"method":"dflash","model":"RadixArk/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7}'
   text_only:
     description: "Skip the vision encoder for text-only workloads and leave more memory for KV cache"
     args:
@@ -93,6 +99,7 @@ features:
 
 opt_in_features:
   - text_only
+  - dflash2
 
 # vram_minimum_gb: GPU-resident weights x 1.2. The N-gram table stays in host memory.
 variants:
