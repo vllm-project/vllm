@@ -1712,6 +1712,9 @@ class MuseSparkDecoderLayer(nn.Module):
 # Runs uncompiled under breakable cudagraphs; drop LlamaModel's torch.compile.
 @ignore_torch_compile
 class MuseSparkModel(LlamaModel):
+    # The aux hidden states are taken from the fp32 residual stream.
+    aux_hidden_state_dtype = torch.float32
+
     def __init__(
         self,
         *,

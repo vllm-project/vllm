@@ -17,7 +17,7 @@
 """Transformers modeling backend mixin for causal language models."""
 
 import copy
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -102,7 +102,7 @@ def _new(cls, *args, **kwargs):
 
 
 @contextmanager
-def stub_base_model(base_model: nn.Module) -> Iterator[None]:
+def stub_base_model(base_model: nn.Module) -> Generator[None]:
     """Make the class of `base_model` build `_OpaqueBaseModel(base_model)` instead,
     so that a `ForCausalLM` can be built without building its base model again.
 
