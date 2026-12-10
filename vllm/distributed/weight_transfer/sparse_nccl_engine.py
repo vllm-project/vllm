@@ -167,7 +167,8 @@ class SparseNCCLWeightTransferEngine(
 
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize the NCCL process group with the trainer."""
-        self.shutdown()
+        # The previous group's peer may be gone: destroy could hang, abort is bounded.
+        self.abort()
         self.model_update_group = self._init_process_group(init_info)
         # after the group forms, so the error reaches the trainer; destroy the
         # group, so a retry starts clean
@@ -186,6 +187,15 @@ class SparseNCCLWeightTransferEngine(
         )
 
         finalize_model_weights(self.model)
+
+    def _recv(self, tensor: torch.Tensor, stream: Any) -> None:
+        assert self.model_update_group is not None
+        try:
+            self.model_update_group.broadcast(tensor, src=0, stream=stream)
+        except BaseException:
+            # A failed broadcast leaves the group out of step with the trainer.
+            self.abort()
+            raise
 
     def receive_weights(self, update_info: SparseNCCLWeightTransferUpdateInfo) -> None:
         """Receive sparse flat-index patches from the trainer and apply them."""
@@ -207,7 +217,7 @@ class SparseNCCLWeightTransferEngine(
                 ]
                 counts = update_info.num_updates_list[batch]
                 indices = torch.empty(sum(counts), dtype=torch.int32, device=device)
-                self.model_update_group.broadcast(indices, src=0, stream=stream)
+                self._recv(indices, stream)
                 # One run of values per dtype, in order of first appearance.
                 values_by_dtype: dict[torch.dtype, Iterator[torch.Tensor]] = {}
                 for dtype in dict.fromkeys(dtypes):
@@ -217,7 +227,7 @@ class SparseNCCLWeightTransferEngine(
                         if patch_dtype == dtype
                     ]
                     values = torch.empty(sum(sizes), dtype=dtype, device=device)
-                    self.model_update_group.broadcast(values, src=0, stream=stream)
+                    self._recv(values, stream)
                     values_by_dtype[dtype] = iter(values.split(sizes))
                 # After a failure, keep receiving so every broadcast is matched.
                 if failure is not None:
@@ -253,6 +263,12 @@ class SparseNCCLWeightTransferEngine(
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
+
+    def abort(self, timeout: float | None = None) -> bool:
+        """Free the transfer group without its peers, bounded (see
+        `PyNcclCommunicator.abort`). A later init starts clean."""
+        group, self.model_update_group = self.model_update_group, None
+        return True if group is None else group.abort(timeout)
 
 
 class SparseNCCLTrainerWeightTransferEngine(
@@ -387,6 +403,7 @@ class SparseNCCLTrainerWeightTransferEngine(
             # update_weights (workers receive) must run concurrently with the
             # trainer-side broadcasts — both rendezvous inside the same NCCL calls.
             executor = ThreadPoolExecutor(max_workers=1)
+            sent = False
             try:
                 future = executor.submit(
                     self.client.update_weights, asdict(update_info)
@@ -395,6 +412,7 @@ class SparseNCCLTrainerWeightTransferEngine(
                 # than broadcasting to a peer that will never receive.
                 if future.done():
                     future.result()
+                sent = True
                 stream = self._current_stream()
                 for batch in update_info.batches():
                     self.model_update_group.broadcast(
@@ -416,6 +434,10 @@ class SparseNCCLTrainerWeightTransferEngine(
                             stream=stream,
                         )
                 future.result()  # surface inference-side errors
+            except BaseException:
+                if sent:  # the transfer started: the group is unusable
+                    self.abort()
+                raise
             finally:
                 # A failed broadcast can leave the RPC blocked in the matching
                 # receive. Waiting for that thread would hide the original error.
@@ -453,3 +475,9 @@ class SparseNCCLTrainerWeightTransferEngine(
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
+
+    def abort(self, timeout: float | None = None) -> bool:
+        """Free the transfer group without its peers, bounded (see
+        `PyNcclCommunicator.abort`). A later init starts clean."""
+        group, self.model_update_group = self.model_update_group, None
+        return True if group is None else group.abort(timeout)

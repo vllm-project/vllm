@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NCCL-based (dense) weight transfer engine."""
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -219,7 +219,8 @@ class NCCLWeightTransferEngine(
         """
         from vllm.model_executor.model_loader.reload import check_plannable
 
-        self.shutdown()
+        # The previous group's peer may be gone: destroy could hang, abort is bounded.
+        self.abort()
         self.rank_offset = init_info.rank_offset
         self.packed = init_info.packed
         self.packed_buffer_size_bytes = init_info.packed_buffer_size_bytes
@@ -338,6 +339,19 @@ class NCCLWeightTransferEngine(
         load_weights = (
             model.load_weights if plan is None else partial(load_planned, model, plan)
         )
+        try:
+            self._receive(update_info, src, load_weights)
+        except BaseException:
+            # The trainer's broadcasts no longer match ours: the group is unusable.
+            self.abort()
+            raise
+
+    def _receive(
+        self,
+        update_info: NCCLWeightTransferUpdateInfo,
+        src: int,
+        load_weights: Callable,
+    ) -> None:
         if self.packed:
             # Build iterator of (name, (shape, dtype)) from update_info
             def state_dict_info_iterator():
@@ -373,6 +387,12 @@ class NCCLWeightTransferEngine(
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
+
+    def abort(self, timeout: float | None = None) -> bool:
+        """Free the transfer group without its peers, bounded (see
+        `PyNcclCommunicator.abort`). A later init starts clean."""
+        group, self.model_update_group = self.model_update_group, None
+        return True if group is None else group.abort(timeout)
 
 
 class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerInitInfo]):
@@ -594,6 +614,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         # update_weights (workers receive) must run concurrently with the
         # trainer-side broadcast — both rendezvous inside the same NCCL calls.
         exe = ThreadPoolExecutor(max_workers=1)
+        sent = False
         try:
             future = exe.submit(self.client.update_weights, payload)
             # Cheap best-effort: if update_weights already failed (e.g. a bad
@@ -601,8 +622,13 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             # hanging in broadcast waiting for a peer that will never arrive.
             if future.done():
                 future.result()
+            sent = True
             self._broadcast(meta, src)
             future.result()  # surface inference-side errors
+        except BaseException:
+            if sent:  # the transfer started: the group is unusable
+                self.abort()
+            raise
         finally:
             # Never wait for the RPC thread here. If the broadcast raised, the
             # worker is still blocked in the matching NCCL call and will never
@@ -729,3 +755,9 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
+
+    def abort(self, timeout: float | None = None) -> bool:
+        """Free the transfer group without its peers, bounded (see
+        `PyNcclCommunicator.abort`). A later init starts clean."""
+        group, self.model_update_group = self.model_update_group, None
+        return True if group is None else group.abort(timeout)

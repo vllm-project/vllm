@@ -334,6 +334,13 @@ class NCCLLibrary:
         # shutdown when peer ranks may already be gone.
         # ncclResult_t  ncclCommAbort(ncclComm_t comm);
         Function("ncclCommAbort", ncclResult_t, [ncclComm_t]),
+        # ncclResult_t ncclCommGetAsyncError(ncclComm_t comm,
+        #   ncclResult_t* asyncError);
+        Function(
+            "ncclCommGetAsyncError",
+            ncclResult_t,
+            [ncclComm_t, ctypes.POINTER(ncclResult_t)],
+        ),
         # ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags);
         Function("ncclCommSuspend", ncclResult_t, [ncclComm_t, ctypes.c_int]),
         # ncclResult_t ncclCommResume(ncclComm_t comm);
@@ -632,6 +639,14 @@ class NCCLLibrary:
 
     def ncclCommAbort(self, comm: ncclComm_t) -> None:
         self.NCCL_CHECK(self._funcs["ncclCommAbort"](comm))
+
+    def ncclCommGetAsyncError(self, comm: ncclComm_t) -> int:
+        """The comm's asynchronous error (0 = ncclSuccess). Local, non-blocking."""
+        result = ncclResult_t()
+        self.NCCL_CHECK(
+            self._funcs["ncclCommGetAsyncError"](comm, ctypes.byref(result))
+        )
+        return result.value
 
     def ncclCommSuspend(self, comm: ncclComm_t, flags: int) -> None:
         self.NCCL_CHECK(self._funcs["ncclCommSuspend"](comm, flags))
