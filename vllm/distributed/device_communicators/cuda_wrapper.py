@@ -201,7 +201,10 @@ class CudaRTLibrary:
         self.CUDART_CHECK(self.funcs["cudaMemset"](devPtr, value, count))
 
     def cudaMemcpy(
-        self, dst: ctypes.c_void_p, src: ctypes.c_void_p, count: int
+        self,
+        dst: "ctypes.c_void_p | ctypes.Array[ctypes.c_char]",
+        src: ctypes.c_void_p,
+        count: int,
     ) -> None:
         cudaMemcpyDefault = 4
         kind = cudaMemcpyDefault
