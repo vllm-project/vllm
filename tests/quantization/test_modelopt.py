@@ -7,6 +7,7 @@ Run `pytest tests/quantization/test_modelopt.py`.
 
 import json
 import os
+from contextlib import ExitStack
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -202,6 +203,57 @@ def test_modelopt_mxfp8_routes_nvfp4_experts_to_compressed_tensors(monkeypatch):
 
     plain = ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})
     assert plain.moe_quant_algo is None
+
+
+_UNSET_ACT = object()
+
+
+@pytest.mark.parametrize(
+    "activation, requant, ct_error, expected",
+    [
+        (_UNSET_ACT, False, None, {"activation_key": kNvfp4DynamicToken}),
+        (None, False, None, {"use_a16": True}),
+        (kNvfp4DynamicToken, False, None, {"activation_key": kNvfp4DynamicToken}),
+        # an online target's spec: the requantization source keeps the default
+        (None, True, None, {"activation_key": kNvfp4DynamicToken}),
+        (kNvfp4Dynamic, False, None, ValueError),  # not a CLI choice
+        # null with no backend for unquantized activations
+        (None, False, NotImplementedError, ValueError),
+    ],
+)
+def test_modelopt_mxfp8_nvfp4_experts_activation_override(
+    monkeypatch, activation, requant, ct_error, expected
+):
+    """`--quantization-config.moe.activation` selects the NVFP4 experts'
+    activation scheme (`null`: unquantized activations)."""
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    ct_method = Mock(side_effect=ct_error)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.compressed_tensors."
+        "compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4."
+        "CompressedTensorsW4A4Nvfp4MoEMethod",
+        ct_method,
+    )
+    config = ModelOptMxFp8Config.from_config(dict(_M31_QUANT_CONFIG))
+    layer = Mock(spec=RoutedExperts)
+    layer.moe_config = Mock()
+    layer.moe_config.qat_activation_key = kNvfp4DynamicToken
+    prefix = "model.layers.3.block_sparse_moe.experts"
+    spec = QuantSpec() if activation is _UNSET_ACT else QuantSpec(activation=activation)
+    with ExitStack() as scopes:
+        scopes.enter_context(layer_target_spec_scope(spec))
+        if requant:
+            scopes.enter_context(skip_checkpoint_backend_selection())
+        if expected is ValueError:
+            with pytest.raises(ValueError):
+                config.get_quant_method(layer, prefix)
+            return
+        config.get_quant_method(layer, prefix)
+    ct_method.assert_called_once_with(layer.moe_config, layer_name=prefix, **expected)
 
 
 def test_per_token_nvfp4_moe_backends_match_the_experts_that_implement_it():
