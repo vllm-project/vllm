@@ -1996,17 +1996,6 @@ def test_flashinfer_varlen_decode_graph_replays_changed_layout(
         check([8, 4, 3, 1, 24], mixed_forward)
 
 
-def _fa2_supported() -> bool:
-    if not current_platform.is_cuda():
-        return False
-    try:
-        from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
-    except ImportError:
-        return False
-    return is_fa_version_supported(2)
-
-
-@pytest.mark.skipif(not _fa2_supported(), reason="FlashAttention 2 is unavailable")
 @pytest.mark.parametrize("bound", [2, 4, 8])
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,head_size,sliding_window",
@@ -2028,7 +2017,10 @@ def test_flash_attn_fa2_varlen_decode_graph_replays_changed_layout(
     causal/windowed attention and verify the KV cache writes.
     """
     from vllm.v1.attention.backends import flash_attn as fa
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
 
+    if not current_platform.is_cuda() or not is_fa_version_supported(2):
+        pytest.skip("FA2 is not supported.")
     set_random_seed(0)
     num_reqs = 16
     block_size = 16
