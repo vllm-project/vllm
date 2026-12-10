@@ -382,10 +382,13 @@ steps:
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/models/common/ops/sequence_parallel.py
   - vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py
+  - csrc/ergo/
   - tests/models/ergo/test_mega_moe.py
+  - tests/models/ergo/test_sparse_moe_decode.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/ergo/test_mega_moe.py
+    - pytest -v -s tests/models/ergo/test_sparse_moe_decode.py
 
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200

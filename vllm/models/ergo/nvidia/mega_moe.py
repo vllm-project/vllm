@@ -62,6 +62,7 @@ from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
+from . import sparse_mxfp8
 from .moe import ErgoSharedExpert
 
 # Total tokens of a step up to which TRT-LLM beats MegaMoE: on B300 at TEP4 and
@@ -224,6 +225,8 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
     def __init__(self, vllm_config: VllmConfig, **kwargs) -> None:
         self.trtllm_max_tokens = trtllm_max_tokens(vllm_config)
         super().__init__(vllm_config, **kwargs)
+        self._sparse_max_tokens = sparse_mxfp8.max_tokens()
+        self._sparse_ready = False
         self._kernel_kwargs["weight_layout"] = "trtllm"
         # Local slot of each expert, -1 for other ranks' experts.
         expert_map = torch.full((self.num_experts,), -1, dtype=torch.int32)
@@ -251,6 +254,10 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
             super()._load_weight(dst, src, shard_id, is_scale)
 
     def process_weights_after_loading(self) -> None:
+        if self._sparse_max_tokens > 0:
+            # Reads the checkpoint layout, before the TRT-LLM conversion below
+            # rewrites W1 and W_down in place.
+            self._sparse_ready = sparse_mxfp8.process_weights(self)
         super().process_weights_after_loading()
         params = (
             self.w13_weight,
@@ -278,6 +285,8 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
     ) -> torch.Tensor:
         """This rank's experts' share of the routed output of replicated
         tokens, unreduced."""
+        if self._sparse_ready and 0 < hidden_states.shape[0] <= self._sparse_max_tokens:
+            return sparse_mxfp8.forward(self, hidden_states, topk_weights, topk_ids)
         from flashinfer import trtllm_fp4_block_scale_routed_moe
 
         num_tokens = hidden_states.shape[0]
