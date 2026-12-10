@@ -24,8 +24,9 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use thiserror_ext::AsReport as _;
-use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution};
+use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution, Tokenizer};
 
+use super::control::{strip_marker_str, strip_markers};
 use super::pcre::MatchError;
 use super::template::{
     Captures, FieldName, Hit, Region, RegionKind, Repeat, ResponseTemplate, TextRegion, TextRole,
@@ -49,6 +50,9 @@ pub struct HfUnifiedParser {
     tool_schemas: ToolSchemas,
     tokenizer: DynTokenizer,
     buffer: DecodedText,
+    /// Generated text held back as a possible spelled-out control token; see
+    /// [`ResponseTemplate::with_control_tokens`].
+    tail: DecodedText,
     /// The end of the consumed text, as many characters as boundaries look
     /// behind at but at least one once any is consumed: Transformers searches
     /// its whole buffer from the current position, so lookbehinds see consumed
@@ -177,6 +181,7 @@ impl HfUnifiedParser {
             tool_schemas: ToolSchemas::from_tools(tools),
             tokenizer,
             buffer: DecodedText::default(),
+            tail: DecodedText::default(),
             context: String::new(),
             emitted_tool_count: 0,
             zero_width_fired: Vec::new(),
@@ -193,7 +198,7 @@ impl HfUnifiedParser {
     /// discards, leaves no state behind and so does not move the parser from
     /// [`HfPosition::ResponseStart`].
     pub fn position(&self) -> HfPosition {
-        if !self.buffer.text.is_empty() {
+        if !self.buffer.text.is_empty() || !self.tail.text.is_empty() {
             return HfPosition::Other;
         }
         match &self.mode {
@@ -218,6 +223,7 @@ impl HfUnifiedParser {
     /// Clear all per-stream state.
     fn reset_state(&mut self) {
         self.buffer.clear();
+        self.tail.clear();
         self.context.clear();
         self.closed.fill(false);
         self.strip = self.template.regions.iter().map(StripState::new).collect();
@@ -340,6 +346,10 @@ impl HfUnifiedParser {
             }
             return;
         };
+        let piece = match &self.template.control_tokens {
+            Some(_) => strip_markers(piece),
+            None => piece,
+        };
         let reasoning = text.role == TextRole::Reasoning;
         if piece.text.is_empty() {
             // Zero-width tokens still count as reasoning.
@@ -384,7 +394,11 @@ impl HfUnifiedParser {
             RegionKind::ToolCalls(ToolCallRegion {
                 name_group: Some(group),
                 ..
-            }) => occurrence.captures.get(group).and_then(Value::as_str).map(str::to_string),
+            }) => occurrence
+                .captures
+                .get(group)
+                .and_then(Value::as_str)
+                .map(|name| strip_marker_str(name).into_owned()),
             _ => None,
         };
         if let Some(name) = opener_name
@@ -475,6 +489,13 @@ impl HfUnifiedParser {
         };
         for (position, call) in calls.into_iter().enumerate() {
             let (name, arguments) = call_parts(call, &self.tool_schemas)?;
+            let (name, arguments) = match &self.template.control_tokens {
+                Some(_) => (
+                    strip_marker_str(&name).into_owned(),
+                    strip_marker_str(&arguments).into_owned(),
+                ),
+                None => (name, arguments),
+            };
             let (tool_index, name) = match (position, started) {
                 (0, Some(tool_index)) => (tool_index, None),
                 _ => (self.allocate_tool_index(), Some(name)),
@@ -504,9 +525,13 @@ impl HfUnifiedParser {
         let len = prompt_token_ids.len();
         let windows = PROMPT_WINDOWS.into_iter().filter(|window| *window < len).chain([len]);
         for window in windows {
-            let text = self.tokenizer.decode(&prompt_token_ids[len - window..], false).map_err(
-                |error| parsing_failed!("failed to decode prompt: {}", error.as_report()),
-            )?;
+            let window_ids = &prompt_token_ids[len - window..];
+            let text = match &self.template.control_tokens {
+                None => self.tokenizer.decode(window_ids, false),
+                Some(control) => decode_attributed(&*self.tokenizer, window_ids)
+                    .map(|text| control.defuse(&mut DecodedText::default(), text, true).text),
+            }
+            .map_err(|error| parsing_failed!("failed to decode prompt: {}", error.as_report()))?;
             let whole = window == len;
             let anchor = self
                 .template
@@ -678,6 +703,19 @@ fn serialize_arguments(arguments: &impl serde::Serialize) -> Result<String> {
     })
 }
 
+/// Decode `token_ids` with the attribution of each token, as generated tokens
+/// are decoded.
+fn decode_attributed(
+    tokenizer: &dyn Tokenizer,
+    token_ids: &[u32],
+) -> vllm_tokenizer::Result<DecodedText> {
+    let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+    for &token_id in token_ids {
+        decoder.push_token(token_id)?;
+    }
+    Ok(decoder.flush(None)?.1)
+}
+
 /// The next event in `subject` from byte offset `start` (text before it is
 /// context) and its length: text up to the next committable boundary or the
 /// first pending one, or the boundary itself. `None` when nothing can be
@@ -767,12 +805,20 @@ impl UnifiedParser for HfUnifiedParser {
     // TODO: derive a structural-tag output grammar from literal-bounded templates.
 
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
+        let delta = match &self.template.control_tokens {
+            Some(control) => control.defuse(&mut self.tail, delta, false),
+            None => delta,
+        };
         self.buffer.append(delta);
         self.drive(output, Phase::Stream)
     }
 
     fn finish(&mut self) -> Result<UnifiedParserOutput> {
         let mut output = UnifiedParserOutput::default();
+        if let Some(control) = &self.template.control_tokens {
+            let rest = control.defuse(&mut self.tail, DecodedText::default(), true);
+            self.buffer.append(rest);
+        }
         self.drive(&mut output, Phase::Eof)?;
         // Trailing zero-width tokens carry no text for the step loop to consume.
         let rest = self.buffer.take();
@@ -813,6 +859,8 @@ impl UnifiedParser for HfUnifiedParser {
             raw.push_str(&self.strip[occurrence.region].held.text);
         }
         raw.push_str(&self.buffer.take().text);
+        let mut raw = strip_marker_str(&raw).into_owned();
+        raw.push_str(&self.tail.text);
         self.reset_state();
         raw
     }
