@@ -3626,7 +3626,7 @@ def pp_stage_layouts(tmp_path, monkeypatch):
             _FakeModelConfig, "get_total_num_hidden_layers", lambda _: num_layers
         )
         monkeypatch.setattr(
-            worker, "_draft_layer_names", lambda _: frozenset(draft_layers)
+            worker, "draft_layer_names", lambda _: frozenset(draft_layers)
         )
         stage = range(*worker.get_pp_indices(num_layers, rank, pp_size))
         stage_groups = [
@@ -5941,7 +5941,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     indexer_spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
     )
-    source_group = make_kv_cache_group(
+    host_group = make_kv_cache_group(
         ["source"],
         source_spec,
         host_resident=True,
@@ -5969,7 +5969,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
                 block_stride=page_size,
             ),
         ],
-        kv_cache_groups=[source_group, indexer_group],
+        kv_cache_groups=[host_group, indexer_group],
         hisparse_host_num_blocks=host_num_blocks,
     )
     worker = _make_bare_worker(num_gpu_blocks=gpu_num_blocks)

@@ -563,14 +563,16 @@ def test_cpu_mxfp4_emulation(default_vllm_config, act, use_bias):
         b2.bfloat16() if b2 is not None else None,
     )
     layer = _StubMoELayer(w13, w2, act, b13, b2)
-    convert = (
-        convert_gpt_oss_weight_to_mxfp4_moe_kernel_format
-        if act == MoEActivation.SWIGLUOAI
-        else convert_weight_to_mxfp4_moe_kernel_format
-    )
-    w13, w2, s13, s2, converted_b13, converted_b2 = convert(
-        Mxfp4MoeBackend.CPU_EMULATION, layer, w13, w2, s13, s2, b13, b2
-    )
+    backend = Mxfp4MoeBackend.CPU_EMULATION
+    if act == MoEActivation.SWIGLUOAI:
+        converted = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+            backend, layer, w13, w2, s13, s2, b13, b2
+        )
+    else:
+        converted = convert_weight_to_mxfp4_moe_kernel_format(
+            backend, CPUEmulationExpertsMxfp4, layer, w13, w2, s13, s2, b13, b2
+        )
+    w13, w2, s13, s2, converted_b13, converted_b2 = converted
     layer = _StubMoELayer(w13, w2, act, converted_b13, converted_b2)
     layer.w13_weight_scale = torch.nn.Parameter(s13, requires_grad=False)
     layer.w2_weight_scale = torch.nn.Parameter(s2, requires_grad=False)
