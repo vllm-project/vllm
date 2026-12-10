@@ -12,14 +12,18 @@ Tests cover:
 
 import json
 
+import pytest
+
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     _get_default_ssm_launch_config,
     _try_get_optimal_ssm_config_cached,
     get_ssm_config_file_name,
     get_ssm_configs,
     get_ssm_device_name,
+    save_ssm_configs,
     try_get_optimal_ssm_config,
 )
+from vllm.model_executor.warmup import triton_autotune
 
 # Common kwargs for try_get_optimal_ssm_config. Tests pick (batch, nheads) so
 # their product (effective_batch) matches the value being probed.
@@ -209,3 +213,72 @@ def test_empty_config_falls_back_to_heuristic(monkeypatch, tmp_path):
     )
 
     _clear_caches()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_autotune_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_TRITON_AUTOTUNE_CACHE_DIR", str(tmp_path / "autotune"))
+    monkeypatch.setattr(triton_autotune, "_tuned_configs_enabled", True)
+    _clear_caches()
+    yield
+    _clear_caches()
+
+
+def test_tuned_tables_are_read_only_once_enabled(monkeypatch, tmp_path):
+    save_ssm_configs(
+        _HEADDIM,
+        16,
+        _CACHE_DTYPE,
+        {8: {"BLOCK_SIZE_M": 16, "num_warps": 2}},
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mamba.ops.mamba_ssm._CONFIGS_DIR",
+        str(tmp_path / "bundled"),
+    )
+    monkeypatch.setattr(triton_autotune, "_tuned_configs_enabled", False)
+    args = (_HEADDIM, 16, 1, 8, _CACHE_DTYPE, False)
+    assert try_get_optimal_ssm_config(*args) == _get_default_ssm_launch_config(
+        16, is_blackwell=False
+    )
+    # Kernel warmup enables them after lookups during memory profiling.
+    monkeypatch.setattr(triton_autotune, "_tuned_configs_enabled", True)
+    assert try_get_optimal_ssm_config(*args) == (16, 2)
+
+
+def test_save_then_load_round_trip():
+    save_ssm_configs(
+        _HEADDIM,
+        16,
+        _CACHE_DTYPE,
+        {8: {"BLOCK_SIZE_M": 16, "num_warps": 2}},
+    )
+    assert get_ssm_configs(_HEADDIM, 16, _CACHE_DTYPE) == {
+        8: {"BLOCK_SIZE_M": 16, "num_warps": 2}
+    }
+    # batch=1, nheads=8 -> effective_batch 8
+    assert try_get_optimal_ssm_config(_HEADDIM, 16, 1, 8, _CACHE_DTYPE, False) == (
+        16,
+        2,
+    )
+
+
+def test_user_folder_beats_autotune_cache(monkeypatch, tmp_path):
+    save_ssm_configs(
+        _HEADDIM,
+        16,
+        _CACHE_DTYPE,
+        {8: {"BLOCK_SIZE_M": 16, "num_warps": 2}},
+    )
+    _write_config(
+        tmp_path,
+        dstate=16,
+        payload={"8": {"BLOCK_SIZE_M": 4, "num_warps": 1}},
+    )
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+    _clear_caches()
+    configs = get_ssm_configs(_HEADDIM, 16, _CACHE_DTYPE)
+    assert configs is not None
+    assert configs[8] == {
+        "BLOCK_SIZE_M": 4,
+        "num_warps": 1,
+    }

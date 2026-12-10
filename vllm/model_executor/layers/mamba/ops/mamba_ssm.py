@@ -5,7 +5,6 @@
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/selective_state_update.py
 
 import functools
-import json
 import os
 from contextlib import contextmanager
 from typing import Any
@@ -14,8 +13,15 @@ import torch
 from packaging import version
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.ops.triton_helpers import fast_exp
+from vllm.model_executor.warmup.triton_autotune import (
+    atomic_write_json,
+    get_autotune_cache_dir,
+    read_config_json,
+    tuned_configs_enabled,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.platform_utils import get_device_name_as_file_name
@@ -61,11 +67,12 @@ def _canonical_cache_dtype(cache_dtype: str) -> str:
 
 @functools.cache
 def get_ssm_configs(
-    headdim: int, dstate: int, cache_dtype: str
+    headdim: int, dstate: int, cache_dtype: str, read_tuned: bool = True
 ) -> dict[int, Any] | None:
     """Return tuned (BLOCK_SIZE_M, num_warps) configs for *selective_state_update*
     keyed by `effective_batch = batch * nheads`, or `None` if no config
     file is found for the (headdim, dstate, cache_dtype, device) combination.
+    Tables tuned at startup are only read if `read_tuned`.
 
     They can be generated with:
         benchmarks/kernels/benchmark_selective_state_update.py --save-configs
@@ -83,24 +90,36 @@ def get_ssm_configs(
             os.path.join(user_defined_config_folder, json_file_name)
         )
 
+    # Configs tuned at startup by --kernel-config.enable_triton_autotune
+    if read_tuned:
+        config_file_paths.append(
+            get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
+        )
     # Bundled default
     config_file_paths.append(os.path.join(_CONFIGS_DIR, json_file_name))
 
     for path in config_file_paths:
-        if os.path.exists(path):
-            with open(path) as f:
-                logger.info_once(
-                    "Using SSM config from %s for selective_state_update.",
-                    path,
-                    scope="global",
-                )
-                raw = json.load(f)
-                if isinstance(raw, dict):
-                    # triton_version included in the config file only for reference
-                    raw.pop("triton_version", None)
-                    return {int(k): v for k, v in raw.items() if k.isdigit()}
+        raw = read_config_json(path)
+        if raw is not None:
+            logger.info_once(
+                "Using SSM config from %s for selective_state_update.",
+                path,
+                scope="global",
+            )
+            # triton_version included in the config file only for reference
+            raw.pop("triton_version", None)
+            return {int(k): v for k, v in raw.items() if k.isdigit()}
 
-    logger.warning_once(
+    # Memory profiling looks configs up before kernel warmup enables the tuned
+    # tables, so the default is expected there.
+    config = get_current_vllm_config_or_none()
+    tables_pending = (
+        not read_tuned
+        and config is not None
+        and bool(config.kernel_config.enable_triton_autotune)
+    )
+    log = logger.info_once if tables_pending else logger.warning_once
+    log(
         "Using default Mamba SSU config. Performance might be sub-optimal! "
         "Config file not found at %s",
         ", ".join(config_file_paths),
@@ -136,10 +155,11 @@ def _try_get_optimal_ssm_config_cached(
     nheads: int,
     cache_dtype: str,
     is_blackwell: bool,
+    read_tuned: bool,
 ) -> tuple[int, int]:
     """Cached resolution. See `try_get_optimal_ssm_config`."""
     effective_batch = batch * nheads
-    configs = get_ssm_configs(headdim, dstate, cache_dtype)
+    configs = get_ssm_configs(headdim, dstate, cache_dtype, read_tuned)
     if configs:
         # Pick the closest effective_batch in the tuned grid (MoE strategy).
         closest = min(configs.keys(), key=lambda x: abs(x - effective_batch))
@@ -182,9 +202,66 @@ def try_get_optimal_ssm_config(
     """
     if _ssm_config_override is not None:
         return _ssm_config_override
+    # Part of the cache key, so lookups made before kernel warmup enables the
+    # tuned tables do not hide them afterwards.
     return _try_get_optimal_ssm_config_cached(
-        headdim, dstate, batch, nheads, cache_dtype, is_blackwell
+        headdim,
+        dstate,
+        batch,
+        nheads,
+        cache_dtype,
+        is_blackwell,
+        tuned_configs_enabled(),
     )
+
+
+def get_ssm_autotune_config_file_path(
+    headdim: int, dstate: int, cache_dtype: str
+) -> str:
+    cache_dtype = _canonical_cache_dtype(cache_dtype)
+    return os.path.join(
+        get_autotune_cache_dir("mamba_ssu"),
+        get_ssm_config_file_name(headdim, dstate, cache_dtype, get_ssm_device_name()),
+    )
+
+
+def has_static_ssm_configs(headdim: int, dstate: int, cache_dtype: str) -> bool:
+    """Whether a user-supplied or bundled table covers the shape."""
+    json_file_name = get_ssm_config_file_name(
+        headdim, dstate, _canonical_cache_dtype(cache_dtype), get_ssm_device_name()
+    )
+    folders = [envs.VLLM_TUNED_CONFIG_FOLDER, _CONFIGS_DIR]
+    return any(
+        folder is not None
+        and read_config_json(os.path.join(folder, json_file_name)) is not None
+        for folder in folders
+    )
+
+
+def load_ssm_autotune_configs(
+    headdim: int, dstate: int, cache_dtype: str
+) -> dict[int, dict[str, int]]:
+    path = get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
+    raw = read_config_json(path)
+    if raw is None:
+        return {}
+    return {int(k): v for k, v in raw.items() if k.isdigit()}
+
+
+def save_ssm_configs(
+    headdim: int, dstate: int, cache_dtype: str, configs: dict[int, dict[str, int]]
+) -> str:
+    path = get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
+    atomic_write_json(
+        path,
+        {
+            "triton_version": getattr(triton, "__version__", "unknown"),
+            **{str(k): v for k, v in sorted(configs.items())},
+        },
+    )
+    get_ssm_configs.cache_clear()
+    _try_get_optimal_ssm_config_cached.cache_clear()
+    return path
 
 
 if TRITON3:

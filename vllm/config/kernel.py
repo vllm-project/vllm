@@ -393,6 +393,12 @@ class KernelConfig:
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
 
+    enable_triton_autotune: bool = None  # type: ignore[assignment, ty:invalid-assignment]
+    """Tune Triton launch configs that have no table yet during kernel warmup,
+    and use the tables tuned by earlier runs. When off, tuned tables are not
+    read: kernels use the bundled tables, or your own in
+    `VLLM_TUNED_CONFIG_FOLDER`."""
+
     enable_flashinfer_mm_encoder_autotune: bool = False
     """Include multimodal encoders and projectors in FlashInfer autotuning.
     Disabled by default because profiling can increase startup time. Requires
@@ -639,6 +645,7 @@ class KernelConfig:
             "enable_cutedsl_warmup",
             "enable_jit_warmup",
             "enable_flashinfer_autotune",
+            "enable_triton_autotune",
             "enable_flashinfer_mm_encoder_autotune",
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
@@ -655,6 +662,7 @@ class KernelConfig:
 
     @field_validator(
         "enable_flashinfer_autotune",
+        "enable_triton_autotune",
         "enable_cutedsl_warmup",
         "enable_jit_warmup",
         mode="wrap",

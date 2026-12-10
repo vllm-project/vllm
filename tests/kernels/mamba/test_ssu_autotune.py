@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+from itertools import product
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm.config.mamba import MambaBackendEnum
+from vllm.model_executor.layers.mamba.ops import ssu_tuning
+from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
+    _get_default_ssm_launch_config,
+    _try_get_optimal_ssm_config_cached,
+    get_ssm_config_file_name,
+    get_ssm_configs,
+    get_ssm_device_name,
+)
+from vllm.model_executor.layers.mamba.ops.ssu_tuning import (
+    NUM_WARPS_CHOICES,
+    SSUTuningCase,
+    block_size_m_choices,
+    tune_ssu_case,
+    valid_request_batches,
+    validate_ssu_config,
+)
+from vllm.model_executor.warmup import mamba_ssu_autotune
+from vllm.model_executor.warmup.triton_autotune import run_config_tuning
+from vllm.platforms import current_platform
+
+pytestmark = pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="GPU")
+
+SHAPE = mamba_ssu_autotune.SSUShape(
+    headdim=64,
+    dstate=16,
+    nheads=8,
+    ngroups=1,
+    dtype=torch.bfloat16,
+    state_dtype=torch.float32,
+)
+
+CASE = SSUTuningCase(
+    batch=4,
+    nheads=8,
+    headdim=64,
+    dstate=16,
+    ngroups=1,
+    dtype=torch.bfloat16,
+    state_dtype=torch.float32,
+    device=torch.device(current_platform.device_type),
+)
+
+
+def test_request_batches_are_clipped_and_include_the_max():
+    assert valid_request_batches(20) == [1, 8, 16, 20]
+
+
+def test_tuned_config_is_a_candidate_and_matches_the_default_output():
+    config = tune_ssu_case(CASE, num_iters=3, num_warmup=1)
+    assert config is not None
+    assert config["BLOCK_SIZE_M"] in block_size_m_choices(CASE.headdim)
+    assert config["num_warps"] in NUM_WARPS_CHOICES
+    assert validate_ssu_config(CASE, config["BLOCK_SIZE_M"], config["num_warps"])
+
+
+@pytest.mark.parametrize(
+    ("default_speedup", "keeps_default"), [(1.01, True), (1.1, False)]
+)
+def test_winner_must_beat_the_default_by_a_margin(
+    monkeypatch, default_speedup, keeps_default
+):
+    default = _get_default_ssm_launch_config(CASE.dstate, CASE.is_blackwell)
+    candidates = product(block_size_m_choices(CASE.headdim), NUM_WARPS_CHOICES)
+    winner = next(c for c in candidates if c != default)
+
+    def fake_benchmark(case, block_size_m, num_warps, **kwargs):
+        if (block_size_m, num_warps) == winner:
+            return 10.0
+        return 10.0 * default_speedup if (block_size_m, num_warps) == default else 99.0
+
+    monkeypatch.setattr(ssu_tuning, "benchmark_ssu_config", fake_benchmark)
+    monkeypatch.setattr(ssu_tuning, "validate_ssu_config", lambda *a, **kw: True)
+    chosen = default if keeps_default else winner
+    assert tune_ssu_case(CASE) == {"BLOCK_SIZE_M": chosen[0], "num_warps": chosen[1]}
+
+
+def _worker(max_num_seqs):
+    return SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            mamba_config=SimpleNamespace(backend=MambaBackendEnum.TRITON)
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+    )
+
+
+@pytest.fixture
+def ssu_table(monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_TRITON_AUTOTUNE_CACHE_DIR", str(tmp_path / "autotune"))
+    monkeypatch.setattr(mamba_ssu_autotune, "discover_ssu_shapes", lambda w: {SHAPE})
+    get_ssm_configs.cache_clear()
+    _try_get_optimal_ssm_config_cached.cache_clear()
+    yield mamba_ssu_autotune.MambaSSUConfigTable()
+    get_ssm_configs.cache_clear()
+    _try_get_optimal_ssm_config_cached.cache_clear()
+
+
+def test_table_fills_missing_configs_then_has_nothing_left(ssu_table):
+    worker = _worker(max_num_seqs=8)
+    world = SimpleNamespace(rank_in_group=0, world_size=1, cpu_group=None)
+    results = run_config_tuning([ssu_table], worker, world)
+    assert len(results) == 2  # request batches 1 and 8
+    assert set(get_ssm_configs(64, 16, "float32")) == {8, 64}  # batch * nheads
+    assert ssu_table.pending_items(worker) == []
+    # A later server with more requests only tunes the new request batches.
+    pending = ssu_table.pending_items(_worker(max_num_seqs=64))
+    assert sorted(item.bucket for item in pending) == [16, 32, 64]
+
+
+def test_user_table_covers_the_whole_shape(ssu_table, monkeypatch, tmp_path):
+    name = get_ssm_config_file_name(64, 16, "float32", get_ssm_device_name())
+    config = {"8": {"BLOCK_SIZE_M": 16, "num_warps": 4}}
+    (tmp_path / name).write_text(json.dumps(config))
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+    assert ssu_table.pending_items(_worker(max_num_seqs=1024)) == []
