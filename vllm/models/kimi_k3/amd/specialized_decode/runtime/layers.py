@@ -25,13 +25,59 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.kimi_k3.amd import akr_k1k2
 from vllm.models.kimi_k3.amd.specialized_decode.levers import KDAK1, lever_on
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
 
+logger = init_logger(__name__)
+
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
+
+
+def k2_opt() -> int:
+    """``K2Build.opt`` of the served K2s (``VLLM_KIMI_SD_K2_OPT_BITS``): -1 the
+    build's default (``layer.K2_OPT``); else that default with only the given
+    ``layer.K2_OPT_NEW`` bits (0: none of them); a given value may also carry
+    ``layer.K2_OPT_MORE`` bits, which -1 leaves off. Unset: ``levers.switch``
+    (the measured conc 1 deployment: every bit of both sets; else -1)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+
+    bits = int(switch("VLLM_KIMI_SD_K2_OPT_BITS"), 0)
+    if bits < 0:
+        return k2.K2_OPT
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    if bits & ~sel:
+        raise ValueError(f"VLLM_KIMI_SD_K2_OPT_BITS={bits}: bits outside {sel}")
+    return (k2.K2_OPT & ~k2.K2_OPT_NEW) | bits
+
+
+def k1_ar() -> dict:
+    """K1's AttnRes build options (``VLLM_KIMI_SD_K1_AR``; bit-exact): the
+    token roles up to ``kda.K1_TOK_ROWS`` rows (``ar_tok`` 3), the slice loads
+    issued first (``ar_pre``) and in_proj's last chunks issued inside row group
+    0's pass (``g1_early`` 1). Off: the build without them. Unset:
+    ``levers.switch`` (on in the measured conc 1 deployment, else off)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
+
+    if not int(switch("VLLM_KIMI_SD_K1_AR")):
+        return {}
+    return dict(ar_tok=3, ar_pre=True, g1_early=1)
+
+
+def k1_xpad() -> dict:
+    """K1's XRDY flags a 64 B line each (``VLLM_KIMI_SD_K1_XPAD``; bit-exact):
+    8 CTAs' one-pair flags no longer share the line every CTA polls in the wait
+    for x. Off: the build without it."""
+    import vllm.envs as envs
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
+
+    if not envs.VLLM_KIMI_SD_K1_XPAD:
+        return {}
+    return dict(xrdy_at=k2.k1_xrdy_at())
 
 
 def _k2_key(
@@ -80,6 +126,7 @@ def _k2_key(
             dsa_p=dsa.splits,
             dsa_fold=dsa.fold,
             dsa_qlen=dsa.qlen,
+            dsa_ib=0 if dsa.standalone else dsa.ibatch,
             uv_bf16=True,
             part_fp32=dsa.part_fp32,
         )
@@ -92,6 +139,7 @@ def _k2_key(
         ln_eps=m.routed_expert_norm.variance_epsilon,
         experts=experts,
         timeline=getattr(runner, "k2_tl", None) is not None,
+        opt=k2_opt(),
         **fused,
         **runner.fault,
     )
@@ -161,6 +209,19 @@ def _k2(
         front is None,
         uv_bf16,
     )
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    logger.info_once(
+        "Kimi-K3 specialized decode: K2 opt %d (VLLM_KIMI_SD_K2_OPT_BITS: %d of %d)",
+        key.opt,
+        key.opt & sel,
+        sel,
+    )
+    if key.dsa_ib:
+        logger.info_once(
+            "Kimi-K3 specialized decode: DSA stage index loads ibatch %d "
+            "(VLLM_KIMI_SD_DSA_IBATCH)",
+            key.dsa_ib,
+        )
     # amd_kernels K2 (VLLM_KIMI_AKR_K2=1) takes the launches without an MLA / DSA M1b
     tl = getattr(runner, "k2_tl", None)
     if getattr(runner, "akr_k2", None) is None or tl is not None:
@@ -276,6 +337,8 @@ class WholeLayer(_Layer):
             write_idx=layer.block_write_idx if layer.is_block_write_layer else -1,
             stream_states=lever_on(KDAK1),
             ring=attn.use_kda_replayssm and qlen > 1,
+            **k1_ar(),
+            **k1_xpad(),
         )
 
     def builds(self) -> list:
@@ -324,6 +387,21 @@ class WholeLayer(_Layer):
                 rstate,
             )
         if core is None:
+            if key.xrdy_at:
+                logger.info_once(
+                    "Kimi-K3 specialized decode: K1 XRDY flags a line each at %d "
+                    "(VLLM_KIMI_SD_K1_XPAD)",
+                    key.xrdy_at,
+                )
+            if key.ar_tok or key.ar_pre or key.g1_early:
+                logger.info_once(
+                    "Kimi-K3 specialized decode: K1 AttnRes ar_tok %d (<= %d rows) "
+                    "ar_pre %d g1_early %d (VLLM_KIMI_SD_K1_AR)",
+                    key.ar_tok,
+                    kda.K1_TOK_ROWS,
+                    key.ar_pre,
+                    key.g1_early,
+                )
             core = prefix_sum.new_empty(s, kda.PROJ)
             kda.kda_pre(
                 key,

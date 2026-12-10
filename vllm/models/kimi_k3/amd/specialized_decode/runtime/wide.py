@@ -38,8 +38,8 @@ from dataclasses import dataclass
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import run_launch
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 TP, H, SL, LAT, E, NF = 8, 7168, 896, 3584, 896, 2096
 NBK = 8  # the bank's AttnRes blocks (cdiv(93, 12))
@@ -700,7 +700,7 @@ class WideKda:
         )
         assert not (t1 and w.write), "a block-write layer starts a run"
         # the compiled callable: a plain call traces the launcher again (about 1 s)
-        _run_compiled(
+        run_launch(
             self.build(m, w.nvb, t1, w.write, w.eps, w.eps_n, gather),
             *args,
             torch.cuda.current_stream(),

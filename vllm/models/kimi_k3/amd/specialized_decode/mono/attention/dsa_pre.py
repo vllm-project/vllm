@@ -119,6 +119,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     first_task,
     key_tuple,
     pair_layout,
+    run_launch,
     source_digest,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
@@ -127,7 +128,6 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     sreg,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv
-from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 IKD = 128  # the indexer's head dim (wk rows)
 IVN = 32  # the indexer's heads (wv rows)
@@ -170,7 +170,9 @@ TL_POINTS = 10
 #      previous stage's weights, not after that stage; q_b's wq on q_b's
 #      LDS q_c rows
 #   16 W_UK: a lane's two columns as one packed FMA
-# (all bit-equal to 0; 1 x 128K, 1 GPU, 8 weight sets: 8 rows 30.7 -> 29.7 us,
+# (1, 4, 8 bit-equal to 0; 16 is bit-equal only where the compiler contracts
+# the unpacked a + q * w into an FMA too (default fp-contract), so compare it
+# against 0 by tolerance; 1 x 128K, 1 GPU, 8 weight sets: 8 rows 30.7 -> 29.7 us,
 # 12 rows 35.3 -> 33.2, 16 rows 37.7 -> 34.1)
 OPT_SLICE = 1
 OPT_UKV = 4
@@ -1337,7 +1339,7 @@ def dsa_pre(
         ):
             assert o.dtype == dt and o.is_contiguous(), o.dtype
             assert tuple(o.shape) == shape, (tuple(o.shape), shape)
-    _run_compiled(
+    run_launch(
         build(key),
         prefix.data_ptr(),
         ptr(delta),

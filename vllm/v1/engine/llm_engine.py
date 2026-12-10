@@ -83,6 +83,18 @@ class LLMEngine:
             parallel_config.data_parallel_size > 1
             and executor_backend == "external_launcher"
         )
+        if (
+            not multiprocess_mode
+            and parallel_config.data_parallel_size > 1
+            and vllm_config.scheduler_config.enable_prefill_hold
+        ):
+            # An in-process engine core is no DP engine core; nothing would
+            # feed the hold the other ranks' state.
+            raise ValueError(
+                "enable_prefill_hold with data parallelism "
+                "(data_parallel_size > 1) requires multiprocessing "
+                "(VLLM_ENABLE_V1_MULTIPROCESSING=1)."
+            )
         # important: init dp group before init the engine_core
         # In the decoupled engine case this is handled in EngineCoreProc.
         if (

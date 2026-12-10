@@ -33,17 +33,67 @@ MARKOV_BYTES = 8 << 20
 
 
 def enabled() -> bool:
+    """``VLLM_K31_DRAFT_MONO`` under an active gate. Unset: ``levers.switch``
+    (on in the measured conc 1 deployment, else off)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import is_active, switch
+
+    return is_active() and switch(ENV) == "1"
+
+
+# the launches cannot sit behind a torch-compiled forward (``unsupported_reason``):
+# with the monokernels asked for, the DFlash Qwen3 backbone is left out of
+# vLLM's torch.compile (0: stock, the backbone compiles and the launches refuse)
+NOCOMPILE_ENV = "VLLM_K31_DRAFT_MONO_NOCOMPILE"
+
+
+def keep_backbone_uncompiled() -> bool:
+    """Before the drafter is built (the DSpark speculator's ``load_model``):
+    marks the draft backbone class as ignored by ``support_torch_compile``, so
+    compilation mode 3 without breakable CUDA graphs keeps it eager and the
+    launches can take its forward. Nothing else's compilation changes."""
     import os
 
-    from vllm.models.kimi_k3.amd.specialized_decode.levers import is_active
+    if os.environ.get(NOCOMPILE_ENV, "1") != "1":
+        return False
+    from vllm.compilation.decorators import IGNORE_COMPILE_KEY
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
 
-    return is_active() and os.environ.get(ENV, "0") == "1"
+    setattr(DFlashQwen3Model, IGNORE_COMPILE_KEY, True)
+    logger.info_once(
+        "DSpark draft monokernels: the draft backbone stays out of torch.compile"
+        " (%s)",
+        NOCOMPILE_ENV,
+    )
+    return True
+
+
+def platform_reason(device=None) -> str | None:
+    """The checks of ``unsupported_reason`` that need no drafter (None: they
+    pass): made before the backbone is kept out of torch.compile, so a
+    platform the launches refuse anyway keeps the compiled backbone."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return "not ROCm"
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        return "not gfx950"
+    if device is None:
+        device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    if props.multi_processor_count != dk.BLOCKS:
+        return f"{props.multi_processor_count} CUs (the launches need {dk.BLOCKS})"
+    if get_tp_group().world_size != dk.TP:
+        return f"TP {get_tp_group().world_size} (the launches take TP {dk.TP})"
+    return None
 
 
 def unsupported_reason(spec, model) -> str | None:
     """Why the draft cannot run on the launches (None: it can). Local checks;
     the TP ranks agree on the verdict before anything collective."""
-    from vllm.distributed import get_tp_group
     from vllm.model_executor.layers.activation import SiluAndMul
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.model_executor.layers.linear import (
@@ -56,19 +106,10 @@ def unsupported_reason(spec, model) -> str | None:
         DFlashQwen3Model,
     )
     from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
-    from vllm.platforms import current_platform
 
-    if not current_platform.is_rocm():
-        return "not ROCm"
-    from vllm.platforms.rocm import on_gfx950
-
-    if not on_gfx950():
-        return "not gfx950"
-    props = torch.cuda.get_device_properties(spec.device)
-    if props.multi_processor_count != dk.BLOCKS:
-        return f"{props.multi_processor_count} CUs (the launches need {dk.BLOCKS})"
-    if get_tp_group().world_size != dk.TP:
-        return f"TP {get_tp_group().world_size} (the launches take TP {dk.TP})"
+    why = platform_reason(getattr(spec, "device", None))
+    if why is not None:
+        return why
     m = getattr(model, "model", None)
     if not isinstance(m, DFlashQwen3Model) or type(m).forward is not (
         DFlashQwen3Model.forward
@@ -270,7 +311,10 @@ def embed_table(m):
     (the first launch then takes vLLM's embeddings)."""
     from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
 
-    if os_flag(EMBED_ENV, "1") != "1" or getattr(m, "has_separate_mask_embedding", False):
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
+
+    # (unset: vLLM's embeddings in the measured conc 1 deployment, else the launch's)
+    if switch(EMBED_ENV) != "1" or getattr(m, "has_separate_mask_embedding", False):
         return None
     full = getattr(m.embed_tokens, "_sd_full_weight", None)
     if (
@@ -655,7 +699,19 @@ def setup(spec) -> None:
     why_heads = head_reason(model)
     heads = tp_agree(why_heads is None, group)
     mono = DraftMono(model, spec.device, heads)
-    mono.compile(widths(spec))
+    err = None
+    try:
+        mono.compile(widths(spec))
+    except Exception as e:  # a build this rank cannot make: the stock forward
+        err = e
+    if not tp_agree(err is None, group):
+        logger.warning(
+            "DSpark draft monokernels off: %s",
+            f"build failed: {type(err).__name__}: {err}"
+            if err is not None
+            else "another TP rank's build failed",
+        )
+        return
     why_markov = mono.setup_markov(spec)
     if not tp_agree(why_markov is None, group):
         mono.markov = None

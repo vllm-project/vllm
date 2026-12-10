@@ -1078,6 +1078,10 @@ def _k2_launch(
         **fused,
         **runner.fault,
     )
+    if m1b is not None and m1b[2] > 1:
+        # M1b reads the peers' partials: a cold first launch compiling in
+        # place would leave them spinning past their deadline
+        _launch_together(key)
     k2.k2_launch(
         key,
         core=w["core"],

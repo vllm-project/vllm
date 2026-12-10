@@ -1123,6 +1123,25 @@ def dcp_a2a_lse_reduce(
             query_start_loc,
         )
 
+    # An explicit row budget takes precedence over the streamed byte budget.
+    if chunk <= 0:
+        chunk_rows = _dcp_a2a_chunk_rows(
+            world_size, H_per_rank, D + lse_pack_dim, cp_attn_out.element_size()
+        )
+        if 0 < 2 * chunk_rows < B and not torch.cuda.is_current_stream_capturing():
+            return _dcp_a2a_lse_reduce_streamed(
+                cp_attn_out,
+                cp_attn_lse,
+                cp_group,
+                chunk_rows,
+                H_per_rank,
+                lse_pack_dim,
+                return_lse,
+                is_lse_base_on_e,
+                seq_lens,
+                query_start_loc,
+            )
+
     send_buffer, recv_buffer = _dcp_a2a_send_recv_buffers(
         (world_size, B, H_per_rank, D + lse_pack_dim),
         device=cp_attn_out.device,
@@ -1146,6 +1165,120 @@ def dcp_a2a_lse_reduce(
     return _dcp_a2a_unpack_combine(
         recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e
     )
+
+
+@functools.cache
+def _dcp_a2a_chunk_rows(
+    world_size: int, h_per_rank: int, packed_dim: int, element_size: int
+) -> int:
+    """Rows per chunk of VLLM_DCP_A2A_CHUNK_MB of send buffer, or 0 if chunking
+    is disabled.
+
+    Batches larger than two chunks are combined through two fixed-size buffer
+    pairs, so the transient no longer grows with the batch; smaller ones need
+    no more memory unchunked. Chunks are a multiple of 16 rows so every chunk's
+    slices keep the pointer alignment of the kernels warm_up_dcp_fallback
+    compiles. CUDA graph capture always takes the unchunked path.
+    """
+    chunk_bytes = envs.VLLM_DCP_A2A_CHUNK_MB << 20
+    if chunk_bytes <= 0:
+        return 0
+    row_bytes = world_size * h_per_rank * packed_dim * element_size
+    return max(16, chunk_bytes // row_bytes // 16 * 16)
+
+
+def _dcp_a2a_lse_reduce_streamed(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    cp_group: GroupCoordinator,
+    chunk_rows: int,
+    H_per_rank: int,
+    lse_pack_dim: int,
+    return_lse: bool,
+    is_lse_base_on_e: bool,
+    seq_lens: torch.Tensor | None,
+    query_start_loc: torch.Tensor | None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """dcp_a2a_lse_reduce over chunks of `chunk_rows` tokens.
+
+    Two send/recv pairs alternate so packing and unpacking overlap the
+    neighbouring chunk's a2a. Reusing a pair for chunk i+2 is safe because its
+    pack is enqueued after chunk i's wait, and its a2a after chunk i's unpack.
+    """
+    world_size = cp_group.world_size
+    B, _, D = cp_attn_out.shape
+    packed_dim = D + lse_pack_dim
+    device, dtype = cp_attn_out.device, cp_attn_out.dtype
+    out = torch.empty((B, H_per_rank, D), device=device, dtype=dtype)
+    out_lse = torch.empty(
+        (B, H_per_rank) if return_lse else (1, 1),
+        device=device,
+        dtype=torch.float32 if return_lse else dtype,
+    )
+    chunk_numel = world_size * chunk_rows * H_per_rank * packed_dim
+    pairs = [
+        _dcp_a2a_send_recv_buffers((chunk_numel,), device=device, dtype=dtype)
+        for _ in range(2)
+    ]
+    starts = list(range(0, B, chunk_rows))
+
+    def views(i: int) -> tuple[int, int, torch.Tensor, torch.Tensor]:
+        start = starts[i]
+        rows = min(chunk_rows, B - start)
+        shape = (world_size, rows, H_per_rank, packed_dim)
+        numel = world_size * rows * H_per_rank * packed_dim
+        send, recv = pairs[i % 2]
+        return start, rows, send[:numel].view(shape), recv[:numel].view(shape)
+
+    def pack(i: int) -> None:
+        start, rows, send, _ = views(i)
+        _dcp_a2a_pack_send(
+            cp_attn_out,
+            cp_attn_lse,
+            send,
+            world_size,
+            H_per_rank,
+            D,
+            lse_pack_dim,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            row_offset=start,
+        )
+
+    def send(i: int):
+        _, _, send_buf, recv_buf = views(i)
+        return dist.all_to_all_single(
+            recv_buf.view(-1),
+            send_buf.view(-1),
+            group=cp_group.device_group,
+            async_op=True,
+        )
+
+    def unpack(i: int) -> None:
+        start, rows, _, recv = views(i)
+        _dcp_a2a_unpack_combine(
+            recv,
+            D,
+            lse_pack_dim,
+            return_lse,
+            is_lse_base_on_e,
+            out=out[start : start + rows],
+            out_lse=out_lse[start : start + rows] if return_lse else out_lse,
+        )
+
+    pack(0)
+    in_flight = send(0)
+    for i in range(1, len(starts)):
+        pack(i)
+        in_flight.wait()
+        nxt = send(i)
+        unpack(i - 1)
+        in_flight = nxt
+    in_flight.wait()
+    unpack(len(starts) - 1)
+    if return_lse:
+        return out, out_lse
+    return out
 
 
 # v_up-first DCP combine (ROCm, VLLM_ROCM_DCP_VUP_RS): every rank projects its

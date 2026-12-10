@@ -36,6 +36,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     bf4_words,
     bf16r,
 )
+from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import stamp
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     bf2_f32,
     bf16_pair,
@@ -292,6 +293,62 @@ def stage_reduce(c, task):
 
 
 @traced
+def stage_treduce(c, t, mi, per):
+    """``stage_reduce`` of a token-major slicing CTA (``layer.OPT_AR_TOK``,
+    ``kda.tok_stages``): token t's columns 128 mi per .. 128 (mi + 1) per ->
+    bf16 delta in LDS [slice][column]; then timeline point 1."""
+    s, tid = c["S"], c["tid"]
+    n = per * (COLS // 2)
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        idx = tid + THREADS * i
+        sll = idx // (COLS // 2)
+        cp = idx % (COLS // 2)
+        sl = mi * per + sll
+        if (idx < n) & (sl < NA):
+            col = sl * COLS + 2 * cp
+            if const_expr(two_shot(s)):
+                lo, hi = reduce_two_shot(c, sl, t, col)
+            elif const_expr(sent_on(c)):
+                lo, hi = sent_sum(c, c["ars_own"], col, t, HIDDEN, rearm=False)
+            else:
+                lo, hi = sum_partials(
+                    c["poll"],
+                    c["ar_own"],
+                    lambda src, t=t, col=col: ((src * s + t) * HIDDEN + col) // 2,
+                    TP,
+                )
+            fx.ptr_store(bf16_round(lo), c["delta_lds"] + (sll * COLS + 2 * cp))
+            fx.ptr_store(bf16_round(hi), c["delta_lds"] + (sll * COLS + 2 * cp + 1))
+    gpu.barrier()
+    stamp(c["tl_on"], c["tls"], tid, 1)
+
+
+@traced
+def rearm_tar(c, t, mi, per):
+    """(OPT_SENT) ``rearm_ar`` for the words ``stage_treduce`` read."""
+    s, tid = c["S"], c["tid"]
+    n = per * (COLS // 2)
+    for i in range_constexpr((n + THREADS - 1) // THREADS):
+        idx = tid + THREADS * i
+        sl = mi * per + idx // (COLS // 2)
+        if (idx < n) & (sl < NA):
+            col = sl * COLS + 2 * (idx % (COLS // 2))
+            if const_expr(two_shot(s)):
+                owner = sl * COLS // OWN_COLS
+                if owner == c["rank"]:
+                    rearm_sent(
+                        c["ars_own"],
+                        [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)],
+                    )
+                else:
+                    rearm_sent(c["ars_own"], [sent_ix(owner, col, t, s, HIDDEN)])
+            else:
+                rearm_sent(
+                    c["ars_own"], [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)]
+                )
+
+
+@traced
 def reduce_two_shot(c, task, t, col):
     """The owner of ``col`` sums the 8 scattered partials (rank order, as the
     one-shot) and puts the bf16 sum to the other ranks' slot [owner]; they
@@ -385,6 +442,13 @@ def stage_slice_pre(c, task, ld):
     a = c["args"]
     assert c["delta"] and c.get("delta_lds") is not None
     assert c.get("write_idx", -1) < 0
+    # a run's block-write row (``run.RunBuild.bw``; 0 / 1, wave-uniform):
+    # ``bw`` its attention seam -- blocks 0 .. nb - 2, the prefix as source
+    # nb - 1 (stored as that block too), no source nb; ``rs`` its MLP seam --
+    # the prefix restarts at the delta
+    bw, rs = c.get("bw"), c.get("reset_rt")
+    assert bw is None or (c["vals_all"] and nb >= 2 and not c.get("reset", False))
+    assert rs is None or not c.get("reset", False)
     c0 = task * COLS
     n = s * ns * QC
     w = _f4(ld["w"])
@@ -397,6 +461,8 @@ def stage_slice_pre(c, task, ld):
         src = row % ns
         col = c0 + (e % QC) * 4
         is_pre = src == nb
+        if const_expr(bw is not None):
+            is_pre = src == fx.Int32(nb) - bw
         blk = _f4(ld["blk"][i])
         dl = [
             fx.ptr_load(c["delta_lds"] + (t * COLS + (e % QC) * 4 + j))
@@ -407,12 +473,24 @@ def stage_slice_pre(c, task, ld):
         else:
             pre = _f4(ld["pre"][i])
             pre = [bf16r(pre[j] + dl[j]) for j in range(4)]
+            if const_expr(rs is not None):
+                pre = [(rs != 0).select(dl[j], pre[j]) for j in range(4)]
         if live & is_pre:
             bo.buffer_store(bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
+        if const_expr(bw is not None):  # noqa: SIM102 (traced: `and` does not combine traced values)
+            if live & is_pre & (bw != 0):
+                bo.buffer_store(
+                    bf4_words(pre),
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + (nb - 1) * a["blk_sr"] + col) // 2,
+                )
         v = [
             live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
             for j in range(4)
         ]
+        if const_expr(bw is not None):
+            none = src > fx.Int32(nb) - bw
+            v = [none.select(fx.Float32(0.0), v[j]) for j in range(4)]
         if const_expr(c["vals_all"]):
             if live:
                 for j in range_constexpr(4):

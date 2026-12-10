@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     VLLM_USE_DIRECT_DCP_A2A: bool | None = None
     VLLM_USE_DIRECT_DCP_Q_GATHER: bool | None = None
     VLLM_USE_DIRECT_DCP_KV_GATHER: bool | None = None
+    VLLM_DCP_A2A_CHUNK_MB: int = 256
     VLLM_DEEP_GEMM_WARMUP: Literal[
         "skip",
         "full",
@@ -252,6 +253,11 @@ if TYPE_CHECKING:
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
     VLLM_K31_BEAT_MARKOV: bool = True
+    VLLM_K31_BEAT_EMBEDREP: bool = True
+    VLLM_K31_BEAT_DRAFTAR: bool = False
+    VLLM_K31_BEAT_LLAG: bool = False
+    VLLM_K31_BEAT_SIDECTX: bool = True
+    VLLM_K31_BEAT_SIDEPREP: bool = True
     VLLM_K31_BEAT_DRAFTMETA: bool = True
     VLLM_K31_BEAT_K2SYNC: bool = True
     VLLM_K31_BEAT_EAGERPREP: bool = True
@@ -271,6 +277,14 @@ if TYPE_CHECKING:
     VLLM_KIMI_SD_DSA_PROLOGUE: bool = False
     VLLM_KIMI_SD_DSA_PROLOGUE_INDEXER: bool = True
     VLLM_KIMI_SD_DSA_PROLOGUE_OPT: int = -1
+    VLLM_KIMI_SD_K2_OPT_BITS: int = -1
+    VLLM_KIMI_SD_K1_AR: bool = False
+    VLLM_KIMI_SD_K1_XPAD: bool = False
+    VLLM_KIMI_SD_DSA_IBATCH: int = 0
+    VLLM_KIMI_SD_COMPILED_LAUNCH: bool = True
+    VLLM_KIMI_SD_RUN: int = 0
+    VLLM_KIMI_SD_RUN_BUILD: str = ""
+    VLLM_KIMI_SD_RUN_STUB: bool = False
     VLLM_KIMI_SD_DSA_FRONT: bool = False
     VLLM_K3_DSA_FUSED_NORM_GATE: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
@@ -1965,6 +1979,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # launch over the vocabulary instead of ~9 launches. Under
     # decode_backend=latency_specialized only.
     "VLLM_K31_BEAT_MARKOV": lambda: bool(int(os.getenv("VLLM_K31_BEAT_MARKOV", "1"))),
+    # Kimi-K3.1 on ROCm: the target's (and a sharing drafter's) vocab-parallel
+    # input embedding as a replicated table lookup (no all-reduce). Bit-exact.
+    # Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_EMBEDREP": lambda: bool(
+        int(os.getenv("VLLM_K31_BEAT_EMBEDREP", "1"))
+    ),
+    # (Default 0: slower than AITER's so far.) Kimi-K3.1 on ROCm, TP8: AITER's
+    # fused all-reduce + RMSNorm and custom
+    # all-reduce for at most 16 rows of 7168 (the DSpark drafter's, layer 0's)
+    # as one low-latency launch over peer memory (no barriers). AITER's
+    # numerics, bitwise. Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_DRAFTAR": lambda: bool(int(os.getenv("VLLM_K31_BEAT_DRAFTAR", "0"))),
+    # (Default 0: slower than AITER's so far.) Kimi-K3.1 on ROCm, TP: the AITER
+    # IPC last-dim all-gathers of the c1 draft
+    # levers (DRAFTFC, LOGITSAG, MARKOVTP) as one low-latency launch over peer
+    # memory for payloads of at most 128 Ki words a rank. Bitwise. Under
+    # decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_LLAG": lambda: bool(int(os.getenv("VLLM_K31_BEAT_LLAG", "0"))),
+    # Kimi-K3.1 DSpark on ROCm, c1: the drafter's context work (fc + context K/V)
+    # on a side stream, overlapped with the target's logits / sampling /
+    # rejection; the drafter's FULL graph waits for it. Same values read.
+    # Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_SIDECTX": lambda: bool(int(os.getenv("VLLM_K31_BEAT_SIDECTX", "1"))),
+    # Kimi-K3.1 on ROCm, c1: the next target step's input prep on a side stream
+    # while the drafter runs; the drafter's block-table / slot-mapping rows kept
+    # apart, the draft-token combine right before the target replay. Same
+    # launches and inputs. Under decode_backend=latency_specialized only.
+    "VLLM_K31_BEAT_SIDEPREP": lambda: bool(
+        int(os.getenv("VLLM_K31_BEAT_SIDEPREP", "1"))
+    ),
     # Kimi-K3.1 DSpark on ROCm: the target step skips the attention metadata of
     # groups that only hold drafter layers (the drafter builds its own), and a
     # single uniform-qo request's AITER MLA work plan comes from a closed-form
@@ -2075,6 +2119,52 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # D1a's DsaPreBuild.opt bits (dsa_pre.OPT_*); -1: dsa_pre.DSA_PRE_OPT.
     "VLLM_KIMI_SD_DSA_PROLOGUE_OPT": lambda: int(
         os.getenv("VLLM_KIMI_SD_DSA_PROLOGUE_OPT", "-1")
+    ),
+    # K2's K2Build.opt bits past 512 (layer.K2_OPT_NEW: 1024 LDS padding,
+    # 2048 down batch of two, 4096 / 8192 / 16384 / 65536 the 9 .. 16-row
+    # options); -1: all of layer.K2_OPT, 0: none, else only the bits given.
+    # A given value may also carry 524288 (layer.OPT_SD_NODRAIN), 134217728
+    # (layer.OPT_LEAN) and 268435456 (layer.OPT_WAITS); -1 has none of them.
+    # Unset, the measured conc 1 deployment takes 403274752 (all nine; the
+    # reader is levers.switch, see levers.CONC1_SWITCHES), any other -1.
+    "VLLM_KIMI_SD_K2_OPT_BITS": lambda: int(
+        os.getenv("VLLM_KIMI_SD_K2_OPT_BITS", "-1"), 0
+    ),
+    # K1's AttnRes build options (bit-exact): the token roles up to 8 rows, the
+    # slice loads issued first, in_proj's last chunks issued inside row group
+    # 0's pass (runtime.layers.k1_ar). 0: the build without them. Unset: 1
+    # in the measured conc 1 deployment (levers.CONC1_SWITCHES), else 0.
+    "VLLM_KIMI_SD_K1_AR": lambda: bool(int(os.getenv("VLLM_KIMI_SD_K1_AR", "0"))),
+    # K1's XRDY flags a 64 B line each (runtime.layers.k1_xpad, bit-exact).
+    # 0: 8 B slots (8 CTAs' flags a line).
+    "VLLM_KIMI_SD_K1_XPAD": lambda: bool(
+        int(os.getenv("VLLM_KIMI_SD_K1_XPAD", "0"))
+    ),
+    # The K2 DSA stage's index loads (DsaAttnBuild.ibatch, bit-exact): 1 a
+    # group's top-k entries before its block-table entries, 2 no look-ahead
+    # loads when a slice is one tile; 3 both. 0: the served order. Unset: 3
+    # in the measured conc 1 deployment (levers.CONC1_SWITCHES), else 0.
+    "VLLM_KIMI_SD_DSA_IBATCH": lambda: int(os.getenv("VLLM_KIMI_SD_DSA_IBATCH", "0")),
+    # The specialized decode's attention launchers (D1a, dsa_attn, dsa_front,
+    # M1a / M1b / M1c, the wide KDA launch) through their compiled form;
+    # 0: the JIT function call.
+    "VLLM_KIMI_SD_COMPILED_LAUNCH": lambda: bool(
+        int(os.getenv("VLLM_KIMI_SD_COMPILED_LAUNCH", "1"))
+    ),
+    # The specialized decode's KDA run kernel (mono/run.py): consecutive KDA
+    # layers as one persistent launch. 0 (or 1): every layer its own K1 and K2
+    # launch; N >= 2: runs of up to N KDA layers. A run whose build does not
+    # compile, or that the deployment excludes, keeps the separate launches.
+    # Unset: 3 in the measured conc 1 deployment (levers.CONC1_SWITCHES),
+    # else 0.
+    "VLLM_KIMI_SD_RUN": lambda: int(os.getenv("VLLM_KIMI_SD_RUN", "0")),
+    # RunBuild fields of the served run kernel, "name=int,..." (e.g.
+    # "late=2,tail=1"); empty: the build's defaults.
+    "VLLM_KIMI_SD_RUN_BUILD": lambda: os.getenv("VLLM_KIMI_SD_RUN_BUILD", ""),
+    # Debugging: a run's layers as the separate K1 / K2 launches issued from
+    # the run's descriptor rows (no run kernel).
+    "VLLM_KIMI_SD_RUN_STUB": lambda: bool(
+        int(os.getenv("VLLM_KIMI_SD_RUN_STUB", "0"))
     ),
     # The DSA layers' prologue, MXFP4 indexer scoring and exact top-k as one
     # launch (dsa_front), where it serves the layer and the step; elsewhere
@@ -2758,6 +2848,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_DIRECT_DCP_KV_GATHER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_DIRECT_DCP_KV_GATHER")
     ),
+    # Send buffer size in MiB of one chunk of the eager DCP a2a LSE combine.
+    # Batches larger than two chunks are streamed through two fixed-size buffer
+    # pairs. 0 disables chunking.
+    "VLLM_DCP_A2A_CHUNK_MB": lambda: int(os.getenv("VLLM_DCP_A2A_CHUNK_MB", "256")),
     # Whether to enable dual cuda streams for LoRA computation
     # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
     # overlap the base layer compute with the LoRA fast path).

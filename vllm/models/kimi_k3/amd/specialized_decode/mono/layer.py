@@ -46,6 +46,11 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
     stage_mix,
     stage_slice,
     step_tag,
+    tok_geom,
+    tok_on,
+    tok_stages,
+    tok_vals_words,
+    tok_xflags,
     vals_all,
     vals_words,
 )
@@ -139,6 +144,10 @@ REGIONS = REGIONS + ("ars", "latrs", "finals", "xt", "rlogp")
 #        operands (a wave reads only its K chunks): one pass, not two 8-row
 #        LDS tiles
 #   65536 the final all-reduce one-shot through 16 rows (not two-shot past 8)
+#   67108864 (<= 16 rows, no fused M1b) token-major AttnRes (``kda.tok_stages``
+#        mode AR_TOK_MODE): a token's row on the attn CTAs of one XCD, each
+#        gating its token itself (no WGT hand-off). A probe: not faster on
+#        K2's seam, not in K2_OPT / K2_OPT_NEW
 OPT_SENT = 1
 OPT_PRELOAD = 2
 OPT_TAG_X = 8
@@ -154,6 +163,29 @@ OPT_H20 = 4096
 OPT_H_LATE = 8192
 OPT_SGU_REGS = 16384
 OPT_FIN_ONE = 65536
+# 131072 .. 33554432 (bits 17 .. 25): megakernel/m2a.md's (another branch);
+# of them here:
+# 524288 a shared-down task the up stage does not wait on is not drained
+#        before its barrier (its words are sentinel words of FINAL: the
+#        payload is the flag); sentinel builds with OPT_SENT_FINAL only
+OPT_SD_NODRAIN = 524288
+OPT_AR_TOK = 67108864
+# 134217728 K2's load steps (bit-exact: the same words into the same registers
+#        and LDS words): the long wait for INTER on one pair a thread of one
+#        wave before the full poll; INTER and its scale codes polled two pairs
+#        a load; the down task's scale codes of steps 0 and 1 from one load
+#        (bytes of one dword); no look-ahead batch / task issued after a wave's
+#        last down batch / a CTA's last ug task
+OPT_LEAN = 134217728
+# the light poll's waves; 1 scale dword, 2 pairs, 4 down, 8 ug; tiles a down
+# batch under the bit (0: as OPT_DOWN2 says)
+LEAN_ON = (0, 15, 3)
+# 268435456 (megakernel/rootcause.md P6) statement order only, the same loads,
+#        stores and arithmetic: four loads issued ahead of the poll or barrier
+#        they sat behind (stage_mix in_nw, the route bias, up's SHP word, the
+#        DSA stage's prologue)
+OPT_WAITS = 268435456
+AR_TOK_MODE = 4
 K2_OPT = (
     OPT_SENTS
     | OPT_PRELOAD
@@ -168,6 +200,12 @@ K2_OPT = (
     | OPT_SGU_REGS
     | OPT_FIN_ONE
 )
+# the bits ``VLLM_KIMI_SD_K2_OPT_BITS`` selects among (``runtime.layers.k2_opt``)
+K2_OPT_NEW = (
+    OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
+)
+# bits the switch may add that are not in K2_OPT (off at -1)
+K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN | OPT_WAITS
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
 
 _STREAM = fx.Stream(None)
@@ -216,6 +254,8 @@ class K2Build:
     dsa_fold: bool = False
     # rows a request of the DSA stage's block-table fold (``DsaAttnBuild.qlen``)
     dsa_qlen: int = 0
+    # the DSA stage's index loads (``DsaAttnBuild.ibatch``; ``dsa`` 2)
+    dsa_ib: int = 0
     dsa_tile: int = 128
     uv_bf16: bool = False  # M1b's W_UV bf16 (``MlaPostBuild.uv``)
     part_fp32: bool = False  # the splits' o f32 (``MlaPostBuild.part_fp32``)
@@ -319,6 +359,15 @@ def tag_layout() -> dict:
     # + 1 MiB: a fused K2's M1b flags (``crdy``) can outgrow the unfused key's
     off = -(-(end + (1 << 20)) // 4096) * 4096
     return {"xt": (off, S * HIDDEN // 2 * 8)}
+
+
+K1_FLAG_GAP = 16384
+
+
+def k1_xrdy_at() -> int:
+    """``KdaPreBuild.xrdy_at``: K1's XRDY flags a 64 B line each, in the gap
+    under the tagged rows (past every launch's layout)."""
+    return tag_layout()["xt"][0] - K1_FLAG_GAP
 
 
 def tag_end() -> int:
@@ -446,6 +495,8 @@ def dsa_build(key: K2Build) -> dsa.DsaAttnBuild:
         part_fp32=key.part_fp32,
         qlen=key.dsa_qlen,
         groups=key.dsa_groups,
+        # (OPT_WAITS) + the stage's first loads issued before their first use
+        ibatch=key.dsa_ib | (4 if key.opt & OPT_WAITS else 0),
     )
 
 
@@ -541,11 +592,16 @@ def build(key: K2Build):
     if key.dsa == 2:
         dsa.check(dsa_build(key))
     assert key.dsa or not (key.dsa_p or key.dsa_fold or key.dsa_qlen or key.part_fp32)
+    assert key.dsa == 2 or not key.dsa_ib
     assert key.dsa or key.dsa_groups == 1
     # the front only past the sentinel rows: no sentinel / RLOGP words to re-arm
     assert key.experts or (key.reduce and not (k2_sent(key) or k2_rlogp(key)))
     # the AttnRes stages' delta tile beside their slices
     vextra = s * COLS * 4
+    ar_tok = 0
+    if (key.opt & OPT_AR_TOK) and not fused and tok_on(s, AR_TOK_MODE):
+        ar_tok = AR_TOK_MODE
+    tslots, tmm, tm0, tper = tok_geom(s, ar_tok or AR_TOK_MODE)
     lay = scratch_layout(key)
     play = peer_layout(s)
     half = peer_bytes(s) // 2
@@ -557,6 +613,7 @@ def build(key: K2Build):
     h_late = bool(key.opt & OPT_H_LATE) and key.experts
     pad_lq = few and bool(key.opt & OPT_LDS_PAD)
     pad_ip = k2b.inter_lds(s) and bool(key.opt & OPT_LDS_PAD)
+    lean = LEAN_ON[1] if key.opt & OPT_LEAN else 0
     nkof = k2b.max_u(s) * s if few else 1
     nslot = 1 if few else k2b.max_u(s) + 1
     npick = 1 if few else s * k2b.TOPK
@@ -595,8 +652,12 @@ def build(key: K2Build):
 
     @fx.struct
     class AttnLds:
-        vals: fx.Array[fx.Float32, vals_words(s, ns, vextra), 16]
-        dl: fx.Array[fx.Float32, s * COLS, 16]
+        vals: fx.Array[
+            fx.Float32,
+            max(vals_words(s, ns, vextra), tok_vals_words(s, ns, ar_tok)),
+            16,
+        ]
+        dl: fx.Array[fx.Float32, max(s, tper if ar_tok else 0) * COLS, 16]
 
     @fx.struct
     class UgLds:
@@ -675,6 +736,7 @@ def build(key: K2Build):
         name += f"_d{key.dsa}" if key.dsa else ""
         name += "f" if key.dsa_fold else ""
         name += f"q{key.dsa_qlen}" if key.dsa_qlen else ""
+        name += f"i{key.dsa_ib}" if key.dsa_ib else ""
         name += f"g{key.dsa_groups}" if key.dsa_groups > 1 else ""
         name += m1b.suffix(m1b_post(key))
     if not key.experts:
@@ -822,7 +884,12 @@ def build(key: K2Build):
                 "tslot": rl.tslot.ptr,
             },
             "xbuf": scratch + fx.Int64(lay["xrow"][0]),
-            "xflags": NA,
+            "xflags": tok_xflags(s, ar_tok),
+            "ar_tok": ar_tok,
+            "ar_pre": bool(key.opt & OPT_PRELOAD),
+            "tk_own": False,  # the delta is in the slicing CTAs' LDS only
+            "on": key.timeline,
+            "tok_pts": (2, 8, 9),
             "tl_on": key.timeline,
             "tls": lds.tls.ptr,
             "ln": scratch + fx.Int64(lay["ln"][0]),
@@ -856,12 +923,23 @@ def build(key: K2Build):
         # the OPT_* bits' switches and regions
         c["tag_x"] = bool(key.opt & OPT_TAG_X)
         c["batch"] = bool(key.opt & OPT_BATCH)
+        c["inter_light"] = LEAN_ON[0] if lean else 0
+        c["lean"] = lean
         c["pad_lq"] = pad_lq
         c["pad_ip"] = pad_ip
         c["down_batch"] = 2 if key.opt & OPT_DOWN2 else k2b.DOWN_BATCH
+        if lean and LEAN_ON[2]:
+            c["down_batch"] = LEAN_ON[2]
         c["sgu_regs"] = bool(key.opt & OPT_SGU_REGS)
         c["fin_one"] = bool(key.opt & OPT_FIN_ONE) and s <= SENT_ROWS
         c["front_only"] = not key.experts
+        # (OPT_SD_NODRAIN) where the shared down's FINAL words are sentinels
+        c["sd_nodrain"] = (
+            bool(key.opt & OPT_SD_NODRAIN)
+            and k2_sent(key)
+            and bool(key.opt & OPT_SENT_FINAL)
+        )
+        c["waits"] = bool(key.opt & OPT_WAITS)
         rlogp = k2_rlogp(key)
         c["rlog_parts"] = rlogp
         if const_expr(rlogp):
@@ -1042,23 +1120,34 @@ def build(key: K2Build):
         if bid < NA:
             stage_oproj(c, bid + BLOCKS - NA)
             stamp(on, tls, tid, 18)
-            if const_expr(key.opt & OPT_PRELOAD):
-                # the slice's loads before the AR poll
-                sld = k2a.slice_loads(c, bid)
-                k2a.stage_reduce(c, bid)
-                stamp(on, tls, tid, 1)
-                k2a.stage_slice_pre(c, bid, sld)
+            if const_expr(ar_tok):
+                # (OPT_AR_TOK) the token's slices, gate and mix on this CTA
+                tok_stages(
+                    c, bid, before=lambda t, mi: k2a.stage_treduce(c, t, mi, tper)
+                )
+                if const_expr(sent and (key.opt & OPT_SENT)):
+                    tt = bid % tslots
+                    tm = bid // tslots
+                    if (tt < s) & (tm >= tm0) & (tm < tm0 + tmm):
+                        k2a.rearm_tar(c, tt, tm - tm0, tper)
             else:
-                k2a.stage_reduce(c, bid)
-                stamp(on, tls, tid, 1)
-                stage_slice(c, bid)
-            stamp(on, tls, tid, 2)
-            stage_gates(c, bid)
-            stamp(on, tls, tid, 8)
-            stage_mix(c, bid)
-            if const_expr(sent and (key.opt & OPT_SENT)):
-                # the sentinel words stage_reduce read, off its critical path
-                k2a.rearm_ar(c, bid)
+                if const_expr(key.opt & OPT_PRELOAD):
+                    # the slice's loads before the AR poll
+                    sld = k2a.slice_loads(c, bid)
+                    k2a.stage_reduce(c, bid)
+                    stamp(on, tls, tid, 1)
+                    k2a.stage_slice_pre(c, bid, sld)
+                else:
+                    k2a.stage_reduce(c, bid)
+                    stamp(on, tls, tid, 1)
+                    stage_slice(c, bid)
+                stamp(on, tls, tid, 2)
+                stage_gates(c, bid)
+                stamp(on, tls, tid, 8)
+                stage_mix(c, bid)
+                if const_expr(sent and (key.opt & OPT_SENT)):
+                    # the sentinel words stage_reduce read, off its critical path
+                    k2a.rearm_ar(c, bid)
             stamp(on, tls, tid, 9)
             # the shared SiTU of token t on CTA (t + h0) % 56, first: SGU lands
             # before the logits
@@ -1070,10 +1159,17 @@ def build(key: K2Build):
                 stamp(on, tls, tid, 13)
             for rr in range_constexpr((s + NA - 1) // NA):
                 if bid + NA * rr < s:
-                    if const_expr(rlogp):
+                    if const_expr(rlogp and (key.opt & OPT_WAITS)):
+                        # (OPT_WAITS) the bias loads before the parts' poll
+                        bias_v = k2b.route_bias(c)
                         k2b.route_parts(c, bid + NA * rr)
                         stamp(on, tls, tid, 19)
-                    k2b.stage_route(c, bid + NA * rr)
+                        k2b.stage_route(c, bid + NA * rr, bias_v)
+                    else:
+                        if const_expr(rlogp):
+                            k2b.route_parts(c, bid + NA * rr)
+                            stamp(on, tls, tid, 19)
+                        k2b.stage_route(c, bid + NA * rr)
             stamp(on, tls, tid, 10)
         if bid >= NA:
             stamp(on, tls, tid, 2)
@@ -1098,12 +1194,33 @@ def build(key: K2Build):
             # whose early work ends first (the AttnRes / route CTAs start ug last)
             task = BLOCKS - 1 - bid
             ops = k2b.ug_loads(c, fx.min(task, last))
-            while task < total:
-                nxt = task + BLOCKS
-                ops_n = k2b.ug_loads(c, fx.min(nxt, last))
-                k2b.stage_ug(c, task, ops)
-                task = nxt
-                ops = ops_n
+            if const_expr(bool(lean & 8)):
+                # (OPT_LEAN) the CTA's last task issues no task after it
+                while task + BLOCKS < total:
+                    nxt = task + BLOCKS
+                    ops_n = k2b.ug_loads(c, nxt)
+                    k2b.stage_ug(c, task, ops)
+                    if const_expr(on):
+                        if task < 3 * BLOCKS:
+                            stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
+                    task = nxt
+                    ops = ops_n
+                if task < total:
+                    k2b.stage_ug(c, task, ops)
+                    if const_expr(on):
+                        if task < 3 * BLOCKS:
+                            stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
+            else:
+                while task < total:
+                    nxt = task + BLOCKS
+                    ops_n = k2b.ug_loads(c, fx.min(nxt, last))
+                    k2b.stage_ug(c, task, ops)
+                    if const_expr(on):
+                        # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
+                        if task < 3 * BLOCKS:
+                            stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
+                    task = nxt
+                    ops = ops_n
             stamp(on, tls, tid, 3)
             if const_expr(h_late):
                 if bid < NA:

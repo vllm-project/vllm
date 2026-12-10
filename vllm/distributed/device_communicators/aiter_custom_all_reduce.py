@@ -71,6 +71,15 @@ class AiterCustomAllreduce:
         return self._impl.should_custom_ar(inp)
 
     def custom_all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
+        from vllm.models.kimi_k3.amd.specialized_decode import levers
+
+        if levers.lever_on(levers.DRAFTAR):
+            # Kimi-K3.1 c1: a few 7168 rows as one low-latency launch.
+            from vllm.models.kimi_k3.amd.ops import ll_allreduce
+
+            ll = ll_allreduce.get()
+            if ll is not None and ll.eligible_plain(inp):
+                return ll.all_reduce(inp)
         return self._impl.custom_all_reduce(inp)
 
     def should_custom_ag(self, inp: torch.Tensor) -> bool:

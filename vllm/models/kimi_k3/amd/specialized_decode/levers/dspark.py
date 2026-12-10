@@ -131,10 +131,22 @@ def _wrap_load_model(stock):
 
     @functools.wraps(stock)
     def load_model(self, target_model) -> None:
-        stock(self, target_model)
         from vllm.models.kimi_k3.amd.specialized_decode.draft import runtime
 
-        if runtime.enabled():
+        on = runtime.enabled()
+        if on:
+            why = runtime.platform_reason(getattr(self, "device", None))
+            if why is None:
+                runtime.keep_backbone_uncompiled()
+            else:
+                # setup refuses too (its warning): keep the compiled backbone
+                logger.info_once(
+                    "DSpark draft monokernels: the draft backbone compiles as "
+                    "stock (%s)",
+                    why,
+                )
+        stock(self, target_model)
+        if on:
             runtime.setup(self)
 
     return load_model
