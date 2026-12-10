@@ -291,7 +291,7 @@ impl ResolvedParsers {
         tool_parsing: &ToolParsing,
         tool_context: &ResolvedToolContext,
     ) -> Result<Option<Box<dyn ToolParser>>> {
-        let tools = &tool_context.effective_tools;
+        let tools = tool_context.callable_tools();
         if tools.is_empty() {
             return Ok(None);
         }

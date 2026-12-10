@@ -864,7 +864,7 @@ mod tests {
             .expect("prepare request");
 
         let tool_context = &prepared.chat_request.tool_context;
-        let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
         assert_eq!(names.collect::<Vec<_>>(), ["crm__get_contact"]);
         let flat_choice = ChatToolChoice::Function {
             name: "crm__get_contact".to_string(),
@@ -919,7 +919,7 @@ mod tests {
             .expect("prepare request");
 
         let tool_context = &prepared.chat_request.tool_context;
-        let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
         assert_eq!(
             names.collect::<Vec<_>>(),
             ["get_weather", "crm__get_contact"]
@@ -997,7 +997,7 @@ mod tests {
         let prepared = prepare(None);
         assert_eq!(prepared.chat_request.messages, [ChatMessage::user("hi")]);
         let tool_context = &prepared.chat_request.tool_context;
-        let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
         assert_eq!(names.collect::<Vec<_>>(), ["clock__sleep"]);
         // Tool choice is resolved against the hoisted tools, or it would
         // become `none` for a request without top-level `tools`.

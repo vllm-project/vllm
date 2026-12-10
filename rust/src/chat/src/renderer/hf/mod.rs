@@ -577,7 +577,7 @@ fn to_template_tool_content(
     renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateContent> {
-    let listed = |name: &str| tool_context.effective_tools.iter().any(|tool| tool.name == name);
+    let listed = |name: &str| tool_context.tools().iter().any(|tool| tool.name == name);
     let content = if renders_tool_references && content.tool_references().all(listed) {
         Cow::Borrowed(content)
     } else {

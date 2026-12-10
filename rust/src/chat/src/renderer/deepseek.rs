@@ -944,7 +944,7 @@ fn write_chat_content(
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    let listed = |name: &str| tool_context.effective_tools.iter().any(|tool| tool.name == name);
+    let listed = |name: &str| tool_context.tools().iter().any(|tool| tool.name == name);
     let content = match dialect {
         DsDialect::V4 if !content.tool_references().all(listed) => {
             content.tool_references_as_schema_lines(tool_context)
