@@ -89,7 +89,7 @@ def project(mixer, x):
     return torch.cat([gate, ssm_in[..., -rest:]], dim=-1)
 
 
-def make_mixer(quant_config=None, prefix=None, model_config=None):
+def make_mixer(quant_config=None, prefix=None, model_config=None, n_groups=GROUPS):
     return MambaMixer2(
         hidden_size=HIDDEN,
         ssm_state_size=STATE,
@@ -97,7 +97,7 @@ def make_mixer(quant_config=None, prefix=None, model_config=None):
         intermediate_size=HEADS * HEAD_DIM,
         use_conv_bias=True,
         use_bias=False,
-        n_groups=GROUPS,
+        n_groups=n_groups,
         num_heads=HEADS,
         head_dim=HEAD_DIM,
         model_config=model_config,
@@ -179,10 +179,10 @@ def test_fused_checkpoint_keeps_a_slice_exclusion_off_in_proj(bf16_cuda, tmp_pat
 
 @cuda_only
 def test_formats_need_tp_to_divide_n_groups(bf16_cuda, monkeypatch):
-    # With n_groups % tp != 0, in_proj replicates groups and has no slice layout.
-    monkeypatch.setattr(mamba_mixer2, "get_tensor_model_parallel_world_size", lambda: 4)
+    # With n_groups=1 and TP=2, in_proj replicates the group and has no slice layout.
+    monkeypatch.setattr(mamba_mixer2, "get_tensor_model_parallel_world_size", lambda: 2)
     with pytest.raises(ValueError, match="divide n_groups"):
-        make_mixer(FormatConfig(THREE_FORMATS))
+        make_mixer(FormatConfig(THREE_FORMATS), n_groups=1)
 
 
 @cuda_only
