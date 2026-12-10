@@ -173,9 +173,13 @@ gate and up) must carry the same value, else the load fails (not supported
 yet). Dense layers with both `weight_scale_2` and `prefill_global` also fail at
 load. It needs a B12X build whose `pack_weight` and `PRQ2Weights` accept it.
 
-On SM100/SM103 (B200, B300, GB200, GB300), PRQ2 and PRQ1 layers with group
-size 128 run on FlashInfer's CuTe DSL MoE kernels (a FlashInfer build with
-the PRQ quant modes; PRQ1 codebook `dual32`). Routed experts
+On SM100/SM103 (B200, B300, GB200, GB300), PRQ1, PRQ2 and PRQ3 layers with
+group size 128, 32 or 16 run on FlashInfer's CuTe DSL MoE kernels when the
+installed FlashInfer has the format's quant modes and group size (else the
+load fails and names the missing mode; PRQ1 codebook `dual32`). FlashInfer
+takes the uint8 seed bytes as loaded, and `weight_scale_2` becomes its
+per-expert alphas. Padded rows (K not a multiple of the group) are not
+supported on SM100. Routed experts
 must use ReLU2 and the `auto` or `flashinfer_cutedsl` MoE backend. Prefill
 rows run with NVFP4 activations and decode rows with BF16 activations, with
 the same GPU decode count as above, but the calls run inside the piecewise

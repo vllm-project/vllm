@@ -16,6 +16,17 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 ROWS, TOPK, HIDDEN = 8, 2, 4
+ALL_PRQ = (frozenset(cd.PRQ_QUANT_MODES), (128, 32, 16))
+FLASHINFER_PRQ_SUPPORT = cd.flashinfer_prq_support
+
+
+@pytest.fixture(autouse=True)
+def flashinfer_prq(monkeypatch):
+    """The PRQ formats and group sizes of the FlashInfer stand-in (all of
+    them unless a test sets fewer)."""
+    support = {"value": ALL_PRQ}
+    monkeypatch.setattr(cd, "flashinfer_prq_support", lambda: support["value"])
+    return support
 
 
 def _inputs(rows=ROWS):
@@ -331,15 +342,65 @@ def test_prq_moe_method_selects_cutedsl_on_sm100_only(monkeypatch, sm100):
 @pytest.mark.parametrize(
     "recipe,match",
     [
-        (prq.PrqRecipe(prq.PRQ3, 128, 128), "PRQ1, PRQ2 only"),
-        (prq.PrqRecipe(prq.PRQ2, 32, 32), "group_size 128"),
+        (prq.PrqRecipe(prq.PRQ3, 128, 128), "prq3_w3a4 and prq3_w3a16"),
+        (prq.PrqRecipe(prq.PRQ2, 32, 32), "group_size 32 on SM100 needs"),
+        (prq.PrqRecipe(prq.PRQ1, 16, 16, "dual32"), "group_size 16 on SM100 needs"),
         (prq.PrqRecipe(prq.PRQ1, 128, 128, "knuth64"), "codebook"),
     ],
 )
-def test_sm100_rejects_recipes_without_cutedsl_kernels(monkeypatch, recipe, match):
+def test_sm100_rejects_recipes_without_cutedsl_kernels(
+    monkeypatch, flashinfer_prq, recipe, match
+):
+    """A FlashInfer with PRQ1/PRQ2 at G128 only: other recipes fail at load
+    with the missing FlashInfer mode in the message."""
     monkeypatch.setattr(cd, "cutedsl_moe_supported", lambda prq=False: True)
+    flashinfer_prq["value"] = (frozenset({"PRQ1", "PRQ2"}), (128,))
     with pytest.raises(ValueError, match=match):
         prq.ModelOptPrqMoEMethod(_moe_config(), recipe, EXPERTS)
+
+
+def test_flashinfer_prq_support_reads_the_installed_api(monkeypatch):
+    """Formats need the A4 quant mode (PRQ_A4_MODES; PRQ1/PRQ2 without it) and
+    the W4A16 runner flag; groups other than 128 need prq_scale_group."""
+    import sys
+    import types
+
+    def install(flags, groups=None, a4_modes=None, scale_group=False):
+        tuner = types.ModuleType("tuner")
+        params = ", ".join(f"{f}=False" for f in flags)
+        exec(f"class Runner:\n    def __init__(self, {params}): pass", vars(tuner))
+        tuner.CuteDslFusedMoEW4A16Runner = tuner.Runner
+        utils = types.ModuleType("moe_utils")
+        if groups is not None:
+            utils.PRQ_GROUP_SIZES = groups
+        if a4_modes is not None:
+            utils.PRQ_A4_MODES = a4_modes
+        if scale_group:
+            utils.prq_scale_group = lambda *a: 128
+        package = types.ModuleType("cute_dsl")
+        package.moe_utils, package.tuner = utils, tuner
+        for name, module in (
+            ("flashinfer", types.ModuleType("flashinfer")),
+            ("flashinfer.fused_moe", types.ModuleType("fused_moe")),
+            ("flashinfer.fused_moe.cute_dsl", package),
+            ("flashinfer.fused_moe.cute_dsl.moe_utils", utils),
+            ("flashinfer.fused_moe.cute_dsl.tuner", tuner),
+        ):
+            monkeypatch.setitem(sys.modules, name, module)
+
+    real = FLASHINFER_PRQ_SUPPORT
+    all_flags = ("prq2_weights", "prq1_weights", "prq3_weights")
+    install(("prq2_weights", "prq1_weights"))
+    assert real() == (frozenset({"PRQ1", "PRQ2"}), (128,))
+    # Listed group sizes without the shape-derived scale group: G128 only.
+    install(all_flags, (128, 32, 16))
+    assert real() == (frozenset({"PRQ1", "PRQ2"}), (128,))
+    # A runner flag without the A4 mode does not count.
+    install(all_flags, (128, 32, 16), ("prq2_w2a4", "prq1_w1a4"), True)
+    assert real() == (frozenset({"PRQ1", "PRQ2"}), (128, 32, 16))
+    modes = ("prq2_w2a4", "prq1_w1a4", "prq3_w3a4")
+    install(all_flags, (128, 32, 16), modes, True)
+    assert real() == (frozenset({"PRQ1", "PRQ2", "PRQ3"}), (128, 32, 16))
 
 
 def test_sm100_moe_backend_must_be_cutedsl(monkeypatch):
@@ -418,26 +479,48 @@ def _sm100_layer(method, experts=2, hidden=256, inter=256):
 
 
 @pytest.mark.parametrize(
-    "codec,width",
-    [(prq.PRQ1, 8), (prq.PRQ2, 4)],
-    ids=["PRQ1", "PRQ2"],
+    "codec,group,bytes_per_32",
+    [
+        (prq.PRQ1, 128, 4),
+        (prq.PRQ2, 128, 8),
+        (prq.PRQ3, 128, 12),
+        (prq.PRQ2, 32, 8),
+        (prq.PRQ1, 16, 4),
+        (prq.PRQ3, 16, 12),
+    ],
+    ids=["PRQ1-G128", "PRQ2-G128", "PRQ3-G128", "PRQ2-G32", "PRQ1-G16", "PRQ3-G16"],
 )
-def test_sm100_moe_loads_modelopt_uint8_seed_bytes(sm100_stub, codec, width):
-    """ModelOpt seeds: uint8 [N, K/8] (PRQ1), [N, K/4] (PRQ2); the loader
-    keeps the bytes as they are, and refuses uint16/int32 seed words."""
-    recipe = prq.PrqRecipe(codec, 128, 128, "dual32" if codec is prq.PRQ1 else None)
+def test_sm100_moe_loads_modelopt_uint8_seed_bytes(
+    sm100_stub, codec, group, bytes_per_32
+):
+    """ModelOpt seeds: uint8 [N, K/8] (PRQ1), [N, K/4] (PRQ2), [N, 3K/8]
+    (PRQ3), scales [N, K/G]; the loader keeps the bytes as they are, and
+    refuses uint16/int32 seed words."""
+    recipe = prq.PrqRecipe(codec, group, group, "dual32" if codec is prq.PRQ1 else None)
     method = prq.ModelOptPrqMoEMethod(_moe_config(), recipe, EXPERTS)
     method.moe = _moe_config()
-    layer, load = _sm100_layer(method, hidden=256, inter=384)
+    hidden, inter = 256, 384
+    layer, load = _sm100_layer(method, hidden=hidden, inter=inter)
     assert layer.w13_weight.dtype == layer.w2_weight.dtype == torch.uint8
-    assert layer.w13_weight.shape == (2, 384, 256 // width)
-    assert layer.w2_weight.shape == (2, 256, 384 // width)
-    seeds = torch.randint(0, 256, (384, 256 // width), dtype=torch.uint8)
+    assert layer.w13_weight.shape == (2, inter, hidden * bytes_per_32 // 32)
+    assert layer.w2_weight.shape == (2, hidden, inter * bytes_per_32 // 32)
+    assert layer.w13_weight_scale.shape == (2, inter, hidden // group)
+    assert layer.w2_weight_scale.shape == (2, hidden, inter // group)
+    seeds = torch.randint(0, 256, (inter, hidden * bytes_per_32 // 32))
+    seeds = seeds.to(torch.uint8)
     assert load("1.up_proj.weight", seeds) == ["w13_weight"]
     assert torch.equal(layer.w13_weight.data[1], seeds)
+    scales = torch.rand(hidden, inter // group).to(torch.float8_e4m3fn)
+    assert load("0.down_proj.weight_scale", scales) == ["w2_weight_scale"]
+    assert torch.equal(
+        layer.w2_weight_scale.data[0].view(torch.uint8), scales.view(torch.uint8)
+    )
     words = seeds.view(codec.seed_dtype)
     with pytest.raises(ValueError, match="prq_repack"):
         load("1.up_proj.weight", words)
+    # A scale tensor of another group size does not fit.
+    with pytest.raises(ValueError, match="invalid PRQ tensor"):
+        load("0.down_proj.weight_scale", scales[:, :1])
 
 
 def test_kernel_tensors_pass_seed_bytes_without_a_copy():

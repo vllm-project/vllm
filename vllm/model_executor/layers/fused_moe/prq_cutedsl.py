@@ -7,8 +7,9 @@ One stored PRQ weight set serves both phases. Prefill rows run with NVFP4
 activations (A4: `CuteDslMoEWrapper`, quant mode `prq2_w2a4` or
 `prq1_w1a4`). Decode rows run with BF16 activations (A16: the W4A16 runner
 with PRQ seed weights). Both kernels read the same seeds, the ModelOpt uint8
-seed bytes (PRQ2 `[E, N, K/4]`, PRQ1 `[E, N, K/8]`) as loaded, and the signed
-G128 E4M3 scales `[E, N, K/128]`. A shared expert runs as a 1-expert call.
+seed bytes (PRQ1 `[E, N, K/8]`, PRQ2 `[E, N, K/4]`, PRQ3 `[E, N, 3K/8]`) as
+loaded, and the signed E4M3 scales `[E, N, K/G]` (FlashInfer takes the group
+size G from their shape). A shared expert runs as a 1-expert call.
 
 These calls run inside the piecewise CUDA graphs (no splitting op). A FULL
 graph holds a uniform decode batch and runs A16 on all rows. Every other call
@@ -62,7 +63,10 @@ FLAG = 1 << 20
 PRQ_QUANT_MODES = {
     "PRQ2": ("prq2_w2a4", "prq2_w2a16"),
     "PRQ1": ("prq1_w1a4", "prq1_w1a16"),
+    "PRQ3": ("prq3_w3a4", "prq3_w3a16"),
 }
+# The W4A16 runner flag that selects each format's seed weights.
+PRQ_A16_FLAGS = {"PRQ2": "prq2_weights", "PRQ1": "prq1_weights", "PRQ3": "prq3_weights"}
 PRQ1_CODEBOOKS = ("dual32", "lcg64")
 
 
@@ -95,15 +99,48 @@ def cutedsl_moe_supported(prq: bool = False) -> bool:
     )
 
 
+def flashinfer_prq_support() -> tuple[frozenset[str], tuple[int, ...]]:
+    """The PRQ formats (quant_algo) and scale group sizes that the installed
+    FlashInfer CuTe DSL kernels run. A format needs its A4 quant mode
+    (`moe_utils.PRQ_A4_MODES`; PRQ1 and PRQ2 before that list) and its W4A16
+    runner flag (`PRQ_A16_FLAGS`). Group sizes other than 128 need the
+    shape-derived scale group (`moe_utils.prq_scale_group`) and then are
+    `moe_utils.PRQ_GROUP_SIZES`."""
+    from flashinfer.fused_moe.cute_dsl import moe_utils
+    from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoEW4A16Runner
+
+    params = inspect.signature(CuteDslFusedMoEW4A16Runner).parameters
+    a4_modes = getattr(moe_utils, "PRQ_A4_MODES", ("prq2_w2a4", "prq1_w1a4"))
+    formats = frozenset(
+        algo
+        for algo, flag in PRQ_A16_FLAGS.items()
+        if flag in params and PRQ_QUANT_MODES[algo][0] in a4_modes
+    )
+    groups = (128,)
+    if hasattr(moe_utils, "prq_scale_group"):
+        groups = tuple(moe_utils.PRQ_GROUP_SIZES)
+    return formats, groups
+
+
 def check_prq_recipe(recipe, prefix: str) -> None:
-    """Raise ValueError for an PRQ recipe the CuTe DSL kernels do not read."""
+    """Raise ValueError for a PRQ recipe that the installed FlashInfer CuTe DSL
+    kernels do not run; the message names the missing FlashInfer mode."""
     codec = recipe.codec.quant_algo
-    if codec not in PRQ_QUANT_MODES:
+    formats, groups = flashinfer_prq_support()
+    if codec not in formats:
         raise ValueError(
-            f"{codec} is not supported on SM100 (PRQ1, PRQ2 only): {prefix}"
+            f"{codec} on SM100 needs the FlashInfer CuTe DSL MoE modes "
+            f"{' and '.join(PRQ_QUANT_MODES[codec])} (W4A16 runner flag "
+            f"{PRQ_A16_FLAGS[codec]}); the installed FlashInfer does not have "
+            f"them: {prefix}"
         )
-    if recipe.group_size != 128 or recipe.w2_group_size != 128:
-        raise ValueError(f"PRQ on SM100 requires group_size 128: {prefix}")
+    for group in {recipe.group_size, recipe.w2_group_size}:
+        if group not in groups:
+            raise ValueError(
+                f"{codec} group_size {group} on SM100 needs FlashInfer CuTe DSL "
+                f"{' and '.join(PRQ_QUANT_MODES[codec])} with {group}-weight "
+                f"scale groups; the installed FlashInfer runs {groups}: {prefix}"
+            )
     if codec == "PRQ1" and recipe.codebook not in PRQ1_CODEBOOKS:
         raise ValueError(
             f"PRQ1 on SM100 requires seed_decode_codebook in {PRQ1_CODEBOOKS}: {prefix}"
@@ -413,9 +450,7 @@ class PrqCuteDslMoE:
             **common,
         )
         self.a16 = graph_tuned_a16(
-            CuteDslFusedMoEW4A16Runner(
-                prq2_weights=algo == "PRQ2", prq1_weights=algo == "PRQ1", **common
-            )
+            CuteDslFusedMoEW4A16Runner(**{PRQ_A16_FLAGS[algo]: True}, **common)
         )
         suffix = f"::{recipe.codebook}" if algo == "PRQ1" else ""
         self.a16_op = f"vllm::prq_cutedsl::{self.a16_mode}::Relu2{suffix}"
