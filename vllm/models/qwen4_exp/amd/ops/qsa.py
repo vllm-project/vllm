@@ -26,7 +26,9 @@ _ROWS_KERNEL_PROFILES = {3: (32, 32, 4), 4: (128, 128, 2)}
 
 
 # FP8 K/V sparse attention on 128-CU CDNA4 (MI350P): (programs below, block_n,
-# splits, warps) by programs before splitting; under 16 programs the CDNA4 profile.
+# splits, warps) by programs before splitting. Entries without a profile keep
+# the CDNA4 rule. Just above 512 programs one split is slower than the CDNA4
+# rule, and up to 768 slower than two splits.
 _FP8_FEW_CUS_PROFILES = (
     (16,),
     (24, 128, 16, 2),
@@ -38,6 +40,9 @@ _FP8_FEW_CUS_PROFILES = (
     (192, 32, 8, 1),
     (256, 32, 4, 2),
     (384, 32, 4, 1),
+    (513, 128, 1, 1),
+    (640,),
+    (769, 128, 2, 1),
     (math.inf, 128, 1, 1),
 )
 
