@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Rubin MegaMoE fused MXFP8 shared expert on the two-token-block decode bucket
-(129-192 tokens per rank), one VR200, EP16 local expert count.
+(129-256 tokens per rank; GenPhase cap 256), one VR200, EP16 local expert count.
 
 The 192 bucket used to run unfused (the shared expert on the side stream). With
-RUBIN_FUSED_SHARED_MAX_TOKENS = 192 it runs the fused shared expert on
-RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK (no shared_fc2_no_park). Checks at 129-192
-live tokens (and at <= 128 on the 128 fused bucket of the same runtime):
+RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS = 256 (GenPhase decode buckets) it runs the
+fused shared expert on RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK (no shared_fc2_no_park).
+Checks at 129-cap live tokens (and at <= 128 on the 128 fused bucket of the same runtime):
 - routed output bitwise equal to the unfused 192 bucket (the fused shared expert
   only adds tiles; routed tiles, order and math are unchanged);
 - shared output finite, close to the stock MXFP8 chain (BF16 SiTU re-quantized to
@@ -66,8 +66,9 @@ def _make_shared(W, R, rows, seed, device):
 
 @pytest.fixture(scope="module")
 def state():
-    """Per capacity (192 = RUBIN_FUSED_SHARED_MAX_TOKENS; 180 = the served config-B
-    EP16 decode bucket, max-num-batched-tokens 720 / TP4): a fused runtime
+    """Per capacity (256 = RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS; 240 = the mns 120 /
+    MNBT 960 EP16 decode bucket; 192 = RUBIN_FUSED_SHARED_MAX_TOKENS; 180 = the
+    served config-B EP16 decode bucket, max-num-batched-tokens 720 / TP4): a fused runtime
     [128 fused, cap fused 2-block] and an unfused one [cap] (what served ran)."""
     C, R, W, RubinMegaMoE = N._mods()
     from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107 import (
@@ -75,13 +76,14 @@ def state():
     )
 
     assert X.RUBIN_FUSED_SHARED_MAX_TOKENS == 192
+    assert X.RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS == 256
     torch.cuda.set_device(0)
     device = torch.device("cuda", 0)
     torch.zeros(1, device=device)
     problem = C.RubinMoeProblem(num_experts=EXPERTS, quant_kind="nvfp4")
     shared = (HIDDEN, INTER)
     layer = N._checkpoint_layer(problem, W, device, seed=11)
-    args, ref = _make_shared(W, R, 192, 5, device)
+    args, ref = _make_shared(W, R, 256, 5, device)
     f128 = C.RubinBucket(
         "genphase", 128, X.RUBIN_GENPHASE_FUSED_SHARED_KNOBS, shared=shared
     )
@@ -141,7 +143,9 @@ SHARED_BOUND = 0.03
 
 
 CASES = [(192, n) for n in (1, 64, 96, 128, 129, 144, 160, 176, 191, 192)] + [
-    (180, n) for n in (1, 128, 129, 144, 160, 176, 180)]
+    (180, n) for n in (1, 128, 129, 144, 160, 176, 180)] + [
+    (240, n) for n in (1, 128, 129, 136, 144, 176, 192, 193, 208, 224, 239, 240)] + [
+    (256, n) for n in (129, 200, 255, 256)]
 
 
 @pytest.mark.parametrize("cap,n", CASES)

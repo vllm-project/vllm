@@ -307,13 +307,20 @@ class SpMlp:
         if self.mxfp8 and _rubin_megamoe(mlp.experts):
             from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep_sm107.experts import (
                 RUBIN_WIDE_EP_DECODE_TOKENS,
+                fused_shared_rows,
             )
 
             down = shared.down_proj
             if mlp.experts.enable_fused_shared(
                 down.output_size_per_partition, down.input_size_per_partition
             ):
-                fused_cap = max(self.rows[-1], RUBIN_WIDE_EP_DECODE_TOKENS)
+                # The MXFP8 input scratch also holds the largest fused bucket when
+                # the SP shard is smaller (mns x q below MNBT).
+                fused_cap = max(
+                    self.rows[-1],
+                    RUBIN_WIDE_EP_DECODE_TOKENS,
+                    fused_shared_rows(mlp.experts.buckets),
+                )
         # One resident copy of the shared gate_up: the fused FC1 views the stock
         # weight striped in place (before any GEMM below binds it).
         self.striped = fused_cap is not None and stripe_shared_gate_up(mlp)

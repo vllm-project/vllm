@@ -196,9 +196,15 @@ RUBIN_GENPHASE_FUSED_SHARED_KNOBS = RUBIN_GENPHASE_DECODE_KNOBS
 # use the fused knobs without it. On the unfused 192 bucket the side-stream MXFP8
 # shared GEMMs hold SMs when the MegaMoE kernel (whole-SM CTAs) wants to launch
 # (+9.8 us/layer) and its FC2 tail adds +14.1 us; fused it costs +11..+12.4 us
-# in-kernel (144 tokens per rank): -0.9..-1.2 ms per step at B65-90. Larger buckets
-# (242+) keep the side-stream shared expert.
+# in-kernel (144 tokens per rank): -0.9..-1.2 ms per step at B65-90.
+# GenPhase buckets on the narrow-EP decode knobs (RUBIN_GENPHASE_DECODE_KNOBS, as the
+# 180 / 192 buckets) fuse up to RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS (256) tokens per
+# rank: the max-num-seqs 120 decode (MNBT 960, a 240-token bucket) and the 242 shard
+# are still two 128-token shared blocks on the same 2BLK knobs. Every other bucket
+# keeps the 192 rule (the inference 256 and wide-EP GenPhase 256 buckets are
+# unchanged); larger buckets keep the side-stream shared expert.
 RUBIN_FUSED_SHARED_MAX_TOKENS = 192
+RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS = 256
 RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK = dataclasses.replace(
     RUBIN_GENPHASE_FUSED_SHARED_KNOBS,
     decode_impl=tuple(
@@ -207,6 +213,20 @@ RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK = dataclasses.replace(
         if k != "shared_fc2_no_park"
     ),
 )
+
+
+def fused_shared_rows(buckets) -> int:
+    """Rows the fused shared expert's MXFP8 input buffer must hold: the largest
+    capacity of the fused-shared buckets, rounded up to 4 (>= the config's
+    ``padded_tokens_per_rank``). A server whose SP shard is smaller than a fused
+    GenPhase bucket (max-num-seqs x q below MNBT, e.g. mns 112 with MNBT 960: shard
+    224, bucket 240) sizes the buffer from the bucket, which the fused shared
+    expert's warmup checks. The buffer is a capacity scratch whose first R rows are
+    the R-row layout, so shapes whose shard already covers the bucket are unchanged."""
+    return max(
+        (-(-b.max_tokens // 4) * 4 for b in buckets if b.shared is not None),
+        default=0,
+    )
 
 # Persistent-grid cap (SMs) when the caller runs the BF16 shared expert concurrently
 # on a side stream (a sequence-parallel MoE block): the remaining SMs serve the shared
@@ -1257,7 +1277,14 @@ class Sm107MegaMoEExperts(nn.Module):
         buckets = []
         limit = max(RUBIN_WIDE_EP_DECODE_TOKENS, RUBIN_FUSED_SHARED_MAX_TOKENS)
         for bucket in self.buckets:
-            if bucket.max_tokens <= limit and self.problem.quant_kind == "nvfp4":
+            if (
+                bucket.max_tokens <= limit
+                or (
+                    bucket.variant == "genphase"
+                    and bucket.knobs == RUBIN_GENPHASE_DECODE_KNOBS
+                    and bucket.max_tokens <= RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS
+                )
+            ) and self.problem.quant_kind == "nvfp4":
                 bucket = dataclasses.replace(
                     bucket,
                     variant="genphase",

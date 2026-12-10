@@ -4,7 +4,7 @@
 """SM107 MegaMoE fused MXFP8 shared expert and decode-bucket dispatch (CPU).
 
 A decode server whose only bucket is GenPhase above RUBIN_WIDE_EP_DECODE_TOKENS
-tokens per rank (EP16 SP decode shards of 192 / 242) gets the 128-token fused
+tokens per rank (EP16 SP decode shards of 192 / 240 / 300) gets the 128-token fused
 shared bucket from ``enable_fused_shared``; servers that already have a bucket
 at or below it, MXFP4 GenPhase servers and P/D prefill workers are unchanged.
 Narrow-EP NVFP4 GenPhase decode buckets run the decode scheduler knobs."""
@@ -40,7 +40,7 @@ def _enable(layer) -> bool:
     return X.Sm107MegaMoEExperts.enable_fused_shared(layer, HIDDEN, INTER)
 
 
-@pytest.mark.parametrize("tokens", [242, 1024])
+@pytest.mark.parametrize("tokens", [300, 1024])
 def test_ep16_genphase_server_adds_fused_bucket(tokens):
     layer = _layer(tokens, 16)
     (main,) = layer.buckets
@@ -66,6 +66,7 @@ def test_ep16_192_bucket_fuses_shared_two_blocks():
     the fused shared expert too, on the fused knobs without shared_fc2_no_park (the
     shared expert spans two 128-token blocks; no-park probes one fc1_done slot)."""
     assert X.RUBIN_FUSED_SHARED_MAX_TOKENS == 192
+    assert X.RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS == 256
     layer = _layer(192, 16)
     (main,) = layer.buckets
     assert _enable(layer)
@@ -87,22 +88,47 @@ def test_ep16_192_bucket_fuses_shared_two_blocks():
         C.RubinMoeConfig.make(layer.problem, b, rank=0, world_size=16)
 
 
-def test_ep16_select_bucket_capacities():
-    layer = _layer(192, 16)
+@pytest.mark.parametrize("cap", [192, 240, 242, 256])
+def test_ep16_select_bucket_capacities(cap):
+    """Up to RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS (256) the EP16 GenPhase decode
+    bucket runs the fused shared expert on two 128-token blocks (240 = the mns 120 /
+    MNBT 960 shard)."""
+    layer = _layer(cap, 16)
     _enable(layer)
     sel = lambda n: next(b for b in layer.buckets if b.max_tokens >= n)  # noqa: E731
     assert sel(1).shared is not None
     assert sel(128).shared is not None and sel(128).max_tokens == 128
-    assert sel(129).shared is not None and sel(129).max_tokens == 192
-    assert sel(192).shared is not None and sel(192).max_tokens == 192
+    assert sel(129).shared is not None and sel(129).max_tokens == cap
+    assert sel(cap).shared is not None and sel(cap).max_tokens == cap
+    assert sel(cap).knobs == X.RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK
 
 
-def test_ep16_242_bucket_keeps_side_stream():
-    layer = _layer(242, 16)
+def test_mnbt720_cap180_buckets_unchanged():
+    """MNBT 720 (180 tokens per rank at EP16) keeps [128 fused on the no-park knobs,
+    180 fused two-block on the 2BLK knobs]: the 256 GenPhase rule is inert there."""
+    layer = _layer(180, 16)
+    (main,) = layer.buckets
+    assert _enable(layer)
+    got = [
+        (b.variant, b.max_tokens, b.knobs, b.shared, b.max_sm_count, b.die_sm_mask32)
+        for b in layer.buckets
+    ]
+    assert got == [
+        ("genphase", 128, X.RUBIN_GENPHASE_FUSED_SHARED_KNOBS, (HIDDEN, INTER), None,
+         main.die_sm_mask32),
+        ("genphase", 180, X.RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK, (HIDDEN, INTER),
+         None, main.die_sm_mask32),
+    ]
+
+
+def test_ep16_300_bucket_keeps_side_stream():
+    """Above RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS (256 = two 128-token shared
+    blocks) the side stream stays."""
+    layer = _layer(300, 16)
     _enable(layer)
     sel = lambda n: next(b for b in layer.buckets if b.max_tokens >= n)  # noqa: E731
     assert sel(128).shared is not None
-    assert sel(129).shared is None and sel(129).max_tokens == 242
+    assert sel(129).shared is None and sel(129).max_tokens == 300
 
 
 def test_small_genphase_server_unchanged():
@@ -251,3 +277,22 @@ def test_odd_local_expert_count_keeps_the_record():
     buckets, _ = X.select_rubin_buckets(problem, 12, 192, prefill_worker=False)
     assert buckets[-1].knobs == record.knobs
     assert tuple(buckets[-1].knobs.schedule_policy)[0] == "phase_interleave"
+
+
+@pytest.mark.parametrize(
+    "tokens,rows", [(240, 240), (180, 180), (300, 128), (1024, 128)]
+)
+def test_fused_shared_rows_cover_the_fused_buckets(tokens, rows):
+    """The SP shared input buffer holds the largest fused bucket even when the SP
+    shard is smaller (mns 112 / MNBT 960: shard 224 rows, bucket 240)."""
+    layer = _layer(tokens, 16)
+    _enable(layer)
+    assert X.fused_shared_rows(layer.buckets) == rows
+    for b in layer.buckets:
+        if b.shared is not None:
+            cfg = C.RubinMoeConfig.make(layer.problem, b, rank=0, world_size=16)
+            assert X.fused_shared_rows(layer.buckets) >= cfg.padded_tokens_per_rank
+
+
+def test_fused_shared_rows_without_fused_buckets():
+    assert X.fused_shared_rows(()) == 0
