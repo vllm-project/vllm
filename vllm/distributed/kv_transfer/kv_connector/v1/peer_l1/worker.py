@@ -21,7 +21,11 @@ from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.v1.core.kv_cache_utils import (
+    resolve_kv_cache_block_sizes,
+    resolve_none_hash_seed,
+)
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.simple_kv_offload.cuda_mem_ops import _resolve_max_batch_descriptors
@@ -82,9 +86,10 @@ def memory_descriptor(
         else f"vllm-peer-l1/{instance}/{rank}"
     )
     epoch = secrets.randbits(63) + 1
+    algo = vllm_config.cache_config.prefix_caching_hash_algo
     hash_settings = _digest(
-        vllm_config.cache_config.prefix_caching_hash_algo,
-        os.environ.get("PYTHONHASHSEED", "fixed"),
+        algo,
+        resolve_none_hash_seed(get_hash_fn_by_name(algo)),
         resolve_kv_cache_block_sizes(kv_cache_config, vllm_config),
         kv_cache_config.cache_hit_alignment_tokens,
         vllm_config.num_hash_lookahead_tokens,
@@ -299,13 +304,12 @@ class PeerWorker:
         self.kv_cache_config = kv_cache_config
         self.peer_config = peer_config
         if (
-            self.peer_config.instance_id
-            and vllm_config.cache_config.prefix_caching_hash_algo.startswith("xxhash")
-            and not os.environ.get("PYTHONHASHSEED")
+            vllm_config.cache_config.prefix_caching_hash_algo.startswith("xxhash")
+            and "PYTHONHASHSEED" not in os.environ
         ):
             raise ValueError(
-                "PeerL1Connector requires the same PYTHONHASHSEED on all instances "
-                "for cross-instance xxhash."
+                "Peer L1 ranks cannot share blocks with per-process xxhash seeds. "
+                "Set PYTHONHASHSEED to the same value on every rank or use sha256."
             )
         self.rank = vllm_config.parallel_config.data_parallel_rank
         self._cleanup: CleanupQueue | None = None

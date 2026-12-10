@@ -199,9 +199,9 @@ def peer_key_array(peer_keys: list[bytes]) -> np.ndarray:
 
 
 def credential_array(credential: bytes) -> np.ndarray:
-    if credential and len(credential) != CREDENTIAL_BYTES:
+    if len(credential) != CREDENTIAL_BYTES:
         raise ValueError("Peer L1 credentials must contain 32 bytes.")
-    return np.frombuffer(credential or bytes(CREDENTIAL_BYTES), dtype=np.uint64)
+    return np.frombuffer(credential, dtype=np.uint64)
 
 
 def fetch_descriptor(
@@ -209,7 +209,7 @@ def fetch_descriptor(
     epoch: int,
     *,
     members: bool = False,
-    credential: bytes = b"",
+    credential: bytes,
     timeout_ms: int = RPC_TIMEOUT_MS,
 ) -> bytes:
     out = np.empty(_MAX_DESCRIPTOR_BYTES // 8, dtype=np.int64)
@@ -259,7 +259,7 @@ class NativeOwner:
         log_capacity: int = _DEFAULT_LOG_CAPACITY,
         initial_pin_window: int | None = None,
         protected_cap: int | None = None,
-        credential: bytes = b"",
+        credential: bytes,
         clock: Callable[[], float] | None = None,
     ):
         if min(num_blocks, pin_cap, pin_window, lease_ms, log_capacity) <= 0:
@@ -468,9 +468,7 @@ class PlacementReplica:
             credential=credential,
         )
 
-    def __init__(
-        self, peers: Sequence[tuple[str, int, int]], *, credential: bytes = b""
-    ):
+    def __init__(self, peers: Sequence[tuple[str, int, int]], *, credential: bytes):
         self._lib = library()
         self._num_peers = len(peers)
         endpoints = (ctypes.c_char_p * len(peers))(
@@ -563,7 +561,7 @@ class CleanupQueue:
     All callbacks must finish before the queue closes.
     """
 
-    def __init__(self, timeout_ms: int = RPC_TIMEOUT_MS, *, credential: bytes = b""):
+    def __init__(self, timeout_ms: int = RPC_TIMEOUT_MS, *, credential: bytes):
         self.credential = credential
         self._credential = credential_array(credential)
         self._lib = library()

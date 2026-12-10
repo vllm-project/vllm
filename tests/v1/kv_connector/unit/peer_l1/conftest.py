@@ -270,7 +270,7 @@ def local_scheduler(peer_config):
 
 
 @pytest.fixture
-def remote_scheduler(peer_config):
+def remote_scheduler(peer_config, request):
     capacity = peer_config.kv_cache_config.num_blocks
     with ExitStack() as stack:
         owner = NativeOwner(
@@ -290,7 +290,10 @@ def remote_scheduler(peer_config):
                 endpoint=f"reader/{uuid4().hex}", epoch=101, num_blocks=capacity
             ),
             make_member(
-                rank=1, endpoint=owner.endpoint, epoch=owner.epoch, num_blocks=capacity
+                rank=1,
+                endpoint=owner.endpoint,
+                epoch=owner.epoch,
+                num_blocks=capacity - getattr(request, "param", 0),
             ),
         ]
         scheduler.handshake(PeerHandshake(members, credential=peer_config.credential))
@@ -647,9 +650,10 @@ def owner_resources(clock, request):
             pin_cap=cap,
             log_capacity=16,
             clock=clock,
+            credential=bytes(32),
         )
         stack.callback(owner.close)
-        cleanup = CleanupQueue()
+        cleanup = CleanupQueue(credential=bytes(32))
         stack.callback(cleanup.close)
         channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 1, cleanup)
         yield OwnerSession(owner, channel)

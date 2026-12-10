@@ -878,6 +878,12 @@ class PeerScheduler:
             if monotonic() >= deadline:
                 raise _LookupExpired() from None
             raise
+        if grant is not None and any(
+            not 0 < block_id < self._members[peer].num_blocks
+            for block_id in grant.block_ids
+        ):
+            channel.cancel_unsubmitted(grant.sequence)
+            grant = None
         if grant is None and monotonic() >= deadline:
             raise _LookupExpired()
         return grant

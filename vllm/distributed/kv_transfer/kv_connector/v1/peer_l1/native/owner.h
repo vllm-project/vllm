@@ -281,7 +281,8 @@ class Owner {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!client.initialized) {
-        if (client.request.credential != credential_) return false;
+        if (!credentials_match(client.request.credential, credential_))
+          return false;
         client.initialized = true;
         ++stats_[owner_subscriptions];
         if (client.request.reader && client.request.epoch == epoch_ &&

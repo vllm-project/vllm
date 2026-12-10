@@ -104,6 +104,14 @@ inline constexpr size_t kAcceptBatch = 16;
 inline constexpr int kListenBacklog = 128;
 inline constexpr int kPollIntervalMs = 10;
 
+inline bool same_user(int fd, int family) {
+  if (family != AF_UNIX) return true;
+  ucred peer{};
+  socklen_t size = sizeof(peer);
+  return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 &&
+         size == sizeof(peer) && peer.uid == geteuid();
+}
+
 inline int make_listener(SocketAddress addr) {
   int family = addr.storage.ss_family;
   int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -125,9 +133,13 @@ inline int make_listener(SocketAddress addr) {
 template <class Clients, class Configure>
 void accept_batch(int listener, Clients& clients, Configure configure) {
   for (size_t i = 0; i < kAcceptBatch; ++i) {
-    int fd = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    sockaddr_storage peer{};
+    socklen_t length = sizeof(peer);
+    int fd = accept4(listener, reinterpret_cast<sockaddr*>(&peer), &length,
+                     SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) break;
-    if (clients.size() >= kMaxClients || !configure(fd)) {
+    if (!same_user(fd, peer.ss_family) || clients.size() >= kMaxClients ||
+        !configure(fd)) {
       close(fd);
       continue;
     }

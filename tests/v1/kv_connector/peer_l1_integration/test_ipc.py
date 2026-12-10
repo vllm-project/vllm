@@ -67,7 +67,7 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
     mover = IpcCopier(cleanup, stream)
     peer_keys = [make_peer_key(bytes([i])) for i in range(1, 9)]
     owner.publish(peer_keys, list(range(1, 9)))
-    outsider = CleanupQueue()
+    outsider = CleanupQueue(credential=bytes(32))
     try:
         with pytest.raises(OwnerTransportError):
             NativeOwnerChannel(

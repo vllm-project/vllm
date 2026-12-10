@@ -228,8 +228,10 @@ class Replica {
               auto addr = address(peer.endpoint.c_str());
               peer.fd = socket(addr.storage.ss_family,
                                SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-              if (peer.fd < 0 || (connect(peer.fd, addr.data(), addr.length) &&
-                                  errno != EINPROGRESS))
+              if (peer.fd < 0 ||
+                  (connect(peer.fd, addr.data(), addr.length) &&
+                   errno != EINPROGRESS) ||
+                  !same_user(peer.fd, addr.storage.ss_family))
                 disconnect(peer);
               peer.progress = Clock::now();
             } catch (...) {

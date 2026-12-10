@@ -277,9 +277,10 @@ def deferred_budget(cap):
             pin_window=16,
             pin_cap=256,
             protected_cap=cap,
+            credential=bytes(32),
         )
         stack.callback(owner.close)
-        cleanup = CleanupQueue()
+        cleanup = CleanupQueue(credential=bytes(32))
         stack.callback(cleanup.close)
         channel = NativeOwnerChannel(owner.endpoint, 7, 91, cleanup)
         peer_keys = [make_peer_key(str(i).encode()) for i in range(201)]
@@ -453,9 +454,10 @@ def test_shared_blocks_charge_once_and_gated_deferred_plans_are_rejected():
             128,
             pin_window=10,
             protected_cap=10,
+            credential=bytes(32),
         )
         stack.callback(owner.close)
-        cleanup = CleanupQueue()
+        cleanup = CleanupQueue(credential=bytes(32))
         stack.callback(cleanup.close)
         channel = NativeOwnerChannel(owner.endpoint, 7, 91, cleanup)
         peer_keys = [make_peer_key(str(i).encode()) for i in range(12)]
@@ -720,10 +722,10 @@ def test_prefill_placement_is_unknown_until_every_member_has_a_snapshot():
     endpoint = f"vllm-peer-l1/no-snapshot/{uuid4().hex}"
     peer_key = make_peer_key(b"not-yet-connected")
     with ExitStack() as stack:
-        replica = PlacementReplica([(endpoint, 7, 32)])
+        replica = PlacementReplica([(endpoint, 7, 32)], credential=bytes(32))
         stack.callback(replica.close)
         assert replica.try_query_any([peer_key]) is None
-        owner = NativeOwner(endpoint, 7, 32, pin_window=10)
+        owner = NativeOwner(endpoint, 7, 32, pin_window=10, credential=bytes(32))
         stack.callback(owner.close)
         wait_until(lambda: replica.try_query_any([peer_key]) is not None)
         placement = replica.try_query_any([peer_key])

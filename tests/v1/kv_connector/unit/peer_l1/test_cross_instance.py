@@ -195,6 +195,7 @@ def test_deferred_decision_uses_the_original_lease_clock(
         initial_pin_window=0,
         lease_ms=20,
         clock=clock,
+        credential=bytes(32),
     )
     try:
         peer_key = make_peer_key(b"pending")
@@ -263,8 +264,10 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
             == a.epoch
         )
         with pytest.raises(ConnectionError, match="unauthorized"):
-            fetch_descriptor(a.endpoint, 0, members=True)
-        unauthorized = NativeOwnerChannel(a.endpoint, a.epoch, 999, CleanupQueue())
+            fetch_descriptor(a.endpoint, 0, members=True, credential=bytes(32))
+        unauthorized = NativeOwnerChannel(
+            a.endpoint, a.epoch, 999, CleanupQueue(credential=bytes(32))
+        )
         try:
             with pytest.raises(OwnerTransportError):
                 unauthorized.acquire_exact([peer_key])

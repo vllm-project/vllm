@@ -65,6 +65,10 @@ inline int64_t rpc(const char* endpoint, Request request,
       connected = errno == EINPROGRESS;
     }
   }
+  if (connected && !same_user(fd, addr.storage.ss_family)) {
+    connected = false;
+    if (owner_absent) *owner_absent = true;
+  }
   if (connected) {
     Reply reply{};
     if (transfer_bytes(fd, &request, sizeof(request), true, deadline) &&

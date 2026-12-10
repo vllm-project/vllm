@@ -61,7 +61,9 @@ class RpcServer {
       return false;
     if (c.header < sizeof(Request)) return true;
     auto& r = c.request;
-    if (r.magic != Request{}.magic || r.credential != credential_) return false;
+    if (r.magic != Request{}.magic ||
+        !credentials_match(r.credential, credential_))
+      return false;
     uint64_t limit = 0;
     switch (r.op) {
       case Operation::AcquireExact:

@@ -145,6 +145,29 @@ def test_completed_step_waits_for_delayed_drafter_and_survives_empty_output():
     assert not step_events.advance()
 
 
+def test_worker_rejects_per_process_hash_seed(peer_config, monkeypatch):
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    config = peer_config.vllm_config
+    config.cache_config.prefix_caching_hash_algo = "xxhash"
+    with pytest.raises(ValueError, match="Set PYTHONHASHSEED"):
+        PeerWorker(config, peer_config.kv_cache_config, peer_config=PeerL1Config())
+
+
+@pytest.mark.parametrize("remote_scheduler", [1], indirect=True)
+@pytest.mark.parametrize("peer_config", [{"compressed": True}], indirect=True)
+def test_out_of_range_grant_recomputes_and_returns_pins(remote_scheduler):
+    scheduler, owner = remote_scheduler.scheduler, remote_scheduler.owner
+    request = make_request("invalid-block", list(range(1027)), 256, sha256)
+    keys = [
+        make_peer_key(make_block_hash_with_group_id(h, 2)) for h in request.block_hashes
+    ]
+    # The last physical block lies outside the geometry advertised at handshake.
+    owner.publish(keys, [1, 2, 3, scheduler.kv_cache_config.num_blocks - 1])
+    wait_published(scheduler, keys)
+    assert scheduler.match(request, 0) == (0, False)
+    wait_until(lambda: owner.refs == 0)
+
+
 def test_worker_metadata_reports_the_newest_completed_step(peer_config, monkeypatch):
     monkeypatch.setattr(torch.cuda, "Event", torch.cpu.Event)
     monkeypatch.setattr(torch.cuda, "current_stream", torch.cpu.current_stream)

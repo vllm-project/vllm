@@ -206,7 +206,9 @@ def test_replica_snapshot_deltas_and_authoritative_full_key(owner_resources):
     owner, channel = owner_resources.owner, owner_resources.channel
     peer_key = make_peer_key(b"replica")
     owner.publish([peer_key], [1])
-    replica = PlacementReplica([(owner.endpoint, owner.epoch, 128)])
+    replica = PlacementReplica(
+        [(owner.endpoint, owner.epoch, 128)], credential=bytes(32)
+    )
     try:
         wait_until(lambda: replica.query([peer_key])[0, 0] == 1)
         collision = peer_key[:8] + bytes(x ^ 0xFF for x in peer_key[8:])
@@ -231,7 +233,9 @@ def test_owner_restart_clears_old_replica_epoch_and_rejects_old_grants(
     cleanup = channel.cleanup
     peer_key = make_peer_key(b"incarnation")
     owner.publish([peer_key], [1])
-    replica = PlacementReplica([(owner.endpoint, owner.epoch, 128)])
+    replica = PlacementReplica(
+        [(owner.endpoint, owner.epoch, 128)], credential=bytes(32)
+    )
     try:
         wait_until(lambda: replica.query([peer_key])[0, 0])
         if queued:
@@ -240,7 +244,9 @@ def test_owner_restart_clears_old_replica_epoch_and_rejects_old_grants(
                 channel.acquire_exact([peer_key], defer=True)
             assert owner.pending() and not owner.refs
         owner.close()
-        replacement = NativeOwner(owner.endpoint, owner.epoch + 1, 128, pin_window=10)
+        replacement = NativeOwner(
+            owner.endpoint, owner.epoch + 1, 128, pin_window=10, credential=bytes(32)
+        )
         try:
             replacement.publish([peer_key], [2])
             wait_until(lambda: not replica.query([peer_key])[0, 0])
@@ -278,6 +284,7 @@ def test_replica_owner_membership_survives_retirement_and_log_rotation(peer_coun
                 128,
                 pin_window=10,
                 log_capacity=16,
+                credential=bytes(32),
             )
             stack.callback(owner.close)
             owner.publish([peer_key], [1])
@@ -286,7 +293,7 @@ def test_replica_owner_membership_survives_retirement_and_log_rotation(peer_coun
         peers = [(owners[0].endpoint, 1, 128)] * (peer_count - 1) + [
             (owners[1].endpoint, 2, 128)
         ]
-        replica = PlacementReplica(peers)
+        replica = PlacementReplica(peers, credential=bytes(32))
         stack.callback(replica.close)
         wait_until(lambda: replica.query([peer_key]).all())
         owners[0].retire(1, RETIRE_UNPUBLISH_ONLY)
@@ -314,9 +321,10 @@ def test_native_closed_handles_raise_python_errors(operation):
                 "from uuid import uuid4\n"
                 "from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native "
                 "import NativeOwner, CleanupQueue, PlacementReplica\n"
-                "owner = NativeOwner('closed/' + uuid4().hex, 1, 16)\n"
-                "cleanup = CleanupQueue()\n"
-                "replica = PlacementReplica([])\n"
+                "auth = bytes(32)\n"
+                "owner = NativeOwner('closed/' + uuid4().hex, 1, 16, credential=auth)\n"
+                "cleanup = CleanupQueue(credential=auth)\n"
+                "replica = PlacementReplica([], credential=auth)\n"
                 "owner.close(); cleanup.close(); replica.close()\n"
                 "try:\n"
                 f"    {operation}\n"
@@ -415,6 +423,71 @@ def assert_control_closed(sock):
     except ConnectionResetError:
         reply = b""
     assert reply == b"", f"Rejected request disclosed reply bytes: {reply!r}"
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires a second Unix uid")
+@pytest.mark.parametrize("subscription", [False, True], ids=["rpc", "subscription"])
+def test_native_refuses_other_uid(native_control_owner, subscription):
+    owner = native_control_owner.owner
+    channel = native_control_owner.channel
+    suffix = ".sub" if subscription else ""
+    endpoint = f"uid/{uuid4().hex}"
+    with (
+        socket.socket(socket.AF_UNIX) as client,
+        socket.socket(socket.AF_UNIX) as listener,
+        ExitStack() as stack,
+    ):
+        listener.bind("\0" + endpoint + suffix)
+        listener.settimeout(2)
+        # Linux records the effective uid of the processes calling connect and listen.
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import socket, sys\n"
+                    "client = socket.socket(fileno=int(sys.argv[1]))\n"
+                    "client.connect(chr(0) + sys.argv[3])\n"
+                    "socket.socket(fileno=int(sys.argv[2])).listen()"
+                ),
+                str(client.fileno()),
+                str(listener.fileno()),
+                owner.endpoint + suffix,
+            ],
+            user=65534,
+            pass_fds=(client.fileno(), listener.fileno()),
+            check=True,
+            timeout=10,
+        )
+        client.settimeout(2)
+        op = Operation.SUBSCRIBE if subscription else Operation.ACQUIRE_EXACT
+        header = control_header(
+            op,
+            owner.epoch,
+            reader=channel.reader,
+            sequence=42,
+            n=int(not subscription),
+            credential=channel.cleanup.credential,
+        )
+        with suppress(BrokenPipeError, ConnectionResetError):
+            client.sendall(
+                header if subscription else header + native_control_owner.key
+            )
+        assert_control_closed(client)
+
+        if subscription:
+            replica = PlacementReplica(
+                [(endpoint, owner.epoch, 128)], credential=channel.cleanup.credential
+            )
+            stack.callback(replica.close)
+        else:
+            foreign = NativeOwnerChannel(endpoint, owner.epoch, 1, channel.cleanup)
+            with pytest.raises(OwnerTransportError):
+                foreign.acquire_exact([native_control_owner.key])
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(2)
+            assert conn.recv(1) == b""
 
 
 @pytest.mark.parametrize(
@@ -521,7 +594,7 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
         listener.settimeout(2)
         listener.bind("\0" + endpoint + ".sub")
         listener.listen()
-        replica = PlacementReplica([(endpoint, 37, 128)])
+        replica = PlacementReplica([(endpoint, 37, 128)], credential=bytes(32))
         stack.callback(replica.close)
         peer, _ = listener.accept()
         stack.callback(peer.close)
@@ -722,7 +795,13 @@ def snapshot_poll_probe(native_allocation_probe, monkeypatch):
 
 def test_resume_at_sequence_zero_reports_unchanged_metadata():
     with ExitStack() as stack:
-        owner = NativeOwner(f"resume-metadata/{uuid4().hex}", 37, 4, protected_cap=0)
+        owner = NativeOwner(
+            f"resume-metadata/{uuid4().hex}",
+            37,
+            4,
+            protected_cap=0,
+            credential=bytes(32),
+        )
         stack.callback(owner.close)
         sock = stack.enter_context(control_socket(owner.endpoint + ".sub"))
         sock.sendall(
@@ -738,7 +817,12 @@ def test_subscription_resumes_and_shares_reconciled_snapshot_after_gap(
     count = 65536
     with ExitStack() as stack:
         owner = NativeOwner(
-            f"resume/{uuid4().hex}", 37, count + 4, pin_window=10, log_capacity=16
+            f"resume/{uuid4().hex}",
+            37,
+            count + 4,
+            pin_window=10,
+            log_capacity=16,
+            credential=bytes(32),
         )
         stack.callback(owner.close)
         stack.callback(snapshot_poll_probe.snapshot_poll_step, -1)
@@ -810,7 +894,7 @@ def test_replica_resumes_only_fully_applied_delta_frames():
         listener.settimeout(3)
         listener.bind("\0" + endpoint + ".sub")
         listener.listen()
-        replica = PlacementReplica([(endpoint, 37, 128)])
+        replica = PlacementReplica([(endpoint, 37, 128)], credential=bytes(32))
         stack.callback(replica.close)
 
         def accept():
@@ -851,6 +935,7 @@ def test_snapshot_retries_then_falls_back_when_scan_outlives_log(snapshot_poll_p
             count + 1,
             pin_window=10,
             log_capacity=1,
+            credential=bytes(32),
         )
         stack.callback(owner.close)
         stack.callback(snapshot_poll_probe.snapshot_poll_step, -1)
@@ -882,7 +967,7 @@ def test_snapshot_retries_then_falls_back_when_scan_outlives_log(snapshot_poll_p
 
 def test_cleanup_drain_times_out_once_when_ipc_owner_never_replies(caplog):
     endpoint = f"cleanup-drain/{uuid4().hex}"
-    cleanup = CleanupQueue(timeout_ms=20)
+    cleanup = CleanupQueue(timeout_ms=20, credential=bytes(32))
     done = threading.Event()
     worker = None
     try:
@@ -924,7 +1009,7 @@ def test_delayed_cancel_cannot_release_newer_grant(owner_resources):
         listener.bind("\0" + endpoint)
         listener.listen()
         listener.settimeout(5)
-        cleanup = CleanupQueue(timeout_ms=5000)
+        cleanup = CleanupQueue(timeout_ms=5000, credential=bytes(32))
         stack.callback(cleanup.close)
         cleanup.enqueue(cleanup.create(endpoint, 1, 1, 1))
         blocked = stack.enter_context(listener.accept()[0])
@@ -954,7 +1039,10 @@ def test_delayed_cancel_cannot_release_newer_grant(owner_resources):
 @pytest.mark.parametrize("peers", [2, 64, 65])
 def test_first_misses_match_exhaustive_placement_across_group_starts(peers):
     with ExitStack() as stack:
-        owners = [NativeOwner(f"bounds/{uuid4().hex}", epoch, 32) for epoch in (7, 8)]
+        owners = [
+            NativeOwner(f"bounds/{uuid4().hex}", epoch, 32, credential=bytes(32))
+            for epoch in (7, 8)
+        ]
         for owner in owners:
             stack.callback(owner.close)
         # Interleave full group starts for 16- and 4-token blocks.
@@ -968,7 +1056,7 @@ def test_first_misses_match_exhaustive_placement_across_group_starts(peers):
         members = [(owners[0].endpoint, 7, 32)] * (peers - 1) + [
             (owners[1].endpoint, 8, 32)
         ]
-        replica = PlacementReplica(members)
+        replica = PlacementReplica(members, credential=bytes(32))
         stack.callback(replica.close)
         wait_until(lambda: replica.try_query_any(peer_keys) is not None)
         selected = [peers - 1, 0]

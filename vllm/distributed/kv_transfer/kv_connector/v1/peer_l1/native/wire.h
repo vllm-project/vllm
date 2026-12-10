@@ -12,6 +12,14 @@ namespace vllm::peer_l1 {
 using WireRecord = std::array<uint64_t, 4>;
 using PeerKey = WireRecord;
 using Credential = WireRecord;
+
+inline bool credentials_match(const Credential& a, const Credential& b) {
+  // Accumulate every word even after a mismatch.
+  volatile uint64_t difference = 0;
+  for (size_t i = 0; i < a.size(); ++i) difference |= a[i] ^ b[i];
+  return difference == 0;
+}
+
 // The release store publishes the background exception before another thread
 // reads it.
 class ThreadError {

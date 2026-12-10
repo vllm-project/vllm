@@ -96,7 +96,8 @@ flowchart LR
 
 Within an instance, the owner of DP rank `r` listens on the abstract Unix
 socket `vllm-peer-l1/<engine hash>/<r>` and serves placement updates on the
-same name with `.sub`. Across instances it listens on TCP
+same name with `.sub`. Both ends check that the other process runs as the same
+Unix user before exchanging any data. Across instances it listens on TCP
 `control_host:control_port + 2 * r` and serves placement updates on the next
 port. Same-instance ranks exchange descriptions and a random credential over
 the DP group at startup; cross-instance owners are found by discovery.
