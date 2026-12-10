@@ -5,6 +5,9 @@ published through [ModelExpress](https://github.com/ai-dynamo/modelexpress).
 Each update identifies the exact version to install, while ModelExpress handles
 source selection, transfer, and installation.
 
+!!! note
+    `--weight-transfer-config '{"backend": "modelexpress"}'` manages **runtime weight updates** through ModelExpress without NCCL. Separately, `--load-format modelexpress` ([Peer-to-Peer Weight Loading](../../../features/peer_weight_loading.md)) pulls startup weights directly from a live peer's GPU memory and can also be combined with `{"backend": "nccl"}` for [Rollout Fault Tolerance](../../fault_tolerance.md).
+
 ## When to Use ModelExpress
 
 - Your workflow manages immutable weight versions through the ModelExpress

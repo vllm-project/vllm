@@ -40,7 +40,10 @@ trainer engine.
 
 A new `init_weight_transfer_engine` call, such as one from a trainer that
 restarted without calling `shutdown_weight_transfer_engine`, first destroys the
-worker's previous communicator.
+worker's previous communicator. For recovering a crashed rollout replica from a
+live peer (`--load-format modelexpress`) and rebuilding a multi-replica NCCL
+group with disjoint `rank_offset` slices, see
+[Rollout Fault Tolerance](../../fault_tolerance.md).
 
 ## Trainer Side
 
