@@ -281,6 +281,8 @@ if current_platform.is_cuda():
         and x.is_contiguous()
         and x.shape[-1] > 0
         and x.shape[-1] % 256 == 0
+        and type(act._forward_method) is MethodType
+        and act._forward_method.__func__ is SiluAndMulWithClamp.forward_cuda
     )
 
 # Add NVFP4 if supported (requires SM100+)

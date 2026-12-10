@@ -109,8 +109,11 @@ def test_silu_and_mul(
 )
 @pytest.mark.parametrize("tokens", [1, 17, 129])
 @pytest.mark.parametrize("block_fp8", [False, True])
+@pytest.mark.parametrize("cuda_activation", [False, True])
 @torch.inference_mode()
-def test_clamped_swiglu_manual_quant_consumer(tmp_path, dist_init, tokens, block_fp8):
+def test_clamped_swiglu_manual_quant_consumer(
+    tmp_path, dist_init, tokens, block_fp8, cuda_activation
+):
     """The manual producer preserves activation settings and the consumer format."""
     from transformers import DeepseekV4Config
 
@@ -122,7 +125,12 @@ def test_clamped_swiglu_manual_quant_consumer(tmp_path, dist_init, tokens, block
     hf_config.save_pretrained(tmp_path)
     config = VllmConfig(
         model_config=ModelConfig(model=str(tmp_path), dtype="bfloat16"),
-        compilation_config=CompilationConfig(mode=0, custom_ops=["all"]),
+        compilation_config=CompilationConfig(
+            mode=0,
+            custom_ops=(
+                ["all"] if cuda_activation else ["all", "-silu_and_mul_with_clamp"]
+            ),
+        ),
         kernel_config=KernelConfig(linear_backend="cutlass"),
     )
     quant_config = Fp8Config(weight_block_size=[128, 128]) if block_fp8 else None
@@ -142,10 +150,14 @@ def test_clamped_swiglu_manual_quant_consumer(tmp_path, dist_init, tokens, block
                 linear.quant_method.process_weights_after_loading(linear)
         x = torch.randn(tokens, 256, generator=generator) * 64
         gate_up, _ = mlp.gate_up_proj(x)
-        activation = SiluAndMulWithClamp(10.1, alpha=1.702, beta=1.0)
+        activation = SiluAndMulWithClamp(
+            10.1, alpha=1.702, beta=1.0, compile_native=False
+        )
         expected, _ = mlp.down_proj(activation(gate_up))
         produced = maybe_fused_act_quant(activation, gate_up, mlp.down_proj)
-        assert isinstance(produced, QuantizedActivation) == block_fp8
+        assert isinstance(produced, QuantizedActivation) == (
+            block_fp8 and cuda_activation
+        )
         actual, _ = mlp.down_proj(produced)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
