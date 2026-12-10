@@ -31,6 +31,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
@@ -75,7 +76,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from ..common.mrope import set_token_rope
-from ..common.sequence_parallel import IHC_SP_MIN_TOKENS, ihc_sequence_parallel_enabled
+from ..common.sequence_parallel import ihc_sequence_parallel_enabled
 from ..nvidia.moe import HYV4FeedForward, HYV4MoEFused
 from .aiter_mla_sparse import warn_if_aiter_triton_sparse_mla_disabled
 from .attention import (
@@ -119,6 +120,7 @@ class HYV4DecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         ihc_sequence_parallel: bool = False,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -146,6 +148,7 @@ class HYV4DecoderLayer(nn.Module):
             layer_idx=layer_idx,
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.defer_reduction,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":
@@ -339,6 +342,7 @@ class HYV4Model(nn.Module):
         self.pp_buffers = pp_topk_buffers(
             config, self.topk_indices_buffer, sparse_layer_ids(config)
         )
+        self.ihc_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         if self.enable_ihc:
             # iHC head layer: merge the residual channels into one stream.
             if get_pp_group().is_last_rank:
@@ -444,7 +448,7 @@ class HYV4Model(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[-1]
         use_ihc_sequence_parallel = is_sequence_parallel_active(
-            self.ihc_sequence_parallel, full_num_tokens, IHC_SP_MIN_TOKENS
+            self.ihc_sequence_parallel, full_num_tokens, self.ihc_sp_min_tokens
         )
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:

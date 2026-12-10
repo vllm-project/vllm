@@ -4,8 +4,9 @@
 
 The core layers `[core_start, core_end)` run `num_passes` times: a prelude,
 then each pass from the AttnRes state after the prelude, then the coda from
-the last pass's state. Each pass of a core layer has its own KV and
-conv-state caches. In passes after the first, every core sublayer input
+the last pass's state. By default, each pass has its own KV and conv-state
+caches. With `loop_share_cache=True`, chunked prefill and prefix-cache hits
+can affect logprobs. In passes after the first, each core sublayer input
 (attention q/k/v and MLP) is blended with a message: a normalized-value
 AttnRes read of the previous pass's blocks, merged by a gated low-rank
 controller. Each sublayer's short conv runs fused with the next AttnRes mix
@@ -18,6 +19,7 @@ import torch
 from torch import nn
 
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.logger import init_logger
 
 from ..configs import Inkling2ModelConfig
 from ..quant_config import Inkling2QuantConfig
@@ -31,6 +33,8 @@ from .ops.linear import linear_k_groups
 from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
 from .ops.loop import blend_rms_norm, pair_rms_norm
 from .sconv import conv_metadata
+
+logger = init_logger(__name__)
 
 LOOP_STREAMS = ("attn", "k", "v", "mlp")
 
@@ -144,6 +148,13 @@ class Inkling2LoopModel(Inkling2Model):
     ) -> None:
         # Serving options set through --hf-overrides skip the constructor.
         config.check_loop_options()
+        if config.loop_share_cache and config.num_loop_passes > 1:
+            logger.warning_once(
+                "Inkling2 loop_share_cache=True with multiple loop passes can "
+                "make logprobs depend on prefill chunk boundaries and prefix-cache "
+                "hits. Set loop_share_cache=False to use separate KV caches for "
+                "each pass.",
+            )
         super().__init__(config, quant_config, prefix)
         self.loop_core = config.loop_core_layers
         self.hidden_size = config.hidden_size

@@ -8,6 +8,8 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import get_current_vllm_config_or_none
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -29,10 +31,18 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static32,
     kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp8Dynamic,
 )
 
 if TYPE_CHECKING:
     from aiter import ActivationType
+
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+logger = init_logger(__name__)
+
+
+_FP8_WEIGHT_KEYS = (kFp8Static128BlockSym, kFp8StaticTensorSym, kFp8StaticChannelSym)
 
 
 class AiterQuantType(IntEnum):
@@ -330,7 +340,9 @@ def derive_aiter_quant_type(quant_config: FusedMoEQuantConfig) -> AiterQuantType
 
 
 def mxfp4_w4a16_extra_kwargs(
-    quant_config: FusedMoEQuantConfig, moe_config: FusedMoEConfig
+    quant_config: FusedMoEQuantConfig,
+    moe_config: FusedMoEConfig,
+    use_mxfp8: bool = False,
 ) -> dict:
     """`AiterMxfp4Experts._extra_fused_moe_kwargs` for callers that bypass it."""
     if not quant_config.use_mxfp4_w4a16:
@@ -348,11 +360,16 @@ def mxfp4_w4a16_extra_kwargs(
             "bias1": quant_config.w1_bias,
             "bias2": quant_config.w2_bias,
         }
-    return {
+    kwargs = {
         "gate_mode_override": GateMode.INTERLEAVE.value,
         "bias1": quant_config.w1_bias,
         "bias2": quant_config.w2_bias,
     }
+    if moe_config.activation != MoEActivation.SITU and (
+        use_mxfp8 or quant_config.deferred_activation_key == kMxfp8Dynamic
+    ):
+        kwargs["q_dtype_a"] = kMxfp8Dynamic.dtype
+    return kwargs
 
 
 def rocm_aiter_fused_experts(
@@ -490,6 +507,21 @@ def rocm_aiter_fused_experts(
 class AiterExperts(mk.FusedMoEExpertsModular):
     consumes_expert_mask = True
 
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        w13, w2 = rocm_aiter_ops.shuffle_weights(w13, w2)
+        w13.is_shuffled = True
+        w2.is_shuffled = True
+        return w13, w2, w13_scale, w2_scale
+
     _AITER_QUANT_TYPE: AiterQuantType
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = True
 
@@ -514,6 +546,24 @@ class AiterExperts(mk.FusedMoEExpertsModular):
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
+        # Checked first and by weight scheme, so that every FP8 class of the
+        # backend reports it and it is the reason shown for a rejected backend.
+        if (
+            weight_key in _FP8_WEIGHT_KEYS
+            and moe_config.swiglu_limit is not None
+            and moe_config.activation == MoEActivation.SILU
+            and rocm_aiter_ops.is_fused_moe_enabled()
+            and not rocm_aiter_ops.fused_moe_fp8_applies_swiglu_limit()
+        ):
+            logger.warning_once(
+                "AITER FP8 MoE is not used: applying swiglu_limit=%s needs AITER "
+                "v0.1.30 or newer (ROCm/aiter#7019).",
+                moe_config.swiglu_limit,
+            )
+            return False, (
+                "kernel does not support the SwiGLU clamp for FP8 before AITER "
+                "v0.1.30 (ROCm/aiter#7019)"
+            )
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
@@ -630,6 +680,21 @@ class AiterUnquantizedExperts(AiterExperts):
     """Unquantized (bf16/fp16) weights and activations."""
 
     _AITER_QUANT_TYPE = AiterQuantType.NO
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        # Only AITER's bf16 a16wmix path applies the clamp; CK has no
+        # clamped epilogue for unquantized fp16.
+        if (
+            moe_config.swiglu_limit is not None
+            and moe_config.in_dtype != torch.bfloat16
+        ):
+            return False, "kernel supports the SwiGLU clamp only with bf16"
+        return AiterExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     @staticmethod
     def _supports_quant_scheme(
@@ -755,9 +820,8 @@ class AiterFp8ChannelExperts(AiterExperts):
 
 
 class AiterMxfp4Experts(AiterExperts):
-    """MXFP4-quantized weights, with either unquantized (bf16/fp16) or
-    MXFP4-quantized dynamic activations. gfx950-only (not gfx1250), except for
-    Kimi-K3's MXFP4 experts requantized to packed int4 at load on gfx942."""
+    """MXFP4 weights with AITER's default activation policy, or separated
+    MXFP4 activations. gfx950-only (not gfx1250)."""
 
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
 
@@ -766,10 +830,8 @@ class AiterMxfp4Experts(AiterExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        from vllm.platforms.rocm import on_gfx942, on_gfx950, on_gfx1250
+        from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
-        if (weight_key, activation_key) == (kInt4Static32, None):
-            return on_gfx942()
         SUPPORTED_W_A = [
             (kMxfp4Static, None),
             (kMxfp4Static, kMxfp4Dynamic),
@@ -778,5 +840,115 @@ class AiterMxfp4Experts(AiterExperts):
             return False
         return on_gfx950() and not on_gfx1250()
 
+    @staticmethod
+    def _uses_fixed_mxfp8(moe_config: FusedMoEConfig) -> bool:
+        """Whether this model defaults to MXFP8 activation."""
+        if (
+            moe_config.activation == MoEActivation.SITU
+            or moe_config.use_mxfp4_w4a4_dsv4
+        ):
+            return False
+        vllm_config = get_current_vllm_config_or_none()
+        model_config = vllm_config.model_config if vllm_config is not None else None
+        hf_config = getattr(model_config, "hf_config", None)
+        # GPT-OSS keeps the token-count heuristic, including with online MXFP4.
+        return getattr(hf_config, "model_type", None) != "gpt_oss"
+
+    @staticmethod
+    def is_supported_config(
+        cls,
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        supported, reason = super().is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+        if not supported:
+            return supported, reason
+        executed_key = cls.executed_activation_key(weight_key, activation_key)
+        # This class also implements the distinct MXFP4-activation backend.
+        if executed_key != kMxfp4Dynamic:
+            fixed_mxfp8 = cls._uses_fixed_mxfp8(moe_config)
+            if executed_key is None and fixed_mxfp8:
+                return False, "interleaved MXFP4 MoE uses MXFP8 for this model"
+            if executed_key == kMxfp8Dynamic and not fixed_mxfp8:
+                return False, "this model or layout keeps its AITER activation policy"
+        return True, None
+
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)
+
+
+class AiterMxfp4Mxfp8Experts(AiterMxfp4Experts):
+    """Interleaved MXFP4 weights with MXFP8 activations from AITER or MoRI."""
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> QuantKey | None:
+        # The oracle still ranks this variant as it did the legacy backend.
+        return kMxfp8Dynamic if activation_key is None else activation_key
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (
+            activation_key == kMxfp8Dynamic
+            and AiterMxfp4Experts._supports_quant_scheme(weight_key, None)
+        )
+
+    def _extra_fused_moe_kwargs(self) -> dict:
+        return mxfp4_w4a16_extra_kwargs(
+            self.quant_config, self.moe_config, use_mxfp8=True
+        )
+
+
+@lru_cache(maxsize=1)
+def _a16wi4_honours_activation() -> bool:
+    """Whether this AITER build's a16wi4 stage 1 takes the activation, rather
+    than always computing SiLU."""
+    import inspect
+
+    try:
+        from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm1
+    except ImportError:
+        return False
+    return "act" in inspect.signature(flydsl_a16w4_gemm1).parameters
+
+
+class AiterInt4Experts(AiterExperts):
+    """Symmetric int4 weights with one bf16 scale per 32 input channels and
+    unquantized activations, on the gfx942 FlyDSL a16wi4 kernels. Weights are
+    in the layout of `int_wna16._process_weights_aiter`."""
+
+    _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
+    # The a16wi4 stage 1 ignores doweight_stage1, and stage 2 then scales by
+    # an uninitialized weight buffer.
+    _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        from vllm.platforms.rocm import on_gfx942
+
+        return rocm_aiter_ops.is_fused_moe_enabled() and on_gfx942()
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        if activation == MoEActivation.SITU:
+            # The weights are shuffled with gate and up separated.
+            return (
+                _a16wi4_honours_activation()
+                and not rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+            )
+        return activation == MoEActivation.SILU
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return (weight_key, activation_key) == (kInt4Static32, None)

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared helpers for the KV offloading tests."""
 
+import time
+from types import SimpleNamespace
 from typing import Any
 
 from vllm.v1.kv_offload.config import (
@@ -11,6 +13,16 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+
+
+def elapse_p2p_retention_window(monkeypatch):
+    from vllm.v1.kv_offload.tiering.p2p import manager
+
+    offset = manager._REAPED_ID_RETENTION_S + 1
+    clock = SimpleNamespace(
+        monotonic=lambda: time.monotonic() + offset, sleep=time.sleep
+    )
+    monkeypatch.setattr(manager, "time", clock)
 
 
 def make_offloading_config(
