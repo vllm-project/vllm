@@ -665,10 +665,12 @@ def test_prompt_ending_in_a_closed_message_keeps_the_think_channel():
     )
 
 
-def test_count_reasoning_tokens_follows_the_prompt_channel():
+def test_end_detection_and_token_count_follow_the_prompt_channel():
     parser = ReasoningOnlyParser(cast(TokenizerLike, StructuralTokenizer()))
     reply = _ids("it lets clients upgrade.")
 
+    # The structured-output gate also starts a continued reply in content.
+    assert parser.is_reasoning_end(CONTINUED_PROMPT) is True
     parser.set_prompt_token_ids(CONTINUED_PROMPT)
     assert parser.count_reasoning_tokens(reply) == 0
     parser.set_prompt_token_ids(OPEN_IDS)
