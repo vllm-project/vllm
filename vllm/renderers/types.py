@@ -5,11 +5,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from vllm.entrypoints.common.cli_args import validate_reasoning_effort_map
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import (
     ChatParams,
     map_reasoning_effort,
-    validate_reasoning_effort_map,
 )
 
 if TYPE_CHECKING:
