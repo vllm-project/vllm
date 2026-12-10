@@ -292,6 +292,8 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
+| `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
@@ -323,6 +325,53 @@ vllm serve <target-moe-model> \
   --eplb-config '{"num_redundant_experts":2,"draft_num_redundant_experts":2}' \
   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
 ```
+
+### Static expert placement
+
+Instead of rebalancing at runtime, the experts can be placed once, from the
+expert load of a representative workload: `initial_placement` names a plan that
+gives every EP rank `S` slots per MoE layer, replicates the busiest experts into
+the extra slots and places the replicas so that each rank gets about the same
+load; `rebalance: false` keeps it for the whole run. The routers keep choosing
+logical experts; EPLB's mapping sends each route to one of the expert's
+replicas. The plan's extra slots, `EP size * S - number of experts`, set
+`num_redundant_experts` (an explicit value must match).
+
+DeepSeek-V4.1-Flash on 8 GPUs (DEP8, AITER MegaMoE experts) ships
+`expert_plan_S49.npz` (S = 49, so 8 redundant experts), fitted on the
+expert load of an agentic coding workload.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+    --data-parallel-size 8 --enable-expert-parallel --moe-backend aiter_mega_moe \
+    --enable-eplb \
+    --eplb-config '{"initial_placement":"expert_plan_S49.npz","rebalance":false}'
+```
+
+A plan fitted on your own traffic usually balances better. To make one:
+
+1. Serve with `VLLM_DSV41_EXPERT_COUNTS=<dir>` and run representative traffic.
+   Each DP rank counts the routed (token, expert) pairs per layer, separately for
+   decode-only steps and steps that carry prefill, and writes
+   `<dir>/expert_counts_dp<rank>.npz` every 60 s and at exit. Traffic before CUDA
+   graph capture (profiling, warm-up) is not counted.
+2. Run the planner (CPU only), which prints the rank load max/mean of the default
+   placement and of the plan:
+
+    ```bash
+    python -m vllm.models.deepseek_v41.amd.expert_placement_plan \
+        --counts <dir> --slots 49 --out my_plan.npz --sim-steps 100
+    ```
+
+3. Serve with `"initial_placement": "/abs/path/my_plan.npz"`.
+
+A plan file is an `.npz` (no pickled objects) with `phys2log [L, EP size * S]`,
+the logical expert of every physical slot (slot `p` on EP rank `p // S`),
+`layer_ids [L]`, and `world_size`. Other arrays are ignored; the planner also
+writes `draft_` arrays for the DSpark draft's layers, but a speculative draft
+model keeps its default placement (16 experts per rank for the DeepSeek-V4.1
+DSpark draft on EP8). With `rebalance: true` the plan is the starting placement
+of dynamic EPLB.
 
 ### Expert Distribution Formula
 
@@ -503,6 +552,29 @@ this way.
 To discard queued requests for a particular retry, include `"abort": true` in
 the retry request's `params`. This parameter must be a JSON boolean and defaults
 to `false`; resumption still requires `request_failure_policy="recompute"`.
+
+Two timeouts bound how quickly engines detect a dead rank and recover:
+
+**CPU group collectives** (`--cpu-distributed-timeout-seconds`): An engine
+blocked in a CPU collective with a dead rank reports the fault when this
+timeout expires. Set it explicitly, as it defaults to PyTorch's Gloo timeout
+(1,800 s).
+
+**`nixl_ep` all2all kernels** (`--all2all-timeout-seconds`): An engine waiting
+on a dead rank in the all2all kernel reports the fault—and completes `retry` or
+`scale_down` recovery—only after this timeout expires, since recovery must
+wait for the GPU first. Defaults to 30 s; configure it alongside other
+fault tolerance settings:
+
+```text
+--all2all-timeout-seconds 5
+```
+
+The flag also sets the GPU timeout of `deepep_v2` and
+`flashinfer_nvlink_one_sided`, which crash the process when it expires instead
+of masking the rank. Other backends, including `deepep_low_latency`, reject it.
+A value that is too short can treat a peer that is only slow, for example one
+compiling kernels on its first step, as failed.
 
 ### Coordinating recovery
 
