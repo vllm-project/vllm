@@ -498,6 +498,51 @@ def test_rocm_sparse_indexer_without_metadata_reserves_only_before_the_workspace
     assert manager.get_simultaneous.called is not locked
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_sparse_indexer_without_metadata_reserves_only_before_the_workspace_locks(
+    monkeypatch, locked
+):
+    """The same for the CUDA/XPU sparse attention indexer."""
+    from vllm.model_executor.layers import sparse_attn_indexer as sparse
+
+    manager = Mock()
+    manager.is_locked.return_value = locked
+    monkeypatch.setattr(sparse, "is_workspace_manager_initialized", lambda: True)
+    monkeypatch.setattr(sparse, "current_workspace_manager", lambda: manager)
+    monkeypatch.setattr(sparse, "use_fused_mqa_topk", lambda **kwargs: False)
+    monkeypatch.setattr(
+        sparse,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=None, no_compile_layers={}),
+    )
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+    topk_indices_buffer = torch.full((4, 8), -1, dtype=torch.int32)
+
+    output = sparse.sparse_attn_indexer(
+        hidden_states=torch.zeros(4, 16),
+        k_cache_prefix="model.layers.0.self_attn.indexer.k_cache",
+        kv_cache=torch.zeros(1),
+        q_quant=torch.zeros(4, 2, 8),
+        q_scale=None,
+        k=None,
+        weights=torch.zeros(4, 2),
+        quant_block_size=128,
+        scale_fmt="ue8m0",
+        topk_tokens=8,
+        head_dim=8,
+        max_model_len=1024,
+        total_seq_lens=4,
+        topk_indices_buffer=topk_indices_buffer,
+        skip_k_cache_insert=False,
+        use_pcp=False,
+        pcp_shard_decode_requests=False,
+        dense_mha_metadata_layer_name="",
+    )
+
+    assert output is topk_indices_buffer
+    assert manager.get_simultaneous.called is not locked
+
+
 def test_microbatching_off_when_a_rank_does_not_allow_it():
     assert _sync_dp([256, 256], allow_ubatching=False)[0].num_ubatches == 1
 
