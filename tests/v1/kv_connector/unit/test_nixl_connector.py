@@ -5003,6 +5003,26 @@ def test_speculative_attention_backend_not_in_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_model_revision_changes_compatibility_hash():
+    # Prefill and decode instances serving different revisions of the same
+    # model ID have different weights and must not share KV cache.
+    local_config = create_vllm_config()
+    remote_config = create_vllm_config()
+    local_config.model_config.revision = "rev-a"
+    remote_config.model_config.revision = "rev-b"
+
+    local_hash = compute_nixl_compatibility_hash(local_config, "FLASH_ATTN")
+    remote_hash = compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN")
+    assert local_hash != remote_hash
+
+    remote_config.model_config.revision = "rev-a"
+    assert compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN") == local_hash
+
+    remote_config.model_config.code_revision = "code-rev-b"
+    assert compute_nixl_compatibility_hash(remote_config, "FLASH_ATTN") != local_hash
+
+
+@pytest.mark.skip_global_cleanup
 def test_transfer_mode_changes_compatibility_hash():
     # push (WRITE) and pull (READ) connectors use incompatible transfer
     # protocols, so their compatibility hashes must differ; identical modes
