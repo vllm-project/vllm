@@ -160,15 +160,9 @@ def validate_remote_agent_handshake(
             f"transfer_mode={worker._TRANSFER_MODE}."
         )
 
+    block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
     groups_match = worker._groups_match(remote_engine_id)
-    by_layout = not groups_match and worker._pairs_by_token_layout(nixl_agent_meta)
-    # Pairing by token layout takes no block size ratio.
-    block_size_ratio = (
-        1
-        if by_layout
-        else worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-    )
-    if not groups_match and worker._TRANSFER_MODE == "pull" and not by_layout:
+    if not groups_match and worker._TRANSFER_MODE == "pull":
         # Blocks pair by group pair; these were never validated with a
         # remote that puts some layer in another cache group.
         if worker.block_size != nixl_agent_meta.block_size:

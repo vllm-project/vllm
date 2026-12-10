@@ -11,7 +11,6 @@ import numpy as np
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
-    _LayoutPair,
     _LocalDescs,
     _RemoteStage,
 )
@@ -230,10 +229,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # One stage per PP rank of the remote; a PP=1 remote is a single stage.
         stages = self._remote_stages[engine_id]
 
-        if (layout_pairs := self._layout_pairs(engine_id)) is not None:
-            self._read_by_layout(req_id, meta, layout_pairs, num_consumers)
-            return
-
         dcp_active = self.dcp_size > 1 or remote_info.remote_dcp_size > 1
         different_block_sizes = (
             self.block_size != remote_info.remote_block_size
@@ -440,62 +435,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_agent_name=agent,
                 )
                 self.xfer_stats.record_failed_notification()
-
-    def _read_by_layout(
-        self,
-        req_id: str,
-        meta: ReqMeta,
-        layout_pairs: list[_LayoutPair],
-        num_consumers: int,
-    ) -> None:
-        """Read a request from a peer whose cache groups differ, pairing blocks
-        by token layout (`_prep_layout_descs`)."""
-        assert meta.remote is not None
-        engine_id = meta.remote.engine_id
-        if meta.remote.num_tokens is None:
-            logger.error_once(
-                "Declining remote reads from engine %s: remote_num_tokens is "
-                "required when P/D cache groups differ.",
-                engine_id,
-            )
-            self._handle_failed_transfer(
-                req_id, None, self._recv_failures, record_failed_transfer=False
-            )
-            return
-        meta.remote.block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
-        )
-        try:
-            local_ids, remote_ids = self._layout_desc_ids(
-                layout_pairs,
-                meta.local_physical_block_ids,
-                meta.remote.block_ids,
-                meta.remote.num_tokens,
-            )
-        except ValueError as e:
-            logger.error("Declining remote read of request %s: %s", req_id, e)
-            self._handle_failed_transfer(
-                req_id, None, self._recv_failures, record_failed_transfer=False
-            )
-            return
-        if any(meta.local_physical_block_ids):
-            self._zero_unread_layout_tokens(
-                layout_pairs, meta.local_physical_block_ids, meta.remote.num_tokens
-            )
-            self._layout_reads.add(req_id)
-        ((remote_rank,), *_) = self.source_ranks[engine_id]
-        (stage,) = self._remote_stages[engine_id].values()
-        self._read_blocks(
-            remote_rank=remote_rank,
-            local_block_descs_ids=local_ids,
-            remote_block_descs_ids=remote_ids,
-            request_id=req_id,
-            dst_engine_id=engine_id,
-            remote_request_id=meta.remote.request_id,
-            expected_consumers=num_consumers,
-            awaiting_kvs=meta.awaiting_kvs,
-            stage=stage,
-        )
 
     def _read_blocks(
         self,

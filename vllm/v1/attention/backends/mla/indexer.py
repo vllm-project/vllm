@@ -244,21 +244,6 @@ class DeepseekV32IndexerBackend(AttentionBackend):
     def get_supported_head_sizes(cls) -> list[int]:
         return [32, 64, 128]
 
-    @classmethod
-    def get_kv_cache_page_segments(
-        cls, kv_cache_spec
-    ) -> tuple[int, tuple[int, ...]] | None:
-        # indexer_k_quant_and_cache stores a page's FP8 keys, then their FP32
-        # scales, one per 128 keys. Subclasses' writers are not declared.
-        if (
-            cls not in (DeepseekV32IndexerBackend, Glm5NextIndexerBackend)
-            or current_platform.is_rocm()
-            or kv_cache_spec.head_size != 132
-            or kv_cache_spec.dtype != torch.uint8
-        ):
-            raise NotImplementedError
-        return max(kv_cache_spec.tokens_per_state, 1), (128, 4)
-
     @staticmethod
     def get_builder_cls() -> type["DeepseekV32IndexerMetadataBuilder"]:
         return DeepseekV32IndexerMetadataBuilder

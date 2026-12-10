@@ -71,10 +71,8 @@ HB_NOTIF_PREFIX = "HB:"
 #      physical_blocks_per_group, and layer_num_kv_heads with each layer's
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
-#  20: Add the token layout of each region, to pair blocks of peers whose
-#      cache groups or block layouts differ (HiSparse decoders)
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 19
 
 
 @dataclass(slots=True)
@@ -103,12 +101,6 @@ class NixlAgentMetadata:
     # Layer -> its `slice_for_tp_transfer` views, in bytes from its first block.
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
-    )
-    # Token layout of each region holding positional MLA blocks, else None:
-    # (tokens per block, tokens per kernel page, bytes between pages, bytes
-    # per token of each segment a page stores one after another).
-    region_token_layouts: list[tuple[int, int, int, tuple[int, ...]] | None] | None = (
-        None
     )
 
 
