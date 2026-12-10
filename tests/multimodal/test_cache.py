@@ -520,6 +520,28 @@ def test_mm_cache_miss_batches_all_drifted_hashes():
     assert "A" in p1._cache and "C" in p1._cache
 
 
+def test_receiver_cache_takes_duplicate_payload_from_any_copy():
+    """A duplicate's payload can come on a later copy in the prompt, as with
+    `<|image_2|>` before `<|image_1|>`."""
+    model_config = ModelConfig(
+        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf", mm_processor_cache_gb=1
+    )
+    p1 = LruKeyReplicatedReceiverCache(model_config)
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+    features = [
+        MultiModalFeatureSpec(
+            data=data,
+            modality="image",
+            identifier="A",
+            mm_position=PlaceholderRange(offset=offset, length=1),
+            mm_hash="A",
+        )
+        for offset, data in ((0, None), (1, item))
+    ]
+    p1.get_and_update_features(features)
+    assert [feature.data for feature in features] == [item, item]
+
+
 def test_shm_receiver_handles_prefix_covered_items():
     """Regression test for the EngineCore crash with prefix caching + SHM cache.
 
