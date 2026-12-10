@@ -42,40 +42,34 @@ from vllm.v1.attention.backends.turboquant_attn import (
     TurboQuantMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.manifold.format import (
+from vllm.v1.attention.ops.triton_manifold import (
+    HAVE_TRITON as _HAVE_MANIFOLD_TRITON,
+)
+from vllm.v1.attention.ops.triton_manifold import (
     MANIFOLD_PRESETS,
     NUM_EXACT_SINKS,
+    bp_tail_read_slice,
+    bp_tail_write_slice,
     build_rht_matrix,
+    compute_bp_tail_layout,
     compute_postrope_cs_precond,
     dc_subblock_size,
     get_lloyd_max_codebook,
     get_manifold_preset,
-    slot_size,
-)
-from vllm.v1.attention.ops.manifold.tail_ring import (
-    MAX_BP_TAIL_BLOCKS as _MAX_BP_TAIL_BLOCKS,
-)
-from vllm.v1.attention.ops.manifold.tail_ring import (
-    TAIL_SUB_BLK as _TAIL_SUB_BLK,
-)
-from vllm.v1.attention.ops.manifold.tail_ring import (
-    bp_tail_read_slice,
-    bp_tail_write_slice,
-    compute_bp_tail_layout,
-    manifold_tail_flush_subblock,
-    manifold_tail_update_and_flush,
-)
-from vllm.v1.attention.ops.manifold.triton_decode import (
-    HAVE_TRITON as _HAVE_MANIFOLD_TRITON,
-)
-from vllm.v1.attention.ops.manifold.triton_decode import (
+    manifold_dequant_kv,
     manifold_paged_decode_attention,
     manifold_paged_verify_attention,
-)
-from vllm.v1.attention.ops.manifold.triton_store import (
-    manifold_dequant_kv,
     manifold_store,
+    manifold_tail_flush_subblock,
+    manifold_tail_update_and_flush,
     manifold_unpack_paged_to_bf16,
+    slot_size,
+)
+from vllm.v1.attention.ops.triton_manifold import (
+    MAX_BP_TAIL_BLOCKS as _MAX_BP_TAIL_BLOCKS,
+)
+from vllm.v1.attention.ops.triton_manifold import (
+    TAIL_SUB_BLK as _TAIL_SUB_BLK,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
@@ -347,7 +341,6 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         R = build_rht_matrix(D, device)
         layer._tq_PiT = R
         layer._tq_Pi = R
-        layer._tq_Pi_half = R.to(torch.float16)
         layer._tq_centroids = get_lloyd_max_codebook(self.preset.k_bits, device)[0]
 
         qk_norm = getattr(layer, "_mkv_qk_norm", None)
@@ -358,11 +351,9 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
             )
             layer._mkv_R_k = (d_k_inv.unsqueeze(1) * R).contiguous()
             layer._mkv_R_q = (d_q.unsqueeze(1) * R).contiguous()
-            layer._mkv_R_k_inv = (R.T * d_q.unsqueeze(0)).contiguous()
         else:
             layer._mkv_R_k = R
             layer._mkv_R_q = R
-            layer._mkv_R_k_inv = R.T.contiguous()
         layer._mkv_R_k_bf16 = layer._mkv_R_k.to(torch.bfloat16).contiguous()
         layer._mkv_R_q_bf16 = layer._mkv_R_q.to(torch.bfloat16).contiguous()
         layer._mkv_R_v_bf16 = R.to(torch.bfloat16).contiguous()
@@ -516,7 +507,7 @@ class ManifoldAttentionImpl(TurboQuantAttentionImpl):
         kv_cache = kv_cache.transpose(1, 2)
 
         contig_hint: bool | None = None
-        if meta is not None and self.preset.use_dc_gate:
+        if meta is not None:
             contig_hint = getattr(meta, "_mkv_contig_hint", None)
             if contig_hint is None:
                 sub_blk = dc_subblock_size(block_size)

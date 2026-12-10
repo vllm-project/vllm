@@ -181,7 +181,7 @@ class BaseModelLoader(ABC):
 
                 cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", "")
                 if isinstance(cache_dtype, str) and cache_dtype.startswith("manifold_"):
-                    from vllm.v1.attention.ops.manifold.format import (
+                    from vllm.v1.attention.ops.triton_manifold import (
                         attach_manifold_qk_norm_weights,
                     )
 

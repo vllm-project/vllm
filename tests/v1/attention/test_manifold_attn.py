@@ -12,26 +12,68 @@ import torch
 
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.attention.ops.manifold import (
+from vllm.v1.attention.ops.triton_manifold import (
     LM_DELTA,
     MANIFOLD_PRESETS,
+    attach_manifold_qk_norm_weights,
+    bp_tail_read_slice,
+    bp_tail_write_slice,
     build_rht_matrix,
+    compute_bp_tail_layout,
+    dc_subblock_size,
     get_lloyd_max_codebook,
     get_manifold_preset,
     manifold_dequant_kv,
-    manifold_dequant_slots,
     manifold_paged_decode_attention,
     manifold_paged_verify_attention,
     manifold_store,
+    manifold_tail_update_and_flush,
     pack_bits,
     slot_size,
+    subblock_layout,
     unpack_bits,
+    unpack_scale_gate_u16,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVQuantMode,
     get_kv_quant_mode,
 )
+
+
+def _sdpa_ref(
+    q: torch.Tensor,  # (Hq, D) or (q_len, Hq, D)
+    k: torch.Tensor,  # (L, Hk, D)
+    v: torch.Tensor,  # (L, Hk, D)
+    scale: float,
+    sw: int | None = None,
+    sinks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    is_2d = q.ndim == 2
+    q3 = q.unsqueeze(0) if is_2d else q
+    q_len, Hq, _ = q3.shape
+    L, Hk, _ = k.shape
+    kh = k.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    vh = v.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    logits = torch.bmm(q3.float().transpose(0, 1), kh.transpose(1, 2)) * scale
+    if not is_2d or sw is not None:
+        q_pos = torch.arange(L - q_len, L, device=q.device)[:, None]
+        k_pos = torch.arange(L, device=q.device)[None, :]
+        mask = k_pos <= q_pos
+        if sw is not None:
+            mask = mask & (k_pos >= (q_pos - sw + 1))
+        logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
+    if sinks is not None:
+        sc = (
+            sinks.to(device=q.device, dtype=torch.float32)
+            .view(Hq, 1, 1)
+            .expand(Hq, q_len, 1)
+        )
+        probs = torch.softmax(torch.cat([logits, sc], dim=-1), dim=-1)[..., :-1]
+    else:
+        probs = torch.softmax(logits, dim=-1)
+    out = torch.bmm(probs, vh).transpose(0, 1)
+    return out.squeeze(0) if is_2d else out
 
 
 def _device() -> torch.device:
@@ -131,7 +173,6 @@ def test_triton_vs_pytorch_store_parity_and_padding_slots(
     manifold_store(k.cpu(), v.cpu(), cache_cpu, slots.cpu(), R.cpu(), preset)
 
     # Padding slots (-1) must remain untouched in planar k_codes/v_codes/k_sc/v_sc
-    from vllm.v1.attention.ops.manifold import dc_subblock_size, subblock_layout
 
     sub_blk = dc_subblock_size(block_size)
     layout = subblock_layout(head_dim, preset, sub_blk=sub_blk)
@@ -152,14 +193,16 @@ def test_triton_vs_pytorch_store_parity_and_padding_slots(
     valid = torch.tensor(
         [i for i in range(N) if i not in (3, 11)], device=dev, dtype=torch.long
     )
-    k_t, v_t = manifold_dequant_slots(
-        cache_triton, valid, head_dim, R, preset, out_dtype=torch.float32
+    bt = torch.tensor([[0, 1]], device=dev, dtype=torch.int32)
+    sl = torch.tensor([N], device=dev, dtype=torch.int32)
+    ks_t, vs_t = manifold_dequant_kv(
+        cache_triton, bt, sl, head_dim, R, preset, out_dtype=torch.float32
     )
-    k_r, v_r = manifold_dequant_slots(
-        cache_cpu.to(dev), valid, head_dim, R, preset, out_dtype=torch.float32
+    ks_r, vs_r = manifold_dequant_kv(
+        cache_cpu.to(dev), bt, sl, head_dim, R, preset, out_dtype=torch.float32
     )
-    assert (k_t - k_r).abs().max().item() < 2e-2, f"{preset_name} K store mismatch"
-    assert (v_t - v_r).abs().max().item() < 2e-2, f"{preset_name} V store mismatch"
+    assert (ks_t[0][valid] - ks_r[0][valid]).abs().max().item() < 2e-2
+    assert (vs_t[0][valid] - vs_r[0][valid]).abs().max().item() < 2e-2
 
 
 @pytest.mark.parametrize(
@@ -229,33 +272,11 @@ def test_store_dequant_and_paged_decode_parity_and_exact_error(
     ks, vs = manifold_dequant_kv(
         kv_cache, block_table, seq_lens, head_dim, R, preset, out_dtype=torch.float32
     )
-    g = Hq // Hk
     for b in range(B):
-        kh = ks[b].transpose(0, 1).repeat_interleave(g, dim=0)
-        vh = vs[b].transpose(0, 1).repeat_interleave(g, dim=0)
-        logits = (
-            torch.bmm(query[b].float().unsqueeze(1), kh.transpose(1, 2)).squeeze(1)
-            * scale
-        )
-        probs = torch.softmax(torch.cat([logits, sinks.view(Hq, 1)], dim=-1), dim=-1)[
-            :, :-1
-        ]
-        ref_b = torch.bmm(probs.unsqueeze(1), vh).squeeze(1).to(query.dtype)
+        ref_b = _sdpa_ref(query[b], ks[b], vs[b], scale, sinks=sinks).to(query.dtype)
         max_diff = (out_fused[b].float() - ref_b.float()).abs().max().item()
         assert max_diff < 2e-2, f"{preset_name} D={head_dim} max_diff={max_diff}"
-
-        kh_exact = k_raw_list[b].float().transpose(0, 1).repeat_interleave(g, dim=0)
-        vh_exact = v_raw_list[b].float().transpose(0, 1).repeat_interleave(g, dim=0)
-        logits_ex = (
-            torch.bmm(query[b].float().unsqueeze(1), kh_exact.transpose(1, 2)).squeeze(
-                1
-            )
-            * scale
-        )
-        probs_ex = torch.softmax(
-            torch.cat([logits_ex, sinks.view(Hq, 1)], dim=-1), dim=-1
-        )[:, :-1]
-        exact_b = torch.bmm(probs_ex.unsqueeze(1), vh_exact).squeeze(1)
+        exact_b = _sdpa_ref(query[b], k_raw_list[b], v_raw_list[b], scale, sinks=sinks)
         rel_err = (out_fused[b].float() - exact_b).pow(2).mean().item() / exact_b.pow(
             2
         ).mean().item()
@@ -347,53 +368,19 @@ def test_streaming_prefill_mixed_continuation_swa_sinks(
         layer,
     )
 
-    k1_full = (
-        torch.cat([k_prefix, k1], dim=0)
-        .float()
-        .transpose(0, 1)
-        .repeat_interleave(Hq // Hk, dim=0)
+    ref1 = _sdpa_ref(
+        q1,
+        torch.cat([k_prefix, k1]),
+        torch.cat([v_prefix, v1]),
+        impl.scale,
+        sw=sliding_window,
+        sinks=sinks,
     )
-    v1_full = (
-        torch.cat([v_prefix, v1], dim=0)
-        .float()
-        .transpose(0, 1)
-        .repeat_interleave(Hq // Hk, dim=0)
-    )
-    logits = torch.bmm(q1.float().transpose(0, 1), k1_full.transpose(1, 2)) * impl.scale
-    q_pos = torch.arange(24, 32, device=dev)[:, None]
-    k_pos = torch.arange(32, device=dev)[None, :]
-    mask = k_pos <= q_pos
-    if sliding_window is not None:
-        mask = mask & (k_pos >= (q_pos - sliding_window + 1))
-    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
-    if sinks is not None:
-        probs = torch.softmax(
-            torch.cat([logits, sinks.view(Hq, 1, 1).expand(Hq, 8, 1)], dim=-1), dim=-1
-        )[..., :-1]
-    else:
-        probs = torch.softmax(logits, dim=-1)
-    ref1 = torch.bmm(probs, v1_full).transpose(0, 1)
     rel_err = (out[32:40].float() - ref1).pow(2).mean().item() / ref1.pow(
         2
     ).mean().item()
     assert rel_err < 0.02, f"sw={sliding_window} sinks={use_sinks} rel_err={rel_err}"
-
-    # Also assert Req 0 (first-chunk 32 tokens, unquantized K/V)
-    k0_h = k0.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    v0_h = v0.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    logits0 = torch.bmm(q0.float().transpose(0, 1), k0_h.transpose(1, 2)) * impl.scale
-    pos0 = torch.arange(32, device=dev)
-    mask0 = pos0[None, :] <= pos0[:, None]
-    if sliding_window is not None:
-        mask0 = mask0 & (pos0[None, :] >= (pos0[:, None] - sliding_window + 1))
-    logits0 = logits0.masked_fill(~mask0.unsqueeze(0), float("-inf"))
-    if sinks is not None:
-        probs0 = torch.softmax(
-            torch.cat([logits0, sinks.view(Hq, 1, 1).expand(Hq, 32, 1)], dim=-1), dim=-1
-        )[..., :-1]
-    else:
-        probs0 = torch.softmax(logits0, dim=-1)
-    ref0 = torch.bmm(probs0, v0_h).transpose(0, 1)
+    ref0 = _sdpa_ref(q0, k0, v0, impl.scale, sw=sliding_window, sinks=sinks)
     assert (out[0:32].float() - ref0).abs().max().item() < 2.5e-2
 
 
@@ -482,24 +469,12 @@ def test_paged_verify_attention_mtp(preset_name: str, head_dim: int):
     ks, vs = manifold_dequant_kv(
         kv_cache, block_table, seq_lens, head_dim, R, preset, out_dtype=torch.float32
     )
-    g = Hq // Hk
     for b in range(B):
         L = int(seq_lens[b].item())
         out_fused_b = manifold_paged_verify_attention(
             query[b], kv_cache, block_table[b], L, R, preset, scale, sinks=sinks
         )
-        kh = ks[b].transpose(0, 1).repeat_interleave(g, dim=0)
-        vh = vs[b].transpose(0, 1).repeat_interleave(g, dim=0)
-        logits = torch.bmm(query[b].float().transpose(0, 1), kh.transpose(1, 2)) * scale
-        q_pos = torch.arange(L - q_len, L, device=dev)[:, None]
-        k_pos = torch.arange(L, device=dev)[None, :]
-        mask = k_pos <= q_pos
-        logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
-        probs = torch.softmax(
-            torch.cat([logits, sinks.view(Hq, 1, 1).expand(Hq, q_len, 1)], dim=-1),
-            dim=-1,
-        )[..., :-1]
-        ref_b = torch.bmm(probs, vh).transpose(0, 1).to(query.dtype)
+        ref_b = _sdpa_ref(query[b], ks[b], vs[b], scale, sinks=sinks).to(query.dtype)
         max_diff = (out_fused_b.float() - ref_b.float()).abs().max().item()
         assert max_diff < 2.5e-2, (
             f"verify {preset_name} D={head_dim} max_diff={max_diff}"
@@ -582,20 +557,7 @@ def test_streaming_prefill_multi_tile_long_context(
         get_manifold_preset(preset_name),
         out_dtype=torch.float32,
     )
-    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    logits = torch.bmm(q_cont.float().transpose(0, 1), kh.transpose(1, 2)) * impl.scale
-    q_pos = torch.arange(cached_len, total_len, device=dev)[:, None]
-    k_pos = torch.arange(total_len, device=dev)[None, :]
-    mask = k_pos <= q_pos
-    if sliding_window is not None:
-        mask = mask & (k_pos >= (q_pos - sliding_window + 1))
-    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
-    probs = torch.softmax(
-        torch.cat([logits, sinks.view(Hq, 1, 1).expand(Hq, cont_len, 1)], dim=-1),
-        dim=-1,
-    )[..., :-1]
-    ref = torch.bmm(probs, vh).transpose(0, 1)
+    ref = _sdpa_ref(q_cont, ks[0], vs[0], impl.scale, sw=sliding_window, sinks=sinks)
     max_diff = (out.float() - ref).abs().max().item()
     assert max_diff < 2.5e-2, (
         f"multi-tile {preset_name} sw={sliding_window} max_diff={max_diff}"
@@ -669,17 +631,7 @@ def test_streaming_multi_tile_online_softmax_rescaling(preset_name: str):
         get_manifold_preset(preset_name),
         out_dtype=torch.float32,
     )
-    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    logits = torch.bmm(q.float().transpose(0, 1), kh.transpose(1, 2)) * impl.scale
-    q_pos = torch.arange(cached_len, total_len, device=dev)[:, None]
-    k_pos = torch.arange(total_len, device=dev)[None, :]
-    mask = (k_pos <= q_pos) & (k_pos >= (q_pos - sw + 1))
-    logits = logits.masked_fill(~mask.unsqueeze(0), float("-inf"))
-    probs = torch.softmax(
-        torch.cat([logits, sinks.view(Hq, 1, 1).expand(Hq, q_len, 1)], dim=-1), dim=-1
-    )[..., :-1]
-    ref = torch.bmm(probs, vh).transpose(0, 1)
+    ref = _sdpa_ref(q, ks[0], vs[0], impl.scale, sw=sw, sinks=sinks)
     assert (out.float() - ref).abs().max().item() < 1e-2
 
 
@@ -723,11 +675,7 @@ def test_decode_swa_with_null_blocks():
         preset,
         out_dtype=torch.float32,
     )
-    kh = ks[0][16:].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh = vs[0][16:].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    logits = torch.bmm(q[0].float().unsqueeze(1), kh.transpose(1, 2)).squeeze(1) * scale
-    probs = torch.softmax(logits, dim=-1)
-    ref = torch.bmm(probs.unsqueeze(1), vh).squeeze(1)
+    ref = _sdpa_ref(q[0], ks[0][16:], vs[0][16:], scale)
     assert (out[0].float() - ref).abs().max().item() < 2e-2
 
 
@@ -981,41 +929,18 @@ def test_mixed_decode_and_prefill_forward():
         get_manifold_preset("manifold_5b5b_fp16"),
         out_dtype=torch.float32,
     )
-    # Check decode req 0
-    kh0 = ks[0][:21].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh0 = vs[0][:21].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    ref0 = torch.bmm(
-        torch.softmax(
-            torch.bmm(q_all[0:1].float().transpose(0, 1), kh0.transpose(1, 2))
-            * impl.scale,
-            dim=-1,
-        ),
-        vh0,
-    ).transpose(0, 1)
-    assert (out[0:1].float() - ref0).abs().max().item() < 2.5e-2
-    # Check prefill req 1
-    kh1 = ks[1][:28].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh1 = vs[1][:28].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    logits1 = (
-        torch.bmm(q_all[1:5].float().transpose(0, 1), kh1.transpose(1, 2)) * impl.scale
-    )
-    q_pos = torch.arange(24, 28, device=dev)[:, None]
-    k_pos = torch.arange(28, device=dev)[None, :]
-    logits1 = logits1.masked_fill(~(k_pos <= q_pos).unsqueeze(0), float("-inf"))
-    ref1 = torch.bmm(torch.softmax(logits1, dim=-1), vh1).transpose(0, 1)
-    assert (out[1:5].float() - ref1).abs().max().item() < 2.5e-2
+    assert (
+        out[0].float() - _sdpa_ref(q_all[0], ks[0][:21], vs[0][:21], impl.scale)
+    ).abs().max().item() < 2.5e-2
+    assert (
+        out[1:5].float() - _sdpa_ref(q_all[1:5], ks[1][:28], vs[1][:28], impl.scale)
+    ).abs().max().item() < 2.5e-2
 
 
 def test_v2_dc_mean_and_sign_bit_gate_parity():
     """Verify planar FP8 rotated DC mean + 0-byte sign-bit gate g_t on non-zero DC
     blocks +
     needle token."""
-    from vllm.v1.attention.ops.manifold import (
-        dc_subblock_size,
-        subblock_layout,
-        unpack_scale_gate_u16,
-    )
-
     dev = _device()
     torch.manual_seed(2026)
     preset = get_manifold_preset("manifold_2b2b")
@@ -1061,15 +986,7 @@ def test_v2_dc_mean_and_sign_bit_gate_parity():
     ks, vs = manifold_dequant_kv(
         kv_cache, bt, sl, D, R, preset, out_dtype=torch.float32
     )
-    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    ref = torch.bmm(
-        torch.softmax(
-            torch.bmm(q[0].float().unsqueeze(1), kh.transpose(1, 2)).squeeze(1) * scale,
-            dim=-1,
-        ).unsqueeze(1),
-        vh,
-    ).squeeze(1)
+    ref = _sdpa_ref(q[0], ks[0], vs[0], scale)
     assert (out[0].float() - ref).abs().max().item() < 2e-2
 
     # Verify DC-centered MSE is dramatically lower than uncentered energy
@@ -1153,32 +1070,11 @@ def test_v2_postrope_cs_preconditioning_and_exact_sinks():
         blk_to_sink=layer._mkv_blk_to_sink,
         rotated_space=True,
     )
-    kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    qb = torch.matmul(q[0].float(), layer._mkv_R_q).unsqueeze(1)
-    ref_rot = torch.bmm(
-        torch.softmax(
-            torch.bmm(qb, kh.transpose(1, 2)).squeeze(1) * impl.scale, dim=-1
-        ).unsqueeze(1),
-        vh,
-    ).squeeze(1)
-    ref = torch.matmul(ref_rot, layer._tq_PiT.T.contiguous())
-    assert (out_fused[0].float() - ref).abs().max().item() < 2.5e-2
-
-
-def _exact_decode_ref(
-    q_row: torch.Tensor,  # (Hq, D)
-    k_seq: torch.Tensor,  # (L, Hk, D)
-    v_seq: torch.Tensor,  # (L, Hk, D)
-    scale: float,
-) -> torch.Tensor:
-    Hq, Hk = q_row.shape[0], k_seq.shape[1]
-    kh = k_seq.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    vh = v_seq.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-    logits = (
-        torch.bmm(q_row.float().unsqueeze(1), kh.transpose(1, 2)).squeeze(1) * scale
+    ref = torch.matmul(
+        _sdpa_ref(torch.matmul(q[0].float(), layer._mkv_R_q), ks[0], vs[0], impl.scale),
+        layer._tq_PiT.T.contiguous(),
     )
-    return torch.bmm(torch.softmax(logits, dim=-1).unsqueeze(1), vh).squeeze(1)
+    assert (out_fused[0].float() - ref).abs().max().item() < 2.5e-2
 
 
 @pytest.mark.parametrize(
@@ -1188,12 +1084,6 @@ def _exact_decode_ref(
 def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
     """Verify 1-token-at-a-time decode across 64/128 boundaries with BlockPool BF16
     tail + online DC flush."""
-    from vllm.v1.attention.ops.manifold import (
-        manifold_tail_update_and_flush,
-        subblock_layout,
-    )
-    from vllm.v1.attention.ops.manifold.tail_ring import compute_bp_tail_layout
-
     dev = _device()
     torch.manual_seed(1337)
     preset = get_manifold_preset(dtype_name)
@@ -1260,7 +1150,7 @@ def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
                 tail_blk_table=tbt,
             )
             if seq_len < 64:
-                ref = _exact_decode_ref(q[0], k_all[:seq_len], v_all[:seq_len], scale)
+                ref = _sdpa_ref(q[0], k_all[:seq_len], v_all[:seq_len], scale)
             else:
                 if seq_len in (64, 128):
                     layout = subblock_layout(D, preset, sub_blk=64)
@@ -1298,9 +1188,7 @@ def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
                 if q_end < seq_len:
                     ks0[q_end:seq_len] = torch.matmul(k_all[q_end:seq_len].float(), R)
                     vs0[q_end:seq_len] = torch.matmul(v_all[q_end:seq_len].float(), R)
-                ref_rot = _exact_decode_ref(
-                    torch.matmul(q[0].float(), R), ks0, vs0, scale
-                )
+                ref_rot = _sdpa_ref(torch.matmul(q[0].float(), R), ks0, vs0, scale)
                 ref = torch.matmul(ref_rot, R.T.contiguous())
             err = (out[0].float() - ref).abs().max().item()
             rel = err / max(1.0, ref.abs().max().item())
@@ -1309,9 +1197,6 @@ def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
 
 def test_v2_tail_flush_bitwidth_monotonicity():
     """Online 64-token DC tail flush satisfies MSE(5b) < 0.35*MSE(4b) < 0.15*MSE(2b)."""
-    from vllm.v1.attention.ops.manifold import manifold_tail_update_and_flush
-    from vllm.v1.attention.ops.manifold.tail_ring import compute_bp_tail_layout
-
     dev = _device()
     torch.manual_seed(42)
     Hk, D, block_size = 4, 128, 64
@@ -1365,7 +1250,6 @@ def test_v2_customize_spec_extra_blocks_and_hybrid_auto(
     import types
 
     from vllm.v1.attention.backends.manifold_attn import ManifoldAttentionBackend
-    from vllm.v1.attention.ops.manifold.format import attach_manifold_qk_norm_weights
     from vllm.v1.kv_cache_interface import AttentionSpec
 
     for dtype_name, mode, expected_tail in (
@@ -1428,13 +1312,6 @@ def test_v2_customize_spec_extra_blocks_and_hybrid_auto(
 def test_v2_blockpool_backed_tail_parity(mode: str):
     """Non-contiguous BlockPool tail blocks must round-trip slices losslessly, match
     exact BF16 attention on partial tails, and match `manifold_store` on flush."""
-    from vllm.v1.attention.ops.manifold.tail_ring import (
-        bp_tail_read_slice,
-        bp_tail_write_slice,
-        compute_bp_tail_layout,
-        manifold_tail_update_and_flush,
-    )
-
     dev = _device()
     torch.manual_seed(2029)
     B, Hq, Hk, D, block_size = 2, 8, 2, 128, 64
@@ -1484,7 +1361,7 @@ def test_v2_blockpool_backed_tail_parity(mode: str):
                 q, kv_bp, bt, sl, R, preset, scale, max_seq_len=37, tail_blk_table=tbt
             )
             for b in range(B):
-                ref = _exact_decode_ref(q[b], k_all[:37, b], v_all[:37, b], scale)
+                ref = _sdpa_ref(q[b], k_all[:37, b], v_all[:37, b], scale)
                 rel = (out_bp[b].float() - ref).abs().max().item() / max(
                     1.0, ref.abs().max().item()
                 )
@@ -1530,14 +1407,9 @@ def test_v2_blockpool_backed_tail_parity(mode: str):
 def test_v2_hybrid_value_proj_scale_parity(mode: str, monkeypatch: pytest.MonkeyPatch):
     """Verify VLLM_MANIFOLD_VALUE_SCALE=proj_exact matches CPU reference in both
     manifold_store and BlockPool tail flush."""
-    from vllm.v1.attention.ops.manifold.tail_ring import (
-        compute_bp_tail_layout,
-        manifold_tail_update_and_flush,
-    )
-
     monkeypatch.setenv("VLLM_MANIFOLD_VALUE_SCALE", "proj_exact")
     preset = get_manifold_preset(mode)
-    assert preset.v_use_proj_exact is True and preset.v_unbiased is True
+    assert preset.v_use_proj_exact is True
 
     dev = _device()
     torch.manual_seed(2031)
@@ -1590,11 +1462,6 @@ def test_v2_hybrid_value_proj_scale_parity(mode: str, monkeypatch: pytest.Monkey
 
 def test_v2_hybrid_large_block_size_bp_tail_parity():
     """Verify BlockPool-backed tails on hybrid large blocks (block_size=512, D=256)."""
-    from vllm.v1.attention.ops.manifold.tail_ring import (
-        compute_bp_tail_layout,
-        manifold_tail_update_and_flush,
-    )
-
     dev = _device()
     torch.manual_seed(2032)
     B, Hq, Hk, D, block_size = 2, 8, 2, 256, 512
@@ -1630,7 +1497,7 @@ def test_v2_hybrid_large_block_size_bp_tail_parity():
                 q, kv_bp, bt, sl, R, preset, scale, max_seq_len=41, tail_blk_table=tbt
             )
             for b in range(B):
-                ref = _exact_decode_ref(q[b], k_seq[b, :41], v_seq[b, :41], scale)
+                ref = _sdpa_ref(q[b], k_seq[b, :41], v_seq[b, :41], scale)
                 rel = (out_bp[b].float() - ref).abs().max().item() / max(
                     1.0, ref.abs().max().item()
                 )
@@ -1647,11 +1514,6 @@ def test_v2_hybrid_large_block_size_bp_tail_parity():
 def test_v2_prefix_cache_sink_and_bp_tail_isolation():
     """Two requests sharing prefix-cached Block 1 preserve exact BF16 sinks 0..3
     without clobbering while keeping completely isolated BlockPool tail blocks."""
-    from vllm.v1.attention.ops.manifold.tail_ring import (
-        compute_bp_tail_layout,
-        manifold_tail_update_and_flush,
-    )
-
     dev = _device()
     torch.manual_seed(2033)
     Hq, Hk, D, block_size = 8, 2, 128, 64
