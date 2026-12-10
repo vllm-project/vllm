@@ -136,16 +136,16 @@ class ActiveKVConnector(KVConnector):
         self,
         vllm_config: VllmConfig,
         kv_cache_config: "KVCacheConfig",
-        kv_caches: KVCaches,
+        kv_caches_dict: KVCaches,
         output_copy_stream: torch.Stream,
     ):
         self.vllm_config = vllm_config
         self.kv_connector = get_kv_transfer_group()
         # Register kv caches with KV Connector if applicable.
-        self.kv_connector.register_kv_caches(kv_caches)
+        self.kv_connector.register_kv_caches(kv_caches_dict)
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
         self.kv_checksum_worker = create_kv_checksum_worker(
-            vllm_config, kv_cache_config, kv_caches
+            vllm_config, kv_cache_config, kv_caches_dict
         )
 
         self._pending_load_kwargs: dict[str, Any] | None = None
@@ -448,7 +448,7 @@ NO_OP_KV_CONNECTOR = KVConnector()
 def get_kv_connector(
     vllm_config: VllmConfig,
     kv_cache_config: "KVCacheConfig",
-    kv_caches: KVCaches,
+    kv_caches_dict: KVCaches,
     output_copy_stream: torch.Stream,
 ) -> KVConnector:
     if not has_kv_transfer_group():
@@ -456,5 +456,5 @@ def get_kv_connector(
         return NO_OP_KV_CONNECTOR
 
     return ActiveKVConnector(
-        vllm_config, kv_cache_config, kv_caches, output_copy_stream
+        vllm_config, kv_cache_config, kv_caches_dict, output_copy_stream
     )
