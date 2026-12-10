@@ -1544,7 +1544,7 @@ def test_mimo_preserves_verbatim_parameter_values(
         '{"text":"Use <parameter=city>Tokyo</parameter> here","lang":"en"}',
     ],
 )
-@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+@pytest.mark.parametrize("chunk_size", [1, 7, 16, 1000])
 def test_mimo_json_object_arguments(mock_tokenizer, mock_request, body, chunk_size):
     """MiMo may write the arguments as a JSON object instead of parameter tags."""
     from vllm.parser.mimo import MiMoParser
