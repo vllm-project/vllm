@@ -1058,6 +1058,9 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
         parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
     )
 
+    torch.cuda.init()  # host_memory_stats() is empty before CUDA init
+    # Requests torch's pinned allocator has served, cache hits included.
+    pinned_before = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
     with torch.device("cuda:0"):
         embedding_method = (
             Qwen4ExpPLEFp8EmbeddingMethod()
@@ -1072,6 +1075,7 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
             prefix="test.ple_embedding",
             embedding_method=embedding_method,
         )
+    pinned_after = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
 
     storage_dtype = torch.float8_e4m3fn if fp8_checkpoint else torch.bfloat16
     loaded_weight = (
@@ -1094,6 +1098,9 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     assert copied == 4
     assert embedding.weight.device.type == "cpu"
     assert embedding.weight.is_pinned()
+    if current_platform.is_cuda():
+        # Pinned at its exact size, not through torch's power-of-two allocator.
+        assert pinned_after == pinned_before
     assert output.dtype == storage_dtype
     expected = loaded_weight[input_ids.cpu()].to(device="cuda:0")
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
