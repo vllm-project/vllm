@@ -213,8 +213,10 @@ ARG DEEPEP_NIC="cx7"
 # We pass --rocm-gfx942-fp8-fnuz-max 224 to align the DeepEP dispatch FP8
 # quantization bound with vLLM's own clamp
 # (vllm/model_executor/layers/quantization/utils/fp8_utils.py): 224 for E4M3FNUZ
+# -fPIC keeps DeepEP's offload-entry table writable, which the loader needs to relocate it.
 RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
     export PYTORCH_ROCM_ARCH="gfx942;gfx950" \
+ && export HIPCC_COMPILE_FLAGS_APPEND="${HIPCC_COMPILE_FLAGS_APPEND:-} -fPIC" \
  && git clone ${DEEPEP_REPO} \
  && cd DeepEP \
  && git checkout ${DEEPEP_BRANCH} \
@@ -677,7 +679,9 @@ RUN cp .buildkite/scripts/hardware_ci/amd_ci_fast_exit.py \
 
 FROM test AS test-smoke
 # torchao must stay off the default path (see build_torchao).
+# DeepEP must load, because the test suite's startup imports it.
 RUN --network=none python3 -c "import vllm, vllm._C, vllm._rocm_C; print(vllm.__version__)" \
+    && python3 -c "import torch, deep_ep" \
     && python3 -c "import importlib.util as u; assert u.find_spec('torchao') is None, 'torchao is on the default path'" \
     && PYTHONPATH=/opt/quantization-deps python3 -c "import importlib.util as u; assert u.find_spec('torchao')"
 
