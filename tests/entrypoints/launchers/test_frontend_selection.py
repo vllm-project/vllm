@@ -42,6 +42,7 @@ POOLING = dataclasses.replace(TEXT, runner_type="pooling")
 TRANSCRIPTION = dataclasses.replace(TEXT, supports_transcription=True)
 MULTIMODAL = dataclasses.replace(TEXT, supports_multimodal_inputs=True)
 RUST_ONLY = dataclasses.replace(MULTIMODAL, requires_rust_frontend=True)
+MISTRAL = dataclasses.replace(TEXT, mistral_tokenizer=True)
 
 SUPPORTED = None
 UNSUPPORTED = "--middleware: argument is not implemented in Rust frontend yet"
@@ -143,6 +144,14 @@ def stub(monkeypatch):
             "unreached",
             FrontendDecision("python", "auto", "multimodal"),
         ),
+        (
+            "auto",
+            [],
+            MISTRAL,
+            "unreached",
+            FrontendDecision("python", "auto", "mistral-tokenizer"),
+        ),
+        ("1", [], MISTRAL, "unreached", FrontendDecision("rust", "forced")),
         (
             "auto",
             ["--api-server-count", "2"],
@@ -347,6 +356,18 @@ def test_rust_only_model_requires_rust_with_media_on(monkeypatch, argv, requires
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
     facts = lookup_model_facts(serve_args("zai-org/GLM-5.3-Flash", *argv))
     assert facts.requires_rust_frontend is requires
+
+
+@pytest.mark.parametrize(
+    ("argv", "mistral"),
+    [
+        (["mistralai/Mistral-7B-Instruct-v0.3"], True),
+        (["mistralai/Mistral-7B-Instruct-v0.3", "--tokenizer-mode", "hf"], False),
+        (["Qwen/Qwen3-0.6B"], False),
+    ],
+)
+def test_lookup_detects_mistral_tokenizer(argv, mistral):
+    assert lookup_model_facts(serve_args(*argv)).mistral_tokenizer is mistral
 
 
 @pytest.mark.parametrize(("dry_run", "resolved"), [(SUPPORTED, "1"), (BROKEN, "0")])
