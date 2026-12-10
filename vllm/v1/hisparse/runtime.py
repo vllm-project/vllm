@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""HiSparse resident, host, and hot-cache data plane."""
+"""HiSparse device, host, and hot-cache data plane."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
-from vllm.v1.hisparse.types import SparseKVResidencyUpdate
+from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -462,30 +462,30 @@ class HiSparsePrefillStagingPlan:
     miss_mask: torch.Tensor
     block_size: int
     first_request: int
-    # Host rows with a GPU-resident copy (adopted shadow pages): the flat
-    # resident-cache row to read instead of DMAing from host, -1 for misses.
+    # Host rows with a device copy (revived GPU copies): the flat
+    # device-cache row to read instead of DMAing from host, -1 for misses.
     gpu_row_ids: torch.Tensor | None = None
     gpu_source_key: tuple[int, int] | None = None
 
     def ensure_gpu_sources(
         self,
-        resident_state_rows: torch.Tensor,
+        device_state_rows: torch.Tensor,
         state_indices: torch.Tensor,
-        resident_block_size: int,
+        device_block_size: int,
     ) -> None:
-        """Resolve which staged rows can be served from the resident cache.
+        """Resolve which staged rows can be served from the device cache.
 
-        `resident_state_rows` is a resident group's persistent table by
+        `device_state_rows` is a device group's persistent table by
         request state row and `state_indices` holds each staged request's
-        state row. Computed once per plan and resident group (every layer in
-        the group shares the table); non-null resident pages become
+        state row. Computed once per plan and device group (every layer in
+        the group shares the table); non-null device pages become
         miss_mask=0 rows gathered device-to-device by `gather_prefill_cache`.
         """
-        source_key = (resident_state_rows.data_ptr(), resident_block_size)
+        source_key = (device_state_rows.data_ptr(), device_block_size)
         if self.gpu_source_key == source_key:
             return
         block_size = self.block_size
-        if resident_block_size <= 0 or block_size % resident_block_size != 0:
+        if device_block_size <= 0 or block_size % device_block_size != 0:
             return
         device = self.row_ids.device
         num_unique = self.row_ids.shape[1] // block_size
@@ -494,11 +494,11 @@ class HiSparsePrefillStagingPlan:
         num_rows, num_cols = new_bt.shape
         if num_rows == 0 or state_indices.shape[0] < num_rows:
             return
-        resident_block_table = resident_state_rows.index_select(
+        device_block_table = device_state_rows.index_select(
             0, state_indices[:num_rows].clamp(min=0)
         )
         # One representative (row, col) per unique host block: any request
-        # referencing the block holds an equivalent (refcounted) resident view.
+        # referencing the block holds an equivalent (refcounted) device view.
         flat_pos = torch.arange(num_rows * num_cols, device=device)
         rep = torch.full(
             (num_unique,), num_rows * num_cols, device=device, dtype=torch.int64
@@ -506,27 +506,26 @@ class HiSparsePrefillStagingPlan:
         rep.scatter_reduce_(
             0, new_bt.reshape(-1), flat_pos, reduce="amin", include_self=True
         )
-        rep_row = (rep // num_cols).clamp(max=resident_block_table.shape[0] - 1)
+        rep_row = (rep // num_cols).clamp(max=device_block_table.shape[0] - 1)
         rep_col = rep % num_cols
-        pages_per_block = block_size // resident_block_size
+        pages_per_block = block_size // device_block_size
         res_pos = rep_col[:, None] * pages_per_block + torch.arange(
             pages_per_block, device=device
         )
-        res_cols = resident_block_table.shape[1]
+        res_cols = device_block_table.shape[1]
         res_blocks = torch.where(
             res_pos < res_cols,
             torch.gather(
-                resident_block_table.to(torch.int64)[rep_row],
+                device_block_table.to(torch.int64)[rep_row],
                 1,
                 res_pos.clamp(max=max(res_cols - 1, 0)),
             ),
             torch.zeros_like(res_pos),
         )
         offsets = torch.arange(block_size, device=device)
-        per_off_block = res_blocks[:, offsets // resident_block_size]
+        per_off_block = res_blocks[:, offsets // device_block_size]
         gpu_rows = (
-            per_off_block * resident_block_size
-            + (offsets % resident_block_size)[None, :]
+            per_off_block * device_block_size + (offsets % device_block_size)[None, :]
         )
         # Block id 0 is the null block in both id spaces.
         valid_rows = self.row_ids.view(num_unique, block_size) >= 0
@@ -626,21 +625,21 @@ class HiSparseIndexGroup:
         self,
         device: torch.device,
         max_num_reqs: int,
-        region_stride: int,
+        hot_buffer_stride: int,
         max_swap_rows: int,
         top_k: int,
         copy_stream: torch.Stream | None = None,
         logical_topk_ready: torch.Event | None = None,
     ) -> None:
         self.device_global_indices = torch.full(
-            (max_num_reqs, region_stride),
+            (max_num_reqs, hot_buffer_stride),
             -1,
             dtype=torch.int32,
             device=device,
         )
         # NPU arange does not support int16 output, so generate int32 then cast.
         self.lru_init = torch.arange(
-            region_stride, dtype=torch.int32, device=device
+            hot_buffer_stride, dtype=torch.int32, device=device
         ).to(torch.int16)
         self.lru_slots = self.lru_init.repeat(max_num_reqs, 1).contiguous()
         self.shared_topk = _create_shared_topk_state(device, max_swap_rows, top_k)
@@ -686,7 +685,7 @@ class HiSparseRuntime:
         self.device = torch.device(device)
         # Logical slots per request. Physical rows come from its ephemeral HMA
         # block table and need not be contiguous in the shared slab.
-        self.region_stride = config.device_buffer_size
+        self.hot_buffer_stride = config.device_buffer_size
         self.max_union_rows = config.max_union_rows
         if self.device.type == "cuda":
             _check_residency_shared_memory(self.device, config)
@@ -702,7 +701,7 @@ class HiSparseRuntime:
             index_group = HiSparseIndexGroup(
                 self.device,
                 max_num_reqs,
-                self.region_stride,
+                self.hot_buffer_stride,
                 max_swap_rows or max_num_reqs,
                 config.top_k,
                 copy_stream,
@@ -725,7 +724,7 @@ class HiSparseRuntime:
         self.cache_ops: Any = None
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
-        self.resident_source_index = -1
+        self.device_group_index = -1
         self._layer_ready_event: torch.Event | None = None
         self._swap_staged = False
         self._swap_step = 0
@@ -777,7 +776,7 @@ class HiSparseRuntime:
         self.hot_backing = raw_tensor
         self.hot_block_table = block_table
 
-    def bind_source_cache(
+    def bind_host_cache(
         self,
         kv_cache: torch.Tensor,
         *,
@@ -813,7 +812,7 @@ class HiSparseRuntime:
         self,
         kv_cache: torch.Tensor,
         plan: HiSparsePrefillStagingPlan,
-        resident_cache: torch.Tensor | None = None,
+        device_cache: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Gather this runtime's host cache using a shared staging plan."""
         if kv_cache.shape[1] != plan.block_size:
@@ -830,9 +829,9 @@ class HiSparseRuntime:
             dtype=kv_cache.dtype,
             device=plan.block_table.device,
         )[:num_blocks]
-        if plan.gpu_row_ids is not None and resident_cache is not None:
-            self.backend.gather_resident_rows(
-                resident_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
+        if plan.gpu_row_ids is not None and device_cache is not None:
+            self.backend.gather_device_rows(
+                device_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
             )
         self.cache_ops.hisparse_gather_plan(
             kv_cache.view(-1, row_width),
@@ -887,10 +886,10 @@ class HiSparseRuntime:
         self._swap_step += 1
         return slice(start, stop)
 
-    def _resolve_residency(
+    def _launch_residency_kernel(
         self,
         *,
-        resident: HiSparseCacheHandle | None = None,
+        device_handle: HiSparseCacheHandle | None = None,
         req_id_per_token: torch.Tensor,
         num_valid_rows: torch.Tensor,
         block_table: torch.Tensor,
@@ -939,7 +938,7 @@ class HiSparseRuntime:
             group.device_global_indices,
             group.lru_slots,
             request_state_indices,
-            self.region_stride,
+            self.hot_buffer_stride,
             self.max_union_rows,
             group.swap_stats,
             physical_topk_indices,
@@ -951,9 +950,9 @@ class HiSparseRuntime:
             swap_host_physical_rows,
             swap_device_physical_rows,
             swap_counts,
-            resident.block_table if resident is not None else None,
-            resident.view.block_size
-            if resident is not None and resident.view is not None
+            device_handle.block_table if device_handle is not None else None,
+            device_handle.view.block_size
+            if device_handle is not None and device_handle.view is not None
             else 0,
             num_valid_rows,
         )
@@ -972,7 +971,7 @@ class HiSparseRuntime:
     def _resolve_and_stage_group(
         self,
         *,
-        resident: HiSparseCacheHandle,
+        device_handle: HiSparseCacheHandle,
         req_id_per_token: torch.Tensor,
         block_table: torch.Tensor,
         logical_topk_indices: torch.Tensor,
@@ -990,8 +989,8 @@ class HiSparseRuntime:
         else:
             group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
-            self._resolve_residency(
-                resident=resident,
+            self._launch_residency_kernel(
+                device_handle=device_handle,
                 req_id_per_token=req_id_per_token,
                 num_valid_rows=num_valid_rows,
                 block_table=block_table,
@@ -1003,7 +1002,7 @@ class HiSparseRuntime:
                 valid_counts_out=valid_counts_out,
             )
             runtimes = [self]
-            if resident.prefetch_decode_group:
+            if device_handle.prefetch_decode_group:
                 runtimes.extend(group.followers)
             for runtime in runtimes:
                 runtime._swap_rows(shared_rows)
@@ -1029,10 +1028,10 @@ class HiSparseRuntime:
         torch.accelerator.current_stream().wait_event(self._layer_ready_event)
         self._swap_staged = False
 
-    def swap_in(
+    def resolve_residency(
         self,
         *,
-        resident: HiSparseCacheHandle,
+        device_handle: HiSparseCacheHandle,
         req_id_per_token: torch.Tensor,
         block_table: torch.Tensor,
         logical_topk_indices: torch.Tensor,
@@ -1052,7 +1051,7 @@ class HiSparseRuntime:
 
         if self.is_group_leader:
             self._resolve_and_stage_group(
-                resident=resident,
+                device_handle=device_handle,
                 req_id_per_token=req_id_per_token,
                 block_table=block_table,
                 logical_topk_indices=logical_topk_indices,
@@ -1103,26 +1102,26 @@ class HiSparseSlotInvalidator:
                 list(key), self.request_state_indices.device, torch.int64
             )
             self._group_tables[key] = group_table
-        num_state_rows, region_stride = tables[0].shape
+        num_state_rows, hot_buffer_stride = tables[0].shape
         leaders[0].cache_ops.hisparse_invalidate_written_slots(
             group_table,
             self.request_state_indices,
             req_id_per_token[:num_tokens],
             written_slots[:num_tokens],
             num_state_rows,
-            region_stride,
+            hot_buffer_stride,
         )
 
 
 def update_hisparse_residency(
     residency: torch.Tensor,
-    updates: Mapping[str, SparseKVResidencyUpdate],
+    updates: Mapping[str, HiSparseResidencyUpdate],
     request_ids: Sequence[str],
     request_state_indices: torch.Tensor,
 ) -> None:
     """Apply scheduled requests' residency changes.
 
-    `residency` is `[resident groups, state rows, pages]`: the GPU block of
+    `residency` is `[device groups, state rows, pages]`: the GPU block of
     each page, or block 0 when the page is read from the host.
     """
     if not updates:
@@ -1151,7 +1150,7 @@ def update_hisparse_residency(
 
 
 class HiSparseCacheHandle:
-    """Attention-facing handle for resident KV and sparse offload state."""
+    """Attention-facing handle for device KV and sparse offload state."""
 
     def __init__(self, runtime: HiSparseRuntime) -> None:
         self.runtime = runtime
@@ -1164,12 +1163,12 @@ class HiSparseCacheHandle:
         self.view: PagedCacheView | None = None
         self.residency: torch.Tensor | None = None
         self.block_table: torch.Tensor | None = None
-        self.source_block_table: torch.Tensor | None = None
+        self.host_block_table: torch.Tensor | None = None
         self.slot_mapping: torch.Tensor | None = None
         self.dummy_batch = False
         self.decode_batch = False
         self.prefetch_decode_group = False
-        self.all_context_pages_resident = True
+        self.all_context_pages_on_device = True
         self.num_actual_tokens = 0
         self.num_decode_tokens = 0
         self.req_id_per_token: torch.Tensor | None = None
@@ -1201,7 +1200,7 @@ class HiSparseCacheHandle:
         )
         self.decode_batch = is_hisparse_decode_batch(attn_metadata)
         # Verification can prefetch old host rows without publishing tentative
-        # writes. Resident writes and host mirroring keep their existing policy.
+        # writes. Device-page writes and host mirroring keep their existing policy.
         self.prefetch_decode_group = self.decode_batch or (
             is_hisparse_group_prefetch_batch(attn_metadata, self.runtime.max_swap_rows)
         )
@@ -1262,17 +1261,17 @@ class HiSparseCacheHandle:
         )
 
     def stage_prefill_rows(
-        self, source_cache: torch.Tensor, plan: HiSparsePrefillStagingPlan
+        self, host_cache: torch.Tensor, plan: HiSparsePrefillStagingPlan
     ) -> torch.Tensor:
-        resident_cache = None
+        device_cache = None
         if self.view is not None and self.block_table is not None:
             self.ensure_prefill_gpu_sources(plan)
-            resident_cache = self.view.cache
+            device_cache = self.view.cache
         return self.runtime.gather_prefill_cache(
-            source_cache, plan, resident_cache=resident_cache
+            host_cache, plan, device_cache=device_cache
         )
 
-    def swap_in(
+    def resolve_residency(
         self,
         req_id_per_token: torch.Tensor,
         block_table: torch.Tensor,
@@ -1284,8 +1283,8 @@ class HiSparseCacheHandle:
         attention_indices_out: torch.Tensor | None = None,
         valid_counts_out: torch.Tensor | None = None,
     ) -> HiSparseTopKResult:
-        return self.runtime.swap_in(
-            resident=self,
+        return self.runtime.resolve_residency(
+            device_handle=self,
             req_id_per_token=req_id_per_token[: logical_topk_indices.shape[0]],
             block_table=block_table,
             logical_topk_indices=logical_topk_indices,
@@ -1304,9 +1303,9 @@ def initialize_hisparse_runtime_buffers(
 ) -> None:
     """Allocate the request state shared by every HiSparse runtime."""
     assert cache_handles
-    resident = cache_handles[0].view
-    assert resident is not None
-    device = resident.cache.device
+    device_view = cache_handles[0].view
+    assert device_view is not None
+    device = device_view.cache.device
     request_state_indices = torch.full(
         (max_num_reqs,), -1, dtype=torch.int32, device=device
     )

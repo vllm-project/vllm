@@ -185,7 +185,9 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
     mkdir -p /app/install; \
     SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION}" \
     PYTORCH_ROCM_ARCH="${LMCACHE_ROCM_ARCH}" \
-    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags}" \
+    # rocThrust in newer ROCm needs libhipcxx from include/hipccl, which LMCache's
+    # CppExtension does not add (TODO: drop once LMCache does).
+    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags} -isystem ${ROCM_PATH}/include/hipccl" \
     BUILD_WITH_HIP=1 CXX=hipcc \
         python3 setup.py bdist_wheel --dist-dir=/app/install; \
     test "$(find /app/install -maxdepth 1 -name '*.whl' | wc -l)" -eq 1
