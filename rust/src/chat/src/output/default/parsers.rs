@@ -260,7 +260,7 @@ impl ResolvedParsers {
             Parsers::Unified(parser) => unified::create(
                 &parser.name,
                 &parser.creator,
-                request.tools(),
+                request.callable_tools(),
                 self.tokenizer.clone(),
                 &self.response_template,
             ),
