@@ -2917,9 +2917,7 @@ class Scheduler(SchedulerInterface):
                 )
 
         # KV Connector: update state for finished KV Transfers.
-        # Drain scheduler-side connectors even when workers return no output
-        # (e.g. 0-token steps returning EMPTY_MODEL_RUNNER_OUTPUT).
-        if kv_connector_output is not None or self.connector is not None:
+        if self.connector is not None:
             self._update_from_kv_xfer_finished(
                 kv_connector_output or KVConnectorOutput()
             )
