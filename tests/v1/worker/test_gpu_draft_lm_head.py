@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
@@ -32,6 +33,16 @@ requires_nvfp4 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )
 NVFP4 = pytest.param("nvfp4", marks=requires_nvfp4)
+# Forcing b12x only fails where b12x is a registered candidate. On ROCm,
+# torch.cuda.is_available() is also True but the registry has no b12x entry.
+requires_b12x_platform = pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="b12x is CUDA-only"
+)
+# The automatic baseline for the fp8 copy needs per-token FP8.
+requires_fp8 = pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.supports_fp8()),
+    reason="needs per-token FP8 on CUDA",
+)
 
 
 def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
@@ -219,3 +230,100 @@ def test_layerwise_reload_of_drafter_keeps_copy(
     assert after.keys() == before.keys()
     for name, tensor in before.items():
         assert torch.equal(after[name], tensor), name
+
+
+_FORCED_B12X = KernelConfig(linear_backend="b12x")
+
+
+@requires_b12x_platform
+def test_forced_linear_backend_error_names_drafter_option(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """The copy is derived at runtime, so --linear-backend (chosen for the
+    checkpoint) may have no kernel for it: b12x's FP8 kernel needs static
+    activation scales and only runs on SM12x. The error then names the option
+    that selects the drafter's backend."""
+    head = _target_head(monkeypatch)
+    with (
+        set_current_vllm_config(VllmConfig(kernel_config=_FORCED_B12X)),
+        pytest.raises(ValueError, match="speculative_config.linear_backend"),
+    ):
+        quantized_lm_head_copy(head, "fp8")
+
+
+@requires_fp8
+def test_drafter_linear_backend_selects_copy_kernel(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """The drafter's linear_backend replaces --linear-backend for the copy, and
+    a refresh re-derives the copy with the same backend."""
+    head = _target_head(monkeypatch)
+    expected = _tensors(quantized_lm_head_copy(head, "fp8"))
+
+    drafter = torch.nn.Module()
+    with set_current_vllm_config(VllmConfig(kernel_config=_FORCED_B12X)):
+        drafter.lm_head = quantized_lm_head_copy(head, "fp8", linear_backend="auto")
+        for name, tensor in _tensors(drafter.lm_head).items():
+            assert torch.equal(tensor, expected[name]), name
+        refresh_quantized_lm_heads(drafter)
+    for name, tensor in _tensors(drafter.lm_head).items():
+        assert torch.equal(tensor, expected[name]), name
+
+
+@requires_b12x_platform
+def test_per_quant_override_applies_to_copy(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """An explicit fp8_w8a8 override takes precedence over the drafter's
+    linear_backend, as it does over --linear-backend."""
+    head = _target_head(monkeypatch)
+    config = VllmConfig(
+        kernel_config=KernelConfig(linear_backend_per_quant={"fp8_w8a8": "b12x"})
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match=r"linear_backend_per_quant\['fp8_w8a8'\]"),
+    ):
+        quantized_lm_head_copy(head, "fp8", linear_backend="auto")
+
+
+@requires_b12x_platform
+def test_unrelated_per_quant_override_keeps_drafter_hint(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """An entry for another quantization key is not blamed for the fp8 copy."""
+    head = _target_head(monkeypatch)
+    config = VllmConfig(
+        kernel_config=KernelConfig(
+            linear_backend="b12x",
+            linear_backend_per_quant={"nvfp4_w4a16": "marlin"},
+        )
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match="Set speculative_config.linear_backend"),
+    ):
+        quantized_lm_head_copy(head, "fp8")
+
+
+@requires_nvfp4
+def test_nvfp4_width_error_is_not_blamed_on_per_quant_entry(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """NVFP4 rejects a width not divisible by 16 before selecting a kernel, so
+    a valid linear_backend_per_quant entry is not blamed for it."""
+    model_config = SimpleNamespace(dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=model_config),
+    )
+    head = ParallelLMHead(VOCAB, HIDDEN + 8, disable_tp=True).to("cuda", torch.bfloat16)
+    config = VllmConfig(
+        kernel_config=KernelConfig(linear_backend_per_quant={"nvfp4_w4a16": "marlin"})
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(ValueError, match="divisible by") as exc,
+    ):
+        quantized_lm_head_copy(head, "nvfp4")
+    assert "linear_backend_per_quant" not in str(exc.value)

@@ -25,6 +25,7 @@ class _AttentionConfig:
 @dataclass(slots=True)
 class _KernelConfig:
     moe_backend: str | None = None
+    linear_backend: str = "auto"
 
 
 @dataclass(slots=True)
@@ -36,6 +37,7 @@ class _CacheConfig:
 class _SpeculativeConfig:
     attention_backend: str | None = None
     moe_backend: str | None = None
+    linear_backend: str | None = None
     kv_cache_dtype: str | None = None
     draft_enable_eplb: bool = True
     resolved_draft_num_redundant_experts: int | None = None
@@ -43,6 +45,9 @@ class _SpeculativeConfig:
     draft_load_config: object = None
 
     apply_draft_overrides = SpeculativeConfig.apply_draft_overrides
+    apply_draft_linear_and_eplb_overrides = (
+        SpeculativeConfig.apply_draft_linear_and_eplb_overrides
+    )
     apply_draft_eplb_overrides = SpeculativeConfig.apply_draft_eplb_overrides
 
 
@@ -138,3 +143,26 @@ def test_draft_attn_builders_get_overrides_and_keep_resolved_cache_state():
     assert used.cache_config.kv_cache_layout == "HND"
     assert cfg.attention_config.backend == "FLASHINFER"
     assert cfg.cache_config.cache_dtype == "nvfp4"
+
+
+def test_kernel_overrides_leave_attention_kv_cache_and_moe_to_the_drafter():
+    """DFlash and Gemma4 keep their attention backend, KV cache dtype and MoE
+    behavior, so they take only the linear_backend override."""
+    cfg = _VllmConfig(
+        attention_config=_AttentionConfig(backend="FLASHINFER"),
+        kernel_config=_KernelConfig(),
+        cache_config=_CacheConfig(),
+        speculative_config=_SpeculativeConfig(
+            attention_backend="TRITON_ATTN",
+            moe_backend="triton",
+            linear_backend="cutlass",
+            kv_cache_dtype="fp8",
+        ),
+    )
+    used = cfg.speculative_config.apply_draft_linear_and_eplb_overrides(cfg)
+
+    assert used.kernel_config.moe_backend is None
+    assert used.kernel_config.linear_backend == "cutlass"
+    assert used.attention_config.backend == "FLASHINFER"
+    assert used.cache_config.cache_dtype == "auto"
+    assert cfg.kernel_config.linear_backend == "auto"
