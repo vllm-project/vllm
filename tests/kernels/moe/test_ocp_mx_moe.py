@@ -3771,7 +3771,13 @@ def test_packed_mxfp4_rejects_incompatible_activation(
     from vllm.config.quantization import QuantSpec
 
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
-    with pytest.raises(ValueError, match="does not support activation="):
+    match = "does not support activation="
+    if moe_backend == "marlin":
+        match = "cannot honour the requested activation="
+        if current_platform.is_rocm():
+            # TODO: Re-enable the activation check if Marlin supports ROCm.
+            match = "kernel does not support current device rocm"
+    with pytest.raises(ValueError, match=match):
         _make_packed_mxfp4_layer(
             packed_mxfp4_quant_config, moe_backend, QuantSpec(activation=activation)
         )
