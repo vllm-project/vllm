@@ -47,7 +47,7 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 try:
-    from vllm._rust_kv_cache import KVCacheEngine as _NativeKVCacheEngine
+    from vllm._rust_kv_cache import KVCacheManagerCore as _NativeKVCacheManagerCore
     from vllm._rust_kv_cache import ManagerConfig as _NativeManagerConfig
     from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
 except ImportError as exc:  # pragma: no cover - depends on the build configuration.
@@ -66,6 +66,11 @@ _FINISHED_NORMAL_STATUSES = (
     RequestStatus.FINISHED_STOPPED,
     RequestStatus.FINISHED_LENGTH_CAPPED,
     RequestStatus.FINISHED_REPETITION,
+)
+
+_WATERMARK_STATUSES = (
+    RequestStatus.WAITING,
+    RequestStatus.PREEMPTED,
 )
 
 _SUPPORTED_MANAGER_CLASSES: tuple[type[SingleTypeKVCacheManager], ...] = (
@@ -201,7 +206,7 @@ class KVCacheBlockIds(KVCacheBlocks):
         inst._block_lookup = block_lookup
         return inst
 
-    def _native_core(self) -> Any:
+    def _native_core(self) -> _NativeKVCacheManagerCore | None:
         return getattr(self._block_lookup, "_core", None)
 
     @property
@@ -465,7 +470,7 @@ class _NativeKVCacheBlock(KVCacheBlock):
 
     __slots__ = ("_core",)
 
-    def __init__(self, core: Any, block_id: int) -> None:
+    def __init__(self, core: _NativeKVCacheManagerCore, block_id: int) -> None:
         self.block_id = block_id
         self.pool = None
         self.prev_free_block = None
@@ -508,7 +513,7 @@ class _NativeKVCacheBlock(KVCacheBlock):
 class _LazyBlockList(Sequence[KVCacheBlock]):
     """Lazy indexable view mimicking `BlockPool.blocks` without pre-allocating."""
 
-    def __init__(self, core: Any, num_blocks: int) -> None:
+    def __init__(self, core: _NativeKVCacheManagerCore, num_blocks: int) -> None:
         self._core = core
         self._num_blocks = num_blocks
         self._cache: dict[int, KVCacheBlock] = {0: _NativeKVCacheBlock(core, 0)}
@@ -599,7 +604,6 @@ class _CoordinatorFacade:
             num_encoder_tokens,
             total_computed_tokens,
             num_local_computed_tokens,
-            None,
             tuple(
                 [block.block_id for block in blocks] for blocks in new_computed_blocks
             ),
@@ -941,7 +945,7 @@ class RustKVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlockIds(
             tuple(() for _ in range(self._num_groups))
         )
-        self._core = _NativeKVCacheEngine(
+        self._core = _NativeKVCacheManagerCore(
             kv_cache_config.num_blocks,
             max_model_len,
             scheduler_block_size,
@@ -952,8 +956,6 @@ class RustKVCacheManager:
             kv_cache_config.needs_kv_cache_zeroing,
             metrics_collector is not None,
             kv_cache_config.prefix_cache_retention_interval,
-            self.watermark_blocks,
-            (int(RequestStatus.WAITING), int(RequestStatus.PREEMPTED)),
             self.empty_kv_cache_blocks,
             group_configs,
         )
@@ -1158,7 +1160,9 @@ class RustKVCacheManager:
         if self.block_pool._reuse_watchers:
             self.block_pool._notify_triggered_reuse()
 
-    def _free_args(self, request: Request) -> tuple[str, Any, int, int, int, bool]:
+    def _free_args(
+        self, request: Request
+    ) -> tuple[str, Sequence[BlockHash] | None, int, int, int, bool]:
         processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
         pass_hashes = self.enable_caching and self._has_prefix_cached_mamba
         return (
@@ -1271,27 +1275,50 @@ class RustKVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
+        computed: _NativeBlockView | Sequence[Sequence[int]] | None
+        if (
+            new_computed_blocks is None
+            or new_computed_blocks is self.empty_kv_cache_blocks
+        ):
+            computed = None
+        elif isinstance(new_computed_blocks, _NativeKVCacheBlocks):
+            computed = new_computed_blocks._view
+        else:
+            computed = new_computed_blocks.get_block_ids()
+        watermark_blocks = (
+            self.watermark_blocks
+            if (
+                self.watermark_blocks
+                and has_scheduled_reqs
+                and request.status in _WATERMARK_STATUSES
+            )
+            else 0
+        )
         result = self._core.allocate_slots(
             request,
             num_new_tokens,
             num_new_computed_tokens,
-            new_computed_blocks,
+            computed,
             num_lookahead_tokens,
             num_external_computed_tokens,
             delay_cache_blocks,
             num_encoder_tokens,
             full_sequence_must_fit,
             reserved_blocks,
-            has_scheduled_reqs,
-            skip_zeroing_group_ids,
+            watermark_blocks,
+            skip_zeroing_group_ids or None,
         )
         if self._has_post_hooks:
             self._flush_post_hooks()
-        if result is None or result is self.empty_kv_cache_blocks:
-            return result
+        if result is self.empty_kv_cache_blocks:
+            return self.empty_kv_cache_blocks
+        if result is None:
+            return None
         if isinstance(result, tuple):
             return KVCacheBlockIds._from_nonempty_lists(result, self.block_pool.blocks)
-        return _NativeKVCacheBlocks(result, self.block_pool.blocks)
+        if isinstance(result, _NativeBlockView):
+            return _NativeKVCacheBlocks(result, self.block_pool.blocks)
+        return result
 
     def free(self, request: Request) -> None:
         self._core.free(*self._free_args(request))

@@ -1813,3 +1813,196 @@ def test_rust_failed_free_does_not_recycle_req_id():
     mgr.free(r1)
     mgr.free(r2)
     assert mgr._core.num_free_blocks == initial_free
+
+
+def test_rust_allocate_slots_exercises_all_request_contract_fields():
+    """Exercise every KVCacheRequest field read across the Python/Rust boundary
+    (request_id, num_computed_tokens, num_prompt_tokens, num_in_flight_tokens,
+    num_tokens, block_hashes, shared_prefix_boundary) plus Python-side
+    watermark status handling against real Request objects."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+
+    def run(mgr_cls):
+        cfg = _make_hybrid_kv_cache_config(
+            bs, num_blocks=32, spec_types=["full", "sliding_window", "mamba"]
+        )
+        cfg.prefix_cache_retention_interval = 0
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=256,
+            scheduler_block_size=bs,
+            hash_block_size=bs,
+            enable_caching=True,
+            watermark=0.25,  # 8 watermark blocks out of 32 (31 usable)
+        )
+
+        # Warm and hold blocks with a running request so watermark gating trips
+        # on WAITING/PREEMPTED requests when has_scheduled_reqs=True.
+        r0 = make_request("r0", list(range(64)), bs, sha256)
+        r0.status = RequestStatus.RUNNING
+        assert mgr.allocate_slots(r0, 64, has_scheduled_reqs=False) is not None
+        r0.num_computed_tokens = 64
+
+        r1 = make_request("r1", list(range(100, 164)), bs, sha256)
+        r1.shared_prefix_boundary = 32
+        r1.status = RequestStatus.WAITING
+        # Occupy enough blocks via r_pad so r1 fits without watermark but not with it.
+        r_pad = make_request("r_pad", list(range(200, 248)), bs, sha256)
+        r_pad.status = RequestStatus.RUNNING
+        assert mgr.allocate_slots(r_pad, 48, has_scheduled_reqs=False) is not None
+        r_pad.num_computed_tokens = 48
+
+        # r1 needs full_sequence_must_fit=True across 3 groups + watermark(6).
+        free_before_gate = mgr.block_pool.get_num_free_blocks()
+        waiting_blocked = mgr.allocate_slots(
+            r1, 32, full_sequence_must_fit=True, has_scheduled_reqs=True
+        )
+        r1.status = RequestStatus.PREEMPTED
+        preempted_blocked = mgr.allocate_slots(
+            r1, 32, full_sequence_must_fit=True, has_scheduled_reqs=True
+        )
+
+        # Without scheduled reqs (or once RUNNING), watermark does not apply.
+        r1.status = RequestStatus.WAITING
+        chunk1 = mgr.allocate_slots(
+            r1, 32, full_sequence_must_fit=True, has_scheduled_reqs=False
+        )
+        assert chunk1 is not None
+        r1.status = RequestStatus.RUNNING
+        r1.num_computed_tokens = 32
+        r1.num_in_flight_tokens = 16
+
+        # Second prefill chunk exercises remove_skipped_blocks (num_in_flight_tokens),
+        # Mamba prefill checkpoints, and caching with shared_prefix_boundary.
+        chunk2 = mgr.allocate_slots(
+            r1, 32, full_sequence_must_fit=True, has_scheduled_reqs=True
+        )
+        assert chunk2 is not None
+        r1.num_computed_tokens = 64
+        r1.num_in_flight_tokens = 0
+        r1.append_output_token_ids(999)
+
+        # Steady-state decode step.
+        decode = mgr.allocate_slots(r1, 1, has_scheduled_reqs=True)
+        assert decode is not None
+
+        result = (
+            free_before_gate,
+            waiting_blocked is None,
+            preempted_blocked is None,
+            tuple(len(g) for g in mgr.get_block_ids("r1")),
+            mgr.estimate_cached_tokens(r1),
+            mgr.block_pool.get_num_free_blocks(),
+        )
+        mgr.free(r1)
+        mgr.free(r_pad)
+        mgr.free(r0)
+        return result, mgr.block_pool.get_num_free_blocks()
+
+    py_out, py_free_after = run(KVCacheManager)
+    rs_out, rs_free_after = run(RustKVCacheManager)
+    assert rs_out == py_out
+    assert rs_out[1] is True and rs_out[2] is True
+    assert rs_free_after == py_free_after == 31
+
+
+def test_rust_core_allocate_slots_typed_computed_blocks_contract():
+    """Verify KVCacheManagerCore.allocate_slots rejects untyped new_computed_blocks
+    with TypeError (no silent _view fallback), while RustKVCacheManager unwraps
+    both NativeBlockView and plain KVCacheBlocks with full Python parity."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.rust_kv_cache_manager import (
+        RustKVCacheManager,
+        _NativeKVCacheBlocks,
+    )
+
+    bs = 16
+    cfg = make_kv_cache_config(bs, num_blocks=128)
+    kwargs = dict(
+        kv_cache_config=cfg,
+        max_model_len=2048,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    py_mgr, rs_mgr = KVCacheManager(**kwargs), RustKVCacheManager(**kwargs)
+
+    # Populate 40 cached blocks (> SMALL_ALLOC_LIST_LIMIT=32) so lookup
+    # returns a _NativeKVCacheBlocks backed by NativeBlockView.
+    prompt = list(range(40 * bs))
+    for mgr in (py_mgr, rs_mgr):
+        seed = make_request("seed", prompt, bs, sha256)
+        assert mgr.allocate_slots(seed, seed.num_tokens) is not None
+        mgr.free(seed)
+
+    rs_req = make_request("c_view", prompt + [9999], bs, sha256)
+    rs_computed, hit_tokens, _ = rs_mgr.get_computed_blocks(rs_req)
+    assert hit_tokens == 40 * bs
+    assert isinstance(rs_computed, _NativeKVCacheBlocks)
+
+    class _DuckComputed:
+        def __init__(self, view):
+            self._view = view
+
+        def get_block_ids(self):
+            return [[1]]
+
+    free_before = rs_mgr._core.num_free_blocks
+    for bad in (
+        rs_computed,
+        rs_mgr.empty_kv_cache_blocks,
+        KVCacheBlocks(rs_computed.blocks),
+        _DuckComputed(rs_computed._view),
+        object(),
+    ):
+        with pytest.raises(TypeError):
+            rs_mgr._core.allocate_slots(
+                rs_req,
+                1,
+                hit_tokens,
+                bad,  # type: ignore[arg-type]
+            )
+    with pytest.raises(AttributeError):
+        rs_mgr._core.allocate_slots(object(), 1)  # type: ignore[arg-type]
+    assert rs_mgr._core.num_free_blocks == free_before
+
+    # Both _NativeKVCacheBlocks (NativeBlockView fast path) and plain
+    # KVCacheBlocks (get_block_ids path) succeed through RustKVCacheManager.
+    py_req_view = make_request("c_view", prompt + [9999], bs, sha256)
+    py_computed, py_hits, _ = py_mgr.get_computed_blocks(py_req_view)
+    assert py_hits == hit_tokens
+    py_alloc_a = py_mgr.allocate_slots(
+        py_req_view, 1, py_hits, new_computed_blocks=py_computed
+    )
+    rs_alloc_a = rs_mgr.allocate_slots(
+        rs_req, 1, hit_tokens, new_computed_blocks=rs_computed
+    )
+    assert py_alloc_a is not None and rs_alloc_a is not None
+    assert len(rs_mgr.get_block_ids("c_view")[0]) == len(
+        py_mgr.get_block_ids("c_view")[0]
+    )
+
+    py_req_plain = make_request("c_plain", prompt + [8888], bs, sha256)
+    rs_req_plain = make_request("c_plain", prompt + [8888], bs, sha256)
+    py_c2, py_h2, _ = py_mgr.get_computed_blocks(py_req_plain)
+    rs_c2, rs_h2, _ = rs_mgr.get_computed_blocks(rs_req_plain)
+    plain_blocks = KVCacheBlocks(rs_c2.blocks)
+    assert not isinstance(plain_blocks, _NativeKVCacheBlocks)
+
+    py_alloc_b = py_mgr.allocate_slots(
+        py_req_plain, 1, py_h2, new_computed_blocks=py_c2
+    )
+    rs_alloc_b = rs_mgr.allocate_slots(
+        rs_req_plain, 1, rs_h2, new_computed_blocks=plain_blocks
+    )
+    assert py_alloc_b is not None and rs_alloc_b is not None
+    assert len(rs_mgr.get_block_ids("c_plain")[0]) == len(
+        py_mgr.get_block_ids("c_plain")[0]
+    )
+    assert rs_mgr.block_pool.get_num_free_blocks() == (
+        py_mgr.block_pool.get_num_free_blocks()
+    )

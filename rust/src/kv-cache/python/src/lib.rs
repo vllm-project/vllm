@@ -6,8 +6,8 @@
 mod block_pool;
 mod block_table;
 mod coordinator;
-mod engine;
 mod error;
+mod manager_core;
 mod managers;
 
 use pyo3::exceptions::{
@@ -32,8 +32,8 @@ impl From<error::KVCacheError> for PyErr {
 
 #[pymodule]
 fn _rust_kv_cache(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<engine::KVCacheEngine>()?;
-    m.add_class::<engine::PyManagerConfig>()?;
-    m.add_class::<engine::NativeBlockView>()?;
+    m.add_class::<manager_core::KVCacheManagerCore>()?;
+    m.add_class::<manager_core::PyManagerConfig>()?;
+    m.add_class::<manager_core::NativeBlockView>()?;
     Ok(())
 }
