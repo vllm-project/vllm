@@ -5,9 +5,9 @@
 //! splicing, ref counts, secondary/partial hashes, CoW hash moves, unpin reuse
 //! notifications, and optional metrics tracking.
 
-use pyo3::exceptions::{PyAssertionError, PyValueError};
-use pyo3::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::error::{KVCacheError, Result};
 
 pub(crate) const METRIC_ALLOCATED: u8 = 0;
 pub(crate) const METRIC_ACCESSED: u8 = 1;
@@ -59,9 +59,9 @@ impl BlockPool {
         num_groups: usize,
         enable_caching: bool,
         track_metrics: bool,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         if num_blocks == 0 {
-            return Err(PyValueError::new_err(
+            return Err(KVCacheError::value(
                 "the KV cache pool must include at least the null block",
             ));
         }
@@ -92,28 +92,28 @@ impl BlockPool {
         })
     }
 
-    fn state(&self, block_id: u32) -> PyResult<&BlockState> {
+    fn state(&self, block_id: u32) -> Result<&BlockState> {
         self.blocks.get(block_id as usize).ok_or_else(|| {
-            PyValueError::new_err(format!(
+            KVCacheError::value(format!(
                 "block ID {block_id} is outside a {}-block pool",
                 self.blocks.len()
             ))
         })
     }
 
-    fn state_mut(&mut self, block_id: u32) -> PyResult<&mut BlockState> {
+    fn state_mut(&mut self, block_id: u32) -> Result<&mut BlockState> {
         let num_blocks = self.blocks.len();
         self.blocks.get_mut(block_id as usize).ok_or_else(|| {
-            PyValueError::new_err(format!(
+            KVCacheError::value(format!(
                 "block ID {block_id} is outside a {num_blocks}-block pool"
             ))
         })
     }
 
-    fn remove_free(&mut self, block_id: u32) -> PyResult<()> {
+    fn remove_free(&mut self, block_id: u32) -> Result<()> {
         let state = self.state(block_id)?;
         if !state.in_free_queue {
-            return Err(PyAssertionError::new_err(format!(
+            return Err(KVCacheError::assertion(format!(
                 "block {block_id} is not in the free queue"
             )));
         }
@@ -140,9 +140,9 @@ impl BlockPool {
         Ok(())
     }
 
-    fn pop_free(&mut self) -> PyResult<u32> {
+    fn pop_free(&mut self) -> Result<u32> {
         let block_id =
-            self.free_head.ok_or_else(|| PyValueError::new_err("no free KV cache blocks"))?;
+            self.free_head.ok_or_else(|| KVCacheError::value("no free KV cache blocks"))?;
         self.remove_free(block_id)?;
         Ok(block_id)
     }
@@ -235,7 +235,7 @@ impl BlockPool {
         self.clear_cached_hashes(block_id)
     }
 
-    pub(crate) fn allocate(&mut self) -> PyResult<u32> {
+    pub(crate) fn allocate(&mut self) -> Result<u32> {
         let block_id = self.pop_free()?;
         if !self.reuse_watchers.is_empty() && self.reuse_watchers.remove(&block_id) {
             self.triggered_reuse_ids.push(block_id);
@@ -249,7 +249,7 @@ impl BlockPool {
         }
         let state = &mut self.blocks[block_id as usize];
         if state.ref_count != 0 {
-            return Err(PyAssertionError::new_err(format!(
+            return Err(KVCacheError::assertion(format!(
                 "free block {block_id} has ref_count {}",
                 state.ref_count
             )));
@@ -261,7 +261,7 @@ impl BlockPool {
         Ok(block_id)
     }
 
-    pub(crate) fn allocate_into(&mut self, count: usize, out: &mut Vec<u32>) -> PyResult<()> {
+    pub(crate) fn allocate_into(&mut self, count: usize, out: &mut Vec<u32>) -> Result<()> {
         out.reserve(count);
         for _ in 0..count {
             out.push(self.allocate()?);
@@ -269,13 +269,13 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn allocate_n(&mut self, count: usize) -> PyResult<Vec<u32>> {
+    pub(crate) fn allocate_n(&mut self, count: usize) -> Result<Vec<u32>> {
         let mut out = Vec::new();
         self.allocate_into(count, &mut out)?;
         Ok(out)
     }
 
-    pub(crate) fn touch(&mut self, block_ids: &[u32]) -> PyResult<()> {
+    pub(crate) fn touch(&mut self, block_ids: &[u32]) -> Result<()> {
         for &block_id in block_ids {
             if block_id == 0 {
                 continue;
@@ -292,7 +292,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn inc_ref(&mut self, block_id: u32) -> PyResult<()> {
+    pub(crate) fn inc_ref(&mut self, block_id: u32) -> Result<()> {
         if block_id == 0 {
             return Ok(());
         }
@@ -310,7 +310,7 @@ impl BlockPool {
             .is_some_and(|s| s.ref_count == 1 && s.cache_key.is_none())
     }
 
-    pub(crate) fn count_evictable(&self, block_ids: &[u32]) -> PyResult<usize> {
+    pub(crate) fn count_evictable(&self, block_ids: &[u32]) -> Result<usize> {
         block_ids.iter().try_fold(0, |count, &block_id| {
             if block_id == 0 {
                 return Ok(count);
@@ -319,14 +319,14 @@ impl BlockPool {
         })
     }
 
-    pub(crate) fn release_one(&mut self, block_id: u32) -> PyResult<()> {
+    pub(crate) fn release_one(&mut self, block_id: u32) -> Result<()> {
         if block_id == 0 {
             return Ok(());
         }
         let enable_caching = self.enable_caching;
         let state = self.state_mut(block_id)?;
         if state.ref_count == 0 {
-            return Err(PyAssertionError::new_err(format!(
+            return Err(KVCacheError::assertion(format!(
                 "cannot free unreferenced block {block_id}"
             )));
         }
@@ -341,14 +341,14 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn release<I>(&mut self, block_ids: I) -> PyResult<()>
+    pub(crate) fn release<I>(&mut self, block_ids: I) -> Result<()>
     where
         I: Iterator<Item = u32>,
     {
         self.release_with_policy(block_ids, false)
     }
 
-    pub(crate) fn release_with_policy<I>(&mut self, block_ids: I, evict_first: bool) -> PyResult<()>
+    pub(crate) fn release_with_policy<I>(&mut self, block_ids: I, evict_first: bool) -> Result<()>
     where
         I: Iterator<Item = u32>,
     {
@@ -361,7 +361,7 @@ impl BlockPool {
             let enable_caching = self.enable_caching;
             let state = self.state_mut(block_id)?;
             if state.ref_count == 0 {
-                return Err(PyAssertionError::new_err(format!(
+                return Err(KVCacheError::assertion(format!(
                     "cannot free unreferenced block {block_id}"
                 )));
             }
@@ -379,16 +379,16 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn unpin(&mut self, block_ids: &[u32]) -> PyResult<()> {
+    pub(crate) fn unpin(&mut self, block_ids: &[u32]) -> Result<()> {
         let mut released = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
-                return Err(PyAssertionError::new_err("cannot unpin null block"));
+                return Err(KVCacheError::assertion("cannot unpin null block"));
             }
             let new_ref = {
                 let state = self.state_mut(block_id)?;
                 if state.ref_count == 0 {
-                    return Err(PyAssertionError::new_err(format!(
+                    return Err(KVCacheError::assertion(format!(
                         "cannot unpin unreferenced block {block_id}"
                     )));
                 }
@@ -404,7 +404,7 @@ impl BlockPool {
         Ok(())
     }
 
-    pub(crate) fn deprioritize(&mut self, block_ids: &[u32]) -> PyResult<()> {
+    pub(crate) fn deprioritize(&mut self, block_ids: &[u32]) -> Result<()> {
         let mut moved = Vec::new();
         for &block_id in block_ids {
             if block_id == 0 {
@@ -452,7 +452,7 @@ impl BlockPool {
         block_id: u32,
         cache_key: CacheKey,
         num_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if block_id == 0 {
             return Ok(());
         }
@@ -460,7 +460,7 @@ impl BlockPool {
         if state.cache_key.is_some() {
             // Partial -> full promotion of the same cache block.
             if state.block_hash_num_tokens == 0 || state.block_hash_num_tokens >= num_tokens {
-                return Err(PyAssertionError::new_err(format!(
+                return Err(KVCacheError::assertion(format!(
                     "uncached request block {block_id} already has a hash at {} tokens (new={num_tokens})",
                     state.block_hash_num_tokens
                 )));
@@ -477,7 +477,7 @@ impl BlockPool {
         block_id: u32,
         cache_key: CacheKey,
         num_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if block_id == 0 {
             return Ok(());
         }
@@ -498,14 +498,10 @@ impl BlockPool {
     }
 
     /// Re-point all prefix-cache entries from `src_block_id` to `dst_block_id`.
-    pub(crate) fn move_block_hashes(
-        &mut self,
-        src_block_id: u32,
-        dst_block_id: u32,
-    ) -> PyResult<()> {
+    pub(crate) fn move_block_hashes(&mut self, src_block_id: u32, dst_block_id: u32) -> Result<()> {
         let dst = self.state(dst_block_id)?;
         if dst.cache_key.is_some() || self.secondary_cache_keys.contains_key(&dst_block_id) {
-            return Err(PyAssertionError::new_err(format!(
+            return Err(KVCacheError::assertion(format!(
                 "destination block {dst_block_id} already has cached hashes"
             )));
         }
@@ -542,7 +538,7 @@ impl BlockPool {
         self.blocks.get(block_id as usize).map_or(0, |state| state.ref_count)
     }
 
-    pub(crate) fn evict(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
+    pub(crate) fn evict(&mut self, block_ids: Vec<u32>) -> Result<()> {
         for block_id in block_ids {
             self.state(block_id)?;
             self.maybe_evict_cached_block(block_id);

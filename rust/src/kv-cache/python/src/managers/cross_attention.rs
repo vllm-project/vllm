@@ -4,12 +4,11 @@
 //! Independent `CrossAttentionManager` implementation: allocates encoder-token
 //! blocks with no prefix-caching state.
 
-use pyo3::exceptions::{PyAssertionError, PyValueError};
-use pyo3::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
+use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CoordConfig, SingleTypeManager, StepOutputs, capped_required_blocks,
     record_table_blocks_for_zeroing,
@@ -27,9 +26,9 @@ impl CrossAttentionManager {
         group_id: usize,
         block_size: usize,
         max_admission_blocks: usize,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         if block_size == 0 {
-            return Err(PyValueError::new_err(format!(
+            return Err(KVCacheError::value(format!(
                 "group {group_id} block size must be positive"
             )));
         }
@@ -52,7 +51,7 @@ impl SingleTypeManager for CrossAttentionManager {
         _pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         let table_len = p
             .req_id
             .and_then(|id| self.req_to_blocks.get(&id))
@@ -74,9 +73,9 @@ impl SingleTypeManager for CrossAttentionManager {
         computed: &BlockTable,
         _num_local_computed_tokens: usize,
         _num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !computed.is_empty() {
-            return Err(PyAssertionError::new_err(
+            return Err(KVCacheError::assertion(
                 "CrossAttentionManager cannot receive computed blocks",
             ));
         }
@@ -93,7 +92,7 @@ impl SingleTypeManager for CrossAttentionManager {
         _num_external_computed_tokens: usize,
         _num_tokens_main_model: usize,
         _skip_zeroing: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -107,7 +106,7 @@ impl SingleTypeManager for CrossAttentionManager {
         _num_tokens: usize,
         _num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
+    ) -> Result<Option<BlockTable>> {
         let table = self.req_to_blocks.entry(req_id).or_default();
         let count = num_encoder_tokens.div_ceil(self.block_size).saturating_sub(table.total_len());
         if count == 0 {
@@ -121,7 +120,7 @@ impl SingleTypeManager for CrossAttentionManager {
         Ok(Some(BlockTable::from_tail(0, allocated)))
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
         if let Some(table) = self.req_to_blocks.remove(&req_id) {
             pool.release(table.live_slice().iter().copied().rev())?;
         }
@@ -143,7 +142,7 @@ impl SingleTypeManager for CrossAttentionManager {
         req_id: ReqId,
         start_token: usize,
         outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if let Some(table) = self.req_to_blocks.get(&req_id) {
             record_table_blocks_for_zeroing(
                 table,

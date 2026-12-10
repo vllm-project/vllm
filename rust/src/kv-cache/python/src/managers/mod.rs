@@ -13,12 +13,12 @@ pub(crate) mod full_attention;
 pub(crate) mod mamba;
 pub(crate) mod sliding_window;
 
-use pyo3::exceptions::{PyAssertionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, with_hash_slice};
+use crate::error::{KVCacheError, Result};
 use crate::managers::chunked_local::ChunkedLocalManager;
 use crate::managers::circular_buffer::CircularBufferManager;
 use crate::managers::cross_attention::CrossAttentionManager;
@@ -390,12 +390,12 @@ pub(crate) fn apply_consumer_cow(
     source_block_id: u32,
     cow_bid: u32,
     err_msg: &'static str,
-) -> PyResult<()> {
+) -> Result<()> {
     let valid = table.get(block_idx) == Some(source_block_id)
         && source_block_id != 0
         && pool.ref_count(source_block_id) > 0;
     if !valid {
-        return Err(PyAssertionError::new_err(err_msg));
+        return Err(KVCacheError::assertion(err_msg));
     }
     table.set(block_idx, cow_bid)?;
     outputs.pending_cow_copies.push((source_block_id, cow_bid));
@@ -407,7 +407,7 @@ pub(crate) fn remove_blocks_in_range_early_stop(
     table: &mut BlockTable,
     first_block: usize,
     last_block: usize,
-) -> PyResult<()> {
+) -> Result<()> {
     let mut released = Vec::new();
     table.clear_range_rev(first_block, last_block, true, None, &mut released);
     if !released.is_empty() {
@@ -431,7 +431,7 @@ pub(crate) fn standard_blocks_to_allocate(
     num_skipped_blocks: usize,
     count_partial_cow: bool,
     p: &AllocCheckContext<'_>,
-) -> PyResult<usize> {
+) -> Result<usize> {
     let req = capped_required_blocks(
         block_size,
         max_admission_blocks,
@@ -440,7 +440,7 @@ pub(crate) fn standard_blocks_to_allocate(
     );
     if is_cached_tracked {
         if !p.computed_blocks.is_empty() {
-            return Err(PyAssertionError::new_err(
+            return Err(KVCacheError::assertion(
                 "a running request cannot add prefix-cache hits",
             ));
         }
@@ -470,9 +470,9 @@ pub(crate) fn adopt_local_blocks(
     num_skipped_blocks: usize,
     num_local_computed_tokens: usize,
     target_table: &mut BlockTable,
-) -> PyResult<(usize, Option<(usize, u32)>)> {
+) -> Result<(usize, Option<(usize, u32)>)> {
     if !target_table.is_empty() {
-        return Err(PyAssertionError::new_err(
+        return Err(KVCacheError::assertion(
             "add_local_computed_blocks called on non-empty request group",
         ));
     }
@@ -484,7 +484,7 @@ pub(crate) fn adopt_local_blocks(
     if enable_caching {
         pool.touch(table.live_slice())?;
     } else if table.live_slice().iter().any(|&bid| bid != 0) {
-        return Err(PyAssertionError::new_err(
+        return Err(KVCacheError::assertion(
             "Computed blocks should be empty when prefix caching is disabled",
         ));
     }
@@ -513,7 +513,7 @@ pub(crate) fn allocate_external_blocks_in_table(
     num_local_computed_tokens: usize,
     num_external_computed_tokens: usize,
     zero_new_blocks: bool,
-) -> PyResult<()> {
+) -> Result<()> {
     let num_total_computed_tokens = num_local_computed_tokens + num_external_computed_tokens;
     let ext_tokens = if num_skipped_tokens > 0 {
         num_external_computed_tokens
@@ -559,9 +559,10 @@ where
 {
     let num_full_blocks = effective_tokens / block_size;
     if table.total_len() < num_full_blocks {
-        return Err(PyAssertionError::new_err(format!(
+        return Err(KVCacheError::assertion(format!(
             "request {request_id:?} group {group_id} does not have {num_full_blocks} cacheable blocks",
-        )));
+        ))
+        .into());
     }
     let before = *cached_blocks;
     if before < num_full_blocks {
@@ -591,17 +592,17 @@ pub(crate) fn truncate_computed_table(
     is_cacheable: bool,
     clamp_to_len: bool,
     num_computed_tokens: usize,
-) -> PyResult<BlockTable> {
+) -> Result<BlockTable> {
     if !is_cacheable {
         if !group.is_empty() {
-            return Err(PyAssertionError::new_err(
+            return Err(KVCacheError::assertion(
                 "non-cacheable group must have no computed blocks",
             ));
         }
         return Ok(BlockTable::default());
     }
     if !num_computed_tokens.is_multiple_of(block_size) {
-        return Err(PyValueError::new_err(
+        return Err(KVCacheError::value(
             "num_computed_tokens must be block aligned",
         ));
     }
@@ -610,7 +611,7 @@ pub(crate) fn truncate_computed_table(
         num_blocks.min(group.total_len())
     } else {
         if num_blocks > group.total_len() {
-            return Err(PyAssertionError::new_err(
+            return Err(KVCacheError::assertion(
                 "truncated block count exceeds computed blocks",
             ));
         }
@@ -640,9 +641,9 @@ pub(crate) fn record_table_blocks_for_zeroing(
     block_size: usize,
     start_token: usize,
     outputs: &mut StepOutputs,
-) -> PyResult<()> {
+) -> Result<()> {
     if !start_token.is_multiple_of(block_size) {
-        return Err(PyValueError::new_err(format!(
+        return Err(KVCacheError::value(format!(
             "start_token {start_token} must be aligned to group {group_id} block size {block_size}"
         )));
     }
@@ -670,7 +671,7 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         pool: &BlockPool,
         coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize>;
+    ) -> Result<usize>;
 
     fn add_local_computed_blocks(
         &mut self,
@@ -680,7 +681,7 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         computed: &BlockTable,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
-    ) -> PyResult<()>;
+    ) -> Result<()>;
 
     #[allow(clippy::too_many_arguments)]
     fn allocate_external_computed_blocks(
@@ -693,7 +694,7 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         num_external_computed_tokens: usize,
         num_tokens_main_model: usize,
         skip_zeroing: bool,
-    ) -> PyResult<()>;
+    ) -> Result<()>;
 
     #[allow(clippy::too_many_arguments)]
     fn allocate_new_blocks(
@@ -706,9 +707,9 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>>;
+    ) -> Result<Option<BlockTable>>;
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()>;
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()>;
 
     fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>);
 
@@ -719,7 +720,7 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         req_id: ReqId,
         start_token: usize,
         outputs: &mut StepOutputs,
-    ) -> PyResult<()>;
+    ) -> Result<()>;
 
     fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
         None
@@ -766,7 +767,7 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
         &self,
         group: &BlockTable,
         num_computed_tokens: usize,
-    ) -> PyResult<BlockTable> {
+    ) -> Result<BlockTable> {
         truncate_computed_table(
             group,
             self.block_size(),
@@ -813,13 +814,13 @@ pub(crate) trait SkipEvictionManager {
         req_id: ReqId,
         processed_tokens: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()>;
+    ) -> Result<()>;
 }
 
 pub(crate) fn create_manager(
     group_id: usize,
     cfg: ManagerConfig,
-) -> PyResult<Box<dyn SingleTypeManager>> {
+) -> Result<Box<dyn SingleTypeManager>> {
     match cfg.0 {
         ManagerConfigKind::FullAttention {
             block_size,

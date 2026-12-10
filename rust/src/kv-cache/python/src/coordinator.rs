@@ -7,7 +7,6 @@
 //! reconciliation and two-phase block adoption without touching any policy's
 //! private per-request state.
 
-use pyo3::exceptions::{PyAssertionError, PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes};
 
@@ -16,6 +15,7 @@ use crate::block_table::{
     BlockTable, NativeBlockView, ReqId, ReqIdInterner, pack_slices_to_pybytes,
     reusable_prefix_length, with_hash_slice,
 };
+use crate::error::{KVCacheError, Result};
 use crate::managers::mamba::{MambaManager, PendingCheckpointGroup};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
@@ -70,12 +70,12 @@ impl KVCacheCoordinator {
         track_metrics: bool,
         retention_interval: Option<usize>,
         manager_configs: Vec<ManagerConfig>,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         if scheduler_block_size == 0
             || hash_block_size == 0
             || !scheduler_block_size.is_multiple_of(hash_block_size)
         {
-            return Err(PyValueError::new_err(
+            return Err(KVCacheError::value(
                 "scheduler and hash block sizes must be positive with hash dividing scheduler",
             ));
         }
@@ -88,7 +88,7 @@ impl KVCacheCoordinator {
                 && mgr.as_prefix_cache().is_some_and(PrefixCacheManager::is_prefix_cache_enabled)
                 && !mgr.block_size().is_multiple_of(hash_block_size)
             {
-                return Err(PyValueError::new_err(format!(
+                return Err(KVCacheError::value(format!(
                     "cacheable group {group_id} block size {} must be divisible by hash block size {hash_block_size}",
                     mgr.block_size(),
                 )));
@@ -184,9 +184,9 @@ impl KVCacheCoordinator {
         (0..self.managers.len()).map(|_| BlockTable::default()).collect()
     }
 
-    fn validate_group_count(&self, len: usize) -> PyResult<()> {
+    fn validate_group_count(&self, len: usize) -> Result<()> {
         if len != self.managers.len() {
-            return Err(PyValueError::new_err(format!(
+            return Err(KVCacheError::value(format!(
                 "KV cache engine requires {} block groups, got {len}",
                 self.managers.len(),
             )));
@@ -385,9 +385,9 @@ impl KVCacheCoordinator {
         &self,
         view: &NativeBlockView,
         num_computed_tokens: usize,
-    ) -> PyResult<NativeBlockView> {
+    ) -> Result<NativeBlockView> {
         if view.groups.len() != self.managers.len() {
-            return Err(PyValueError::new_err(
+            return Err(KVCacheError::value(
                 "NativeBlockView group count must match engine group count",
             ));
         }
@@ -412,7 +412,7 @@ impl KVCacheCoordinator {
     // Allocation / skip / caching / teardown coordination across managers
     // -----------------------------------------------------------------------
 
-    pub(crate) fn get_num_blocks_to_allocate(&self, p: &CoordAllocCheck<'_>) -> PyResult<usize> {
+    pub(crate) fn get_num_blocks_to_allocate(&self, p: &CoordAllocCheck<'_>) -> Result<usize> {
         self.validate_group_count(p.computed_groups.len())?;
         let pool_blocks = self.pool.num_blocks();
         let mut needed = 0usize;
@@ -446,7 +446,7 @@ impl KVCacheCoordinator {
         req_id: ReqId,
         processed_tokens: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.has_remove_skipped {
             return Ok(());
         }
@@ -469,7 +469,7 @@ impl KVCacheCoordinator {
         request_id: &str,
         processed_tokens: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.has_remove_skipped {
             return Ok(());
         }
@@ -490,7 +490,7 @@ impl KVCacheCoordinator {
         num_external_computed_tokens: usize,
         num_tokens_main_model: usize,
         skip_zeroing_group_ids: &[usize],
-    ) -> PyResult<ReqId> {
+    ) -> Result<ReqId> {
         static EMPTY_TABLE: BlockTable = BlockTable {
             blocks: Vec::new(),
             first_live: 0,
@@ -505,7 +505,7 @@ impl KVCacheCoordinator {
                 .any(|m| m.as_prefix_cache().is_some_and(|pc| pc.has_cached_entry(req_id)))
         {
             if computed_groups.is_some_and(|groups| groups.iter().any(|g| !g.is_empty())) {
-                return Err(PyAssertionError::new_err(
+                return Err(KVCacheError::assertion(
                     "a running request cannot add prefix-cache hits",
                 ));
             }
@@ -555,7 +555,7 @@ impl KVCacheCoordinator {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<(ReqId, Option<Vec<BlockTable>>)> {
+    ) -> Result<(ReqId, Option<Vec<BlockTable>>)> {
         let req_id = req_id.unwrap_or_else(|| self.req_ids.intern(request_id));
         let num_groups = self.managers.len();
         let mut new_groups: Option<Vec<BlockTable>> = None;
@@ -697,7 +697,7 @@ impl KVCacheCoordinator {
             return Ok(());
         }
         let req_id = self.req_ids.get(request_id).ok_or_else(|| {
-            PyKeyError::new_err(format!("request {request_id:?} has no allocated blocks"))
+            KVCacheError::key(format!("request {request_id:?} has no allocated blocks"))
         })?;
         self.cache_blocks_by_id(
             outputs,
@@ -884,14 +884,14 @@ impl KVCacheCoordinator {
         outputs: &mut StepOutputs,
         request_id: &str,
         start_token: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.config.needs_kv_cache_zeroing {
             return Ok(());
         }
         let req_id = self
             .req_ids
             .get(request_id)
-            .ok_or_else(|| PyKeyError::new_err(format!("request {request_id:?} has no blocks")))?;
+            .ok_or_else(|| KVCacheError::key(format!("request {request_id:?} has no blocks")))?;
         for mgr in &self.managers {
             mgr.record_blocks_for_zeroing(req_id, start_token, outputs)?;
         }
@@ -910,7 +910,7 @@ impl KVCacheCoordinator {
         reset
     }
 
-    pub(crate) fn new_step_starts(&mut self) -> PyResult<()> {
+    pub(crate) fn new_step_starts(&mut self) -> Result<()> {
         for mgr in &mut self.managers {
             if let Some(mamba) = mgr.as_mamba_mut() {
                 mamba.new_step_starts(&mut self.pool)?;

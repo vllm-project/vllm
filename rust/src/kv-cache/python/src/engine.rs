@@ -152,7 +152,7 @@ impl KVCacheEngine {
         view: &NativeBlockView,
         num_computed_tokens: usize,
     ) -> PyResult<NativeBlockView> {
-        self.coordinator.truncate_view(view, num_computed_tokens)
+        Ok(self.coordinator.truncate_view(view, num_computed_tokens)?)
     }
 
     fn set_reclaim_callback(&mut self, callback: Option<Py<PyAny>>) {
@@ -483,11 +483,11 @@ impl KVCacheEngine {
         processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
     ) -> PyResult<()> {
-        self.coordinator.remove_skipped_blocks(
+        Ok(self.coordinator.remove_skipped_blocks(
             request_id,
             processed_computed_tokens,
             num_prompt_tokens,
-        )
+        )?)
     }
 
     #[pyo3(signature = (
@@ -548,19 +548,19 @@ impl KVCacheEngine {
 
     #[pyo3(signature = (block_ids, evict_first=false))]
     fn free_block_ids(&mut self, block_ids: Vec<u32>, evict_first: bool) -> PyResult<()> {
-        self.coordinator.pool.release_with_policy(block_ids.into_iter(), evict_first)
+        Ok(self.coordinator.pool.release_with_policy(block_ids.into_iter(), evict_first)?)
     }
 
     fn touch_block_ids(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
-        self.coordinator.pool.touch(&block_ids)
+        Ok(self.coordinator.pool.touch(&block_ids)?)
     }
 
     fn unpin_block_ids(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
-        self.coordinator.pool.unpin(&block_ids)
+        Ok(self.coordinator.pool.unpin(&block_ids)?)
     }
 
     fn deprioritize_block_ids(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
-        self.coordinator.pool.deprioritize(&block_ids)
+        Ok(self.coordinator.pool.deprioritize(&block_ids)?)
     }
 
     fn get_cached_block(&self, block_hash: &[u8], group_ids: Vec<usize>) -> Option<Vec<u32>> {
@@ -694,7 +694,7 @@ impl KVCacheEngine {
                 "Cannot get {count} free blocks from the pool"
             )));
         }
-        self.coordinator.pool.allocate_n(count)
+        Ok(self.coordinator.pool.allocate_n(count)?)
     }
 
     fn add_pending_cow_copy(&mut self, src_block_id: u32, dst_block_id: u32) {
@@ -749,18 +749,20 @@ impl KVCacheEngine {
         } else {
             &self.coordinator.empty_groups
         };
-        self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
-            req_id: self.coordinator.req_ids.get(request_id),
-            num_tokens,
-            num_tokens_main_model,
-            num_encoder_tokens,
-            total_computed_tokens,
-            num_local_computed_tokens,
-            computed_groups,
-            prefill_end,
-            num_prompt_tokens,
-            apply_admission_cap,
-        })
+        Ok(
+            self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
+                req_id: self.coordinator.req_ids.get(request_id),
+                num_tokens,
+                num_tokens_main_model,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                computed_groups,
+                prefill_end,
+                num_prompt_tokens,
+                apply_admission_cap,
+            })?,
+        )
     }
 
     fn estimate_cached_tokens(&self, request_id: &str) -> usize {
@@ -768,7 +770,7 @@ impl KVCacheEngine {
     }
 
     fn evict_blocks(&mut self, block_ids: Vec<u32>) -> PyResult<()> {
-        self.coordinator.pool.evict(block_ids)
+        Ok(self.coordinator.pool.evict(block_ids)?)
     }
 
     fn reset_prefix_cache(&mut self) -> bool {
@@ -776,7 +778,7 @@ impl KVCacheEngine {
     }
 
     fn new_step_starts(&mut self) -> PyResult<()> {
-        self.coordinator.new_step_starts()
+        Ok(self.coordinator.new_step_starts()?)
     }
 
     fn take_new_block_ids(&mut self) -> Vec<u32> {
@@ -817,8 +819,11 @@ impl KVCacheEngine {
     }
 
     fn record_blocks_for_zeroing(&mut self, request_id: &str, start_token: usize) -> PyResult<()> {
-        self.coordinator
-            .record_blocks_for_zeroing(&mut self.outputs, request_id, start_token)
+        Ok(self.coordinator.record_blocks_for_zeroing(
+            &mut self.outputs,
+            request_id,
+            start_token,
+        )?)
     }
 
     #[getter]

@@ -4,10 +4,11 @@
 //! Shared block-table primitives, compact request-ID interning, zero-copy
 //! worker export helpers, and Python hash-slice extraction.
 
-use pyo3::exceptions::PyAssertionError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyList};
 use rustc_hash::FxHashMap;
+
+use crate::error::{KVCacheError, Result};
 
 /// Compact copyable request identifier interned once at the engine boundary so
 /// independent `SingleTypeManager` instances each own their own per-request
@@ -108,10 +109,10 @@ impl BlockTable {
         }
     }
 
-    pub(crate) fn set(&mut self, idx: usize, block_id: u32) -> PyResult<u32> {
+    pub(crate) fn set(&mut self, idx: usize, block_id: u32) -> Result<u32> {
         let total = self.blocks.len();
         let Some(slot) = self.blocks.get_mut(idx) else {
-            return Err(PyAssertionError::new_err(format!(
+            return Err(KVCacheError::assertion(format!(
                 "block index {idx} out of bounds for table length {total}"
             )));
         };

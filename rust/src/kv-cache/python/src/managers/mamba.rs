@@ -7,13 +7,13 @@
 //! boundary state offloads) with zero leakage into other cache managers or the
 //! coordinator.
 
-use pyo3::exceptions::{PyAssertionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, reusable_prefix_length};
+use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
@@ -98,9 +98,9 @@ impl MambaManager {
         prefill_checkpoint_alignment: Option<usize>,
         shared_prefix_checkpoint: bool,
         max_admission_blocks: usize,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         if block_size == 0 {
-            return Err(PyValueError::new_err(format!(
+            return Err(KVCacheError::value(format!(
                 "group {group_id} block size must be positive"
             )));
         }
@@ -332,7 +332,7 @@ impl SingleTypeManager for MambaManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let table_len = req_opt.map_or(0, |r| r.table.total_len());
 
@@ -408,7 +408,7 @@ impl SingleTypeManager for MambaManager {
         computed: &BlockTable,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
         let num_skipped = Self::skipped_tokens(total) / self.block_size;
         let state = self.requests.entry(req_id).or_default();
@@ -450,7 +450,7 @@ impl SingleTypeManager for MambaManager {
         num_external_computed_tokens: usize,
         _num_tokens_main_model: usize,
         _skip_zeroing: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
         let state = self.requests.entry(req_id).or_default();
         allocate_external_blocks_in_table(
@@ -476,7 +476,7 @@ impl SingleTypeManager for MambaManager {
         num_tokens: usize,
         num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
+    ) -> Result<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         if !self.enable_prefix_caching {
             let eff_tokens = num_tokens + self.block_size * self.num_speculative_blocks;
@@ -530,7 +530,7 @@ impl SingleTypeManager for MambaManager {
                     }
                     let bid = state.table.get(block_idx).unwrap_or(0);
                     if !pool.is_block_writable(bid) {
-                        return Err(PyAssertionError::new_err(
+                        return Err(KVCacheError::assertion(
                             "Speculative Mamba blocks must be exclusively owned and unhashed before relocation",
                         ));
                     }
@@ -554,7 +554,7 @@ impl SingleTypeManager for MambaManager {
             1 + self.num_speculative_blocks
         };
         if num_table_new > max_table_new {
-            return Err(PyAssertionError::new_err(format!(
+            return Err(KVCacheError::assertion(format!(
                 "Mamba allocated {num_table_new} table blocks, exceeding max {max_table_new}"
             )));
         }
@@ -568,7 +568,7 @@ impl SingleTypeManager for MambaManager {
             table_slice = &allocated[1..];
             if blocks_allocated {
                 if state.table.get(block_idx) != Some(source_block_id) {
-                    return Err(PyAssertionError::new_err(
+                    return Err(KVCacheError::assertion(
                         "Mamba producer CoW source block mismatch",
                     ));
                 }
@@ -577,7 +577,7 @@ impl SingleTypeManager for MambaManager {
                 pool.inc_ref(source_block_id)?;
                 if let Some((marker_bid, boundary_tokens)) = state.producer_partial_tail.take() {
                     if marker_bid != source_block_id {
-                        return Err(PyAssertionError::new_err(
+                        return Err(KVCacheError::assertion(
                             "Mamba producer tail marker mismatch",
                         ));
                     }
@@ -612,7 +612,7 @@ impl SingleTypeManager for MambaManager {
         Ok((!returned.is_empty()).then_some(returned))
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
         if let Some(state) = self.requests.remove(&req_id) {
             pool.release(state.table.live_slice().iter().copied().rev())?;
         }
@@ -634,7 +634,7 @@ impl SingleTypeManager for MambaManager {
         _req_id: ReqId,
         _start_token: usize,
         _outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -721,7 +721,7 @@ impl PrefixCacheManager for MambaManager {
         &self,
         group: &BlockTable,
         num_computed_tokens: usize,
-    ) -> PyResult<BlockTable> {
+    ) -> Result<BlockTable> {
         truncate_computed_table(
             group,
             self.block_size,
@@ -866,7 +866,7 @@ impl SkipEvictionManager for MambaManager {
         req_id: ReqId,
         processed_tokens: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.enable_prefix_caching {
             let skipped = Self::skipped_tokens(processed_tokens);
             if skipped == 0 {
@@ -1055,7 +1055,7 @@ impl MambaManager {
         Ok(())
     }
 
-    pub(crate) fn new_step_starts(&mut self, pool: &mut BlockPool) -> PyResult<()> {
+    pub(crate) fn new_step_starts(&mut self, pool: &mut BlockPool) -> Result<()> {
         self.cached_this_step.clear();
         if !self.pending_prefill_checkpoints.is_empty() {
             let to_free: Vec<u32> =

@@ -5,13 +5,13 @@
 //! `ChunkedLocalAttentionManager` in
 //! `vllm/v1/core/single_type_kv_cache_manager.py`).
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
+use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
@@ -35,14 +35,14 @@ impl ChunkedLocalManager {
         block_size: usize,
         chunk_size: usize,
         max_admission_blocks: usize,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         if block_size == 0 {
-            return Err(PyValueError::new_err(format!(
+            return Err(KVCacheError::value(format!(
                 "group {group_id} block size must be positive"
             )));
         }
         if chunk_size == 0 {
-            return Err(PyValueError::new_err(
+            return Err(KVCacheError::value(
                 "chunked-local attention groups require a positive attention_chunk_size",
             ));
         }
@@ -71,7 +71,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let table_len = req_opt.map_or(0, |r| r.table.total_len());
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
@@ -98,7 +98,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         computed: &BlockTable,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
         let num_skipped = self.skipped_tokens(total) / self.block_size;
         let state = self.requests.entry(req_id).or_default();
@@ -129,7 +129,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         num_external_computed_tokens: usize,
         _num_tokens_main_model: usize,
         skip_zeroing: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let total = num_local_computed_tokens + num_external_computed_tokens;
         let skipped = self.skipped_tokens(total);
         let state = self.requests.entry(req_id).or_default();
@@ -156,7 +156,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         num_tokens: usize,
         _num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
+    ) -> Result<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         let mut allocated = Vec::new();
         if !self.partial_hits.is_empty()
@@ -189,7 +189,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         Ok((!allocated.is_empty()).then(|| BlockTable::from_tail(0, allocated)))
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
         self.partial_hits.remove(&req_id);
         if let Some(state) = self.requests.remove(&req_id) {
             pool.release(state.table.live_slice().iter().copied().rev())?;
@@ -213,7 +213,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         req_id: ReqId,
         start_token: usize,
         outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if let Some(state) = self.requests.get(&req_id) {
             record_table_blocks_for_zeroing(
                 &state.table,
@@ -357,7 +357,7 @@ impl SkipEvictionManager for ChunkedLocalManager {
         req_id: ReqId,
         processed_tokens: usize,
         _num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let skipped = self.skipped_tokens(processed_tokens);
         if skipped == 0 {
             return Ok(());

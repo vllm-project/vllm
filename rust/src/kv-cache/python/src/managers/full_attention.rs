@@ -5,13 +5,13 @@
 //! (mirroring `FullAttentionManager` / `RSWAManager` in
 //! `vllm/v1/core/single_type_kv_cache_manager.py`).
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, reusable_prefix_length};
+use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
@@ -33,9 +33,9 @@ impl FullAttentionManager {
         group_id: usize,
         block_size: usize,
         max_admission_blocks: usize,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         if block_size == 0 {
-            return Err(PyValueError::new_err(format!(
+            return Err(KVCacheError::value(format!(
                 "group {group_id} block size must be positive"
             )));
         }
@@ -59,7 +59,7 @@ impl SingleTypeManager for FullAttentionManager {
         pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let table_len = req_opt.map_or(0, |r| r.table.total_len());
         let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
@@ -85,7 +85,7 @@ impl SingleTypeManager for FullAttentionManager {
         computed: &BlockTable,
         num_local_computed_tokens: usize,
         _num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let state = self.requests.entry(req_id).or_default();
         let (cached_blocks, partial_hit) = adopt_local_blocks(
             pool,
@@ -114,7 +114,7 @@ impl SingleTypeManager for FullAttentionManager {
         num_external_computed_tokens: usize,
         _num_tokens_main_model: usize,
         skip_zeroing: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let state = self.requests.entry(req_id).or_default();
         allocate_external_blocks_in_table(
             pool,
@@ -139,7 +139,7 @@ impl SingleTypeManager for FullAttentionManager {
         num_tokens: usize,
         _num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
+    ) -> Result<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         let mut allocated = Vec::new();
         if !self.partial_hits.is_empty()
@@ -172,7 +172,7 @@ impl SingleTypeManager for FullAttentionManager {
         Ok((!allocated.is_empty()).then(|| BlockTable::from_tail(0, allocated)))
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
         self.partial_hits.remove(&req_id);
         if let Some(state) = self.requests.remove(&req_id) {
             pool.release(state.table.live_slice().iter().copied().rev())?;
@@ -196,7 +196,7 @@ impl SingleTypeManager for FullAttentionManager {
         req_id: ReqId,
         start_token: usize,
         outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if let Some(state) = self.requests.get(&req_id) {
             record_table_blocks_for_zeroing(
                 &state.table,
@@ -404,9 +404,9 @@ impl RswaManager {
         block_size: usize,
         rswa_window: usize,
         max_admission_blocks: usize,
-    ) -> PyResult<Self> {
+    ) -> Result<Self> {
         if rswa_window == 0 {
-            return Err(PyValueError::new_err(
+            return Err(KVCacheError::value(
                 "R-SWA groups require a positive rswa_window",
             ));
         }
@@ -427,7 +427,7 @@ impl SingleTypeManager for RswaManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         self.inner.get_num_blocks_to_allocate(pool, coord, p)
     }
 
@@ -439,7 +439,7 @@ impl SingleTypeManager for RswaManager {
         computed: &BlockTable,
         num_local_computed_tokens: usize,
         num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         self.inner.add_local_computed_blocks(
             pool,
             coord,
@@ -460,7 +460,7 @@ impl SingleTypeManager for RswaManager {
         num_external_computed_tokens: usize,
         num_tokens_main_model: usize,
         skip_zeroing: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         self.inner.allocate_external_computed_blocks(
             pool,
             outputs,
@@ -483,7 +483,7 @@ impl SingleTypeManager for RswaManager {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
+    ) -> Result<Option<BlockTable>> {
         self.inner.allocate_new_blocks(
             pool,
             outputs,
@@ -496,7 +496,7 @@ impl SingleTypeManager for RswaManager {
         )
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
         self.inner.free(pool, req_id)
     }
 
@@ -513,7 +513,7 @@ impl SingleTypeManager for RswaManager {
         req_id: ReqId,
         start_token: usize,
         outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         self.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
     }
 
@@ -618,7 +618,7 @@ impl SkipEvictionManager for RswaManager {
         req_id: ReqId,
         processed_tokens: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let Some(prompt_tokens) = num_prompt_tokens else {
             return Ok(());
         };

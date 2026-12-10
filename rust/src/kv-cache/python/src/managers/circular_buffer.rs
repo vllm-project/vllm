@@ -7,12 +7,11 @@
 
 use std::collections::hash_map::Entry;
 
-use pyo3::exceptions::{PyAssertionError, PyValueError};
-use pyo3::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
+use crate::error::{KVCacheError, Result};
 use crate::managers::{AllocCheckContext, CoordConfig, SingleTypeManager, StepOutputs};
 
 pub(crate) struct CircularBufferManager {
@@ -21,9 +20,9 @@ pub(crate) struct CircularBufferManager {
 }
 
 impl CircularBufferManager {
-    pub(crate) fn new(group_id: usize, block_size: usize) -> PyResult<Self> {
+    pub(crate) fn new(group_id: usize, block_size: usize) -> Result<Self> {
         if block_size == 0 {
-            return Err(PyValueError::new_err(format!(
+            return Err(KVCacheError::value(format!(
                 "group {group_id} block size must be positive"
             )));
         }
@@ -44,7 +43,7 @@ impl SingleTypeManager for CircularBufferManager {
         _pool: &BlockPool,
         _coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         Ok(usize::from(
             !p.req_id.is_some_and(|id| self.req_to_block.contains_key(&id)),
         ))
@@ -58,9 +57,9 @@ impl SingleTypeManager for CircularBufferManager {
         computed: &BlockTable,
         _num_local_computed_tokens: usize,
         _num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !computed.is_empty() {
-            return Err(PyAssertionError::new_err(
+            return Err(KVCacheError::assertion(
                 "CircularBufferManager cannot receive computed blocks",
             ));
         }
@@ -77,7 +76,7 @@ impl SingleTypeManager for CircularBufferManager {
         _num_external_computed_tokens: usize,
         _num_tokens_main_model: usize,
         _skip_zeroing: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if let Entry::Vacant(e) = self.req_to_block.entry(req_id) {
             e.insert(pool.allocate()?);
         }
@@ -94,7 +93,7 @@ impl SingleTypeManager for CircularBufferManager {
         _num_tokens: usize,
         _num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
+    ) -> Result<Option<BlockTable>> {
         if let Entry::Vacant(e) = self.req_to_block.entry(req_id) {
             let block_id = pool.allocate()?;
             e.insert(block_id);
@@ -104,7 +103,7 @@ impl SingleTypeManager for CircularBufferManager {
         }
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()> {
         if let Some(block_id) = self.req_to_block.remove(&req_id) {
             pool.release_one(block_id)?;
         }
@@ -126,7 +125,7 @@ impl SingleTypeManager for CircularBufferManager {
         _req_id: ReqId,
         _start_token: usize,
         _outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         Ok(())
     }
 }
