@@ -56,6 +56,7 @@ def _make_experts(has_bias: bool, activation=MoEActivation.SILU):
     b2 = torch.randn(E, K, device="cuda") / 4 if has_bias else None
     k13, k2, ks13, ks2, kb13, kb2 = convert_weight_to_mxfp4_moe_kernel_format(
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+        TrtLlmMxfp4LoRAExperts,
         None,
         w13.clone(),
         w2.clone(),
@@ -63,7 +64,6 @@ def _make_experts(has_bias: bool, activation=MoEActivation.SILU):
         s2.clone(),
         None if b13 is None else b13.clone(),
         None if b2 is None else b2.clone(),
-        _cache_permute_indices={},
     )
     config = make_dummy_moe_config(
         num_experts=E,
