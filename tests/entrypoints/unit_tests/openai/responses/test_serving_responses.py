@@ -249,6 +249,11 @@ def test_null_service_tier_echoes_default() -> None:
     assert _echoed_response(service_tier=None)["service_tier"] == "auto"
 
 
+@pytest.mark.parametrize("tier", ["fast", "ultrafast"])
+def test_spec_service_tier_is_echoed(tier: str) -> None:
+    assert _echoed_response(service_tier=tier)["service_tier"] == tier
+
+
 def test_service_tier_request_schema_accepts_null() -> None:
     schema = ResponsesRequest.model_json_schema()["properties"]["service_tier"]
     assert {"type": "null"} in schema["anyOf"]
