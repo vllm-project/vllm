@@ -80,11 +80,6 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             raise NotImplementedError("Kimi-K3.1 packed DSA caches with PCP")
         # The K3.1 key format, validated as KimiK3DSAIndexer selects it.
         self.indexer_uses_fp4 = kimi_k3_indexer_uses_fp4(self.vllm_config)
-        if self.indexer_uses_fp4 and current_platform.is_rocm():
-            self._needs_global_row_bounds = self.dcp_world_size > 1
-            # The FP4 prefill op always splits a chunk's query rows over the
-            # DCP ranks, so the chunk planner gets the same per-rank budget.
-            self._rowshard_dcp_prefill = self._needs_global_row_bounds
         self.slot_mapping_buffer = torch.zeros(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int64,
