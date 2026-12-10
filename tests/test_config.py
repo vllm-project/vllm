@@ -1305,11 +1305,13 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("GlmMoeDsaForCausalLM", False, True),
         ("GlmMoeDsaForCausalLM", True, True),
         ("Qwen4ExpForCausalLM", False, True),
-        ("Qwen4ExpForCausalLM", True, False),
+        ("Qwen4ExpForCausalLM", True, True),
         ("Qwen4ExpForConditionalGeneration", False, True),
-        ("Qwen4ExpForConditionalGeneration", True, False),
+        ("Qwen4ExpForConditionalGeneration", True, True),
+        ("Qwen4MoeForConditionalGeneration", False, True),
+        ("Qwen4MoeForConditionalGeneration", True, True),
         ("Qwen4ExpMTP", False, True),
-        ("Qwen4ExpMTP", True, False),
+        ("Qwen4ExpMTP", True, True),
         ("Qwen3_5ForConditionalGeneration", True, True),
     ],
 )
@@ -2360,6 +2362,14 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
         kernel_config=KernelConfig(moe_backend="flashinfer_moe_ep_cutedsl")
     )
     assert config.parallel_config.all2all_backend == "passthrough"
+
+
+def test_all2all_timeout_rejected_by_unsupported_backend():
+    """A backend without a configurable GPU timeout must reject the flag."""
+    with pytest.raises(
+        ValueError, match=r"--all2all-timeout-seconds.*'allgather_reducescatter'"
+    ):
+        VllmConfig(parallel_config=ParallelConfig(all2all_timeout_seconds=5))
 
 
 def test_dp_group_uses_configured_timeout_without_current_config(monkeypatch):

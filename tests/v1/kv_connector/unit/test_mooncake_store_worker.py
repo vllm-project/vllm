@@ -5941,7 +5941,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     indexer_spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
     )
-    source_group = make_kv_cache_group(
+    host_group = make_kv_cache_group(
         ["source"],
         source_spec,
         host_resident=True,
@@ -5969,7 +5969,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
                 block_stride=page_size,
             ),
         ],
-        kv_cache_groups=[source_group, indexer_group],
+        kv_cache_groups=[host_group, indexer_group],
         hisparse_host_num_blocks=host_num_blocks,
     )
     worker = _make_bare_worker(num_gpu_blocks=gpu_num_blocks)
