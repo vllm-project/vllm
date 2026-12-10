@@ -157,7 +157,7 @@ class RetentionLeases:
         hints = req_context.kv_hints
         if hints is None:
             return _NO_INVALIDATIONS
-        actions = parse_cpu_actions(hints)
+        actions = parse_cpu_actions(hints, req_context.session_id)
         if actions.invalidations:
             # An expired lease holds no keys, even before on_schedule_end
             # sweeps it.
