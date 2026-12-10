@@ -240,6 +240,9 @@ class MultiModalBudget:
         num_embeds: int,
         num_items: int,
     ) -> list[tuple[str, MultiModalKwargsItem]]:
+        if num_items >= self.max_num_reqs * self.mm_limits[modality]:
+            return []
+
         scheduler_config = self.scheduler_config
         max_item_embeds = max(num_embeds, self.mm_max_toks_per_item[modality])
         max_embeds = self.max_num_reqs * min(

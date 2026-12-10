@@ -319,9 +319,9 @@ def test_profile_covers_videos_scheduled_together(
             {"do_resize": False},
             {"count": 1, "width": 448, "height": 336},
             2,
-            [968, 968, 100],
+            [968, 968],
         ),
-        (None, 1, 1, [1080, 63]),
+        (None, 1, 1, [1080]),
     ],
 )
 def test_unresized_video_budget_fills_short_context(
