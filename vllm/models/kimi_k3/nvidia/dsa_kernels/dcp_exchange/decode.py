@@ -70,8 +70,9 @@ MERGE_DCP = frozenset({16})
 # a bound on its static shared memory (bytes).
 SMEM_KEYS = 48 * 1024
 STATIC_SMEM = 20 * 1024
-# 256-thread top-k CTAs per SM (Rubin: 1024 threads per SM): the exchange serves at
-# most one wave of single-CTA rows (the persistent grid would walk more in turns).
+# 256-thread top-k CTAs per SM (Rubin: 1024 threads per SM): without TKDYN tickets the
+# exchange serves at most one wave of single-CTA rows; with them (the csrc default) it
+# serves every row of ``cap`` (DcpxDecode.topk_cap).
 TOPK_CTAS_PER_SM = 4
 # Keep a step's top-k rows within one wave of co-resident clusters (smaller clusters
 # above the co-resident count; ``DcpxDecode.launch_params``).
@@ -292,6 +293,17 @@ class DcpxDecode:
         )
         threads = int(getattr(props, "max_threads_per_multi_processor", 1024) or 1024)
         self.topk_cap = min(self.cap, self.sms * min(TOPK_CTAS_PER_SM, threads // 256))
+        # High-B decode (B97-B120 at q8, mns 120 / MNBT 960): with TKDYN on
+        # (csrc default g_tk_dyn = true), topk_v2 serves rows beyond its resident CTAs by
+        # ticket, so one co-resident wave is not a limit: serve every row of `cap`
+        # instead of dropping steps above 4 x SMs rows (R > 848 on 212 SMs: B107+ at q8)
+        # to the stock local top-k + NCCL all-gather (+127 us/layer for the all-gather
+        # alone). Same row body and tie rule (the ticket walk is bitwise at R425-848;
+        # T 1024 / 1536 rows are covered by the dev branch's test_k31_dcp_exchange).
+        # RowPipe publishes up to kRpCap 1024 rows; above it the walk runs without
+        # publication (topk_v2_rp_ptr).
+        if self.ex.ext.get_topk_dyn():
+            self.topk_cap = self.cap
         self.counts = torch.zeros(self.cap, dtype=torch.int32, device=device)
         self.global_rows = torch.zeros(self.cap, dtype=torch.int32, device=device)
         self.offsets = torch.arange(64, dtype=torch.int32, device=device)
