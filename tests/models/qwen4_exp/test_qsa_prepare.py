@@ -284,6 +284,8 @@ def test_qsa_fused_prepare_matches_unfused(
     history_lens,
     nvfp4_cache,
 ) -> None:
+    if indexer_dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        pytest.skip("The indexer's fp8 kernels need SM89+")
     from flashinfer.norm import gemma_rmsnorm
 
     from vllm.model_executor.layers.rotary_embedding import get_rope
