@@ -4,6 +4,7 @@ import copy
 from contextlib import nullcontext
 from functools import lru_cache
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -43,7 +44,11 @@ from . import silly_attention  # noqa: F401
 
 DEVICE_TYPE = current_platform.device_type
 
-if current_platform.is_rocm():
+if TYPE_CHECKING:
+    # The runtime choice below is a union of platform classes, which type
+    # checkers cannot use as a base class.
+    from vllm.platforms.interface import Platform as NativePlatform
+elif current_platform.is_rocm():
     from vllm.platforms.rocm import RocmPlatform as NativePlatform
 elif current_platform.is_xpu():
     from vllm.platforms.xpu import XPUPlatform as NativePlatform

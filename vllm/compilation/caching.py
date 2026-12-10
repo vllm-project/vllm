@@ -8,7 +8,7 @@ import os
 import pickle
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import patch
 
 import torch
@@ -25,10 +25,13 @@ from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-try:
+if TYPE_CHECKING:
     from torch._dynamo.aot_compile import SerializableCallable
-except ImportError:
-    SerializableCallable = object
+else:
+    try:
+        from torch._dynamo.aot_compile import SerializableCallable
+    except ImportError:
+        SerializableCallable = object
 
 assert isinstance(SerializableCallable, type)
 

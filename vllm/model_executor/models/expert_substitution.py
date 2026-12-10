@@ -48,7 +48,7 @@ def as_expert_substitution_model(model_cls: type[_T], model_config: Any) -> type
     if get_expert_substitution_spec(model_config) is None:
         return model_cls
 
-    class ExpertSubstitutionModel(model_cls):  # type: ignore[valid-type, misc]
+    class ExpertSubstitutionModel(model_cls):  # type: ignore[valid-type, misc]  # ty: ignore[unsupported-base]
         @wraps(model_cls.__init__)  # type: ignore[misc]
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)

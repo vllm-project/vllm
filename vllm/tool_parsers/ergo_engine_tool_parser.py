@@ -7,11 +7,16 @@ from xgrammar.structural_tag import TokenFormat, TokenTriggeredTagsFormat
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.engine.registered_adapters import ErgoParserToolAdapter
-from vllm.tokenizers.ergo import FUNCTION_END, FUNCTION_START, INTERACTION_END
+from vllm.tokenizers.ergo import (
+    FUNCTION_END,
+    FUNCTION_START,
+    INTERACTION_END,
+    ErgoTokenizer,
+)
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 
 
-class ErgoEngineToolParser(ErgoParserToolAdapter):  # type: ignore[valid-type, misc]
+class ErgoEngineToolParser(ErgoParserToolAdapter):
     structural_tag_model = "ergo"
     # Calls are framed by CONTROL ids, so `auto` holds them to a declared tool
     # even without a strict tool; arguments stay free unless the tool is strict.
@@ -34,6 +39,7 @@ class ErgoEngineToolParser(ErgoParserToolAdapter):  # type: ignore[valid-type, m
         # matched by id. Between calls the turn may only open a call or end: no
         # other special id.
         tokenizer = self.model_tokenizer
+        assert isinstance(tokenizer, ErgoTokenizer)
         control_ids = tokenizer.control_ids
         start, end = control_ids[FUNCTION_START], control_ids[FUNCTION_END]
         calls = tag.format

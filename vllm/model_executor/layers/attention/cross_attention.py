@@ -128,7 +128,7 @@ def create_cross_attention_backend(
             return attn_metadata
 
     # Use the slot mapping computed by CrossAttentionBuilder.
-    class CrossAttentionImpl(underlying_impl):  # type: ignore[valid-type,misc]
+    class CrossAttentionImpl(underlying_impl):  # type: ignore[valid-type,misc]  # ty: ignore[unsupported-base]
         def forward(
             self,
             layer: torch.nn.Module,

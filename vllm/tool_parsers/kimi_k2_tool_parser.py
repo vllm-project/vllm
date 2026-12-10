@@ -8,7 +8,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.engine.registered_adapters import KimiK2ParserToolAdapter
 
 
-class KimiK2ToolParser(KimiK2ParserToolAdapter):  # type: ignore[valid-type, misc]
+class KimiK2ToolParser(KimiK2ParserToolAdapter):
     structural_tag_model = "kimi"
 
     def adjust_request(
