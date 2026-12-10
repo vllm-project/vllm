@@ -93,8 +93,9 @@ class QSAIndexer(nn.Module):
         super().__init__()
         if vllm_config.cache_config is None:
             raise ValueError("QSA requires a paged KV cache")
-        if vllm_config.model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        model_dtype = vllm_config.model_config.dtype
+        if model_dtype not in (torch.bfloat16, torch.float16):
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
 
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
@@ -138,7 +139,8 @@ class QSAIndexer(nn.Module):
         if self.indexer_kv_dtype == "fp8":
             indexer_dtype = current_platform.fp8_dtype()
         elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
+            # The unquantized indexer cache holds keys in the model dtype.
+            indexer_dtype = model_dtype
         else:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
@@ -147,7 +149,7 @@ class QSAIndexer(nn.Module):
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
-            dtype=torch.bfloat16,
+            dtype=model_dtype,
             cache_rope_positions=vllm_config.model_config.uses_mrope,
             prefix=f"{cache_prefix}raw_key_cache",
             cache_config=cache_config,
@@ -371,6 +373,7 @@ class QSAIndexer(nn.Module):
                 metadata.num_prefills == 0 and metadata.decode_query_len == 1
             ),
             max_seq_len=metadata.max_seq_len,
+            has_prefill=metadata.num_prefills > 0,
         )
 
     def forward(

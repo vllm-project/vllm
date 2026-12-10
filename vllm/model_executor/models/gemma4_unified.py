@@ -50,6 +50,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.processing.processor import PromptUpdateDetails
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.mem_utils import device_memory_info
 
 from .utils import (
     AutoWeightsLoader,
@@ -88,7 +89,6 @@ class Gemma4UnifiedVisionEmbedder(nn.Module):
         patch_dim = config.model_patch_size**2 * 3
         mm_embed_dim = config.mm_embed_dim
 
-        self.patch_dim = patch_dim
         self.mm_embed_dim = mm_embed_dim
 
         self.patch_ln1 = nn.LayerNorm(patch_dim)
@@ -336,16 +336,6 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
             self.language_model.make_empty_intermediate_tensors
         )
 
-        # --- Precompute full-attention layer indices for bidi clearing ---
-        self._full_attn_layer_idxs: frozenset[int] = frozenset()
-        text_config = config.text_config
-        if getattr(text_config, "use_bidirectional_attention", None) == "vision":
-            layer_types = getattr(text_config, "layer_types", None)
-            if layer_types:
-                self._full_attn_layer_idxs = frozenset(
-                    i for i, lt in enumerate(layer_types) if lt != "sliding_attention"
-                )
-
         # --- MixtureOfExperts delegation to language_model ---
         self.moe_layers = self.language_model.moe_layers
         self.num_moe_layers = self.language_model.num_moe_layers
@@ -406,9 +396,7 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
 
         patches_per_item = pixel_values.shape[1] if pixel_values.ndim == 3 else 1
         free_bytes, total_bytes = (
-            torch.accelerator.get_memory_info()
-            if pixel_values.is_cuda
-            else (1 << 60, 1 << 60)
+            device_memory_info() if pixel_values.is_cuda else (1 << 60, 1 << 60)
         )
         max_batch = self._vision_chunk(
             patches_per_item,
