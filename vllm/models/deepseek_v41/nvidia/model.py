@@ -1627,10 +1627,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Pre-compute expert mapping ONCE.
         expert_mapping = self.get_expert_mapping()
 
-        # Optional load-time initial EP expert dispersion.
         disperse_n2o: dict[int, torch.Tensor] | None = None
         disperse_o2n: dict[int, torch.Tensor] | None = None
-        if self.parallel_config.enable_expert_parallel:
+        if self.parallel_config.eplb_config.pclb.predict_load:
             from vllm.distributed.eplb.init_disperse import (
                 build_init_disperse_permutations,
             )
@@ -1642,8 +1641,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 if hasattr(self.layers[lid].ffn, "gate")
             ]
             if ep_size > 1 and local_moe_lids:
-                # Use all MoE layer IDs when full model is on this stage so
-                # cross-layer routing covariance spans the entire model.
                 all_lids = (
                     list(range(self.config.num_hidden_layers))
                     if len(local_moe_lids) == (self.end_layer - self.start_layer)
