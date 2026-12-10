@@ -2257,10 +2257,12 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
         kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
     )
     attention = dict(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    kv_config = KVCacheConfig(
-        num_blocks=20,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["full"], AttentionSpec(**attention))],
+    kv_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=20,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["full"], AttentionSpec(**attention))],
+        )
     )
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
     scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
@@ -3065,20 +3067,22 @@ def _make_dense_drain_scheduler(
     vllm_config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True, publisher="null"
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=0,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=4,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=0,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["layer"],
+                    AttentionSpec(
+                        block_size=4,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                )
+            ],
+        )
     )
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
