@@ -357,7 +357,10 @@ include several details for that item.
 Generation requests also enforce `VLLM_MAX_STOP_STRINGS` (4),
 `VLLM_MAX_STOP_TOKEN_IDS` (128), and `VLLM_MAX_NUM_BAD_WORDS` (128).
 `VLLM_MAX_BAD_WORDS_TOTAL_TOKENS` (1024) bounds the combined length of the
-tokenized bad-word sequences.
+tokenized bad-word sequences. The sampler holds at most 1024 `logit_bias`
+entries, 1024 `allowed_token_ids` and, when `min_tokens` is set, 128 stop token
+IDs including the model's EOS token IDs; the engine rejects larger requests
+with HTTP 400.
 
 ### Recommendations
 
