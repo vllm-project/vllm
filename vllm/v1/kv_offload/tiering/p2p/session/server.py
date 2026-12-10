@@ -71,6 +71,7 @@ class _MatchResult(NamedTuple):
 
     local_idxs: list[int]
     remote_idxs: list[int]
+    keys: list[OffloadKey]
     # Matched blocks per contributing store job.
     blocks_per_job: dict[int, int]
 
@@ -133,6 +134,7 @@ class _OutboundRequestState:
         return _MatchResult(
             local_idxs=local_idxs,
             remote_idxs=remote_idxs,
+            keys=matched_keys,
             blocks_per_job={job_id: len(local_idxs)} if local_idxs else {},
         )
 
@@ -147,6 +149,7 @@ class _OutboundRequestState:
 
         local_idxs: list[int] = []
         remote_idxs: list[int] = []
+        matched_keys: list[OffloadKey] = []
         blocks_per_job: dict[int, int] = {}
         for key, remote_idx in zip(keys, block_indexes):
             stored_entry = self.available.pop(key, None)
@@ -154,12 +157,14 @@ class _OutboundRequestState:
                 stored_job_id, local_idx = stored_entry
                 local_idxs.append(local_idx)
                 remote_idxs.append(remote_idx)
+                matched_keys.append(key)
                 blocks_per_job[stored_job_id] = blocks_per_job.get(stored_job_id, 0) + 1
             else:
                 self.demanded[key] = remote_idx
         return _MatchResult(
             local_idxs=local_idxs,
             remote_idxs=remote_idxs,
+            keys=matched_keys,
             blocks_per_job=blocks_per_job,
         )
 
