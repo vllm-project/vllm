@@ -634,6 +634,9 @@ pub enum ChatMessage {
     #[serde(rename = "assistant")]
     Assistant {
         content: Option<MessageContent>,
+        /// The refusal of a refused turn, which the OpenAI SDK replays with
+        /// `content` null. The prompt reads it only when `content` is empty.
+        refusal: Option<String>,
         name: Option<String>,
         tool_calls: Option<Vec<ToolCall>>,
         /// Reasoning content for reasoning-capable models. Its aliases are
@@ -765,6 +768,16 @@ impl ChatMessage {
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
+}
+
+impl MessageContent {
+    /// Whether the content is an empty string or an empty part list.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Parts(parts) => parts.is_empty(),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for MessageContent {
@@ -996,17 +1009,17 @@ mod usage_tests {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LogProbs {
     pub tokens: Vec<String>,
-    pub token_logprobs: Vec<Option<f32>>,
+    pub token_logprobs: Vec<Option<f64>>,
     /// Each position's candidates in the engine's order (the sampled token
     /// first), serialized in that order like Python's dict.
-    pub top_logprobs: Vec<Option<IndexMap<String, f32>>>,
+    pub top_logprobs: Vec<Option<IndexMap<String, f64>>>,
     pub text_offset: Vec<u32>,
 }
 
 /// vLLM prompt-logprob metadata keyed by vocabulary token ID.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PromptLogprob {
-    pub logprob: f32,
+    pub logprob: f64,
     pub rank: u32,
     pub decoded_token: String,
 }
@@ -1025,7 +1038,7 @@ pub struct ChatLogProbs {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatLogProbsContent {
     pub token: String,
-    pub logprob: f32,
+    pub logprob: f64,
     pub bytes: Option<Vec<u8>>,
     pub top_logprobs: Vec<TopLogProb>,
 }
@@ -1034,7 +1047,7 @@ pub struct ChatLogProbsContent {
 #[derive(Debug, Clone, Serialize)]
 pub struct TopLogProb {
     pub token: String,
-    pub logprob: f32,
+    pub logprob: f64,
     pub bytes: Option<Vec<u8>>,
 }
 
