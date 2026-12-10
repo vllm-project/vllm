@@ -169,6 +169,17 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         llama_4_scaling: torch.Tensor | None = None,
         skip_o_proj: bool = False,
     ) -> torch.Tensor:
+        return self.forward_impl(positions, hidden_states, llama_4_scaling, skip_o_proj)
+
+    def forward_impl(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
+        *,
+        projected_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         q_c = None
         kv_lora = None
 
@@ -183,7 +194,11 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                 "q_b_proj is required when q_lora_rank is not None"
             )
 
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            qkv_lora = (
+                self.fused_qkv_a_proj(hidden_states)[0]
+                if projected_inputs is None
+                else projected_inputs[0]
+            )
             q_c, kv_lora = qkv_lora.split(
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                 dim=-1,
@@ -233,7 +248,16 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             )
 
         if self.indexer and self.is_sparse and not self.skip_topk:
-            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+            if projected_inputs is None:
+                self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+            else:
+                self.indexer(
+                    hidden_states,
+                    q_c,
+                    positions,
+                    self.indexer_rope_emb,
+                    index_kw=projected_inputs[1],
+                )
         if self.is_sparse:
             self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 
@@ -253,7 +277,12 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         )
 
         if self.g_proj is not None:
-            attn_out = attn_out * self.g_proj(hidden_states)[0].sigmoid()
+            gate = (
+                self.g_proj(hidden_states)[0]
+                if projected_inputs is None
+                else projected_inputs[2]
+            )
+            attn_out = attn_out * gate.sigmoid()
 
         if skip_o_proj:
             return attn_out
