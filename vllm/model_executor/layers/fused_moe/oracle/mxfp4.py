@@ -809,7 +809,6 @@ def _filter_by_activation(
             b
             for b in backends
             if _backend_activation_key(b) == requested_activation_key
-            or b == Mxfp4MoeBackend.EMULATION
         ]
         if envs.VLLM_STRICT_QUANT_SCHEME:
             bf16 = [
@@ -817,7 +816,7 @@ def _filter_by_activation(
                 for b in bf16
                 if _applies_requested_activation(b, requested_activation_key)
             ]
-        return matching + [b for b in bf16 if b not in matching]
+        return matching + bf16
     if bf16:
         return bf16
     if (
@@ -854,8 +853,6 @@ def _get_requested_backends(
 def select_mxfp4_moe_backend(
     config: FusedMoEConfig,
     activation_key: QuantKey | None = None,
-    *,
-    prefer_native_bf16: bool = False,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts]]:
     """Select the primary MXFP4 MoE backend.
 
@@ -865,8 +862,6 @@ def select_mxfp4_moe_backend(
             the checkpoint. Backends that match it are preferred, with BF16
             activation backends as a fallback.
             Use kFp8StaticTensorSym for W4A8 scheme.
-        prefer_native_bf16: Try native BF16 kernels before emulation for
-            checkpoint-default MXFP4 activations in non-strict auto selection.
 
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
@@ -927,15 +922,6 @@ def select_mxfp4_moe_backend(
     AVAILABLE_BACKENDS = _filter_by_activation(
         _get_priority_backends_for_gpt_oss(), requested_activation_key
     )
-    if (
-        prefer_native_bf16
-        and requested_activation_key == kMxfp4Dynamic
-        and not envs.VLLM_STRICT_QUANT_SCHEME
-        and not _user_moe_activation_override_is_set()
-    ):
-        AVAILABLE_BACKENDS.sort(
-            key=lambda backend: backend == Mxfp4MoeBackend.EMULATION
-        )
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
@@ -1139,6 +1125,28 @@ def _interleave_gate_up_rows(t: torch.Tensor) -> torch.Tensor:
     assert t.size(1) % 2 == 0, f"expected an even gate/up row count, got {t.size(1)}"
     gate, up = t.chunk(2, dim=1)
     return torch.stack((gate, up), dim=2).flatten(1, 2)
+
+
+def _reduce_emulation_input_scales(
+    layer: torch.nn.Module,
+    w13_input_scale: torch.Tensor | None = None,
+    w2_input_scale: torch.Tensor | None = None,
+) -> None:
+    scales = [
+        (name, scale if scale is not None else getattr(layer, name, None))
+        for name, scale in (
+            ("w13_input_scale", w13_input_scale),
+            ("w2_input_scale", w2_input_scale),
+        )
+    ]
+    if any(s is not None and s.ndim == 1 and not all_close_1d(s) for _, s in scales):
+        logger.warning_once(
+            "Found input_scales that are not equal for OCP MX MoE "
+            "emulation. Using the maximum across experts for each layer."
+        )
+    for name, scale in scales:
+        if scale is not None:
+            replace_parameter(layer, name, scale.max().to(torch.float32))
 
 
 def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
@@ -1737,29 +1745,7 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.EMULATION:
-        w13_has_per_expert_scale = (
-            w13_input_scale is not None
-            and w13_input_scale.ndim == 1
-            and not all_close_1d(w13_input_scale)
-        )
-        w2_has_per_expert_scale = (
-            w2_input_scale is not None
-            and w2_input_scale.ndim == 1
-            and not all_close_1d(w2_input_scale)
-        )
-        if w13_has_per_expert_scale or w2_has_per_expert_scale:
-            logger.warning_once(
-                "Found input_scales that are not equal for OCP MX MoE "
-                "emulation. Using the maximum across experts for each layer."
-            )
-        if w13_input_scale is not None:
-            replace_parameter(
-                layer, "w13_input_scale", w13_input_scale.max().to(torch.float32)
-            )
-        if w2_input_scale is not None:
-            replace_parameter(
-                layer, "w2_input_scale", w2_input_scale.max().to(torch.float32)
-            )
+        _reduce_emulation_input_scales(layer, w13_input_scale, w2_input_scale)
         return (
             w13_weight,
             w2_weight,
@@ -2247,6 +2233,8 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     ):
         # No additional transformation is needed: XPU consumes the checkpoint
         # layout directly, while emulation dequantizes that layout at runtime.
+        if mxfp4_backend == Mxfp4MoeBackend.EMULATION:
+            _reduce_emulation_input_scales(layer)
         return (
             w13_weight,
             w2_weight,

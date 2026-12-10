@@ -1012,9 +1012,7 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
-        return select_mxfp4_moe_backend(
-            self.moe, activation_key=self.activation_key, prefer_native_bf16=True
-        )
+        return select_mxfp4_moe_backend(self.moe, activation_key=self.activation_key)
 
     @property
     def supports_eplb(self) -> bool:
