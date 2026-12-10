@@ -11,6 +11,7 @@ if torch.version.cuda is None:
     pytest.skip("requires a CUDA build of PyTorch", allow_module_level=True)
 
 from tests.kernels.quantization.nvfp4_utils import dequant_nvfp4_kv_cache
+from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.torch_utils import (
     fp8_k_nvfp4_v_cache_split_views,
@@ -34,8 +35,13 @@ def _to_fp8(x: torch.Tensor) -> tuple[torch.Tensor, float]:
     return (x / scale).to(torch.float8_e4m3fn), scale
 
 
-def test_fp8_k_nvfp4_v_query_dtype_is_e4m3() -> None:
+def test_fp8_k_nvfp4_v_query_dtype_is_e4m3(monkeypatch) -> None:
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda n: n == 100)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda n: n == 100
+    )
     builder = FlashInferMetadataBuilder.__new__(FlashInferMetadataBuilder)
+    builder.use_dcp = False
     builder.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(disable_flashinfer_q_quantization=False)
     )
