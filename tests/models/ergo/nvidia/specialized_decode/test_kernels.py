@@ -208,3 +208,136 @@ def test_swa_attention(m, page, seq_len):
     ref = _fp32_decode_attn_ref(q, k, v, seq_len, scale, window)
     rel = (out.float() - ref).norm() / ref.norm()
     assert rel.item() < 5e-3, f"rel_err={rel.item():.5f}"
+
+
+def _global_case(m, seq_len, seed):
+    """q, a page-shuffled FP8 cache (128-slot pages) whose unwritten slots hold
+    FP8 NaN (0x7F), its block table, and the cache's K|V rows in sequence order."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    page, spare = 128, 3
+    pages = (seq_len + page - 1) // page
+    kv_seq = torch.randn(seq_len, 256, device=dev, generator=gen).to(
+        torch.float8_e4m3fn
+    )
+    kv = torch.full(
+        (pages + spare, 1, page, 256), 0x7F, dtype=torch.uint8, device=dev
+    ).view(torch.float8_e4m3fn)
+    perm = torch.randperm(pages + spare, dtype=torch.int32, device=dev, generator=gen)
+    bt = perm[None, :pages].contiguous()
+    q = torch.randn(m, 1024, device=dev, generator=gen).bfloat16()
+    return q, kv, bt, kv_seq
+
+
+def _write_kv(kv, bt, kv_seq):
+    page = kv.shape[2]
+    pos = torch.arange(kv_seq.shape[0], device=kv.device)
+    kv[bt[0, pos // page].long(), 0, pos % page] = kv_seq
+
+
+def _run_global(q, kv, bt, kv_seq, seq_len, ncl=15, v_scale=0.25):
+    """Launch the kernel twice; check against FP32 and that the rerun (after
+    the workspace counters reset themselves) is bitwise equal. Returns the FP32
+    reference."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    scale, k_scale = 128.0**-0.5, 0.5
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32, device=q.device)
+    outs = [torch.full_like(q, float("nan")) for _ in range(2)]
+    for out in outs:
+        ga.ergo_global_attn(q, kv, bt, seq_lens, out, scale, k_scale, v_scale, ncl)
+    ref = _global_ref(q, kv_seq, seq_len, scale, k_scale, v_scale)
+    _check_global(outs[0], ref, seq_len)
+    assert torch.equal(outs[0], outs[1])
+    return ref
+
+
+def _global_ref(q, kv_seq, seq_len, scale, k_scale, v_scale):
+    """FP32 causal attention; rows with no key yet (seq_len < m) are zero."""
+    k, v = kv_seq[:seq_len].float().split(128, dim=-1)
+    out = _fp32_decode_attn_ref(q, k * k_scale, v * v_scale, seq_len, scale, seq_len)
+    return out.nan_to_num()
+
+
+def _check_global(out, ref, seq_len):
+    assert not out.isnan().any()
+    rel = (out.float() - ref).norm() / ref.norm()
+    assert rel.item() < 4e-3, f"rel_err={rel.item():.5f}"
+    assert not out[: max(0, out.shape[0] - seq_len)].any()
+
+
+# Every M (1, 2 or 3 softmax warps); seq_len below / at M, one partial
+# cluster, all clusters with leftover tiles.
+@pytest.mark.parametrize("m", [1, 5, 9, 10])
+@pytest.mark.parametrize("seq_len", [1, 9, 129, 32768])
+def test_global_attention(m, seq_len):
+    """Global kernel vs FP32; NaN in unwritten cache slots must not reach the
+    output."""
+    q, kv, bt, kv_seq = _global_case(m, seq_len, m * 1000 + seq_len)
+    _write_kv(kv, bt, kv_seq)
+    _run_global(q, kv, bt, kv_seq, seq_len)
+
+
+def test_global_attention_fp16_range():
+    q, kv, bt, kv_seq = _global_case(9, 2048, 0)
+    kv_seq[:, 128:] = (kv_seq[:, 128:].float().abs() + 2).to(kv_seq.dtype)
+    _write_kv(kv, bt, kv_seq)
+    # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16.
+    ref = _run_global(q, kv, bt, kv_seq, 2048, v_scale=5e4)
+    assert ref.abs().amin() > torch.finfo(torch.float16).max
+
+
+def test_global_attention_uncached_block_table():
+    # 129 tiles per CTA on one cluster: past the SMEM block-table cache.
+    q, kv, bt, kv_seq = _global_case(9, 131073, 0)
+    _write_kv(kv, bt, kv_seq)
+    _run_global(q, kv, bt, kv_seq, 131073, ncl=1)
+
+
+def test_global_attention_rescale():
+    """A dominant key in a CTA's second tile: the running max moves by more
+    than the rescale threshold after O has accumulated the first tile."""
+    # 16 tiles on one cluster: 2 per CTA; key 200 is in CTA 0's second tile.
+    q, kv, bt, kv_seq = _global_case(9, 2048, 1)
+    # Score of key 200 ~ 0.5 * 4 * sum|q| / sqrt(128) ~ 18, others ~ N(0, 0.7).
+    kv_seq[200, :128] = 4.0
+    _write_kv(kv, bt, kv_seq)
+    _run_global(q.abs(), kv, bt, kv_seq, 2048, ncl=1)
+
+
+def test_global_attention_graph():
+    """One captured launch replayed over full, single-tile and partial cluster
+    counts (the workspace counters must reset); slots past seq_len hold stale
+    K/V, not NaN."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
+    q, kv, bt, kv_seq = _global_case(9, 32768, 0)
+    _write_kv(kv, bt, kv_seq)
+    seq_lens = torch.tensor([32768], dtype=torch.int32, device=q.device)
+    out = torch.empty_like(q)
+    args = (q, kv, bt, seq_lens, out, scale, k_scale, v_scale)
+    ga.ergo_global_attn(*args)  # compiles outside the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ga.ergo_global_attn(*args)
+    for seq_len in [32768, 129, 8192, 32768]:
+        seq_lens.fill_(seq_len)
+        out.fill_(float("nan"))
+        graph.replay()
+        ref = _global_ref(q, kv_seq, seq_len, scale, k_scale, v_scale)
+        _check_global(out, ref, seq_len)
+
+
+def test_global_attention_unsupported():
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    backing = torch.empty(
+        8, 1, 128, 256, dtype=torch.float8_e4m3fn, device=torch.device("cuda")
+    )
+    assert ga.unsupported(backing, 9, 8) is None
+    assert ga.unsupported(backing[::2], 9, 8) is not None  # pages not packed
+    assert ga.unsupported(backing.view(16, 1, 64, 256), 9, 8) is not None
+    assert ga.unsupported(backing, 11, 8) is not None
+    assert ga.unsupported(backing, 9, 4) is not None
+    assert ga.unsupported(backing.view(torch.bfloat16)[..., :128], 9, 8) is not None
