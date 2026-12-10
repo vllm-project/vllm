@@ -16,7 +16,6 @@ from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_t
 from vllm.lora.utils import get_captured_lora_counts
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, triton
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 
 if HAS_TRITON:
@@ -31,6 +30,20 @@ if HAS_TRITON:
 from vllm import _custom_ops as ops
 
 from .punica_base import PunicaWrapperBase
+
+
+def _active_slots(
+    adapter_ids: tuple[int, ...], lora_index_to_id: list[int | None]
+) -> list[int]:
+    requested = set(adapter_ids)
+    slots = [
+        slot
+        for slot, adapter_id in enumerate(lora_index_to_id)
+        if adapter_id in requested
+    ]
+    if any(adapter_id <= 0 for adapter_id in requested):
+        slots.insert(0, -1)
+    return slots
 
 
 @final
@@ -90,15 +103,14 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         self.is_prefill = mapping.is_prefill
         self._update_base_metadata(mapping, lora_index_to_id, max_loras)
 
-        with gpu_sync_allowed():
-            self.full_token_mapping_meta.prepare_tensors(
-                self.token_lora_indices,
-                no_lora=max(mapping.index_mapping, default=0) <= 0,
-            )
-            self.prompt_mapping_meta.prepare_tensors(
-                self.sampler_indices,
-                no_lora=max(mapping.prompt_mapping, default=0) <= 0,
-            )
+        self.full_token_mapping_meta.prepare_tensors(
+            self.token_lora_indices,
+            active_slots=_active_slots(mapping.index_mapping, lora_index_to_id),
+        )
+        self.prompt_mapping_meta.prepare_tensors(
+            self.sampler_indices,
+            active_slots=_active_slots(mapping.prompt_mapping, lora_index_to_id),
+        )
 
     @property
     def token_mapping_meta(self) -> "LoRAKernelMeta":
