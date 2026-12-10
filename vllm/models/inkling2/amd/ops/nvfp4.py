@@ -155,7 +155,7 @@ def _quantize_row(X, Values, Scales, Amax, row, K: tl.constexpr, BLOCK: tl.const
         _store_block(Values, Scales, row, start, packed, scales, K, BLOCK, 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _nvfp4_quantize_kernel(
     X, Values, Scales, Amax, M, K: tl.constexpr, BLOCK: tl.constexpr
 ):

@@ -49,10 +49,12 @@ _activation: ModuleType
 route_module: ModuleType
 bmm_module: ModuleType
 nvfp4_bmm: ModuleType | None
+nvfp4_ops: ModuleType | None
 if _is_rocm:
     import vllm.models.inkling2.amd.moe as moe_module
     import vllm.models.inkling2.amd.ops.activation as _activation
     import vllm.models.inkling2.amd.ops.moe as route_module
+    import vllm.models.inkling2.amd.ops.nvfp4 as nvfp4_ops
     import vllm.models.inkling2.amd.ops.nvfp4_bmm as nvfp4_bmm
     import vllm.models.inkling2.amd.ops.triton_bmm as bmm_module
     from vllm.models.inkling2.amd.ops.linear import linear_k_groups
@@ -68,6 +70,7 @@ else:
     from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize
 
     nvfp4_bmm = None
+    nvfp4_ops = None
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
@@ -735,10 +738,25 @@ def _build_moe(
 ) -> "Inkling2MoE":
     """The MoE layer; on ROCm with bf16 activations (`a16`) or the quantized
     activations of the checkpoint."""
-    with torch.device("cuda"):
-        moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
     if _is_rocm:
-        moe.experts.a16 = a16
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+        from vllm.model_executor.layers.quantization.online.base import (
+            OnlineQuantizationConfig,
+        )
+
+        act = None if a16 else ("nvfp4_per_token" if fmt == "nvfp4" else "mxfp8")
+        vllm_config = VllmConfig(
+            quant_config=OnlineQuantizationConfig(
+                QuantizationConfigArgs(moe=QuantSpec(activation=act))
+            )
+        )
+        with set_current_vllm_config(vllm_config), torch.device("cuda"):
+            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+        assert moe.experts.a16 == a16
+    else:
+        with torch.device("cuda"):
+            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
     # ROCm runs the experts in the checkpoint's layout.
@@ -909,12 +927,13 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
     for the first: no per-batch value is a constexpr (each new size would
     compile kernels, seconds per prefill)."""
     moe = _build_moe(fmt, _random_moe_weights(fmt), a16)
-    assert nvfp4_bmm is not None
+    assert nvfp4_bmm is not None and nvfp4_ops is not None
     kernels = [
         route_module._fused_route_kernel,
         route_module._route_tokens_kernel,
         bmm_module._mxfp8_bmm_kernel,
         _activation._situ_quantize_kernel,
+        nvfp4_ops._nvfp4_quantize_kernel,
         nvfp4_bmm._a16_gemm_kernel,
         nvfp4_bmm._a16_gemv_kernel,
         nvfp4_bmm._nvfp4_gemm_kernel,
@@ -933,6 +952,15 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init, fmt: str, a16: bool)
             moe(torch.randn(tokens, 512, device="cuda").bfloat16())
         torch.accelerator.synchronize()
         assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
+    if fmt == "nvfp4" and not a16:
+        # M=1, non-16-aligned, and 16-aligned rows share one nvfp4_quantize variant.
+        nvfp4_quantize(torch.randn(1, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        before = compiled()
+        for rows in (3, 16):
+            nvfp4_quantize(torch.randn(rows, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        assert compiled() == before, "nvfp4_quantize recompiled across M=1/3/16"
 
 
 def _nan_filled(empty):
@@ -1032,3 +1060,109 @@ def test_combine_supports_mini_hidden_width(hidden):
     torch.testing.assert_close(
         combine(down, rows, 8, torch.bfloat16), ref.bfloat16(), atol=0, rtol=0
     )
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm activation overrides")
+def test_rocm_activation_override(dist_init, monkeypatch):
+    """ROCm experts read `--quantization-config` (`moe.activation` and
+    per-layer `targets`) and reject unsupported activation precisions."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.models.inkling2.quant_config import Inkling2QuantConfig
+
+    def make_vllm_config(args: QuantizationConfigArgs | None) -> VllmConfig:
+        quant_config = Inkling2QuantConfig({"model": {"parameter_groups": []}})
+        if args is not None:
+            quant_config.online_quantization_config = OnlineQuantizationConfig(args)
+        return VllmConfig(quant_config=quant_config)
+
+    def build_a16(
+        fmt: str,
+        args: QuantizationConfigArgs | None = None,
+        prefix: str = "model.layers.0.mlp",
+    ) -> bool:
+        with set_current_vllm_config(make_vllm_config(args)):
+            return moe_module.Inkling2MoE(MOE_CONFIG, fmt, prefix=prefix).experts.a16
+
+    # GPU defaults when no override is configured.
+    for is_mi3xx, expected_nvfp4, expected_mxfp8 in (
+        (True, True, False),
+        (False, True, True),
+    ):
+        monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda v=is_mi3xx: v)
+        assert build_a16("nvfp4") is expected_nvfp4
+        assert build_a16("mxfp8") is expected_mxfp8
+
+    # Global `moe.activation` overrides (including explicit `null` for bf16).
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    null_args = QuantizationConfigArgs(moe=QuantSpec(activation=None))
+    assert build_a16("nvfp4", null_args) is True
+    assert build_a16("mxfp8", null_args) is True
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: False)
+    nvfp4_args = QuantizationConfigArgs(moe=QuantSpec(activation="nvfp4_per_token"))
+    mxfp8_args = QuantizationConfigArgs(moe=QuantSpec(activation="mxfp8"))
+    assert build_a16("nvfp4", nvfp4_args) is False
+    assert build_a16("mxfp8", mxfp8_args) is False
+
+    # Mismatched or unsupported activation keys fail loudly.
+    with pytest.raises(ValueError, match="nvfp4_per_token"):
+        build_a16("mxfp8", nvfp4_args, prefix="model.layers.20.mlp")
+    with pytest.raises(ValueError, match="mxfp8"):
+        build_a16("nvfp4", mxfp8_args, prefix="model.layers.0.mlp")
+    bad_args = QuantizationConfigArgs(moe=QuantSpec(activation="fp8_per_token"))
+    for fmt in ("nvfp4", "mxfp8"):
+        with pytest.raises(ValueError, match="fp8_per_token"):
+            build_a16(fmt, bad_args)
+
+    # Per-layer `targets` override one format on mixed NVFP4/MXFP8 checkpoints.
+    nvfp4_layers = QuantizationConfigArgs(
+        targets={
+            r"re:.*layers\.([0-9]|1[0-9])\.mlp\.experts": QuantSpec(
+                activation="nvfp4_per_token"
+            )
+        }
+    )
+    assert build_a16("nvfp4", nvfp4_layers, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", nvfp4_layers, prefix="model.layers.20.mlp") is True
+
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    assert build_a16("nvfp4", nvfp4_layers, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", nvfp4_layers, prefix="model.layers.20.mlp") is False
+
+    both_layers = QuantizationConfigArgs(
+        targets={
+            r"re:.*layers\.([0-9]|1[0-9])\.mlp\.experts": QuantSpec(
+                activation="nvfp4_per_token"
+            ),
+            r"re:.*layers\.2[0-3]\.mlp\.experts": QuantSpec(activation=None),
+        }
+    )
+    assert build_a16("nvfp4", both_layers, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", both_layers, prefix="model.layers.20.mlp") is True
+
+    # Global `ignore` excludes layers from `moe.activation`, falling back to defaults.
+    ignored_mxfp8 = QuantizationConfigArgs(
+        moe=QuantSpec(activation="nvfp4_per_token"),
+        ignore=[r"re:.*layers\.2[0-3]\.mlp\.experts"],
+    )
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: False)
+    assert build_a16("nvfp4", ignored_mxfp8, prefix="model.layers.0.mlp") is False
+    assert build_a16("mxfp8", ignored_mxfp8, prefix="model.layers.20.mlp") is True
+    monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
+    assert build_a16("mxfp8", ignored_mxfp8, prefix="model.layers.20.mlp") is False
+
+    # Unsupported weight / Hadamard requests (direct or via target shorthands) fail.
+    for bad_spec in (
+        QuantizationConfigArgs(moe=QuantSpec(weight="mxfp4")),
+        QuantizationConfigArgs(
+            moe=QuantSpec(weight="mxfp4", activation="nvfp4_per_token")
+        ),
+        QuantizationConfigArgs(moe=QuantSpec(hadamard_size=32, activation=None)),
+        QuantizationConfigArgs(targets={r"re:.*layers\.0\.mlp\.experts": "mxfp4"}),
+    ):
+        with pytest.raises(ValueError):
+            build_a16("nvfp4", bad_spec, prefix="model.layers.0.mlp")
