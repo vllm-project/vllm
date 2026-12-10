@@ -486,6 +486,8 @@ class ModelArchConfigConvertorBase:
 
 
 class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    # Version-2 checkpoints (model_type cohere_asr_v2) use the base convertor:
+    # their Transformers config carries the standard attention fields.
     def get_vocab_size(self) -> int:
         return self.hf_text_config.head["num_classes"]
 
