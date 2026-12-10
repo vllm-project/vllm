@@ -3,6 +3,7 @@
 
 import json
 import weakref
+from hashlib import sha256
 
 import numpy as np
 import pytest
@@ -349,8 +350,43 @@ def test_fused_image_processor_matches_hf(image_processors, width: int, height: 
     ) == hf.media_tokens_calculator({"type": "image", "image": image})
 
 
-def test_fused_preprocess_releases_resizes_with_exact_batch_outputs():
-    """Mixed batches retain their patch order without keeping every resize."""
+@pytest.fixture
+def fused_test_config():
+    return {
+        "patch_size": 14,
+        "merge_kernel_size": 2,
+        "temporal_merge_kernel_size": 4,
+        "in_patch_limit": 65536,
+        "in_patch_limit_each_frame": 16384,
+        "in_patch_limit_video": 655360,
+        "patch_limit_on_one_side": 512,
+        "fixed_output_tokens": None,
+        "image_mean": [0.5] * 3,
+        "image_std": [0.5] * 3,
+    }
+
+
+# Pixel digests from the pre-change processor at fa947c1c8b.
+@pytest.mark.parametrize(
+    ("normalize", "dtype", "pixel_digest"),
+    [
+        (
+            True,
+            torch.float32,
+            "8eafdd200d47e73bb8e4a0672b25d4db139d816630ffd94d6a442817f58a8a5e",
+        ),
+        (
+            False,
+            torch.uint8,
+            "569e9e50d338efed3cf2290d351b95250909315ac885b7750e8083e4b952479d",
+        ),
+    ],
+    ids=["normalized", "uint8"],
+)
+def test_fused_preprocess_releases_resizes_with_exact_batch_outputs(
+    fused_test_config, normalize, dtype, pixel_digest
+):
+    """Mixed batches preserve the old patch values without retaining resizes."""
 
     class TrackingProcessor(KimiK25FusedVisionProcessor):
         previous_resize: weakref.ReferenceType[np.ndarray] | None = None
@@ -363,38 +399,50 @@ def test_fused_preprocess_releases_resizes_with_exact_batch_outputs():
             self.previous_resize = weakref.ref(resized)
             return resized
 
-    config = {
-        "patch_size": 14,
-        "merge_kernel_size": 2,
-        "temporal_merge_kernel_size": 4,
-        "in_patch_limit": 65536,
-        "in_patch_limit_each_frame": 16384,
-        "in_patch_limit_video": 655360,
-        "patch_limit_on_one_side": 512,
-        "fixed_output_tokens": None,
-        "image_mean": [0.5] * 3,
-        "image_std": [0.5] * 3,
-    }
+    def pattern(width: int, height: int, offset: int) -> Image.Image:
+        pixels = np.arange(width * height * 3).reshape(height, width, 3) + offset
+        return Image.fromarray(pixels.astype(np.uint8))
+
     items = [
-        {"type": "image", "image": _noise_image(13, 9)},
+        {"type": "image", "image": pattern(13, 9, 17)},
         {
             "type": "video_chunk",
-            "video_chunk": [_noise_image(29, 17), _noise_image(25, 13)],
+            "video_chunk": [pattern(29, 17, 53), pattern(29, 17, 89)],
         },
-        {"type": "image", "image": _noise_image(26, 57)},
+        {"type": "image", "image": pattern(26, 57, 157)},
     ]
-    processor = TrackingProcessor(config)
-    for normalize in (True, False):
-        opts = dict(do_rescale=normalize, do_normalize=normalize, return_tensors="pt")
-        batched = processor.preprocess(items, **opts)
-        individual = [processor.preprocess([item], **opts) for item in items]
-        for field in ("grid_thws", "pixel_values"):
-            torch.testing.assert_close(
-                batched[field],
-                torch.cat([result[field] for result in individual]),
-                rtol=0,
-                atol=0,
-            )
+    processor = TrackingProcessor(fused_test_config)
+    batch = processor.preprocess(
+        items, do_rescale=normalize, do_normalize=normalize, return_tensors="pt"
+    )
+    pixels = batch["pixel_values"]
+    assert pixels.dtype == dtype
+    assert tuple(pixels.shape) == (32, 3, 14, 14)
+    assert batch["grid_thws"].tolist() == [[1, 2, 2], [2, 2, 4], [1, 6, 2]]
+    pixels = pixels.numpy()
+    assert (
+        sha256(
+            pixels.astype(pixels.dtype.newbyteorder("<"), copy=False).tobytes()
+        ).hexdigest()
+        == pixel_digest
+    )
+
+
+def test_fused_preprocess_closes_files_during_planning(fused_test_config, tmp_path):
+    class FilePlanningProcessor(KimiK25FusedVisionProcessor):
+        def get_resize_config(self, media_input):
+            assert media_input["image"].fp is None
+            return super().get_resize_config(media_input)
+
+    processor = FilePlanningProcessor(fused_test_config)
+    items = []
+    for index in range(2):
+        path = tmp_path / f"image{index}.jpg"
+        _noise_image(13 + index, 9).save(path)
+        items.append({"type": "image", "image": str(path)})
+
+    batch = processor.preprocess(items, return_tensors="pt")
+    assert batch["grid_thws"].tolist() == [[1, 2, 2], [1, 2, 2]]
 
 
 def _transparent_image(mode: str, width: int, height: int) -> Image.Image:

@@ -195,7 +195,9 @@ def _to_pil(
             raw_base64 = data.split(",", 1)[1]
             image = open_image(io.BytesIO(base64.b64decode(raw_base64)))
         else:
-            image = open_image(data)
+            # Keep decoded pixels available after closing the file.
+            with open_image(data) as image:
+                image.load()
     elif isinstance(data, bytes):
         image = open_image(io.BytesIO(data))
     else:
