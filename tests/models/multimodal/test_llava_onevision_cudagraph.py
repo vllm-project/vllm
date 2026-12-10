@@ -93,7 +93,7 @@ def test_llava_onevision_graph_forward_flattens_projected_tokens(monkeypatch):
     )
     object.__setattr__(model, "multi_modal_projector", lambda features: features + 1)
     pixels = torch.arange(24, dtype=torch.float32).reshape(2, 3, 2, 2)
-    output = model.encoder_cudagraph_forward({"pixel_values": pixels})
+    output = model.encoder_cudagraph_forward(values={"pixel_values": pixels})
     expected = pixels.mean(dim=(-2, -1)) + 1
     assert output.shape == (2, 3)
     assert torch.allclose(output, expected)

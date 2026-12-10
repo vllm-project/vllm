@@ -318,6 +318,7 @@ def test_dedup_shared_module_across_paths(
     the forward path through the alias silently bypasses LoRA
     (vllm-project/vllm#70628).
     """
+    from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
     # Holds the SAME gate instance under another path, mirroring how
@@ -326,6 +327,7 @@ def test_dedup_shared_module_across_paths(
     class _Runner(nn.Module):
         def __init__(self, g):
             super().__init__()
+            self.moe_config = make_dummy_moe_config()
             setattr(self, alias_name, g)
 
     class AliasContainer(nn.Module):
@@ -884,6 +886,47 @@ def test_lru_lora_model_manager(default_vllm_config, dist_init, dummy_model, dev
         == device
     )
     assert manager.device == device
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_pin_adapter_failure_does_not_leak_cpu_pin(
+    default_vllm_config, dist_init, dummy_model, device
+):
+    model = dummy_model
+    model_lora1 = create_lora(1, model, ["dense1", "dense2", "lm_head"], device=device)
+    model_lora2 = create_lora(2, model, ["dense1", "dense2", "lm_head"], device=device)
+    model_lora3 = create_lora(3, model, ["dense1", "dense2", "lm_head"], device=device)
+    manager = LRUCacheLoRAModelManager(
+        model,
+        2,
+        2,
+        2,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=3, max_loras=2, lora_dtype=DEFAULT_DTYPE
+        ),
+        device=device,
+        vllm_config=default_vllm_config,
+    )
+
+    assert manager.add_adapter(model_lora1)
+    assert manager.add_adapter(model_lora2)
+    assert manager.add_adapter(model_lora3)
+
+    # Fill and pin all GPU slots (max_loras=2), leaving adapter 3 only in CPU cache.
+    assert manager.pin_adapter(1)
+    assert manager.pin_adapter(2)
+
+    # Pinning adapter 3 fails because no GPU slot can be evicted.
+    with pytest.raises(RuntimeError, match="All items are pinned"):
+        manager.pin_adapter(3)
+
+    # Adapter 3 must remain evictable from the CPU cache after the failed pin.
+    assert manager.remove_oldest_adapter()
+    assert set(manager.list_adapters()) == {1, 2}
+
+    # Unregistered adapters still fail with ValueError.
+    with pytest.raises(ValueError, match="not registered"):
+        manager.pin_adapter(999)
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -163,6 +163,8 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         activation=MoEActivation.SILU,
         has_hash_routing=False,
         require_decomposed_backend=False,
+        require_partial_expert_execution=False,
+        require_routing_replay_capture=False,
         routing_method=RoutingMethodType.DeepseekV4,
         router_logits_dtype=torch.float32,
         hidden_dim=256,
@@ -172,6 +174,7 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         has_bias=False,
         swiglu_alpha=None,
         swiglu_beta=None,
+        qat_activation_key=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)

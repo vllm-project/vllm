@@ -877,8 +877,12 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     expected = raw.clone()
     try:
         worker.register_kv_caches(caches)
+        # The worker's copy streams are not ordered after the default stream,
+        # so let each write to `raw` land before the copy that follows it.
+        torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=True)
         raw.zero_()
+        torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=False)
         assert torch.equal(raw, expected)
     finally:

@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+import functools
 import math
+from types import ModuleType
 
 import torch
 
 from vllm import _custom_ops as ops
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -247,7 +250,16 @@ def _qsa_mqa_paged_rows_kernel(
     )
 
 
-@triton.jit
+# Counts and slice offsets follow the batch; one variant serves every shape.
+@triton.jit(
+    do_not_specialize=["rows", "num_requests"],
+    do_not_specialize_on_alignment=[
+        "block_indices_ptr",
+        "query_positions_ptr",
+        "token_to_req_ptr",
+        "output_ptr",
+    ],
+)
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -924,6 +936,126 @@ def expand_qsa_block_indices_cuda(
     return out
 
 
+_unit_scales: dict[tuple, torch.Tensor] = {}
+
+# AITER's FlyDSL scorer takes calls of more than this many rows (as in AITER's
+# own dispatch) and addresses each buffer with signed 32-bit byte offsets (the
+# logits of a call stay under _LOGITS_WORKSPACE_BYTES).
+_FLYDSL_SCORES_MIN_ROWS = 256
+_FLYDSL_SCORES_MAX_BYTES = 2**31 - 1
+
+
+@functools.cache
+def _flydsl_scorer() -> ModuleType | None:
+    """AITER's FlyDSL QSA scorer layout module on gfx950, else None."""
+    if get_cdna_version() != 4:
+        return None
+    try:
+        from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
+    except ImportError:
+        return None
+    return qsa_flydsl_layout
+
+
+def _flydsl_layout(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    compress_ratio: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """`k_cache` and `page_table` in the FlyDSL scorer's 16-row page layout.
+
+    The scorer hard-codes 16 compressed rows per page; a page with a multiple
+    of 16 rows is read as that many 16-row pages. It addresses the cache with
+    signed 32-bit byte offsets from its base. A cache that is not one
+    contiguous tensor within that range, such as a view into the shared KV
+    buffer, is first copied: the pages `page_table` names, in its order.
+    Returns None when the scorer is unavailable or cannot serve these
+    operands.
+    """
+    scorer = _flydsl_scorer()
+    if scorer is None or not (
+        q.dtype == k_cache.dtype == torch.bfloat16
+        and q.shape[1:] == (scorer.Q_HEADS, scorer.HDIMS)
+        and q.is_contiguous()
+        and k_cache.shape[2:] == (1, scorer.HDIMS)
+        and k_cache.shape[1] % scorer.PAGE_SIZE == 0
+        and compress_ratio == scorer.COMPRESS_RATIO
+        and page_table.dtype == torch.int32
+    ):
+        return None
+    page_bytes = math.prod(k_cache.shape[1:]) * k_cache.element_size()
+    if not (
+        k_cache.is_contiguous()
+        and k_cache.shape[0] * page_bytes <= _FLYDSL_SCORES_MAX_BYTES
+    ):
+        if page_table.numel() * page_bytes > _FLYDSL_SCORES_MAX_BYTES:
+            return None
+        # Entries the Triton kernel would skip (negative or past the cache)
+        # become -1, which the scorer skips too.
+        valid = (page_table >= 0) & (page_table < k_cache.shape[0])
+        k_cache = k_cache.index_select(
+            0, page_table.clamp(0, k_cache.shape[0] - 1).flatten()
+        )
+        page_table = torch.where(
+            valid,
+            torch.arange(
+                page_table.numel(), dtype=torch.int32, device=page_table.device
+            ).view(page_table.shape),
+            -1,
+        )
+    sub_pages = k_cache.shape[1] // scorer.PAGE_SIZE
+    sub_page_table = (
+        page_table.unsqueeze(-1) * sub_pages
+        + torch.arange(sub_pages, dtype=torch.int32, device=page_table.device)
+    ).flatten(1)
+    return (
+        k_cache.view(-1, scorer.PAGE_SIZE, 1, k_cache.shape[3]),
+        sub_page_table,
+    )
+
+
+def _unit_scale_plane(k_cache: torch.Tensor) -> torch.Tensor:
+    """FP32 ones [pages, page_size, 1]: the scale plane of an unscaled FP8 cache."""
+    key = (k_cache.device, tuple(k_cache.shape[:3]))
+    scale = _unit_scales.get(key)
+    if scale is None:
+        scale = _unit_scales[key] = torch.ones(
+            k_cache.shape[:3], dtype=torch.float32, device=k_cache.device
+        )
+    return scale
+
+
+def _use_aiter_mqa(
+    q: torch.Tensor, k_cache: torch.Tensor, page_table: torch.Tensor
+) -> bool:
+    """Whether AITER's QSA scorer takes this call (ROCm, bf16 keys of Q's dtype
+    or E4M3FN keys and Q, contiguous rows, AITER enabled and installed).
+    An FP8 cache's unit scale plane is made eagerly: a graph capture that would
+    allocate it scores with the Triton kernel."""
+    if (
+        k_cache.dtype != torch.bfloat16
+        and (k_cache.device, tuple(k_cache.shape[:3])) not in _unit_scales
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    if not (
+        current_platform.is_rocm()
+        and rocm_aiter_ops.is_enabled()
+        and q.dtype == k_cache.dtype
+        and q.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and q.stride(2) == 1
+        and k_cache.stride(3) == 1
+        and page_table.stride(1) == 1
+    ):
+        return False
+    try:
+        import aiter.ops.qsa  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def qsa_select_paged_tokens(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -936,11 +1068,14 @@ def qsa_select_paged_tokens(
     out: torch.Tensor | None = None,
     single_row_decode: bool = False,
     max_seq_len: int | None = None,
+    has_prefill: bool = False,
 ) -> torch.Tensor:
     """Score, select, and expand QSA indices without host synchronization.
 
     `max_seq_len` bounds the scored columns to the batch's longest sequence;
-    without it every column of `page_table` is scored.
+    without it every column of `page_table` is scored. `has_prefill` marks a
+    batch with prefill rows: AITER scores its calls of more than 256 rows
+    with its FlyDSL kernel when that takes them.
     """
     rows = q.shape[0]
     output_width = token_topk + compress_ratio - 1
@@ -963,20 +1098,58 @@ def qsa_select_paged_tokens(
     topk_workspace = torch.empty(
         (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
     )
+    use_aiter = _use_aiter_mqa(q, k_cache, page_table)
+    flydsl_layout = None
+    if use_aiter and has_prefill and columns and chunk_rows > _FLYDSL_SCORES_MIN_ROWS:
+        # Built once; a non-contiguous cache is gathered into a copy here, so
+        # only the pages the scored columns can reach are taken.
+        pages = -(-columns // k_cache.shape[1])
+        flydsl_layout = _flydsl_layout(
+            q, k_cache, page_table[:, :pages], compress_ratio
+        )
     for row_start in range(0, rows, rows_per_chunk):
         row_end = min(row_start + rows_per_chunk, rows)
         row_slice = slice(row_start, row_end)
-        logits, visible_blocks = qsa_mqa_paged(
-            q[row_slice],
-            k_cache,
-            page_table,
-            token_to_req[row_slice],
-            query_positions[row_slice],
-            sequence_lengths,
-            compress_ratio,
-            num_columns=columns,
-            single_row_decode=single_row_decode,
-        )
+        if use_aiter:
+            from aiter.ops.qsa import qsa_paged_mqa_logits
+
+            # Same scores and visible counts; MFMA kernels that read a request's
+            # keys once per call (stacked heads for <= 256 rows). FP8 keys take
+            # a unit scale plane and Q in bf16 (both exact).
+            fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
+            scored_cache, scored_table = k_cache, page_table
+            flydsl = (
+                flydsl_layout is not None
+                and row_end - row_start > _FLYDSL_SCORES_MIN_ROWS
+            )
+            if flydsl:
+                assert flydsl_layout is not None
+                scored_cache, scored_table = flydsl_layout
+            logits, visible_blocks = qsa_paged_mqa_logits(
+                q[row_slice].to(torch.bfloat16) if fp8 else q[row_slice],
+                scored_cache,
+                scored_table,
+                token_to_req[row_slice],
+                query_positions[row_slice],
+                sequence_lengths,
+                compress_ratio,
+                max_columns=columns,
+                stacked_decode=True,
+                compressed_k_scale=_unit_scale_plane(k_cache) if fp8 else None,
+                allow_flydsl=flydsl,
+            )
+        else:
+            logits, visible_blocks = qsa_mqa_paged(
+                q[row_slice],
+                k_cache,
+                page_table,
+                token_to_req[row_slice],
+                query_positions[row_slice],
+                sequence_lengths,
+                compress_ratio,
+                num_columns=columns,
+                single_row_decode=single_row_decode,
+            )
         blocks = blocks_buffer[: row_end - row_start]
         use_cooperative_topk = (
             current_platform.is_cuda()
@@ -1053,10 +1226,10 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     is_fp8 = k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-    assert q.dtype == torch.bfloat16
+    assert q.dtype in (torch.bfloat16, torch.float16)
     assert k_cache.dtype == v_cache.dtype
-    assert is_fp8 or k_cache.dtype == torch.bfloat16, (
-        "QSA sparse attention requires BF16 or FP8-e4m3 K/V"
+    assert is_fp8 or k_cache.dtype == q.dtype, (
+        "QSA sparse attention requires K/V in the query dtype or FP8-e4m3"
     )
     assert logical_indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32

@@ -7,8 +7,6 @@ from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
-import transformers
-from packaging.version import Version
 from transformers import BatchFeature, LlavaOnevisionConfig, LlavaOnevisionProcessor
 from transformers.image_processing_utils import get_size_dict
 from transformers.image_transforms import get_size_with_aspect_ratio
@@ -68,10 +66,6 @@ from .vision import get_num_selected_vision_tokens, get_vision_encoder_info
 
 # For profile run
 _MAX_FRAMES_PER_VIDEO = 16
-
-# Before 5.18, Transformers sampled an explicit frame count with a float-step
-# `arange`, which can return one more index than requested.
-_FLOAT_STEP_FRAME_SAMPLING = Version(transformers.__version__) < Version("5.18.0.dev0")
 
 
 class LlavaOnevisionVideoPixelInputs(TensorSchema):
@@ -449,11 +443,6 @@ class LlavaOnevisionMultiModalProcessor(
                     if None not in (fps, metadata.fps) and num_frames is None:
                         num_frames = max(1, int(frame_count / metadata.fps * fps))
                     if num_frames is not None:
-                        if _FLOAT_STEP_FRAME_SAMPLING and 0 < num_frames <= frame_count:
-                            # Length of `torch.arange(0, total, total / num_frames)`.
-                            num_frames = math.ceil(
-                                frame_count / (frame_count / num_frames)
-                            )
                         frame_count = min(num_frames, frame_count)
                 except (ArithmeticError, AttributeError, IndexError, TypeError) as exc:
                     raise ValueError("Invalid video sampling settings.") from exc
@@ -830,13 +819,13 @@ class LlavaOnevisionForConditionalGeneration(
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
         assert path == "default"
         image_features = self._image_pixels_to_features(
             cast(CLIPVisionModel | SiglipVisionModel, self.vision_tower),
-            inputs["pixel_values"],
+            values["pixel_values"],
         )
         projected = self.multi_modal_projector(image_features)
         return projected.flatten(0, 1)

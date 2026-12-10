@@ -583,6 +583,8 @@ class GenerateModelInfo(ModelInfo):
     pixel_factor: int = 0
     extra_kwargs: dict | None = None
     image_token_id: int | None = None
+    # Prompt tokens left out of the PPL besides the image token.
+    ignore_token_ids: list[int] | None = None
 
 
 def get_vllm_extra_kwargs(model_info: ModelInfo, vllm_extra_kwargs):
@@ -666,6 +668,7 @@ def dummy_hf_overrides(
                 "Gemma3nForConditionalGeneration",
                 "Gemma4ForCausalLM",
                 "Gemma4ForConditionalGeneration",
+                "Gemma4ForSlotDecision",
                 "Gemma4MTPModel",
                 "Gemma4UnifiedForConditionalGeneration",
                 "DiffusionGemmaForBlockDiffusion",
@@ -749,6 +752,11 @@ def dummy_hf_overrides(
         "LongcatFlashNgramForCausalLM",
     ):
         update_dict["num_hidden_layers"] = num_hidden_layers
+        # Repeat the pattern of checkpoints with fewer layers than requested
+        layer_types = getattr(text_config, "layer_types", None) or []
+        if 0 < len(layer_types) < num_hidden_layers:
+            repeated = layer_types * num_hidden_layers
+            update_dict["layer_types"] = repeated[:num_hidden_layers]
 
     if text_config.model_type == "hy_v4_flash":
         # Flash validates per-layer metadata on every update.

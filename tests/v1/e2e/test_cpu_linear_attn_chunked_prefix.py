@@ -111,22 +111,37 @@ def test_prefix_cache_hit_matches_cold_cache(full_prefill_refs):
     )
 
 
-def test_prefix_cache_hit_reaches_last_full_block():
+@pytest.mark.parametrize(
+    ("token_budget", "prompt_len"),
+    [(2048, None), (1280, 1400)],
+    ids=["single-prefill", "non-final-chunk"],
+)
+def test_prefix_cache_hit_reaches_last_full_block(
+    token_budget: int, prompt_len: int | None
+) -> None:
     """A repeated prompt must hit every full block of the hybrid block size.
 
     The workers raise the block size to fit the GDN state pages, and the
     engine core reruns its config checks after its handshake; the raised size
     must survive them, or the prefill's state checkpoint misses the block
-    boundaries and nothing is reused. One chunk holds the whole prompt.
+    boundaries and nothing is reused. A non-final chunk can have no checkpoint slot.
     """
-    llm = _make_llm(enable_prefix_caching=True, max_num_batched_tokens=2048)
+    llm = _make_llm(enable_prefix_caching=True, max_num_batched_tokens=token_budget)
     block_size = llm.llm_engine.vllm_config.cache_config.block_size
     # Ends mid-block: only the last full block's state can be reused.
-    num_tokens = block_size + block_size // 2
+    num_tokens = prompt_len or (block_size + block_size // 2)
     assert num_tokens <= 2048
     prompt = TokensPrompt(prompt_token_ids=[1000 + i for i in range(num_tokens)])
-    sp = SamplingParams(max_tokens=1)
-    hits = [llm.generate(prompt, sp)[0].num_cached_tokens for _ in range(2)]
+    sp = SamplingParams(max_tokens=1, temperature=0, logprobs=NUM_LOGPROBS)
+    cold = llm.generate(prompt, sp)[0]
+    warm = llm.generate(prompt, sp)[0]
     del llm
 
-    assert hits == [0, block_size]
+    expected_hit = (num_tokens - 1) // block_size * block_size
+    assert [cold.num_cached_tokens, warm.num_cached_tokens] == [0, expected_hit]
+    check_logprobs_close(
+        outputs_0_lst=_tuples([cold]),
+        outputs_1_lst=_tuples([warm]),
+        name_0="cold",
+        name_1="checkpoint",
+    )
