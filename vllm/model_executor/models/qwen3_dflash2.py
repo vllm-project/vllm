@@ -5,9 +5,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -140,6 +142,53 @@ def dflash2_grouped_conv(
     group_size: int,
 ) -> torch.Tensor:
     return torch.ops.vllm.dflash2_grouped_conv(x, delta, base, block_size, group_size)
+
+
+def dflash2_conv_residual_norm_impl(
+    hidden: torch.Tensor,
+    coefficients: torch.Tensor,
+    base: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    query_len: int,
+    group_size: int,
+) -> torch.Tensor:
+    from vllm.models.beam.nvidia.dflash2_conv_ops import conv_residual_norm
+
+    output, _ = conv_residual_norm(
+        hidden,
+        coefficients,
+        base,
+        residual,
+        weight,
+        eps,
+        query_len,
+        group_size,
+    )
+    return output
+
+
+def dflash2_conv_residual_norm_fake(
+    hidden: torch.Tensor,
+    coefficients: torch.Tensor,
+    base: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    query_len: int,
+    group_size: int,
+) -> torch.Tensor:
+    return torch.empty_like(hidden)
+
+
+direct_register_custom_op(
+    op_name="dflash2_conv_residual_norm",
+    op_func=dflash2_conv_residual_norm_impl,
+    fake_impl=dflash2_conv_residual_norm_fake,
+    mutates_args=["residual"],
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
 
 
 def _grouped_conv(
@@ -290,6 +339,42 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
+        return hidden_states, residual
+
+    def forward_fused(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        next_norm: RMSNorm,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        conv = self.attention_conv
+        hidden_states, coefficients = conv.prepare(hidden_states)
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        hidden_states = torch.ops.vllm.dflash2_conv_residual_norm(
+            hidden_states,
+            coefficients,
+            conv.base_kernel[1],
+            residual,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.variance_epsilon,
+            conv.block_size,
+            conv.group_size,
+        )
+
+        conv = self.mlp_conv
+        hidden_states, coefficients = conv.prepare(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = torch.ops.vllm.dflash2_conv_residual_norm(
+            hidden_states,
+            coefficients,
+            conv.base_kernel[1],
+            residual,
+            next_norm.weight,
+            next_norm.variance_epsilon,
+            conv.block_size,
+            conv.group_size,
+        )
         return hidden_states, residual
 
 
@@ -544,6 +629,37 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().embed_input_ids(input_ids) * self.input_embedding_scale
+
+    def _forward_layers(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        owns_hidden_states: bool,
+    ) -> torch.Tensor:
+        if (
+            envs.VLLM_DFLASH2_FUSED_OPS
+            and not envs.VLLM_BATCH_INVARIANT
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and hidden_states.stride(-1) == 1
+            and len(self.layers) > 0
+        ):
+            residual = hidden_states if owns_hidden_states else hidden_states.clone()
+            hidden_states = self.layers[0].input_layernorm(residual)
+            for i, layer in enumerate(self.layers):
+                next_norm = (
+                    self.layers[i + 1].input_layernorm
+                    if i + 1 < len(self.layers)
+                    else self.norm
+                )
+                hidden_states, residual = layer.forward_fused(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                    next_norm=next_norm,
+                )
+            return hidden_states
+        return super()._forward_layers(hidden_states, positions, owns_hidden_states)
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):

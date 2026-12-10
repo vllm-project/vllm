@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen3Config
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
@@ -29,6 +30,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -42,6 +44,7 @@ from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.transformers_utils.repo_utils import get_hf_file_bytes
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -62,6 +65,57 @@ logger = init_logger(__name__)
 
 
 _SLIDING_ATTENTION = "sliding_attention"
+
+
+def dflash_qk_norm_rope_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_dim: int,
+    rotary_dim: int,
+    is_neox_style: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.models.beam.nvidia.attention_ops import beam_qk_norm_rope
+
+    return beam_qk_norm_rope(
+        q,
+        k,
+        q_weight,
+        k_weight,
+        eps,
+        positions,
+        cos_sin_cache,
+        head_dim,
+        rotary_dim,
+        is_neox_style,
+    )
+
+
+def dflash_qk_norm_rope_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_dim: int,
+    rotary_dim: int,
+    is_neox_style: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return q.new_empty(q.shape), k.new_empty(k.shape)
+
+
+direct_register_custom_op(
+    op_name="dflash_qk_norm_rope",
+    op_func=dflash_qk_norm_rope_impl,
+    fake_impl=dflash_qk_norm_rope_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
 
 
 def _is_mxfp8_linear(layer: nn.Module) -> bool:
@@ -300,6 +354,47 @@ class DFlashQwen3Attention(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
 
+    def _can_use_fused_qk_norm_rope(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> bool:
+        if not envs.VLLM_DFLASH2_FUSED_OPS or envs.VLLM_BATCH_INVARIANT:
+            return False
+        if not (q.is_cuda and k.is_cuda and positions.is_cuda):
+            return False
+        if q.ndim != 2 or k.ndim != 2 or positions.ndim != 1:
+            return False
+        if q.stride(-1) != 1 or k.stride(-1) != 1 or positions.stride(0) != 1:
+            return False
+        if q.dtype not in (torch.bfloat16, torch.float16) or k.dtype != q.dtype:
+            return False
+        if (
+            self.q_norm.weight.dtype != q.dtype
+            or self.k_norm.weight.dtype != k.dtype
+            or not self.q_norm.weight.is_contiguous()
+            or not self.k_norm.weight.is_contiguous()
+            or self.q_norm.variance_epsilon != self.k_norm.variance_epsilon
+        ):
+            return False
+        rope = self.rotary_emb
+        if type(rope) is not RotaryEmbedding:
+            return False
+        cos_sin_cache = getattr(rope, "cos_sin_cache", None)
+        if (
+            cos_sin_cache is None
+            or cos_sin_cache.device != q.device
+            or cos_sin_cache.dtype not in (q.dtype, torch.float32)
+            or not cos_sin_cache.is_contiguous()
+        ):
+            return False
+        return (
+            rope.head_size == self.head_dim
+            and 0 < rope.rotary_dim <= self.head_dim
+            and rope.rotary_dim % 2 == 0
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -312,16 +407,31 @@ class DFlashQwen3Attention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        # Per-head RMSNorm
-        q_shape, k_shape = q.shape, k.shape
-        q = self.q_norm(
-            q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
-        ).view(q_shape)
-        k = self.k_norm(
-            k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
-        ).view(k_shape)
+        if self._can_use_fused_qk_norm_rope(q, k, positions):
+            rope = self.rotary_emb
+            q, k = torch.ops.vllm.dflash_qk_norm_rope(
+                q,
+                k,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.q_norm.variance_epsilon,
+                positions,
+                rope.cos_sin_cache,
+                self.head_dim,
+                rope.rotary_dim,
+                rope.is_neox_style,
+            )
+        else:
+            # Per-head RMSNorm
+            q_shape, k_shape = q.shape, k.shape
+            q = self.q_norm(
+                q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
+            ).view(q_shape)
+            k = self.k_norm(
+                k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
+            ).view(k_shape)
 
-        q, k = self.rotary_emb(positions, q, k)
+            q, k = self.rotary_emb(positions, q, k)
 
         if self.v_scale is not None:
             v = v * self.v_scale
@@ -459,6 +569,9 @@ class DFlashQwen3Model(nn.Module):
         self._fused_kv_weight: torch.Tensor | None = None
         self._fused_kv_bias: torch.Tensor | None = None
         self._k_norm_weights: torch.Tensor
+        self._context_cache_ptrs: torch.Tensor | None = None
+        self._context_scale_ptrs: torch.Tensor | None = None
+        self._context_cache_addresses: tuple[int, ...] | None = None
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.config = speculative_config.draft_model_config.hf_config
@@ -775,6 +888,148 @@ class DFlashQwen3Model(nn.Module):
         )
         return all_k_normed
 
+    def _try_store_fused_context_kv(
+        self,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        slot_mapping: torch.Tensor | list[torch.Tensor | None],
+    ) -> bool:
+        if not envs.VLLM_DFLASH2_FUSED_OPS or envs.VLLM_BATCH_INVARIANT:
+            return False
+        if not (kv.is_cuda and positions.is_cuda):
+            return False
+        if kv.dtype != torch.bfloat16 or not kv.is_contiguous():
+            return False
+        if positions.ndim != 1 or positions.stride(0) != 1:
+            return False
+        if any(
+            getattr(layer.self_attn, "v_scale", None) is not None
+            for layer in self.layers
+        ):
+            return False
+
+        if isinstance(slot_mapping, (list, tuple)):
+            if not slot_mapping:
+                return False
+            slots = slot_mapping[0]
+            if slots is None:
+                return False
+            if not all(
+                s is not None
+                and s.data_ptr() == slots.data_ptr()
+                and s.shape == slots.shape
+                and s.stride() == slots.stride()
+                for s in slot_mapping
+            ):
+                return False
+        else:
+            slots = slot_mapping
+
+        if slots.device != kv.device or slots.ndim != 1 or slots.stride(0) != 1:
+            return False
+
+        first = self.layers[0].self_attn
+        rotary = first.rotary_emb
+        if (
+            type(rotary) is not RotaryEmbedding
+            or not self._rope_is_neox
+            or rotary.rotary_dim != first.head_dim
+            or rotary.cos_sin_cache.device != kv.device
+            or rotary.cos_sin_cache.dtype not in (kv.dtype, torch.float32)
+            or not rotary.cos_sin_cache.is_contiguous()
+        ):
+            return False
+
+        attns = self._attn_layers
+        if not attns:
+            return False
+        caches = [attn.kv_cache for attn in attns]
+        cache = caches[0]
+        if not isinstance(cache, torch.Tensor):
+            return False
+        cache_dtype = attns[0].kv_cache_dtype
+        fp8_dtype = {
+            "fp8": torch.float8_e4m3fn,
+            "fp8_e4m3": torch.float8_e4m3fn,
+            "fp8_e5m2": torch.float8_e5m2,
+        }.get(cache_dtype)
+
+        for attn, c in zip(attns, caches, strict=True):
+            if not isinstance(c, torch.Tensor):
+                return False
+            if attn.attn_backend.get_name() not in ("FLASH_ATTN", "FLASHINFER"):
+                return False
+            if getattr(attn.impl, "dcp_world_size", 1) != 1:
+                return False
+            if attn.kv_sharing_target_layer_name is not None:
+                return False
+            if attn.kv_cache_dtype != cache_dtype:
+                return False
+            if c.dtype != cache.dtype or c.device != kv.device:
+                return False
+            if fp8_dtype is not None:
+                if c.element_size() != 1:
+                    return False
+                if (
+                    getattr(attn, "_k_scale", None) is None
+                    or getattr(attn, "_v_scale", None) is None
+                    or attn._k_scale.device != kv.device
+                    or attn._v_scale.device != kv.device
+                    or attn._k_scale.dtype != torch.float32
+                    or attn._v_scale.dtype != torch.float32
+                ):
+                    return False
+            elif c.dtype != kv.dtype:
+                return False
+            if (
+                c.ndim != 4
+                or c.stride(-1) != 1
+                or c.shape[1] != kv.shape[3]
+                or c.shape[-1] != 2 * kv.shape[-1]
+                or c.shape != cache.shape
+                or c.stride() != cache.stride()
+            ):
+                return False
+
+        cache_pointers = tuple(c.data_ptr() for c in caches)
+        scale_pointers = (
+            tuple(
+                s.data_ptr() for attn in attns for s in (attn._k_scale, attn._v_scale)
+            )
+            if fp8_dtype is not None
+            else ()
+        )
+        pointers = cache_pointers + scale_pointers
+        if (
+            getattr(self, "_context_cache_addresses", None) != pointers
+            or getattr(self, "_context_cache_ptrs", None) is None
+            or self._context_cache_ptrs.device != kv.device
+        ):
+            self._context_cache_ptrs = torch.tensor(
+                cache_pointers, dtype=torch.int64, device=kv.device
+            )
+            self._context_scale_ptrs = (
+                torch.tensor(scale_pointers, dtype=torch.int64, device=kv.device)
+                if scale_pointers
+                else None
+            )
+            self._context_cache_addresses = pointers
+
+        from vllm.models.beam.nvidia.dflash2_context_ops import store_context_kv
+
+        store_context_kv(
+            kv,
+            self._k_norm_weights,
+            positions,
+            rotary.cos_sin_cache,
+            self._context_cache_ptrs,
+            slots,
+            cache.view(fp8_dtype) if fp8_dtype is not None else cache,
+            self._rms_norm_eps,
+            self._context_scale_ptrs,
+        )
+        return True
+
     def precompute_and_store_context_kv(
         self,
         context_states: torch.Tensor,
@@ -798,7 +1053,23 @@ class DFlashQwen3Model(nn.Module):
         hd = self._head_dim
         nkv = self._num_kv_heads
 
-        all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
+        if (
+            context_slot_mapping is not None
+            and type(self)._project_context_kv is DFlashQwen3Model._project_context_kv
+        ):
+            all_kv = self._project_context_kv_token_major(
+                context_states, num_ctx, L, nkv, hd
+            )
+            if self._try_store_fused_context_kv(
+                all_kv, context_positions, context_slot_mapping
+            ):
+                return
+            all_kv = all_kv.permute(2, 1, 0, 3, 4).contiguous()
+            all_k = all_kv[0]
+            all_v = all_kv[1]
+        else:
+            all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
+
         all_k_normed = self._normalize_context_k(all_k)
 
         self._apply_context_rope(all_k_normed, context_positions)
@@ -829,17 +1100,12 @@ class DFlashQwen3Model(nn.Module):
                 slot_mapping,
             )
 
-    def forward(
+    def _forward_layers(
         self,
-        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
         positions: torch.Tensor,
-        input_embeds: torch.Tensor | None = None,
+        owns_hidden_states: bool,
     ) -> torch.Tensor:
-        if input_embeds is None:
-            input_embeds = self.embed_input_ids(input_ids)
-
-        hidden_states = input_embeds
-
         residual = None
         for layer in self.layers:
             hidden_states, residual = layer(
@@ -849,6 +1115,17 @@ class DFlashQwen3Model(nn.Module):
             )
         hidden_states, _ = self.norm(hidden_states, residual)
         return hidden_states
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        owns_hidden_states = input_embeds is None
+        if input_embeds is None:
+            input_embeds = self.embed_input_ids(input_ids)
+        return self._forward_layers(input_embeds, positions, owns_hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         proj = self._context_kv_proj
