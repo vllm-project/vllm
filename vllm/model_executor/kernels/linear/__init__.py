@@ -191,7 +191,7 @@ from vllm.model_executor.kernels.linear.mxfp6.emulation import (
     EmulationMxfp6LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp6.humming import HummingMxFp6LinearKernel
-from vllm.model_executor.kernels.linear.mxfp6.rocm_native import (
+from vllm.model_executor.kernels.linear.mxfp6.rocm import (
     RocmMxfp6LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8 import (

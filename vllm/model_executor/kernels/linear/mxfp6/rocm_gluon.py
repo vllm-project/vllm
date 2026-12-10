@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Gluon kernels for the gfx950 MXFP6 W6A16 linear in `rocm_native.py`.
+"""Gluon kernels for the gfx950 MXFP6 W6A16 linear in `rocm.py`.
 
 Kept in their own module, imported only when a kernel is launched, so that
-`rocm_native` (the kernel class and its tile configs) imports on platforms
+`rocm` (the kernel class and its tile configs) imports on platforms
 whose Triton has no Gluon AMD support (or where Triton is disabled).
 """
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native gfx950 MXFP6 W6A16 linear (`RocmMxfp6LinearKernel`) against a
+"""gfx950 MXFP6 W6A16 linear (`RocmMxfp6LinearKernel`) against a
 reference that decodes the FP6 codes with a lookup table."""
 
 import json
@@ -29,9 +29,9 @@ pytestmark = [
 
 from vllm.model_executor.kernels.linear.mxfp6 import (  # noqa: E402
     MxFp6LinearLayerConfig,
-    rocm_native,
+    rocm,
 )
-from vllm.model_executor.kernels.linear.mxfp6.rocm_native import (  # noqa: E402
+from vllm.model_executor.kernels.linear.mxfp6.rocm import (  # noqa: E402
     RocmMxfp6LinearKernel,
     _dequant,
     repack_mxfp6_weight,
@@ -137,12 +137,12 @@ def test_rejects_fp16_activations():
 @pytest.fixture
 def config_dir(tmp_path, monkeypatch):
     """Point the kernel's tuned-config lookup at an empty temp directory."""
-    monkeypatch.setattr(rocm_native, "_CONFIG_DIR", str(tmp_path))
-    rocm_native._load_mfma_configs.cache_clear()
-    rocm_native._mfma_cfg.cache_clear()
+    monkeypatch.setattr(rocm, "_CONFIG_DIR", str(tmp_path))
+    rocm._load_mfma_configs.cache_clear()
+    rocm._mfma_cfg.cache_clear()
     yield tmp_path
-    rocm_native._load_mfma_configs.cache_clear()
-    rocm_native._mfma_cfg.cache_clear()
+    rocm._load_mfma_configs.cache_clear()
+    rocm._mfma_cfg.cache_clear()
 
 
 def test_mfma_cfg_uses_tuned_json(config_dir):
@@ -150,36 +150,34 @@ def test_mfma_cfg_uses_tuned_json(config_dir):
     shapes fall back to the heuristic."""
     n, k = 6144, 1024
     tuned = {"1": (16, 64, 2, 2), "32": (32, 128, 1, 4)}
-    path = config_dir / rocm_native.mfma_config_file_name(n, k)
+    path = config_dir / rocm.mfma_config_file_name(n, k)
     path.write_text(
         json.dumps(
             {m: dict(zip(("BM", "BN", "KW", "WN"), c)) for m, c in tuned.items()}
         )
     )
-    assert rocm_native._mfma_cfg(4, n, k) == tuned["1"]
-    assert rocm_native._mfma_cfg(64, n, k) == tuned["32"]
-    assert rocm_native._mfma_cfg(4, n, 2048) == rocm_native._default_mfma_cfg(
-        4, n, 2048
-    )
+    assert rocm._mfma_cfg(4, n, k) == tuned["1"]
+    assert rocm._mfma_cfg(64, n, k) == tuned["32"]
+    assert rocm._mfma_cfg(4, n, 2048) == rocm._default_mfma_cfg(4, n, 2048)
 
 
 @pytest.mark.parametrize("m", [1, 32])
 def test_linear_with_tuned_json(config_dir, m):
     """The kernel launches with a JSON-provided config and stays correct."""
     n, k = 6144, 1024
-    path = config_dir / rocm_native.mfma_config_file_name(n, k)
+    path = config_dir / rocm.mfma_config_file_name(n, k)
     path.write_text(json.dumps({"1": dict(BM=16, BN=64, KW=2, WN=2)}))
     out, ref = _linear(m, n, k, "e2m3")
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize("path", sorted(Path(rocm_native._CONFIG_DIR).glob("*.json")))
+@pytest.mark.parametrize("path", sorted(Path(rocm._CONFIG_DIR).glob("*.json")))
 def test_shipped_configs_are_valid(path):
     """Each shipped config satisfies the MFMA kernel's tile constraints."""
     k = int(path.name.split(",")[1].removeprefix("K="))
     for m, c in json.loads(path.read_text()).items():
         bm, bn, kw, wn = c["BM"], c["BN"], c["KW"], c["WN"]
-        assert int(m) <= rocm_native._MFMA_MAX_M
+        assert int(m) <= rocm._MFMA_MAX_M
         assert bm in (16, 32, 64) and bn % (16 * wn) == 0
-        assert rocm_native._N_ALIGN % bn == 0
+        assert rocm._N_ALIGN % bn == 0
         assert (k // 256) % kw == 0 and kw * wn <= 16 and bn // wn * kw <= 256

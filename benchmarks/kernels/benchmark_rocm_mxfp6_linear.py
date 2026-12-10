@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Benchmark the gfx950 native MXFP6 W6A16 linear against the bf16 linear
+"""Benchmark the gfx950 MXFP6 W6A16 linear against the bf16 linear
 vLLM runs on ROCm (`rocm_unquantized_gemm`).
 
 Weights are cycled through copies larger than the last-level cache, and each
@@ -25,7 +25,7 @@ import os
 
 import torch
 
-import vllm.model_executor.kernels.linear.mxfp6.rocm_native as rn
+import vllm.model_executor.kernels.linear.mxfp6.rocm as rn
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 
 # (N, K) of Qwen3.5-9B: gate_up, linear-attn in_proj, full-attn qkv, o / out
@@ -80,17 +80,17 @@ def main(args: argparse.Namespace) -> None:
             def bf16(i, x=x, w=w_bf16):
                 return rocm_unquantized_gemm_impl(x, w[i])
 
-            def native(i, x=x, p=planes, n=N):
+            def mxfp6_linear(i, x=x, p=planes, n=N):
                 return rn._rocm_mxfp6_w6a16_linear_impl(x, *p[i], n, fmt)
 
             t_bf16 = bench(bf16, n_copies)
-            t_mx = bench(native, n_copies)
+            t_mx = bench(mxfp6_linear, n_copies)
             line = (
                 f"N={N:6d} K={K:6d} M={M:4d}  bf16 {t_bf16:7.1f} us  "
                 f"mxfp6 {t_mx:7.1f} us  ({t_bf16 / t_mx:4.2f}x)"
             )
             if args.tune and M <= rn._MFMA_MAX_M:
-                t_best, cfg = tune_mfma(native, n_copies, M, N, k_pad)
+                t_best, cfg = tune_mfma(mxfp6_linear, n_copies, M, N, k_pad)
                 line += f"  tuned {t_best:7.1f} us {cfg}"
                 tuned[str(M)] = dict(zip(("BM", "BN", "KW", "WN"), cfg))
             print(line, flush=True)
@@ -100,7 +100,7 @@ def main(args: argparse.Namespace) -> None:
         torch.accelerator.empty_cache()
 
 
-def _sweep(native, n_copies, cands, M, N, K) -> tuple[float, tuple]:
+def _sweep(mxfp6_linear, n_copies, cands, M, N, K) -> tuple[float, tuple]:
     """Fastest of cands, kept only if it beats the default heuristic by
     MIN_GAIN. The top configs of a short sweep are re-timed interleaved with
     the default over several rounds (median), since a single noisy timing
@@ -109,7 +109,7 @@ def _sweep(native, n_copies, cands, M, N, K) -> tuple[float, tuple]:
 
     def time_cfg(cfg, iters):
         rn._mfma_cfg = lambda *_: cfg
-        return bench(native, n_copies, iters=iters)
+        return bench(mxfp6_linear, n_copies, iters=iters)
 
     try:
         default = rn._default_mfma_cfg(M, N, K)
@@ -137,7 +137,7 @@ def save_configs(tuned: dict[str, dict[str, int]], N: int, K: int) -> None:
     print(f"wrote {path}", flush=True)
 
 
-def tune_mfma(native, n_copies, M, N, K) -> tuple[float, tuple]:
+def tune_mfma(mxfp6_linear, n_copies, M, N, K) -> tuple[float, tuple]:
     cands = [
         (bm, bn, kw, wn)
         for bm, bn, kw, wn in itertools.product(
@@ -148,7 +148,7 @@ def tune_mfma(native, n_copies, M, N, K) -> tuple[float, tuple]:
         and bn // wn * kw <= 256
         and kw * wn <= 16
     ]
-    return _sweep(native, n_copies, cands, M, N, K)
+    return _sweep(mxfp6_linear, n_copies, cands, M, N, K)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native MXFP6 (OCP MX E2M3 / E3M2) weight linear for AMD CDNA4 (gfx950).
+"""MXFP6 (OCP MX E2M3 / E3M2) weight linear for AMD CDNA4 (gfx950).
 
 gfx950 converts one 32-element MXFP6 block (32 packed 6-bit codes in six
 dwords) with its E8M0 scale to bf16 in a single instruction
@@ -121,7 +121,7 @@ def _default_mfma_cfg(M: int, N: int, K: int) -> tuple[int, int, int, int]:
 def _dequant(
     w: torch.Tensor, s: torch.Tensor, n: int, k: int, fmt: str
 ) -> torch.Tensor:
-    from .rocm_native_gluon import _mxfp6_dequant_kernel
+    from .rocm_gluon import _mxfp6_dequant_kernel
 
     out = torch.empty((n, k), dtype=torch.bfloat16, device=w.device)
     grid = (triton.cdiv(n, 16), triton.cdiv(k, 256))
@@ -146,7 +146,7 @@ def _rocm_mxfp6_w6a16_linear_impl(
     out = torch.empty((M, n), dtype=torch.bfloat16, device=x.device)
     args = (x, w, w_scale, out, M, n, k_pad, x.stride(0), w.stride(0))
     args += (w_scale.stride(0), out.stride(0))
-    from .rocm_native_gluon import _mxfp6_mfma_kernel
+    from .rocm_gluon import _mxfp6_mfma_kernel
 
     bm, bn, kw, wn = _mfma_cfg(M, n, k_pad)
     grid = (triton.cdiv(M, bm), triton.cdiv(n, bn))
