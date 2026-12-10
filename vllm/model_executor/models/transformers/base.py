@@ -163,12 +163,16 @@ class PPMissingScalar(PPMissingLayer):
         return self.zero
 
 
+class EncoderClasses(NamedTuple):
+    encoder: type["PreTrainedModel"]
+    block: type[nn.Module] | None
+    """The outermost class in the encoder which requires `cu_seqlens`, if any."""
+
+
 class PreTrainedModelClasses(NamedTuple):
     decoder: type["PreTrainedModel"]
-    encoders: dict[str, type["PreTrainedModel"]]
-    """Modality -> encoder class, for each modality that has one."""
-    encoder_blocks: list[type[nn.Module]]
-    """The outermost classes in the encoders which batch inputs by `cu_seqlens`."""
+    encoders: dict[str, EncoderClasses]
+    """Modality -> encoder classes, for each modality that has an encoder."""
 
 
 class Base(
@@ -348,36 +352,24 @@ class Base(
 
     def _find_encoder_classes(
         self, model: "PreTrainedModel"
-    ) -> dict[str, type["PreTrainedModel"]]:
-        """Find the encoder class of each modality `model` has one for.
+    ) -> dict[str, EncoderClasses]:
+        """Find the encoder classes of each modality `model` has an encoder for.
 
         Text models have none. Multi-modal ones override this.
         """
         return {}
 
-    def _find_encoder_block_classes(
-        self, model: "PreTrainedModel"
-    ) -> list[type[nn.Module]]:
-        """Find the classes in the encoders of `model` which batch inputs by
-        `cu_seqlens`.
-
-        Text models have none. Multi-modal ones override this.
-        """
-        return []
-
     @cached_property
     def _pre_trained_model_classes(self) -> PreTrainedModelClasses:
-        """The decoder class, the encoder class of each modality that has one and the
-        encoder block classes.
+        """The decoder class and the encoder classes of each modality that has them.
 
-        All come from a single throwaway model, since building one is not cheap.
+        Both come from a single throwaway model, since building one is not cheap.
         """
         with torch.device("meta"):
             model: PreTrainedModel = AutoModel.from_config(**self._from_config_kwargs)
         model_classes = PreTrainedModelClasses(
             decoder=type(model.get_decoder()),
             encoders=self._find_encoder_classes(model),
-            encoder_blocks=self._find_encoder_block_classes(model),
         )
         del model
 

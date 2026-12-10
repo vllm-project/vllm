@@ -407,12 +407,6 @@ def _is_tensor_type(annotation: object) -> bool:
     )
 
 
-def requires_cu_seqlens(module: nn.Module) -> bool:
-    """Does `module` always attend to sequences packed by `cu_seqlens`?"""
-    param = inspect.signature(module.forward).parameters.get("cu_seqlens")
-    return param is not None and param.default is param.empty
-
-
 def infer_dynamic_arg_dims(cls: type[nn.Module], dim: int = 0) -> "DynamicArgDims":
     """Infer `dynamic_arg_dims` from the signature of `cls.forward`.
 

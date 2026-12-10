@@ -16,6 +16,7 @@
 # limitations under the License.
 """Transformers modeling backend mixin for multi-modal models."""
 
+import inspect
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -66,9 +67,9 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .base import VLLM_ATTN_ATTR, Base
+from .base import VLLM_ATTN_ATTR, Base, EncoderClasses
 from .fusers.attention import VLLM_MM_ENCODER_ATTN_IMPL
-from .utils import infer_dynamic_arg_dims, requires_cu_seqlens
+from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -1222,6 +1223,12 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         )
 
 
+def requires_cu_seqlens(module: torch.nn.Module) -> bool:
+    """Does `module` always attend to sequences packed by `cu_seqlens`?"""
+    param = inspect.signature(module.forward).parameters.get("cu_seqlens")
+    return param is not None and param.default is param.empty
+
+
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
@@ -1344,17 +1351,21 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _find_encoder_classes(
         self, model: "PreTrainedModel"
-    ) -> dict[str, type["PreTrainedModel"]]:
+    ) -> dict[str, EncoderClasses]:
         """Modalities whose encoder cannot be told apart from the model itself are
         omitted, as are those `get_encoder` rejects or has no encoder for."""
-        encoder_classes: dict[str, type[PreTrainedModel]] = {}
+        encoder_classes: dict[str, EncoderClasses] = {}
         for modality in _MODALITY_TO_TOKEN_TYPE_ID:
             try:
                 encoder = model.get_encoder(modality=modality)
             except (TypeError, ValueError):
                 continue
             if encoder is not None and type(encoder) is not type(model):
-                encoder_classes[modality] = type(encoder)
+                # Modules are visited outermost first
+                blocks = (type(m) for m in encoder.modules() if requires_cu_seqlens(m))
+                encoder_classes[modality] = EncoderClasses(
+                    type(encoder), next(blocks, None)
+                )
         return encoder_classes
 
     @contextmanager
@@ -1390,7 +1401,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # One encoder often serves several modalities, and may only be skipped when
         # all of them are disabled, so mark it once for the whole set
         modalities_by_encoder = defaultdict(set)
-        for modality, encoder_cls in encoder_classes.items():
+        for modality, (encoder_cls, _) in encoder_classes.items():
             if modality in supported_modalities:
                 modalities_by_encoder[encoder_cls].add(modality)
 
@@ -1435,35 +1446,22 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 "dynamic dimension (e.g. sequence length, number of patches).\n"
                 "Please report any issues you encounter to help us improve it."
             )
-            # Encoders batching images by `cu_seqlens` derive it from `grid_thw` with
-            # data-dependent ops, so only their blocks are compiled, like native vLLM
-            dynamic_arg_dims = {
-                # The sequence is dim -2 whether or not there is a batch dimension
-                cls: infer_dynamic_arg_dims(cls, dim=-2) | {"cu_seqlens": 0}
-                for cls in self._pre_trained_model_classes.encoder_blocks
-            } or {cls: infer_dynamic_arg_dims(cls) for cls in encoder_classes.values()}
-            for cls, arg_dims in dynamic_arg_dims.items():
+            # One encoder can serve several modalities, and must only be decorated once
+            for encoder_cls, block_cls in dict.fromkeys(encoder_classes.values()):
+                # Encoders batching images by `cu_seqlens` derive it with data-dependent
+                # ops, so only their blocks are compiled, like native vLLM
+                if block_cls is None:
+                    dynamic_arg_dims = infer_dynamic_arg_dims(encoder_cls)
+                else:
+                    # The sequence is dim -2 whether or not there is a batch dimension
+                    dynamic_arg_dims = infer_dynamic_arg_dims(block_cls, dim=-2)
+                    dynamic_arg_dims["cu_seqlens"] = 0
                 self._decorate_cls_for_torch_compile(
-                    cls=cls,
-                    dynamic_arg_dims=arg_dims,
+                    cls=block_cls or encoder_cls,
+                    dynamic_arg_dims=dynamic_arg_dims,
                     enable_if=should_torch_compile_mm_encoder,
                     is_encoder=True,
                 )
-
-    def _find_encoder_block_classes(
-        self, model: "PreTrainedModel"
-    ) -> list[type[torch.nn.Module]]:
-        """Modules are visited outermost first, so only the first of each nest of
-        modules taking `cu_seqlens` is kept."""
-        names: list[str] = []
-        classes: dict[type[torch.nn.Module], None] = {}
-        for name, module in model.named_modules():
-            if requires_cu_seqlens(module) and not (
-                any(name.startswith(f"{outer}.") for outer in names)
-            ):
-                names.append(name)
-                classes[type(module)] = None
-        return list(classes)
 
     def _create_attention_instances(self, prefix: str = ""):
         super()._create_attention_instances(prefix)
