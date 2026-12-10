@@ -408,13 +408,6 @@ const DEFINITIONS: &[Definition] = &[
         labels: &["tier"],
         kind: Kind::Counter,
     },
-    Definition {
-        name: "vllm:kv_offload_tiering_paced_blocks_evicted",
-        help: "Number of blocks whose paced store to a secondary tier was dropped because \
-               the primary tier evicted them first",
-        labels: &["tier"],
-        kind: Kind::Counter,
-    },
     // `KVCRSecondaryTierManager.build_metric_definitions`, declared only with
     // `enable_telemetry`, which only then reports them.
     Definition {

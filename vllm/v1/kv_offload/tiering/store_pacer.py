@@ -1,32 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Cascade pacing: background stores to storage tiers yield to reads.
+"""StorePacer: a storage tier's stores yield to its reads.
 
-Stores wait in a per-tier queue and go out in small slices while no promotion
-or lookup waits on the tier, with a StoreWindow bounding the slices in flight. Past a
-queue ceiling they stop yielding and catch up in larger stores. Queued keys
-are claimed only when sent, so the primary tier can still evict them.
+A tier hands its store jobs to the pacer, which sends them back to the tier in
+small slices while no load or lookup waits on it, with a StoreWindow bounding
+the slices in flight. Past a queue ceiling, stores catch up in larger slices.
 """
 
 import statistics
+import time
 from collections import deque
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass
 
-from vllm.v1.kv_offload.base import OffloadKey, ReqContext
-from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
-from vllm.v1.kv_offload.tiering.base import JobId
+import numpy as np
+
+from vllm.v1.kv_offload.base import OffloadKey
+from vllm.v1.kv_offload.tiering.base import JobId, JobResult, TransferJob
 
 # Store size while stores yield to reads, so a promotion that arrives waits
 # behind at most this many keys.
 STORE_SLICE_MAX_KEYS = 4
 
-# Queued keys hold no primary pin and can be evicted before they are stored,
-# so stores stop yielding past this fraction of primary chunks queued, and
-# never below STORE_YIELD_MIN_QUEUED_KEYS.
+# Stores start catching up once this many keys are queued: this fraction of
+# primary chunks, and never below STORE_YIELD_MIN_QUEUED_KEYS.
 STORE_YIELD_MAX_QUEUED_FRAC = 0.1
 STORE_YIELD_MIN_QUEUED_KEYS = 32
 
-# Keys per store once stores stop yielding.
+# Keys per store while stores catch up.
 STORE_CATCH_UP_MAX_KEYS = 32
 
 # Upper bound of StoreWindow.limit, in slices.
@@ -242,30 +243,209 @@ class StoreWindow:
         self._hold_left = self._hold_rounds
 
 
-@dataclass
-class QueuedCascade:
-    req_context: ReqContext
-    # Keys awaiting submission, each with the primary chunk it holds, if any.
-    entries: list[tuple[OffloadKey, ChunkStatus | None]]
+@dataclass(eq=False, repr=False)
+class StoreSlice:
+    """Keys of one store job that the tier sends as one transfer."""
+
+    job: TransferJob
+    keys: list[OffloadKey]
+    chunk_ids: np.ndarray
+
+    def __repr__(self) -> str:
+        return f"StoreSlice(job_id={self.job.job_id}, keys={len(self.keys)})"
+
+
+@dataclass(eq=False)
+class _PacedJob:
+    job: TransferJob
+    keys: list[OffloadKey]
+    # Index of the first key not yet sent in a slice.
+    next_key: int = 0
+    slices_in_flight: int = 0
+    success: bool = True
+    transfer_time: float | None = None
+    transfer_bytes: int = 0
+
+    @property
+    def done(self) -> bool:
+        return self.next_key == len(self.keys) and self.slices_in_flight == 0
 
 
 @dataclass
-class InFlightCascade:
-    num_keys: int
-    submitted_at: float
+class _SentSlice:
+    paced: _PacedJob
+    sent_at: float
     catch_up: bool
-    # Slices in flight once this one went out, if it feeds StoreWindow.
+    # Slices in flight once this one went out, if it feeds the StoreWindow.
     sent_in_flight: int | None = None
 
 
-@dataclass
-class TierPace:
-    queue: deque[QueuedCascade] = field(default_factory=deque)
-    queued_keys: int = 0
-    inflight: dict[JobId, InFlightCascade] = field(default_factory=dict)
-    window: StoreWindow = field(default_factory=StoreWindow)
+class StorePacer:
+    """Queues a storage tier's store jobs and sends them back to it in slices,
+    holding them while loads or lookups wait on the tier.
 
-    def reset_queued(self) -> None:
-        """Drop unsubmitted cascades on cache reset."""
-        self.queue.clear()
-        self.queued_keys = 0
+    The tier calls ``submit_store()`` instead of starting the transfer, reports
+    its loads and RETRY lookups, calls ``release_stores()`` from
+    ``on_schedule_end()``, and reports each finished slice. A store job's
+    result is returned by ``take_finished()`` once all its slices finish.
+    """
+
+    def __init__(
+        self,
+        submit_slice: Callable[[StoreSlice], None],
+        num_primary_chunks: int,
+        block_size_bytes: int,
+    ) -> None:
+        """Args:
+        submit_slice: Starts the tier's transfer of one slice.
+        num_primary_chunks: Chunks in the primary tier.
+        block_size_bytes: Bytes of one primary chunk.
+
+        """
+        self._submit_slice = submit_slice
+        self._block_size_bytes = block_size_bytes
+        self._yield_max = max(
+            STORE_YIELD_MIN_QUEUED_KEYS,
+            int(STORE_YIELD_MAX_QUEUED_FRAC * num_primary_chunks),
+        )
+        # Past the yield limit, each this many more queued keys allow one more
+        # slice in flight, until slices in flight hold twice the limit.
+        self._catch_up_step = max(1, self._yield_max // 4)
+        self._catch_up_max = max(1, 2 * self._yield_max // STORE_CATCH_UP_MAX_KEYS)
+        self._queue: deque[_PacedJob] = deque()
+        self._queued_keys = 0
+        self._in_flight: dict[StoreSlice, _SentSlice] = {}
+        # Load jobs submitted to the tier and not finished yet.
+        self._loads: set[JobId] = set()
+        # Whether a lookup on the tier returned RETRY since the last release.
+        self._lookup_retried = False
+        self._finished: list[JobResult] = []
+        self._window = StoreWindow()
+
+    def submit_store(self, job: TransferJob) -> None:
+        paced = _PacedJob(job, list(job.keys))
+        if not paced.keys:
+            self._finished.append(JobResult(job_id=job.job_id, success=True))
+            return
+        self._queue.append(paced)
+        self._queued_keys += len(paced.keys)
+
+    def on_load_submitted(self, job_id: JobId) -> None:
+        self._loads.add(job_id)
+
+    def on_load_finished(self, job_id: JobId) -> None:
+        self._loads.discard(job_id)
+
+    def on_lookup_retry(self) -> None:
+        """Report that a lookup on the tier returned RETRY: a read is waiting
+        on it."""
+        self._lookup_retried = True
+
+    def release_stores(self) -> None:
+        """Send as many queued slices as the tier's reads and the window allow.
+
+        Call once per step, after the step's loads were submitted.
+        """
+        has_reads = bool(self._loads) or self._lookup_retried
+        self._lookup_retried = False
+        newly_sent: list[_SentSlice] = []
+        while self._queue:
+            catching_up = self._queued_keys > self._yield_max
+            n = len(self._in_flight)
+            allowed = self._window.slices_allowed(n)
+            restarting = self._window.restarting
+            if has_reads:
+                # Reads go first; past the yield limit one slice stays in
+                # flight so the queue keeps draining.
+                cap = 1 if catching_up else 0
+            else:
+                excess = max(0, self._queued_keys - self._yield_max)
+                cap = max(1 + excess // self._catch_up_step, allowed)
+                if catching_up:
+                    cap = min(cap, self._catch_up_max)
+            if n >= cap:
+                break
+            sent = self._send_slice(catching_up)
+            if not (catching_up or restarting) and sent:
+                newly_sent.append(sent)
+        # Catch-up slices share the tier, so slices sent beside them say
+        # nothing about the window's own throughput.
+        if newly_sent and not any(s.catch_up for s in self._in_flight.values()):
+            for sent in newly_sent:
+                sent.sent_in_flight = len(self._in_flight)
+        if not self._in_flight and not self._queue:
+            self._window.mark_idle()
+
+    def on_slice_finished(
+        self,
+        store_slice: StoreSlice,
+        success: bool,
+        transfer_time: float | None,
+        transfer_bytes: int | None,
+    ) -> None:
+        sent = self._in_flight.pop(store_slice)
+        paced = sent.paced
+        paced.slices_in_flight -= 1
+        paced.success = paced.success and success
+        if transfer_time is not None:
+            paced.transfer_time = (paced.transfer_time or 0.0) + transfer_time
+        if transfer_bytes is None:
+            transfer_bytes = len(store_slice.keys) * self._block_size_bytes
+        paced.transfer_bytes += transfer_bytes
+        if success and sent.sent_in_flight is not None:
+            self._window.on_slice_done(
+                time.monotonic() - sent.sent_at, transfer_bytes, sent.sent_in_flight
+            )
+        self._window.on_store_done(len(self._in_flight))
+        if paced.done:
+            self._finish(paced)
+
+    def take_finished(self) -> list[JobResult]:
+        """Return the results of store jobs whose slices have all finished."""
+        finished, self._finished = self._finished, []
+        return finished
+
+    def cancel_queued(self) -> None:
+        """Fail the unsent part of every queued store job, and restart the
+        window once the slices in flight finish."""
+        for paced in self._queue:
+            paced.next_key = len(paced.keys)
+            paced.success = False
+            if paced.done:
+                self._finish(paced)
+        self._queue.clear()
+        self._queued_keys = 0
+        self._lookup_retried = False
+        for sent in self._in_flight.values():
+            sent.sent_in_flight = None
+        self._window = StoreWindow()
+
+    def _send_slice(self, catch_up: bool) -> _SentSlice | None:
+        """Send the next slice of the oldest queued job, and return it if it
+        is a full slice that may feed the window."""
+        paced = self._queue[0]
+        size = STORE_CATCH_UP_MAX_KEYS if catch_up else STORE_SLICE_MAX_KEYS
+        start = paced.next_key
+        stop = min(start + size, len(paced.keys))
+        paced.next_key = stop
+        if stop == len(paced.keys):
+            self._queue.popleft()
+        self._queued_keys -= stop - start
+        store_slice = StoreSlice(
+            paced.job, paced.keys[start:stop], paced.job.chunk_ids[start:stop]
+        )
+        sent = _SentSlice(paced, time.monotonic(), catch_up)
+        paced.slices_in_flight += 1
+        self._in_flight[store_slice] = sent
+        self._submit_slice(store_slice)
+        return sent if stop - start == STORE_SLICE_MAX_KEYS else None
+
+    def _finish(self, paced: _PacedJob) -> None:
+        self._finished.append(
+            JobResult(
+                job_id=paced.job.job_id,
+                success=paced.success,
+                transfer_time=paced.transfer_time,
+                transfer_bytes=paced.transfer_bytes,
+            )
+        )
