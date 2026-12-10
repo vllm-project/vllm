@@ -1020,10 +1020,13 @@ async fn chat_completions_with_tools_returns_400_without_tool_parser() {
     }
 }
 
-/// A malformed field is located like FastAPI's `loc` (`body.<path>`) on every
-/// route, including fields Serde reads through a `#[serde(flatten)]` member.
-/// `/v1/messages` answers in the Anthropic error shape, which has no `param`,
-/// so its path shows in the message.
+/// A malformed field is located in FastAPI's `loc` form (`body.<path>`) on
+/// every route, including fields Serde reads through a `#[serde(flatten)]`
+/// member. The location names the field Rust's reader rejected: where Rust
+/// accepts a value Python rejects (an integer `role`, a `mode` object), it
+/// names the next malformed field rather than Python's. `/v1/messages` answers
+/// in the Anthropic error shape, which has no `param`, so its path shows in the
+/// message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn malformed_fields_are_located_through_flattened_members() {

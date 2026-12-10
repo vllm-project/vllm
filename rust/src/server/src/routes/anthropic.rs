@@ -9,9 +9,7 @@ mod validate;
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use tracing_futures::Instrument as _;
@@ -26,18 +24,17 @@ use self::types::{
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, text_request_error};
-use crate::json_body::JsonBody;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, sse_response};
+use crate::utils::{Json, resolve_request_context, sse_response};
 
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<JsonBody, JsonRejection>,
+    body: Result<Json<MessagesInput>, ApiError>,
 ) -> Result<impl IntoResponse, AnthropicError> {
-    let body: MessagesInput = body.map_err(ApiError::from)?.parse()?;
+    let Json(body) = body?;
     let model_resolution = state.resolve_model_with_loras(Some(&body.model)).await;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_chat_request(body, &model_resolution, ctx)?;
@@ -64,9 +61,9 @@ pub(super) async fn count_tokens(
 pub(super) async fn messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<JsonBody, JsonRejection>,
+    body: Result<Json<MessagesRequest>, ApiError>,
 ) -> Result<Response, AnthropicError> {
-    let body: MessagesRequest = body.map_err(ApiError::from)?.parse()?;
+    let Json(body) = body?;
     let model_resolution = state
         .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
         .await;

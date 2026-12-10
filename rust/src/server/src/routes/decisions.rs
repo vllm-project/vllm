@@ -16,9 +16,7 @@ mod types;
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use indexmap::IndexMap;
@@ -34,15 +32,14 @@ use self::types::{
 };
 use crate::error::{ApiError, bail_invalid_request};
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, unix_timestamp};
+use crate::utils::{Json, resolve_request_context, unix_timestamp};
 
 /// Answer every question of one request, each as its own engine request.
 pub async fn decisions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    request: Result<Json<DecisionRequest>, JsonRejection>,
+    Json(request): Json<DecisionRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = request?;
     let reads = (state.decisions()).expect("the route is registered only with a read strategy");
     let ctx = resolve_request_context(&headers, "decision-", None)?;
     let lora_resolution = state.resolve_model_with_loras(Some(&request.model)).await;
@@ -97,9 +94,8 @@ pub async fn decisions(
 pub async fn systemone(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    request: Result<Json<StructuredDecisionRequest>, JsonRejection>,
+    Json(request): Json<StructuredDecisionRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = request?;
     let reads = (state.decisions()).expect("the route is registered only with a read strategy");
     let ctx = resolve_request_context(&headers, "decision-", request.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;

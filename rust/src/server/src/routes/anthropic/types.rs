@@ -27,7 +27,7 @@ pub(in crate::routes) struct MessagesInput {
 
 #[derive(Debug, Deserialize)]
 pub(in crate::routes) struct MessagesRequest {
-    #[serde(flatten, deserialize_with = "crate::json_body::flattened")]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     pub(super) input: MessagesInput,
     pub(super) max_tokens: u32,
     pub(super) min_tokens: Option<u32>,
@@ -219,7 +219,7 @@ pub(super) struct ClientTool {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ToolChoice {
-    #[serde(flatten, deserialize_with = "crate::json_body::flattened")]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     pub(super) kind: ToolChoiceKind,
     #[serde(default)]
     pub(super) disable_parallel_tool_use: Option<bool>,

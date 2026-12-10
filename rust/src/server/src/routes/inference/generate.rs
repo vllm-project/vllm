@@ -11,9 +11,7 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
@@ -53,16 +51,17 @@ use crate::routes::openai::utils::validate_n_limit;
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
 use crate::utils::npy_base64;
-use crate::utils::{openai_sse_stream, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    Json, openai_sse_stream, resolve_request_context, sse_response, unix_timestamp,
+};
 
 /// Validate one token-in/token-out request and proxy it into the shared
 /// `vllm-text` stack.
 pub async fn generate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<GenerateRequest>, JsonRejection>,
+    Json(mut body): Json<GenerateRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(mut body) = body?;
     let request_context =
         resolve_request_context(&headers, "generate-tokens-", body.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(body.model.as_deref()).await;

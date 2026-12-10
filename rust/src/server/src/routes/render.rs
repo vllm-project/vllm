@@ -5,9 +5,8 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::Router;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::from_fn;
@@ -20,7 +19,6 @@ use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
-use crate::json_body::JsonBody;
 use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
@@ -38,7 +36,7 @@ use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
     ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
 };
-use crate::utils::{resolve_request_context, unix_timestamp};
+use crate::utils::{Json, resolve_request_context, unix_timestamp};
 
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
     Router::new()
@@ -232,9 +230,8 @@ pub(crate) async fn lower_chat_render_request<S: RenderContext>(
 pub(crate) async fn render_chat<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    Json(body): Json<ChatCompletionRequest>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let Json(body) = body?;
     let n = body.n;
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
@@ -277,7 +274,7 @@ fn resolve_mm_payload(mm_payload: Option<MmPayload>, return_mm_kwargs: Option<bo
 /// carries.
 #[derive(Deserialize)]
 pub(crate) struct MessagesRenderRequest {
-    #[serde(flatten, deserialize_with = "crate::json_body::flattened")]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     request: MessagesRequest,
     mm_payload: Option<MmPayload>,
     return_mm_kwargs: Option<bool>,
@@ -292,13 +289,12 @@ pub(crate) struct MessagesRenderRequest {
 pub(crate) async fn render_messages<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<JsonBody, JsonRejection>,
-) -> Result<Json<GenerateRequest>, ApiError> {
-    let MessagesRenderRequest {
+    Json(MessagesRenderRequest {
         request,
         mm_payload,
         return_mm_kwargs,
-    } = body?.parse()?;
+    }): Json<MessagesRenderRequest>,
+) -> Result<Json<GenerateRequest>, ApiError> {
     let model = request.model().to_string();
     let lora_resolution = state.resolve_model(Some(&model)).await;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
@@ -334,7 +330,7 @@ pub(crate) async fn render_messages<S: RenderContext>(
 /// carries.
 #[derive(Deserialize)]
 pub(crate) struct ResponsesRenderRequest {
-    #[serde(flatten, deserialize_with = "crate::json_body::flattened")]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     request: ResponsesRequest,
     mm_payload: Option<MmPayload>,
     return_mm_kwargs: Option<bool>,
@@ -349,13 +345,12 @@ pub(crate) struct ResponsesRenderRequest {
 pub(crate) async fn render_responses<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<JsonBody, JsonRejection>,
-) -> Result<Json<GenerateRequest>, ApiError> {
-    let ResponsesRenderRequest {
+    Json(ResponsesRenderRequest {
         request,
         mm_payload,
         return_mm_kwargs,
-    } = body?.parse()?;
+    }): Json<ResponsesRenderRequest>,
+) -> Result<Json<GenerateRequest>, ApiError> {
     if request.previous_response_id.is_some() {
         bail_invalid_request!(
             param = "previous_response_id",
@@ -398,9 +393,8 @@ pub(crate) async fn render_responses<S: RenderContext>(
 pub(crate) async fn render_completion<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<CompletionRequest>, JsonRejection>,
+    Json(body): Json<CompletionRequest>,
 ) -> Result<Json<Vec<GenerateRequest>>, ApiError> {
-    let Json(body) = body?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model(requested_model).await;
     let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();

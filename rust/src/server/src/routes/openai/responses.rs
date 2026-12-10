@@ -22,8 +22,6 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
@@ -44,20 +42,18 @@ use self::types::{
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, engine_error, server_error};
-use crate::json_body::JsonBody;
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{EventExt as _, Json, resolve_request_context, sse_response, unix_timestamp};
 
 /// Create one response (`POST /v1/responses`).
 pub async fn create_responses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<JsonBody, JsonRejection>,
+    Json(body): Json<ResponsesRequest>,
 ) -> Result<Response, ApiError> {
-    let body: ResponsesRequest = body?.parse()?;
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
     let lora_resolution = state
