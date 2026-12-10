@@ -186,6 +186,27 @@ def test_uniform_prq_config_checks_recipe_fields(b12x_stub, extra, error, form):
         ModelOptMixedPrecisionConfig.from_config(cfg)
 
 
+@pytest.mark.parametrize("algo", ["PRQ2", "nrv2"])
+def test_uniform_prq_in_producer_config_json(algo):
+    """config.json in the ModelOpt producer form (`quantization` inside
+    `quantization_config`) with a top-level PRQ or old NRV name selects the
+    mixed-precision method."""
+    from transformers import PreTrainedConfig
+
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
+    quant = {
+        "producer": {"name": "modelopt"},
+        "quantization": {"quant_algo": algo, "group_size": 128},
+    }
+    hf_config = PreTrainedConfig(quantization_config=quant)
+    convertor = ModelArchConfigConvertorBase(hf_config, hf_config)
+    convertor._normalize_quantization_config(hf_config)
+    assert hf_config.quantization_config["quant_method"] == "modelopt_mixed"
+
+
 @pytest.mark.parametrize("form", ["hf_quant_config", "config_json"])
 def test_uniform_old_nrv_name_loads_as_prq(b12x_stub, form):
     """A top-level NRV2 (the old name) selects the mixed-precision config and
@@ -2621,9 +2642,10 @@ def test_prq_repack_rewrites_only_seed_headers(tmp_path):
             assert torch.equal(new[key].view(torch.uint8), tensor.view(torch.uint8))
     with pytest.raises(FileExistsError):
         repack(src, dst)
-    # A shard without seeds is copied as it is.
+    # A shard without seeds is copied as it is (copy2 keeps the mtime).
     shard = "sub/s.safetensors"
     assert (dst / shard).read_bytes() == (src / shard).read_bytes()
+    assert (dst / shard).stat().st_mtime_ns == (src / shard).stat().st_mtime_ns
 
 
 def test_prq_repack_rejects_bad_headers(tmp_path):
