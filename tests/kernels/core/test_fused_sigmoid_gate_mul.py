@@ -4,9 +4,10 @@
 import pytest
 import torch
 
-from vllm.kernels.triton.fused_sigmoid_gate_mul import (
-    fused_sigmoid_gate_mul,
-    fused_sigmoid_gate_mul_fp8_block,
+from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -40,7 +41,8 @@ def test_fused_sigmoid_gate_mul_correctness(shape: tuple[int, int], dtype: torch
     # Scale the gate to exercise both tails of the sigmoid.
     gate = torch.randn(num_tokens, hidden, dtype=dtype, device="cuda") * 4
 
-    result = fused_sigmoid_gate_mul(x, gate)
+    result, scale = fused_sigmoid_gate_mul(x, gate)
+    assert scale is None
     reference = x * torch.sigmoid(gate)
 
     if result.numel() > 0:
@@ -59,7 +61,7 @@ def test_fused_sigmoid_gate_mul_offset_row_view():
     base_g = torch.randn(65, 1023, dtype=torch.bfloat16, device="cuda")
     x, gate = base_x[1:], base_g[1:]
 
-    result = fused_sigmoid_gate_mul(x, gate)
+    result, _ = fused_sigmoid_gate_mul(x, gate)
     reference = x * torch.sigmoid(gate)
 
     torch.testing.assert_close(result, reference, atol=1e-2, rtol=1e-2)
@@ -72,7 +74,7 @@ def test_fused_sigmoid_gate_mul_fallback_noncontiguous():
     gate = torch.randn(64, 256, dtype=torch.float32).t()
     assert not x.is_contiguous()
 
-    result = fused_sigmoid_gate_mul(x, gate)
+    result, _ = fused_sigmoid_gate_mul(x, gate)
     expected = x * torch.sigmoid(gate)
 
     torch.testing.assert_close(result, expected, atol=0.0, rtol=0.0)
@@ -103,9 +105,10 @@ def test_fused_sigmoid_gate_mul_fp8_matches_chain(shape: tuple[int, int]):
     scale = torch.tensor([0.02], device="cuda")
 
     ref_q, _ = ops.scaled_fp8_quant(
-        fused_sigmoid_gate_mul(x, gate), scale, group_shape=(-1, -1)
+        fused_sigmoid_gate_mul(x, gate)[0], scale, group_shape=(-1, -1)
     )
-    q = fused_sigmoid_gate_mul(x, gate, scale)
+    q, out_scale = fused_sigmoid_gate_mul(x, gate, scale, kFp8StaticTensorSym)
+    assert out_scale is scale
 
     assert q.dtype == torch.float8_e4m3fn
     assert ref_q.float().abs().max().item() == 448.0
@@ -137,7 +140,8 @@ def test_fused_sigmoid_gate_mul_fp8_strided_gate_falls_back():
     ref_q, _ = ops.scaled_fp8_quant(
         x * torch.sigmoid(gate), scale, group_shape=(-1, -1)
     )
-    q = fused_sigmoid_gate_mul(x, gate, scale)
+    q, out_scale = fused_sigmoid_gate_mul(x, gate, scale, kFp8StaticTensorSym)
+    assert out_scale is scale
 
     assert q.dtype == torch.float8_e4m3fn
     assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
@@ -167,14 +171,14 @@ def test_fused_sigmoid_gate_mul_block_fp8_matches_chain(shape, strided_gate, dty
     gate = torch.randn(gate_shape, generator=generator, dtype=dtype, device="cuda")[
         :, : shape[1]
     ]
-    q, scale = fused_sigmoid_gate_mul_fp8_block(x, gate)
+    q, scale = fused_sigmoid_gate_mul(x, gate, key=kFp8Dynamic128Sym)
     assert q.shape == x.shape
     assert q.dtype == torch.float8_e4m3fn
     assert scale.shape == (shape[0], shape[1] // 128)
     if not q.numel():
         return
     ref_q, ref_scale = per_token_group_quant_fp8(
-        fused_sigmoid_gate_mul(x, gate),
+        fused_sigmoid_gate_mul(x, gate)[0],
         128,
         column_major_scales=True,
         use_ue8m0=False,

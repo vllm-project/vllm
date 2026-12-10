@@ -18,10 +18,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
-from vllm.kernels.triton.fused_sigmoid_gate_mul import (
-    fused_sigmoid_gate_mul,
-    fused_sigmoid_gate_mul_fp8_block,
-)
+from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -489,30 +486,20 @@ class Qwen3NextAttention(nn.Module):
         if gate is not None:
             if not self.use_fused_output_gate:
                 attn_output = attn_output * torch.sigmoid(gate)
-            elif get_input_quant_key(self.o_proj) == kFp8StaticTensorSym:
-                # Sigmoid gate, fused with o_proj's static FP8 input quant.
-                scale = self.o_proj.input_scale
-                attn_output = QuantizedActivation(
-                    data=fused_sigmoid_gate_mul(attn_output, gate, scale),
-                    scale=scale,
-                    orig_dtype=attn_output.dtype,
-                    orig_shape=attn_output.shape,
-                    quant_key=kFp8StaticTensorSym,
-                )
-            elif (
-                current_platform.is_cuda()
-                and get_input_quant_key(self.o_proj) == kFp8Dynamic128Sym
+            elif (key := get_input_quant_key(self.o_proj)) == kFp8StaticTensorSym or (
+                current_platform.is_cuda() and key == kFp8Dynamic128Sym
             ):
-                data, scale = fused_sigmoid_gate_mul_fp8_block(attn_output, gate)
+                scale = self.o_proj.input_scale if key == kFp8StaticTensorSym else None
+                data, scale = fused_sigmoid_gate_mul(attn_output, gate, scale, key)
                 attn_output = QuantizedActivation(
                     data=data,
                     scale=scale,
                     orig_dtype=attn_output.dtype,
                     orig_shape=attn_output.shape,
-                    quant_key=kFp8Dynamic128Sym,
+                    quant_key=key,
                 )
             else:
-                attn_output = fused_sigmoid_gate_mul(attn_output, gate)
+                attn_output, _ = fused_sigmoid_gate_mul(attn_output, gate)
         output, _ = self.o_proj(attn_output)
         return output
 
