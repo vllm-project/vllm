@@ -65,22 +65,12 @@ def _temporary_replayssm_autotune_state(
     prepare_dummy_block_tables: bool = True,
 ) -> Generator[None]:
     from vllm.model_executor.layers.mamba.abstract import MambaBase
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
-    replayssm_types = (
-        MambaAttentionBackendEnum.MAMBA2,
-        MambaAttentionBackendEnum.GDN_ATTN,
-    )
     reset_tensors: list[torch.Tensor] = []
     for module in runner.get_model().modules():
-        # Mamba2 and GDN ReplaySSM layers share the tracker lifecycle.
-        if (
-            not isinstance(module, MambaBase)
-            or module.mamba_type not in replayssm_types
-            or not module.use_replayssm
-        ):
+        if not isinstance(module, MambaBase) or not module.use_replayssm:
             continue
-        assert getattr(module, "replayssm_buffer_len", None) is not None
+        assert module.replayssm_buffer_len is not None
         # The ring trackers are the last page state: cleared with the other states.
         for tensor in module.kv_cache:
             if tensor.numel():

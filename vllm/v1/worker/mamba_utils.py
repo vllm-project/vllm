@@ -16,7 +16,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -718,18 +717,13 @@ def _get_mamba_gpu_state_copy_funcs(
     state_copy_funcs = copy_funcs[spec.mamba_type]
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
-            spec.mamba_type
-            not in (
-                MambaAttentionBackendEnum.MAMBA2,
-                MambaAttentionBackendEnum.GDN_ATTN,
-            )
-            or len(spec.shapes) != 6
+            len(spec.shapes) != 6
             or len(spec.dtypes) != 6
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
-                "ReplaySSM trackers require two canonical Mamba2 or GDN "
-                "states, three ring states and the ring trackers"
+                "ReplaySSM trackers require two canonical states, three ring "
+                "states and the ring trackers"
             )
         # The rings and their trackers move together between block columns.
         state_copy_funcs += (get_temporal_copy_spec,) * 4
@@ -962,8 +956,8 @@ class MambaSpecDecodeGPUContext:
                     and attention.use_replayssm_trackers
                 )
                 # Tracker groups skip every layer's temporal-state copies, so the
-                # other Mamba layers may only hold conv states (Qwen4Exp's PLE
-                # short conv rolls back inside its widened conv window).
+                # other Mamba layers may only hold conv states (e.g. a short conv
+                # that rolls back inside its widened conv window).
                 has_baseline_temporal_state |= (
                     not uses_replayssm_trackers
                     and get_temporal_copy_spec in state_copy_funcs

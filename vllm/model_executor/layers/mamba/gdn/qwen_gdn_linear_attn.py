@@ -5,9 +5,9 @@
 import functools
 import itertools
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import ModuleType
-from typing import Literal
+from typing import Literal, Self
 
 import torch
 from einops import rearrange
@@ -38,6 +38,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    ReplaySSMPlan,
     get_mamba_prefill_checkpoint_alignment,
     get_mamba_prefill_checkpoint_grid,
 )
@@ -62,7 +63,10 @@ from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (
     gdn_prefill_conv,
     gdn_prefill_conv_supported,
 )
-from vllm.model_executor.layers.mamba.ops.gdn_replayssm import gdn_replayssm_verify
+from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
+    gdn_replayssm_materialize,
+    gdn_replayssm_verify,
+)
 from vllm.model_executor.layers.mamba.ops.hip_gdn_chunk import (
     chunk_gdn_hip_fwd,
     is_hip_gdn_available,
@@ -112,6 +116,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
 from vllm.v1.worker.workspace import current_workspace_manager
 
 # Optional ROCm AITER Triton kernels for the GDN decode path.
@@ -1141,6 +1146,47 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if vllm_config.cache_config.replayssm_buffer_len > GDN_MAX_BUFFER_LEN:
             return f"requires --replayssm-buffer-len <= {GDN_MAX_BUFFER_LEN}"
         return None
+
+    def make_replayssm_materializer(
+        self, layers: Sequence[Self], plan: ReplaySSMPlan
+    ) -> Callable[[int], None]:
+        # Per layer: the state's and the d, k and g rings' base pointers and
+        # slot strides.
+        tables: list[torch.Tensor] = []
+        for idx in range(1, 5):
+            states = [layer.kv_cache[idx] for layer in layers]
+            tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
+        state, d_ring, k_ring = self.kv_cache[1:4]
+        state_dtype, ring_dtype = state.dtype, d_ring.dtype
+        num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
+        num_k_heads, ring_buffer_len = k_ring.size(1), d_ring.size(2)
+
+        def materialize(num_reqs: int) -> None:
+            gdn_replayssm_materialize(
+                *tables,
+                *plan,
+                num_reqs=num_reqs,
+                state_dtype=state_dtype,
+                ring_dtype=ring_dtype,
+                num_k_heads=num_k_heads,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                ring_buffer_len=ring_buffer_len,
+            )
+
+        return materialize
+
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        assert isinstance(attn_metadata, GDNAttentionMetadata)
+        # Speculative verify rows replay the rings; every other row ran the
+        # prefill kernels, which rewrite the live checkpoint.
+        masks = attn_metadata.spec_sequence_masks_cpu
+        if masks is None:
+            return torch.ones(num_reqs, dtype=torch.bool, device="cpu")
+        return ~masks[:num_reqs]
 
     def _aiter_fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig

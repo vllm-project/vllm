@@ -12,6 +12,7 @@ import torch
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaBackendEnum, MambaConfig, MambaSSUAlgorithm
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     FlashInferSSUBackend,
@@ -95,14 +96,15 @@ def _replayssm_mixer(kv_cache, A, ring_start=None, committed=None):
     if ring_start is not None:
         kv_cache[TRACKERS_IDX][:, 0].copy_(ring_start)
         kv_cache[TRACKERS_IDX][:, 1].copy_(committed)
-    return SimpleNamespace(
-        kv_cache=kv_cache,
-        prefix="mixer",
-        replayssm_buffer_len=16,
-        A=A,
-        mamba_config=MambaConfig(backend=MambaBackendEnum.FLASHINFER),
-        use_flashinfer_replayssm=True,
-    )
+    mixer = MambaMixer2.__new__(MambaMixer2)
+    torch.nn.Module.__init__(mixer)
+    mixer.kv_cache = kv_cache
+    mixer.prefix = "mixer"
+    mixer.replayssm_buffer_len = 16
+    mixer.A = A
+    mixer.mamba_config = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
+    mixer.use_flashinfer_replayssm = True
+    return mixer
 
 
 @pytest.mark.parametrize("checkpointed", [False, True], ids=["replay", "checkpoint"])
