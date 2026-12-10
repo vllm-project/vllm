@@ -1039,6 +1039,7 @@ class Platform:
         # Compute attention page size for 1 token
         if model_config.use_mla:
             from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
+            from vllm.v1.attention.ops.octave_mla import row_bytes as octave3_row_bytes
             from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES
 
             mla_spec = MLAAttentionSpec(
@@ -1054,6 +1055,8 @@ class Platform:
                 state_content_bytes=(
                     mxfp4_row_bytes(model_config.get_head_size())
                     if cache_config.cache_dtype == "mxfp4_mla"
+                    else octave3_row_bytes(model_config.get_head_size())
+                    if cache_config.cache_dtype == "octave3_mla"
                     else DS_MLA_STATE_CONTENT_BYTES.get(cache_config.cache_dtype)
                 ),
             )
