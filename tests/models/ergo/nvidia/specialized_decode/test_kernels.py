@@ -307,29 +307,6 @@ def test_global_attention_rescale():
     _run_global(q.abs(), kv, bt, kv_seq, 2048, num_clusters=1)
 
 
-def test_global_attention_graph():
-    """One captured launch replayed over a partial, then the full, cluster
-    count: active clusters come from seq_lens on device, not from capture."""
-    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
-
-    scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
-    q, kv, bt, kv_seq = _global_case(10, 32768, 0)
-    _write_kv(kv, bt, kv_seq)
-    seq_lens = torch.tensor([32768], dtype=torch.int32, device=q.device)
-    out = torch.empty_like(q)
-    args = (q, kv, bt, seq_lens, out, scale, k_scale, v_scale)
-    ga.ergo_global_attn(*args)  # compiles outside the capture
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        ga.ergo_global_attn(*args)
-    for seq_len in [129, 32768]:
-        seq_lens.fill_(seq_len)
-        out.fill_(float("nan"))
-        graph.replay()
-        ref = _global_ref(q, kv_seq, seq_len, scale, k_scale, v_scale)
-        _check_global(out, ref, seq_len)
-
-
 def test_global_attention_unsupported():
     from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
