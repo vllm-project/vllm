@@ -33,6 +33,8 @@ def create_chat_embeddings(
     messages: list[ChatCompletionMessageParam],
     model: str,
     encoding_format: Literal["base64", "float"] | NotGiven = NOT_GIVEN,
+    continue_final_message: bool = False,
+    add_special_tokens: bool = False,
     padding: str | NotGiven = NOT_GIVEN,
 ) -> CreateEmbeddingResponse:
     """Convenience function for accessing vLLM's Chat Embeddings API,
@@ -45,6 +47,8 @@ def create_chat_embeddings(
             "messages": messages,
             "model": model,
             "encoding_format": encoding_format,
+            "continue_final_message": continue_final_message,
+            "add_special_tokens": add_special_tokens,
             "padding": padding,
         },
     )
@@ -158,8 +162,9 @@ def run_qwen3_vl(client: OpenAI, model: str):
         --max-model-len 8192
 
     vLLM renders the messages with the chat template settings saved in the
-    model's Sentence Transformers config, as Sentence Transformers does.
-    Without a system message, the chat template adds the instruction
+    model's Sentence Transformers config, as Sentence Transformers does, and
+    `add_special_tokens=True` appends the `<|endoftext|>` token that the model
+    pools. Without a system message, the chat template adds the instruction
     "Represent the user's input." Add a system message to use another one.
     """
     print("Text embedding output:")
@@ -175,6 +180,7 @@ def run_qwen3_vl(client: OpenAI, model: str):
         ],
         model=model,
         encoding_format="float",
+        add_special_tokens=True,
     )
     print_embeddings(response.data[0].embedding)
 
@@ -191,6 +197,7 @@ def run_qwen3_vl(client: OpenAI, model: str):
         ],
         model=model,
         encoding_format="float",
+        add_special_tokens=True,
     )
     print_embeddings(response.data[0].embedding)
 
@@ -208,6 +215,7 @@ def run_qwen3_vl(client: OpenAI, model: str):
         ],
         model=model,
         encoding_format="float",
+        add_special_tokens=True,
     )
     print_embeddings(response.data[0].embedding)
 

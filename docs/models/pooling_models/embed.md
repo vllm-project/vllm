@@ -259,7 +259,7 @@ Sentence Transformers (v5.4+) renders the message inputs of an embedding model w
 "processing_kwargs": {"chat_template": {"add_generation_prompt": true}}
 ```
 
-For a multimodal model, Sentence Transformers then tokenizes the prompt with the model's processor, which adds the tokenizer's special tokens unless the processor turns them off. Chat requests to such a model that leave `add_special_tokens` unset do the same with any chat template, so `Qwen/Qwen3-VL-Embedding-2B` gets the `<|endoftext|>` token that it pools. If your own chat template already adds these tokens, set `add_special_tokens` to `false`.
+For a multimodal model, Sentence Transformers then tokenizes the prompt with the model's processor, which adds the tokenizer's special tokens unless the prompt already starts with BOS. vLLM chat requests add them only when `add_special_tokens` is `true`, because most chat templates add them already. So chat requests to a checkpoint whose tokenizer adds tokens beyond its chat template need `"add_special_tokens": true` to get the same token ids as Sentence Transformers. For example, the tokenizer of `Qwen/Qwen3-VL-Embedding-2B` appends the `<|endoftext|>` token that the model pools, and e5-v's tokenizer adds `<|begin_of_text|>` at the start. Cohere `/v2/embed` requests can't set `add_special_tokens`, so they leave these tokens out.
 
 #### Examples
 
@@ -280,11 +280,17 @@ which will be treated as a single prompt to the model. Here is a convenience fun
         messages: list[ChatCompletionMessageParam],
         model: str,
         encoding_format: Union[Literal["base64", "float"], NotGiven] = NOT_GIVEN,
+        add_special_tokens: bool = False,
     ) -> CreateEmbeddingResponse:
         return client.post(
             "/embeddings",
             cast_to=CreateEmbeddingResponse,
-            body={"messages": messages, "model": model, "encoding_format": encoding_format},
+            body={
+                "messages": messages,
+                "model": model,
+                "encoding_format": encoding_format,
+                "add_special_tokens": add_special_tokens,
+            },
         )
     ```
 
@@ -303,8 +309,9 @@ Refer to the examples below for illustration.
     ```
 
     The model's chat template and the [settings in its Sentence Transformers config](#chat-settings-declared-by-sentence-transformers-checkpoints)
-    build the same prompt as Sentence Transformers, so the request only needs the user message. Without a system message,
-    the chat template adds the instruction "Represent the user's input." Add a system message to use another one.
+    build the same prompt as Sentence Transformers, so the request only needs the user message and `add_special_tokens`,
+    which appends the `<|endoftext|>` token that the model pools. Without a system message, the chat template adds the
+    instruction "Represent the user's input." Add a system message to use another one.
 
     ??? code
 
@@ -329,6 +336,7 @@ Refer to the examples below for illustration.
                 }
             ],
             encoding_format="float",
+            add_special_tokens=True,
         )
 
         print("Image+Text embedding output:", response.data[0].embedding)

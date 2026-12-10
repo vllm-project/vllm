@@ -329,11 +329,10 @@ class PoolingIOProcessor:
             template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
         )
         kwargs = chat_params.chat_template_kwargs
-        if (
-            kwargs.get("continue_final_message")
-            and "add_generation_prompt" not in requested_kwargs
-        ):
-            # Only one of the two flags can be on.
+        # Only one of the two flags can be on. As in `merge_kwargs`, `None` and
+        # "auto" leave `add_generation_prompt` unset.
+        requested_agp = requested_kwargs.get("add_generation_prompt")
+        if kwargs.get("continue_final_message") and requested_agp in (None, "auto"):
             chat_params = replace(
                 chat_params,
                 chat_template_kwargs=kwargs | {"add_generation_prompt": False},
