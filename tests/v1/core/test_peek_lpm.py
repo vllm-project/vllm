@@ -12,9 +12,6 @@ import random
 
 import pytest
 
-from tests.v1.kv_connector.unit.offloading_connector.utils import (  # noqa: F401
-    request_runner,
-)
 from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
@@ -749,9 +746,11 @@ def test_native_offloading_walk_ranks_by_the_cpu_tier():
     assert scheduler._peek_cached_tokens(list(scheduler.waiting))[0] == 128
 
 
-def test_tier_mirror_built_for_native_offloading(request_runner):
+def test_tier_mirror_built_for_native_offloading():
     # Against the real OffloadingConnector: the grid is its offloaded chunk.
-    runner = request_runner(
+    from tests.v1.kv_connector.unit.offloading_connector.utils import RequestRunner
+
+    runner = RequestRunner(
         block_size=16, num_gpu_blocks=64, async_scheduling=False, blocks_per_chunk=4
     )
     scheduler = runner.scheduler
@@ -767,9 +766,7 @@ def test_tier_mirror_built_for_native_offloading(request_runner):
 
 def test_tier_mirror_built_for_simple_cpu_offloading():
     scheduler = _lmcache_scheduler()
-    scheduler.vllm_config.kv_transfer_config.kv_connector = (
-        "SimpleCPUOffloadConnector"
-    )
+    scheduler.vllm_config.kv_transfer_config.kv_connector = "SimpleCPUOffloadConnector"
     mirror = scheduler._make_tier_mirror()
     assert mirror is not None and mirror.chunk_blocks == 0
     # Its per-block events: each block an entry, loaded per block.
@@ -794,3 +791,23 @@ def test_tier_mirror_built_for_simple_cpu_offloading():
     assert mirror.chunk_blocks == 1 and mirror.hit_blocks(req.block_hashes) == 3
     mirror.apply([BlockRemoved(block_hashes=[102], medium="CPU")])
     assert mirror.hit_blocks(req.block_hashes) == 1
+
+
+def test_gpu_hit_goes_ahead_of_an_equal_cpu_tier_hit():
+    # Same depth, one on GPU and one only on the CPU tier: GPU first, even
+    # though the CPU-tier request arrived first; deeper still wins outright.
+    scheduler = _peek_scheduler()
+    on_gpu, on_cpu, deep_cpu = (
+        list(range(k, k + 16 * 12 + 5)) for k in (0, 50000, 70000)
+    )
+    _cache(scheduler, _prompt_requests([on_gpu[:128]]))
+    scheduler.tier_mirror = pending_tree.TierMirror(16, sha256, chunk_blocks=4)
+    _, events = _native_events(on_cpu, num_chunks=2)
+    _, deep = _native_events(deep_cpu, num_chunks=3)
+    scheduler.tier_mirror.apply(events + deep)
+    reqs = _prompt_requests([on_cpu, on_gpu, deep_cpu])
+    for r in reqs:
+        scheduler.add_request(r)
+    assert scheduler._peek_cached_tokens(reqs) == [128, 128, 192]
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == ["p2", "p1", "p0"]

@@ -3225,7 +3225,8 @@ class Scheduler(SchedulerInterface):
     def _reorder_waiting_peek_lpm(self) -> None:
         """Reorder the whole waiting queue by longest-prefix-match.
 
-        Deepest cached prefix first, arrival order breaking ties. Only plain,
+        Deepest cached prefix first (GPU prefix cache, or a KV connector's
+        CPU tier past it), then the deeper GPU hit, then arrival. Only plain,
         not-yet-computed WAITING requests move; others keep their exact
         position. The waiting requests are held in a pending tree, so where
         the cache layout allows, one walk of the tree gives every request's
@@ -3247,9 +3248,12 @@ class Scheduler(SchedulerInterface):
             self.pending_tree.sync(reqs)
         if len(reqs) < 2:
             return
-        hits = self._peek_cached_tokens(reqs)
+        gpu, hits = self._peek_hits(reqs)
+        # At equal depth, a prefix on GPU goes ahead of one the connector must
+        # load from its CPU tier: ranking them alike costs GPU locality.
         order = sorted(
-            range(len(reqs)), key=lambda j: (-hits[j], reqs[j].arrival_time, j)
+            range(len(reqs)),
+            key=lambda j: (-hits[j], -gpu[j], reqs[j].arrival_time, j),
         )
         if order == list(range(len(reqs))):
             return
@@ -3320,8 +3324,8 @@ class Scheduler(SchedulerInterface):
         return 0
 
     def _offloading_tier_chunk_blocks(self) -> int | None:
-        """vLLM blocks per offloaded chunk, when the mirror can follow vLLM's
-        native offloading connector; None if not."""
+        """The offloaded chunk size in vLLM blocks, when the mirror can follow
+        vLLM's native offloading connector; None if not."""
         transfer = self.vllm_config.kv_transfer_config
         assert transfer is not None
         if not transfer.get_from_extra_config("self_describing_kv_events", False):
@@ -3346,10 +3350,15 @@ class Scheduler(SchedulerInterface):
         """Each request's cached prefix: the GPU prefix cache's, as
         `get_num_cached_tokens` gives it, extended through whole chunks on the
         KV connector's CPU tier. The pending tree must hold exactly `reqs`."""
+        return self._peek_hits(reqs)[1]
+
+    def _peek_hits(self, reqs: list[Request]) -> tuple[list[int], list[int]]:
+        """Each request's GPU prefix-cache hit, and its cached prefix with the
+        CPU tier (see `_peek_cached_tokens`)."""
         hits = self._peek_gpu_cached_tokens(reqs)
         mirror = self.tier_mirror
         if not mirror:
-            return hits
+            return hits, hits
         bs = self.hash_block_size
         cb = mirror.chunk_blocks
         tree = self.pending_tree
@@ -3370,7 +3379,7 @@ class Scheduler(SchedulerInterface):
             # Capped below the last token, as the GPU hit is (the connector
             # may load a whole prompt; the cap is the same for every request).
             out.append(max(hit, min(blocks, (r.num_tokens - 1) // bs) * bs))
-        return out
+        return hits, out
 
     def _peek_gpu_cached_tokens(self, reqs: list[Request]) -> list[int]:
         tree = self.pending_tree
