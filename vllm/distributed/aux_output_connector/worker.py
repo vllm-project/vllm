@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -48,22 +51,74 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
+_DEFAULT_ARRAY_POOL_MAX_BYTES = max(
+    0, int(os.environ.get("VLLM_AUX_OUTPUT_HOST_POOL_BYTES", str(256 * 1024 * 1024)))
+)
+_COPY_POOL_WORKERS = max(1, int(os.environ.get("VLLM_AUX_OUTPUT_COPY_WORKERS", "4")))
+_COPY_POOL_MIN_ITEMS = 4
+_COPY_POOL_MIN_BYTES = 2 * 1024 * 1024
+
+
+class _HostArrayPool:
+    """Bounded pool of pre-faulted NumPy host arrays to avoid repeated 4 KiB
+    page faults on per-block auxiliary-output copies."""
+
+    def __init__(self, max_bytes: int = _DEFAULT_ARRAY_POOL_MAX_BYTES) -> None:
+        self._max_bytes = max_bytes
+        self._lock = Lock()
+        self._free: dict[tuple[tuple[int, ...], np.dtype[Any]], deque[np.ndarray]] = {}
+        self._cached_bytes = 0
+
+    def acquire(self, shape: tuple[int, ...], dtype: np.dtype[Any]) -> np.ndarray:
+        dt = np.dtype(dtype)
+        with self._lock:
+            if bucket := self._free.get((shape, dt)):
+                arr = bucket.pop()
+                self._cached_bytes -= arr.nbytes
+                return arr
+        return np.empty(shape, dtype=dt)
+
+    def release(self, arrays: Iterable[np.ndarray]) -> None:
+        with self._lock:
+            for arr in arrays:
+                if arr.base is not None or not arr.flags["C_CONTIGUOUS"]:
+                    continue
+                if self._cached_bytes + arr.nbytes > self._max_bytes:
+                    continue
+                self._free.setdefault((arr.shape, arr.dtype), deque()).append(arr)
+                self._cached_bytes += arr.nbytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._free.clear()
+            self._cached_bytes = 0
+
+
 @dataclass(slots=True)
 class _ObjectRun:
-    """Rows a request computed since it was last scheduled, by KV block,
-    and the objects still to write from them. A block a step computes
-    whole is a view of that step's rows; a block computed over several steps
-    is filled in place in its own buffer. Positions computed again, after a
-    failed KV load, go to copies of their blocks: the writer may still read
-    objects taken from them. Runs start on a block boundary and every object
-    starts at one; a tail object may span blocks."""
+    """Rows a request computed since it was last scheduled, with the token id
+    each row was computed for, by KV block, and the objects still to write
+    from them. Positions computed again, after a failed KV load, go to copies
+    of their blocks: the writer may still read objects taken from them."""
 
     block_size: int
+    array_pool: _HostArrayPool | None = None
     end: int = -1
-    blocks: dict[int, np.ndarray] = field(default_factory=dict)
+    blocks: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
     writes: list[AuxObject] = field(default_factory=list)
+    extra_metadata: dict[str, str] = field(default_factory=dict)
 
-    def add(self, token_start: int, rows: np.ndarray) -> None:
+    def add(
+        self,
+        token_start: int,
+        fields: dict[str, np.ndarray],
+        *,
+        extra_metadata: dict[str, str] | None = None,
+        pending_copies: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    ) -> None:
+        if extra_metadata:
+            self.extra_metadata.update(extra_metadata)
+        num_rows = len(fields["token_ids"])
         if 0 <= self.end < token_start:
             # A step scheduled while drafts were in flight starts after the
             # ones rejected: its rows follow those kept.
@@ -72,24 +127,48 @@ class _ObjectRun:
         if token_start < self.end:
             for block in range(token_start // size, cdiv(self.end, size)):
                 if (buffer := self.blocks.get(block)) is not None:
-                    self.blocks[block] = buffer.copy()
+                    self.blocks[block] = {k: v.copy() for k, v in buffer.items()}
         position = token_start
-        self.end = end = token_start + len(rows)
+        self.end = end = token_start + num_rows
+        pool = self.array_pool
         while position < end:
             block, offset = divmod(position, size)
             stop = min(end, position - offset + size)
-            part = rows[position - token_start : stop - token_start]
+            parts = {
+                name: array[position - token_start : stop - token_start]
+                for name, array in fields.items()
+            }
+            count = stop - position
             position = stop
-            if len(part) == size:
-                self.blocks[block] = part
+            if count == size:
+                if pool is not None:
+                    block_dict: dict[str, np.ndarray] = {}
+                    for name, part in parts.items():
+                        dst = pool.acquire(part.shape, part.dtype)
+                        block_dict[name] = dst
+                        if pending_copies is not None:
+                            pending_copies.append((dst, part))
+                        else:
+                            np.copyto(dst, part)
+                    self.blocks[block] = block_dict
+                else:
+                    self.blocks[block] = {
+                        name: part.copy() for name, part in parts.items()
+                    }
                 continue
             if (buffer := self.blocks.get(block)) is None:
-                buffer = self.blocks[block] = np.empty(
-                    (size, *part.shape[1:]), part.dtype
-                )
-            buffer[offset : offset + len(part)] = part
+                buffer = self.blocks[block] = {
+                    name: (
+                        pool.acquire((size, *part.shape[1:]), part.dtype)
+                        if pool is not None
+                        else np.empty((size, *part.shape[1:]), part.dtype)
+                    )
+                    for name, part in parts.items()
+                }
+            for name, part in parts.items():
+                buffer[name][offset : offset + count] = part
 
-    def take_ready(self) -> AuxObjects:
+    def take_ready(self, *, recyclable: list[np.ndarray] | None = None) -> AuxObjects:
         """Objects whose rows are all here. Later writes start at or after
         the start of the last one, so earlier blocks are dropped."""
         if not self.writes:
@@ -100,7 +179,11 @@ class _ObjectRun:
         self.writes = [write for write in self.writes if write[2] > self.end]
         size = self.block_size
         objects = [
-            (key, {"routed_experts": self._rows(start, end)})
+            (
+                key,
+                self._fields(start, end),
+                {"start": str(start), **self.extra_metadata},
+            )
             for key, start, end in ready
         ]
         keep = min(
@@ -108,16 +191,27 @@ class _ObjectRun:
             default=max(start for _, start, _ in ready),
         )
         for block in [block for block in self.blocks if block < keep // size]:
-            del self.blocks[block]
+            evicted = self.blocks.pop(block)
+            if recyclable is not None and self.array_pool is not None:
+                recyclable.extend(evicted.values())
         return objects
 
-    def _rows(self, start: int, end: int) -> np.ndarray:
+    def _fields(self, start: int, end: int) -> dict[str, np.ndarray]:
         size = self.block_size
-        first = start // size
-        if end - start <= size:
-            return self.blocks[first][: end - start]
+        first, offset = divmod(start, size)
+        if offset + end - start <= size:
+            block = self.blocks[first]
+            return {
+                name: rows[offset : offset + end - start]
+                for name, rows in block.items()
+            }
         blocks = [self.blocks[block] for block in range(first, cdiv(end, size))]
-        return np.concatenate(blocks)[: end - start]
+        return {
+            name: np.concatenate([b[name] for b in blocks])[
+                offset : offset + end - start
+            ]
+            for name in blocks[0]
+        }
 
 
 @dataclass(slots=True)
@@ -142,9 +236,11 @@ class PendingAuxOutput:
     token_starts: np.ndarray
     query_start_loc: np.ndarray
     # GPU snapshot taken on the main stream.
-    routed_experts_gpu: torch.Tensor
+    routed_experts_gpu: torch.Tensor | None = None
+    input_ids_gpu: torch.Tensor | None = None
     # Filled by enqueue_cpu_copy on the output copy stream.
     routed_experts: np.ndarray | None = None
+    input_ids: np.ndarray | None = None
     num_sampled: np.ndarray | None = None
     num_rejected: np.ndarray | None = None
     # Object delivery: the run each request's rows go to.
@@ -156,9 +252,15 @@ class PendingAuxOutput:
         """Enqueue asynchronous D2H copies; call on the output copy stream."""
         self.num_sampled = num_sampled
         self.num_rejected = num_rejected
-        self.routed_experts = self.routed_experts_gpu.to(
-            "cpu", non_blocking=True
-        ).numpy()
+        slot = self.connector._next_d2h_slot()
+        if self.routed_experts_gpu is not None:
+            self.routed_experts = self.connector._copy_to_pinned_cpu(
+                self.routed_experts_gpu, "routed_experts", slot
+            )
+        if self.input_ids_gpu is not None:
+            self.input_ids = self.connector._copy_to_pinned_cpu(
+                self.input_ids_gpu, "input_ids", slot
+            )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
         return self.connector.process_output(self)
@@ -170,13 +272,18 @@ class PendingAuxOutput:
         """Each request's first position and numbers of scheduled and sampled
         tokens, and the rows of the tokens it kept."""
         routed_experts = self.routed_experts
+        assert routed_experts is not None, "auxiliary output CPU copy was not enqueued"
+        for request_id, token_start, num_tokens, sampled, kept in self.kept_slices():
+            yield request_id, token_start, num_tokens, sampled, routed_experts[kept]
+
+    def kept_slices(self) -> Iterator[tuple[str, int, int, int, slice]]:
+        """Each request's first position, scheduled and sampled token counts,
+        and row slice in the step batch for the tokens it kept."""
         num_sampled = self.num_sampled
         num_rejected = self.num_rejected
-        assert (
-            routed_experts is not None
-            and num_sampled is not None
-            and num_rejected is not None
-        ), "auxiliary output CPU copy was not enqueued"
+        assert num_sampled is not None and num_rejected is not None, (
+            "auxiliary output CPU copy was not enqueued"
+        )
         # Use the ModelRunner's actual batch boundaries rather than rebuilding them.
         query_start_loc = self.query_start_loc.tolist()
         for request_id, token_start, start, end, sampled, rejected in zip(
@@ -197,14 +304,25 @@ class PendingAuxOutput:
             assert 0 <= rejected <= request_num_tokens, (
                 "auxiliary output rejected-token count is invalid"
             )
-            rows = routed_experts[start : end - rejected]
-            yield request_id, token_start, request_num_tokens, sampled, rows
+            yield (
+                request_id,
+                token_start,
+                request_num_tokens,
+                sampled,
+                slice(start, end - rejected),
+            )
 
 
 class AuxOutputWorkerConnector(ABC):
     """Own capture and backend resources on the output worker. An instance
     delivers every request's rows one way, chosen at construction by
     `get_aux_output_connector`."""
+
+    # Class-level defaults keep unit tests constructing subclasses via
+    # `object.__new__` safe without duplicating internal ring state.
+    _d2h_slot_cursor: int = 0
+    _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
+    _max_num_batched_tokens: int = 0
 
     def __init__(
         self,
@@ -227,6 +345,49 @@ class AuxOutputWorkerConnector(ABC):
         self._pending_outputs: list[PendingAuxOutput] = []
         self._lock = Lock()
         self._max_concurrent_batches = vllm_config.max_concurrent_batches
+        self._max_num_batched_tokens = max_num_batched_tokens
+        # Ring buffer of pinned host slabs for true async CUDA DMA D2H copies.
+        self._d2h_slot_cursor = 0
+        self._pinned_slabs = {}
+
+    def _next_d2h_slot(self) -> int:
+        slot = self._d2h_slot_cursor
+        self._d2h_slot_cursor = (slot + 1) % max(self._max_concurrent_batches, 1)
+        return slot
+
+    def _copy_to_pinned_cpu(
+        self, src: torch.Tensor, field_name: str, slot: int
+    ) -> np.ndarray:
+        slabs = self._pinned_slabs
+        if slabs is None:
+            slabs = self._pinned_slabs = {}
+        key = (field_name, slot)
+        slab = slabs.get(key)
+        need_rows = src.shape[0]
+        trailing = src.shape[1:]
+        if (
+            slab is None
+            or slab.dtype != src.dtype
+            or slab.shape[1:] != trailing
+            or slab.shape[0] < need_rows
+        ):
+            alloc_rows = max(need_rows, slab.shape[0] * 2 if slab is not None else 0)
+            if self._max_num_batched_tokens > 0:
+                alloc_rows = min(
+                    alloc_rows, max(need_rows, self._max_num_batched_tokens)
+                )
+            slab = torch.empty(
+                (alloc_rows, *trailing),
+                dtype=src.dtype,
+                device="cpu",
+                pin_memory=src.is_cuda,
+            )
+            slabs[key] = slab
+        dst = slab[:need_rows]
+        dst.copy_(src, non_blocking=src.is_cuda)
+        if src.is_cuda:
+            src.record_stream(torch.cuda.current_stream())
+        return dst.numpy()
 
     @abstractmethod
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
@@ -245,11 +406,11 @@ class AuxOutputWorkerConnector(ABC):
         """Commit one consumed R3 snapshot and build request outputs."""
 
     @abstractmethod
-    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> None:
+    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> Any:
         """Apply one scheduler step's metadata, under `_lock`."""
 
     @abstractmethod
-    def _close_output_storage(self) -> None: ...
+    def _close_output_storage(self) -> Any: ...
 
     def prepare_output(self, input_batch: InputBatch) -> PendingAuxOutput | None:
         """Snapshot one step's R3 tensor for asynchronous CPU transfer."""
@@ -272,6 +433,10 @@ class AuxOutputWorkerConnector(ABC):
             )
             self._pending_outputs.append(pending_output)
             self._track_output(pending_output)
+        if pending_output.runs:
+            # The next step overwrites the input buffer in stream order after
+            # this copy.
+            pending_output.input_ids_gpu = input_batch.input_ids[:num_rows].clone()
         return pending_output
 
     def take_dropped_objects(self) -> list[str] | None:
@@ -294,12 +459,21 @@ class AuxOutputWorkerConnector(ABC):
             "auxiliary output metadata generation moved backwards"
         )
         with self._lock:
-            self._apply_metadata(metadata)
+            deferred = self._apply_metadata(metadata)
+        if deferred is not None:
+            self._flush_deferred_put(deferred)
+
+    def _flush_deferred_put(self, deferred: Any) -> None:  # noqa: B027
+        pass
 
     def close(self) -> None:
         with self._lock:
             self._pending_outputs.clear()
-            self._close_output_storage()
+            if self._pinned_slabs is not None:
+                self._pinned_slabs.clear()
+            cleanup = self._close_output_storage()
+        if cleanup is not None:
+            cleanup.close()
 
 
 class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
@@ -357,6 +531,12 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         in-flight step covers the request.
         """
         with self._lock:
+            if (
+                self._buffer is None
+                or self._store is None
+                or pending not in self._pending_outputs
+            ):
+                return {}
             teardown = []
             release_keys: list[str] = []
             try:
@@ -416,8 +596,10 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
 
             if sampled > 0 and emit_start <= token_end:
                 if emit_start >= capture_start:
+                    # Detach from the reusable pinned D2H ring slab before the
+                    # next step overwrites it.
                     outputs[request_id] = AuxRequestOutput(
-                        emit_start, rows[emit_start - capture_start :]
+                        emit_start, rows[emit_start - capture_start :].copy()
                     )
                     state.emit_cursor = token_end
                 else:
@@ -560,6 +742,9 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     """Deliver rows as objects: keep each request's rows in its run and hand
     the objects the scheduler names to the writer."""
 
+    _array_pool: _HostArrayPool | None = None
+    _copy_pool: ThreadPoolExecutor | None = None
+
     def __init__(
         self,
         *,
@@ -569,6 +754,59 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         super().__init__(vllm_config=vllm_config, model=model)
         self._writer: AuxObjectWriter | None = None
         self._runs: dict[str, _ObjectRun] = {}
+        self._array_pool = _HostArrayPool()
+        self._copy_pool = None
+
+    def _submit_to_writer(
+        self,
+        writer: AuxObjectWriter | None,
+        objects: AuxObjects,
+        recyclable: list[np.ndarray],
+    ) -> None:
+        if not objects or writer is None:
+            return
+        pool = self._array_pool
+        if recyclable and pool is not None:
+            writer.put(objects, on_done=lambda arrs=recyclable: pool.release(arrs))
+        else:
+            writer.put(objects)
+
+    def _run_pending_copies(
+        self, pending_copies: list[tuple[np.ndarray, np.ndarray]]
+    ) -> None:
+        if not pending_copies:
+            return
+        total_bytes = sum(dst.nbytes for dst, _ in pending_copies)
+        if (
+            len(pending_copies) >= _COPY_POOL_MIN_ITEMS
+            and total_bytes >= _COPY_POOL_MIN_BYTES
+        ):
+            if self._copy_pool is None:
+                self._copy_pool = ThreadPoolExecutor(
+                    max_workers=_COPY_POOL_WORKERS,
+                    thread_name_prefix="vllm-aux-copy",
+                )
+            n = len(pending_copies)
+            n_chunks = min(_COPY_POOL_WORKERS, n)
+            step = (n + n_chunks - 1) // n_chunks
+            chunks = [pending_copies[i : i + step] for i in range(0, n, step)]
+
+            def _copy_chunk(chunk: list[tuple[np.ndarray, np.ndarray]]) -> None:
+                for dst, src in chunk:
+                    np.copyto(dst, src)
+
+            futs = [self._copy_pool.submit(_copy_chunk, chunk) for chunk in chunks]
+            try:
+                for fut in futs:
+                    fut.result()
+            except BaseException:
+                for fut in futs:
+                    fut.cancel()
+                wait(futs)
+                raise
+        else:
+            for dst, src in pending_copies:
+                np.copyto(dst, src)
 
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
@@ -595,36 +833,61 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Add one consumed R3 snapshot to the runs it covers and write the
         objects whose rows are all there. Returns no rows."""
+        objects: AuxObjects = []
+        recyclable: list[np.ndarray] = []
+        writer: AuxObjectWriter | None = None
         with self._lock:
+            if self._writer is None or pending not in self._pending_outputs:
+                pending.routed_experts_gpu = None
+                pending.input_ids_gpu = None
+                return {}
             try:
-                objects: AuxObjects = []
-                for request_id, token_start, _, _, rows in pending.kept_rows():
+                routed_experts = pending.routed_experts
+                input_ids = pending.input_ids
+                pending_copies: list[tuple[np.ndarray, np.ndarray]] = []
+                touched_runs: list[_ObjectRun] = []
+                for request_id, token_start, _, _, kept in pending.kept_slices():
+                    assert input_ids is not None
+                    fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
+                    if routed_experts is not None:
+                        fields["routed_experts"] = routed_experts[kept]
                     run = pending.runs[request_id]
-                    run.add(token_start, rows)
-                    objects.extend(run.take_ready())
-                self._put_objects(objects)
+                    run.add(
+                        token_start,
+                        fields,
+                        pending_copies=pending_copies,
+                    )
+                    touched_runs.append(run)
+                self._run_pending_copies(pending_copies)
+                for run in touched_runs:
+                    objects.extend(run.take_ready(recyclable=recyclable))
+                writer = self._writer
             finally:
                 self._pending_outputs.remove(pending)
-            return {}
+                pending.routed_experts_gpu = None
+                pending.input_ids_gpu = None
+        self._submit_to_writer(writer, objects, recyclable)
+        return {}
 
     def take_dropped_objects(self) -> list[str] | None:
         """Keys of the objects the writer dropped since the last call."""
         writer = self._writer
         return (writer.take_dropped() or None) if writer is not None else None
 
-    def _put_objects(self, objects: AuxObjects) -> None:
-        """One put per step, so a step waits for the writer at most once."""
-        if objects:
-            assert self._writer is not None
-            self._writer.put(objects)
+    def _flush_deferred_put(
+        self, deferred: tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]]
+    ) -> None:
+        self._submit_to_writer(*deferred)
 
-    def _apply_metadata(self, metadata: AuxOutputConnectorMetadata) -> None:
+    def _apply_metadata(
+        self, metadata: AuxOutputConnectorMetadata
+    ) -> tuple[AuxObjectWriter, AuxObjects, list[np.ndarray]] | None:
         objects: AuxObjects = []
+        recyclable: list[np.ndarray] = []
         for request_id, writes in (metadata.object_writes or {}).items():
             run = self._runs[request_id]
             run.writes.extend(writes)
-            objects.extend(run.take_ready())
-        self._put_objects(objects)
+            objects.extend(run.take_ready(recyclable=recyclable))
         if metadata.generation > self._generation:
             # A generation change follows a prefix-cache reset, which the
             # scheduler only performs once all model output is consumed.
@@ -633,16 +896,36 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             )
             self._runs.clear()
             self._generation = metadata.generation
-        # Step outputs in flight keep the runs they cover.
+        # Step outputs in flight keep the runs they cover; blocks still
+        # referenced by queued writer batches are released naturally via GC.
         for request_id in metadata.finished_requests:
-            del self._runs[request_id]
+            self._runs.pop(request_id)
+        pool = self._array_pool
         for request_id in metadata.object_runs or ():
-            self._runs[request_id] = _ObjectRun(metadata.object_block_size)
+            self._runs[request_id] = _ObjectRun(
+                metadata.object_block_size, array_pool=pool
+            )
+        if objects and self._writer is not None:
+            return (self._writer, objects, recyclable)
+        return None
 
-    def _close_output_storage(self) -> None:
+    def _close_output_storage(self) -> Any:
         writer, self._writer = self._writer, None
-        if writer is not None:
-            writer.close()
+        copy_pool, self._copy_pool = self._copy_pool, None
+        array_pool = self._array_pool
+
+        class _Cleanup:
+            def close(self) -> None:
+                try:
+                    if writer is not None:
+                        writer.close()
+                finally:
+                    if copy_pool is not None:
+                        copy_pool.shutdown(wait=True)
+                    if array_pool is not None:
+                        array_pool.clear()
+
+        return _Cleanup()
 
 
 def get_aux_output_connector(
