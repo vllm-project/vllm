@@ -29,6 +29,8 @@ from vllm.v1.hisparse.layout import (
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseHostPool,
+    HiSparseIndexGroup,
+    ResidencyClass,
     drop_hisparse_host_pool,
     get_hisparse_host_pool,
     initialize_hisparse_runtime_buffers,
@@ -43,6 +45,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
     create_kv_cache_views,
+    hisparse_residency_class,
 )
 from vllm.v1.worker.utils import allocate_kv_cache, select_common_block_size
 
@@ -329,12 +332,25 @@ def bind_hisparse_kv_caches(
         )
     for device_group_index, (group_id, group) in enumerate(device_groups):
         assert residency is not None
-        for cache_name in group.layer_names:
+        residency_class = hisparse_residency_class(group)
+        # The layers of one index group in this resident group share one
+        # residency class; the packer may mix index groups within a block.
+        group_classes: dict[HiSparseIndexGroup, ResidencyClass] = {}
+        layer_names = [
+            cache_name[: -len(HISPARSE_DEVICE_SUFFIX)]
+            for cache_name in group.layer_names
+        ]
+        for cache_name, layer_name in zip(group.layer_names, layer_names, strict=True):
             assert cache_name.endswith(HISPARSE_DEVICE_SUFFIX)
-            layer_name = cache_name[: -len(HISPARSE_DEVICE_SUFFIX)]
             tensor_config, byte_offset = tensor_configs[cache_name]
             assert not tensor_config.host_resident
             cache_handle = _get_hisparse_cache(forward_context, layer_name)
+            index_group = cache_handle.runtime.index_group
+            if index_group not in group_classes:
+                group_classes[index_group] = (
+                    cache_handle.runtime.create_residency_class(residency_class)
+                )
+            class_state = group_classes[index_group]
             for handle in (cache_handle, *kv_sharing_readers[layer_name]):
                 handle.bind_cache(
                     kv_caches[cache_name],
@@ -347,6 +363,12 @@ def bind_hisparse_kv_caches(
                 )
                 handle.residency = residency
                 handle.runtime.device_group_index = device_group_index
+            # A KV-sharing reader tracks rows in its target's class while
+            # resolving its own top-k.
+            for reader in kv_sharing_readers[layer_name]:
+                reader.runtime.kv_sharing_reader = True
+                reader.runtime.assign_residency_class(class_state)
+            cache_handle.runtime.assign_residency_class(class_state)
             assert cache_handle.view is not None
             kv_caches[cache_name] = cache_handle.view.cache
 
@@ -366,6 +388,13 @@ def bind_hisparse_kv_caches(
                 raise RuntimeError("HiSparse hot tensors must share one GPU backing.")
             layer_name = cache_name[: -len(HISPARSE_HOT_SUFFIX)]
             cache_handle = _get_hisparse_cache(forward_context, layer_name)
+            if cache_handle.runtime.residency_class_name != hisparse_residency_class(
+                group
+            ):
+                raise RuntimeError(
+                    "HiSparse resident and hot groups disagree on the residency "
+                    f"class of {layer_name}."
+                )
             tensor_config, byte_offset = tensor_configs[cache_name]
             assert not tensor_config.host_resident
             readers = kv_sharing_readers[layer_name]

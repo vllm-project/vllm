@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
@@ -25,6 +25,11 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
+from vllm.v1.kv_cache_interface import (
+    HISPARSE_FOLLOWER_CLASS,
+    HISPARSE_LEADER_CLASS,
+    HiSparseResidencyClass,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -117,6 +122,9 @@ class ResolvedHiSparseConfig:
     # verification row's top-k.
     max_union_rows: int
     eager_host_mirror: bool = True
+    follower_overlap: bool = True
+    leader_staging: bool = True
+    follower_staging: bool = False
 
     @classmethod
     def from_vllm_config(
@@ -173,6 +181,9 @@ class ResolvedHiSparseConfig:
             device_buffer_size=device_buffer_size,
             max_union_rows=min_device_buffer_size,
             eager_host_mirror=config.eager_host_mirror,
+            follower_overlap=config.follower_overlap,
+            leader_staging=config.leader_staging,
+            follower_staging=config.follower_staging,
         )
 
 
@@ -606,10 +617,57 @@ class _SharedTopKState:
         self.valid_topk_counts = torch.empty(max_rows, dtype=torch.int32, device=device)
 
 
+HISPARSE_STAGING_LRU = -2
+"""lru_slots value of a staging residency class; the resolver treats every
+miss as a fresh copy into the slot equal to its top-k position and never
+reads or writes the hot LRU of that class."""
+
+
 def _create_shared_topk_state(
     device: torch.device, max_rows: int, top_k: int
 ) -> _SharedTopKState:
     return _SharedTopKState(device, max_rows, top_k)
+
+
+@dataclass
+class ResidencyClass:
+    """Replacement state of the layers of one index group that read through
+    one resident group: they resolve the same top-k against the same tables,
+    so one slot map, one LRU and one resolver output serve them all.
+
+    The resident group, and with it the hot block table, may be shared with
+    other index groups' classes: the role-tiered layout fills leader blocks
+    with leaders of several index groups, and the legacy layout puts two
+    follower-less leaders in one block. The slot map is not shared: a hot
+    slot filled for one layer holds nothing for a layer with another top-k.
+    """
+
+    name: HiSparseResidencyClass
+    device_global_indices: torch.Tensor
+    lru_slots: torch.Tensor
+    shared_topk: _SharedTopKState
+    swap_stats: torch.Tensor
+    swap_stats_host: torch.Tensor
+    stats_row_bytes: int = 0
+    representative: HiSparseRuntime | None = None
+    members: list[HiSparseRuntime] = field(default_factory=list)
+    # Set once the caches are bound: misses are re-copied every step instead
+    # of entering the hot LRU (see ``_mark_staging_classes``).
+    staging: bool = False
+    # Rows resolved for the current forward, cleared by ``begin_forward``.
+    resolved_rows: slice | None = None
+
+
+@dataclass(frozen=True)
+class _ResolveInputs:
+    """The forward's decode rows, shared by every class a leader resolves."""
+
+    req_id_per_token: torch.Tensor
+    block_table: torch.Tensor
+    logical_topk_indices: torch.Tensor
+    block_size: int
+    num_valid_rows: torch.Tensor
+    shared_rows: slice
 
 
 def _create_copy_stream(device: torch.device) -> torch.Stream:
@@ -617,7 +675,11 @@ def _create_copy_stream(device: torch.device) -> torch.Stream:
 
 
 class HiSparseIndexGroup:
-    """GPU index-resolution state shared by one leader and its followers."""
+    """GPU index-resolution state shared by one leader and its followers.
+
+    Layers keep their replacement state in residency classes, one per
+    (resident group, index group), assigned when the caches are bound.
+    """
 
     leader: HiSparseRuntime
 
@@ -631,29 +693,100 @@ class HiSparseIndexGroup:
         copy_stream: torch.Stream | None = None,
         logical_topk_ready: torch.Event | None = None,
     ) -> None:
-        self.device_global_indices = torch.full(
-            (max_num_reqs, hot_buffer_stride),
-            -1,
-            dtype=torch.int32,
-            device=device,
-        )
+        self.device = device
+        self.max_num_reqs = max_num_reqs
+        self.hot_buffer_stride = hot_buffer_stride
+        self.max_swap_rows = max_swap_rows
+        self.top_k = top_k
         # NPU arange does not support int16 output, so generate int32 then cast.
         self.lru_init = torch.arange(
             hot_buffer_stride, dtype=torch.int32, device=device
         ).to(torch.int16)
-        self.lru_slots = self.lru_init.repeat(max_num_reqs, 1).contiguous()
-        self.shared_topk = _create_shared_topk_state(device, max_swap_rows, top_k)
+        self.stats_dtype = get_hisparse_backend().stats_dtype
         self.copy_stream = (
             copy_stream if copy_stream is not None else _create_copy_stream(device)
         )
         self.logical_topk_ready = logical_topk_ready
-        self.followers: list[HiSparseRuntime] = []
-        stats_dtype = get_hisparse_backend().stats_dtype
-        self.swap_stats = torch.zeros(2, dtype=stats_dtype, device=device)
-        self.swap_stats_host = torch.empty(
-            2, dtype=stats_dtype, device="cpu", pin_memory=True
+        # The forward's top-k, copied into storage this group owns before any
+        # resolver reads it. The indexer's output is a compute-stream temporary
+        # that later compute kernels may recycle while a copy-stream resolver
+        # of another class still reads it; a captured graph owns its pool, where
+        # record_stream cannot keep the temporary alive.
+        self.topk_rows = torch.empty(
+            (max_swap_rows, top_k), dtype=torch.int32, device=device
         )
-        self.stats_row_bytes = 0
+        # The indexer output the copy stream last staged, kept alive until the
+        # next forward begins (see ``HiSparseRuntime._stage_topk``).
+        self.live_topk: torch.Tensor | None = None
+        self.followers: list[HiSparseRuntime] = []
+        self._default_class: ResidencyClass | None = None
+
+    def _create_class(self, name: HiSparseResidencyClass) -> ResidencyClass:
+        return ResidencyClass(
+            name=name,
+            device_global_indices=torch.full(
+                (self.max_num_reqs, self.hot_buffer_stride),
+                -1,
+                dtype=torch.int32,
+                device=self.device,
+            ),
+            lru_slots=self.lru_init.repeat(self.max_num_reqs, 1).contiguous(),
+            shared_topk=_create_shared_topk_state(
+                self.device, self.max_swap_rows, self.top_k
+            ),
+            swap_stats=torch.zeros(2, dtype=self.stats_dtype, device=self.device),
+            swap_stats_host=torch.empty(
+                2, dtype=self.stats_dtype, device="cpu", pin_memory=True
+            ),
+        )
+
+    def default_class(self) -> ResidencyClass:
+        """The class of layers not bound to a resident group, as when a
+        runtime is constructed directly: the index group's own, holding all
+        of its layers. Cache binding moves layers into per-group classes."""
+        cls = self._default_class
+        if cls is None:
+            cls = self._default_class = self._create_class(HISPARSE_LEADER_CLASS)
+        return cls
+
+    def layers(self) -> list[HiSparseRuntime]:
+        return [self.leader, *self.followers]
+
+    def residency_classes(self) -> list[ResidencyClass]:
+        """The distinct classes the group's layers read through, in layer
+        order. Layers split over several resident groups have one each."""
+        classes: dict[int, ResidencyClass] = {}
+        for runtime in self.layers():
+            classes.setdefault(id(runtime.residency_class), runtime.residency_class)
+        return list(classes.values())
+
+    def begin_forward(self) -> None:
+        for cls in self.residency_classes():
+            cls.resolved_rows = None
+        self.live_topk = None
+
+    # The legacy layout has a single class per group, and the leader's pass
+    # is the one every layer of the group reads; these accessors keep that
+    # state reachable as before.
+    @property
+    def leader_class(self) -> ResidencyClass:
+        return self.leader.residency_class
+
+    @property
+    def device_global_indices(self) -> torch.Tensor:
+        return self.leader_class.device_global_indices
+
+    @property
+    def lru_slots(self) -> torch.Tensor:
+        return self.leader_class.lru_slots
+
+    @property
+    def shared_topk(self) -> _SharedTopKState:
+        return self.leader_class.shared_topk
+
+    @property
+    def swap_stats(self) -> torch.Tensor:
+        return self.leader_class.swap_stats
 
 
 class HiSparseRuntime:
@@ -711,10 +844,75 @@ class HiSparseRuntime:
         else:
             index_group.followers.append(self)
         self.index_group = index_group
-        index_group.stats_row_bytes += row_bytes
+        self.row_bytes = row_bytes
+        self.handle: HiSparseCacheHandle | None = None
+        # Set at binding for a cross-layer KV-sharing reader: it resolves its
+        # own top-k through its target's class.
+        self.kv_sharing_reader = False
+
+        # Until the cache is bound to a resident group, the layer reads
+        # through its index group's own class; binding moves it into the
+        # class of its resident group.
+        self.residency_class: ResidencyClass = index_group.default_class()
+        self.residency_class.members.append(self)
+        self.residency_class.stats_row_bytes += row_bytes
+        if self.residency_class.representative is None:
+            self.residency_class.representative = self
 
         self.eager_host_mirror = config.eager_host_mirror
+        # A backend whose resolver cannot share the device with compute-stream
+        # kernels keeps every resolver on the compute stream.
+        self.follower_overlap = (
+            config.follower_overlap and not self.backend.resolver_on_compute_stream
+        )
+        self.leader_staging = (
+            config.leader_staging and self.backend.leader_classes_stage_misses
+        )
+        self.follower_staging = self.leader_staging and config.follower_staging
         self._reset_binding_state()
+
+    @property
+    def residency_class_name(self) -> HiSparseResidencyClass:
+        return self.residency_class.name
+
+    def create_residency_class(self, name: HiSparseResidencyClass) -> ResidencyClass:
+        """Class for this bound layer's index group in its resident group."""
+        return self.index_group._create_class(name)
+
+    def assign_residency_class(self, cls: ResidencyClass) -> None:
+        """Make this bound layer read through ``cls``.
+
+        A class holds the layers of one index group in one resident group,
+        plus any KV-sharing reader of one of those layers: a reader owns no
+        cache and resolves its own top-k through its target's tables. Other
+        members bound to a different index group or resident group mean the
+        layout and the attention-side index groups disagree.
+        """
+        current = self.residency_class
+        if current is cls:
+            return
+        for member in cls.members:
+            if member.kv_sharing_reader or member.device_group_index < 0:
+                continue
+            if member.device_group_index != self.device_group_index or (
+                member.index_group is not self.index_group
+                and not self.kv_sharing_reader
+            ):
+                raise RuntimeError(
+                    "HiSparse residency class spans two resident groups or "
+                    "index groups: the layout and the attention index groups "
+                    "disagree on which layers share a block table or a top-k."
+                )
+        current.members.remove(self)
+        current.stats_row_bytes -= self.row_bytes
+        if current is self.index_group._default_class and not current.members:
+            # Every layer moved into a bound class; drop the placeholder
+            # state instead of carrying it for the server's lifetime.
+            self.index_group._default_class = None
+        self.residency_class = cls
+        cls.members.append(self)
+        cls.stats_row_bytes += self.row_bytes
+        cls.representative = cls.members[0]
 
     @property
     def host_cache(self) -> torch.Tensor:
@@ -756,14 +954,13 @@ class HiSparseRuntime:
         """Bind this runtime's strided view into the shared GPU HMA slab.
 
         A cross-layer KV-sharing layer binds its target's hot rows and passes
-        the target as `owner`: both then track the rows in the owner's slot map.
+        the target as `owner`. Readers are bound to their target's resident
+        group, so they already share its residency class (slot map, LRU and
+        stats); the owner is only asserted to agree.
         """
         if owner is not None:
             assert self.is_group_leader and not self.index_group.followers
-            group, owner_group = self.index_group, owner.index_group
-            group.device_global_indices = owner_group.device_global_indices
-            group.lru_slots = owner_group.lru_slots
-            group.swap_stats = owner_group.swap_stats
+            assert self.residency_class is owner.residency_class
         self.hot = PagedCacheView.bind(
             raw_tensor,
             dtype=self.kv_dtype,
@@ -847,9 +1044,14 @@ class HiSparseRuntime:
         group = self.index_group
         compute_stream = torch.accelerator.current_stream()
         compute_stream.wait_stream(group.copy_stream)
-        group.device_global_indices.fill_(-1)
-        group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
-        group.swap_stats.zero_()
+        for cls in group.residency_classes():
+            cls.device_global_indices.fill_(-1)
+            if cls.staging:
+                cls.lru_slots.fill_(HISPARSE_STAGING_LRU)
+            else:
+                cls.lru_slots.copy_(group.lru_init.expand_as(cls.lru_slots))
+            cls.swap_stats.zero_()
+            cls.resolved_rows = None
         group.copy_stream.wait_stream(compute_stream)
 
     def invalidate_sorted_slots(
@@ -858,22 +1060,24 @@ class HiSparseRuntime:
         state_indices: torch.Tensor,
     ) -> None:
         """Drop hot copies using shared, preprocessed invalidation inputs."""
-        device_global_indices = self.index_group.device_global_indices
-        active_indices = device_global_indices.index_select(0, state_indices)
-        positions = torch.searchsorted(sorted_slots, active_indices)
-        positions.clamp_(max=sorted_slots.numel() - 1)
-        active_indices.masked_fill_(
-            sorted_slots[positions] == active_indices,
-            -1,
-        )
-        device_global_indices.index_copy_(0, state_indices, active_indices)
+        for cls in self.index_group.residency_classes():
+            device_global_indices = cls.device_global_indices
+            active_indices = device_global_indices.index_select(0, state_indices)
+            positions = torch.searchsorted(sorted_slots, active_indices)
+            positions.clamp_(max=sorted_slots.numel() - 1)
+            active_indices.masked_fill_(
+                sorted_slots[positions] == active_indices,
+                -1,
+            )
+            device_global_indices.index_copy_(0, state_indices, active_indices)
 
     def begin_forward(self) -> None:
         self._swap_step = 0
+        self.index_group.begin_forward()
 
     @property
     def max_swap_rows(self) -> int:
-        return self.index_group.shared_topk.physical_topk_indices.shape[0]
+        return self.index_group.max_swap_rows
 
     def _step_rows(self, num_tokens: int) -> slice:
         start = self._swap_step * num_tokens
@@ -889,6 +1093,7 @@ class HiSparseRuntime:
     def _launch_residency_kernel(
         self,
         *,
+        cls: ResidencyClass,
         device_handle: HiSparseCacheHandle | None = None,
         req_id_per_token: torch.Tensor,
         num_valid_rows: torch.Tensor,
@@ -907,8 +1112,7 @@ class HiSparseRuntime:
         assert hot.block_size == block_size
         request_state_indices = self.request_state_indices
         assert request_state_indices is not None
-        group = self.index_group
-        shared = group.shared_topk
+        shared = cls.shared_topk
 
         device_topk_rows = shared.device_topk_rows[shared_rows]
         valid_topk_counts = None
@@ -935,12 +1139,12 @@ class HiSparseRuntime:
             self.hot_block_table,
             topk_indices,
             device_topk_rows,
-            group.device_global_indices,
-            group.lru_slots,
+            cls.device_global_indices,
+            cls.lru_slots,
             request_state_indices,
             self.hot_buffer_stride,
             self.max_union_rows,
-            group.swap_stats,
+            cls.swap_stats,
             physical_topk_indices,
             hot.attention_block_stride,
             req_id_per_token[:num_tokens].contiguous(),
@@ -957,9 +1161,10 @@ class HiSparseRuntime:
             num_valid_rows,
         )
 
-    def _swap_rows(self, shared_rows: slice) -> None:
+    def _swap_rows(self, cls: ResidencyClass, shared_rows: slice) -> None:
+        """Gather the host rows ``cls`` resolved into this layer's hot view."""
         hot = self.hot
-        shared = self.index_group.shared_topk
+        shared = cls.shared_topk
         self.cache_ops.hisparse_gather_compact(
             self.host_cache,
             hot.cache,
@@ -968,65 +1173,157 @@ class HiSparseRuntime:
             shared.swap_counts[shared_rows],
         )
 
-    def _resolve_and_stage_group(
+    def _record_layer_ready(self, stream: torch.Stream) -> None:
+        if self._layer_ready_event is None:
+            self._layer_ready_event = torch.Event()
+        self._layer_ready_event.record(stream)
+        self._swap_staged = True
+
+    def _resolve_class(
         self,
+        cls: ResidencyClass,
+        inputs: _ResolveInputs,
         *,
+        topk_indices: torch.Tensor,
         device_handle: HiSparseCacheHandle,
-        req_id_per_token: torch.Tensor,
-        block_table: torch.Tensor,
-        logical_topk_indices: torch.Tensor,
-        block_size: int,
-        return_valid_counts: bool,
-        shared_rows: slice,
-        attention_indices_out: torch.Tensor | None,
-        valid_counts_out: torch.Tensor | None,
-        num_valid_rows: torch.Tensor,
+        stream: torch.Stream,
+        return_valid_counts: bool = False,
+        attention_indices_out: torch.Tensor | None = None,
+        valid_counts_out: torch.Tensor | None = None,
     ) -> None:
-        group = self.index_group
-        compute_stream = torch.accelerator.current_stream()
-        if group.logical_topk_ready is not None and not in_piecewise_cudagraph():
-            group.copy_stream.wait_event(group.logical_topk_ready)
-        else:
-            group.copy_stream.wait_stream(compute_stream)
-        with group.copy_stream:
+        """Resolve ``cls`` once on ``stream`` against this runtime's tables.
+
+        Runs on the class representative: its device_handle and hot block tables
+        are the ones every member reads through. A resolver on the compute
+        stream reads the indexer's top-k output directly; one on the copy
+        stream reads the group's staged copy of it.
+        """
+        with stream:
             self._launch_residency_kernel(
+                cls=cls,
                 device_handle=device_handle,
-                req_id_per_token=req_id_per_token,
-                num_valid_rows=num_valid_rows,
-                block_table=block_table,
-                topk_indices=logical_topk_indices,
-                block_size=block_size,
+                req_id_per_token=inputs.req_id_per_token,
+                num_valid_rows=inputs.num_valid_rows,
+                block_table=inputs.block_table,
+                topk_indices=topk_indices,
+                block_size=inputs.block_size,
                 return_valid_counts=return_valid_counts,
-                shared_rows=shared_rows,
+                shared_rows=inputs.shared_rows,
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
             )
-            runtimes = [self]
-            if device_handle.prefetch_decode_group:
-                runtimes.extend(group.followers)
-            for runtime in runtimes:
-                runtime._swap_rows(shared_rows)
-                if runtime._layer_ready_event is None:
-                    runtime._layer_ready_event = torch.Event()
-                runtime._layer_ready_event.record(group.copy_stream)
-                runtime._swap_staged = True
+        cls.resolved_rows = inputs.shared_rows
 
-    def _stage_this_layer(self, shared_rows: slice) -> None:
-        group = self.index_group
-        compute_stream = torch.accelerator.current_stream()
-        group.copy_stream.wait_stream(compute_stream)
-        with group.copy_stream:
-            self._swap_rows(shared_rows)
-            if self._layer_ready_event is None:
-                self._layer_ready_event = torch.Event()
-            self._layer_ready_event.record(group.copy_stream)
-            self._swap_staged = True
+    def _gather_class(
+        self,
+        cls: ResidencyClass,
+        inputs: _ResolveInputs,
+        members: Sequence[HiSparseRuntime],
+        stream: torch.Stream,
+    ) -> None:
+        """Gather ``cls``'s miss rows into each member's hot view on ``stream``
+        and mark those layers' rows ready."""
+        with stream:
+            for runtime in members:
+                runtime._swap_rows(cls, inputs.shared_rows)
+                runtime._record_layer_ready(stream)
 
     def wait_for_staged_swap(self) -> None:
         if not self._swap_staged or self._layer_ready_event is None:
             raise RuntimeError("HiSparse layer swap was not prefetched.")
         torch.accelerator.current_stream().wait_event(self._layer_ready_event)
         self._swap_staged = False
+
+    def follower_classes(self) -> list[ResidencyClass]:
+        """The residency classes other than this layer's that the index
+        group's followers read through: one in the role-tiered layout, none
+        in the legacy layout where every layer shares the leader's class."""
+        classes: dict[int, ResidencyClass] = {}
+        for follower in self.index_group.followers:
+            if follower.residency_class is not self.residency_class:
+                classes.setdefault(
+                    id(follower.residency_class), follower.residency_class
+                )
+        return list(classes.values())
+
+    def _stage_topk(self, inputs: _ResolveInputs) -> torch.Tensor:
+        """Copy the forward's top-k into the group's storage on the copy
+        stream and return that copy.
+
+        The copy stream then depends on the top-k alone, not on anything the
+        compute stream enqueues afterwards, so the follower classes' work
+        runs under the leader's resolver, attention and MoE.
+        """
+        group = self.index_group
+        compute_stream = torch.accelerator.current_stream()
+        if group.logical_topk_ready is not None and not in_piecewise_cudagraph():
+            group.copy_stream.wait_event(group.logical_topk_ready)
+        else:
+            group.copy_stream.wait_stream(compute_stream)
+        topk = inputs.logical_topk_indices
+        staged = group.topk_rows[inputs.shared_rows]
+        with group.copy_stream:
+            staged.copy_(topk)
+        # Nothing on the compute stream waits for this copy; keep the
+        # allocator from handing the indexer's output to a compute-stream
+        # allocation before the copy stream has read it. A captured graph owns
+        # its pool and ignores record_stream, so the group holds the output
+        # until the next forward: nothing captured meanwhile can reuse it.
+        if not self.backend.is_current_stream_capturing():
+            topk.record_stream(group.copy_stream)
+        group.live_topk = topk
+        return staged
+
+    def _overlap_followers(
+        self,
+        follower_classes: Sequence[ResidencyClass],
+        inputs: _ResolveInputs,
+        staged_topk: torch.Tensor,
+    ) -> None:
+        """Resolve and gather the follower classes on the copy stream.
+
+        The copy stream depends only on the staged top-k, so this work starts
+        as the leader's resolver does on the compute stream, and runs under
+        the leader's attention and MoE. Each follower layer then waits for
+        its own class before its attention.
+        """
+        group = self.index_group
+        for follower_class in follower_classes:
+            if follower_class.resolved_rows is not None:
+                continue
+            representative = follower_class.representative
+            assert representative is not None and representative.handle is not None
+            representative._resolve_class(
+                follower_class,
+                inputs,
+                topk_indices=staged_topk,
+                resident=representative.handle,
+                stream=group.copy_stream,
+            )
+            representative._gather_class(
+                follower_class, inputs, follower_class.members, group.copy_stream
+            )
+
+    def _resolve_followers_serialized(
+        self,
+        follower_classes: Sequence[ResidencyClass],
+        inputs: _ResolveInputs,
+    ) -> None:
+        """Resolve the follower classes after the leader's on the compute
+        stream; only their copies overlap the leader's attention."""
+        compute_stream = torch.accelerator.current_stream()
+        for follower_class in follower_classes:
+            if follower_class.resolved_rows is not None:
+                continue
+            representative = follower_class.representative
+            assert representative is not None and representative.handle is not None
+            representative._resolve_class(
+                follower_class,
+                inputs,
+                topk_indices=inputs.logical_topk_indices,
+                resident=representative.handle,
+                stream=compute_stream,
+            )
 
     def resolve_residency(
         self,
@@ -1041,37 +1338,109 @@ class HiSparseRuntime:
         attention_indices_out: torch.Tensor | None = None,
         valid_counts_out: torch.Tensor | None = None,
     ) -> HiSparseTopKResult:
-        """Resolve once per group and ensure this layer's rows are available."""
+        """Resolve once per residency class and ensure this layer's rows are
+        available.
+
+        The leader layer resolves its class and, for a decode batch, also the
+        classes of its followers. With the overlap on, it first stages the
+        top-k on the copy stream; the follower classes resolve and gather
+        there while the leader's resolver, attention and MoE run on the
+        compute stream, and each follower waits for its class before its
+        attention. Otherwise every resolver runs on the compute stream and
+        only the copies overlap. Other batches resolve each class at its
+        first layer and gather layer by layer.
+
+        A layer that resolves a class fills every member's hot view: the
+        class's slot map serves them all, so a later member hitting a slot
+        must find its own layer's rows there.
+        """
         num_tokens = logical_topk_indices.shape[0]
         shared_rows = self._step_rows(num_tokens)
+        cls = self.residency_class
         group = self.index_group
         hot = self.hot
         assert hot.block_size == block_size
-        assert hot.attention_block_stride == group.leader.hot.attention_block_stride
+        assert (
+            hot.attention_block_stride
+            == self.index_group.leader.hot.attention_block_stride
+        )
 
+        inputs = _ResolveInputs(
+            req_id_per_token=req_id_per_token,
+            block_table=block_table,
+            logical_topk_indices=logical_topk_indices,
+            block_size=block_size,
+            num_valid_rows=num_valid_rows,
+            shared_rows=shared_rows,
+        )
+        compute_stream = torch.accelerator.current_stream()
+        resolved_here = False
+        follower_classes: Sequence[ResidencyClass] = []
         if self.is_group_leader:
-            self._resolve_and_stage_group(
-                device_handle=device_handle,
-                req_id_per_token=req_id_per_token,
-                block_table=block_table,
-                logical_topk_indices=logical_topk_indices,
-                block_size=block_size,
-                return_valid_counts=return_valid_counts,
-                shared_rows=shared_rows,
-                attention_indices_out=attention_indices_out,
-                valid_counts_out=valid_counts_out,
-                num_valid_rows=num_valid_rows,
+            follower_classes = (
+                self.follower_classes() if device_handle.prefetch_decode_group else []
+            )
+            overlap = bool(follower_classes) and self.follower_overlap
+            staged_topk = self._stage_topk(inputs) if overlap else None
+            if cls.resolved_rows is None:
+                resolved_here = True
+                self._resolve_class(
+                    cls,
+                    inputs,
+                    topk_indices=inputs.logical_topk_indices,
+                    device_handle=device_handle,
+                    stream=compute_stream,
+                    return_valid_counts=return_valid_counts,
+                    attention_indices_out=attention_indices_out,
+                    valid_counts_out=valid_counts_out,
+                )
+            if follower_classes:
+                if staged_topk is not None:
+                    self._overlap_followers(follower_classes, inputs, staged_topk)
+                else:
+                    self._resolve_followers_serialized(follower_classes, inputs)
+        elif cls.resolved_rows is None:
+            resolved_here = True
+            representative = cls.representative or self
+            representative._resolve_class(
+                cls,
+                inputs,
+                topk_indices=inputs.logical_topk_indices,
+                device_handle=representative.handle or device_handle,
+                stream=compute_stream,
             )
 
-        if not self._swap_staged:
-            self._stage_this_layer(shared_rows)
+        if follower_classes and self.follower_overlap:
+            # The copy stream queues the follower classes' resolves and
+            # gathers, so the leader's own gather stays on the compute stream:
+            # its attention would otherwise wait for the follower resolves.
+            if resolved_here:
+                self._gather_class(cls, inputs, cls.members, compute_stream)
+        else:
+            if resolved_here or not self._swap_staged:
+                # The resolvers ran on the compute stream; the copies overlap
+                # the attention that follows.
+                group.copy_stream.wait_stream(compute_stream)
+                if resolved_here and self.is_group_leader:
+                    self._gather_class(cls, inputs, cls.members, group.copy_stream)
+                else:
+                    self._gather_class(cls, inputs, [self], group.copy_stream)
+            for follower_class in follower_classes:
+                follower = follower_class.representative
+                assert follower is not None
+                follower._gather_class(
+                    follower_class,
+                    inputs,
+                    follower_class.members,
+                    group.copy_stream,
+                )
         self.wait_for_staged_swap()
 
-        physical_topk_indices = group.shared_topk.physical_topk_indices[shared_rows]
+        physical_topk_indices = cls.shared_topk.physical_topk_indices[shared_rows]
         if return_valid_counts:
             return (
                 physical_topk_indices,
-                group.shared_topk.valid_topk_counts[shared_rows],
+                cls.shared_topk.valid_topk_counts[shared_rows],
             )
         return physical_topk_indices
 
@@ -1092,7 +1461,13 @@ class HiSparseSlotInvalidator:
         num_tokens = min(written_slots.numel(), req_id_per_token.numel())
         if num_tokens == 0 or not leaders:
             return
-        tables = [leader.index_group.device_global_indices for leader in leaders]
+        # Every class owns a slot map; recycled host slots must be dropped
+        # from all of them, once each.
+        classes: dict[int, ResidencyClass] = {}
+        for leader in leaders:
+            for cls in leader.index_group.residency_classes():
+                classes.setdefault(id(cls), cls)
+        tables = [cls.device_global_indices for cls in classes.values()]
         key = tuple(table.data_ptr() for table in tables)
         group_table = self._group_tables.get(key)
         if group_table is None:
@@ -1154,6 +1529,7 @@ class HiSparseCacheHandle:
 
     def __init__(self, runtime: HiSparseRuntime) -> None:
         self.runtime = runtime
+        runtime.handle = self
         # Speculator layers write their rows after the target forward.
         self.draft_layer = False
         self.index_group_caches: list[HiSparseCacheHandle] = [self]
@@ -1311,6 +1687,41 @@ def initialize_hisparse_runtime_buffers(
     )
     for cache_handle in cache_handles:
         cache_handle.runtime.request_state_indices = request_state_indices
+    if cache_handles[0].runtime.leader_staging:
+        _mark_staging_classes(cache_handles, cache_handles[0].runtime.follower_staging)
+
+
+def _mark_staging_classes(
+    cache_handles: list[HiSparseCacheHandle], followers: bool = False
+) -> int:
+    """Stage the misses of the leader-only classes of a role-tiered layout,
+    and with ``followers`` those of its follower classes as well.
+
+    Only a layout with a follower class has something to protect; its leader
+    classes hold leaders alone, one per index group, so re-copying their
+    misses costs a fraction of the resolver's full path. The classes of the
+    legacy layout hold whole index groups and keep their LRU.
+    """
+    classes: dict[int, ResidencyClass] = {}
+    for cache_handle in cache_handles:
+        for cls in cache_handle.runtime.index_group.residency_classes():
+            classes.setdefault(id(cls), cls)
+    if not any(cls.name == HISPARSE_FOLLOWER_CLASS for cls in classes.values()):
+        return 0
+    staged = 0
+    for cls in classes.values():
+        leader_only = cls.members and all(m.is_group_leader for m in cls.members)
+        if leader_only or (followers and cls.name == HISPARSE_FOLLOWER_CLASS):
+            cls.staging = True
+            cls.lru_slots.fill_(HISPARSE_STAGING_LRU)
+            staged += 1
+    if staged:
+        logger.info(
+            "HiSparse stages the misses of %d classes: they are re-copied "
+            "every step instead of entering a hot LRU.",
+            staged,
+        )
+    return staged
 
 
 def create_hisparse_cache_handle(

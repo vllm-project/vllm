@@ -21,9 +21,12 @@ from vllm.v1.hisparse.runtime import (
 )
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
 from vllm.v1.kv_cache_interface import (
+    HISPARSE_FOLLOWER_CLASS,
+    HISPARSE_LEADER_CLASS,
     AttentionSpec,
     HiSparseHotPageSpec,
     HiSparsePageSpec,
+    HiSparseResidencyClass,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheGroupRole,
@@ -34,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
     compute_layout_strides,
+    hisparse_residency_class,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -205,11 +209,23 @@ def get_hisparse_page_layer_configs(
     hot_manager = HiSparseHotManager.config(
         blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
     )
+    tiered = vllm_config.attention_config.hisparse_config.role_tiered_offload
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     for name, spec in host_specs.items():
+        # The role-tiered layout gives leaders and followers separate blocks
+        # so follower pages can be released while leader pages stay resident.
+        residency_class: HiSparseResidencyClass = (
+            HISPARSE_LEADER_CLASS
+            if not tiered or spec.is_index_group_leader
+            else HISPARSE_FOLLOWER_CLASS
+        )
         layer_configs[f"{name}{HISPARSE_DEVICE_SUFFIX}"] = KVCacheLayerConfig(
             device_manager,
-            HiSparsePageSpec(block_size=gpu_block_size, page_size=spec.page_size_bytes),
+            HiSparsePageSpec(
+                block_size=gpu_block_size,
+                page_size=spec.page_size_bytes,
+                residency_class=residency_class,
+            ),
         )
         layer_configs[f"{name}{HISPARSE_HOT_SUFFIX}"] = KVCacheLayerConfig(
             hot_manager,
@@ -217,9 +233,52 @@ def get_hisparse_page_layer_configs(
                 block_size=gpu_block_size,
                 page_size=spec.page_size_bytes,
                 block_stride_alignment=spec.block_stride_alignment,
+                residency_class=residency_class,
             ),
         )
     return layer_configs
+
+
+def _index_group_units(
+    host_specs: dict[str, AttentionSpec],
+) -> list[list[tuple[str, AttentionSpec]]]:
+    """One unit per index group: its leader followed by the layers reusing its
+    top-k, in layer order."""
+    units: list[list[tuple[str, AttentionSpec]]] = []
+    for layer_name, layer_spec in host_specs.items():
+        if layer_spec.is_index_group_leader or not units:
+            units.append([])
+        units[-1].append((layer_name, layer_spec))
+    return units
+
+
+def _units_by_residency_class(
+    host_specs: dict[str, AttentionSpec],
+) -> list[list[tuple[str, AttentionSpec]]]:
+    """Index-group units split by role, leaders first: each leader is its own
+    unit, and the followers of one index group stay together in one unit.
+
+    A follower unit resolves as a whole (one top-k, one slot map), so a block
+    must hold it entirely; packing followers of several index groups into one
+    block would split them over blocks and double their resolver passes.
+    Leader and follower layers never share a block, so the two kinds of units
+    are packed in separate passes.
+    """
+    leader_units: list[list[tuple[str, AttentionSpec]]] = []
+    follower_units: list[list[tuple[str, AttentionSpec]]] = []
+    followers: list[tuple[str, AttentionSpec]] = []
+    for layer_name, layer_spec in host_specs.items():
+        entry = (layer_name, layer_spec)
+        if layer_spec.is_index_group_leader:
+            if followers:
+                follower_units.append(followers)
+                followers = []
+            leader_units.append([entry])
+        else:
+            followers.append(entry)
+    if followers:
+        follower_units.append(followers)
+    return leader_units + follower_units
 
 
 def _fill_hisparse_groups(
@@ -263,11 +322,23 @@ def _fill_hisparse_groups(
     )
 
     hot_group_page_limit = max(block_bytes, indexer_group.page_size_bytes)
-    hot_units: list[list[tuple[str, AttentionSpec]]] = []
-    for layer_name, layer_spec in host_specs.items():
-        if layer_spec.is_index_group_leader or not hot_units:
-            hot_units.append([])
-        hot_units[-1].append((layer_name, layer_spec))
+    tiered = vllm_config.attention_config.hisparse_config.role_tiered_offload
+    hot_units = (
+        _units_by_residency_class(host_specs)
+        if tiered
+        else _index_group_units(host_specs)
+    )
+    if tiered:
+        logger.info_once(
+            "HiSparse role-tiered layout: %d leader layers in %d groups, "
+            "%d follower layers in %d groups.",
+            sum(len(unit) for unit in hot_units if unit[0][1].is_index_group_leader),
+            sum(unit[0][1].is_index_group_leader for unit in hot_units),
+            sum(
+                len(unit) for unit in hot_units if not unit[0][1].is_index_group_leader
+            ),
+            sum(not unit[0][1].is_index_group_leader for unit in hot_units),
+        )
 
     device_groups: list[KVCacheGroup] = []
     hot_groups: list[KVCacheGroup] = []
@@ -301,14 +372,20 @@ def _fill_hisparse_groups(
 
     current: list[tuple[str, AttentionSpec]] = []
     current_page = 0
+    current_leader: bool | None = None
     for unit in hot_units:
         unit_page = sum(spec.page_size_bytes for _, spec in unit)
-        if current and current_page + unit_page > hot_group_page_limit:
+        is_leader = unit[0][1].is_index_group_leader
+        if current and (
+            current_page + unit_page > hot_group_page_limit
+            or is_leader != current_leader
+        ):
             append_hot_group(current)
             current = []
             current_page = 0
         current.extend(unit)
         current_page += unit_page
+        current_leader = is_leader
     if current:
         append_hot_group(current)
 
@@ -514,6 +591,53 @@ def get_hisparse_steady_state_concurrency(
         if issubclass(group.manager_cls, HiSparseDeviceManager):
             required = min(required, ACTIVE_TAIL_PAGES)
         steady_blocks += required
+    assert kv_cache_config.hisparse_host_num_blocks is not None
+    num_blocks = kv_cache_config.num_blocks
+    if num_blocks < admission_blocks:
+        gpu_concurrency = num_blocks / admission_blocks
+    else:
+        gpu_concurrency = 1 + (num_blocks - admission_blocks) / steady_blocks
+    return min(gpu_concurrency, kv_cache_config.hisparse_host_num_blocks / host_blocks)
+
+
+def get_hisparse_role_tiered_concurrency(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> float | None:
+    """Max concurrency at max_model_len with follower pages released and
+    leader pages resident, or None when the layout has no follower groups.
+
+    Same accounting as the steady state, except that follower resident groups
+    pin only their active tail while leader resident groups keep every page
+    and leader hot regions are not allocated.
+    """
+    admission_blocks = 0
+    steady_blocks = 0
+    host_blocks = 0
+    has_followers = False
+    for group in kv_cache_config.kv_cache_groups:
+        required = group.max_allocated_blocks_per_request(vllm_config)
+        if group.host_resident:
+            host_blocks += required
+            continue
+        admission_blocks += required
+        # Indexer groups (a backend may give them their own spec) hold no
+        # role-classified pages.
+        residency_class = (
+            hisparse_residency_class(group)
+            if issubclass(
+                group.manager_cls, (HiSparseDeviceManager, HiSparseHotManager)
+            )
+            else HISPARSE_LEADER_CLASS
+        )
+        if issubclass(group.manager_cls, HiSparseDeviceManager):
+            if residency_class == HISPARSE_FOLLOWER_CLASS:
+                has_followers = True
+                required = min(required, ACTIVE_TAIL_PAGES)
+        elif residency_class == HISPARSE_LEADER_CLASS:
+            required = 0
+        steady_blocks += required
+    if not has_followers:
+        return None
     assert kv_cache_config.hisparse_host_num_blocks is not None
     num_blocks = kv_cache_config.num_blocks
     if num_blocks < admission_blocks:
