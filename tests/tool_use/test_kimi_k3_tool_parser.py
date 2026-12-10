@@ -490,6 +490,29 @@ def test_streaming_string_arguments_before_call_closes():
     ]
 
 
+def test_streaming_does_not_rescan_the_response_after_tools_open(monkeypatch):
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    scanned_lengths: list[int] = []
+    extract_response = parser._extract_response_content
+
+    def record_response_scan(text: str) -> str | None:
+        scanned_lengths.append(len(text))
+        return extract_response(text)
+
+    monkeypatch.setattr(parser, "_extract_response_content", record_response_scan)
+    response = _response("Writing the file.")
+    value = 'name = "Kimi"\n' * 64
+    output = response + _tools(_call("calc", 0, _arg("text", "string", value)))
+    chunk_size = 7
+    messages = _stream(parser, output, chunk_size=chunk_size)
+
+    assert "".join(message.content or "" for message in messages) == "Writing the file."
+    functions = _streamed_functions(messages)
+    assert [function["name"] for function in functions] == ["calc"]
+    assert json.loads(functions[0]["arguments"]) == {"text": value}
+    assert max(scanned_lengths) < len(response + parser.tools_open) + chunk_size
+
+
 def test_streaming_does_not_emit_partial_typed_arguments():
     request = _request()
     parser = KimiK3ToolParser(_dummy_tokenizer())
