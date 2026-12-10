@@ -155,10 +155,13 @@ class FlashInferMLAMetadataBuilder(MLACommonMetadataBuilder[FlashInferMLAMetadat
         dcp_size = parallel_config.decode_context_parallel_size
         interleave_size = parallel_config.cp_kv_cache_interleave_size
         if dcp_size > 1 and interleave_size != 1:
+            # FlashInfer's MLA DCP decode (enable_dcp) masks causal rows with
+            # interleave-1 global positions (key l of rank r at l * W + r).
             raise ValueError(
                 "FlashInfer MLA native DCP requires "
                 "cp_kv_cache_interleave_size=1; got "
-                f"{interleave_size}."
+                f"{interleave_size}. Kimi K3.1 drafts: KIMI_K3_KV_BALANCED_MLA "
+                "decodes any interleave (the default draft backend there)."
             )
         super().__init__(
             kv_cache_spec,

@@ -1094,7 +1094,9 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
         if vllm_config.speculative_config is not None:
             from vllm.models.kimi_k3.nvidia.dense_draft import configure_dense_draft
 
-            configure_dense_draft(vllm_config.speculative_config, hf_text_config)
+            configure_dense_draft(
+                vllm_config.speculative_config, hf_text_config, vllm_config
+            )
 
 
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):

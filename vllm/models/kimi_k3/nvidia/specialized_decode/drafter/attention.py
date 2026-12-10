@@ -878,12 +878,15 @@ class DraftDcp:
     Same attention as the stock DCP decode at every stage: the decode kernel and its
     query are the stock ones; only the transport and the merge order differ."""
 
-    def __init__(self, group, device, size, rank, heads, cap):
+    def __init__(self, group, device, size, rank, heads, cap, interleave=1):
         from ..cutedsl.mla.dcp import DcpBox
 
         self.size, self.rank, self.heads, self.cap = size, rank, heads, cap
         self.device = device
-        self.box = DcpBox(group, device, size, rank, heads, cap=cap)
+        # (an int or the parallel config, read at use: DcpBox.interleave)
+        self.box = DcpBox(
+            group, device, size, rank, heads, cap=cap, interleave=interleave
+        )
         inf = torch.full((cap, heads * 128), float("inf"), dtype=torch.bfloat16)
         self.gate = inf.to(device)
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -946,9 +949,11 @@ class DraftDcp:
         n = metadata.num_actual_tokens
         if metadata.num_decode_tokens != n or not 1 <= n <= self.cap or n > rows:
             return None
-        # Causal blocks need interleave 1 (rank (L + i) % W holds key L + i), which the
-        # FlashInfer MLA DCP builder this path runs on already enforces
-        # (flashinfer_mla.py: "native DCP requires cp_kv_cache_interleave_size=1").
+        # The context and block math below take any interleave, but the FlashInfer
+        # MLA DCP decode this path runs on masks with interleave-1 positions, which
+        # its builder enforces (flashinfer_mla.py: "native DCP requires
+        # cp_kv_cache_interleave_size=1"; the draft takes KIMI_K3_KV_BALANCED_MLA
+        # at another interleave: dense_draft).
         causal = getattr(metadata, "causal", True)
         k = foldable(metadata, n, causal_ok=causal)
         if k == 0 or metadata.decode.dcp_tot_seq_lens is None:
@@ -1045,8 +1050,11 @@ class DraftDcp:
         elif causal:
             # The context keys (global < L) folded, then this rank's block keys.
             ctx_tot = (decode.dcp_tot_seq_lens[:reqs] - k).to(torch.int32)
-            ctx_local = torch.clamp(
-                (ctx_tot - self.rank + self.size - 1) // self.size, min=0
+            from vllm.models.kimi_k3.nvidia.dcp_interleave import local_len
+
+            interleave = self.box.interleave
+            ctx_local = local_len(
+                ctx_tot.clamp(min=0), self.rank, self.size, interleave
             ).to(torch.int32)
             o, lse = folded_decode(
                 query,
@@ -1079,6 +1087,7 @@ class DraftDcp:
                 self.rank,
                 bmm1,
                 bmm2,
+                interleave,
             )
         else:
             o, lse = folded_decode(
@@ -1305,10 +1314,12 @@ def _causal_block_merge(
 
 
 def dcp_causal_block_merge(
-    q, kv_cache, block_table, ctx_tot, o, lse, k, world, rank, scale1, scale2
-):
+    q, kv_cache, block_table, ctx_tot, o, lse, k, world, rank, scale1, scale2,
+    interleave=1,
+):  # fmt: skip
     """Add this rank's share of a causal block's keys (global L + i, i < k; rank
-    (L + i) % world holds it at local position (L + i) // world) to the folded
+    ((L + i) // I) % world holds it at local position ((L + i) // (world * I)) * I
+    + (L + i) % I, I = `interleave`) to the folded
     context partial (`o`, `lse`: natural log) of every gathered head; returns the
     updated partial for DcpValue's combine."""
     rows, heads, dim = q.shape
@@ -1338,6 +1349,7 @@ def dcp_causal_block_merge(
         float(scale2),
         world,
         rank,
+        interleave,
         K=k,
         PAGE=page,
         LORA=lora,
@@ -1365,6 +1377,7 @@ def _dcp_causal_block_merge(
     scale2,
     world,
     rank,
+    interleave,
     K: tl.constexpr,
     PAGE: tl.constexpr,
     LORA: tl.constexpr,
@@ -1392,8 +1405,9 @@ def _dcp_causal_block_merge(
     tot = tl.where(empty, 0.0, 1.0)
     for i in tl.static_range(K):
         pos = ctx + i
-        mine = (pos % world) == rank
-        local = pos // world
+        # dcp_interleave.owner_of / local_of (interleave 1: pos % world, pos // world)
+        mine = ((pos // interleave) % world) == rank
+        local = (pos // (world * interleave)) * interleave + pos % interleave
         pg = tl.load(bt_ptr + r * bt_stride + local // PAGE, mask=mine, other=0)
         kb = kv_ptr + pg.to(tl.int64) * page_stride + (local % PAGE) * D
         kv_l = tl.load(kb + dl, mask=(dl < LORA) & mine, other=0.0).to(tl.float32)

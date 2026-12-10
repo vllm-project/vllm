@@ -479,6 +479,9 @@ def _build_dcp(backbone):
     if not all(DraftDcp.eligible(a, heads) for a in attentions):
         return None
     device = next(backbone.parameters()).device
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
     try:
         dcp = DraftDcp(
             group.device_group,
@@ -487,6 +490,8 @@ def _build_dcp(backbone):
             group.rank_in_group,
             attentions[0].num_local_heads,
             ROWS_CAP,
+            # (read at use: a NIXL P/D instance's is final only after this build)
+            interleave=1 if config is None else config.parallel_config,
         )
     except Exception as exc:  # capability fallback: the stock DCP collectives
         init_logger(__name__).warning_once("DSpark draft DCP stays stock: %s", exc)
