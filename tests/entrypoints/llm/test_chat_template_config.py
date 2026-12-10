@@ -39,3 +39,13 @@ def test_chat_uses_constructor_template_config(vllm_runner, tmp_path):
         assert override_output.prompt_token_ids == tokenizer.encode(
             "Hi explicit override", add_special_tokens=False
         )
+
+        literal_path = tmp_path / "literal.jinja"
+        literal_path.write_text("auto", encoding="utf-8")
+        literal_config = ChatTemplateConfig(chat_template=literal_path)
+        (literal_output,) = runner.llm.chat(
+            messages, params, chat_template=literal_config.chat_template
+        )
+        assert literal_output.prompt_token_ids == tokenizer.encode(
+            "auto", add_special_tokens=False
+        )

@@ -32,11 +32,13 @@ class ChatTemplateConfig:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> None:
-        self.chat_template = (
-            LiteralChatTemplate(chat_template.read_text(encoding="utf-8"))
-            if isinstance(chat_template, Path)
-            else chat_template
-        )
+        if isinstance(chat_template, Path):
+            from vllm.renderers.chat_utils.chat_template import load_chat_template
+
+            template = load_chat_template(chat_template)
+            assert template is not None
+            chat_template = LiteralChatTemplate(template)
+        self.chat_template = chat_template
         self.chat_template_content_format = chat_template_content_format
         self.trust_request_chat_template = trust_request_chat_template
         self.default_chat_template_kwargs = default_chat_template_kwargs

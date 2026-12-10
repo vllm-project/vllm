@@ -45,13 +45,24 @@ def merge_kwargs(
     /,
     *,
     unset_values: tuple[object, ...] = (None, "auto"),
+    keep_unset_without_default: bool = False,
 ) -> dict[str, Any]:
+    """Merge overrides, optionally keeping unset values for keys without defaults."""
     if defaults is None:
         defaults = {}
     if overrides is None:
         overrides = {}
 
-    return defaults | {k: v for k, v in overrides.items() if v not in unset_values}
+    return defaults | {
+        key: value
+        for key, value in overrides.items()
+        if (keep_unset_without_default and key not in defaults)
+        or not any(
+            value is unset
+            or (isinstance(value, str) and isinstance(unset, str) and value == unset)
+            for unset in unset_values
+        )
+    }
 
 
 def map_reasoning_effort(
@@ -154,10 +165,10 @@ class ChatParams:
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
-        return merge_kwargs(
-            self.chat_template_kwargs,
-            dict(chat_template=self.chat_template, return_dict=False),
-        )
+        kwargs = {**self.chat_template_kwargs, "return_dict": False}
+        if self.chat_template is not None:
+            kwargs["chat_template"] = self.chat_template
+        return kwargs
 
 
 @dataclass(frozen=True, slots=True)
