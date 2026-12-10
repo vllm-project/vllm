@@ -28,6 +28,9 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import (
     mamba2_in_proj_stacked_mapping,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+)
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.platforms import current_platform
 
@@ -83,7 +86,7 @@ def project(mixer, x):
     return torch.cat([gate, ssm_in[..., -rest:]], dim=-1)
 
 
-def make_mixer(quant_config=None):
+def make_mixer(quant_config=None, prefix=None):
     return MambaMixer2(
         hidden_size=HIDDEN,
         ssm_state_size=STATE,
@@ -95,7 +98,7 @@ def make_mixer(quant_config=None):
         num_heads=HEADS,
         head_dim=HEAD_DIM,
         quant_config=quant_config,
-        prefix=f"model.layers.{next(LAYER_IDS)}.mixer",
+        prefix=prefix or f"model.layers.{next(LAYER_IDS)}.mixer",
     )
 
 
@@ -183,13 +186,51 @@ def test_per_slice_tensors_load_into_groups(bf16_cuda, monkeypatch, groups, tp_r
     torch.testing.assert_close(project(model.model.layer.mixer, x), expected)
 
 
-def test_per_slice_mapping_needs_per_layer_formats():
+@cuda_only
+def test_per_slice_mapping_needs_per_layer_formats(bf16_cuda):
     # Without per-layer formats an excluded z_proj would load into a quantized
     # in_proj, so per-slice tensors stay unmapped and fail to load.
     class OneFormat(FormatConfig):
         get_linear_format = QuantizationConfig.get_linear_format
 
-    assert mamba2_in_proj_stacked_mapping(nn.Module(), OneFormat()) == {}
+    model = nn.Module()
+    model.layer = nn.Module()
+    model.layer.mixer = make_mixer(FormatConfig())
+    assert mamba2_in_proj_stacked_mapping(model, FormatConfig())[
+        ".layer.mixer.C_proj."
+    ] == (".layer.mixer.in_proj.", 3)
+    assert mamba2_in_proj_stacked_mapping(model, OneFormat()) == {}
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    "layers, groups",
+    [
+        (("in_proj",), [MAMBA2_IN_PROJ_SLICES]),  # every existing checkpoint
+        ([f"{name}_proj" for name in MAMBA2_IN_PROJ_SLICES], [MAMBA2_IN_PROJ_SLICES]),
+        (("z_proj", "B_proj", "C_proj", "dt_proj"), [("z", "B", "C", "dt"), ("x",)]),
+    ],
+    ids=["fused", "per-slice", "x-unquantized"],
+)
+def test_modelopt_mixed_precision_quantizes_each_group(bf16_cuda, layers, groups):
+    prefix = f"model.layers.{next(LAYER_IDS)}.mixer"
+    nvfp4 = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+    config = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": [],
+                "group_size": 16,
+                "quantized_layers": {f"{prefix}.{name}": nvfp4 for name in layers},
+            }
+        }
+    )
+    mixer = make_mixer(config, prefix=prefix)
+    assert mixer.in_proj_groups == groups
+    for group in groups:
+        method = getattr(mixer, mamba2_in_proj_group_name(group)).quant_method
+        assert isinstance(method, UnquantizedLinearMethod) == (group == ("x",))
 
 
 # End to end: a tiny Nemotron-H whose Mamba2 in_proj has z in BF16, x in FP8 and
