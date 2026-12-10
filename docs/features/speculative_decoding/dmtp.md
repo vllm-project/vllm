@@ -34,7 +34,11 @@ like any other draft layer's.
 - `num_speculative_tokens` must be 7 (one MTP and six DFlash2 proposals).
 - Drafting is greedy (`draft_sample_method: greedy`). Random requests fall
   back to target-only acceptance; this has not been benchmarked yet.
-- Prefix caching, async scheduling, data parallelism and decode context
-  parallelism are not supported.
+- Async scheduling, data parallelism and decode context parallelism are not
+  supported.
 - The native MTP layer runs outside CUDA graphs.
+- Prefix caching works but never reuses a block whose successor token differs,
+  because the native layer's KV at a position reads the token after it. This
+  costs one block of reuse per request. See
+  `DMTPSpeculatorConfig.draft_kv_depends_on_lookahead`.
 - The released draft was trained with a 3072-token context.

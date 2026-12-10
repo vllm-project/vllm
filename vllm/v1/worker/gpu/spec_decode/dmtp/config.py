@@ -42,6 +42,10 @@ _OPTIONAL_LAYOUT = {
 class DMTPSpeculatorConfig(DFlash2SpeculatorConfig):
     speculator_class = "vllm.v1.worker.gpu.spec_decode.dmtp.speculator.DMTPSpeculator"
     supports_watermarking = False
+    # The native layer's KV at position i reads the token at i + 1, so a block's
+    # cache entry is only valid if that token matches. Covering it in the block
+    # hash keeps prefix caching correct without recomputing the boundary row.
+    draft_kv_depends_on_lookahead = True
 
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
