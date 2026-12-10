@@ -1597,3 +1597,101 @@ def test_v2_prefix_cache_sink_and_bp_tail_isolation():
         )
         assert (out_batched[r] - out_single[0]).abs().max().item() < 1e-3
     assert (out_batched[0].float() - out_batched[1].float()).abs().mean().item() > 0.25
+
+
+def test_v2_enterprise_padded_hybrid_cg_sink_and_verify_tail():
+    """Regression guard for enterprise serving: padded hybrid kv_cache stride,
+    pre-allocated sink map for CUDA/XPU graphs, and small continuation verify reading
+    BlockPool decode tails."""
+    from vllm.v1.attention.backends.manifold_attn import (
+        ManifoldAttentionImpl,
+        ManifoldMetadata,
+    )
+
+    dev = _device()
+    torch.manual_seed(2040)
+    Hq, Hk, D, block_size = 8, 2, 128, 64
+    preset = get_manifold_preset("manifold_4b4b")
+    ss = slot_size(D, preset, block_size=block_size)
+    k_tail, tpb = compute_bp_tail_layout(block_size, ss, D)
+    num_blocks = 4 + k_tail
+
+    # 1. Padded hybrid kv_cache (inter-block stride > dense page bytes)
+    dense_bytes = block_size * Hk * ss
+    pad_bytes = 512
+    raw = torch.full(
+        (num_blocks, dense_bytes + pad_bytes), 0x5A, device=dev, dtype=torch.uint8
+    )
+    kv_pad = torch.as_strided(
+        raw,
+        size=(num_blocks, block_size, Hk, ss),
+        stride=(dense_bytes + pad_bytes, Hk * ss, ss, 1),
+    )
+    kv_pad.zero_()
+    tbt = torch.arange(3, 3 + k_tail, device=dev, dtype=torch.int32).unsqueeze(0)
+    bt = torch.tensor([[1, 2]], device=dev, dtype=torch.int32)
+    R = build_rht_matrix(D, dev)
+    k_seq = torch.randn((76, Hk, D), device=dev, dtype=torch.bfloat16) + 1.0
+    v_seq = torch.randn((76, Hk, D), device=dev, dtype=torch.bfloat16) - 0.5
+    # First 64 tokens stored normally; next 8 decode tokens ONLY in BlockPool tail
+    manifold_store(
+        k_seq[:64],
+        v_seq[:64],
+        kv_pad,
+        torch.arange(64, 128, device=dev, dtype=torch.int64),
+        R,
+        preset,
+    )
+    for t in range(8):
+        manifold_tail_update_and_flush(
+            k_seq[64 + t : 65 + t],
+            v_seq[64 + t : 65 + t],
+            kv_pad,
+            bt,
+            torch.tensor([65 + t], device=dev, dtype=torch.int32),
+            R,
+            R,
+            preset,
+            tail_blk_table=tbt,
+        )
+    # Padding bytes between blocks must remain untouched (0x5A)
+    assert (raw[:, dense_bytes:] == 0x5A).all()
+
+    # 2. Pre-allocated _mkv_blk_to_sink for graph capture + small continuation verify
+    impl = ManifoldAttentionImpl(
+        Hq, D, 1.0 / math.sqrt(D), Hk, kv_cache_dtype="manifold_4b4b"
+    )
+    layer = SimpleNamespace()
+    impl._ensure_on_device(layer, dev, num_blocks=num_blocks)
+    assert layer._mkv_blk_to_sink is not None
+    assert layer._mkv_blk_to_sink.shape == (num_blocks,)
+
+    # 3. q_len=4 continuation after 72 tokens (8 decode tokens only in tail_blk_table)
+    q_cont = torch.randn((4, Hq, D), device=dev, dtype=torch.bfloat16)
+    meta = ManifoldMetadata(
+        seq_lens=torch.tensor([76], device=dev, dtype=torch.int32),
+        slot_mapping=torch.arange(136, 140, device=dev, dtype=torch.int64),
+        block_table=bt,
+        query_start_loc=torch.tensor([0, 4], device=dev, dtype=torch.int32),
+        num_actual_tokens=4,
+        max_query_len=4,
+        max_seq_len=76,
+        is_prefill=True,
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([76], dtype=torch.int32),
+        tail_blk_table=tbt,
+    )
+    out = impl._prefill_attention(
+        q_cont,
+        k_seq[72:76],
+        v_seq[72:76],
+        kv_pad,
+        meta,
+        layer._tq_Pi,
+        layer._tq_centroids,
+        layer._tq_PiT,
+        layer,
+    )
+    ref = _sdpa_ref(q_cont, k_seq[:76], v_seq[:76], impl.scale)
+    rel = (out.float() - ref).pow(2).mean().item() / ref.pow(2).mean().item()
+    assert rel < 0.03, f"verify continuation tail rel_err={rel}"

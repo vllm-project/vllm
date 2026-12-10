@@ -360,6 +360,18 @@ def compute_bp_tail_layout(
     return min(MAX_BP_TAIL_BLOCKS, k_tail), toks_per_blk
 
 
+def _kv_as_bf16_blocks(kv_cache: torch.Tensor) -> torch.Tensor:
+    """View `(num_blocks, block_size, Hk, ss)` uint8 (including padded hybrid
+    inter-block `stride(0)`) as 2D `(num_blocks, blk_bytes // 2)` bfloat16."""
+    num_blocks, block_size, Hk, ss = kv_cache.shape
+    blk_bytes = block_size * Hk * ss
+    return torch.as_strided(
+        kv_cache,
+        size=(num_blocks, blk_bytes),
+        stride=(kv_cache.stride(0), 1),
+    ).view(torch.bfloat16)
+
+
 def _bp_tail_copy(
     kv_cache: torch.Tensor,
     tail_blk_row: torch.Tensor,
@@ -374,7 +386,7 @@ def _bp_tail_copy(
         return False
     num_blocks = kv_cache.shape[0]
     Hk, D = k_buf.shape[1], k_buf.shape[2]
-    kv_flat = kv_cache.view(num_blocks, -1).view(torch.bfloat16)
+    kv_flat = _kv_as_bf16_blocks(kv_cache)
     blks = tail_blk_row.tolist()
     tok_elems = 2 * Hk * D
     cur = 0
@@ -2703,6 +2715,7 @@ def _launch_tail_op(
     b2s_p = blk_to_sink if blk_to_sink is not None and has_sinks else sl
     sk_p = sink_k if sink_k is not None and has_sinks else kr
     sv_p = sink_v if sink_v is not None and has_sinks else vr
+    kv_bf16 = _kv_as_bf16_blocks(kv_cache)
     _manifold_tail_update_and_flush_kernel[(bt.shape[0], Hk)](
         kr,
         vr,
@@ -2711,7 +2724,7 @@ def _launch_tail_op(
         b2s_p,
         sk_p,
         sv_p,
-        kv_cache.view(torch.bfloat16),
+        kv_bf16,
         tbt,
         kv_sub4d,
         cb,
@@ -2724,7 +2737,7 @@ def _launch_tail_op(
         sk_p.stride(0) if has_sinks else 0,
         sk_p.stride(1) if has_sinks else 0,
         sk_p.stride(2) if has_sinks else 0,
-        (block_size * Hk * ss) // 2,
+        kv_bf16.stride(0),
         2 * Hk * head_dim,
         head_dim,
         kv_sub4d.stride(0),
@@ -2906,9 +2919,9 @@ def _launch_splitk(
     )
     has_tail = k_tail > 0 and toks_per_blk > 0 and tail_blk_table is not None
     if has_tail and tail_blk_table is not None:
-        kv_bf16 = kv_cache.view(torch.bfloat16)
+        kv_bf16 = _kv_as_bf16_blocks(kv_cache)
         tbt = tail_blk_table.to(torch.int32).contiguous()
-        t_ss, t_st, t_sh = (block_size * Hk * ss) // 2, 2 * Hk * D, D
+        t_ss, t_st, t_sh = kv_bf16.stride(0), 2 * Hk * D, D
         stride_tbt, max_tbt_idx = tbt.stride(0), max(0, k_tail - 1)
     else:
         kv_bf16, tbt = q_rot, sl
@@ -3018,6 +3031,7 @@ def manifold_paged_verify_attention(
     exact_sink_k: torch.Tensor | None = None,
     exact_sink_v: torch.Tensor | None = None,
     blk_to_sink: torch.Tensor | None = None,
+    tail_blk_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sw = (
         int(sliding_window)
@@ -3047,6 +3061,7 @@ def manifold_paged_verify_attention(
         exact_sink_k=exact_sink_k,
         exact_sink_v=exact_sink_v,
         blk_to_sink=blk_to_sink,
+        tail_blk_table=tail_blk_table,
     ).squeeze(0)
 
 
