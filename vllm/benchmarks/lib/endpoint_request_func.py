@@ -129,9 +129,12 @@ def _update_server_metrics(
     output.server_ttft = to_seconds(metrics.get("time_to_first_token_ms"))
 
 
-def _has_aborted_choice(choices: Any) -> bool:
+def _has_aborted_choice(
+    choices: Any, finish_reasons: tuple[str, ...] = ("abort",)
+) -> bool:
     return isinstance(choices, list) and any(
-        isinstance(c, dict) and c.get("finish_reason") == "abort" for c in choices
+        isinstance(c, dict) and c.get("finish_reason") in finish_reasons
+        for c in choices
     )
 
 
@@ -509,7 +512,9 @@ async def async_request_openai_chat_completions(
                             data = json.loads(chunk)
                             _update_server_metrics(output, data)
                             choices = data.get("choices")
-                            if _has_aborted_choice(choices):
+                            if _has_aborted_choice(
+                                choices, ("abort", "server_interrupted")
+                            ):
                                 server_aborted = True
 
                             if (error := data.get("error")) or data.get(

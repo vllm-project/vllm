@@ -122,12 +122,23 @@ def test_stream_error_is_not_a_success(backend: str, nested: bool, has_output: b
     assert output.generated_text == ("Hello 世界" if has_output else "")
 
 
-@pytest.mark.parametrize("backend", ["openai", "openai-chat"])
+@pytest.mark.parametrize(
+    ("backend", "finish_reason"),
+    [
+        ("openai", "abort"),
+        ("openai-chat", "abort"),
+        ("openai-chat", "server_interrupted"),
+    ],
+)
 @pytest.mark.parametrize("combined_terminal", [False, True])
-def test_server_abort_is_not_a_success(backend: str, combined_terminal: bool):
-    stream = _choice(backend, finish_reason="abort" if combined_terminal else None)
+def test_server_abort_is_not_a_success(
+    backend: str, finish_reason: str, combined_terminal: bool
+):
+    stream = _choice(
+        backend, finish_reason=finish_reason if combined_terminal else None
+    )
     if not combined_terminal:
-        stream += _sse({"choices": [{"index": 0, "finish_reason": "abort"}]})
+        stream += _sse({"choices": [{"index": 0, "finish_reason": finish_reason}]})
     output = asyncio.run(_request(backend, stream + DONE))
     assert not output.success
     assert "abort" in output.error.lower()
@@ -136,7 +147,9 @@ def test_server_abort_is_not_a_success(backend: str, combined_terminal: bool):
 
 @pytest.mark.parametrize("backend", ["openai", "openai-chat"])
 def test_server_abort_in_secondary_choice_is_not_a_success(backend: str):
-    choice0_payload = {"text": ""} if backend == "openai" else {"delta": {}}
+    choice0_payload: dict[str, object] = (
+        {"text": ""} if backend == "openai" else {"delta": {}}
+    )
     stream = _choice(backend) + _sse(
         {
             "choices": [
