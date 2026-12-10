@@ -989,8 +989,10 @@ static void launch_reduce(torch::stable::Tensor out,
                           torch::stable::Tensor mid_o,
                           torch::stable::Tensor v_signs, int num_splits,
                           cudaStream_t stream) {
-  static const bool cdna3 =
-      std::string(get_device_prop()->gcnArchName).rfind("gfx942", 0) == 0;
+  static const bool cdna3 = [] {
+    const std::string name = get_device_prop()->gcnArchName;
+    return name.rfind("gfx942", 0) == 0 || name.rfind("gfx950", 0) == 0;
+  }();
   if (cdna3 && octave_reduce_mfma(out, mid_o, v_signs, num_splits, stream))
     return;
   dim3 grid(out.size(0), out.size(1));

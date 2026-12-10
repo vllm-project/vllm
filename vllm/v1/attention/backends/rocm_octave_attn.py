@@ -59,10 +59,10 @@ def _kernel_tier() -> str:
 
     if 3 <= get_rdna_version() < 4:
         return "wmma"
-    if get_cdna_version() == 3:
+    if get_cdna_version() in (3, 4):
         return "mfma"
     raise NotImplementedError(
-        "ROCM_OCTAVE supports RDNA3 and CDNA3 only; "
+        "ROCM_OCTAVE supports RDNA3, CDNA3 and CDNA4 only; "
         "see the architecture contract in docs/design/rocm_octave.md"
     )
 
@@ -136,7 +136,7 @@ class RocmOctaveAttentionBackend(AttentionBackend):
 
         # DeviceCapability is unreliable on ROCm; use the gcnArchName.
         return current_platform.is_rocm() and (
-            3 <= get_rdna_version() < 4 or get_cdna_version() == 3 or _on_rdna4()
+            3 <= get_rdna_version() < 4 or get_cdna_version() in (3, 4) or _on_rdna4()
         )
 
     @classmethod
@@ -154,7 +154,7 @@ class RocmOctaveAttentionBackend(AttentionBackend):
         if current_platform.is_rocm():
             from vllm.platforms.rocm import get_cdna_version
 
-            if get_cdna_version() == 3:
+            if get_cdna_version() in (3, 4):
                 return (KVCacheLayout.LBHNC,)
         return (KVCacheLayout.LBHNC, KVCacheLayout.LBNHC)
 

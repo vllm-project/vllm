@@ -771,11 +771,12 @@ void octave_prefill(torch::stable::Tensor out, torch::stable::Tensor q,
   static const int arch = [] {
     const std::string name = get_device_prop()->gcnArchName;
     if (octave::is_wmma_arch(name)) return 0;
-    if (name.rfind("gfx942", 0) == 0) return 1;
+    if (name.rfind("gfx942", 0) == 0 || name.rfind("gfx950", 0) == 0) return 1;
     return -1;
   }();
-  STD_TORCH_CHECK(arch >= 0,
-                  "octave_prefill: gfx1100, gfx1150, gfx1151 or gfx942 only");
+  STD_TORCH_CHECK(
+      arch >= 0,
+      "octave_prefill: gfx1100, gfx1150, gfx1151, gfx942 or gfx950 only");
   const int num_seqs = seq_lens.size(0);
   if (num_seqs == 0 || q.size(0) == 0) return;
   const torch::stable::accelerator::DeviceGuard guard(q.get_device_index());
