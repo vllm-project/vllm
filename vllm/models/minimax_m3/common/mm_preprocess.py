@@ -70,10 +70,10 @@ _MAX_FRAMES_PER_VIDEO = 63
 class MiniMaxM3VLMultiModalDataParser(MultiModalDataParser):
     """Keeps each video's loader metadata (fps, sampled frame indices) on the
     item handed to the HF processor, so both the processor and
-    ``_get_prompt_updates`` emit the per-frame timestamp markers. Videos that
-    arrive without metadata (bare frame arrays, profiling dummies) get ``{}``
+    `_get_prompt_updates` emit the per-frame timestamp markers. Videos that
+    arrive without metadata (bare frame arrays, profiling dummies) get `{}`
     instead of being rejected, which keeps them timestamp-free as before.
-    Overrides the private ``_get_video_with_metadata`` hook for that fallback.
+    Overrides the private `_get_video_with_metadata` hook for that fallback.
     """
 
     def _get_video_with_metadata(
