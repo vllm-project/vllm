@@ -173,6 +173,7 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     CPU_MLA = "vllm.v1.attention.backends.mla.cpu_mla.CPUMLABackend"
     AMX_MLA = "vllm.v1.attention.backends.mla.amx_mla.AMXMLABackend"
     TURBOQUANT = "vllm.v1.attention.backends.turboquant_attn.TurboQuantAttentionBackend"
+    MANIFOLD_KV = "vllm.v1.attention.backends.manifold_attn.ManifoldAttentionBackend"
     ROCM_OCTAVE = (
         "vllm.v1.attention.backends.rocm_octave_attn.RocmOctaveAttentionBackend"
     )

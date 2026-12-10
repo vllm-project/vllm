@@ -434,6 +434,10 @@ class CommonAttentionMetadata:
     block_table_tensor: torch.Tensor
     slot_mapping: torch.Tensor
 
+    tail_block_table: torch.Tensor | None = None
+    """(batch_size, extra_blocks_per_req) BlockPool block IDs for backends that
+    check out per-request scratch/tail blocks via `extra_blocks_per_req`."""
+
     causal: bool | torch.Tensor = True
 
     # Needed by FastPrefillAttentionBuilder

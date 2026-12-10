@@ -368,6 +368,7 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
+            tail_block_table=self._prepare_tail_block_table(input_batch, num_reqs),
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

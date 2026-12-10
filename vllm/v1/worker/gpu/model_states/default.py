@@ -10,6 +10,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_transferred_mrope_position_delta,
 )
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -82,7 +83,18 @@ class DefaultModelState(ModelState):
         ):
             self.mm_prefix_ranges = {}
 
+        # Per-request BlockPool scratch/tail block IDs for quantized KV
+        # backends requesting AttentionSpec.extra_blocks_per_req > 0.
+        self._req_tail_block_ids: dict[str, list[int]] = {}
+        self._tail_blk_cpu_ring: list[torch.Tensor] = []
+        self._tail_blk_ring_idx: int = 0
+        self._tail_blk_gpu: torch.Tensor | None = None
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if new_req_data.tail_block_ids is not None:
+            self._req_tail_block_ids[new_req_data.req_id] = list(
+                new_req_data.tail_block_ids
+            )
         if self.mm_prefix_ranges is not None:
             hf_text_config = self.model_config.hf_text_config
             self.mm_prefix_ranges[new_req_data.req_id] = compute_mm_prefix_ranges(
@@ -121,6 +133,7 @@ class DefaultModelState(ModelState):
         return self.rope_state.get_prefill_delta(req_index)
 
     def remove_request(self, req_id: str) -> None:
+        self._req_tail_block_ids.pop(req_id, None)
         if self.mm_prefix_ranges is not None:
             self.mm_prefix_ranges.pop(req_id, None)
         if self.prompt_embeds_state is not None:
@@ -222,6 +235,45 @@ class DefaultModelState(ModelState):
             return {}
         return {"positions": self.rope_state.get_positions(num_tokens)}
 
+    def _prepare_tail_block_table(
+        self, input_batch: InputBatch, num_reqs: int
+    ) -> torch.Tensor | None:
+        if not self._req_tail_block_ids:
+            return None
+        max_cols = max((len(v) for v in self._req_tail_block_ids.values()), default=0)
+        if max_cols <= 0:
+            return None
+        if (
+            self._tail_blk_gpu is None
+            or self._tail_blk_gpu.shape[0] < num_reqs
+            or self._tail_blk_gpu.shape[1] < max_cols
+        ):
+            cap_r = max(self.max_num_reqs + 16, num_reqs + 16)
+            pin = is_pin_memory_available()
+            self._tail_blk_cpu_ring = [
+                torch.zeros((cap_r, max_cols), dtype=torch.int32, pin_memory=pin)
+                for _ in range(4)
+            ]
+            self._tail_blk_ring_idx = 0
+            self._tail_blk_gpu = torch.zeros(
+                (cap_r, max_cols), dtype=torch.int32, device=self.device
+            )
+        cpu_buf = self._tail_blk_cpu_ring[self._tail_blk_ring_idx]
+        self._tail_blk_ring_idx = (self._tail_blk_ring_idx + 1) & 3
+        cpu_view = cpu_buf[:num_reqs, :max_cols]
+        cpu_np = cpu_view.numpy()
+        cpu_np.fill(0)
+        for row_i, req_id in enumerate(input_batch.req_ids):
+            if row_i >= num_reqs:
+                break
+            tids = self._req_tail_block_ids.get(req_id)
+            if tids:
+                cpu_np[row_i, : len(tids)] = tids
+        self._tail_blk_gpu[:num_reqs, :max_cols].copy_(
+            cpu_view, non_blocking=cpu_buf.is_pinned()
+        )
+        return self._tail_blk_gpu[:num_reqs, :max_cols]
+
     def prepare_attn(
         self,
         input_batch: InputBatch,
@@ -266,6 +318,7 @@ class DefaultModelState(ModelState):
             dcp_local_seq_lens_cpu_upper_bound = (
                 input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
             )
+        tail_block_table = self._prepare_tail_block_table(input_batch, num_reqs)
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -290,5 +343,6 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            tail_block_table=tail_block_table,
         )
         return attn_metadata
