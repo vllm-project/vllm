@@ -436,7 +436,10 @@ def _without_tools(tools: list[Any], hidden: set[tuple]) -> list[Any]:
 
 def _resolve_named_tool_choice(tool_name: str, tools: list[Any]) -> str:
     """Resolve a named tool choice to the flat `<namespace>__<name>` form."""
-    from vllm.tool_parsers.utils import flat_namespace_tool_name
+    from vllm.tool_parsers.utils import (
+        TOOL_SEARCH_TOOL_NAME,
+        flat_namespace_tool_name,
+    )
 
     exact_names: set[str] = set()
     local_names: dict[str, list[str]] = {}
@@ -453,6 +456,11 @@ def _resolve_named_tool_choice(tool_name: str, tools: list[Any]) -> str:
                 flat_name = flat_namespace_tool_name(namespace, local_name)
                 exact_names.add(flat_name)
                 local_names.setdefault(local_name, []).append(flat_name)
+        elif (
+            _tool_field(tool, "type") == "tool_search"
+            and _tool_field(tool, "execution") == "client"
+        ):
+            exact_names.add(TOOL_SEARCH_TOOL_NAME)
         else:
             name = _tool_field(tool, "name")
             if isinstance(name, str):

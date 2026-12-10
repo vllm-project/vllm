@@ -5,6 +5,7 @@ import ast
 import json
 
 import pytest
+from openai.types.responses import ToolChoiceFunction, ToolSearchTool
 
 from vllm.tool_parsers.utils import (
     UnexpectedAstError,
@@ -13,6 +14,7 @@ from vllm.tool_parsers.utils import (
     escape_ctrl_chars_in_strings,
     escape_nested_quotes_in_strings,
     extract_types_from_schema,
+    get_json_schema_from_tools,
     get_parameter_value,
     handle_single_tool,
     make_valid_python,
@@ -773,3 +775,47 @@ class TestRenameReservedKwargs:
             "path": "x",
             "from": 1,
         }
+
+
+class TestGetJsonSchemaFromToolsToolSearch:
+    def test_client_tool_search_default_schema(self):
+        schema = get_json_schema_from_tools(
+            ToolChoiceFunction(type="function", name="tool_search"),
+            [ToolSearchTool(type="tool_search", execution="client")],
+        )
+        assert isinstance(schema, dict)
+        assert schema["type"] == "object"
+        assert "query" in schema["properties"]
+        assert schema["required"] == ["query"]
+
+    def test_client_tool_search_custom_parameters(self):
+        custom_params = {
+            "type": "object",
+            "properties": {"keywords": {"type": "string"}},
+            "required": ["keywords"],
+        }
+        schema = get_json_schema_from_tools(
+            ToolChoiceFunction(type="function", name="tool_search"),
+            [
+                ToolSearchTool(
+                    type="tool_search",
+                    execution="client",
+                    parameters=custom_params,
+                )
+            ],
+        )
+        assert schema == custom_params
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            ToolSearchTool(type="tool_search", execution="server"),
+            ToolSearchTool(type="tool_search"),
+        ],
+    )
+    def test_non_client_tool_search_raises(self, tool):
+        with pytest.raises(ValueError, match="tool_search"):
+            get_json_schema_from_tools(
+                ToolChoiceFunction(type="function", name="tool_search"),
+                [tool],
+            )

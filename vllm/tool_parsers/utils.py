@@ -9,7 +9,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from json import JSONDecodeError, JSONDecoder
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, TypeGuard
 
 import partial_json_parser
 from openai.types.responses import (
@@ -73,7 +73,7 @@ TOOL_SEARCH_TOOL_NAME = "tool_search"
 TOOL_SEARCH_LOADABLE_TYPES = frozenset({"function", "custom", "namespace"})
 
 
-def is_client_tool_search(tool: Any) -> bool:
+def is_client_tool_search(tool: Any) -> TypeGuard[ToolSearchTool]:
     return isinstance(tool, ToolSearchTool) and tool.execution == "client"
 
 
@@ -500,7 +500,9 @@ def get_json_schema_from_tools(
         tool_name = tool_choice.name
         responses_tool_map: dict[str, dict[str, Any] | None] = {}
         for tool in tools:
-            if not isinstance(tool, (FunctionTool, NamespaceTool, CustomTool)):
+            if not isinstance(
+                tool, (FunctionTool, NamespaceTool, CustomTool, ToolSearchTool)
+            ):
                 continue
             for name, params in iter_response_function_tool_info(tool):
                 responses_tool_map[name] = params

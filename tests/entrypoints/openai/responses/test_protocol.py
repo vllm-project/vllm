@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import jsonschema
 import pytest
+from openai.types.responses import ToolSearchTool
 from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai_harmony import (
     Message,
@@ -651,3 +652,60 @@ def test_loaded_tools_never_shadow_declared_names() -> None:
         ("function", "jira_search"),
         ("function", "gh__open_pr"),
     ]
+
+
+@pytest.mark.parametrize(
+    "tool_search_tool",
+    [
+        _TOOL_SEARCH,
+        ToolSearchTool(type="tool_search", execution="client"),
+    ],
+)
+def test_tool_choice_function_selects_client_tool_search(tool_search_tool) -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "input": "hi",
+            "tools": [tool_search_tool, _JIRA],
+            "tool_choice": {"type": "function", "name": "tool_search"},
+        }
+    )
+    assert request.tool_choice.type == "function"
+    assert request.tool_choice.name == "tool_search"
+
+
+def test_tool_choice_function_selects_hoisted_client_tool_search() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [_TOOL_SEARCH],
+                },
+                {"role": "user", "content": "hi"},
+            ],
+            "tool_choice": {"type": "function", "name": "tool_search"},
+        }
+    )
+    assert request.tool_choice.type == "function"
+    assert request.tool_choice.name == "tool_search"
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [{"type": "tool_search", "execution": "server"}],
+        [{"type": "tool_search"}],
+        [_JIRA],
+    ],
+)
+def test_tool_choice_function_rejects_non_client_tool_search(tools) -> None:
+    with pytest.raises(VLLMValidationError) as exc_info:
+        ResponsesRequest.model_validate(
+            {
+                "input": "hi",
+                "tools": tools,
+                "tool_choice": {"type": "function", "name": "tool_search"},
+            }
+        )
+    assert exc_info.value.parameter == "tool_choice"
