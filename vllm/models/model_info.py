@@ -3,7 +3,8 @@
 """`ModelInfo`: what a model implementation supports, declared in its registry
 entry so core reads it without importing the model. Import-light on purpose."""
 
-from dataclasses import dataclass, field
+from collections.abc import Set
+from dataclasses import dataclass
 
 # Engine features: general models handle them all; only specialized directories
 # list the ones they handle.
@@ -40,11 +41,12 @@ INPUTS = ("raw_tokens", "mm_raw_only")
 @dataclass(frozen=True, kw_only=True)
 class ModelInfo:
     """One model class's declaration (its registry entry or `register_model`).
-    Defaults describe a plain text decoder without LoRA or PP."""
+    Defaults describe a plain text decoder without LoRA or PP. Set fields are
+    stored as frozensets, so declarations stay immutable and hashable."""
 
-    features: set[str] = field(default_factory=set)
+    features: Set[str] = frozenset()
     # What it serves, and its scoring and default pooling.
-    tasks: set[str] = field(default_factory=lambda: {"generate"})
+    tasks: Set[str] = frozenset({"generate"})
     score_type: str = "bi-encoder"
     seq_pooling: str = "LAST"
     tok_pooling: str = "ALL"
@@ -56,13 +58,15 @@ class ModelInfo:
     # The sparse-attention indexer key dtype "auto" means; None: no indexer.
     indexer_kv_dtype: str | None = None
     # Raw inputs it needs: "raw_tokens", "mm_raw_only" (multimodal only).
-    inputs: set[str] = field(default_factory=set)
+    inputs: Set[str] = frozenset()
     # Draft models: speculator config class (qualified name).
     speculator_config_class: str | None = None
     # Multimodal: supported video pruning methods.
     video_pruning_methods: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        for name in ("features", "tasks", "inputs"):
+            object.__setattr__(self, name, frozenset(getattr(self, name)))
         for name, value, allowed in (
             ("features", self.features, ENGINE_FEATURES + CAPABILITIES),
             ("tasks", self.tasks, TASKS),

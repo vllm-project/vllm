@@ -3512,7 +3512,13 @@ def infer_model_info(model_cls: type[nn.Module]) -> ModelInfo:
 @lru_cache(maxsize=128)
 def _infer_lazy(model_arch: str, model: _BaseRegisteredModel) -> ModelInfo | None:
     model_cls = _try_load_model_cls(model_arch, model)
-    return None if model_cls is None else infer_model_info(model_cls)
+    if model_cls is None:
+        return None
+    try:
+        return infer_model_info(model_cls)
+    except Exception:
+        logger.exception("Error in inspecting model architecture '%s'", model_arch)
+        return None
 
 
 @lru_cache(maxsize=128)
