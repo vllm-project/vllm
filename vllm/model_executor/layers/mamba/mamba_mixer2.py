@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import functools
 import itertools
 from collections.abc import Hashable, Sequence
 
@@ -72,6 +73,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
+from vllm.transformers_utils.config import get_safetensors_params_metadata
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -285,18 +287,35 @@ def mamba2_in_proj_group_name(group: Sequence[str]) -> str:
     return "_".join(group) + "_proj"
 
 
+@functools.cache
+def _stores_in_proj_slices(model: str, revision: str | None, mixer_name: str) -> bool:
+    names = get_safetensors_params_metadata(model, revision=revision)
+    suffixes = [f".{mixer_name}.{name}_proj." for name in MAMBA2_IN_PROJ_SLICES]
+    return any(suffix in name for name in names for suffix in suffixes)
+
+
 def mamba2_in_proj_groups(
-    quant_config: QuantizationConfig | None, prefix: str
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+    model: str | None = None,
+    revision: str | None = None,
 ) -> list[tuple[str, ...]]:
     """Groups the in_proj slices by weight format, so each format runs as one
-    GEMM. Slices only differ in checkpoints that store them as separate tensors
-    (`z_proj`, `x_proj`, ...); otherwise there is one group, the usual in_proj."""
+    GEMM. Slices can only differ in checkpoints that store them as separate
+    tensors (`z_proj`, `x_proj`, ...); for any other checkpoint `model`, e.g. a
+    fused one whose exclusions name a slice, there is one group, the in_proj."""
     groups: dict[Hashable, list[str]] = {}
     for name in MAMBA2_IN_PROJ_SLICES:
         key = None
         if quant_config is not None:
             key = quant_config.get_linear_format(f"{prefix}.{name}_proj")
         groups.setdefault(key, []).append(name)
+    if (
+        len(groups) > 1
+        and model is not None
+        and not _stores_in_proj_slices(model, revision, prefix.rpartition(".")[2])
+    ):
+        return [MAMBA2_IN_PROJ_SLICES]
     return [tuple(group) for group in groups.values()]
 
 
@@ -425,7 +444,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.groups_ssm_state_size = self.n_groups * self.ssm_state_size
         self.conv_dim = intermediate_size + 2 * self.groups_ssm_state_size
 
-        self.in_proj_groups = mamba2_in_proj_groups(quant_config, prefix)
+        self.in_proj_groups = mamba2_in_proj_groups(
+            quant_config,
+            prefix,
+            *((model_config.model, model_config.revision) if model_config else ()),
+        )
         if len(self.in_proj_groups) > 1 and n_groups % self.tp_size != 0:
             raise ValueError(
                 "Mamba2 in_proj slices with different weight formats require the "

@@ -60,7 +60,8 @@ Nemotron-H checkpoints may store the Mamba2 `in_proj` as one tensor, or as the
 five tensors `mixer.z_proj`, `mixer.x_proj`, `mixer.B_proj`, `mixer.C_proj` and
 `mixer.dt_proj`, whose rows stacked in this order form `in_proj`. Each slice may
 have its own `quantized_layers` entry or be excluded, and vLLM runs the slices
-of each format as one GEMM. For example, BF16 `z_proj`, FP8 `x_proj` and NVFP4
+of each format as one GEMM. vLLM tells the layouts apart by the checkpoint's
+tensor names, so a fused `in_proj` stays one GEMM. For example, BF16 `z_proj`, FP8 `x_proj` and NVFP4
 `B_proj`, `C_proj` and `dt_proj` run as `z_proj`, `x_proj` and `B_C_dt_proj`.
 NVFP4 slices that share a GEMM must share `weight_scale_2`; vLLM raises an error
 otherwise. Per-slice checkpoints load unquantized or with ModelOpt, and need a

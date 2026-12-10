@@ -25,6 +25,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import (
     MAMBA2_IN_PROJ_SLICES,
     MambaMixer2,
     mamba2_in_proj_group_name,
+    mamba2_in_proj_groups,
     mamba2_in_proj_stacked_mapping,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -122,6 +123,23 @@ def test_each_format_runs_as_one_group(bf16_cuda, groups):
         *(f"{mixer.prefix}.{name}" for name in names),
         f"{mixer.prefix}.out_proj",
     ]
+
+
+@pytest.mark.parametrize("per_slice", [False, True], ids=["fused", "per-slice"])
+def test_slices_split_only_in_per_slice_checkpoints(tmp_path, per_slice):
+    """A fused checkpoint keeps one in_proj even when its exclusions name a slice
+    (e.g. `*.dt_proj`), since there is no slice tensor to load apart."""
+    from safetensors.torch import save_file
+
+    names = [f"{s}_proj" for s in MAMBA2_IN_PROJ_SLICES] if per_slice else ["in_proj"]
+    save_file(
+        {f"backbone.layers.0.mixer.{name}.weight": torch.zeros(1) for name in names},
+        tmp_path / "model.safetensors",
+    )
+    groups = mamba2_in_proj_groups(
+        FormatConfig(THREE_FORMATS), "model.layers.0.mixer", str(tmp_path)
+    )
+    assert groups == (THREE_FORMATS if per_slice else [MAMBA2_IN_PROJ_SLICES])
 
 
 @cuda_only
