@@ -215,7 +215,7 @@ def convert_ids_list_to_tokens(
     if marker is None:
         return [_safe_decode(tid) for tid in token_ids]
     try:
-        raw_tokens: list[str | None] = tokenizer.convert_ids_to_tokens(token_ids)
+        raw_tokens = tokenizer.convert_ids_to_tokens(token_ids)
     except (KeyError, OverflowError, ValueError, RuntimeError):
         # A single garbage id from an unwritten logprobs row (#61490) can
         # poison the batch call; fall back to per-id so valid ids survive.
