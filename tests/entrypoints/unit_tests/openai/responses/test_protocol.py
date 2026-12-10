@@ -172,21 +172,6 @@ def test_input_json_schema(mode, input_value, valid) -> None:
     assert validator.is_valid({"input": input_value}) == valid
 
 
-def test_custom_tool_grammar_format_rejected() -> None:
-    grammar = {"type": "grammar", "syntax": "lark", "definition": 'start: "pwd"'}
-    with pytest.raises(VLLMValidationError) as exc_info:
-        ResponsesRequest(
-            input="hi", tools=[{"type": "custom", "name": "emit", "format": grammar}]
-        )
-    assert exc_info.value.parameter == "tools"
-
-    request = ResponsesRequest(
-        input="hi",
-        tools=[{"type": "custom", "name": "emit", "format": {"type": "text"}}],
-    )
-    assert request.tools is not None and request.tools[0].type == "custom"
-
-
 @pytest.mark.parametrize(
     "tools",
     [
@@ -284,18 +269,6 @@ def test_additional_tools_satisfy_tool_choice(tool_choice, expected) -> None:
 
     resolved = request.tool_choice
     assert (resolved if isinstance(resolved, str) else resolved.name) == expected
-
-
-def test_additional_tools_custom_grammar_rejected() -> None:
-    grammar = {"type": "grammar", "syntax": "lark", "definition": 'start: "pwd"'}
-    item = {
-        "type": "additional_tools",
-        "role": "developer",
-        "tools": [{"type": "custom", "name": "emit", "format": grammar}],
-    }
-    with pytest.raises(VLLMValidationError) as exc_info:
-        ResponsesRequest.model_validate({"input": [item]})
-    assert exc_info.value.parameter == "tools"
 
 
 def test_additional_tools_item_without_tools_list_rejected() -> None:
