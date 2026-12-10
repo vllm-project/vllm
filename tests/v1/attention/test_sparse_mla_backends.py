@@ -569,11 +569,11 @@ def test_prefill_route(seq_len, overrides, expected):
     builder = object.__new__(SparseMLACommonMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(
-            sparse_mla_force_mqa=overrides.get("force_mqa", False),
-            hisparse_config=object() if overrides.get("hisparse") else None,
+            sparse_mla_force_mqa=overrides.get("force_mqa", False)
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
+    builder.uses_hisparse_kv = overrides.get("hisparse", False)
     builder.topk_tokens = 2048
     builder.use_pcp = overrides.get("pcp", False)
     builder.dcp_world_size = overrides.get("dcp", 1)
@@ -4812,13 +4812,13 @@ def test_hisparse_keeps_speculative_rows_as_decodes():
     """
     builder = object.__new__(FlashAttnMLASparseMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object()),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=0,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
+    builder.uses_hisparse_kv = True
 
     builder._init_reorder_batch_threshold(256, supports_spec_as_decode=True)
 
@@ -5212,13 +5212,13 @@ def test_hisparse_resident_prefill_reads_residency_by_state_row(
 def test_hisparse_flashmla_reorders_full_speculative_window_as_decode():
     builder = object.__new__(FlashMLASparseMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object()),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=0,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
+    builder.uses_hisparse_kv = True
 
     builder._init_reorder_batch_threshold(
         256,
