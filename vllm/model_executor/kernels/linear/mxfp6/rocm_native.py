@@ -11,7 +11,8 @@ Storage keeps each block as the checkpoint's 24 bytes (code i at bits
 6i..6i+5), i.e. three int64, arranged in tiles of 16 rows x 256 k:
 [N/16, K/256, 3 j, 16 row, 8 block] int64 (int64 j of each block in plane j),
 so a wavefront's load of one plane of a tile is a contiguous 1 KB. N is
-padded to a multiple of 64 and K to 256 with zero codes; scales stay raw.
+padded to a multiple of 256 (the largest BN, so no CTA reads past the
+weight) and K to 256 with zero codes; scales stay raw.
 
 M <= 256 runs an MFMA kernel that converts the weight tile to bf16 in
 registers; larger M dequantizes the weight once and calls the platform GEMM.
@@ -47,7 +48,7 @@ logger = init_logger(__name__)
 
 cdna4 = gl.amd.cdna4
 
-_N_ALIGN = 64
+_N_ALIGN = 256  # >= every BN, which divides it
 _K_ALIGN = 256
 _MFMA_MAX_M = 256
 
@@ -374,11 +375,9 @@ def _rocm_mxfp6_w6a16_linear_impl(
     n: int,
     fmt: str,
 ) -> torch.Tensor:
-    dtype = x.dtype
-    x = x.to(torch.bfloat16)
     M, K = x.shape
     if M > _MFMA_MAX_M:
-        return torch.nn.functional.linear(x, _dequant(w, w_scale, n, K, fmt)).to(dtype)
+        return torch.nn.functional.linear(x, _dequant(w, w_scale, n, K, fmt))
     k_pad = w.shape[1] * 32 // 3
     x = torch.nn.functional.pad(x, (0, k_pad - K)) if k_pad != K else x.contiguous()
     out = torch.empty((M, n), dtype=torch.bfloat16, device=x.device)
@@ -396,7 +395,7 @@ def _rocm_mxfp6_w6a16_linear_impl(
         EVEN_M=M % bm == 0,
         num_warps=kw * wn,
     )
-    return out.to(dtype)
+    return out
 
 
 def _rocm_mxfp6_w6a16_linear_fake(
@@ -430,7 +429,7 @@ def repack_mxfp6_weight(
 
     Returns:
         Tiled int64 [N', 3K'/32] and scales uint8 [N', K'/32]; N' and K' are
-        N and K padded to multiples of 64 and 256 with zero codes.
+        N and K padded to multiples of 256 with zero codes.
 
     """
     N = weight.shape[0]
@@ -460,8 +459,10 @@ class RocmMxfp6LinearKernel(MxFp6LinearKernel):
     ) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "not ROCm"
-        if not current_platform.supports_mx():
-            return False, "native MX requires CDNA4 (gfx95x)"
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950():
+            return False, "requires gfx950"
         return True, None
 
     @classmethod
@@ -487,6 +488,12 @@ class RocmMxfp6LinearKernel(MxFp6LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if x.dtype != torch.bfloat16:
+            raise NotImplementedError(
+                f"{type(self).__name__} supports bfloat16 activations only, got "
+                f"{x.dtype}. Use --dtype bfloat16, or disable this kernel with "
+                f"VLLM_DISABLED_KERNELS={type(self).__name__} for emulation."
+            )
         out = torch.ops.vllm.rocm_mxfp6_w6a16_linear(
             x.reshape(-1, x.shape[-1]),
             layer.weight,
