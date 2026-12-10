@@ -72,12 +72,13 @@ SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
 # - the Qwen3 MoE attention, router and LM head local shapes (Qwen3-30B-A3B
 #   TP=1/2/4, Qwen3-235B-A22B TP=4/8).
 SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
-    # Qwen3.6-35B-A3B TP1 GDN in_proj_ba.
+    # Qwen3.6-35B-A3B / Qwen4-35B-A3B TP1 GDN in_proj_ba.
     (64, 2048): {
         1: SkinnyGemmConfig(1, 128, 2, static_k=2048),
         2: SkinnyGemmConfig(2, 128, 2, static_k=2048),
         4: SkinnyGemmConfig(4, 256, 1, vector_width=4, static_k=2048),
         8: SkinnyGemmConfig(8, 128, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 256, 1, k_unroll=1, vector_width=4, static_k=2048),
     },
     # Qwen3.6-35B-A3B TP2 GDN in_proj_ba.
     (32, 2048): {
@@ -93,19 +94,21 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         4: SkinnyGemmConfig(4, 128, 1, vector_width=4, static_k=2048),
         8: SkinnyGemmConfig(8, 128, 1, static_k=2048),
     },
-    # Qwen3.6-35B-A3B shared-expert gate (replicated).
+    # Qwen3.6-35B-A3B / Qwen4-35B-A3B shared-expert gate (replicated).
     (1, 2048): {
         1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
         2: SkinnyGemmConfig(2, 64, 1, static_k=2048),
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
         8: SkinnyGemmConfig(8, 128, 1, static_k=2048),
+        16: SkinnyGemmConfig(16, 256, 1, k_unroll=4, vector_width=2, static_k=2048),
     },
-    # Qwen3.6-35B-A3B router (replicated).
+    # Qwen3.6-35B-A3B / Qwen4-35B-A3B router (replicated).
     (256, 2048): {
         1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, static_k=2048),
         2: SkinnyGemmConfig(2, 128, 1, static_k=2048),
         4: SkinnyGemmConfig(4, 128, 1, static_k=2048),
         8: SkinnyGemmConfig(8, 128, 1, vector_width=4, static_k=2048),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=8, static_k=2048),
     },
     # Qwen3.6-35B-A3B TP1 LM head.
     (248320, 2048): {
@@ -473,6 +476,32 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         1: SkinnyGemmConfig(1, 256, 2, k_unroll=2),
         2: SkinnyGemmConfig(2, 128, 4, k_unroll=4),
         4: SkinnyGemmConfig(4, 32, 2, k_unroll=4, vector_width=4),
+    },
+    # Qwen4MoE (H=2048) TP1 GDN in_proj_qkvz and QSA qkv_proj+indexer.
+    (12288, 2048): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=4, vector_width=8, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    (9856, 2048): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=2, vector_width=8, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=4, static_k=2048),
+    },
+    # Qwen4MoE (H=2048) TP1 shared-expert gate/up, down, and final HC down.
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=2, vector_width=8, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=2, vector_width=8, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 4, k_unroll=2, vector_width=4, static_k=2048),
+    },
+    (2048, 512): {
+        1: SkinnyGemmConfig(1, 32, 4, k_unroll=2, vector_width=8, static_k=512),
+        2: SkinnyGemmConfig(2, 64, 2, k_unroll=1, vector_width=4, static_k=512),
+        4: SkinnyGemmConfig(4, 32, 4, k_unroll=1, vector_width=4, static_k=512),
+    },
+    (256, 8192): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=8, static_k=8192),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=1, vector_width=4, static_k=8192),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=8, static_k=8192),
+        8: SkinnyGemmConfig(8, 128, 2, k_unroll=1, vector_width=8, static_k=8192),
     },
 }
 

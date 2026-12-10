@@ -22,13 +22,14 @@ from vllm.entrypoints.generate.base.protocol import (
     StreamOptions,
     resolve_return_mm_kwargs_alias,
     structured_outputs_from_response_format,
+    validate_beam_search_request,
     validate_cache_salt,
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
 )
+from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import TokenizeParams
@@ -42,9 +43,6 @@ from vllm.sampling_params import (
 )
 from vllm.utils import random_uuid
 from vllm.utils.collection_utils import is_list_of
-
-logger = init_logger(__name__)
-
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -79,7 +77,7 @@ class CompletionRequest(OpenAIBaseModel):
 
     # --8<-- [start:completion-sampling-params]
     use_beam_search: bool = False
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     repetition_penalty: float | None = None
     watermarking: bool | None = None
@@ -94,9 +92,11 @@ class CompletionRequest(OpenAIBaseModel):
     truncation_side: Literal["left", "right"] | None = Field(
         default=None,
         description=(
-            "Which side to truncate from when truncate_prompt_tokens is active. "
-            "'right' keeps the first N tokens. "
-            "'left' keeps the last N tokens."
+            "'left' truncates from the start. 'right' truncates from the end. "
+            "Special tokens that the tokenizer adds to a text prompt (such as BOS) "
+            "are kept and take slots within the truncate_prompt_tokens limit, "
+            "unless there are more of them than the limit. Token-ID and multimodal "
+            "prompts are sliced without this exception."
         ),
     )
     allowed_token_ids: list[int] | None = None
@@ -291,7 +291,7 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
-    stream_interval: Annotated[int, Field(ge=1)] | None = Field(
+    stream_interval: Annotated[int, Field(ge=1, le=_INT64_MAX)] | None = Field(
         default=None,
         description=(
             "Number of tokens to batch into each streamed chunk. Raises the "
@@ -531,11 +531,7 @@ class CompletionRequest(OpenAIBaseModel):
     def check_logprobs(cls, data):
         if not isinstance(data, dict):
             return data
-        if data.get("logprob_token_ids") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`logprob_token_ids` is not supported with beam search.",
-                parameter="logprob_token_ids",
-            )
+        validate_beam_search_request(data)
 
         if (
             data.get("use_beam_search")
@@ -570,18 +566,7 @@ class CompletionRequest(OpenAIBaseModel):
         # reach the comparisons below and raise TypeError -> HTTP 500. Reject
         # it here so the client gets a clean 400 instead.
         for field_name in ("prompt_logprobs", "logprobs"):
-            field_value = data.get(field_name)
-            if field_value is not None and (
-                isinstance(field_value, bool)
-                or not isinstance(field_value, (int, float))
-                or isinstance(field_value, float)
-                and not field_value.is_integer()
-            ):
-                raise VLLMValidationError(
-                    f"`{field_name}` must be an integer.",
-                    parameter=field_name,
-                    value=field_value,
-                )
+            validate_integer_input(data.get(field_name), field_name)
         if (prompt_logprobs := data.get("prompt_logprobs")) is not None:
             if data.get("stream") and (prompt_logprobs > 0 or prompt_logprobs == -1):
                 raise VLLMValidationError(
