@@ -249,13 +249,14 @@ class FileSystemTierManager(SecondaryTierManager):
             record.transferred_blocks = 0
 
             try:
-                record.is_materialized = self._materialize_under_lock(job_metadata)
+                materialized = self._materialize_under_lock(job_metadata)
             except Exception as exc:
                 # Allocation raised an error that must be propagated
                 # to the scheduler thread.
                 self._job_errors[job_id] = exc
                 raise
-            if not record.is_materialized:
+            record.is_materialized = materialized
+            if not materialized:
                 return
 
             keys = list(job_metadata.keys)
