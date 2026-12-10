@@ -95,14 +95,85 @@ def _snapshot_runai_experts(model):
     }
 
 
+def _assert_runai_ep_filter_keeps_scales(model):
+    from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import get_ep_group
+
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+        )
+    )
+    with set_current_vllm_config(config):
+        should_skip = rsl._get_ep_weight_filter(model)
+    assert should_skip is not None
+
+    prefix = "model.layers.0.block_sparse_moe.experts."
+    keys = [
+        f"{prefix}{expert}.gate_proj.{suffix}"
+        for expert in range(4)
+        for suffix in ("weight_packed", "weight_scale", "input_scale")
+    ]
+    checkpoint_weights = {name: torch.tensor(i) for i, name in enumerate(keys)}
+    rank = get_ep_group().rank_in_group
+    nonlocal_experts = range(2 * (1 - rank), 2 * (1 - rank) + 2)
+    removed = {
+        f"{prefix}{expert}.gate_proj.weight_packed" for expert in nonlocal_experts
+    }
+
+    class Consumer(torch.nn.Module):
+        def load_weights(self, weights):
+            self.weights = dict(weights)
+
+    consumer = Consumer()
+    rsl._load_filtered_weights(consumer, iter(checkpoint_weights.items()), should_skip)
+    expected = {k: v for k, v in checkpoint_weights.items() if k not in removed}
+    torch.testing.assert_close(consumer.weights, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("read_first", [False, True], ids=["untouched", "partial"])
+def test_runai_ep_filter_only_drains_started_stream(read_first):
+    names = ["nonlocal.weight", "nonlocal.input_scale", "local.weight"]
+    consumed = []
+
+    def stream():
+        for name in names:
+            consumed.append(name)
+            yield name, torch.zeros(1)
+
+    class Consumer(torch.nn.Module):
+        def load_weights(self, weights):
+            self.first_name = next(weights)[0] if read_first else None
+            weights.close()
+
+    model = Consumer()
+    rsl._load_filtered_weights(model, stream(), lambda name: name == names[0])
+
+    assert model.first_name == (names[1] if read_first else None)
+    assert consumed == (names if read_first else [])
+
+
 @multi_gpu_test(num_gpus=2)
-@pytest.mark.parametrize("distributed", [False, True], ids=["independent", "broadcast"])
+@pytest.mark.parametrize(
+    ("distributed", "rename_experts"),
+    [(False, False), (True, True)],
+    ids=["independent", "broadcast-with-projection-aliases"],
+)
 def test_runai_ep_weight_filter(
-    vllm_runner, tmp_path, caplog_mp_spawn, enable_pickle, monkeypatch, distributed
+    vllm_runner,
+    tmp_path,
+    caplog_mp_spawn,
+    enable_pickle,
+    monkeypatch,
+    distributed,
+    rename_experts,
 ):
     """Dispatch only local expert weights while preserving EP parameters."""
     from transformers import MixtralConfig, MixtralForCausalLM
 
+    checkpoint = tmp_path / "checkpoint"
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
         MixtralForCausalLM(
@@ -116,7 +187,21 @@ def test_runai_ep_weight_filter(
                 num_key_value_heads=2,
                 vocab_size=32,
             )
-        ).to(torch.bfloat16).save_pretrained(tmp_path / "checkpoint")
+        ).to(torch.bfloat16).save_pretrained(checkpoint)
+
+    if rename_experts:
+        # Exercise W8A8 checkpoint names without depending on a quantized kernel.
+        path = checkpoint / "model.safetensors"
+        weights = load_file(path)
+        renamed_weights = {}
+        aliases = {".w1.": ".gate_proj.", ".w2.": ".down_proj.", ".w3.": ".up_proj."}
+        for name, tensor in weights.items():
+            if ".experts." in name:
+                for original, alias in aliases.items():
+                    name = name.replace(original, alias)
+            renamed_weights[name] = tensor
+        assert renamed_weights.keys() != weights.keys()
+        save_file(renamed_weights, path, metadata={"format": "pt"})
 
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "0")
@@ -129,7 +214,7 @@ def test_runai_ep_weight_filter(
         with (
             caplog_mp_spawn(logging.INFO) as logs,
             vllm_runner(
-                str(tmp_path / "checkpoint"),
+                str(checkpoint),
                 load_format="runai_streamer",
                 model_loader_extra_config={"distributed": distributed},
                 tensor_parallel_size=2,
@@ -148,6 +233,8 @@ def test_runai_ep_weight_filter(
             assert len(parameters) == 2 and all(parameters)
             expert_weights.append(parameters)
             outputs.append(runner.generate([[1, 7, 8, 9]], sampling))
+            if enabled and not rename_experts:
+                runner.apply_model(_assert_runai_ep_filter_keeps_scales)
         assert logs.text.count("RunAI EP weight filter: skipped 6 ") == (
             2 if enabled else 0
         )
