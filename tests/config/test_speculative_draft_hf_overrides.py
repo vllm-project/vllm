@@ -157,11 +157,10 @@ def test_dspark_width_is_independent_of_mtp_stages(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "case", ["embedded", "independent", "different_revision", "explicit_quantization"]
-)
+@pytest.mark.parametrize("case", ["embedded", "independent"])
 def test_dspark_online_targets(tmp_path, case):
-    """Only an embedded draft following the target policy requantizes its experts."""
+    """An embedded DeepSeek DSpark draft takes the target's online targets; a
+    separate draft checkpoint does not."""
     from vllm.config import LoadConfig
     from vllm.config.quantization import resolve_quantization_config
     from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -199,7 +198,6 @@ def test_dspark_online_targets(tmp_path, case):
     target = ModelConfig(
         model=str(tmp_path / "target"),
         skip_tokenizer_init=True,
-        revision="target-revision",
         dtype="bfloat16",
         quantization_config=resolve_quantization_config(
             None, {"targets": {"*ffn.experts*": "fp8_per_block"}}
@@ -208,8 +206,6 @@ def test_dspark_online_targets(tmp_path, case):
     spec = SpeculativeConfig(
         method="dspark",
         model=str(tmp_path / "independent") if case == "independent" else None,
-        revision="another" if case == "different_revision" else None,
-        quantization=target.quantization if case == "explicit_quantization" else None,
         num_speculative_tokens=5,
         target_model_config=target,
         target_parallel_config=ParallelConfig(),

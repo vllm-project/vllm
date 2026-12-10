@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from copy import deepcopy
+import copy
 from typing import TYPE_CHECKING, Any
 
 from vllm.config.speculative import (
@@ -18,17 +18,13 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
 
-# DeepSeek-V4(.1) DSpark drafts reuse the target's config and checkpoint.
-_DEEPSEEK_MODEL_TYPES = ("deepseek_v4", "deepseek_v41")
-
-
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     """Return whether a DSpark draft should register with EPLB here."""
     if current_platform.is_rocm():
         return False
-    return (
-        getattr(draft_model_config.hf_config, "model_type", None)
-        in _DEEPSEEK_MODEL_TYPES
+    return getattr(draft_model_config.hf_config, "model_type", None) in (
+        "deepseek_v4",
+        "deepseek_v41",
     )
 
 
@@ -100,11 +96,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         if target.hf_config.model_type in _MINIMAX_M3_MODEL_TYPES:
             # MiniMax-M3 ships the draft as a standalone checkpoint
             return spec.get_subfolder_checkpoint("dspark")
-        # DeepSeek DSpark's embedded weights must follow a pinned target.
-        if target.hf_config.model_type in _DEEPSEEK_MODEL_TYPES:
-            if spec.revision is None:
-                spec.revision = target.revision
-            return target.model
+        # DeepSeek DSpark can ship the weights inside the target checkpoint.
         # Mistral Large 4 DSpark drafts ship in BF16.
         if (
             not spec.quantization
@@ -114,27 +106,18 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         return target.model
 
     @classmethod
-    def configure(cls, spec: "SpeculativeConfig") -> None:
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        # DeepSeek-V4(.1) DSpark experts ship in the target checkpoint: with the
+        # target's quantization they also take its --quantization-config overrides.
         target = spec.target_model_config
-        inherit = (
-            target.hf_config.model_type in _DEEPSEEK_MODEL_TYPES
-            and spec.model == target.model
-            and spec.quantization is None
-        )
-        if inherit:
-            spec.quantization = target.quantization
-        super().configure(spec)
-
-        draft = spec.draft_model_config
         if (
-            inherit
-            and draft.speculator_config_class is None
-            and getattr(draft.revision, "resolved", draft.revision)
-            == getattr(target.revision, "resolved", target.revision)
-            and draft.quantization_config is None
+            target is None
+            or target.hf_config.model_type not in ("deepseek_v4", "deepseek_v41")
+            or spec.model != target.model
+            or spec.quantization != target.quantization
         ):
-            # Embedded experts use the target's online quantization policy.
-            draft.quantization_config = deepcopy(target.quantization_config)
+            return super().draft_quantization_config(spec)
+        return copy.deepcopy(target.quantization_config)
 
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
@@ -148,7 +131,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             draft.hf_config.architectures = [
                 "DSparkV41DraftModel" if is_v41 else "DSparkDraftModel"
             ]
-            draft.quantization = spec.quantization or target.quantization
+            draft.quantization = target.quantization
             spec.update_arch_()
         elif (
             "MistralLarge4DSparkModel" in draft.architectures
