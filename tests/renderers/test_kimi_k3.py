@@ -385,17 +385,24 @@ def test_apply_chat_template_omits_tool_choice_without_tools():
     assert "tool_choice" not in tokenizer.calls[-1]
 
 
+_OPEN_THINK = "<|open|>think<|sep|>Short."
+_OPEN_REPLY = "<|open|>response<|sep|>Conclusion: "
+
+
 @pytest.mark.parametrize(
-    ("content", "tail"),
+    ("reasoning", "content", "tail"),
     [
-        ("Conclusion: ", "<|close|>think<|sep|><|open|>response<|sep|>Conclusion: "),
+        ("Short.", "Conclusion: ", _OPEN_THINK + "<|close|>think<|sep|>" + _OPEN_REPLY),
         # No reply to continue: the reasoning is continued instead.
-        ("", ""),
+        ("Short.", "", _OPEN_THINK),
+        # No reasoning: the reply is continued without a think channel.
+        (None, "Conclusion: ", _OPEN_REPLY),
     ],
-    ids=["response", "reasoning"],
+    ids=["reasoning_and_reply", "reasoning", "reply"],
 )
-def test_continue_final_message_leaves_the_final_message_open(content, tail):
-    """K3's encoder ignores continue_final_message and closes every message."""
+def test_continue_final_message_leaves_the_final_message_open(reasoning, content, tail):
+    """K3's encoder ignores continue_final_message and closes every message.
+    The open shapes follow the prompt token counts of Moonshot's partial mode."""
     renderer = _make_renderer(XtmlTokenizer())
     params = ChatParams(
         chat_template_kwargs={
@@ -406,15 +413,14 @@ def test_continue_final_message_leaves_the_final_message_open(content, tail):
     )
     messages = [
         {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": content, "reasoning": "Short."},
+        {"role": "assistant", "content": content, "reasoning": reasoning},
     ]
 
     _, prompt = renderer.render_messages(messages, params)
 
     expected = (
         '<effort><|open|>message role="user"<|sep|>hi<|close|>message<|sep|>'
-        '<|end_of_msg|><tool-choice><|open|>message role="assistant"<|sep|>'
-        "<|open|>think<|sep|>Short." + tail
+        '<|end_of_msg|><tool-choice><|open|>message role="assistant"<|sep|>' + tail
     )
     assert prompt == {"prompt_token_ids": [ord(ch) for ch in expected]}
 
