@@ -5,6 +5,7 @@ import torch
 
 import vllm.kernels  # noqa: F401
 from tests.ir.ir_test_utils import assert_close, clone_args, supported_providers
+from tests.kernels.utils import assert_rope_close
 from vllm import ir
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
@@ -45,29 +46,10 @@ def _assert_inplace_matches_out_of_place(provider, actual, expected, args):
     if not (current_platform.is_rocm() and provider == "vllm_c"):
         torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
         return
-
-    def flat(pair):
-        return torch.cat([t.double().flatten() for t in pair])
-
     positions, query, key, hs, cos_sin_cache, neox = args
-    q, k, table = query.double(), key.double(), cos_sin_cache.double()
-    exact = flat(rope_native(positions, q, k, hs, table, neox))
-    # The bound also allows for the fp32 rounding of the products, which scales with
-    # |x*cos| + |y*sin|, the larger of the rotations of |x| by +|sin| and -|sin|.
-    cos, sin = table.abs().chunk(2, dim=-1)
-    qa, ka = q.abs(), k.abs()
-    plus = flat(rope_native(positions, qa, ka, hs, torch.cat((cos, sin), -1), neox))
-    minus = flat(rope_native(positions, qa, ka, hs, torch.cat((cos, -sin), -1), neox))
-    finfo = torch.finfo(query.dtype)
-    ulp = finfo.eps * torch.exp2(exact.abs().clamp_min(finfo.tiny).log2().floor())
-    bound = ulp + 2 * torch.finfo(torch.float32).eps * torch.maximum(plus, minus)
-    for out in (actual, expected):
-        err = (flat(out) - exact).abs()
-        i = (err / bound).argmax()
-        assert (err <= bound).all(), (
-            f"The output is {flat(out)[i].item()}, but the exact rotation is "
-            f"{exact[i].item()}, with an allowed error of {bound[i].item():.3g}."
-        )
+    for out_q, out_k in (actual, expected):
+        assert_rope_close(out_q, query, positions, cos_sin_cache, hs, neox)
+        assert_rope_close(out_k, key, positions, cos_sin_cache, hs, neox)
 
 
 @pytest.mark.skipif(
