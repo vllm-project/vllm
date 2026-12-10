@@ -44,7 +44,10 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _decode_logits_workspace,
     _max_decode_logits_rows,
 )
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 _GFX950_KPOOL_AITER_MAX_POOLS = 256 * 1024  # (1M ctx)
 _GFX950_KPOOL_AITER_MIN_POOLS = 16 * 1024
@@ -183,35 +186,41 @@ def sparse_attn_indexer_kpool(
 
     # assert isinstance(attn_metadata, dict)
     if not isinstance(attn_metadata, dict):
-        # Reserve workspace for indexer during profiling run
-        workspace_manager = current_workspace_manager()
-        values_spec, scales_spec = _gather_workspace_shapes(
-            total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
-        )
-        workspace_manager.get_simultaneous(
-            values_spec,
-            scales_spec,
-            ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
-        )
-
-        # Reserve workspace for the worst-case decode logits, whose shape in
-        # rocm_fp8_paged_mqa_logits is [B * next_n, max_pool_len] (or
-        # [H, B * next_n, max_pool_len] on the stage1 fallback path). This
-        # profiling branch returns before invoking the logits kernel itself.
-        decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
-        if _ON_GFX942 or _ON_GFX950 or (_ON_RDNA and not _ON_GFX1151):
-            _decode_logits_workspace(decode_rows, max_pool_len)
-        else:
+        # With the workspace locked this is a DBO microbatch wholly in the
+        # DP padding, not the profile run: do not reserve.
+        if not (
+            is_workspace_manager_initialized()
+            and current_workspace_manager().is_locked()
+        ):
+            # Reserve workspace for indexer during profiling run
+            workspace_manager = current_workspace_manager()
+            values_spec, scales_spec = _gather_workspace_shapes(
+                total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
+            )
             workspace_manager.get_simultaneous(
-                ((q_quant.shape[1], decode_rows, max_pool_len), torch.float32),
+                values_spec,
+                scales_spec,
+                ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
             )
 
-        # Transient prefill logits peak memory, produced by rocm_fp8_mqa_logits
-        # while the workspace's k_quant and k_scale views are live.
-        prefill_cap_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-        _ = torch.empty(
-            prefill_cap_elems, dtype=torch.uint8, device=hidden_states.device
-        )
+            # Reserve workspace for the worst-case decode logits, whose shape in
+            # rocm_fp8_paged_mqa_logits is [B * next_n, max_pool_len] (or
+            # [H, B * next_n, max_pool_len] on the stage1 fallback path). This
+            # profiling branch returns before invoking the logits kernel itself.
+            decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
+            if _ON_GFX942 or _ON_GFX950 or (_ON_RDNA and not _ON_GFX1151):
+                _decode_logits_workspace(decode_rows, max_pool_len)
+            else:
+                workspace_manager.get_simultaneous(
+                    ((q_quant.shape[1], decode_rows, max_pool_len), torch.float32),
+                )
+
+            # Transient prefill logits peak memory, produced by rocm_fp8_mqa_logits
+            # while the workspace's k_quant and k_scale views are live.
+            prefill_cap_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+            _ = torch.empty(
+                prefill_cap_elems, dtype=torch.uint8, device=hidden_states.device
+            )
 
         return topk_indices_buffer
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]

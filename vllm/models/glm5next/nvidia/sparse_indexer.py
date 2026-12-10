@@ -54,7 +54,10 @@ from vllm.v1.attention.backends.mla.indexer import (
     dense_logits_rows,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 if current_platform.is_cuda_alike():
     from vllm import _custom_ops as ops
@@ -165,53 +168,59 @@ def sparse_attn_indexer_kpool(
 
     # assert isinstance(attn_metadata, dict)
     if not isinstance(attn_metadata, dict):
-        # Reserve workspace for indexer during profiling run
-        values_spec, scales_spec = _gather_workspace_shapes(
-            total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
-        )
-        current_workspace_manager().get_simultaneous(
-            values_spec,
-            scales_spec,
-            ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
-        )
-        # Allocate the largest fused_mqa_topk workspaces so they are accounted
-        # for (freed again, they overlap the dense logits below).
-        if fused_mqa_topk:
-            get_fused_mqa_topk_workspaces(q_quant.device, q_quant.shape[0])
+        # With the workspace locked this is a DBO microbatch wholly in the
+        # DP padding, not the profile run: do not reserve.
+        if not (
+            is_workspace_manager_initialized()
+            and current_workspace_manager().is_locked()
+        ):
+            # Reserve workspace for indexer during profiling run
+            values_spec, scales_spec = _gather_workspace_shapes(
+                total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
+            )
+            current_workspace_manager().get_simultaneous(
+                values_spec,
+                scales_spec,
+                ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
+            )
+            # Allocate the largest fused_mqa_topk workspaces so they are accounted
+            # for (freed again, they overlap the dense logits below).
+            if fused_mqa_topk:
+                get_fused_mqa_topk_workspaces(q_quant.device, q_quant.shape[0])
 
-        # Reserve profiler-visible memory for the worst-case decode logits,
-        # whose shape is [B * next_n, max_pool_len]. This profiling branch
-        # returns before invoking the logits kernel itself.
-        cfg = get_current_vllm_config_or_none()
-        worst_decode_tokens = 0
-        if cfg is not None:
-            sched = cfg.scheduler_config
-            num_spec = (
-                cfg.speculative_config.num_speculative_tokens
-                if cfg.speculative_config is not None
-                else 0
+            # Reserve profiler-visible memory for the worst-case decode logits,
+            # whose shape is [B * next_n, max_pool_len]. This profiling branch
+            # returns before invoking the logits kernel itself.
+            cfg = get_current_vllm_config_or_none()
+            worst_decode_tokens = 0
+            if cfg is not None:
+                sched = cfg.scheduler_config
+                num_spec = (
+                    cfg.speculative_config.num_speculative_tokens
+                    if cfg.speculative_config is not None
+                    else 0
+                )
+                worst_decode_tokens = min(
+                    sched.max_num_seqs * (num_spec + 1),
+                    sched.max_num_batched_tokens,
+                )
+            # FP32 logits, plus DeepGEMM's output when it emits BF16; uint8
+            # sentinel so elems == bytes.
+            bytes_per_elem = torch.float32.itemsize
+            if logits_dtype != torch.float32:
+                bytes_per_elem += logits_dtype.itemsize
+            decode_logits_elems = worst_decode_tokens * max_pool_len * bytes_per_elem
+            prefill_cap_elems = (
+                envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+                * 1024
+                * 1024
+                // torch.float32.itemsize
+                * bytes_per_elem
             )
-            worst_decode_tokens = min(
-                sched.max_num_seqs * (num_spec + 1),
-                sched.max_num_batched_tokens,
+            max_logits_elems = max(decode_logits_elems, prefill_cap_elems)
+            _ = torch.empty(
+                max_logits_elems, dtype=torch.uint8, device=hidden_states.device
             )
-        # FP32 logits, plus DeepGEMM's output when it emits BF16; uint8
-        # sentinel so elems == bytes.
-        bytes_per_elem = torch.float32.itemsize
-        if logits_dtype != torch.float32:
-            bytes_per_elem += logits_dtype.itemsize
-        decode_logits_elems = worst_decode_tokens * max_pool_len * bytes_per_elem
-        prefill_cap_elems = (
-            envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
-            * 1024
-            * 1024
-            // torch.float32.itemsize
-            * bytes_per_elem
-        )
-        max_logits_elems = max(decode_logits_elems, prefill_cap_elems)
-        _ = torch.empty(
-            max_logits_elems, dtype=torch.uint8, device=hidden_states.device
-        )
 
         return topk_indices_buffer
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
