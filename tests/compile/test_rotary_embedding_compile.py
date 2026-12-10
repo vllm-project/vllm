@@ -157,7 +157,7 @@ class QKVRotaryEmbeddingModule(torch.nn.Module):
 def test_rotary_embedding_kernel_lowering_has_no_copies(monkeypatch):
     """Lowering the in-place vllm_c RoPE uses its out-of-place functional_impl,
     so a compiled qkv split + RoPE runs the RoPE kernel and nothing else."""
-    from torch.profiler import ProfilerActivity, profile
+    from torch._inductor.utils import run_and_get_code
 
     envs.disable_envs_cache()
     monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "0")
@@ -195,16 +195,10 @@ def test_rotary_embedding_kernel_lowering_has_no_copies(monkeypatch):
             True,
         )
 
-        out_q, out_k, _ = model(positions, qkv)
-        torch.accelerator.synchronize()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            model(positions, qkv)
-            torch.accelerator.synchronize()
+        (out_q, out_k, _), codes = run_and_get_code(model, positions, qkv)
 
-    kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
-    rope = [k for k in kernels if "rotary_embedding_out_kernel" in k]
-    # Anything else (e.g. a clone of q/k) is an extra copy; memsets are benign.
-    others = [k for k in kernels if k not in rope and "memset" not in k.lower()]
-    assert len(rope) == 1 and not others, kernels
+    code = "\n".join(codes)
+    assert code.count("torch.ops._C.rotary_embedding_out.default(") == 1, code
+    assert not any(s in code for s in ("@triton.jit", ".copy_(", ".clone(")), code
     torch.testing.assert_close(out_q, ref_q, atol=3e-2, rtol=2e-2)
     torch.testing.assert_close(out_k, ref_k, atol=3e-2, rtol=2e-2)

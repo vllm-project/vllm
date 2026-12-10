@@ -2217,11 +2217,13 @@ def get_samples(
             or args.hf_name in MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = MultiModalConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in ConversationDataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in ConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = ConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in AIMODataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in AIMODataset.SUPPORTED_DATASET_PATHS
@@ -3806,9 +3808,9 @@ class AIMODataset(HuggingFaceDataset):
     """Dataset class for processing a AIMO dataset with reasoning questions."""
 
     SUPPORTED_DATASET_PATHS = {
-        "AI-MO/aimo-validation-aime",
-        "AI-MO/NuminaMath-1.5",
-        "AI-MO/NuminaMath-CoT",
+        "project-numina/aimo-validation-aime",
+        "project-numina/NuminaMath-1.5",
+        "project-numina/NuminaMath-CoT",
     }
 
     def sample(

@@ -55,6 +55,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     get_quark_ocp_mx_group_size,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
 )
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -89,8 +90,6 @@ from .utils import (
     maybe_prefix,
     spec_decode_needs_target_embed,
 )
-
-KVCache = tuple[torch.Tensor, torch.Tensor]
 
 
 def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
@@ -174,12 +173,15 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 quant_config,
                 f"{prefix}.shared_expert.down_proj",
             )
-            self.replicate_shared_expert = _should_replicate_misaligned_shared_expert(
+            replicate_misaligned = _should_replicate_misaligned_shared_expert(
                 config.shared_expert_intermediate_size,
                 self.tp_size,
                 shared_expert_group_size,
                 parallel_config.enable_expert_parallel,
                 self.is_sequence_parallel,
+            )
+            self.replicate_shared_expert = (
+                self._run_shared_expert_outside_moe(vllm_config) or replicate_misaligned
             )
         if self.tp_size > config.num_experts:
             raise ValueError(
@@ -260,6 +262,11 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             if self.shared_expert is None
             else None,
         )
+
+    def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
+        """Subclasses return True to run the shared expert next to, not inside,
+        the fused MoE (as for a replicated shared expert)."""
+        return False
 
     def forward(
         self,
@@ -479,18 +486,20 @@ class Qwen3NextAttention(nn.Module):
         if gate is not None:
             if not self.use_fused_output_gate:
                 attn_output = attn_output * torch.sigmoid(gate)
-            elif get_input_quant_key(self.o_proj) == kFp8StaticTensorSym:
-                # Sigmoid gate, fused with o_proj's static FP8 input quant.
-                scale = self.o_proj.input_scale
+            elif (key := get_input_quant_key(self.o_proj)) == kFp8StaticTensorSym or (
+                current_platform.is_cuda() and key == kFp8Dynamic128Sym
+            ):
+                scale = self.o_proj.input_scale if key == kFp8StaticTensorSym else None
+                data, scale = fused_sigmoid_gate_mul(attn_output, gate, scale, key)
                 attn_output = QuantizedActivation(
-                    data=fused_sigmoid_gate_mul(attn_output, gate, scale),
+                    data=data,
                     scale=scale,
                     orig_dtype=attn_output.dtype,
                     orig_shape=attn_output.shape,
-                    quant_key=kFp8StaticTensorSym,
+                    quant_key=key,
                 )
             else:
-                attn_output = fused_sigmoid_gate_mul(attn_output, gate)
+                attn_output, _ = fused_sigmoid_gate_mul(attn_output, gate)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -707,7 +716,9 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             enable_eplb=parallel_config.enable_eplb,
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         if get_pp_group().is_last_rank:
@@ -743,10 +754,8 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
-            if residual is not None:
-                residual = sequence_parallel_chunk(residual)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -763,11 +772,6 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             )
 
         if not get_pp_group().is_last_rank:
-            if self.use_sequence_parallel:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                packed = torch.cat([hidden_states, residual], dim=-1)
-                packed = tensor_model_parallel_all_gather(packed, 0)[:full_num_tokens]
-                hidden_states, residual = packed.chunk(2, dim=-1)
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
