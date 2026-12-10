@@ -2660,23 +2660,26 @@ class KNvfp4Static(QuantKeyScheme):
             self.reject(role)
         if shapes.input_size_per_partition % 16 != 0:
             n = shapes.input_size_per_partition
-            prefix = getattr(layer, "prefix", "<unknown>")
+            name = getattr(layer, "prefix", "") or "<unnamed layer>"
+            full = getattr(layer, "input_size", n)
+            tp_size = getattr(layer, "tp_size", 1)
             msg = (
                 "NVFP4 weights need in_features per rank divisible by 16, but "
-                f"{prefix} has {n}."
+                f"{name} has {n}"
             )
-            # Same row-parallel check as validate_fp8_block_shape: only then is
-            # the input dim split, and tensor parallelism the likely cause.
-            tp_size = getattr(layer, "tp_size", 1)
-            if tp_size > 1 and getattr(layer, "input_size", n) != n:
-                msg += (
-                    f" Its input dim is split across {tp_size} tensor-parallel ranks."
-                )
-                if "visual" in prefix or "vision" in prefix:
+            if full != n:
+                # A row-parallel layer: its input dim is split across ranks.
+                msg += f" ({full} split across {tp_size} tensor-parallel ranks)."
+                if full % 16 == 0:
                     msg += (
-                        " For a vision encoder, `--mm-encoder-tp-mode data` keeps "
+                        f" The unsplit {full} is aligned, so a tensor-parallel "
+                        "size that keeps each rank's share divisible by 16 "
+                        "avoids this. If the layer is in a multimodal encoder "
+                        "that supports it, `--mm-encoder-tp-mode data` keeps "
                         "the encoder unsharded."
                     )
+            else:
+                msg += "."
             raise ValueError(msg)
         # Packed NVFP4 weight: 2 fp4 items per byte along the input dim.
         self.register_params(

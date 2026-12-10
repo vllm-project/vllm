@@ -1971,8 +1971,11 @@ class _TPGroup(SingleRankGroup):
         return self.world_size
 
 
+_ALIGNED_SPLIT_HINT = "a tensor-parallel size that keeps"
+
+
 @pytest.mark.parametrize(
-    ("layer_cls", "tp_size", "in_features", "prefix", "present", "absent"),
+    ("layer_cls", "tp_size", "in_features", "prefix", "expected", "hint"),
     [
         # Qwen3.8-Flash-Next-FP4-Local vision MLP at TP=4: 4304 -> 1076 per rank.
         (
@@ -1980,30 +1983,38 @@ class _TPGroup(SingleRankGroup):
             4,
             4304,
             "visual.blocks.0.mlp.linear_fc2",
-            ["linear_fc2 has 1076", "split across 4", "--mm-encoder-tp-mode data"],
-            ["smaller tensor-parallel"],
+            (
+                "visual.blocks.0.mlp.linear_fc2 has 1076 (4304 split across 4 "
+                "tensor-parallel ranks)."
+            ),
+            True,
         ),
+        # The unsplit width is not aligned either: TP is not the cause.
         (
             RowParallelLinear,
             2,
-            2152,
+            2156,
             "model.layers.0.mlp.down_proj",
-            ["down_proj has 1076", "split across 2"],
-            ["mm-encoder"],
+            (
+                "model.layers.0.mlp.down_proj has 1078 (2156 split across 2 "
+                "tensor-parallel ranks)."
+            ),
+            False,
         ),
-        # Column-parallel layers keep their full input dim: TP is not the cause.
+        # Column-parallel layers keep their full input dim.
         (
             ColumnParallelLinear,
             4,
             1076,
             "model.layers.0.mlp.gate_proj",
-            ["gate_proj has 1076"],
-            ["tensor-parallel"],
+            "model.layers.0.mlp.gate_proj has 1076.",
+            False,
         ),
+        (ColumnParallelLinear, 1, 1076, "", "<unnamed layer> has 1076.", False),
     ],
 )
 def test_modelopt_nvfp4_misaligned_input_error(
-    layer_cls, tp_size, in_features, prefix, present, absent
+    layer_cls, tp_size, in_features, prefix, expected, hint
 ):
     config = ModelOptNvFp4Config(
         is_checkpoint_nvfp4_serialized=True,
@@ -2015,10 +2026,13 @@ def test_modelopt_nvfp4_misaligned_input_error(
         pytest.raises(ValueError) as exc,
     ):
         layer_cls(in_features, 1024, bias=False, quant_config=config, prefix=prefix)
-    for text in present:
-        assert text in str(exc.value)
-    for text in absent:
-        assert text not in str(exc.value)
+    message = str(exc.value)
+    assert message.startswith(
+        "NVFP4 weights need in_features per rank divisible by 16, but "
+    )
+    assert expected in message
+    assert (_ALIGNED_SPLIT_HINT in message) is hint
+    assert ("--mm-encoder-tp-mode data" in message) is hint
 
 
 def _iq2_xs_moe_config(tp_size=1, tp_rank=0):
