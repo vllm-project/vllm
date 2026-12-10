@@ -30,6 +30,9 @@ pub struct HfTokenizerConfig {
     /// The Hugging Face `response_template`: a declarative description of the
     /// model's output protocol, executed by the `hf` unified parser.
     pub response_template: Option<serde_json::Value>,
+    /// The non-special added tokens that are control tokens, when the chat
+    /// template does not write them all literally.
+    pub chat_control_tokens: Option<Vec<String>>,
 }
 
 /// The `chat_template` field of `tokenizer_config.json`: one template, or the
