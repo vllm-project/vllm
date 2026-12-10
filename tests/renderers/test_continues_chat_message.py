@@ -72,9 +72,7 @@ class TestGenerationPrompt:
 class TestClosedTurns:
     """Native encoders that close the last turn never reuse its role."""
 
-    @pytest.mark.parametrize(
-        "mode", ["deepseek_v4", "kimi_k3", "qwen4", "intellect4", "inkling"]
-    )
+    @pytest.mark.parametrize("mode", ["deepseek_v4", "qwen4", "intellect4", "inkling"])
     def test_no_generation_prompt_still_starts_new_turn(self, make_chat_renderer, mode):
         renderer = make_chat_renderer(mode)
         assert _call_continues(renderer, "user", _NO_PROMPT) is False
@@ -96,13 +94,13 @@ class TestClosedTurns:
 class TestAssistantPrefix:
     """Explicit continuation requires a final assistant, even without a prompt."""
 
-    @pytest.mark.parametrize("mode", ["ergo", "mistral"])
+    @pytest.mark.parametrize("mode", ["ergo", "kimi_k3", "mistral"])
     def test_no_prompt_keeps_user_turn_closed(self, make_chat_renderer, mode):
         renderer = make_chat_renderer(mode)
         assert _call_continues(renderer, "user", _NO_PROMPT) is False
 
     @pytest.mark.parametrize(
-        "mode", ["ergo", "mistral", "deepseek_v32", "deepseek_v41"]
+        "mode", ["ergo", "kimi_k3", "mistral", "deepseek_v32", "deepseek_v41"]
     )
     @pytest.mark.parametrize(
         "role, kwargs, expected",
