@@ -2183,6 +2183,7 @@ def test_modelopt_mixed_precision_group_of_excluded_and_absent_slices():
     config.packed_modules_mapping = {"z_x_proj": ["z_proj", "x_proj"]}
     linear = MagicMock(spec=LinearBase)
     method = config.get_quant_method(linear, "model.layers.0.mixer.z_x_proj")
+    assert isinstance(method, ModelOptLinearMethod)
     assert method.spec.weight is kNvfp4Static
     method = config.get_quant_method(linear, "model.layers.1.mixer.z_x_proj")
     assert isinstance(method, UnquantizedLinearMethod)

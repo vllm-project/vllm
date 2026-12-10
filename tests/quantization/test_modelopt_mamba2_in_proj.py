@@ -68,7 +68,7 @@ class FormatConfig(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config):
-        return cls()
+        return cls(config["groups"])
 
     def get_quant_method(self, layer, prefix):
         return UnquantizedLinearMethod()
