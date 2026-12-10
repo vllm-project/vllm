@@ -16,6 +16,7 @@ from vllm.config.kernel import AmdKernelsConfig
 from vllm.model_executor import amd_kernels_routes
 from vllm.models.deepseek_v41.amd import (
     akr_experts,
+    akr_indexer,
     akr_mhc,
     akr_moe,
     akr_routes,
@@ -23,6 +24,7 @@ from vllm.models.deepseek_v41.amd import (
     akr_warmup,
 )
 from vllm.models.deepseek_v41.amd.akr_routes import ROUTES
+from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 
 ALL = frozenset(ROUTES.names)
 
@@ -163,3 +165,26 @@ def test_prefill_warmup_sizes():
     assert akr_warmup.model_sizes(32768, 1024)[0] == 1536
     assert akr_warmup.model_sizes(8192, 1024)[-1] == 8192
     assert akr_warmup.model_sizes(1024, 1024) == []
+
+
+def test_indexer_route_skip_decode_ends_with_its_call(monkeypatch):
+    cls = DeepseekV41ROCMAiterMLAAttention
+    op = types.SimpleNamespace(skip_decode=False)
+    layer = cls.__new__(cls)
+    torch.nn.Module.__init__(layer)
+    layer.akr = object()
+    layer.indexer = types.SimpleNamespace(indexer_op=op)
+    seen = []
+
+    def dispatch(*args):
+        op.skip_decode = True
+        return True
+
+    monkeypatch.setattr(akr_indexer, "dispatch", dispatch)
+    monkeypatch.setattr(
+        cls.__mro__[1],
+        "_sparse_indexer_and_attn",
+        lambda *args: seen.append(op.skip_decode),
+    )
+    cls._sparse_indexer_and_attn(layer, None, 0, *[None] * 6)
+    assert seen == [True] and not op.skip_decode
