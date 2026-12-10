@@ -15,7 +15,7 @@ SMEM: 2 x 32 KB FP8 ring + 2 x 32 KB BF16 K + 2 x 32 KB BF16 V (192 KB).
 
 One CTA per SM splits the 128-key tiles (the first total_tiles % CTAs take one
 more). Each CTA stages its rows' normalized partials (FP16) and LSEs (FP32) in
-SMEM and writes them to the workspace with all threads; a PDL-chained combine
+SMEM and writes them to the workspace with all threads; a PDL-chained merge
 kernel, one CTA per (token, head) row, merges every CTA's partial of its row.
 K/V slots >= seq_len are zeroed before dequant, so FP8 NaN never reaches
 0 * NaN.
@@ -95,14 +95,14 @@ HALF_BYTES = TILE * SW128_ROW  # 64 BF16 dims of a tile
 # One partial row: HEAD_DIM FP16 dims, then the FP32 LSE (padded to 16 B).
 # FP16 halves the workspace traffic of FP32 partials, which measured ~2 us per
 # layer slower at 32K-100K. It is safe: partials are O / l before v_scale, a
-# convex combination of FP8 V, so |x| <= 448 (no overflow), the combine
+# convex combination of FP8 V, so |x| <= 448 (no overflow), the merge
 # accumulates in FP32, and the LSE that sets the weights stays FP32. Measured
 # error matches FP32 partials; BF16 partials (3 fewer mantissa bits) had ~20%
 # more.
 SLOT_BYTES = 2 * HEAD_DIM + 16
 SLOT_F = SLOT_BYTES // 4
 LSE_F = HEAD_DIM // 2  # LSE offset in FP32 words
-COMBINE_WARPS = 16
+MERGE_WARPS = 16
 # TMEM: Q as BF16 pairs [0, 64), S/P double buffer [64, 320), O [320, 448).
 TMEM_Q = 0
 TMEM_S = HEAD_DIM // 2
@@ -153,22 +153,24 @@ class ErgoGlobalAttnKernel:
             swizzle=TensorMapSwizzle.s128b,
             oob_fill=TensorMapFloatOOBFill.none,
         )
-        self.kernel(kv_tmap, q, block_table, seq_lens, workspace, scale_log2).launch(
+        self.main_kernel(
+            kv_tmap, q, block_table, seq_lens, workspace, scale_log2
+        ).launch(
             grid=(self.num_ctas, 1, 1),
             block=(THREADS, 1, 1),
             stream=stream,
             use_pdl=True,
             min_blocks_per_mp=1,
         )
-        self.combine(seq_lens, out, workspace, v_scale).launch(
+        self.merge_kernel(seq_lens, out, workspace, v_scale).launch(
             grid=(self.q_rows, 1, 1),
-            block=(32 * COMBINE_WARPS, 1, 1),
+            block=(32 * MERGE_WARPS, 1, 1),
             stream=stream,
             use_pdl=True,
         )
 
     @cute.kernel
-    def kernel(
+    def main_kernel(
         self,
         kv_tmap: cutlass.GridConstant[TensorMap],
         q: cute.Tensor,
@@ -332,7 +334,7 @@ class ErgoGlobalAttnKernel:
                 softmax_mbars,
             )
 
-        # The combine waits for this grid to finish anyway; triggering before the
+        # The merge kernel waits for this grid to finish anyway; triggering before the
         # main loop measured no faster.
         cute.arch.griddepcontrol_launch_dependents()
         tcgen05.fence_before_thread_sync()
@@ -359,10 +361,10 @@ class ErgoGlobalAttnKernel:
                 cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
                 cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
 
-    # --- Combine: one CTA per (token, head) row ---------------------------------
+    # --- Merge kernel: one CTA per (token, head) row ----------------------------------
 
     @cute.kernel
-    def combine(
+    def merge_kernel(
         self,
         seq_lens: cute.Tensor,
         out: cute.Tensor,
@@ -390,12 +392,12 @@ class ErgoGlobalAttnKernel:
             cute.make_layout((SLOT_F, self.q_rows, self.num_ctas)),
         )
         rows = parts[None, row, None]  # [dim | lse, cta]
-        per_warp = (self.num_ctas + COMBINE_WARPS - 1) // COMBINE_WARPS
+        per_warp = (self.num_ctas + MERGE_WARPS - 1) // MERGE_WARPS
         vbuf = cute.make_rmem_tensor(cute.make_layout((4, per_warp)), Float32)
         vbuf.fill(0.0)
         lses = [Float32(NEG_BIG)] * per_warp
         for k in cutlass.range_constexpr(per_warp):
-            c = warp + Int32(COMBINE_WARPS * k)
+            c = warp + Int32(MERGE_WARPS * k)
             if c < n:
                 lses[k] = Float32(
                     cute.arch.load(rows[None, c].iterator + LSE_F, Float32, cop="cg")
@@ -413,9 +415,7 @@ class ErgoGlobalAttnKernel:
         for k in cutlass.range_constexpr(per_warp):
             w = cute.math.exp2(lses[k] - mx, fastmath=True)
             if const_expr(k > 0):
-                w = cutlass.select_(
-                    warp + Int32(COMBINE_WARPS * k) < n, w, Float32(0.0)
-                )
+                w = cutlass.select_(warp + Int32(MERGE_WARPS * k) < n, w, Float32(0.0))
             weight_sum = weight_sum + w
             v = vbuf[None, k]
             for e in cutlass.range_constexpr(0, 4, 2):
@@ -426,7 +426,7 @@ class ErgoGlobalAttnKernel:
         # (n < 16) carry weight 0.
         alloc = cutlass.memory.SmemAllocator()
         red = alloc.allocate_tensor(
-            Float32, cute.make_layout((HEAD_DIM + 2, COMBINE_WARPS)), byte_alignment=16
+            Float32, cute.make_layout((HEAD_DIM + 2, MERGE_WARPS)), byte_alignment=16
         )
         for e in cutlass.range_constexpr(4):
             red[4 * lane + e, warp] = acc[e]
@@ -437,17 +437,17 @@ class ErgoGlobalAttnKernel:
             )
         cute.arch.barrier()
         if warp == Int32(0):
-            m = red[HEAD_DIM, lane % COMBINE_WARPS]
-            s = red[HEAD_DIM + 1, lane % COMBINE_WARPS]
+            m = red[HEAD_DIM, lane % MERGE_WARPS]
+            s = red[HEAD_DIM + 1, lane % MERGE_WARPS]
             m_all = cute.arch.warp_reduction_max(m)
             f = cutlass.select_(
-                lane < COMBINE_WARPS,
+                lane < MERGE_WARPS,
                 cute.math.exp2(m - m_all, fastmath=True),
                 Float32(0),
             )
             tot = cute.arch.warp_reduction_sum(f * s)
             res = [Float32(0.0)] * 4
-            for wi in cutlass.range_constexpr(COMBINE_WARPS):
+            for wi in cutlass.range_constexpr(MERGE_WARPS):
                 weight = cute.arch.shuffle_sync(f, wi)
                 for e in cutlass.range_constexpr(4):
                     res[e] = res[e] + weight * red[4 * lane + e, wi]

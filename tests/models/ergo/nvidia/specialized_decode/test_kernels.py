@@ -290,7 +290,7 @@ def test_global_attention_edge_cases():
     _run_global(q.abs(), kv, bt, kv_seq, 2048, num_ctas=8)
 
     # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16. The FP16
-    # partials hold values before v_scale, which the combine applies.
+    # partials hold values before v_scale, which the merge kernel applies.
     q, kv, bt, kv_seq = _global_case(10, 2048, 0)
     kv_seq[:, 128:] = (kv_seq[:, 128:].float().abs() + 2).to(kv_seq.dtype)
     _write_kv(kv, bt, kv_seq)
