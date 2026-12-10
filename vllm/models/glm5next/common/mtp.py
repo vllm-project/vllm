@@ -320,6 +320,20 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         # vocab-parallel argmax, no full-vocab logits.
         return self.model.get_top_tokens(hidden_states, spec_step_idx)
 
+    def _get_spec_checkpoint_weight(self, name: str) -> tuple[str, int] | None:
+        if "rotary_emb.inv_freq" in name:
+            return None
+        # Strip the multimodal text-tower prefix for the text-only MTP model.
+        if name.startswith("model.language_model."):
+            name = name.replace("model.language_model.", "model.", 1)
+        spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+        if spec_layer is None:
+            return None
+        return name, spec_layer
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._get_spec_checkpoint_weight(name) is None
+
     def _rewrite_spec_layer_name(self, spec_layer: int, name: str) -> str:
         spec_layer_weight_names = [
             "embed_tokens",
@@ -379,17 +393,10 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
 
         def mtp_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for name, loaded_weight in weights:
-                if "rotary_emb.inv_freq" in name:
+                spec_weight = self._get_spec_checkpoint_weight(name)
+                if spec_weight is None:
                     continue
-                # Multimodal (Glm5NextForConditionalGeneration) checkpoints
-                # prefix the text-tower weights with "model.language_model.";
-                # the MTP head is built as a text-only model (model.layers.*),
-                # so strip the prefix to match.
-                if name.startswith("model.language_model."):
-                    name = name.replace("model.language_model.", "model.", 1)
-                spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
-                if spec_layer is None:
-                    continue
+                name, spec_layer = spec_weight
                 name = self._rewrite_spec_layer_name(spec_layer, name)
                 spec_layer_of[name] = spec_layer
                 yield name, loaded_weight
