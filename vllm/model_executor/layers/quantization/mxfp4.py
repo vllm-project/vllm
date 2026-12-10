@@ -537,8 +537,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.is_k3_situ_aiter = False
         self.mxfp4_backend, self.experts_cls = self._select_backend()
         if self.mxfp4_backend == Mxfp4MoeBackend.HUMMING:
+            # Experts trained against quantized activations run on them when
+            # the checkpoint declares none.
             self.activation_key = _resolve_humming_activation_key(
-                self.activation_key,
+                resolve_moe_activation_key(activation_key or moe.qat_activation_key),
                 activation_override_is_set=moe_activation_override()[1],
             )
         elif (
