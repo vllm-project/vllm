@@ -8,6 +8,7 @@ from typing import Literal
 
 import torch
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.abstract import (
@@ -163,6 +164,9 @@ class GDNAttentionMetadata:
     # for AITER's fused FlyDSL prefill.
     aiter_checkpoint_chunk_indices: torch.Tensor | None = None
     has_initial_state: torch.Tensor | None = None
+    # Batch invariance: the conv metadata covers the prefills only, and decodes
+    # take the decode conv kernel, as in a decode-only step.
+    convolve_decodes_separately: bool = False
 
     spec_query_start_loc: torch.Tensor | None = None  # shape: [num_spec_decodes + 1,]
     non_spec_query_start_loc: torch.Tensor | None = (
@@ -677,6 +681,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     query_start_loc.device,
                 )
 
+        convolve_decodes_separately = (
+            envs.VLLM_BATCH_INVARIANT
+            and spec_sequence_masks is None
+            and num_prefills > 0
+            and num_decodes > 0
+        )
         if num_prefills > 0:
             context_lens_tensor = m.compute_num_computed_tokens()
             has_initial_state = context_lens_tensor > 0
@@ -685,7 +695,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(
-                    non_spec_query_start_loc_cpu,
+                    prefill_query_start_loc_cpu
+                    if convolve_decodes_separately
+                    else non_spec_query_start_loc_cpu,
                     device=query_start_loc.device,
                 )
             )
@@ -850,6 +862,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
             aiter_checkpoint_chunk_indices=aiter_checkpoint_chunk_indices,
             has_initial_state=has_initial_state,
+            convolve_decodes_separately=convolve_decodes_separately,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             prefill_query_start_loc=prefill_query_start_loc,
