@@ -16,6 +16,7 @@ from vllm.model_executor.determinism.batch_invariant_configs import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.flashinfer import has_flashinfer_batch_invariant_gemm
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
@@ -1146,9 +1147,23 @@ def rms_norm_batch_invariant(
 def linear_batch_invariant(input, weight, bias=None):
     if bias is not None:
         bias = bias.expand(weight.shape[0])
-    output = mm_batch_invariant(
-        input.reshape(-1, input.shape[-1]), weight.t(), bias=bias
-    )
+    x = input.reshape(-1, input.shape[-1])
+    # FlashInfer's class takes bf16 operands and a row-major (N, K) weight with
+    # N, K multiples of 8. The test never reads the row count, so a layer runs
+    # one kernel whatever the batch.
+    if (
+        _USE_FLASHINFER_GEMM
+        and input.dtype == weight.dtype == torch.bfloat16
+        and (bias is None or bias.dtype == torch.bfloat16)
+        and weight.is_contiguous()
+        and weight.shape[0] % 8 == 0
+        and weight.shape[1] % 8 == 0
+    ):
+        output = torch.ops.vllm.flashinfer_mm_bf16_batch_invariant(
+            x.contiguous(), weight, None if bias is None else bias.contiguous()
+        )
+    else:
+        output = mm_batch_invariant(x, weight.t(), bias=bias)
     return output.view(*input.shape[:-1], output.shape[-1])
 
 
@@ -1358,6 +1373,9 @@ _fp32_block_size_n = 128
 _fp32_num_stages = 3
 _BLOCK_SIZES_RESOLVED = False
 _NUM_SMS: int = 0
+# Set once when the mode is enabled; a plain global is a constant to Dynamo,
+# so linear_batch_invariant can read it inside compiled forwards.
+_USE_FLASHINFER_GEMM = False
 
 
 def _resolve_block_sizes():
@@ -1386,7 +1404,7 @@ def _resolve_block_sizes():
 def enable_batch_invariant_mode():
     global _batch_invariant_MODE, _batch_invariant_LIB
     global _fp16_block_size_n, _fp32_block_size_n, _fp32_num_stages
-    global _NUM_SMS
+    global _NUM_SMS, _USE_FLASHINFER_GEMM
 
     if _batch_invariant_MODE:
         return
@@ -1421,6 +1439,7 @@ def enable_batch_invariant_mode():
             # CUDA device (see #35404).
             os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
             os.environ["CUBLASLT_WORKSPACE_SIZE"] = "1"
+            _USE_FLASHINFER_GEMM = has_flashinfer_batch_invariant_gemm()
 
         _resolve_block_sizes()
     elif current_platform.is_xpu():
