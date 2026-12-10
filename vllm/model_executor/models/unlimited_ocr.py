@@ -103,6 +103,7 @@ from .deepseek_ocr import (
     DeepseekOCRMultiModalProcessor,
     DeepseekOCRProcessingInfo,
 )
+from .interfaces import SupportsMRoPE
 from .utils import (
     get_fused_shared_expert_layers,
     make_empty_intermediate_tensors_factory,
@@ -358,8 +359,13 @@ class UnlimitedOCR2Model(DeepseekV2Model):
             enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
         self.norm = RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        self.use_sequence_parallel_moe = (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], self.hidden_size
+            ["hidden_states", "residual"],
+            self.hidden_size,
+            sequence_parallel=self.use_sequence_parallel_moe,
         )
         self.aux_hidden_state_layers = tuple[int, ...]()
         self.use_mha = True
@@ -393,9 +399,8 @@ class UnlimitedOCR2TextForCausalLM(DeepseekV2ForCausalLM):
     info=UnlimitedOCRProcessingInfo,
     dummy_inputs=DeepseekOCRDummyInputsBuilder,
 )
-class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM):
+class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM, SupportsMRoPE):
     requires_raw_input_tokens = True
-    supports_mrope = True
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
         from vllm.model_executor.layers.dash_attention import prompt_page_positions
