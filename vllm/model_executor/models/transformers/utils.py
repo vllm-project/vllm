@@ -122,10 +122,7 @@ Style = Literal[
 
 def is_plain_linear(module: nn.Module) -> bool:
     """Whether a module uses the standard dense `nn.Linear` forward."""
-    return (
-        isinstance(module, nn.Linear)
-        and getattr(module.forward, "__func__", None) is nn.Linear.forward
-    )
+    return isinstance(module, nn.Linear) and type(module).forward is nn.Linear.forward
 
 
 def replace_linear_class(
@@ -151,18 +148,16 @@ def replace_linear_class(
         raise ValueError(f"Unsupported parallel style type {type(style)}, expected str")
 
     if not is_plain_linear(linear):
-        if quant_config is not None:
-            raise NotImplementedError(
-                f"Cannot quantize {prefix!r}: it has a custom Linear forward."
-            )
         if style != "replicate" and get_tensor_model_parallel_world_size() > 1:
             raise NotImplementedError(
                 f"Cannot apply TP style {style!r} to {prefix!r}: "
                 "it has a custom Linear forward."
             )
-        logger.debug(
-            "Keeping %s (%s) with custom Linear forward", prefix, type(linear).__name__
-        )
+        if quant_config is not None:
+            logger.warning_once(
+                "%s has a custom forward, so it stays unquantized.",
+                type(linear).__name__,
+            )
         return linear
 
     vllm_linear_cls, vllm_linear_kwargs = {

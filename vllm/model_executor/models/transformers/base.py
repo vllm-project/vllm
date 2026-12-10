@@ -1097,8 +1097,7 @@ class Base(
 
         def get_parameter(name: str) -> torch.Tensor:
             """A tensor with the full output size of the linear that loads `name`,
-            which `Split` reads. vLLM's linears keep it when sharded or fused;
-            retained Transformers linears expose it as `out_features`."""
+            which `Split` reads. vLLM's linears keep it when sharded or fused."""
             module, shard_id = loaded_by(name) or (None, None)
             if isinstance(module, LinearBase) and shard_id is None:
                 size = module.output_size
