@@ -18,20 +18,24 @@ from compressed_tensors.quantization import (
 
 from tests.models.utils import check_logprobs_close
 from tests.quantization.utils import load_model_without_vllm_runner
-from vllm.config import VllmConfig, set_current_vllm_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
-    Fp8BlockScaledMMLinearKernel,
+    Fp8BlockLinearKernel,
+    TorchW8A16Fp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import set_default_quant_scales
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
+    CompressedTensorsKVCacheMethod,
     CompressedTensorsLinearMethod,
     CompressedTensorsW4A4Fp4,
     CompressedTensorsW4A4Mxfp4,
@@ -49,6 +53,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     find_matched_target,
+    should_ignore_layer,
 )
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -56,12 +61,15 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     ScaleDesc,
     kFp8Dynamic128Sym,
+    kMxfp4Dynamic,
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.utils.import_utils import has_humming
+from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 
 # AITER only supports per-channel-per-channel INT8 gemm
@@ -352,6 +360,68 @@ def test_compressed_tensors_fp8(monkeypatch, dist_init, workspace_init):
     assert torch.isfinite(logits).all()
 
 
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="TorchW8A16Fp8LinearKernel serves FP8 weight-only on ROCm",
+)
+@pytest.mark.parametrize("strategy", ["channel", "tensor"])
+@pytest.mark.parametrize(
+    "widths,k", [([768, 768], 1536), ([512, 256], 1024), ([1024], 384)]
+)
+@override_parallel_groups(SingleRankGroup())
+def test_compressed_tensors_w8a16_fp8_torch_kernel(
+    default_vllm_config, strategy, widths, k
+):
+    """FP8 weight-only checkpoints dequantize the (K, N) weight the scheme
+    hands over, scaling each output channel. The square fused layer catches a
+    scale applied along K, which a shape check would miss."""
+    default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
+    n = sum(widths)
+    weights = QuantizationArgs(
+        num_bits=8, type="float", strategy=strategy, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "float-quantized", "config_groups": {}}
+    )
+    scheme = config._get_scheme_from_parts(weights, None)
+    assert isinstance(scheme, CompressedTensorsW8A16Fp8)
+
+    set_random_seed(0)
+    layer = torch.nn.Module()
+    with torch.device(current_platform.device_type):
+        scheme.create_weights(
+            layer,
+            input_size_per_partition=k,
+            output_partition_sizes=widths,
+            input_size=k,
+            output_size=n,
+            params_dtype=torch.bfloat16,
+            weight_loader=None,
+        )
+        if strategy == "channel":
+            layer.weight_scale.copy_(torch.rand(n, 1) * 1e-2 + 1e-3)
+            channel_scale = layer.weight_scale.view(-1)
+        else:
+            shard_scales = torch.rand(len(widths)) * 1e-2 + 1e-3
+            layer.weight_scale.copy_(shard_scales)
+            channel_scale = shard_scales.repeat_interleave(torch.tensor(widths))
+        layer.weight.copy_(torch.randn(n, k).to(torch.float8_e4m3fn))
+        x = torch.randn(16, k, dtype=torch.bfloat16)
+    assert isinstance(scheme.linear_kernel, TorchW8A16Fp8LinearKernel)
+    ref_weight = layer.weight.float() * channel_scale[:, None]
+
+    scheme.process_weights_after_loading(layer)
+
+    assert layer.weight.shape == (n, k)
+    assert torch.equal(layer.weight, ref_weight.to(torch.bfloat16))
+    torch.testing.assert_close(
+        scheme.apply_weights(layer, x).float(),
+        x.float() @ ref_weight.t(),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
 def test_compressed_tensors_w8a8_fp8_moe_forwards_swiglu_params():
     quant_method = object.__new__(CompressedTensorsW8A8Fp8MoEMethod)
     quant_method.input_quant = QuantizationArgs(
@@ -409,6 +479,55 @@ def test_compressed_tensors_kv_cache_fp8_per_attn_head(vllm_runner):
 
 
 @pytest.mark.parametrize(
+    ("is_fnuz", "has_scheme", "has_q_scale", "kv_expected", "q_expected"),
+    [
+        pytest.param(True, True, True, 0.6, 0.6, id="fnuz_with_q"),
+        pytest.param(True, True, False, 0.6, 1.0, id="fnuz_no_q"),
+        pytest.param(False, True, True, 0.3, 0.3, id="not_fnuz"),
+        pytest.param(True, False, True, 0.3, 0.3, id="fnuz_no_scheme"),
+    ],
+)
+def test_compressed_tensors_kv_scales_fnuz_doubling(
+    monkeypatch, is_fnuz, has_scheme, has_q_scale, kv_expected, q_expected
+):
+    """Loaded KV scales double on fnuz; a missing q_scale stays 1.0."""
+    monkeypatch.setattr(current_platform, "is_fp8_fnuz", lambda: is_fnuz)
+    scheme = {"type": "float", "num_bits": 8, "strategy": "tensor", "symmetric": True}
+    method = CompressedTensorsKVCacheMethod(
+        CompressedTensorsConfig(
+            target_scheme_map={},
+            ignore=[],
+            quant_format="float-quantized",
+            kv_cache_scheme=scheme if has_scheme else None,
+        )
+    )
+
+    layer = torch.nn.Module()
+    set_default_quant_scales(layer, register_buffer=True)
+    layer.kv_cache_dtype = "fp8"
+    layer.num_kv_heads = 1
+    method.create_weights(layer)
+    for name in ("k_scale", "v_scale"):
+        getattr(layer, name).data.fill_(0.3)
+    if has_q_scale:
+        layer.q_scale.data.fill_(0.3)
+
+    method.process_weights_after_loading(layer)
+    assert layer._k_scale.item() == pytest.approx(kv_expected)
+    assert layer._k_scale_float == pytest.approx(kv_expected)
+    assert layer._v_scale_float == pytest.approx(kv_expected)
+    assert layer._q_scale_float == pytest.approx(q_expected)
+    assert layer._k_scale_cpu.item() == pytest.approx(kv_expected)
+
+    # A second call must not compound the factor.
+    ptrs = [layer._k_scale.data_ptr(), layer._q_scale.data_ptr()]
+    method.process_weights_after_loading(layer)
+    assert [layer._k_scale.data_ptr(), layer._q_scale.data_ptr()] == ptrs
+    assert layer._k_scale_float == pytest.approx(kv_expected)
+    assert layer._q_scale_float == pytest.approx(q_expected)
+
+
+@pytest.mark.parametrize(
     "args",
     [
         ("nm-testing/TinyLlama-1.1B-Chat-v1.0-NVFP4A16", True),
@@ -447,7 +566,7 @@ def test_compressed_tensors_nvfp4(args, dist_init, workspace_init):
 )
 @pytest.mark.parametrize(
     "args",
-    [("vllm-project/TinyLlama-1.1B-Chat-v1.0-W4A8-e2e", CompressedTensorsW4A8Fp8)],
+    [("vllm/TinyLlama-1.1B-Chat-v1.0-W4A8-e2e", CompressedTensorsW4A8Fp8)],
 )
 def test_compressed_tensors_w4a8_fp8(vllm_runner, args):
     model, scheme = args
@@ -535,11 +654,11 @@ def test_compressed_tensors_fp8_block_enabled(
     assert isinstance(qkv_proj.quant_method, CompressedTensorsLinearMethod)
     assert isinstance(qkv_proj.scheme, CompressedTensorsW8A8Fp8)
     if linear_backend == "marlin":
-        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, MarlinFp8LinearKernel)
         assert qkv_proj.weight.dtype is torch.int32
         assert qkv_proj.weight_scale.dtype is qkv_proj.orig_dtype
     else:
-        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockScaledMMLinearKernel)
+        assert isinstance(qkv_proj.scheme.fp8_linear, Fp8BlockLinearKernel)
         assert qkv_proj.weight.dtype is fp8_dtype
         assert qkv_proj.weight_scale.dtype is torch.float32
     assert len(qkv_proj.weight.shape) == 2
@@ -708,6 +827,141 @@ def test_get_scheme_dict_returns_none_on_no_match():
         layer_name="model.layers.0.unmatched_layer",
     )
     assert result is None
+
+
+def test_apply_vllm_mapper_rewrites_regex_literals_and_keeps_fusion():
+    """Prefix, substring, and suffix rules apply to re: targets.
+
+    Stacked q/k/v maps stay on concrete paths. Class names and kv-cache
+    field names are left alone.
+    """
+    gate = {"weights": "gate"}
+    attn = {"weights": "attn"}
+    linear = {"weights": "linear"}
+    config = CompressedTensorsConfig(
+        target_scheme_map={
+            "Linear": linear,
+            r"re:^model\.layers\.\d+\.mlp\.fc1\.gate\Z": gate,
+            r"re:.*self_attn\..*": attn,
+            r"re:^model\.layers\.\d+\.self_attn\.q_proj\Z": {"weights": "q"},
+        },
+        ignore=[
+            "multi_modal_projector.linear_1",
+            r"re:^multi_modal_projector\.linear_\d+\Z",
+            r"re:^model\.layers\.\d+\.mlp\.gate\Z",
+            r"re:^model\.layers\.\d+\.ffn\.gate\.bias\Z",
+            r"re:^mtp\.layers\.\d+\Z",
+        ],
+        quant_format="pack-quantized",
+        kv_cache_scheme={
+            "type": "float",
+            "num_bits": 8,
+            "strategy": "tensor",
+            "symmetric": True,
+        },
+    )
+    mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "multi_modal_projector.": "vision_tower.multi_modal_projector.",
+        },
+        orig_to_new_substr={
+            ".mlp.fc1.": ".fc1.",
+            ".mlp.fc2.": ".fc2.",
+            ".shared_experts.w2": ".shared_experts.down_proj",
+            "mtp.": None,
+        },
+        orig_to_new_suffix={
+            ".ffn.gate.bias": ".ffn.gate.e_score_correction_bias",
+        },
+        orig_to_new_stacked={
+            ".q_proj": (".qkv_proj", "q"),
+            ".k_proj": (".qkv_proj", "k"),
+            ".v_proj": (".qkv_proj", "v"),
+        },
+    )
+    config.apply_vllm_mapper(mapper)
+
+    assert config.target_scheme_map["Linear"] is linear
+    assert config.target_scheme_map[r"re:.*self_attn\..*"] is attn
+    assert config.target_scheme_map[r"re:^model\.layers\.\d+\.fc1\.gate\Z"] is gate
+    # Stacked fusion is not written into regex targets.
+    assert r"re:^model\.layers\.\d+\.self_attn\.q_proj\Z" in config.target_scheme_map
+    assert config.kv_cache_scheme == {
+        "type": "float",
+        "num_bits": 8,
+        "strategy": "tensor",
+        "symmetric": True,
+    }
+    assert "vision_tower.multi_modal_projector.linear_1" in config.ignore
+    assert r"re:^vision_tower\.multi_modal_projector\.linear_\d+\Z" in config.ignore
+    assert r"re:^model\.layers\.\d+\.mlp\.gate\Z" in config.ignore
+    assert (
+        r"re:^model\.layers\.\d+\.ffn\.gate\.e_score_correction_bias\Z" in config.ignore
+    )
+    assert r"re:^mtp\.layers\.\d+\Z" not in config.ignore
+    assert should_ignore_layer(
+        "vision_tower.multi_modal_projector.linear_3",
+        ignore=config.ignore,
+    )
+    assert should_ignore_layer(
+        "model.layers.2.ffn.gate.e_score_correction_bias",
+        ignore=config.ignore,
+    )
+    assert not should_ignore_layer(
+        "model.layers.2.ffn.gate.bias",
+        ignore=config.ignore,
+    )
+
+    stacked = CompressedTensorsConfig(
+        target_scheme_map={
+            "model.layers.0.self_attn.q_proj": {"weights": "q"},
+            r"re:^model\.layers\.\d+\.self_attn\.q_proj\Z": {"weights": "q"},
+        },
+        ignore=[],
+        quant_format="pack-quantized",
+    )
+    stacked.apply_vllm_mapper(
+        WeightsMapper(orig_to_new_stacked={".q_proj": (".qkv_proj", "q")})
+    )
+    assert "model.layers.0.self_attn.qkv_proj" in stacked.target_scheme_map
+    assert r"re:^model\.layers\.\d+\.self_attn\.q_proj\Z" in stacked.target_scheme_map
+
+    anchored = CompressedTensorsConfig(
+        target_scheme_map={r"re:^layers\.\d+\.mlp\.gate\Z": {"weights": "g"}},
+        ignore=["layers.1.mlp.gate"],
+        quant_format="pack-quantized",
+    )
+    anchored.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"": "model."}))
+    assert r"re:^model\.layers\.\d+\.mlp\.gate\Z" in anchored.target_scheme_map
+    assert anchored.ignore == ["model.layers.1.mlp.gate"]
+
+
+def test_deepseek_v4_small_regex_matches_vllm_names():
+    """Checkpoint regex from the 2-layer DeepSeek-V4 small model.
+
+    The saved target uses the checkpoint name `w2`. vLLM's module is
+    `model.layers.*.ffn.shared_experts.down_proj`. Leaving the `re:`
+    target unchanged misses that module.
+    """
+    saved = r"re:^layers\.(?:0|1)\.ffn\.shared_experts\.w2\Z"
+    runtime = "model.layers.0.ffn.shared_experts.down_proj"
+    module = torch.nn.Linear(1, 1)
+    assert find_matched_target(runtime, module, [saved]) is None
+
+    config = CompressedTensorsConfig(
+        target_scheme_map={saved: {"weights": "fp8"}},
+        ignore=[],
+        quant_format="pack-quantized",
+    )
+    config.apply_vllm_mapper(
+        WeightsMapper(
+            orig_to_new_prefix={"layers.": "model.layers."},
+            orig_to_new_substr={".shared_experts.w2": ".shared_experts.down_proj"},
+        )
+    )
+    rewritten = r"re:^model\.layers\.(?:0|1)\.ffn\.shared_experts\.down_proj\Z"
+    assert rewritten in config.target_scheme_map
+    assert find_matched_target(runtime, module, [rewritten]) == rewritten
 
 
 # Test constants for activation quantization
@@ -912,7 +1166,7 @@ def test_scheme_selection(
 )
 def test_compressed_tensors_mxfp8_moe_setup(vllm_runner):
     """Verify MXFP8 scheme, dtypes, and generation for a MoE model."""
-    model_path = "vllm-project/Qwen3-30B-A3B-MXFP8"
+    model_path = "vllm/Qwen3-30B-A3B-MXFP8"
     with vllm_runner(
         model_path,
         enforce_eager=True,
@@ -1024,6 +1278,34 @@ def test_compressed_tensors_mxfp4(vllm_runner):
         llm.apply_model(check_model)
         output = llm.generate_greedy("Hello my name is", max_tokens=4)
         assert output
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA MXFP4")
+def test_compressed_tensors_mxfp4_weight_only_moe_keeps_bf16(vllm_runner):
+    """Loading a weight-only checkpoint must not introduce activation quantization."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    def activation_dtypes(model):
+        actual = {}
+        for layer in model.modules():
+            if isinstance(layer, RoutedExperts):
+                config = layer.quant_method.moe_quant_config
+                assert config is not None
+                actual[layer.layer_name] = config.quant_dtype
+        return actual
+
+    with vllm_runner(
+        "nm-testing/Qwen3-30B-A3B-MXFP4A16",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.85,
+        kernel_config={"linear_backend": "marlin"},
+    ) as llm:
+        for actual in llm.apply_model(activation_dtypes):
+            assert actual and set(actual.values()) == {None}
+        output = llm.generate_greedy("The capital of France is", max_tokens=4)
+        assert output[0][0]
 
 
 def _mxfp4_moe_layer(monkeypatch, input_activations):
@@ -1146,7 +1428,54 @@ def test_mxfp4_linear_with_fp8_inputs_requests_fp8_activations():
     assert scheme.kernel.config.activation_quant_key == kFp8Dynamic128Sym
 
 
-def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(monkeypatch):
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm MXFP4 kernels")
+def test_mxfp4_a16_linear_activations_on_rocm():
+    """Weight-only MXFP4 layers keep 16-bit activations unless the GPU computes
+    MXFP4 natively, where they keep the W4A4 kernel."""
+    weights = QuantizationArgs(
+        num_bits=4, type="float", strategy="group", group_size=32, symmetric=True
+    )
+    config = CompressedTensorsConfig.from_config(
+        {"format": "mxfp4-pack-quantized", "config_groups": {}}
+    )
+    with set_current_vllm_config(VllmConfig()):
+        scheme = config._get_scheme_from_parts(weights, None)
+
+    assert isinstance(scheme, CompressedTensorsW4A4Mxfp4)
+    expected = kMxfp4Dynamic if current_platform.supports_mx() else None
+    assert scheme.kernel.config.activation_quant_key == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernels")
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mxfp4_a16_moe_uses_flashinfer_trtllm_with_swiglu_clamp(monkeypatch):
+    """Weight-only MXFP4 MoE on SM100 keeps BF16 activations on FlashInfer
+    TRTLLM instead of CUTLASS W4A4, and TRTLLM gets the SwiGLU clamp, which it
+    reads only from the quant config."""
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsBase,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+
+    monkeypatch.setattr(
+        TrtLlmMxfp4ExpertsBase, "_supports_current_device", lambda: True
+    )
+    layer = _mxfp4_moe_layer(monkeypatch, input_activations=None)
+    layer.swiglu_limit = 10.0
+
+    method = layer.quant_method
+    assert isinstance(method, PackedMxfp4MoEMethod)
+    assert method.activation_key is None
+    assert method.mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16
+    quant_config = method.get_fused_moe_quant_config(layer)
+    assert quant_config is not None
+    assert quant_config.gemm1_clamp_limit == 10.0
+
+
+def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(
+    monkeypatch, default_vllm_config
+):
     """Only FP8 inputs take the shared path; W4A4 keeps its own kernels."""
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_mxfp4 import (  # noqa: E501
         CompressedTensorsW4A4Mxfp4MoEMethod,

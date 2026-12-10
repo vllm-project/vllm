@@ -6,6 +6,7 @@ import os
 import platform
 import subprocess
 import sys
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 import torch
@@ -39,6 +40,16 @@ if TYPE_CHECKING:
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
     VllmConfig = None
+
+_TRITON_CPU_KERNEL_HEURISTICS = {
+    # Triton-CPU lowers the bitmask unpack in these kernels to IR quadratic in
+    # the block size: ~70 s per cold compile at 8192, ~2 s at 1024, at no
+    # runtime cost.
+    "vllm.v1.worker.gpu.sample.penalties._penalties_kernel": {"BLOCK_SIZE": 1024},
+    "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel": {
+        "BLOCK_SIZE": 1024
+    },
+}
 
 
 def _cpu_mamba_backend(vllm_config: VllmConfig) -> str:
@@ -167,7 +178,7 @@ class CpuPlatform(Platform):
             if amx_available and selected_backend != AttentionBackendEnum.CPU_MLA:
                 # Prefer AMX when available, unless CPU_MLA was explicitly requested.
                 if (
-                    selected_backend
+                    selected_backend is not None
                     and selected_backend != AttentionBackendEnum.AMX_MLA
                 ):
                     logger.info("Cannot use %s backend on CPU.", selected_backend)
@@ -180,14 +191,17 @@ class CpuPlatform(Platform):
             # (`mla_decode_kvcache`) and an SDPA-based prefill together with
             # the shared MLA scaffolding so that DeepSeek-style models can
             # execute on CPU.
-            if selected_backend and selected_backend not in (
+            if selected_backend is not None and selected_backend not in (
                 AttentionBackendEnum.CPU_MLA,
                 AttentionBackendEnum.AMX_MLA,
             ):
                 logger.info("Cannot use %s backend on CPU.", selected_backend)
             logger.debug_once("Using %s backend.", AttentionBackendEnum.CPU_MLA.name)
             return AttentionBackendEnum.CPU_MLA.get_path()
-        if selected_backend and selected_backend != AttentionBackendEnum.CPU_ATTN:
+        if (
+            selected_backend is not None
+            and selected_backend != AttentionBackendEnum.CPU_ATTN
+        ):
             logger.info("Cannot use %s backend on CPU.", selected_backend)
         if not AttentionBackendEnum.CPU_ATTN.get_class().supports_kv_cache_dtype(
             kv_cache_dtype
@@ -536,6 +550,14 @@ class CpuPlatform(Platform):
             and model_config.use_mla
             and not amx_mla_or_dsv4_enabled
         ):
+            if (
+                model_config.is_hybrid
+                and vllm_config.cache_config.enable_prefix_caching
+            ):
+                raise ValueError(
+                    "MLA on a non-GPU platform does not support prefix caching "
+                    "for hybrid Mamba models; pass --no-enable-prefix-caching."
+                )
             logger.info_once(
                 "MLA is enabled on a non-GPU platform; forcing chunked "
                 "prefill and prefix caching to be disabled."
@@ -663,13 +685,13 @@ class CpuPlatform(Platform):
 
     @classmethod
     def import_kernels(cls) -> None:
+        # Note: The lib name is _C_AVX2/AVX512/SVE128/SVE256, but the module name is _C.
+        # This will cause a exception "dynamic module does define
+        # module export function". But the library is imported
+        # successfully. So ignore the exception for now, until we find
+        # a solution.
+        ignored_msg = "dynamic module does not define module export function"
         if Platform.get_cpu_architecture() in (CpuArchEnum.X86,):
-            # Note: The lib name is _C_AVX2/AVX512, but the module name is _C.
-            # This will cause a exception "dynamic module does define
-            # module export function". But the library is imported
-            # successfully. So ignore the exception for now, until we find
-            # a solution.
-            ignored_msg = "dynamic module does not define module export function"
             if torch.cpu._is_avx512_supported():
                 if torch.cpu._is_avx512_bf16_supported():
                     try:
@@ -694,11 +716,52 @@ class CpuPlatform(Platform):
                         logger.warning_once(
                             "Failed to import from vllm._C_AVX2: %s", repr(e)
                         )
+        elif (
+            Platform.get_cpu_architecture() in (CpuArchEnum.ARM,)
+            and torch.cpu.get_capabilities().get("bf16", False)
+            and torch.cpu.get_capabilities().get("sve", False)
+        ):
+            if (
+                find_spec("vllm._C_SVE256") is not None
+                and torch.cpu.get_capabilities().get("sve_max_length", False) == 256
+            ):
+                try:
+                    import vllm._C_SVE256  # noqa: F401
+                except ImportError as e:
+                    if ignored_msg not in e.msg:
+                        logger.warning_once(
+                            "Failed to import from vllm._C_SVE256: %s", repr(e)
+                        )
+            elif (
+                find_spec("vllm._C_SVE128") is not None
+                and torch.cpu.get_capabilities().get("sve_max_length", False) == 128
+            ):
+                try:
+                    import vllm._C_SVE128  # noqa: F401
+                except ImportError as e:
+                    if ignored_msg not in e.msg:
+                        logger.warning_once(
+                            "Failed to import from vllm._C_SVE128: %s", repr(e)
+                        )
+            else:
+                try:
+                    import vllm._C  # noqa: F401
+                except ImportError as e:
+                    logger.warning_once("Failed to import from vllm._C: %s", repr(e))
         else:
             try:
                 import vllm._C  # noqa: F401
             except ImportError as e:
                 logger.warning_once("Failed to import from vllm._C: %s", repr(e))
+
+    @classmethod
+    def register_triton_kernel_overrides(cls) -> None:
+        """Tune core Triton kernels for Triton-CPU."""
+        from vllm.triton_utils import HAS_TRITON
+        from vllm.triton_utils.dispatcher import override_kernel_heuristics
+
+        if HAS_TRITON:
+            override_kernel_heuristics(_TRITON_CPU_KERNEL_HEURISTICS)
 
     @classmethod
     def pack_kv_cache(

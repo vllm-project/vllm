@@ -100,9 +100,12 @@ MambaStateShapes: TypeAlias = (
         tuple[int, int],
         tuple[int, int, int],
         tuple[int, int, int],
-        tuple[int, int],
         tuple[int, int, int],
+        tuple[int, int],
+        tuple[int],
     ]
+    # Mamba2 with an 8-bit SSM state scale page and/or ReplaySSM rings.
+    | tuple[tuple[int, ...], ...]
 )
 
 
@@ -258,12 +261,12 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     Set internally by `MultiModalRegistry.register_processor`.
     """
 
-    _language_model_names: list[str] = []
+    _language_model_names: tuple[str, ...] = ()
     """
     Set internally by `_mark_language_model`.
     """
 
-    _tower_model_names: list[str] = []
+    _tower_model_names: tuple[str, ...] = ()
     """
     Set internally by `_mark_tower_model`.
     """
@@ -377,7 +380,7 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
             ):
                 yield
 
-        self._language_model_names = children_names
+        self._language_model_names = tuple(children_names)
 
     @contextmanager
     def _mark_tower_model(
@@ -386,6 +389,7 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
         modalities: set[str] | str,
         *,
         targets: type[nn.Module] | tuple[type[nn.Module], ...] | None = None,
+        auto_offload: bool = True,
     ):
         """Mark each child module that was assigned to this model during this context
         as a tower model component.
@@ -394,12 +398,16 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
         is set to zero for all of their modalities, and on pipeline stages after the
         first, since encoders run on the first stage only.
 
-        If `targets` is set, instead include descendants that are an instance
-        of `targets`, even if they aren't direct children.
+        Args:
+            vllm_config: The vLLM config, used to read the per-modality limits.
+            modalities: The modalities the marked components encode.
+            targets: If set, mark descendants that are an instance of `targets`,
+                even if they aren't direct children.
+            auto_offload: Route the marked components through the active offloader
+                (when it supports tower offloading) on exit, since `make_layers`
+                only ever sees the decoder layer stack. Set to `False` if the caller
+                offloads them itself, e.g. once they are materialised.
 
-        Marked components are also routed through the active offloader (when
-        it supports tower offloading), since `make_layers` only ever sees the
-        decoder layer stack.
         """
         from vllm.distributed import get_pp_group
         from vllm.model_executor.offloader import get_offloader
@@ -429,13 +437,13 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
             ):
                 yield
 
-        self._tower_model_names = children_names
+        self._tower_model_names += tuple(children_names)
 
         # Towers are constructed directly, so `make_layers` never routes them
         # through the offloader. Do it here, at the same construction stage,
         # so offloaded tower weights are never allocated on the device.
         offloader = get_offloader()
-        if offloader.supports_tower_offload:
+        if auto_offload and offloader.supports_tower_offload:
             for name in children_names:
                 modules = (module for module in [attrgetter(name)(self)])
                 offloader.wrap_modules(modules, prefix=name)
@@ -975,7 +983,7 @@ class HasInnerState(Protocol):
     """
         A flag that indicates this model has inner state.
         Models that has inner state usually need access to the scheduler_config
-        for max_num_seqs, etc. True for e.g. both Mamba and Jamba.
+        for max_num_seqs, etc. True for e.g. both Mamba2 and Zamba2.
     """
 
 
@@ -1002,7 +1010,7 @@ class IsAttentionFree(Protocol):
     """
         A flag that indicates this model has no attention.
         Used for block manager and attention backend selection.
-        True for Mamba but not Jamba.
+        True for Mamba2 but not Zamba2.
     """
 
 
@@ -1022,7 +1030,7 @@ def is_attention_free(
 
 @runtime_checkable
 class IsHybrid(Protocol):
-    """The interface required for all models like Jamba that have both
+    """The interface required for all models like Zamba2 that have both
     attention and mamba blocks, indicates that
     hf_config has 'layers_block_type'"""
 
@@ -1057,7 +1065,7 @@ class IsHybrid(Protocol):
             to the Mamba states produced by the model. Each callable accepts
             (state, block_ids, cur_block_idx, num_accepted_tokens) and returns
             a MambaCopySpec describing the memory-copy parameters for prefix
-            caching in align mode.
+            caching.
 
         """
         ...
@@ -1349,7 +1357,15 @@ class SupportsRealtime(Protocol):
         audio_stream: AsyncGenerator[np.ndarray, None],
         input_stream: asyncio.Queue[list[int]],
         model_config: "ModelConfig",
-    ) -> AsyncGenerator["PromptType", None]: ...
+        language: str | None = None,
+        request_prompt: str = "",
+    ) -> AsyncGenerator["PromptType", None]:
+        """Turn the session's audio stream into prompts for the engine.
+
+        `language` and `request_prompt` are the `language` and `prompt` set in
+        the realtime `session.update`.
+        """
+        ...
 
 
 @overload
@@ -1398,6 +1414,13 @@ class SupportsTranscription(Protocol):
     `get_language_detection_prompt` and
     `parse_language_detection_output` and
     `get_language_token_ids`.
+    """
+
+    supports_temperature_fallback: ClassVar[bool] = False
+    """
+    Enables the HF/OpenAI Whisper temperature fallback for greedy transcription:
+    retry at increasing temperatures when the output looks degenerate (high
+    gzip compression ratio or low average logprob).
     """
 
     no_space_languages: ClassVar[set[str]] = {"ja", "zh"}
@@ -1456,6 +1479,23 @@ class SupportsTranscription(Protocol):
                 f"Unsupported language: {language!r}.  Must be one of "
                 f"{list(cls.supported_languages.keys())}."
             )
+
+    @classmethod
+    def validate_transcript_mode(
+        cls, transcript_mode: str | None, model_config: "ModelConfig"
+    ) -> str | None:
+        """Validate the transcript style of a transcription request (e.g.
+        `"verbatim"` keeps fillers and repetitions, `"clean"` removes them)
+        and return the mode to use, filling in the model's default when the
+        request leaves it out. Models that support modes override this; the
+        others reject an explicit mode.
+        """
+        if transcript_mode is not None:
+            raise ValueError(
+                f"{cls.__name__} does not support transcript_mode "
+                f"(got {transcript_mode!r})."
+            )
+        return None
 
     @classmethod
     def get_speech_to_text_config(
@@ -1589,7 +1629,7 @@ def supports_transcription(
 
 
 @runtime_checkable
-class SpeculativeDraftModel(Protocol):
+class SpeculativeDraftModel(Protocol):  # unref: ignore[unused-class]
     """The interface of a speculative decoding draft model which declares the
     speculator it's for. This is read through the model registry, so that it's
     available without importing the model.
@@ -1674,6 +1714,8 @@ class EagleModelMixin:
     start_layer: int
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()
+    # Dtype of the aux hidden-state taps; None means the model dtype.
+    aux_hidden_state_dtype: ClassVar[torch.dtype | None] = None
     supports_aux_hidden_states_over_pp: ClassVar[bool] = False
     AUX_HIDDEN_STATE_KEY: ClassVar[str] = "aux_hidden_states_"
     _aux_slot_base_cached: int = 0

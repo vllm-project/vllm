@@ -7,10 +7,13 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import mmap
 import threading
+import weakref
 from abc import ABC, abstractmethod
 from typing import ClassVar
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -22,6 +25,7 @@ from vllm.distributed import (
     get_etp_group,
     get_tp_group,
 )
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.forward_context import DPMetadata, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -53,8 +57,9 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -169,6 +174,17 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
         """Bind the checkpoint files of a disk-offloaded table after loading."""
         return None
 
+    def _reduce_etp_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """Combine host-table lookup results owned by different ETP ranks."""
+        if self.tp_size == 1:
+            return embeddings
+        assert self.parallel_group is not None
+        if embeddings.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            # Each vocabulary row has one owner, so reduce the raw FP8 bytes.
+            reduced = self.parallel_group.all_reduce(embeddings.view(torch.int8))
+            return reduced.view(embeddings.dtype)
+        return self.parallel_group.all_reduce(embeddings)
+
     @abstractmethod
     def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
         """Start an asynchronous lookup when supported."""
@@ -183,7 +199,9 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
 class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
     """Quantization interface shared by resident and pinned PLE tables."""
 
-    # PLE post-load processing only validates scales in their current storage.
+    supports_pre_processed_weights: bool = True
+
+    # Scale validation and UVA binding both operate on the final storage.
     requires_device_loading: bool = False
 
     @staticmethod
@@ -293,7 +311,16 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
         )
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
-        """Bind disk-offloaded tables once every checkpoint shard is loaded."""
+        """Bind embedding views to the final table storage."""
+        if (
+            isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding)
+            and is_weights_pre_processed()
+        ):
+            if layer.weight.numel() and not layer.weight.is_pinned():
+                raise ValueError(
+                    "A cached host PLE table must be pinned for UVA lookup."
+                )
+            layer._uva_weight = get_accelerator_view_from_cpu_tensor(layer.weight)
         if isinstance(layer, Qwen4ExpPLEEmbedding):
             layer.bind_file_shards()
 
@@ -322,17 +349,15 @@ class Qwen4ExpPLEUnquantizedEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         **extra_weight_attrs,
     ) -> None:
         del input_size, output_size
-        weight = nn.Parameter(
-            layer.allocate_embedding_weight(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                params_dtype,
-            ),
-            requires_grad=False,
+        data = layer.allocate_embedding_weight(
+            sum(output_partition_sizes),
+            input_size_per_partition,
+            params_dtype,
         )
+        weight = nn.Parameter(data, requires_grad=False)
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         set_weight_attrs(weight, extra_weight_attrs)
-        layer.register_parameter("weight", weight)
+        layer.register_embedding_weight("weight", weight, data)
 
     def dequantize(
         self,
@@ -359,17 +384,18 @@ class Qwen4ExpPLEFp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     ) -> None:
         del input_size, output_size, params_dtype
         weight_loader = extra_weight_attrs.get("weight_loader")
+        data = layer.allocate_embedding_weight(
+            sum(output_partition_sizes),
+            input_size_per_partition,
+            torch.float8_e4m3fn,
+        )
         weight = ModelWeightParameter(
-            data=layer.allocate_embedding_weight(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                torch.float8_e4m3fn,
-            ),
+            data=data,
             input_dim=1,
             output_dim=0,
             weight_loader=weight_loader,
         )
-        layer.register_parameter("weight", weight)
+        layer.register_embedding_weight("weight", weight, data)
 
         weight_scale = create_fp8_scale_parameter(
             PerTensorScaleParameter,
@@ -414,6 +440,8 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     the activation dtype, before the ETP reduction.
     """
 
+    _uva_weight_scale: torch.Tensor
+
     def create_weights(
         self,
         layer: Qwen4ExpPLEEmbedding,
@@ -444,13 +472,14 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
                 torch.float8_e4m3fn,
             ),
         ):
+            data = layer.allocate_embedding_weight(num_rows, width, dtype)
             parameter = ModelWeightParameter(
-                data=layer.allocate_embedding_weight(num_rows, width, dtype),
+                data=data,
                 input_dim=1,
                 output_dim=0,
                 weight_loader=weight_loader,
             )
-            layer.register_parameter(name, parameter)
+            layer.register_embedding_weight(name, parameter, data)
         weight_scale_2 = create_fp8_scale_parameter(
             PerTensorScaleParameter,
             output_partition_sizes,
@@ -470,6 +499,17 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         sentinel = torch.finfo(torch.float32).min
         if torch.any(layer.weight_scale_2 == sentinel):
             raise ValueError("NVFP4 PLE checkpoint is missing its global scale")
+        if (
+            isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding)
+            and is_weights_pre_processed()
+        ):
+            if layer.weight_scale.numel() and not layer.weight_scale.is_pinned():
+                raise ValueError(
+                    "A cached host PLE weight scale must be pinned for UVA lookup."
+                )
+            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(
+                layer.weight_scale
+            )
         super().process_weights_after_loading(layer)
 
     def lookup_dtype(self, layer: nn.Module) -> torch.dtype:
@@ -659,6 +699,57 @@ def _lookup_ple_embedding_from_pinned_kernel(
     )
 
 
+def _unregister_host_table(
+    cudart: CudaRTLibrary, mapping: mmap.mmap, pointer: int
+) -> None:
+    # Holds the mapping until CUDA has released the registration.
+    if cudart.cudaHostUnregister(pointer) != 0:
+        cudart.cudaGetLastError()
+        logger.warning("cudaHostUnregister of the PLE table failed")
+
+
+def _registered_host_table(
+    num_embeddings: int, embedding_dim: int, dtype: torch.dtype
+) -> torch.Tensor | None:
+    """Exact-size registered host table, or None to fall back to pin_memory=True.
+
+    The mapping is unregistered once the table and every view of it, including
+    the UVA view, are gone.
+    """
+    num_bytes = num_embeddings * embedding_dim * dtype.itemsize
+    if num_bytes == 0 or not current_platform.is_cuda():
+        return None
+    try:
+        cudart = CudaRTLibrary()
+        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        # A fork must not copy-on-write the pinned pages into the child.
+        mapping.madvise(mmap.MADV_DONTFORK)
+    except (AssertionError, AttributeError, OSError) as exc:
+        logger.warning_once("PLE table mapping failed (%s); using pin_memory.", exc)
+        return None
+    owner = np.frombuffer(mapping, dtype=np.uint8)
+    pointer = owner.ctypes.data
+    # Register, drain and unregister through one runtime handle.
+    if (result := cudart.cudaHostRegister(pointer, num_bytes)) != 0:
+        cudart.cudaGetLastError()
+        logger.warning_once(
+            "cudaHostRegister of the PLE table failed (error %d); using pin_memory.",
+            result,
+        )
+        return None
+    # Tensor views retain owner; its finalizer retains mapping until unregister.
+    finalizer = weakref.finalize(
+        owner, _unregister_host_table, cudart, mapping, pointer
+    )
+    finalizer.atexit = False  # type: ignore[misc]
+    table = torch.from_numpy(owner)
+    # The UVA view would otherwise silently use a private pinned copy.
+    if not table.is_pinned():
+        logger.warning_once("CUDA did not pin the PLE table; using pin_memory.")
+        return None
+    return table.view(dtype).view(num_embeddings, embedding_dim)
+
+
 class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
     """PLE table loaded into pinned CPU memory and looked up through UVA."""
 
@@ -692,7 +783,8 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=reduce_results,
         )
-        self._uva_weight = get_accelerator_view_from_cpu_tensor(self.weight)
+        if not self.weight.is_meta:
+            self._uva_weight = get_accelerator_view_from_cpu_tensor(self.weight)
         self._prefetch_stream: torch.cuda.Stream | None = None
         self._prefetch_buffer: torch.Tensor | None = None
         self._prefetch_alloc_lock = threading.Lock()
@@ -706,7 +798,14 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         embedding_dim: int,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Allocate the complete PLE weight directly in pinned CPU memory."""
+        """Allocate pinned host storage, or meta storage during IPC construction."""
+        if torch.get_default_device().type == "meta":
+            return torch.empty(
+                num_embeddings, embedding_dim, dtype=dtype, device="meta"
+            )
+        table = _registered_host_table(num_embeddings, embedding_dim, dtype)
+        if table is not None:
+            return table
         return torch.empty(
             num_embeddings,
             embedding_dim,
@@ -759,17 +858,6 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             ngram_ids.shape[0],
             slot_offset,
         )
-
-    def _reduce_etp_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Combine pinned lookup results owned by different ETP ranks."""
-        if self.tp_size == 1:
-            return embeddings
-        assert self.parallel_group is not None
-        if embeddings.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            # Each vocabulary row has one owner, so reduce the raw FP8 bytes.
-            reduced = self.parallel_group.all_reduce(embeddings.view(torch.int8))
-            return reduced.view(embeddings.dtype)
-        return self.parallel_group.all_reduce(embeddings)
 
     @eager_break_during_capture
     def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
@@ -871,7 +959,6 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         group = get_engram_dp_group()
         assert group is not None, "dp_shared_memory requires the Engram DP group"
         self._shared_group = group
-        self._shared_ptrs: set[int] = set()
         super().__init__(*args, **kwargs)
 
     def allocate_embedding_weight(
@@ -880,9 +967,13 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         embedding_dim: int,
         dtype: torch.dtype,
     ) -> torch.Tensor:
+        if torch.get_default_device().type == "meta":
+            return super().allocate_embedding_weight(
+                num_embeddings, embedding_dim, dtype
+            )
         num_bytes = num_embeddings * embedding_dim * dtype.itemsize
         try:
-            table, _ = DPSharedEngramStorage.share_shm_table(
+            table, _, backing = DPSharedEngramStorage.share_shm_file(
                 num_bytes, self._shared_group
             )
         except RuntimeError as exc:
@@ -892,7 +983,7 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 num_embeddings, embedding_dim, dtype
             )
         weight = table.view(dtype).view(num_embeddings, embedding_dim)
-        self._shared_ptrs.add(weight.data_ptr())
+        set_weight_attrs(weight, {"shared_host_file": backing})
         return weight
 
     def weight_loader(
@@ -901,7 +992,7 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         loaded_weight: torch.Tensor,
         checkpoint_start: int | None = None,
     ) -> None:
-        if param.data_ptr() not in self._shared_ptrs:
+        if not hasattr(param, "shared_host_file"):
             super().weight_loader(param, loaded_weight, checkpoint_start)
             return
         if self._shared_group.rank_in_group == 0:

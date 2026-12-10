@@ -107,6 +107,8 @@ class Request:
 
         # P/D: Connector-specific KV transfer parameters.
         self.kv_transfer_params: dict[str, Any] | None = None
+        # Aux outputs: the object listing the final output carries.
+        self.aux_objects: list[tuple[str, int, int]] | None = None
         # E/P/D: Connector-specific encoder-cache transfer parameters.
         self.ec_transfer_params: dict[str, Any] | None = None
         # P/D: M-RoPE position delta the KV producer's worker computed for the
@@ -308,7 +310,7 @@ class Request:
             self.block_hashes.extend(self._block_hasher(self))
 
     def truncate_block_hashes(
-        self, hash_block_size: int, num_hash_lookahead_tokens: int = 0
+        self, hash_block_size: int, num_hash_lookahead_tokens: int
     ) -> None:
         """Discard hashes invalidated by truncating the request's tokens."""
         num_valid_hashes = (
