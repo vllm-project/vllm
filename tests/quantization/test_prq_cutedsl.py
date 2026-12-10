@@ -582,20 +582,14 @@ def test_weight_scale_2_of_one_gemm_must_match():
         prq._store_prefill_global(param, torch.tensor(0.0), "w1", 1, name)
 
 
-def test_b12x_refuses_weight_scale_2_other_than_one(monkeypatch):
-    method = prq.ModelOptPrqMoEMethod.__new__(prq.ModelOptPrqMoEMethod)
-    method.cutedsl, method.prefix = False, EXPERTS
-    monkeypatch.setattr(method, "_check_coverage", lambda layer: None, raising=False)
-    monkeypatch.setattr(prq, "_check_scales", lambda *a: None)
-    monkeypatch.setattr(
-        method, "_weight_scales_2", lambda layer: (torch.ones(1), torch.ones(1))
-    )
-    with pytest.raises(ValueError, match="not supported on B12X"):
-        method.process_weights_after_loading(
-            SimpleNamespace(
-                w13_weight_scale=torch.ones(1), w2_weight_scale=torch.ones(1)
-            )
-        )
+def test_sm100_flashinfer_without_seed_bytes_is_named(monkeypatch):
+    """SM100 with a CuTe DSL MoE that predates the PRQ seed bytes names the
+    missing FlashInfer API instead of falling back to B12X."""
+    monkeypatch.setattr(cd, "cutedsl_moe_supported", lambda prq=False: not prq)
+    with pytest.raises(ValueError, match="prq_seed_words"):
+        prq.ModelOptPrqMoEMethod(_moe_config(), G128, EXPERTS)
+    with pytest.raises(ValueError, match="prq_seed_words"):
+        prq.prq_linear_method(G128, "model.layers.0.mixer.shared_experts.up_proj")
 
 
 def test_uniform_top_level_prq_config(monkeypatch):
@@ -612,10 +606,14 @@ def test_uniform_top_level_prq_config(monkeypatch):
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
     )
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
 
     monkeypatch.setattr(cd, "cutedsl_moe_supported", lambda prq=False: True)
     shared = "model.layers.0.mixer.shared_experts.up_proj"
-    for algo in ("PRQ2", "nrv2"):
+    for algo in ("PRQ2", "prq2"):
         cfg = {
             "quant_method": "modelopt",
             "quant_algo": algo,
@@ -635,11 +633,61 @@ def test_uniform_top_level_prq_config(monkeypatch):
         assert method.recipe == G128
         linear = config.get_quant_method(MagicMock(spec=LinearBase), shared)
         assert isinstance(linear, UnquantizedLinearMethod)
+        # The uniform recipe covers linear layers and routed experts only.
+        embed = MagicMock(spec=VocabParallelEmbedding)
+        assert config.get_quant_method(embed, "model.embed_tokens") is None
+        head = config.get_quant_method(MagicMock(spec=ParallelLMHead), "head")
+        assert isinstance(head, UnquantizedLinearMethod)
     legacy = {"quantization": {"quant_algo": "PRQ1", "group_size": 32}}
     config = ModelOptMixedPrecisionConfig.from_config(legacy)
     assert config.uniform_recipe == {"quant_algo": "PRQ1", "group_size": 32}
     with pytest.raises(ValueError, match="unsupported PRQ2 recipe"):
         ModelOptMixedPrecisionConfig.from_config({"quant_algo": "PRQ2"})
+
+
+@pytest.mark.parametrize("form", ["config.json", "config.json (nested)", "sidecar"])
+def test_uniform_prq_loads_without_a_sidecar(monkeypatch, tmp_path, form):
+    """A complete uniform PRQ recipe in config.json (flat or nested under
+    `quantization`) loads without hf_quant_config.json; without one in
+    config.json, the sidecar is read."""
+    import json
+
+    import vllm.model_executor.model_loader.weight_utils as weight_utils
+    from vllm.config import LoadConfig
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+    )
+
+    monkeypatch.setattr(
+        weight_utils,
+        "get_quantization_config",
+        lambda name: ModelOptMixedPrecisionConfig,
+    )
+    fields = {"quant_algo": "PRQ2", "group_size": 128, "exclude_modules": ["lm_head"]}
+    embedded = {
+        "config.json": {"quant_method": "modelopt", **fields},
+        "config.json (nested)": {
+            "quant_method": "modelopt",
+            "producer": {"name": "modelopt"},
+            "quantization": fields,
+        },
+        "sidecar": None,
+    }[form]
+    if embedded is None:
+        sidecar = {"producer": {"name": "modelopt"}, "quantization": fields}
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps(sidecar))
+    model_config = SimpleNamespace(
+        quantization="modelopt_mixed",
+        quantization_config=None,
+        hf_config=SimpleNamespace(quantization_config=embedded),
+        hf_overrides={},
+        model=str(tmp_path),
+        revision=None,
+        model_weights=None,
+    )
+    config = weight_utils.get_quant_config(model_config, LoadConfig())
+    assert isinstance(config, ModelOptMixedPrecisionConfig)
+    assert config.uniform_recipe == {"quant_algo": "PRQ2", "group_size": 128}
 
 
 def test_dp_ep_parallel_check_on_sm100(monkeypatch):

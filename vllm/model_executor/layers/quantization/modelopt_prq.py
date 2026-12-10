@@ -252,6 +252,17 @@ PRQ_REPACK_HINT = (
 )
 
 
+def _check_sm100_flashinfer(prefix: str) -> None:
+    """SM100 with a FlashInfer CuTe DSL MoE that predates the PRQ seed bytes:
+    name the missing API instead of falling back to B12X."""
+    if prq_cutedsl.cutedsl_moe_supported():
+        raise ValueError(
+            f"PRQ {prefix} on SM100 needs a FlashInfer CuTe DSL MoE with PRQ "
+            "uint8 seed bytes (flashinfer.fused_moe.cute_dsl.moe_utils."
+            "prq_seed_words); the installed FlashInfer does not have them"
+        )
+
+
 def prq_quant_algo(quant_algo: Any) -> Any:
     """The upper-case PRQ name of a PRQ or old NRV quant_algo (any case); other
     values as given."""
@@ -1548,6 +1559,8 @@ def prq_linear_method(recipe: PrqRecipe, prefix: str) -> ModelOptPrqLinearMethod
     shared-expert linears of a 1-expert CuTe DSL call."""
     api = get_b12x_blockscaled()
     sm100 = prq_cutedsl.cutedsl_moe_supported(prq=True)
+    if not sm100:
+        _check_sm100_flashinfer(prefix)
     if (api is None or not api.is_supported()) and sm100:
         return PrqCuteDslSharedMethod(recipe, prefix)
     return ModelOptPrqLinearMethod(recipe, prefix=prefix)
@@ -2162,7 +2175,11 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
                     "PRQ routed experts on SM100 do not support EPLB or "
                     "sequence-parallel MoE"
                 )
-        elif (moe := get_b12x_fused_moe()) is None or not moe.is_supported():
+        elif (
+            _check_sm100_flashinfer(prefix)
+            or (moe := get_b12x_fused_moe()) is None
+            or not moe.is_supported()
+        ):
             raise ValueError("PRQ routed experts require B12X on SM12x")
         elif moe_config.moe_backend not in ("auto", "b12x"):
             raise ValueError("PRQ routed experts require the b12x MoE backend")

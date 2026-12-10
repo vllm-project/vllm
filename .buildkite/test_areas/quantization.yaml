@@ -14,6 +14,7 @@ steps:
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/model_loader/reload/lifecycle.py
   - vllm/model_executor/model_loader/reload/inplace.py
+  - vllm/model_executor/model_loader/weight_utils.py
   - vllm/model_executor/layers/fused_moe/nvfp4_hybrid.py
   - vllm/model_executor/kernels/linear/nvfp4/hybrid.py
   - vllm/model_executor/layers/quantization/utils/phase_split.py

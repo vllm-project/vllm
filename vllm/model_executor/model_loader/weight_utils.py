@@ -79,6 +79,24 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _uniform_prq_recipe(config: dict[str, Any]) -> bool:
+    """Whether a ModelOpt config (flat, or nested under `quantization`) is a
+    complete uniform PRQ recipe: a PRQ quant_algo (or its old NRV name) and
+    its group_size."""
+    from vllm.model_executor.layers.quantization.modelopt_prq import (
+        PRQ_QUANT_ALGOS,
+        prq_quant_algo,
+    )
+
+    fields = config.get("quantization", config)
+    return (
+        isinstance(fields, dict)
+        and prq_quant_algo(str(fields.get("quant_algo", ""))) in PRQ_QUANT_ALGOS
+        and "group_size" in fields
+    )
+
+
 # use system-level temp directory for file locks, so that multiple users
 # can share the same lock without error.
 # lock files in the temp directory will be automatically deleted when the
@@ -250,6 +268,8 @@ def get_quant_config(
         if (
             model_config.quantization == "modelopt_mixed"
             and "quantized_layers" not in hf_quant_config
+            # A complete uniform PRQ recipe needs no per-layer map.
+            and not _uniform_prq_recipe(hf_quant_config)
         ) or (
             # Inkling2's per-tensor precisions are only in hf_quant_config.json.
             model_config.quantization == "inkling2" and "model" not in hf_quant_config
