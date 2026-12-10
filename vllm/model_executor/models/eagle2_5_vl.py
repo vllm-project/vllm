@@ -8,18 +8,20 @@ from typing import Annotated, Literal, TypeAlias
 
 import torch
 import torch.nn as nn
-from transformers import PretrainedConfig
+from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.internvl import (
-    InternVLImageProcessor,
-    InternVLProcessor,
+    InternVLChatImageProcessor,
+    InternVLChatProcessor,
 )
+from vllm.transformers_utils.processors.nemotron_vl import SIGLIP_MEAN, SIGLIP_STD
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -37,13 +39,12 @@ from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
 
 
 class Eagle2_5_VLImagePixelInputs(TensorSchema):
-    """
-    Dimensions:
-        - bn: Batch size * number of images
-        - bnp: Batch size * number of images * (1 + num_patches)
-        - c: Number of channels (3)
-        - h: Height of each image patch
-        - w: Width of each image patch
+    """Dimensions:
+    - bn: Batch size * number of images
+    - bnp: Batch size * number of images * (1 + num_patches)
+    - c: Number of channels (3)
+    - h: Height of each image patch
+    - w: Width of each image patch
     """
 
     type: Literal["pixel_values"]
@@ -52,11 +53,10 @@ class Eagle2_5_VLImagePixelInputs(TensorSchema):
 
 
 class Eagle2_5_VLImageEmbeddingInputs(TensorSchema):
-    """
-    Dimensions:
-        - n: Number of images
-        - f: Total image feature size
-        - h: Hidden size (must match the hidden size of language model backbone)
+    """Dimensions:
+    - n: Number of images
+    - f: Total image feature size
+    - h: Hidden size (must match the hidden size of language model backbone)
     """
 
     type: Literal["image_embeds"]
@@ -83,10 +83,12 @@ class Eagle2_5_VLProcessingInfo(BaseInternVLProcessingInfo):
         kwargs.setdefault("max_dynamic_patch", config.max_dynamic_patch)
         kwargs.setdefault("dynamic_image_size", config.dynamic_image_size)
         kwargs.setdefault("use_thumbnail", config.use_thumbnail)
+        kwargs.setdefault("image_mean", SIGLIP_MEAN)
+        kwargs.setdefault("image_std", SIGLIP_STD)
 
-        return InternVLImageProcessor(**kwargs)
+        return InternVLChatImageProcessor(**kwargs)
 
-    def get_hf_processor(self, **kwargs) -> InternVLProcessor:
+    def get_hf_processor(self, **kwargs) -> InternVLChatProcessor:
         config = self.get_hf_config()
         vision_config = config.vision_config
 
@@ -96,7 +98,7 @@ class Eagle2_5_VLProcessingInfo(BaseInternVLProcessingInfo):
         downsample_ratio = config.downsample_ratio
         image_seq_length = int((image_size // patch_size) ** 2 * (downsample_ratio**2))
 
-        return InternVLProcessor(
+        return InternVLChatProcessor(
             tokenizer=self.get_tokenizer(),
             image_processor=image_processor,
             image_seq_length=image_seq_length,
@@ -127,8 +129,7 @@ class Eagle2_5_VLMultiModalProcessor(
 class Eagle2_5_VLForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA
 ):
-    """
-    Eagle2.5-VL model for conditional generation.
+    """Eagle2.5-VL model for conditional generation.
 
     Architecture:
         - Vision Encoder: SigLIP
@@ -137,6 +138,7 @@ class Eagle2_5_VLForConditionalGeneration(
     """
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -196,7 +198,7 @@ class Eagle2_5_VLForConditionalGeneration(
 
     def _init_vision_model(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         quant_config: QuantizationConfig | None,
         prefix: str,
     ):
@@ -221,9 +223,19 @@ class Eagle2_5_VLForConditionalGeneration(
             quant_config=quant_config,
             num_hidden_layers_override=num_hidden_layers,
             prefix=prefix,
+            input_norm=(
+                FusedMMInputNorm(
+                    image_mean=list(SIGLIP_MEAN),
+                    image_std=list(SIGLIP_STD),
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if self.multimodal_config.mm_device_do_normalize
+                else None
+            ),
         )
 
-    def _init_mlp1(self, config: PretrainedConfig) -> nn.Module:
+    def _init_mlp1(self, config: PreTrainedConfig) -> nn.Module:
         """Initialize MLP projection layer."""
         vit_hidden_size = config.vision_config.hidden_size
         llm_hidden_size = config.text_config.hidden_size
@@ -238,8 +250,7 @@ class Eagle2_5_VLForConditionalGeneration(
         )
 
     def pixel_shuffle(self, x: torch.Tensor, scale_factor: float = 0.5) -> torch.Tensor:
-        """
-        Pixel shuffle operation for downsampling vision features.
+        """Pixel shuffle operation for downsampling vision features.
 
         Args:
             x: Input tensor of shape (n, w, h, c)
@@ -247,6 +258,7 @@ class Eagle2_5_VLForConditionalGeneration(
 
         Returns:
             Downsampled tensor
+
         """
         n, w, h, c = x.size()
         # N, W, H, C --> N, W, H * scale, C // scale
@@ -264,14 +276,14 @@ class Eagle2_5_VLForConditionalGeneration(
         return x
 
     def extract_feature(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """
-        Extract visual features from pixel values.
+        """Extract visual features from pixel values.
 
         Args:
             pixel_values: Input pixel values of shape (batch, channels, height, width)
 
         Returns:
             Visual embeddings
+
         """
         vit_embeds = self.vision_model(pixel_values=pixel_values)
 

@@ -56,6 +56,8 @@ vllm serve <model> \
   --kv-cache-dtype-skip-layers 0 1 23
 ```
 
+When skipped layers create a mixed-precision KV cache, vLLM automatically clears newly allocated attention blocks before use. With pipeline parallelism, this behavior is coordinated across all stages, including stages whose local KV cache uses only one precision.
+
 Programmatic usage:
 
 ```python
@@ -67,6 +69,21 @@ llm = LLM(
 ```
 
 ---
+
+## FP8 Keys and NVFP4 Values
+
+`--kv-cache-dtype fp8_k_nvfp4_v` stores each key in FP8 E4M3 and each
+value in NVFP4, including one FP8 scale per 16 value elements. This is a
+within-layer format, not a mapping of different formats to different layers.
+At the same head dimension it uses 21.875% fewer attention-cache bytes than
+FP8 K/V. The increase in usable token slots can be smaller, particularly
+when a hybrid model also allocates recurrent state.
+
+This format requires matching FlashInfer TRTLLM-Gen prefill **and** decode
+kernels on SM100 or SM103, BF16 model activations, FP8 queries, and 64-token
+kernel pages. Supported head dimensions are 128 and 256. The FlashInfer
+build must advertise both phases and size decode counters for its mixed
+kernels. A package containing only mixed prefill cubins is not sufficient.
 
 ## Examples
 

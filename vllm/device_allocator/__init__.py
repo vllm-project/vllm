@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import AbstractContextManager
-from typing import Protocol, TypeAlias
+from typing import Any, Protocol, TypeAlias
 
 import torch
 
@@ -13,8 +14,11 @@ from vllm.platforms import current_platform
 # py_handle has type list[int] on ROCm and int otherwise
 HandleType: TypeAlias = tuple[int, int, int, list[int] | int]
 
+# Selective wake may defer only these; any wake restores every other tag.
+DEFERRABLE_TAGS: tuple[str, ...] = ("weights", "kv_cache")
 
-@dataclasses.dataclass
+
+@dataclasses.dataclass(slots=True)
 class AllocationData:
     handle: HandleType
     tag: str
@@ -22,10 +26,36 @@ class AllocationData:
     is_asleep: bool = False
 
 
+def discardable_allocations(
+    allocator_and_pools: Mapping[str, Iterable[tuple[Any, Any]]],
+    tensors: Collection[int],
+) -> set[int]:
+    """Weights rewritten on wake, and graph pool allocations holding no live tensor."""
+
+    def discardable(tag: str, block: Mapping[str, Any]) -> bool:
+        if tag == "cudagraph":
+            return block["state"] == "inactive"
+        return bool(tensors) and (
+            block["state"] == "inactive" or block["address"] in tensors
+        )
+
+    return {
+        allocation["address"]
+        for tag in ("weights", "cudagraph")
+        for pool, _ in allocator_and_pools.get(tag, ())
+        for allocation in pool.snapshot()
+        if all(discardable(tag, block) for block in allocation["blocks"])
+    }
+
+
 class MemAllocator(Protocol):
     def use_memory_pool(self, tag: str | None = None) -> AbstractContextManager: ...
 
-    def sleep(self, offload_tags: tuple[str, ...] | str | None = None) -> None: ...
+    def sleep(
+        self,
+        offload_tags: tuple[str, ...] | str | None = None,
+        discardable: Collection[int] = (),
+    ) -> None: ...
 
     def discard(self, tags: tuple[str, ...] | str) -> None: ...
 

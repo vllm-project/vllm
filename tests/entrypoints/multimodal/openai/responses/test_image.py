@@ -6,9 +6,11 @@ import json
 import openai
 import pytest
 import pytest_asyncio
+from PIL import Image
 
 from tests.entrypoints.multimodal.conftest import TEST_IMAGE_ASSETS
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
 from vllm.multimodal.utils import encode_image_url
 
 # Use a small vision model for testing
@@ -34,7 +36,13 @@ def image_server(default_image_server_args):
     with RemoteOpenAIServer(
         MODEL_NAME,
         default_image_server_args,
-        env_dict={"VLLM_ENABLE_RESPONSES_API_STORE": "1"},
+        # The Rust frontend serves the stateless Responses API only and fails startup
+        # when the response store is enabled; these tests do not use the store.
+        env_dict=(
+            {}
+            if envs.VLLM_USE_RUST_FRONTEND
+            else {"VLLM_ENABLE_RESPONSES_API_STORE": "1"}
+        ),
     ) as remote_server:
         yield remote_server
 
@@ -163,3 +171,24 @@ async def test_multi_image_input(
             input=messages,
         )
         assert len(response.output_text) > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
+async def test_hf_processor_error_reason(client: openai.AsyncOpenAI, model_name: str):
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_image",
+                    "image_url": encode_image_url(Image.new("RGB", (3, 900))),
+                    "detail": "auto",
+                },
+                {"type": "input_text", "text": "What's in this image?"},
+            ],
+        }
+    ]
+
+    with pytest.raises(openai.BadRequestError, match="aspect ratio must be smaller"):
+        await client.responses.create(model=model_name, input=messages)
