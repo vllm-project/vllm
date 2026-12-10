@@ -594,7 +594,7 @@ def rank_cache_dir_name(vllm_config: VllmConfig) -> str:
     )
     if device_agnostic or not torch.accelerator.is_available():
         return name
-    return f"{name}_dev{torch.accelerator.current_device_index()}"
+    return f"{name}_device_{torch.accelerator.current_device_index()}"
 
 
 def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
