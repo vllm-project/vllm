@@ -273,6 +273,7 @@ if TYPE_CHECKING:
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
     MOONCAKE_REQUESTER_LOCAL_HOSTNAME: str | None = None
     VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE: int = 163840
+    VLLM_ERGO_SPARSE_DECODE_MAX_TOKENS: int = 0
     VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS: int = 1
     VLLM_ENFORCE_STRICT_TOOL_CALLING: bool = True
     VLLM_BEAM_ALWAYS_CONSTRAIN_OUTPUT: bool = True
@@ -2056,6 +2057,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # This is used to prevent the kernel from running out of memory.
     "VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE": lambda: int(
         os.getenv("VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE", "163840")
+    ),
+    # Ergo routes steps of at most this many tokens through the low-batch
+    # sparse W_down path instead of the TRT-LLM / MegaMoE expert kernels.
+    # 0 disables it.
+    "VLLM_ERGO_SPARSE_DECODE_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_ERGO_SPARSE_DECODE_MAX_TOKENS", "0")
     ),
     # MoE routing strategy selector.
     # See `RoutingSimulator.get_available_strategies()` # for available
