@@ -11,6 +11,7 @@ steps:
   source_file_dependencies:
     - vllm/ir
     - vllm/kernels
+    - vllm/logging_utils/torch_tensor.py
   commands:
     - pytest -v -s tests/ir
     - pytest -v -s tests/kernels/ir
@@ -29,6 +30,7 @@ steps:
       - tests/kernels/ir/
       - vllm/ir
       - vllm/kernels
+      - vllm/logging_utils/torch_tensor.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
@@ -272,7 +274,12 @@ steps:
       source_file_dependencies:
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - tests/models/deepseek_v41/amd/test_expert_placement.py
       - vllm/models/deepseek_v4/amd/
+      - vllm/models/deepseek_v41/amd/expert_counts.py
+      - vllm/models/deepseek_v41/amd/expert_placement_plan.py
+      - vllm/distributed/eplb/plans/
+      - vllm/distributed/eplb/initial_placement.py
       - vllm/models/deepseek_v4/common/
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/activation.py
@@ -288,6 +295,7 @@ steps:
       # Pin the tested BF16 Triton routing and shared-expert path before imports.
       - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
       - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
 # ptxas override.
@@ -719,10 +727,10 @@ steps:
     - pytest -v -s tests/kernels/moe --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
   mirror:
     amd:
-      label: ":amd: (MI300) MoE Kernels"
+      label: ":amd: (MI300 DPX) MoE Kernels"
       automatic_shard: true
       dind: false
-      device: mi300_1
+      device: mi300_dpx
       timeout_in_minutes: 55
       source_file_dependencies:
       - csrc/quantization/w8a8/cutlass/moe/
@@ -936,9 +944,13 @@ steps:
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
   - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_one_sided.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_two_sided.py
+  - vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/
+  - vllm/model_executor/layers/quantization/inc/schemes/inc_mxfp4_moe.py
+  - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/attention/backends/mla/cutlass_mla.py
@@ -972,6 +984,8 @@ steps:
   - tests/kernels/quantization/test_flashinfer_mxfp8_unaligned_n.py
   - tests/kernels/quantization/test_flashinfer_mxfp8_trtllm.py
   - tests/kernels/moe/test_cutedsl_moe.py
+  - tests/kernels/moe/test_deepgemm.py
+  - tests/kernels/moe/test_ocp_mx_moe.py
   - tests/models/quantization/test_nvfp4.py
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/layers/quantization/compressed_tensors/transform/
@@ -990,6 +1004,7 @@ steps:
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
+    - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
     - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py
     - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
     - pytest -v -s tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py
@@ -1045,6 +1060,46 @@ steps:
         tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_moe_correctness
         tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_per_token_quant_dequant
         tests/kernels/quantization/test_nvfp4_emulation.py::test_modelopt_per_token_nvfp4_backend
+
+- label: ":nvidia: (DGX Spark) [Nightly] Kernels (sm_12x subset)"
+  key: kernels-dgx-spark
+  automatic_shard: true
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - csrc/quantization/fp4/
+  - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
+  - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+  - vllm/model_executor/kernels/linear/
+  - vllm/utils/flashinfer.py
+  - vllm/platforms/cuda.py
+  - vllm/_custom_ops.py
+  - csrc/ops.h
+  - csrc/torch_bindings.cpp
+  - tests/kernels/utils.py
+  - tests/kernels/moe/utils.py
+  - tests/kernels/quantization/nvfp4_utils.py
+  - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+  - tests/kernels/quantization/test_nvfp4_scaled_mm.py
+  - tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
+  - tests/kernels/moe/test_nvfp4_moe.py
+  - tests/kernels/moe/test_flashinfer_moe.py
+  commands:
+    # Only cases that run sm_12x-specific FP4 kernels; B200 runs these files in full.
+    - nvidia-smi
+    - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py -k "shape8 or shape10"
+    - pytest -v -s tests/kernels/quantization/test_nvfp4_scaled_mm.py -k "(test_nvfp4_gemm and (shape4 or shape5 or shape6)) or FlashInferB12xNvFp4LinearKernel-144-150-token_shape2"
+    - pytest -v -s tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py -k "(cutlass or b12x or w4a16) and (shape4 or shape5 or shape6)"
+    - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py -k "dtype0-1-256-2-1024-1024 or dtype0-8-40-224-1024-1536 or dtype0-6-64-64-3072-1024 or dtype0-1-64-2-1280-4096 or dtype0-8-288-224-1280-4096"
+    - pytest -v -s tests/kernels/moe/test_flashinfer_moe.py -k "SILU and (dtype0-1-40-2-1024-1024 or dtype0-8-256-224-1024-1536)"
 
 - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
   key: kernels-gate-linear-cutedsl-b200
@@ -1277,6 +1332,7 @@ steps:
       commands:
       - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_rocm_mxfp4_moe_oracle -k AITER_MXFP4
       - pytest -v -s tests/kernels/moe/test_flydsl_moe.py
+      - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_ct_w4a8_mxfp4_emulation_falls_back_only_for_checkpoint_default
 
 # Single-GPU SM90 FusedMoE layer tests (<1 GiB VRAM, ~90% of test_moe_layer.py
 # runtime) run on 18GB H200 MIG instead of idling a second H100.
