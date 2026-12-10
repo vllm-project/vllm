@@ -27,6 +27,7 @@ use std::sync::Once;
 
 pub use arguments::JsonStyle;
 pub(crate) use arguments::OpenToolCall;
+use auto_impl::auto_impl;
 pub use deepseek_dsml::{DeepSeekV4ToolParser, DeepSeekV32ToolParser, DeepSeekV41ToolParser};
 pub use deepseek_json::{DeepSeekV3ToolParser, DeepSeekV31ToolParser};
 pub use error::{Result, ToolParserError};
@@ -192,16 +193,25 @@ impl ToolParserOutput {
     }
 }
 
-/// Incremental parser that extracts tool calls from assistant output.
-pub trait ToolParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    ///
-    /// `tokenizer` is the model's tokenizer, for parsers that resolve the IDs of
-    /// their marker tokens.
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static;
+/// Inputs for building one request's tool parser.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn ToolParser>>`.
+/// [`ToolParser`] has only the per-stream methods, so internal components
+/// need not be constructible from a context.
+pub struct ToolParserContext<'a> {
+    /// The request's tools.
+    pub tools: &'a [Tool],
+    /// The model's tokenizer, for parsers that resolve the IDs of their marker
+    /// tokens.
+    pub tokenizer: DynTokenizer,
+}
 
+/// Incremental parser that extracts tool calls from assistant output.
+#[auto_impl(Box)]
+pub trait ToolParser: Send {
     /// Return whether decoded output must preserve tokenizer special tokens.
     ///
     /// Some model families emit tool-call sentinels as special tokens. Those

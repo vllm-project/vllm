@@ -45,6 +45,7 @@ impl AnthropicError {
             | ApiError::InvalidQuery { .. }
             | ApiError::Conflict { .. }
             | ApiError::UnprocessableEntity { .. } => ErrorType::InvalidRequestError,
+            ApiError::PayloadTooLarge { .. } => ErrorType::RequestTooLarge,
             ApiError::ModelNotFound { .. } | ApiError::NotFound { .. } => ErrorType::NotFoundError,
             ApiError::ServiceUnavailable { .. } => ErrorType::OverloadedError,
             ApiError::ServerError { .. } => ErrorType::ApiError,

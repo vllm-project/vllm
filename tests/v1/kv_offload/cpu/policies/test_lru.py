@@ -11,7 +11,6 @@ without retention leases.
 import heapq
 import random
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 
 import pytest
 
@@ -30,13 +29,6 @@ from vllm.v1.kv_offload.cpu.policies.lru import (
 _HeapEntry = tuple[bool, tuple[int, int], OffloadKey]
 
 
-@dataclass(slots=True)
-class _ReferenceRequestRank:
-    owner: object
-    cache_generation: int
-    rank: int
-
-
 class _HeapLRUReference(CachePolicy):
     """The upstream lazy min-heap LRU policy, including retention ordering."""
 
@@ -47,19 +39,14 @@ class _HeapLRUReference(CachePolicy):
         self._evictable: set[OffloadKey] = set()
         self._heap: list[_HeapEntry] = []
         self._next_rank = 0
-        self._cache_generation = 0
+        self._request_ranks: dict[str, int] = {}
 
     def _get_request_rank(self, req_context: ReqContext) -> int:
-        state = req_context.get_state(_ReferenceRequestRank)
-        if (
-            state is None
-            or state.owner is not self
-            or state.cache_generation != self._cache_generation
-        ):
+        rank = self._request_ranks.get(req_context.req_id)
+        if rank is None:
             self._next_rank += 1
-            state = _ReferenceRequestRank(self, self._cache_generation, self._next_rank)
-            req_context.set_state(state)
-        return state.rank
+            rank = self._request_ranks[req_context.req_id] = self._next_rank
+        return rank
 
     def _assign_new_rank(self, key: OffloadKey) -> bool:
         if key not in self.chunks:
@@ -157,6 +144,7 @@ class _HeapLRUReference(CachePolicy):
         req_context: ReqContext,
     ) -> None:
         del insertion_only_keys, reused_keys
+        self._request_ranks.pop(req_context.req_id, None)
         self._update_recency(reversed(order_request_keys(key_groups, req_context)))
 
     def clear(self) -> None:
@@ -165,7 +153,7 @@ class _HeapLRUReference(CachePolicy):
         self._evictable.clear()
         self._heap.clear()
         self._next_rank = 0
-        self._cache_generation += 1
+        self._request_ranks.clear()
 
     def evict(
         self, n: int, protected: set[OffloadKey]

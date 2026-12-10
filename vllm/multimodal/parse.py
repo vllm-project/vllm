@@ -819,6 +819,8 @@ class MultiModalDataParser:
                 continue
 
             audio, orig_sr = self._get_audio_with_sr(data_item)
+            if isinstance(audio, np.ndarray) and any(s < 0 for s in audio.strides):
+                audio = np.ascontiguousarray(audio)
             if orig_sr is None:
                 new_audio = audio
             else:

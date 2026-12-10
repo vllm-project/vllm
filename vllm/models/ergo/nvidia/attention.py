@@ -7,8 +7,9 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -84,9 +85,32 @@ class ErgoAttention(nn.Module):
             else None,
             prefix=f"{prefix}.attn",
         )
+        # The QK-norm/RoPE kernel can also write K/V to the cache and, for an
+        # FP8 KV cache, emit the FP8 query the attention layer would otherwise
+        # quantize separately.
+        backend = self.attn.attn_backend
+        self.fuse_kv_insert = (
+            backend.supports_kv_cache_update_bypass
+            and not backend.forward_includes_kv_cache_update
+            and self.attn.kv_cache_dtype
+            in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2")
+            and get_current_vllm_config().parallel_config.decode_context_parallel_size
+            == 1
+        )
+        self.attn.kv_cache_update_bypass = self.fuse_kv_insert
+        query_quant = self.attn.query_quant
+        self.fp8_query = (
+            self.fuse_kv_insert
+            and query_quant is not None
+            and query_quant.group_shape.is_per_tensor()
+        )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
+        if self.fuse_kv_insert:
+            q = self._qk_norm_rope_kv_insert(qkv, positions)
+            output, _ = self.wo(self.attn(q, None, None, output_dtype=x.dtype))
+            return output
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
             qkv,
@@ -104,3 +128,39 @@ class ErgoAttention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         output, _ = self.wo(self.attn(q, k, v))
         return output
+
+    def _qk_norm_rope_kv_insert(
+        self, qkv: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Norm and rotate q/k in place, write k/v to the cache, and return the
+        query: FP8 when the attention backend takes one."""
+        attn, rope = self.attn, self.rotary_emb
+        _, _, kv_cache, slot_mapping = get_attention_context(attn.layer_name)
+        # No slots during profiling: norm and rotate only.
+        insert = slot_mapping is not None and kv_cache.numel() > 0
+        q_fp8 = (
+            qkv.new_empty((qkv.shape[0], self.q_size), dtype=torch.float8_e4m3fn)
+            if self.fp8_query
+            else None
+        )
+        ops.fused_muse_spark_qknorm_rope_kv_insert(
+            qkv,
+            positions,
+            self.wqkv.num_heads,
+            self.wqkv.num_kv_heads,
+            self.head_dim,
+            self.eps,
+            cos_sin_cache=None if rope is None else rope.cos_sin_cache,
+            rotary_dim=0 if rope is None else self.head_dim,
+            slot_mapping=slot_mapping if insert else None,
+            kv_cache=kv_cache if insert else None,
+            block_size=kv_cache.shape[2] if insert else 0,
+            kv_cache_dtype=attn.kv_cache_dtype,
+            k_scale=attn._k_scale,
+            v_scale=attn._v_scale,
+            q_fp8_out=q_fp8,
+            q_scale=None if q_fp8 is None else attn._q_scale,
+            q_weight=self.q_norm.weight,
+            k_weight=self.k_norm.weight,
+        )
+        return qkv[:, : self.q_size] if q_fp8 is None else q_fp8

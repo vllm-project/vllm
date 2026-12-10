@@ -4,6 +4,7 @@
 kernel that a split-key call of the layer then runs."""
 
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -51,7 +52,7 @@ def test_warmup_compiles_the_combine_of_split_calls(num_heads, num_kv_heads):
         head_size=head_size,
         dtype=torch.bfloat16,
     )
-    cache = _flash_attn_fwd_combine.compile_cache
+    cache = cast(Any, _flash_attn_fwd_combine).compile_cache
     saved = dict(cache.cache)
     try:
         cache.cache.clear()

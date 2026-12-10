@@ -361,6 +361,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             from vllm.models.muse_spark.amd import ulysses_sp
 
             ulysses_sp.warmup(worker)
+        if "vllm.models.deepseek_v41.amd.akr_hooks" in sys.modules:
+            from vllm.models.deepseek_v41.amd import akr_warmup
+
+            akr_warmup.prefill_warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)

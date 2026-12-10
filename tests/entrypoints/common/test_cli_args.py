@@ -209,6 +209,13 @@ def test_rust_grpc_port_accepts_frontend_launch(
     assert args.grpc_port == port
 
 
+def test_rust_grpc_port_accepts_auto(vllm_parser, monkeypatch):
+    """`auto` is resolved after these checks, to Rust for `--grpc-port`."""
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
+    args = vllm_parser.parse_args(["serve", "--grpc-port", "50051"])
+    validate_parsed_serve_args(args)
+
+
 @pytest.mark.parametrize(
     "rust_enabled, extra_args, port",
     [

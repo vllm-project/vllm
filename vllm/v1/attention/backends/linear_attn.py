@@ -144,7 +144,7 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.compilation_config: CompilationConfig = vllm_config.compilation_config
-        self.num_spec_tokens: int = vllm_config.num_speculative_tokens
+        self.num_spec_tokens: int = vllm_config.num_spec_tokens_for_verification
         self.use_spec_decode: bool = self.num_spec_tokens > 0
         self.decode_cudagraph_max_bs: int = vllm_config.scheduler_config.max_num_seqs
         if self.compilation_config.max_cudagraph_capture_size is not None:

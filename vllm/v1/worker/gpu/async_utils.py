@@ -23,6 +23,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.distributed.kv_transfer.kv_checksum.worker import PendingKVChecksums
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -309,6 +310,51 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
+
+
+class KVChecksumCopy:
+    """A step's KV checksums on their way to host memory."""
+
+    def __init__(
+        self,
+        pending: "PendingKVChecksums",
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
+    ):
+        # Holds the device values until the copy is done.
+        self.pending = pending
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        self.copy_event = torch.Event(blocking=True)
+        with stream(copy_stream, main_stream):
+            copy_stream.wait_stream(main_stream)
+            self.record = pending.enqueue_async_cpu_copy()
+            self.copy_event.record(copy_stream)
+
+
+class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
+    """An output carrying the record of `kv_checksums`, which are copied to host
+    memory on their own event so that the output's own copy need not wait for
+    them."""
+
+    def __init__(
+        self,
+        output: ModelRunnerOutput | AsyncModelRunnerOutput,
+        kv_checksums: KVChecksumCopy,
+    ):
+        self.output = output
+        self.kv_checksums = kv_checksums
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            if isinstance(self.output, AsyncModelRunnerOutput):
+                return self.output.get_output()
+            return self.output
+        finally:
+            # Also on failure, as the KV output is then salvaged.
+            self.kv_checksums.copy_event.synchronize()
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.output.get_kv_connector_output()
 
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:

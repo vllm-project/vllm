@@ -494,11 +494,14 @@ def test_fp32_cache_state(
             example_prompts, max_tokens, num_logprobs
         )
 
+    # Tolerate near-ties at the top-k boundary: HF runs with bf16 cache/lm_head
+    # while vLLM uses fp32 cache state, which can reorder tied bf16 candidates.
     check_logprobs_close(
         outputs_0_lst=hf_outputs,
         outputs_1_lst=vllm_outputs,
         name_0="hf",
         name_1="vllm",
+        near_tie_tol=0.1,
     )
 
 

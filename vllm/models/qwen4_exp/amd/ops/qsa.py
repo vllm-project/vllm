@@ -250,7 +250,16 @@ def _qsa_mqa_paged_rows_kernel(
     )
 
 
-@triton.jit
+# Counts and slice offsets follow the batch; one variant serves every shape.
+@triton.jit(
+    do_not_specialize=["rows", "num_requests"],
+    do_not_specialize_on_alignment=[
+        "block_indices_ptr",
+        "query_positions_ptr",
+        "token_to_req_ptr",
+        "output_ptr",
+    ],
+)
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -1107,7 +1116,7 @@ def qsa_select_paged_tokens(
             # Same scores and visible counts; MFMA kernels that read a request's
             # keys once per call (stacked heads for <= 256 rows). FP8 keys take
             # a unit scale plane and Q in bf16 (both exact).
-            fp8 = k_cache.dtype != torch.bfloat16
+            fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
             scored_cache, scored_table = k_cache, page_table
             flydsl = (
                 flydsl_layout is not None
@@ -1217,10 +1226,10 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     is_fp8 = k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-    assert q.dtype == torch.bfloat16
+    assert q.dtype in (torch.bfloat16, torch.float16)
     assert k_cache.dtype == v_cache.dtype
-    assert is_fp8 or k_cache.dtype == torch.bfloat16, (
-        "QSA sparse attention requires BF16 or FP8-e4m3 K/V"
+    assert is_fp8 or k_cache.dtype == q.dtype, (
+        "QSA sparse attention requires K/V in the query dtype or FP8-e4m3"
     )
     assert logical_indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32

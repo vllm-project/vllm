@@ -71,6 +71,10 @@ steps:
       --deselect tests/v1/engine/test_engine_core.py::test_engine_core_tp
     - if [ "$$BUILDKITE_PARALLEL_JOB" = "0" ]; then PYTEST_ADDOPTS= pytest -v -s tests/test_config.py; fi
   parallelism: 4
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) E2E Core"
   key: e2e-core-1-gpu

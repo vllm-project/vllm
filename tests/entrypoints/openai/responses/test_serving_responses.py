@@ -40,6 +40,7 @@ from starlette.requests import Request
 
 import vllm.envs as envs
 from tests.entrypoints.openai.chat_completion.test_serving_chat import MockModelConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -538,6 +539,9 @@ async def _render_responses_with_reuse(
         model_config=MockModelConfig(),
         renderer=MagicMock(chat_template_config=None, is_mistral_tokenizer=False),
         request_logger=None,
+    )
+    online_renderer.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
     monkeypatch.setattr(online_renderer.renderer, "render_chat_async", render_chat)
@@ -1992,7 +1996,7 @@ def _identity_increment(event):
     seq = getattr(_identity_increment, "_counter", 0)
     if hasattr(event, "sequence_number"):
         event.sequence_number = seq
-    _identity_increment._counter = seq + 1  # type: ignore
+    _identity_increment._counter = seq + 1
     return event
 
 
@@ -2060,7 +2064,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -2126,7 +2130,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -2187,7 +2191,7 @@ class TestStreamingReasoningToContentTransition:
         request = ResponsesRequest(input="hi", tools=[], stream=True)
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(
@@ -2265,7 +2269,7 @@ class TestAutoToolStreaming:
         )
         sampling_params = SamplingParams(max_tokens=64)
         metadata = RequestResponseMetadata(request_id="req")
-        _identity_increment._counter = 0  # type: ignore
+        _identity_increment._counter = 0
 
         events = []
         async for event in serving._process_simple_streaming_events(

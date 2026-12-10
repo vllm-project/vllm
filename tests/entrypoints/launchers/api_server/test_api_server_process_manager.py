@@ -749,8 +749,9 @@ def test_rust_frontend_receives_resolved_logging_config(
     monkeypatch, cli_args, level, formatter, warns
 ):
     """Logging arguments are not among the non-default args. The resolved
-    level and formatter reach --args-json as logging_config; the fields that
-    configure Python logging only are warned about."""
+    level and formatter reach the Rust frontend as `--logging-config`, outside
+    `--args-json`, since they are process-level; the fields that configure
+    Python logging only are warned about."""
     import subprocess as subprocess_mod
 
     from vllm.entrypoints.common.cli_args import make_arg_parser
@@ -801,8 +802,10 @@ def test_rust_frontend_receives_resolved_logging_config(
         sock.close()
 
     [(cmd, _)] = popen_calls
+    logging_config = json.loads(cmd[cmd.index("--logging-config") + 1])
+    assert logging_config == {"log_level": level, "formatter": formatter}
     args_json = json.loads(cmd[cmd.index("--args-json") + 1])
-    assert args_json["logging_config"] == {"log_level": level, "formatter": formatter}
+    assert "logging_config" not in args_json
     assert warning.called == warns
 
 

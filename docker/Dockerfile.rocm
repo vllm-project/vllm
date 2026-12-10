@@ -140,8 +140,8 @@ RUN cd /opt/nixl && \
 # Fetch and verify pinned LMCache source.
 FROM dev AS lmcache_source
 ARG LMCACHE_REPO="https://github.com/LMCache/LMCache.git"
-ARG LMCACHE_REF="1181bea5c65a6f477e3680acd14ffac988b13dc3"
-ARG LMCACHE_VERSION="0.5.7.post1"
+ARG LMCACHE_REF="651617efcd556edf27387b646997869a2805fad2"
+ARG LMCACHE_VERSION="0.5.8"
 
 # Remove NVIDIA-only dependencies and align NumPy and OpenTelemetry with the runtime.
 RUN printf '%s\n' "${LMCACHE_REF}" | grep -Eq '^[0-9a-f]{40}$' \
@@ -170,7 +170,7 @@ COPY --from=lmcache_source \
 RUN --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system -r /tmp/lmcache-build-requirements.txt
 
-ARG LMCACHE_VERSION="0.5.7.post1"
+ARG LMCACHE_VERSION="0.5.8"
 ARG LMCACHE_ROCM_ARCH="gfx942;gfx950"
 
 COPY --from=lmcache_source /app/lmcache /app/lmcache
@@ -354,9 +354,6 @@ ENV KINETO_CONFIG="/app/libkineto.conf"
 # See: https://github.com/pytorch/pytorch/issues/169857
 ENV MIOPEN_DEBUG_CONV_DIRECT=0
 ENV MIOPEN_DEBUG_CONV_GEMM=0
-# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
-# See: https://github.com/ROCm/rocm-libraries/issues/6266
-ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 ENV UCX_ROCM_COPY_SIGPOOL_MAX_ELEMS=inf
 ENV UCX_ROCM_IPC_SIGPOOL_MAX_ELEMS=inf
 ENV TOKENIZERS_PARALLELISM=false
@@ -401,6 +398,10 @@ RUN --mount=type=bind,from=build_mamba,src=/app/mamba_install,target=/mamba \
     --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system --no-deps /mamba/*.whl
 ENV HF_XET_HIGH_PERFORMANCE=1
+# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
+# Test images only: it needs the amdgpu-dkms driver (#61055).
+# See: https://github.com/ROCm/rocm-libraries/issues/6266
+ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 
 # ==== per-commit stages: nothing below is part of the runtime key ====
 
@@ -607,7 +608,7 @@ COPY --link --from=install /out /
 COPY --link benchmarks /app/vllm/benchmarks
 COPY --link examples /app/vllm/examples
 ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
-ARG AMD_KERNELS_TAG="v20261201.00+f59db57"
+ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
 RUN pip install --no-cache-dir --no-deps \
     "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
 ARG CI_ARCH

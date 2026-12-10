@@ -51,8 +51,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
+    HiSparseDeviceManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
     MambaManager,
     SlidingWindowManager,
     get_kv_cache_kind,
@@ -168,7 +168,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
     assert indexer_group.prefix_cacheable
     assert host_group.enable_kv_transfer
     auxiliary_managers = [group.manager_cls for group in auxiliary_groups]
-    assert HiSparseResidentManager in auxiliary_managers
+    assert HiSparseDeviceManager in auxiliary_managers
     assert HiSparseHotManager in auxiliary_managers
     assert all(
         isinstance(spec, HiSparsePageSpec) and spec.block_size == gpu_block_size
@@ -198,8 +198,8 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
-    source_names = {"model.layers.0.self_attn", "model.layers.1.self_attn"}
-    indexer_names = {f"{name}.indexer" for name in source_names}
+    host_names = {"model.layers.0.self_attn", "model.layers.1.self_attn"}
+    indexer_names = {f"{name}.indexer" for name in host_names}
     layer_configs: dict[str, KVCacheLayerConfig] = {
         # Dense attention has no sparse cache role, so it stays on the device.
         "dense": full_layer(
@@ -208,7 +208,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
             )
         )
     }
-    for name in sorted(source_names):
+    for name in sorted(host_names):
         layer_configs[name] = full_layer(
             AttentionSpec(
                 block_size=16,
@@ -264,7 +264,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda _: [16])
     layers = {
         name: SimpleNamespace(get_attn_backend=lambda: backend)
-        for name in source_names | indexer_names
+        for name in host_names | indexer_names
     }
     layer_configs = resolve_hisparse_specs(config, layer_configs, layers)
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
@@ -277,14 +277,14 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     assert cache_config.hisparse_host_num_blocks == 128
     assert cache_config.hisparse_host_block_stride == 4096
     (host_group,) = [g for g in cache_config.kv_cache_groups if g.host_resident]
-    assert set(host_group.layer_names) == source_names
+    assert set(host_group.layer_names) == host_names
     hot_groups = [
         group
         for group in cache_config.kv_cache_groups
         if group.manager_cls is HiSparseHotManager
     ]
     assert {tuple(group.layer_names) for group in hot_groups} == {
-        (f"{name}.hisparse_hot",) for name in source_names
+        (f"{name}.hisparse_hot",) for name in host_names
     }
     # One decode query plus one selection's LRU slack: 70 rows occupy five
     # 16-token blocks, without reducing the 35 selected token slots.
@@ -307,10 +307,10 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
 def test_hisparse_pool_must_fit_max_model_len(
     monkeypatch, max_model_len, num_gpu_blocks, ok
 ):
-    """Each resident group takes its own blocks from HiSparse's shared GPU pool,
+    """Each device group takes its own blocks from HiSparse's shared GPU pool,
     so a pool that fits only the indexer pages must be rejected at startup.
-    Resident pages are capped at the in-flight window: at 32768 tokens with 2048
-    in flight, one request needs 512 indexer + 4 x 32 resident + 16 hot blocks,
+    Device pages are capped at the in-flight window: at 32768 tokens with 2048
+    in flight, one request needs 512 indexer + 4 x 32 device + 16 hot blocks,
     plus the null block. Auto-fit (-1) must pick a length that passes the same
     check."""
     monkeypatch.setattr(
@@ -350,11 +350,11 @@ def test_hisparse_pool_must_fit_max_model_len(
     config.model_config.hf_config.index_topk = 128
     config.cache_config.num_gpu_blocks_override = num_gpu_blocks
     config.cache_config.kv_cache_layout = "BLHNC"
-    # Workers report the resident/hot caches HiSparse derives.
+    # Workers report the device/hot caches HiSparse derives.
     specs |= {
         name: KVCacheLayerConfig(group.manager_config, spec)
         for group in get_hisparse_kv_cache_groups(config, specs) or []
-        if issubclass(group.manager_cls, (HiSparseResidentManager, HiSparseHotManager))
+        if issubclass(group.manager_cls, (HiSparseDeviceManager, HiSparseHotManager))
         for name, spec in group.kv_cache_specs.items()
     }
 

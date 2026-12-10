@@ -151,7 +151,7 @@ class CPUWorker(Worker):
                 StandaloneCPUModelRunner,
             )
 
-            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(  # type: ignore
+            self.model_runner: CPUModelRunner = StandaloneCPUModelRunner(
                 self.vllm_config, self.device
             )
         else:

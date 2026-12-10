@@ -31,6 +31,7 @@ from transformers import (
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -288,6 +289,12 @@ class Idefics3MultiModalProcessor(BaseMultiModalProcessor[Idefics3ProcessingInfo
         processed_data["pixel_values"].squeeze_(0)
         processed_data["pixel_attention_mask"].squeeze_(0)
 
+        # The HF processor pads into a float32 buffer; restore raw uint8 pixels.
+        if self.info.ctx.get_mm_config().mm_device_do_normalize:
+            processed_data["pixel_values"] = processed_data["pixel_values"].to(
+                torch.uint8
+            )
+
         return processed_data
 
     def _get_mm_fields_config(
@@ -419,6 +426,7 @@ class Idefics3Model(nn.Module):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, "vision_model"),
         )
+        self.input_norm = build_mm_input_norm(vllm_config.model_config, layout="bchw")
         self.connector = Idefics3Connector(
             config,
             quant_config,
@@ -445,16 +453,9 @@ class Idefics3Model(nn.Module):
     ) -> torch.Tensor:
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
-        pixel_values = pixel_values.to(
-            dtype=self.vision_model.embeddings.patch_embedding.weight.dtype
-        )  # fp16 compatibility
-
         if remove_padding:
-            # Remove padding images - padding images are full 0.
-            nb_values_per_image = pixel_values.shape[1:].numel()
-            real_images_inds = (pixel_values == 0.0).sum(
-                dim=(-1, -2, -3)
-            ) != nb_values_per_image
+            # Remove padding images - padding images have no valid pixels.
+            real_images_inds = pixel_attention_mask.flatten(1).any(dim=1)
             with gpu_sync_allowed():
                 pixel_values = pixel_values[real_images_inds].contiguous()
 
@@ -464,6 +465,9 @@ class Idefics3Model(nn.Module):
                     real_images_inds
                 ].contiguous()
 
+        pixel_values = self.input_norm(
+            pixel_values, self.vision_model.embeddings.patch_embedding.weight.dtype
+        )
         patch_attention_mask = self.get_patch_attention_mask(pixel_attention_mask)
 
         # Get sequence from the vision encoder
@@ -522,7 +526,7 @@ class Idefics3Model(nn.Module):
 class Idefics3ForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsLoRA, SupportsEncoderCudaGraph
 ):
-    supports_encoder_cudagraph = True
+    supports_mm_device_do_normalize = True
 
     packed_modules_mapping = {
         "qkv_proj": [
@@ -729,8 +733,13 @@ class Idefics3ForConditionalGeneration(
             (token_budget + self.model.image_seq_len - 1) // self.model.image_seq_len,
             1,
         )
-        dummy_pixel_values = torch.randn(
-            num_tiles, 3, image_size, image_size, device=device, dtype=dtype
+        dummy_pixel_values = torch.zeros(
+            num_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=self.model.input_norm.input_dtype or dtype,
         )
         dummy_pixel_attention_mask = torch.ones(
             num_tiles, image_size, image_size, device=device, dtype=torch.bool

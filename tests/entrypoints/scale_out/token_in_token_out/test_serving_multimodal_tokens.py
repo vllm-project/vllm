@@ -24,6 +24,7 @@ import torch
 from PIL import Image
 from safetensors.torch import save as save_safetensors
 
+import vllm.envs as envs
 from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     decode_mm_kwargs_item,
@@ -91,17 +92,21 @@ def server(s3_store):
         "--enforce-eager",
         "--no-enable-prefix-caching",
         "--enable-scale-out",
-        "--mm-tensor-refs-config",
-        json.dumps(
-            {
-                "s3_allowed_uri_prefix": f"s3://{S3_BUCKET}/{S3_PREFIX}",
-                # Room for about three 224x224 items, so a leaked
-                # reservation blocks later requests.
-                "max_request_bytes": 1024**2,
-                "max_reserved_bytes": 2 * 1024**2,
-            }
-        ),
     ]
+    # The Rust frontend does not implement kwargs_refs and refuses the flag.
+    if not envs.VLLM_USE_RUST_FRONTEND:
+        args += [
+            "--mm-tensor-refs-config",
+            json.dumps(
+                {
+                    "s3_allowed_uri_prefix": f"s3://{S3_BUCKET}/{S3_PREFIX}",
+                    # Room for about three 224x224 items, so a leaked
+                    # reservation blocks later requests.
+                    "max_request_bytes": 1024**2,
+                    "max_reserved_bytes": 2 * 1024**2,
+                }
+            ),
+        ]
     env = {
         "S3_ENDPOINT_URL": s3_store[0],
         "AWS_ACCESS_KEY_ID": "test",
@@ -403,8 +408,18 @@ async def test_content_parts_before_features_is_rejected(client, test_image):
         },
     )
     assert gen_resp.status_code == 400
-    assert "Failed to apply prompt replacement" in gen_resp.text
-    assert "after the last features range" in gen_resp.text
+    # The frontends word the error differently; both say the placeholder
+    # could not be matched and name where the last features range ends.
+    assert (
+        "Failed to apply prompt replacement" in gen_resp.text
+        or "was not found in tokenized prompt" in gen_resp.text
+    )
+    end = max(
+        r["offset"] + r["length"]
+        for rs in features["mm_placeholders"].values()
+        for r in rs[1:]
+    )
+    assert f"offset {end}" in gen_resp.text
 
 
 @pytest.mark.asyncio

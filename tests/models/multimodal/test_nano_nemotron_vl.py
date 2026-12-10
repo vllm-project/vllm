@@ -14,7 +14,7 @@ import torch.nn as nn
 from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from transformers import BatchEncoding, LlavaConfig, TokenizersBackend
+from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
 from vllm import envs
@@ -28,6 +28,7 @@ from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLMultiModalProcessor,
     NanoNemotronVLVideoPixelInputs,
     NemotronH_Nano_VL_V2,
+    _has_vision_final_layernorm,
 )
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -655,8 +656,9 @@ def test_nemotron_dynamic_cpu_pixels_are_patch_flat(default_vllm_config):
 
 @pytest.mark.parametrize("modality", ["image", "video"])
 def test_nemotron_processor_device_resize_sends_source_pixels(
-    modality: str, default_vllm_config
+    modality: str, monkeypatch: pytest.MonkeyPatch, default_vllm_config
 ):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
@@ -697,7 +699,10 @@ def test_nemotron_processor_device_resize_sends_source_pixels(
         assert torch.equal(raw_pixels, torch.from_numpy(source))
 
 
-def test_nemotron_device_resize_profiles_a_real_video_resize(default_vllm_config):
+def test_nemotron_device_resize_profiles_a_real_video_resize(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
@@ -1087,6 +1092,23 @@ def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
             pixels, num_frames=2 if mode == "video" else None
         )
     torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.parametrize(
+    ("flag", "num_nextn_predict_layers", "expected"),
+    [
+        ({}, 0, False),
+        ({}, 1, True),  # MTP checkpoints (Nemotron Super) always have it
+        # The config flag alone, as in the HF model.
+        ({"vision_final_layernorm": True}, 0, True),
+    ],
+)
+def test_vision_final_layernorm_follows_config_flag_or_mtp(
+    flag, num_nextn_predict_layers, expected
+):
+    text_config = PreTrainedConfig(num_nextn_predict_layers=num_nextn_predict_layers)
+    config = PreTrainedConfig(text_config=text_config, **flag)
+    assert _has_vision_final_layernorm(config) is expected
 
 
 def _make_mm_items_with_video_bytes(

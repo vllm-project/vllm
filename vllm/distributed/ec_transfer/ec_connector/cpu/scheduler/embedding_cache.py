@@ -152,6 +152,34 @@ class EmbeddingCache:
             if self._enable_events:
                 self._events.append(ECStored([key], MEDIUM_CPU))
 
+    def pins_to_release_for_allocation(
+        self, n_blocks: int, releasable: dict[str, int]
+    ) -> set[str]:
+        """Find entries whose supplied pins can make a failed allocation fit."""
+        with self._lock:
+            needed = n_blocks - len(self._free_blocks) - self._evictable_block_count
+            eligible = [
+                (key, len(entry.block_ids))
+                for key, count in releasable.items()
+                if (entry := self._entries[key])._pin_count == count
+            ]
+            single = min(
+                ((key, size) for key, size in eligible if size >= needed),
+                key=lambda item: item[1],
+                default=None,
+            )
+            keys: set[str] = set()
+            reclaimed = 0
+            for key, size in eligible:
+                keys.add(key)
+                reclaimed += size
+                if reclaimed >= needed:
+                    # Prefer one victim when it also frees no more blocks.
+                    if single is not None and single[1] <= reclaimed:
+                        return {single[0]}
+                    return keys
+            return set()
+
     def take_events(self) -> list[ECCacheEvent]:
         """Take the cache events recorded since the last call."""
         with self._lock:
