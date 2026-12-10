@@ -112,6 +112,7 @@ from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
     sp_reduce_scatter,
+    sp_shard,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -138,8 +139,6 @@ def _residual_sp_enabled(vllm_config: VllmConfig) -> bool:
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.decode_context_parallel_size == 1
-        # DP+EP sequence-parallel MoE has its own all-gather / reduce-scatter.
-        and not parallel_config.use_sequence_parallel_moe
         # LoRA wrappers bypass the projections the SP flow calls directly.
         and vllm_config.lora_config is None
         and vllm_config.attention_config.hisparse_config is None
@@ -152,10 +151,6 @@ def _residual_sp_enabled(vllm_config: VllmConfig) -> bool:
 
 class Qwen3_5SparseMoeBlock(Qwen3NextSparseMoeBlock):
     _decode: "FusedMoeDecode | None" = None
-
-    def __init__(self, *args, residual_sp: bool = False, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.residual_sp = residual_sp
 
     @property
     def _xpu_moe_shared_fused_plan(self) -> "XpuFusedMoeWithSharedExpert | None":
@@ -172,13 +167,7 @@ class Qwen3_5SparseMoeBlock(Qwen3NextSparseMoeBlock):
     ) -> torch.Tensor:
         if already_sequence_parallel:
             return super().forward(hidden_states, True)
-        if not self.residual_sp:
-            return self._routed(hidden_states)
-        # `experts` leaves a TP partial (reduce_results=False); reduce it here.
-        if is_residual_sp_active():
-            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
-            return sp_reduce_scatter(self._routed(hidden_states))
-        return tensor_model_parallel_all_reduce(self._routed(hidden_states))
+        return self._routed(hidden_states)
 
 
 def get_full_num_tokens() -> int:
@@ -305,7 +294,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
                 reduce_results=not (self.use_fused_allreduce_norm or residual_sp),
-                residual_sp=residual_sp,
             )
         elif config.model_type == "qwen3_5_text":
             self.mlp = Qwen3_5NextMLP(
@@ -342,6 +330,58 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     config.hidden_size,
                 ),
             )
+
+    def _moe(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.use_attn_reduce_scatter_for_moe:
+            return self.mlp(hidden_states, already_sequence_parallel=True)
+        # Without a final all-reduce, `experts` leaves a TP partial.
+        partial = self.mlp.experts.moe_config.skip_final_all_reduce
+        if is_residual_sp_active():
+            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
+            output = self.mlp(hidden_states)
+            return sp_reduce_scatter(output) if partial else sp_shard(output)
+        output = self.mlp(hidden_states)
+        return tensor_model_parallel_all_reduce(output) if partial else output
+
+    def forward(  # type: ignore[override]
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        positions: torch.Tensor,
+        **kwargs: object,
+    ):
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
+        # The attention modules own the SP all-gather / reduce-scatter.
+        if self.layer_type == "linear_attention":
+            hidden_states = self.linear_attn(hidden_states=hidden_states)
+        else:
+            hidden_states = self.self_attn(
+                hidden_states=hidden_states, positions=positions
+            )
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.attn_layer_scale.to(hidden_states.dtype)[0] + 1
+                if hidden_states.ndim == 2
+                else self.attn_layer_scale.to(hidden_states.dtype) + 1
+            )
+
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        if isinstance(self.mlp, Qwen3_5SparseMoeBlock):
+            hidden_states = self._moe(hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
+        if self.layer_scale:
+            hidden_states = hidden_states * (
+                self.ffn_layer_scale.to(hidden_states.dtype)[0] + 1
+                if hidden_states.ndim == 2
+                else self.ffn_layer_scale.to(hidden_states.dtype) + 1
+            )
+        return hidden_states, residual
 
 
 class Qwen3_5Model(nn.Module, EagleModelMixin):
@@ -462,10 +502,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             full_num_tokens,
             self.residual_sp_min_tokens,
         )
-        get_forward_context().additional_kwargs.update(
-            residual_sp_active=residual_sp_active, full_num_tokens=full_num_tokens
-        )
         use_sequence_parallel = self.use_sequence_parallel_moe or residual_sp_active
+        get_forward_context().additional_kwargs.update(
+            residual_sp_active=use_sequence_parallel, full_num_tokens=full_num_tokens
+        )
 
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:

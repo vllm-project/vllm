@@ -11,6 +11,7 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -147,6 +148,9 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         if mtp_layer.use_attn_reduce_scatter_for_moe:
             assert hidden_states.shape[0] == positions.shape[-1]
             hidden_states = sequence_parallel_chunk(hidden_states)
+            get_forward_context().additional_kwargs.update(
+                residual_sp_active=True, full_num_tokens=positions.shape[-1]
+            )
             assert residual is None
         hidden_states, residual = mtp_layer(
             positions=positions,
