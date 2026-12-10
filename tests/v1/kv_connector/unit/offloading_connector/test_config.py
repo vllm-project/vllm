@@ -443,7 +443,7 @@ def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
     )
 
     largest = max(stage_layers) * spec.page_size_bytes
-    worker_configs = get_worker_kv_cache_configs(scheduler_config, layers, [[], []])
+    worker_configs = get_worker_kv_cache_configs(scheduler_config, [[], []], 2)
     for kv_cache_config in (scheduler_config, *worker_configs):
         offloading_config = build_offloading_config(config, kv_cache_config)
         assert offloading_config.worker_kv_bytes_per_block == largest

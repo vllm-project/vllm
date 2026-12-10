@@ -350,7 +350,7 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        scheduler_kv_cache_config, worker_kv_cache_tensors = (
+        scheduler_kv_cache_config, stage_kv_cache_tensors = (
             get_scheduler_kv_cache_config(
                 vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
             )
@@ -402,7 +402,7 @@ class EngineCore:
 
         self.model_executor.initialize_from_config(
             get_worker_kv_cache_configs(
-                scheduler_kv_cache_config, layer_configs, worker_kv_cache_tensors
+                scheduler_kv_cache_config, stage_kv_cache_tensors, len(layer_configs)
             )
         )
         compilation_times = []

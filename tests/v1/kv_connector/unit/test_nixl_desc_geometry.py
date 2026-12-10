@@ -2682,12 +2682,12 @@ def _real_model_side(model, layout, stage_starts=(0,)):
     vllm_config.cache_config.num_gpu_blocks_override = 2 + sum(
         _blocks_per_request(g) for g in groups
     )
-    scheduler_kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
+    scheduler_kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
         vllm_config, stages, [1 << 40] * pp_size, groups
     )
     sides = []
     for kv_cache_config in get_worker_kv_cache_configs(
-        scheduler_kv_cache_config, stages, worker_kv_cache_tensors
+        scheduler_kv_cache_config, stage_kv_cache_tensors, pp_size
     ):
         kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
         caches = allocate_kv_cache(

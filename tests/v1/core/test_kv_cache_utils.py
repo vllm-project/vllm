@@ -2043,6 +2043,7 @@ def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_z
     which one stage's mixed precision decides."""
     config = VllmConfig(model_config=ModelConfig(max_model_len=128))
     config.cache_config.kv_cache_layout = "LBNHC"
+    config.parallel_config.pipeline_parallel_size = 2
     layer_configs = [
         {
             "layer_0": full_layer(new_kv_cache_spec()),
@@ -2053,12 +2054,12 @@ def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_z
             "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
         },
     ]
-    kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
+    kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
         config, layer_configs, [2**20, 2**20]
     )
     assert kv_cache_config.needs_kv_cache_zeroing is needs_zeroing
     for worker_config in get_worker_kv_cache_configs(
-        kv_cache_config, layer_configs, worker_kv_cache_tensors
+        kv_cache_config, stage_kv_cache_tensors, len(layer_configs)
     ):
         assert worker_config.needs_kv_cache_zeroing is needs_zeroing
 

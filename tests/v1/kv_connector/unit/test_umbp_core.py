@@ -788,9 +788,7 @@ def test_pp_handshake_uses_global_cacheable_group_specs(
         global_groups,
         stage_layers,
     )
-    stage_configs = get_worker_kv_cache_configs(
-        scheduler_config, stage_layers, [[], []]
-    )
+    stage_configs = get_worker_kv_cache_configs(scheduler_config, [[], []], 2)
     workers = []
     scheduler = UMBPStoreConnector(
         _pp_connector_config(0), KVConnectorRole.SCHEDULER, scheduler_config

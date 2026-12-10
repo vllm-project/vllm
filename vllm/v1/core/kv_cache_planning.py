@@ -4,7 +4,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Container, Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -1300,62 +1300,6 @@ def _auto_fit_max_model_len(
     )
 
 
-def _combine_kv_cache_configs(
-    builder: KVCacheConfigBuilder,
-    vllm_config: VllmConfig,
-    global_kv_cache_groups: list[KVCacheGroup],
-    layer_configs: list[dict[str, KVCacheLayerConfig]],
-    kv_cache_configs: list[KVCacheConfig],
-) -> KVCacheConfig:
-    """The scheduler's configuration of the whole model: its groups, and each
-    pipeline stage from the workers' configurations. The workers of a stage
-    hold the same layers, and the stages come in PP rank order, as the workers
-    do."""
-    counts = {(c.num_blocks, c.hisparse_host_num_blocks) for c in kv_cache_configs}
-    assert len(counts) == 1, counts
-    stages: dict[frozenset[str], KVCacheConfig] = {}
-    for worker_layers, config in zip(layer_configs, kv_cache_configs, strict=True):
-        layers = frozenset(worker_layers)
-        # Workers receive these groups (`get_worker_kv_cache_configs`).
-        assert config.kv_cache_groups == [
-            group.for_layers(layers) for group in global_kv_cache_groups
-        ]
-        stages.setdefault(layers, config)
-    parallel_config = vllm_config.parallel_config
-    return replace(
-        kv_cache_configs[0],
-        kv_cache_tensors=[],
-        kv_cache_groups=list(global_kv_cache_groups),
-        kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
-        kv_tp_replicas=kv_cache_groups_tp_replicas(
-            global_kv_cache_groups,
-            parallel_config.tensor_parallel_size,
-            parallel_config.decode_context_parallel_size,
-        ),
-        global_kv_cache_groups=tuple(global_kv_cache_groups),
-        pipeline_stages=tuple(
-            KVCacheStage(
-                bytes_per_block=_pool_bytes_per_block_from_builder(
-                    builder, vllm_config, config.kv_cache_groups
-                ),
-                layers=layers,
-            )
-            for layers, config in stages.items()
-        ),
-        draft_layers=frozenset(
-            name
-            for worker_layers in layer_configs
-            for name, layer_config in worker_layers.items()
-            if layer_config.is_draft
-        ),
-        # Every worker receives the scheduler's new_block_ids_to_zero.
-        needs_kv_cache_zeroing=any(
-            config.has_mamba_layers or config.has_mixed_precision_kv_cache
-            for config in stages.values()
-        ),
-    )
-
-
 def get_scheduler_kv_cache_config(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
@@ -1374,143 +1318,159 @@ def get_scheduler_kv_cache_config(
     2. Generate the KV cache groups based on the layer ratio of the whole model.
        This also handles spec unification for hybrid models.
        (Steps 1-2 are done by `get_global_kv_cache_groups`.)
-    3. Handle auto-fit max_model_len and memory checks using per-worker
-       projected groups to account for PP sharding.
-    4. Generate the KV cache configs for each worker based on the KV cache
+    3. Project the groups onto each pipeline stage. The workers of a stage
+       hold the same layers, so a stage plans with the least memory any of its
+       workers has.
+    4. Handle auto-fit max_model_len and memory checks for each stage.
+    5. Use the smallest num_blocks among the stages for every worker.
+    6. Describe the whole model in the scheduler's configuration, and generate
+       each stage's KV cache tensors for that num_blocks based on the KV cache
        grouping strategy. (This is reasonable because the layer ratio of
-       different PP stages are similar.)
-    5. Change the num_blocks of each worker to the smallest among all workers
-       and shrink tensor sizes proportionally to avoid allocating unused memory.
-    6. Combine them into the scheduler's configuration of the whole model,
-       from which each worker's is made with the worker's own tensors
-       (`get_worker_kv_cache_configs`).
+       different PP stages are similar.) `get_worker_kv_cache_configs` makes
+       each worker's configuration from the two.
 
     Args:
         vllm_config: The global VllmConfig
         layer_configs: List of dict[layer_name, KVCacheLayerConfig] for each
-            worker.
+            worker, ordered by PP rank, then by PCP and TP rank.
         available_memory: Memory available for KV cache in bytes for each
             worker.
         global_kv_cache_groups: From `get_global_kv_cache_groups`.
 
     Returns:
-        The scheduler's KVCacheConfig, and the KV cache tensors of each worker.
+        The scheduler's KVCacheConfig, and the KV cache tensors of each
+        pipeline stage, by PP rank.
 
     """
     builder = get_kv_cache_config_builder(vllm_config)
-
-    # If original_max_model_len was -1, automatically
-    # determine the maximum model length that fits in available GPU memory.
-    # We use per-worker projected groups to account for PP sharding.
-    projected_groups_per_worker = [
-        [group.for_layers(worker_spec) for group in global_kv_cache_groups]
-        for worker_spec in layer_configs
+    parallel_config = vllm_config.parallel_config
+    workers_per_stage = len(layer_configs) // parallel_config.pipeline_parallel_size
+    stage_layers = [frozenset(layers) for layers in layer_configs[::workers_per_stage]]
+    groups_per_stage = [
+        [group.for_layers(layers) for group in global_kv_cache_groups]
+        for layers in stage_layers
+    ]
+    bytes_per_block = [
+        _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+        for groups in groups_per_stage
+    ]
+    stage_memory = [
+        min(available_memory[i : i + workers_per_stage])
+        for i in range(0, len(available_memory), workers_per_stage)
     ]
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
-    # that in `available_memory` here so auto-fit, the admission check, and
-    # the per-worker config builder all plan against the same effective
-    # capacity.
+    # that in `stage_memory` here so auto-fit, the admission check, and the
+    # block count all plan against the same effective capacity.
     override = vllm_config.cache_config.num_gpu_blocks_override
     if override is not None:
         adjusted_memory: list[int] = []
-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+        for groups, block_bytes, memory in zip(
+            groups_per_stage, bytes_per_block, stage_memory
+        ):
             if not groups:
-                adjusted_memory.append(avail_mem)
+                adjusted_memory.append(memory)
                 continue
-            bytes_per_block = _pool_bytes_per_block_from_builder(
-                builder, vllm_config, groups
-            )
             logger.info(
                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
-                avail_mem // bytes_per_block,
+                memory // block_bytes,
                 override,
             )
-            adjusted_memory.append(override * bytes_per_block)
-        available_memory = adjusted_memory
+            adjusted_memory.append(override * block_bytes)
+        stage_memory = adjusted_memory
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below
     # still uses the full memory.
     check_memory = [
-        (
-            avail_mem - _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
-            if groups
-            else avail_mem
-        )
-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+        memory - block_bytes
+        for block_bytes, memory in zip(bytes_per_block, stage_memory)
     ]
 
+    # If original_max_model_len was -1, automatically
+    # determine the maximum model length that fits in available GPU memory.
     if vllm_config.model_config.original_max_model_len == -1:
-        _auto_fit_max_model_len(
-            builder, vllm_config, projected_groups_per_worker, check_memory
-        )
+        _auto_fit_max_model_len(builder, vllm_config, groups_per_stage, check_memory)
 
-    # Check if the available memory is enough per worker.
-    for groups, avail_mem in zip(projected_groups_per_worker, check_memory):
-        if not groups:
-            continue
-        _check_enough_kv_cache_memory(builder, vllm_config, groups, avail_mem)
+    # Check if the available memory is enough per stage.
+    for groups, memory in zip(groups_per_stage, check_memory):
+        if groups:
+            _check_enough_kv_cache_memory(builder, vllm_config, groups, memory)
 
-    kv_cache_configs: list[KVCacheConfig] = []
-    for projected_groups, layer_configs_one_worker, available_memory_one_worker in zip(
-        projected_groups_per_worker, layer_configs, available_memory
-    ):
-        assert sum(len(group.layer_names) for group in projected_groups) == len(
-            layer_configs_one_worker
-        ), "Some layers are not assigned to any group."
-        bytes_per_block = _pool_bytes_per_block_from_builder(
-            builder, vllm_config, projected_groups
-        )
-        num_blocks = (
-            available_memory_one_worker // bytes_per_block if projected_groups else 1
-        )
-        kv_cache_configs.append(
-            builder.get_kv_cache_config_from_groups(
-                vllm_config, projected_groups, num_blocks
+    num_blocks = min(
+        (
+            memory // block_bytes
+            for groups, block_bytes, memory in zip(
+                groups_per_stage, bytes_per_block, stage_memory
             )
+            if groups
+        ),
+        default=1,
+    )
+    stage_configs: list[KVCacheConfig] = []
+    for layers, groups in zip(stage_layers, groups_per_stage):
+        assert sum(len(group.layer_names) for group in groups) == len(layers), (
+            "Some layers are not assigned to any group."
+        )
+        stage_configs.append(
+            builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks)
         )
 
-    # Change the num_blocks of each rank to the smallest among all ranks.
-    # We also need to shrink the tensor size proportionally to avoid
-    # allocating unused memory.
-    min_num_blocks = min(
-        kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+    cache_config = vllm_config.cache_config
+    # HiSparse sizes its host pool when it places it, and rejects PP.
+    host_pool = stage_configs[0]
+    scheduler_kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=list(global_kv_cache_groups),
+        prefix_cache_retention_interval=cache_config.prefix_cache_retention_interval,
+        kv_cache_layout=cache_config.kv_cache_layout,
+        hisparse_host_num_blocks=host_pool.hisparse_host_num_blocks,
+        hisparse_host_block_stride=host_pool.hisparse_host_block_stride,
+        hisparse_shared_host_pool=host_pool.hisparse_shared_host_pool,
+        kv_tp_replicas=kv_cache_groups_tp_replicas(
+            global_kv_cache_groups,
+            parallel_config.tensor_parallel_size,
+            parallel_config.decode_context_parallel_size,
+        ),
+        global_kv_cache_groups=tuple(global_kv_cache_groups),
+        pipeline_stages=tuple(
+            KVCacheStage(bytes_per_block=block_bytes, layers=layers)
+            for block_bytes, layers in zip(bytes_per_block, stage_layers)
+        ),
+        draft_layers=frozenset(
+            name
+            for worker_layers in layer_configs
+            for name, layer_config in worker_layers.items()
+            if layer_config.is_draft
+        ),
+        # Every worker receives the scheduler's new_block_ids_to_zero.
+        needs_kv_cache_zeroing=any(
+            config.has_mamba_layers or config.has_mixed_precision_kv_cache
+            for config in stage_configs
+        ),
     )
-    for i, kv_cache_config in enumerate(kv_cache_configs):
-        if kv_cache_config.num_blocks == min_num_blocks:
-            continue
-        # Re-plan with exactly the smallest rank's block count, so strides and
-        # offsets stay consistent with the shrunken allocation.
-        kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            min_num_blocks,
-        )
-
-    scheduler_kv_cache_config = _combine_kv_cache_configs(
-        builder, vllm_config, global_kv_cache_groups, layer_configs, kv_cache_configs
-    )
-    return scheduler_kv_cache_config, [c.kv_cache_tensors for c in kv_cache_configs]
+    return scheduler_kv_cache_config, [c.kv_cache_tensors for c in stage_configs]
 
 
 def get_worker_kv_cache_configs(
     scheduler_kv_cache_config: KVCacheConfig,
-    worker_layers: Iterable[Container[str]],
-    worker_kv_cache_tensors: Iterable[list[KVCacheTensor]],
+    stage_kv_cache_tensors: list[list[KVCacheTensor]],
+    num_workers: int,
 ) -> list[KVCacheConfig]:
-    """The configuration of each worker, given the layers it holds and its
-    KV cache tensors."""
+    """The configuration of each worker, ordered by PP rank, then by PCP and
+    TP rank, with the KV cache tensors of its pipeline stage."""
+    stages = scheduler_kv_cache_config.pipeline_stages
+    workers_per_stage = num_workers // len(stages)
     return [
         replace(
             scheduler_kv_cache_config,
             kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=scheduler_kv_cache_config.stage_groups(layers),
+            kv_cache_groups=scheduler_kv_cache_config.stage_groups(stage.layers),
         )
-        for layers, kv_cache_tensors in zip(
-            worker_layers, worker_kv_cache_tensors, strict=True
-        )
+        for stage, kv_cache_tensors in zip(stages, stage_kv_cache_tensors, strict=True)
+        for _ in range(workers_per_stage)
     ]
 
 

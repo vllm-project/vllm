@@ -421,6 +421,7 @@ def test_get_kv_cache_configs_multiple_workers():
     assert kv_cache_configs == [expected, expected]
 
     # Different KV cache specs. This is the case for PP.
+    vllm_config.parallel_config.pipeline_parallel_size = 2
     different_layer_specs = [
         {
             "layer1": new_kv_cache_layer(),
@@ -698,6 +699,7 @@ def test_get_kv_cache_configs_pp_sharding(asymmetric_memory):
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.cache_config.prefix_cache_retention_interval = None
+    vllm_config.parallel_config.pipeline_parallel_size = 2
 
     ref_kv_cache_spec = new_kv_cache_spec()
     pp_kv_cache_specs = [
@@ -802,9 +804,9 @@ def test_pipeline_stages_describe_every_stage():
 
 def test_workers_share_the_whole_model_stages():
     """The scheduler's config holds every layer and no tensors, each worker's
-    its PP stage's layers and its own tensors, and all share the whole model's
-    groups and stages, so whole-model facts read the same on every stage, even
-    one holding no layer of some kind."""
+    its PP stage's layers and tensors, and all share the whole model's groups
+    and stages, so whole-model facts read the same on every stage, even one
+    holding no layer of some kind."""
     attn = new_kv_cache_spec()
     mamba = MambaSpec(
         block_size=attn.block_size,
@@ -816,8 +818,9 @@ def test_workers_share_the_whole_model_stages():
     layer_configs = [stage0, stage0, stage1, stage1]
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
+    kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
         vllm_config, layer_configs, [2**30] * 4
     )
 
@@ -826,10 +829,14 @@ def test_workers_share_the_whole_model_stages():
     ) == ["attn0", "attn1", "attn2", "mamba"]
     assert kv_cache_config.kv_cache_tensors == []
     worker_configs = get_worker_kv_cache_configs(
-        kv_cache_config, layer_configs, worker_kv_cache_tensors
+        kv_cache_config, stage_kv_cache_tensors, len(layer_configs)
     )
+    stage0_tensors, stage1_tensors = stage_kv_cache_tensors
     for config, layers, tensors in zip(
-        worker_configs, layer_configs, worker_kv_cache_tensors, strict=True
+        worker_configs,
+        layer_configs,
+        [stage0_tensors, stage0_tensors, stage1_tensors, stage1_tensors],
+        strict=True,
     ):
         assert config.pipeline_stages is kv_cache_config.pipeline_stages
         assert config.kv_cache_layout == "LBNHC"
@@ -2495,12 +2502,12 @@ def test_kv_tp_replicas(monkeypatch, specs, expected):
     )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     mem = sum(lc.spec.page_size_bytes for lc in specs.values()) * 10
-    kv_cache_config, worker_kv_cache_tensors = get_scheduler_kv_cache_config(
+    kv_cache_config, stage_kv_cache_tensors = get_scheduler_kv_cache_config(
         vllm_config, [specs], [mem]
     )
     assert kv_cache_config.kv_tp_replicas == expected
     [worker_config] = get_worker_kv_cache_configs(
-        kv_cache_config, [specs], worker_kv_cache_tensors
+        kv_cache_config, stage_kv_cache_tensors, 1
     )
     assert worker_config.kv_tp_replicas == expected
 
