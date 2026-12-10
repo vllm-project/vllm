@@ -229,13 +229,14 @@ def _probe_max_pixels(
         limit_mm_per_prompt={"image": 1, "video": 1},
     )
     info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+    assert isinstance(info, Glm4vProcessingInfo)
     return info._get_video_max_pixels(), info._get_image_max_pixels()
 
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("model_id", ["zai-org/GLM-4.1V-9B-Thinking"])
 def test_videos_kwargs_max_pixels_does_not_leak_into_image_budget(model_id: str):
-    """A scoped ``videos_kwargs`` override must reach only the video budget.
+    """A scoped `videos_kwargs` override must reach only the video budget.
 
     The HF processor already honors the nested dict, so when vLLM's own
     budget reads ignore it the two disagree about how many tokens a video
@@ -275,9 +276,9 @@ def _get_info(model_id: str, mm_processor_kwargs: dict | None):
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("model_id", ["zai-org/GLM-4.1V-9B-Thinking"])
 def test_size_bound_follows_the_modality_being_sized(model_id: str):
-    """``get_image_size_with_most_features`` reads the scope it is sized for.
+    """`get_image_size_with_most_features` reads the scope it is sized for.
 
-    An ``images_kwargs`` override must move the image bound, and must not
+    An `images_kwargs` override must move the image bound, and must not
     move the bound used for video tokens and the dummy video.
     """
     stock = _get_info(model_id, None)

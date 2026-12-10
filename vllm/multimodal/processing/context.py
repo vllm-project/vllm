@@ -495,13 +495,13 @@ class InputProcessingContext:
         kwargs: Mapping[str, object],
         modality: str | None,
     ) -> dict[str, Any]:
-        """Merge ``mm_processor_kwargs`` as one modality's HF processor sees them.
+        """Merge `mm_processor_kwargs` as one modality's HF processor sees them.
 
         The flat kwargs are overlaid with the modality's scope (e.g.
-        ``images_kwargs``), which is how the HF processor resolves them. This is
+        `images_kwargs`), which is how the HF processor resolves them. This is
         for vLLM-side reads such as token counts; the HF processor itself takes
         the output of `get_merged_mm_kwargs`, which this equals when
-        ``modality`` is ``None``.
+        `modality` is `None`.
         """
         merged = self.get_merged_mm_kwargs(kwargs)
         scope = _HF_MODALITY_PROCESSOR_KWARG_SCOPES.get(modality or "")

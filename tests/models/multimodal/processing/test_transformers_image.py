@@ -11,6 +11,7 @@ from transformers.models.idefics3.processing_idefics3 import Idefics3ProcessorKw
 
 from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
+from vllm.model_executor.models.transformers.multimodal import MultiModalProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 
@@ -357,15 +358,17 @@ def _num_image_patches(mm_processor_kwargs) -> list[int]:
             mm_items=mm_processor.info.parse_mm_data({"image": [image, image]}),
             hf_processor_mm_kwargs={},
         )
-    return [
-        int(item["num_image_patches"].data) for item in result["mm_kwargs"]["image"]
-    ]
+    counts = []
+    for item in result["mm_kwargs"]["image"]:
+        assert item is not None
+        counts.append(int(item["num_image_patches"].data))
+    return counts
 
 
 def test_scoped_images_kwargs_reach_the_patch_count():
-    """A nested ``images_kwargs`` override must reach vLLM's per-image patch count.
+    """A nested `images_kwargs` override must reach vLLM's per-image patch count.
 
-    The HF processor honors a nested ``images_kwargs`` in its ``__call__``, so a
+    The HF processor honors a nested `images_kwargs` in its `__call__`, so a
     count read from the flat kwargs alone expects the stock number of crops and
     cannot attribute the processor's rows to the images.
     """
@@ -390,13 +393,14 @@ def _max_image_tokens(mm_processor_kwargs) -> int:
                 mm_processor_kwargs=mm_processor_kwargs,
             )
         )
+        assert isinstance(mm_processor.info, MultiModalProcessingInfo)
         return mm_processor.info.get_max_image_tokens()
 
 
 def test_scoped_images_kwargs_reach_the_profiled_token_budget():
-    """A nested ``images_kwargs`` override must also reach the profiling budget.
+    """A nested `images_kwargs` override must also reach the profiling budget.
 
-    ``get_max_image_tokens`` sizes the memory profile from the same HF token
+    `get_max_image_tokens` sizes the memory profile from the same HF token
     count as the patch count above, so reading the flat kwargs alone profiles
     the stock number of crops while requests are served with the override.
     """
