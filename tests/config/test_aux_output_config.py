@@ -144,3 +144,26 @@ def test_aux_output_guards_are_inactive_when_capture_is_disabled():
 def test_object_key_prefix_config_is_validated(kwargs, error):
     with pytest.raises(ValueError, match=error):
         AuxOutputConfig(**{"enable_return_routed_experts": True, **kwargs})
+
+
+def test_hidden_states_config_validation_and_dense_pp_compatibility():
+    with pytest.raises(ValueError, match="requires object_key_prefix"):
+        AuxOutputConfig(enable_return_hidden_states=True)
+
+    cfg = AuxOutputConfig(
+        enable_return_hidden_states=True, object_key_prefix="opd-run-1"
+    )
+    assert cfg.enabled
+    assert cfg.aux_fields == frozenset({"hidden_states"})
+    assert hash_config(AuxOutputConfig()) == hash_config(cfg)
+
+    # Dense models and PP > 1 are supported for hidden_states without routed_experts.
+    dense_pp_cfg = _config(is_moe=False, pp=4)
+    dense_pp_cfg.aux_output_config = cfg
+    VllmConfig._verify_aux_output_compatibility(dense_pp_cfg)
+
+    # PCP > 1 remains rejected because token rows are sharded across PCP ranks.
+    pcp_cfg = _config(is_moe=False, pcp=2)
+    pcp_cfg.aux_output_config = cfg
+    with pytest.raises(ValueError, match="prefill context parallelism"):
+        VllmConfig._verify_aux_output_compatibility(pcp_cfg)

@@ -491,6 +491,65 @@ def read_aux_spans(
     return rows, token_ids, positions
 
 
+def _hidden_out_to_numpy(buf: torch.Tensor | np.ndarray) -> np.ndarray:
+    """View a caller-provided CPU `torch.Tensor` (including `bfloat16`) or
+    NumPy array as the contiguous NumPy destination buffer expected by
+    `read_aux_spans_batch`."""
+    if isinstance(buf, np.ndarray):
+        return buf
+    import torch
+
+    if buf.device.type != "cpu":
+        raise ValueError("Pre-allocated `out` tensor must reside on CPU.")
+    if not buf.is_contiguous():
+        raise ValueError("Pre-allocated `out` tensor must be contiguous.")
+    if buf.dtype == torch.bfloat16:
+        return buf.view(torch.int16).numpy()
+    return buf.numpy()
+
+
+def _rows_to_hidden_tensor(rows: np.ndarray, metadata: dict[str, str]) -> torch.Tensor:
+    import torch
+
+    if rows.size == 0:
+        return torch.empty(0)
+    tensor = torch.from_numpy(np.ascontiguousarray(rows))
+    dtype_name = metadata.get("hidden_states_dtype")
+    if dtype_name == "bfloat16" or (dtype_name is None and rows.dtype == np.int16):
+        return tensor.view(torch.bfloat16)
+    if dtype_name is not None:
+        target = getattr(torch, dtype_name, None)
+        if isinstance(target, torch.dtype) and tensor.dtype != target:
+            return tensor.view(target)
+    return tensor
+
+
+def read_aux_hidden_states(
+    store: AuxObjectStore,
+    spans: Sequence[tuple[str, int, int]],
+    timeout_s: float = 600.0,
+    *,
+    out: torch.Tensor | np.ndarray | None = None,
+    token_ranges: Sequence[tuple[int, int]] | None = None,
+) -> tuple[torch.Tensor, np.ndarray, np.ndarray]:
+    """Read `"hidden_states"` spans as a CPU `torch.Tensor` with its original
+    dtype restored (`bfloat16` rows travel as `int16` bit patterns), plus the
+    bound `token_ids` and `positions` for `verify_aux_rows`. Passing a
+    pre-allocated CPU `torch.Tensor` (including `torch.bfloat16`) or NumPy
+    `out` buffer avoids per-call mmap page faults. Passing `token_ranges`
+    (e.g., from `cp_token_ranges`) fetches only the objects overlapping those
+    ranges."""
+    rows, token_ids, positions, metadata = read_aux_spans_batch(
+        store,
+        [spans],
+        field="hidden_states",
+        timeout_s=timeout_s,
+        out=[_hidden_out_to_numpy(out)] if out is not None else None,
+        token_ranges_list=[token_ranges] if token_ranges is not None else None,
+    )[0]
+    return _rows_to_hidden_tensor(rows, metadata), token_ids, positions
+
+
 def _validate_abutting_spans(spans: Sequence[tuple[str, int, int]]) -> None:
     for index, (key, start, _end) in enumerate(spans):
         if index and start != spans[index - 1][2]:
@@ -770,6 +829,40 @@ def read_aux_spans_batch(
         else:
             results.append((r_buf[:n_rows], t_buf, p_buf, meta))
     return results
+
+
+def read_aux_hidden_states_batch(
+    store: AuxObjectStore,
+    spans_list: Sequence[Sequence[tuple[str, int, int]]],
+    timeout_s: float = 600.0,
+    *,
+    out: Sequence[torch.Tensor | np.ndarray] | torch.Tensor | np.ndarray | None = None,
+    token_ranges_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+) -> list[tuple[torch.Tensor, np.ndarray, np.ndarray]]:
+    """Batch-read `"hidden_states"` for multiple sequences using double-buffered
+    RDMA `batch_get_into`, optional CP `token_ranges_list`, and pre-allocated
+    CPU `torch.Tensor` or NumPy `out` buffers."""
+    import torch
+
+    np_out = (
+        [_hidden_out_to_numpy(out[i]) for i in range(len(out))]
+        if out is not None
+        else None
+    )
+    raw = read_aux_spans_batch(
+        store,
+        spans_list,
+        field="hidden_states",
+        timeout_s=timeout_s,
+        out=np_out,
+        token_ranges_list=token_ranges_list,
+    )
+    return [
+        (torch.empty(0), tids, pos)
+        if rows.size == 0
+        else (_rows_to_hidden_tensor(rows, meta), tids, pos)
+        for rows, tids, pos, meta in raw
+    ]
 
 
 _PARALLEL_OBJECT_MIN_COUNT = 4

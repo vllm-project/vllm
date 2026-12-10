@@ -24,6 +24,10 @@ from vllm.distributed.aux_output_connector.connector import (
     object_put_timeout_s,
     retained_objects,
 )
+from vllm.distributed.aux_output_connector.fields import (
+    AuxFieldCapturer,
+    FieldCaptureContext,
+)
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjects,
     AuxObjectWriter,
@@ -39,7 +43,7 @@ from vllm.distributed.aux_output_connector.store import (
     BackgroundBlockObjectStore,
     BlockObjectStore,
 )
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsCapturer,
     bind_routed_experts_capturer,
@@ -235,11 +239,14 @@ class PendingAuxOutput:
     request_ids: list[str]
     token_starts: np.ndarray
     query_start_loc: np.ndarray
-    # GPU snapshot taken on the main stream.
+    # GPU snapshots taken on the main stream.
     routed_experts_gpu: torch.Tensor | None = None
+    field_tensors_gpu: dict[str, torch.Tensor] = field(default_factory=dict)
+    extra_metadata: dict[str, str] = field(default_factory=dict)
     input_ids_gpu: torch.Tensor | None = None
     # Filled by enqueue_cpu_copy on the output copy stream.
     routed_experts: np.ndarray | None = None
+    field_arrays: dict[str, np.ndarray] = field(default_factory=dict)
     input_ids: np.ndarray | None = None
     num_sampled: np.ndarray | None = None
     num_rejected: np.ndarray | None = None
@@ -256,6 +263,10 @@ class PendingAuxOutput:
         if self.routed_experts_gpu is not None:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
                 self.routed_experts_gpu, "routed_experts", slot
+            )
+        for name, tensor in self.field_tensors_gpu.items():
+            self.field_arrays[name] = self.connector._copy_to_pinned_cpu(
+                tensor, name, slot
             )
         if self.input_ids_gpu is not None:
             self.input_ids = self.connector._copy_to_pinned_cpu(
@@ -323,6 +334,7 @@ class AuxOutputWorkerConnector(ABC):
     _d2h_slot_cursor: int = 0
     _pinned_slabs: dict[tuple[str, int], torch.Tensor] | None = None
     _max_num_batched_tokens: int = 0
+    _field_capturer: AuxFieldCapturer | None = None
 
     def __init__(
         self,
@@ -331,11 +343,19 @@ class AuxOutputWorkerConnector(ABC):
         model: torch.nn.Module,
     ) -> None:
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        capturer = RoutedExpertsCapturer(
-            max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
-        )
-        bind_routed_experts_capturer(model, capturer)
-        self._capturer = capturer
+        aux_cfg = getattr(vllm_config, "aux_output_config", None)
+        self._model = model
+        self._capturer: RoutedExpertsCapturer | None = None
+        if aux_cfg is None or getattr(aux_cfg, "enable_return_routed_experts", True):
+            capturer = RoutedExpertsCapturer(
+                max_num_batched_tokens=max_num_batched_tokens, vllm_config=vllm_config
+            )
+            bind_routed_experts_capturer(model, capturer)
+            self._capturer = capturer
+        # Field binders are bound on the owning output rank in
+        # `initialize_output_storage` so non-last PP / non-zero TP ranks stay
+        # free of capture hooks.
+        self._field_capturer = None
         self._vllm_config = vllm_config
         self._generation = 0
         self._step_metadata: AuxOutputConnectorMetadata | None = None
@@ -412,20 +432,35 @@ class AuxOutputWorkerConnector(ABC):
     @abstractmethod
     def _close_output_storage(self) -> Any: ...
 
-    def prepare_output(self, input_batch: InputBatch) -> PendingAuxOutput | None:
-        """Snapshot one step's R3 tensor for asynchronous CPU transfer."""
+    def prepare_output(
+        self, input_batch: InputBatch, *, hidden_states: torch.Tensor | None = None
+    ) -> PendingAuxOutput | None:
+        """Snapshot one step's auxiliary tensors for asynchronous CPU transfer."""
         if not self._owns_output() or self._step_metadata is None:
             return None
 
         request_ids = list(input_batch.req_ids)
         query_start_loc = input_batch.query_start_loc_np[: len(request_ids) + 1]
         num_rows = int(query_start_loc[-1])
+        routed_experts_gpu = (
+            self._capturer.snapshot_routing_data(num_rows)
+            if self._capturer is not None
+            else None
+        )
+        field_tensors_gpu: dict[str, torch.Tensor] = {}
+        extra_metadata: dict[str, str] = {}
+        if self._field_capturer is not None:
+            field_tensors_gpu, extra_metadata = self._field_capturer.snapshot(
+                FieldCaptureContext(num_rows=num_rows, hidden_states=hidden_states)
+            )
         pending_output = PendingAuxOutput(
             connector=self,
             request_ids=request_ids,
             token_starts=input_batch.num_computed_tokens_np,
             query_start_loc=query_start_loc,
-            routed_experts_gpu=self._capturer.snapshot_routing_data(num_rows),
+            routed_experts_gpu=routed_experts_gpu,
+            field_tensors_gpu=field_tensors_gpu,
+            extra_metadata=extra_metadata,
         )
         with self._lock:
             assert len(self._pending_outputs) < self._max_concurrent_batches, (
@@ -499,6 +534,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             return
 
         vllm_config = self._vllm_config
+        assert self._capturer is not None
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
         num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
@@ -811,10 +847,12 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
     def initialize_output_storage(self, kv_cache_config: KVCacheConfig) -> None:
         """Connect the object store once the KV cache layout is resolved."""
         # Every TP rank participates in capture collectives, but only the
-        # executor output rank writes objects.
-        if not get_tp_group().is_first_rank:
+        # executor output rank (TP0 on last PP stage) writes objects.
+        if not get_tp_group().is_first_rank or not get_pp_group().is_last_rank:
             return
         config = self._vllm_config.aux_output_config
+        if getattr(config, "aux_fields", frozenset()):
+            self._field_capturer = AuxFieldCapturer(self._model, self._vllm_config)
         self._writer = AuxObjectWriter(
             create_aux_object_store(
                 config.object_store, config.object_store_extra_config
@@ -839,10 +877,13 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         with self._lock:
             if self._writer is None or pending not in self._pending_outputs:
                 pending.routed_experts_gpu = None
+                pending.field_tensors_gpu.clear()
                 pending.input_ids_gpu = None
                 return {}
             try:
                 routed_experts = pending.routed_experts
+                field_arrays = pending.field_arrays
+                extra_meta = pending.extra_metadata or None
                 input_ids = pending.input_ids
                 pending_copies: list[tuple[np.ndarray, np.ndarray]] = []
                 touched_runs: list[_ObjectRun] = []
@@ -851,10 +892,13 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                     fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
                     if routed_experts is not None:
                         fields["routed_experts"] = routed_experts[kept]
+                    for name, array in field_arrays.items():
+                        fields[name] = array[kept]
                     run = pending.runs[request_id]
                     run.add(
                         token_start,
                         fields,
+                        extra_metadata=extra_meta,
                         pending_copies=pending_copies,
                     )
                     touched_runs.append(run)
@@ -865,6 +909,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             finally:
                 self._pending_outputs.remove(pending)
                 pending.routed_experts_gpu = None
+                pending.field_tensors_gpu.clear()
                 pending.input_ids_gpu = None
         self._submit_to_writer(writer, objects, recyclable)
         return {}
