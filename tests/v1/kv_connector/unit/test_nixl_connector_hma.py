@@ -74,6 +74,8 @@ def _whole_block_descs(worker, ranks=(0,)) -> None:
                     [100 * remote for remote, _, g in pairs if g == group],
                     dtype=np.int32,
                 ),
+                100,
+                100,
             )
             for group in dict.fromkeys(pair_groups(pairs))
         }

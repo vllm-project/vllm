@@ -708,14 +708,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 f"{len(remote_block_ids[i])} remote blocks"
             )
 
-        local_block_descs_ids, remote_block_descs_ids = self._compute_desc_ids(
-            stage, remote_rank, local_block_ids, remote_block_ids
-        )
-        assert len(local_block_descs_ids) == len(remote_block_descs_ids)
-        assert stage.local_descs is not None
-
         handle = None
         try:
+            local_block_descs_ids, remote_block_descs_ids = self._compute_desc_ids(
+                stage, remote_rank, local_block_ids, remote_block_ids
+            )
+            assert stage.local_descs is not None
             handle = self.nixl_wrapper.make_prepped_xfer(
                 "WRITE",
                 stage.local_descs.handle,
