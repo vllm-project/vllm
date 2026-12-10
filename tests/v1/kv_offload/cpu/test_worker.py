@@ -380,6 +380,17 @@ def test_fatal_wait_error_disables_the_direction() -> None:
     assert handler.cpu_tensors
 
 
+def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
+    """The worker broadcasts wait() ids to every handler; only the one that
+    owns a matching job may raise its fatal."""
+    handler = _bare_handler()
+    handler._fatal = TimeoutError("peer stalled")
+
+    handler.wait({99})
+
+    assert handler._job_transfers == {}
+
+
 def test_submit_failure_is_not_reported_until_stream_drains() -> None:
     """A submit fault leaves copies in flight, so the job completes only later.
 

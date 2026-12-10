@@ -720,10 +720,12 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         return results
 
     def wait(self, job_ids: set[int]):
+        matched = False
         for job_id in job_ids:
             transfer = self._job_transfers.get(job_id)
             if transfer is None:
                 continue
+            matched = True
             if self._fatal is not None:
                 transfer.failed = True
                 transfer.num_bytes = 0
@@ -751,7 +753,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                 self._fatal = self._fatal or e
                 transfer.failed = True
                 transfer.num_bytes = 0
-        if self._fatal is not None:
+        if matched and self._fatal is not None:
             raise self._fatal
 
     def shutdown(self) -> None:
