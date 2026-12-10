@@ -54,7 +54,7 @@ void launch_cooperative_cluster(ct::CooperativeTopKParams<TopK, InT>& params,
 
 namespace {
 // Co-resident 8-CTA clusters per (device, TopK, dtype), cached as count + 1
-// (0 = not queried). Internal linkage keeps the cache private to this .so.
+// (0 = not queried).
 constexpr int kMaxCs8Devices = 64;
 std::atomic<int> cs8_max_clusters_cache[kMaxCs8Devices][3][2];
 
@@ -69,8 +69,9 @@ constexpr int topk_slot() {
 template <uint32_t TopK, typename InT>
 bool cs8_clusters_fit(int64_t num_rows) {
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 ||
-      device >= kMaxCs8Devices) {
+  // get_device_prop() has already validated the device; the bound is this
+  // cache's.
+  if (cudaGetDevice(&device) != cudaSuccess || device >= kMaxCs8Devices) {
     return false;
   }
   std::atomic<int>& slot =
@@ -95,8 +96,10 @@ bool cs8_clusters_fit(int64_t num_rows) {
                              smem) != cudaSuccess ||
         cudaOccupancyMaxActiveClusters(&max_clusters, kernel, &cfg) !=
             cudaSuccess) {
-      (void)cudaGetLastError();  // Clear the error; fall back to CS4.
-      max_clusters = 0;
+      // Clear the error and fall back to CS4 without caching, so a later
+      // call queries again.
+      (void)cudaGetLastError();
+      return false;
     }
     cached = max_clusters + 1;
     slot.store(cached, std::memory_order_relaxed);
@@ -150,8 +153,7 @@ void launch_cooperative_topk_impl(const torch::stable::Tensor& logits,
     launch_cooperative_cluster<TopK, 16>(params, ct::kSmemSize8<InT>, stream);
   } else if (num_rows <= 8 ||
              (num_rows <= 33 && cs8_clusters_fit<TopK, InT>(num_rows))) {
-    // Above 8 rows, CS8 still beats CS4 while every cluster is resident at
-    // once (up to 15 rows on a 148-SM B300).
+    // Use CS8 when all row clusters can reside on the device together.
     launch_cooperative_cluster<TopK, 8>(params, ct::kSmemSize8<InT>, stream);
   } else if (num_rows <= 33) {
     launch_cooperative_cluster<TopK, 4>(params, ct::kSmemSize4<InT>, stream);
