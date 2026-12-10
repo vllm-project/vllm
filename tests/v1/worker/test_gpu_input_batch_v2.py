@@ -11,7 +11,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.worker.gpu import cp_utils
+from vllm.v1.worker.gpu import cp_utils, input_batch
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
@@ -237,3 +237,49 @@ def test_prepare_dcp_local_seq_lens_matches_reference(
         )
         assert batch.dcp_local_seq_lens is not None
         assert torch.equal(batch.dcp_local_seq_lens.cpu(), expected.to(torch.int32))
+
+
+def test_scalar_input_batch_kernels_launch_with_single_warp(monkeypatch):
+    """Pure-scalar in-place counter kernels must launch with num_warps=1."""
+    recorded: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
+
+    def make_fake(name: str):
+        class FakeKernel:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    recorded[name] = (grid, kwargs)
+
+                return _launch
+
+        return FakeKernel()
+
+    monkeypatch.setattr(
+        input_batch,
+        "_get_num_sampled_and_rejected_kernel",
+        make_fake("get_num_sampled_and_rejected"),
+    )
+    monkeypatch.setattr(
+        input_batch,
+        "_post_update_num_computed_tokens_kernel",
+        make_fake("post_update_num_computed_tokens"),
+    )
+
+    num_sampled = torch.tensor([1, 2], dtype=torch.int32)
+    seq_lens = torch.tensor([10, 20], dtype=torch.int32)
+    cu_num_logits = torch.tensor([0, 1, 4], dtype=torch.int32)
+    idx_mapping = torch.tensor([0, 1], dtype=torch.int32)
+    prefill_len = torch.tensor([15, 10], dtype=torch.int32)
+    num_computed = torch.tensor([5, 10], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 1, 3], dtype=torch.int32)
+
+    input_batch.get_num_sampled_and_rejected(
+        num_sampled, seq_lens, cu_num_logits, idx_mapping, prefill_len
+    )
+    input_batch.post_update_num_computed_tokens(
+        idx_mapping, num_computed, query_start_loc
+    )
+
+    assert recorded["get_num_sampled_and_rejected"][0] == (2,)
+    assert recorded["get_num_sampled_and_rejected"][1].get("num_warps") == 1
+    assert recorded["post_update_num_computed_tokens"][0] == (2,)
+    assert recorded["post_update_num_computed_tokens"][1].get("num_warps") == 1
