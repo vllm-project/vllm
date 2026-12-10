@@ -442,9 +442,27 @@ def _has_module_spec(module_name: str) -> bool:
         return False
 
 
+@cache
+def _deep_ep_module_name() -> str | None:
+    from vllm.platforms import current_platform
+
+    names = ("deep_symm.moe_ep", "deep_ep_xpu") if current_platform.is_xpu() else ()
+    for name in (*names, "deep_ep"):
+        if _has_module_spec(name) and _has_module(name):
+            return name
+    return None
+
+
+def import_deep_ep() -> ModuleType:
+    name = _deep_ep_module_name()
+    if name is None:
+        raise ModuleNotFoundError("No supported DeepEP package found")
+    return importlib.import_module(name)
+
+
 def has_deep_ep() -> bool:
-    """Whether the optional `deep_ep` package is available."""
-    return _has_module("deep_ep")
+    """Whether a DeepEP package is available in the current environment."""
+    return _deep_ep_module_name() is not None
 
 
 DEEPEP_V2_MIN_NCCL_VERSION_RAW = 23004  # 2.30.4

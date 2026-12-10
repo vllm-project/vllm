@@ -6,6 +6,10 @@ from functools import partial
 import torch
 
 from vllm.config import VllmConfig
+from vllm.utils.torch_utils import (
+    make_current_stream_tracking_context,
+    make_current_stream_tracking_setter,
+)
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
@@ -42,8 +46,8 @@ def _torch_cuda_wrapper():
     torch.cuda.Stream = torch.xpu.Stream
     torch.cuda.default_stream = partial(torch.xpu.current_stream)
     torch.cuda.current_stream = partial(torch.xpu.current_stream)
-    torch.cuda.stream = partial(torch.xpu.stream)
-    torch.cuda.set_stream = partial(torch.xpu.set_stream)
+    torch.cuda.stream = make_current_stream_tracking_context(torch.xpu.set_stream)
+    torch.cuda.set_stream = make_current_stream_tracking_setter(torch.xpu.set_stream)
 
     # torch.xpu.Event does not accept the ``blocking`` or ``external`` kwargs
     # that torch.cuda.Event supports, so drop them here.
