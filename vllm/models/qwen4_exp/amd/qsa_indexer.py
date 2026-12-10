@@ -289,6 +289,7 @@ class QSAIndexer(nn.Module):
         attn: Qwen4ExpQSAAttention,
         qkv: torch.Tensor,
         slot_mapping: torch.Tensor,
+        main_kv_cache: torch.Tensor,
         gate_out: torch.Tensor | None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Prepare the indexer and `attn`'s main attention in one launch.
@@ -296,7 +297,7 @@ class QSAIndexer(nn.Module):
         Normalizes and rotates the index Q, compresses K and writes both side
         caches, which replaces `project_qk`'s norm/RoPE half and the whole of
         `_update_and_compress`. The same launch applies `attn`'s QK-norm and
-        RoPE, copies its gate and writes its K/V into `attn.kv_cache`,
+        RoPE, copies its gate and writes its K/V into `main_kv_cache`,
         replacing `_project_qkv_gate` and `do_kv_cache_update`. Both halves
         must stay numerically interchangeable with what they replace.
         """
@@ -308,7 +309,7 @@ class QSAIndexer(nn.Module):
             self.index_head_dim,
             dtype=self.indexer_dtype,
         )
-        main_kv_cache = attn.kv_cache.transpose(1, 2)
+        main_kv_cache = main_kv_cache.transpose(1, 2)
         if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # Reinterpret the uint8 cache in the platform's native fp8 flavor,
             # matching the C++ cache-update op and the attention backend's
@@ -385,15 +386,17 @@ class QSAIndexer(nn.Module):
         attn: Qwen4ExpQSAAttention,
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
+        main_kv_cache: torch.Tensor | None = None,
         gate_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Return fixed-width request-relative token indices padded with `-1`.
 
         With `attn.use_fused_qsa_prepare`, the same launch also writes
-        `attn`'s K/V into `attn.kv_cache` at `slot_mapping` and prepares
-        its Q and gate from `qkv`, returned as the second element (None
-        otherwise). The gate is written into `gate_out` when given. `qkv`,
-        `slot_mapping` and `gate_out` are only read in that mode.
+        `attn`'s K/V into `main_kv_cache` (defaulting to `attn.kv_cache`) at
+        `slot_mapping` and prepares its Q and gate from `qkv`, returned as the
+        second element (None otherwise). The gate is written into `gate_out`
+        when given. `qkv`, `slot_mapping`, `main_kv_cache` and `gate_out` are
+        only read in that mode.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -418,6 +421,7 @@ class QSAIndexer(nn.Module):
         if attn.use_fused_qsa_prepare:
             if qkv is None or slot_mapping is None:
                 raise ValueError("fused QSA prepare requires qkv and slot_mapping")
+            target_kv_cache = attn.kv_cache if main_kv_cache is None else main_kv_cache
             projected_q, raw_keys = self.project(hidden_states)
             q, main_outputs = self._fused_prepare(
                 projected_q,
@@ -428,6 +432,7 @@ class QSAIndexer(nn.Module):
                 attn,
                 qkv,
                 slot_mapping,
+                target_kv_cache,
                 gate_out,
             )
         else:
