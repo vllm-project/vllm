@@ -15,6 +15,7 @@ mod kimi_k2;
 mod mimo;
 mod minimax_m2;
 mod minimax_m3;
+mod mistral;
 mod parameters;
 mod qwen_coder;
 mod seed_oss;
@@ -26,6 +27,7 @@ use std::sync::Once;
 
 pub use arguments::JsonStyle;
 pub(crate) use arguments::OpenToolCall;
+use auto_impl::auto_impl;
 pub use deepseek_dsml::{DeepSeekV4ToolParser, DeepSeekV32ToolParser, DeepSeekV41ToolParser};
 pub use deepseek_json::{DeepSeekV3ToolParser, DeepSeekV31ToolParser};
 pub use error::{Result, ToolParserError};
@@ -33,12 +35,13 @@ pub use glm_xml::{Glm45MoeToolParser, Glm47MoeToolParser};
 pub(crate) use hy::{HyDialect, HyToolMarkers, HyToolParser};
 pub use json::{
     Granite4ToolParser, HermesToolParser, Internlm2ToolParser, Llama3JsonToolParser,
-    MistralToolParser, Phi4MiniJsonToolParser, Qwen3JsonToolParser,
+    Qwen3JsonToolParser,
 };
 pub use kimi_k2::KimiK2ToolParser;
 pub use mimo::MiMoToolParser;
 pub use minimax_m2::MinimaxM2ToolParser;
 pub use minimax_m3::MinimaxM3ToolParser;
+pub use mistral::MistralToolParser;
 pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
 pub use qwen_coder::Qwen3CoderToolParser;
 pub use seed_oss::SeedOssToolParser;
@@ -190,16 +193,25 @@ impl ToolParserOutput {
     }
 }
 
-/// Incremental parser that extracts tool calls from assistant output.
-pub trait ToolParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    ///
-    /// `tokenizer` is the model's tokenizer, for parsers that resolve the IDs of
-    /// their marker tokens.
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static;
+/// Inputs for building one request's tool parser.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn ToolParser>>`.
+/// [`ToolParser`] has only the per-stream methods, so internal components
+/// need not be constructible from a context.
+pub struct ToolParserContext<'a> {
+    /// The request's tools.
+    pub tools: &'a [Tool],
+    /// The model's tokenizer, for parsers that resolve the IDs of their marker
+    /// tokens.
+    pub tokenizer: DynTokenizer,
+}
 
+/// Incremental parser that extracts tool calls from assistant output.
+#[auto_impl(Box)]
+pub trait ToolParser: Send {
     /// Return whether decoded output must preserve tokenizer special tokens.
     ///
     /// Some model families emit tool-call sentinels as special tokens. Those
@@ -224,7 +236,7 @@ pub trait ToolParser: Send {
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<Format>> {
-        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx)
+        output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx, false)
     }
 
     /// Build the visible language with the request's answer constraint
@@ -268,8 +280,9 @@ pub trait ToolParser: Send {
         None
     }
 
-    /// Return the parser-provided ID for a tool call by index, if the model
-    /// emitted one.
+    /// Return the ID a tool call must carry, by index: one the model emitted,
+    /// or one the parser assigned because its chat format accepts no other
+    /// form. `None` leaves the ID to the caller.
     fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
         None
     }
@@ -317,7 +330,7 @@ fn call_required(tool_choice: &ToolChoice) -> Option<ToolChoice> {
 
 /// Warn that a request's answer constraint is ignored because its tool
 /// choice obliges a call, as the Python frontend does.
-fn warn_answer_ignored_once() {
+pub(crate) fn warn_answer_ignored_once() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         warn!("structured outputs are ignored because tool_choice forces a tool call");

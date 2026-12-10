@@ -40,6 +40,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int group_size) -> Tensor");
   rocm_ops.impl("wvSplitK_int4_g", torch::kCUDA, &wvSplitK_int4_g);
 
+  // W8A16 skinny GEMM: int8 weights [M, K], scale [M] or [M, K/group_size]
+  rocm_ops.def(
+      "wvSplitK_int8(Tensor in_a, Tensor in_b, Tensor in_scale, "
+      "Tensor? in_bias, int CuCount) -> Tensor");
+  rocm_ops.impl("wvSplitK_int8", torch::kCUDA, &wvSplitK_int8);
+
   // Custom gemm op for skinny matrix-matrix multiplication
   rocm_ops.def(
       "wvSplitKrc(Tensor in_a, Tensor in_b, Tensor? in_bias, int CuCount) -> "
@@ -85,6 +91,25 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int top_k, int block_size_m, bool mul_topk_weight, "
       "int output_topk) -> ()");
   rocm_ops.impl("moe_gptq_gemm_rdna3", torch::kCUDA, &moe_gptq_gemm_rdna3);
+
+  // W4A16 MoE GEMM with WMMA for prefill-sized row counts (gfx1100).
+  rocm_ops.def(
+      "moe_q4_wmma_gemm_rdna3(Tensor a, Tensor! c, Tensor w, Tensor scales, "
+      "Tensor qzeros, Tensor topk_weights, Tensor sorted_token_ids, "
+      "Tensor expert_ids, Tensor num_tokens_post_padded, int a_div, "
+      "int output_topk, int block_size_m, bool use_v2_format) -> ()");
+  rocm_ops.impl("moe_q4_wmma_gemm_rdna3", torch::kCUDA,
+                &moe_q4_wmma_gemm_rdna3);
+#endif
+
+#ifdef VLLM_ROCM_GFX11
+  // Fused int4 x int8 (W4A8) MoE decode for RDNA3/RDNA3.5 (gfx11).
+  rocm_ops.def(
+      "moe_w4a8_decode_rdna3(Tensor! out, Tensor x, Tensor topk_ids, "
+      "Tensor topk_weights, Tensor? expert_map, Tensor! workspace, "
+      "Tensor w13, Tensor w13_scale, Tensor? w13_zp, Tensor w2, "
+      "Tensor w2_scale, Tensor? w2_zp) -> ()");
+  rocm_ops.impl("moe_w4a8_decode_rdna3", torch::kCUDA, &moe_w4a8_decode_rdna3);
 #endif
 
 #ifdef VLLM_ROCM_RDNA_ATTN

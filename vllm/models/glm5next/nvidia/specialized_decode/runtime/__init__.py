@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-5.3-Flash specialized decode: a decode executor over the stock backbone for
-GB300 TP4, enabled by default; `decode_backend=stock` disables it.
+"""GLM-5.3-Flash specialized decode.
+
+Supported Blackwell and Hopper deployments use specialized decode by default.
+`decode_backend=stock` disables specialized decode.
 """
 
 from dataclasses import dataclass
@@ -29,13 +31,21 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         raise ValueError(
             "Supported decode_backend values are auto/stock/latency_specialized"
         )
-    reasons = unsupported(vllm_config)
+    from ..policy import platform_policy, unsupported_platform
+
+    policy = dict(extra.get("policy", {}))
+    reasons = _unsupported_deployment(vllm_config) + unsupported_platform(
+        vllm_config, policy
+    )
     if reasons:
         if backend == "auto":
             return None
         raise ValueError(
             "GLM-5.3-Flash specialized decode does not support " + "; ".join(reasons)
         )
+    policy = platform_policy(
+        vllm_config, policy, strict=backend == "latency_specialized"
+    )
     spec = vllm_config.speculative_config
     return DecodeConfig(
         max_context=vllm_config.model_config.max_model_len,
@@ -43,19 +53,7 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         capture_sizes=tuple(
             vllm_config.compilation_config.cudagraph_capture_sizes or ()
         ),
-        policy=tuple(extra.get("policy", {}).items()),
-    )
-
-
-def kda_dtypes(vllm_config):
-    """(conv, recurrent) KDA state dtypes the deployment's cache config selects."""
-    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
-
-    cache = vllm_config.cache_config
-    return MambaStateDtypeCalculator.kda_state_dtype(
-        vllm_config.model_config.dtype,
-        cache.mamba_cache_dtype,
-        cache.mamba_ssm_cache_dtype,
+        policy=tuple(policy.items()),
     )
 
 
@@ -84,21 +82,18 @@ GEOMETRY = {
 }
 
 
-def unsupported(vllm_config) -> list[str]:
-    """Every reason this deployment cannot run the specialized decode."""
+def _unsupported_deployment(vllm_config) -> list[str]:
+    """Deployment restrictions common to all specialized decode policies."""
     import torch
 
     from vllm.config import CompilationMode, CUDAGraphMode
     from vllm.platforms import current_platform
     from vllm.utils.import_utils import has_cutedsl
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
-    model, cache = vllm_config.model_config, vllm_config.cache_config
+    model = vllm_config.model_config
     quant = vllm_config.quant_config
-    attention = vllm_config.attention_config
-    backend = attention.backend_per_kind.get("mla_attention", attention.backend)
-    text = vllm_config.model_config.hf_text_config
+    text = model.hf_text_config
     geometry = [
         f"{name}={getattr(text, name, None)} (expects {value})"
         for name, value in GEOMETRY.items()
@@ -106,8 +101,8 @@ def unsupported(vllm_config) -> list[str]:
     ]
     compilation = vllm_config.compilation_config
     graphs = compilation.cudagraph_mode
+    tp_sizes = (4, 8) if current_platform.is_device_capability_family(90) else (4,)
     checks = (
-        (not current_platform.is_device_capability_family(100), "this GPU (SM100/103)"),
         (not has_cutedsl(), "missing CuTe DSL"),
         (model.dtype != torch.bfloat16, "activation dtypes other than BF16"),
         (
@@ -119,7 +114,7 @@ def unsupported(vllm_config) -> list[str]:
         ),
         (bool(geometry), "this model geometry: " + ", ".join(geometry)),
         (not getattr(text, "mhc", False), "checkpoints without mHC"),
-        (parallel.tensor_parallel_size != 4, "TP other than 4"),
+        (parallel.tensor_parallel_size not in tp_sizes, f"TP outside {tp_sizes}"),
         (parallel.pipeline_parallel_size != 1, "pipeline parallelism"),
         (parallel.data_parallel_size != 1, "data parallelism"),
         (parallel.enable_expert_parallel, "expert parallelism"),
@@ -136,34 +131,10 @@ def unsupported(vllm_config) -> list[str]:
             graphs is None or graphs.decode_mode() != CUDAGraphMode.FULL,
             "deployments without FULL decode CUDA graphs (e.g. enforce-eager)",
         ),
-        (
-            cache.cache_dtype not in ("fp8", "fp8_e4m3"),
-            "KV cache dtypes other than FP8 E4M3",
-        ),
-        (bool(cache.kv_cache_dtype_skip_layers), "mixed KV cache dtypes"),
-        (
-            backend not in (None, AttentionBackendEnum.FLASHINFER_MLA_SPARSE),
-            "attention backends other than FLASHINFER_MLA_SPARSE",
-        ),
-        (attention.hisparse_config is not None, "HiSparse"),
         (spec is not None and spec.method != "mtp", "speculative methods but MTP"),
         (
             spec is not None and spec.num_speculative_tokens > 7,
             "more than 7 speculative tokens",
-        ),
-        # The KDA decode keeps a BF16 conv state and an FP32 recurrent state in place;
-        # it maintains neither other cache dtypes nor ReplaySSM / RecoverSSM records.
-        (
-            kda_dtypes(vllm_config) != (torch.bfloat16, torch.float32),
-            (
-                "KDA cache dtypes other than a BF16 conv state and an FP32 recurrent "
-                "state (mamba cache dtype)"
-            ),
-        ),
-        (
-            vllm_config.cache_config.use_replayssm
-            or vllm_config.cache_config.use_kda_recoverssm,
-            "ReplaySSM / RecoverSSM (--use-replayssm)",
         ),
         # The KDA decode reads its projection weights directly as BF16.
         (

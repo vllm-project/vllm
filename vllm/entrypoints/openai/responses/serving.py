@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from http import HTTPStatus
-from typing import Any, Final, cast
+from typing import Any, cast
 
 from fastapi import Request
 from openai.types.responses import (
@@ -86,9 +86,6 @@ from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import TokenizeParams
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-)
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     ResponsesPreviousMessages,
@@ -110,8 +107,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         online_renderer: OnlineRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -122,7 +117,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         enable_force_include_usage: bool = False,
         enable_per_request_metrics: bool = False,
         enable_log_outputs: bool = False,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             engine_client=engine_client,
@@ -132,9 +126,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         )
 
         self.online_renderer = online_renderer
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
 
         # Set up the unified parser - either a unified parser or fall back to
@@ -205,15 +196,9 @@ class OpenAIServingResponses(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ResponsesRequest
     ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.online_renderer.reasoning_effort_map,
-            )
-            .with_defaults(self.chat_template_kwargs)
-            .chat_template_kwargs
-        )
+        return self.renderer.resolve_responses_chat_params(
+            request.build_chat_params()
+        ).chat_template_kwargs
 
     def _make_response_parser(
         self,
@@ -337,9 +322,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         maybe_template_error = self.online_renderer.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=(
-                self.online_renderer.trust_request_chat_template
-            ),
         )
         if maybe_template_error is not None:
             return maybe_template_error
@@ -475,8 +457,6 @@ class OpenAIServingResponses(GenerateBaseServing):
                         request=request,
                         response_parser=response_parser,
                         available_tools=available_tools,
-                        chat_template=self.chat_template,
-                        chat_template_content_format=self.chat_template_content_format,
                         enable_auto_tools=self.enable_auto_tools,
                     )
                 else:
@@ -734,8 +714,8 @@ class OpenAIServingResponses(GenerateBaseServing):
                     max_model_len,
                     context.request.max_output_tokens,
                     self._extract_prompt_len(engine_input),
-                    self.default_sampling_params,  # type: ignore
-                    self.override_max_tokens,  # type: ignore
+                    self.default_sampling_params,
+                    self.override_max_tokens,
                     truncate_prompt_tokens=(
                         -1 if context.request.truncation != "disabled" else None
                     ),
@@ -923,7 +903,11 @@ class OpenAIServingResponses(GenerateBaseServing):
             and context.request_metrics_cover_all_generation_turns
         ):
             per_request_metrics = build_per_request_timing_metrics(
-                context.request_metrics, num_generated_tokens
+                context.request_metrics,
+                num_generated_tokens,
+                first_content_token_ts=(
+                    context.first_content_token_ts if request.stream else None
+                ),
             )
         response = ResponsesResponse.from_request(
             request,
@@ -1295,6 +1279,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 )
             else:
                 delta_message = DeltaMessage(content=output.text)
+
+            if delta_message is not None and delta_message.content:
+                ctx.record_first_content_token(ctx.last_output.metrics)
 
             if not delta_message:
                 continue
