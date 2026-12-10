@@ -105,6 +105,10 @@ from .qsa_hisparse import (
 )
 from .qsa_indexer import QSA_INDEXER_KV_DTYPES, QSAIndexer
 
+# Main KV cache dtypes stored as packed NVFP4 rows. They share one cache layout
+# and reader, and differ only in the block scale choice on write.
+QSA_NVFP4_KV_CACHE_DTYPES = ("nvfp4", "nvfp4_4over6")
+
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
     """Pack sharded Q/gate, K, V and replicated indexer Q/K in one GEMM."""
@@ -392,6 +396,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "nvfp4",
+        "nvfp4_4over6",
     ]
 
     # The owner writes K/V before calling the sparse attention implementation.
@@ -457,7 +462,13 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        if kv_cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            *QSA_NVFP4_KV_CACHE_DTYPES,
+        ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
@@ -466,8 +477,16 @@ class Qwen4ExpQSAImpl(
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
-        self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        self.is_nvfp4 = kv_cache_dtype in QSA_NVFP4_KV_CACHE_DTYPES
         self.flashinfer_writer = self.is_nvfp4 and qsa_nvfp4_uses_flashinfer_writer()
+        # 4over6 changes only the scale choice on write, which the FlashInfer
+        # writer implements. The Triton writer always uses `amax / 6`.
+        self.nvfp4_4over6 = kv_cache_dtype == "nvfp4_4over6"
+        if self.nvfp4_4over6 and not self.flashinfer_writer:
+            raise NotImplementedError(
+                "QSA nvfp4_4over6 requires SM80-SM90, where FlashInfer writes "
+                "the NVFP4 cache"
+            )
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
@@ -506,6 +525,7 @@ class Qwen4ExpQSAImpl(
                 key,
                 value,
                 layer._nvfp4_unit_scale,
+                self.nvfp4_4over6,
             )
             return
         if self.is_nvfp4:
@@ -780,7 +800,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "bfloat16",
             "fp8",
             "fp8_e4m3",
-            "nvfp4",
+            *QSA_NVFP4_KV_CACHE_DTYPES,
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
@@ -880,7 +900,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
+            and self.kv_cache_dtype
+            not in ("fp8", "fp8_e4m3", *QSA_NVFP4_KV_CACHE_DTYPES)
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
@@ -888,7 +909,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
-        if self.kv_cache_dtype == "nvfp4":
+        if self.kv_cache_dtype in QSA_NVFP4_KV_CACHE_DTYPES:
             # The FlashInfer cache write and read both use unit global scales.
             # The write gets its own buffer: `_k_scale`/`_v_scale` are loadable
             # from a checkpoint's serialized cache scales (see

@@ -717,8 +717,98 @@ def test_qsa_nvfp4_impl_write_ignores_serialized_cache_scale() -> None:
     assert torch.equal(write(_nvfp4_layer(checkpoint_scale=2.0)), unit)
 
 
+@pytest.mark.parametrize("capability", [(8, 0), (9, 0), (10, 0), (12, 0)])
+def test_qsa_nvfp4_4over6_requires_flashinfer_writer(monkeypatch, capability) -> None:
+    """`nvfp4_4over6` is accepted only where FlashInfer writes the cache."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(*capability),
+    )
+    if capability[0] in (8, 9):
+        impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4_4over6")
+        assert impl.is_nvfp4 and impl.flashinfer_writer and impl.nvfp4_4over6
+    else:
+        with pytest.raises(NotImplementedError, match="nvfp4_4over6"):
+            Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4_4over6")
+
+
 @requires_qsa_kernels
-def test_qsa_nvfp4_flashinfer_writer_captures_in_cuda_graph() -> None:
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90, where FlashInfer writes the NVFP4 cache",
+)
+def test_qsa_nvfp4_4over6_impl_write(monkeypatch) -> None:
+    """4over6 keeps the NVFP4 layout and, per 16-value block, either the
+    `nvfp4` bytes or a 1.5x larger scale with strictly lower squared error."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
+
+    class NoTriton:
+        def __getitem__(self, grid):
+            raise AssertionError("NVFP4 write launched a Triton kernel")
+
+    monkeypatch.setattr(qsa_nvfp4_ops, "_store_nvfp4_kernel", NoTriton())
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    slots = torch.tensor([3, 20, 9, 31], device="cuda")
+    src = torch.randn(2, 4, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+    key, value = src.unbind()
+
+    def write(kv_cache_dtype):
+        impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, kv_cache_dtype)
+        kv_cache = torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
+        impl.do_kv_cache_update(_nvfp4_layer(), key, value, kv_cache, slots)
+        return kv_cache.transpose(1, 2).reshape(32, 2, 288)
+
+    base, rows = write("nvfp4"), write("nvfp4_4over6")
+    written = torch.zeros(32, dtype=torch.bool, device="cuda")
+    written[slots] = True
+    assert (rows[~written] == 0xFF).all()
+    switched = 0
+    for half, x in enumerate((key, value)):
+        cells = slice(half * 144, (half + 1) * 144)
+        want, got = base[slots, :, cells], rows[slots, :, cells]
+        values = x.float().unflatten(-1, (-1, 16))
+        error6, error = (
+            (_dequantize_nvfp4(cache).float().unflatten(-1, (-1, 16)) - values)
+            .square()
+            .sum(-1)
+            for cache in (want, got)
+        )
+
+        same = (
+            want[..., :128].unflatten(-1, (16, 8))
+            == got[..., :128].unflatten(-1, (16, 8))
+        ).all(-1) & (want[..., 128:] == got[..., 128:])
+        scale6 = want[..., 128:].view(torch.float8_e4m3fn).float()
+        scale = got[..., 128:].view(torch.float8_e4m3fn).float()
+        # A switched block's scale is E4M3(1.5 * amax / 6), so within one E4M3
+        # step of 1.5x the `nvfp4` scale.
+        ratio = scale[~same] / scale6[~same]
+        assert ratio.sub(1.5).abs().le(1.5 / 8 * 1.01).all()
+        assert (error[~same] < error6[~same]).all()
+        switched += int((~same).sum())
+    assert switched
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize(
+    "four_over_six",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                (cap := current_platform.get_device_capability()) is None
+                or cap.major not in (8, 9),
+                reason="nvfp4_4over6 is served on SM80-SM90 only",
+            ),
+        ),
+    ],
+)
+def test_qsa_nvfp4_flashinfer_writer_captures_in_cuda_graph(four_over_six) -> None:
     """A captured FlashInfer write replays to the bytes of the eager write."""
     gen = torch.Generator(device="cuda").manual_seed(5)
     key, value = torch.randn(
@@ -731,7 +821,15 @@ def test_qsa_nvfp4_flashinfer_writer_captures_in_cuda_graph() -> None:
 
     def write(backing):
         cache_k, cache_v = backing.transpose(1, 2).split(144, dim=-1)
-        _flashinfer_write(layer, cache_k, cache_v, slots, key, value)
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
+            cache_k,
+            cache_v,
+            slots,
+            key,
+            value,
+            layer._nvfp4_unit_scale,
+            four_over_six,
+        )
 
     def new_backing():
         return torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")

@@ -121,12 +121,16 @@ def qsa_store_nvfp4_cache_flashinfer(
     key: torch.Tensor,
     value: torch.Tensor,
     unit_scale: torch.Tensor,
+    four_over_six: bool = False,
 ) -> None:
     """Write post-RoPE K and V rows with FlashInfer's CUDA NVFP4 append kernel.
 
     Fills the same `[data | scale]` rows as `qsa_store_nvfp4_cache` through views
     of the data and E4M3 scale columns. Block scales are `amax / 6`, rounded to
-    E4M3 by the hardware convert, and values are rounded to E2M1.
+    E4M3 by the hardware convert, and values are rounded to E2M1. With
+    `four_over_six` (`nvfp4_4over6`), each 16-value block keeps the `amax / 4`
+    scale instead when it has strictly lower squared error. The cache layout
+    is unchanged, so the reader is the same.
 
     `unit_scale` is a scalar float32 CUDA tensor holding 1.0, used as both
     global scales: the reader passes 1.0, so the write must too. A tensor keeps
@@ -151,7 +155,17 @@ def qsa_store_nvfp4_cache_flashinfer(
         unit_scale,
         unit_scale,
         kv_layout="NHD",
+        nvfp4_4over6=_nvfp4_4over6_config() if four_over_six else None,
     )
+
+
+@lru_cache
+def _nvfp4_4over6_config() -> Any:
+    from flashinfer import NVFP44Over6Config
+
+    # FlashInfer's paged append supports only the MSE recipe without fast math,
+    # matching the `nvfp4_4over6` choice of the strictly lower squared error.
+    return NVFP44Over6Config(err_mode="MSE")
 
 
 @dataclass
