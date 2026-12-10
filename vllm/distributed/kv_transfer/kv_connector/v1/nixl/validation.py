@@ -249,6 +249,15 @@ def validate_remote_agent_handshake(
             raise RuntimeError(
                 "heterogeneous attn post process is not supported with HMA"
             )
+        if any(
+            isinstance(spec, AttentionSpec) and spec.head_size_v != spec.head_size
+            for group in worker.kv_cache_config.kv_cache_groups
+            for spec in group.kv_cache_specs.values()
+        ):
+            raise NotImplementedError(
+                "heterogeneous attn post process does not support "
+                "head_size_v != head_size"
+            )
         logger.info(
             "[Experimental] CPU_ATTN backend is used, "
             "hint heterogeneous attn post process"
