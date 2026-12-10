@@ -13,7 +13,7 @@ from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import LoRAMapping, LoRAMappingType
 from vllm.lora.request import LoRARequest
-from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
+from vllm.lora.worker_manager import create_worker_lora_manager
 from vllm.model_executor.models import supports_lora
 
 
@@ -32,7 +32,7 @@ class LoRAModelRunnerMixin:
             raise ValueError(f"{model.__class__.__name__} does not support LoRA yet.")
 
         # Add LoRA Manager to the Model Runner
-        self.lora_manager = LRUCacheWorkerLoRAManager(
+        self.lora_manager = create_worker_lora_manager(
             vllm_config,
             device,
             model.embedding_modules,

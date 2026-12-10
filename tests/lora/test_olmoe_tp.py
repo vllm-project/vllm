@@ -220,8 +220,7 @@ async def _run_dp2_ep(lora_path: str) -> None:
         )
     )
     try:
-        lora = LoRARequest("1", 1, lora_path)
-        # Load the adapter into the same slot on both ranks.
+        lora = LoRARequest("1", 1, lora_path, lora_slot_index=0)
         await asyncio.gather(
             *(_generate_on_rank(engine, f"warmup{r}", r, lora, 1) for r in (0, 1))
         )
@@ -242,9 +241,10 @@ async def _run_dp2_ep(lora_path: str) -> None:
 
 
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files):
+def test_olmoe_lora_dp2_ep(olmoe_lora_files, monkeypatch):
     """With DP + EP, MoE LoRA runs on tokens dispatched from the other rank.
     Rank 1 serves LoRA requests while rank 0 serves base requests or sits idle
     running DP dummy batches; neither may leak into or drop the other's LoRA.
     """
+    monkeypatch.setenv("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "0")
     asyncio.run(_run_dp2_ep(olmoe_lora_files))

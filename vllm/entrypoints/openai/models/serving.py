@@ -21,6 +21,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 from vllm.utils.counter import AtomicCounter
@@ -124,16 +125,31 @@ class OpenAIServingModels:
     async def init_static_loras(self):
         """Loads all static LoRA modules.
         Raises if any fail to load"""
-        if self.static_lora_modules is None:
+        if not self.static_lora_modules:
             return
-        for lora in self.static_lora_modules:
+        config = self.engine_client.vllm_config
+        static_dp = (
+            resolve_dp_lora_mode(config.lora_config, config.parallel_config) == "static"
+        )
+        if (
+            static_dp
+            and config.lora_config is not None
+            and len(self.static_lora_modules) > config.lora_config.max_loras
+        ):
+            raise ValueError(
+                "Data-parallel LoRA requires the number of --lora-modules "
+                f"to be at most max_loras={config.lora_config.max_loras}."
+            )
+        for lora_slot_index, lora in enumerate(self.static_lora_modules):
             load_request = LoadLoRAAdapterRequest(
                 lora_path=lora.path,
                 lora_name=lora.name,
                 is_3d_lora_weight=lora.is_3d_lora_weight,
             )
             load_result = await self.load_lora_adapter(
-                request=load_request, base_model_name=lora.base_model_name
+                request=load_request,
+                base_model_name=lora.base_model_name,
+                lora_slot_index=lora_slot_index if static_dp else None,
             )
             if isinstance(load_result, ErrorResponse):
                 raise ValueError(load_result.error.message)
@@ -165,7 +181,11 @@ class OpenAIServingModels:
         return model_list
 
     async def load_lora_adapter(
-        self, request: LoadLoRAAdapterRequest, base_model_name: str | None = None
+        self,
+        request: LoadLoRAAdapterRequest,
+        base_model_name: str | None = None,
+        *,
+        lora_slot_index: int | None = None,
     ) -> ErrorResponse | str:
         lora_name = request.lora_name
 
@@ -187,6 +207,7 @@ class OpenAIServingModels:
                 lora_path=lora_path,
                 load_inplace=request.load_inplace,
                 is_3d_lora_weight=request.is_3d_lora_weight,
+                lora_slot_index=lora_slot_index,
             )
             if base_model_name is not None and self.is_base_model(base_model_name):
                 lora_request.base_model_name = base_model_name
