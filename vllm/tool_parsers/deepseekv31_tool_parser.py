@@ -121,7 +121,10 @@ class DeepSeekV31ToolParser(ToolParser):
                 )
 
     def _flush_closed_tool_call(
-        self, tool_call_portion: str | None, tool_start_count: int
+        self,
+        tool_call_portion: str | None,
+        tool_start_count: int,
+        tool_started_in_current_delta: bool,
     ) -> tuple[bool, DeltaMessage | None]:
         """Send whatever a closing call has not streamed yet.
 
@@ -142,7 +145,13 @@ class DeepSeekV31ToolParser(ToolParser):
 
         # The begin and end tags may have arrived in the same delta, in
         # which case the "starting a new tool call" branch never ran.
-        if self.current_tool_id < tool_start_count - 1:
+        # Only then may the cursor advance to the closing call: if its
+        # begin tag arrived in an earlier delta, the call it belongs to
+        # was already streamed under the current index, and moving the
+        # cursor would emit it a second time under the next index.
+        if tool_started_in_current_delta and self.current_tool_id < (
+            tool_start_count - 1
+        ):
             self.current_tool_id = tool_start_count - 1
             self.current_tool_name_sent = False
         while len(self.streamed_args_for_tool) <= self.current_tool_id:
@@ -279,7 +288,9 @@ class DeepSeekV31ToolParser(ToolParser):
                 and cur_tool_end_count >= prev_tool_end_count
             ):
                 handled, flush = self._flush_closed_tool_call(
-                    tool_call_portion, cur_tool_start_count
+                    tool_call_portion,
+                    cur_tool_start_count,
+                    cur_tool_start_count > prev_tool_start_count,
                 )
                 if handled:
                     return flush

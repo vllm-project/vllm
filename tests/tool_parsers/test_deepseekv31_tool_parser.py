@@ -96,6 +96,34 @@ def test_streaming_end_tag_merged_with_call_start(parser, merge_count, args):
     assert json.loads(call.function.arguments) == args
 
 
+@pytest.mark.parametrize("extra_tokens", [0, 1, 2, 3, 4])
+def test_streaming_two_begins_in_one_delta_not_duplicated(parser, extra_tokens):
+    # Regression test: one merged delta carries both calls' begin tags
+    # and the first call's end tag, so the second call is streamed under
+    # index 0 as its tokens arrive. When its end tag lands in a later
+    # delta, the call must not be emitted a second time under index 1.
+    model_output = (
+        "<｜tool▁calls▁begin｜>"
+        '<｜tool▁call▁begin｜>foo<｜tool▁sep｜>{"x":1}<｜tool▁call▁end｜>'
+        '<｜tool▁call▁begin｜>bar<｜tool▁sep｜>{"y":2}<｜tool▁call▁end｜>'
+        "<｜tool▁calls▁end｜>"
+    )
+    deltas = split_string_into_token_deltas(parser.model_tokenizer, model_output)
+    begins = [i for i, d in enumerate(deltas) if "<｜tool▁call▁begin｜>" in d]
+    assert len(begins) == 2
+    hi = min(begins[1] + extra_tokens, len(deltas) - 1)
+    deltas[begins[0] : hi + 1] = ["".join(deltas[begins[0] : hi + 1])]
+
+    reconstructor = run_tool_extraction_streaming(
+        parser, deltas, assert_one_tool_per_delta=False
+    )
+
+    assert len(reconstructor.tool_calls) == 1
+    call = reconstructor.tool_calls[0]
+    assert call.function.name == "bar"
+    assert json.loads(call.function.arguments) == {"y": 2}
+
+
 @pytest.mark.parametrize("streaming", [True, False])
 def test_extract_tool_calls_with_multiline_arguments(parser, streaming):
     # The model may pretty-print the JSON arguments over several lines.
