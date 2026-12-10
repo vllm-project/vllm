@@ -78,7 +78,7 @@ def bulk_copy_to_peer(dst, src, size: int, mbar, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def tmem_ld_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
+def _tmem_ld_red_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
     """32 columns of this warp's TMEM lanes and their max in one op
     (tcgen05.ld.red, SM103 only; no CuTe or NVVM op for it)."""
     taddr = (Int32(row) << Int32(16)) | Int32(col)
@@ -96,6 +96,26 @@ def tmem_ld_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
         Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(33)
     ]
     return vals[:32], vals[32]
+
+
+def tmem_ld_row_max(row: Int32, col: Int32, ld_red: bool) -> tuple:
+    """128 TMEM columns of this warp's lanes (4 x 32) and their max, after one
+    wait_ld. SM103 reduces in the load; SM100 takes the max after the wait."""
+    mx = Float32(NEG_INF)
+    if ld_red:
+        vs = []
+        for c in range(4):
+            v, m = _tmem_ld_red_max_x32(row, col + 32 * c)
+            vs.append(v)
+            mx = cute.arch.fmax(mx, m)
+        tcgen05.wait_ld()
+    else:
+        vs = [tcgen05.ld(row, col + 32 * c, "32x32b", 32) for c in range(4)]
+        tcgen05.wait_ld()
+        for v in vs:
+            for e in range(32):
+                mx = cute.arch.fmax(mx, v[e])
+    return vs, mx
 
 
 def load_f32x4_cg(rows: cute.Tensor, z, chunk) -> cute.TensorSSA:
@@ -129,8 +149,6 @@ V_STAGES = 2
 # More SMEM (3 FP8 stages) crosses into the 228 KB carveout and was slower;
 # one V stage serializes V dequant against PV at long context.
 SOFTMAX_WARPS = 4
-DEQUANT_K_WARP0 = 4
-DEQUANT_V_WARP0 = 8
 DEQUANT_WARPS = 4
 IDLE_WARP = 12
 TMA_K_WARP = 13
@@ -431,12 +449,12 @@ class ErgoGlobalAttnKernel:
         elif warp == Int32(IDLE_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
             cute.arch.cluster_arrive_relaxed()
-        elif warp >= Int32(DEQUANT_V_WARP0):
+        elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             self._dequant_loop(
                 ring,
                 v_smem,
-                warp - Int32(DEQUANT_V_WARP0),
+                warp - Int32(SOFTMAX_WARPS + DEQUANT_WARPS),
                 lane,
                 num_tiles,
                 first_tile,
@@ -449,12 +467,12 @@ class ErgoGlobalAttnKernel:
             )
             cute.arch.fence_view_async_shared()
             cute.arch.cluster_arrive()
-        elif warp >= Int32(DEQUANT_K_WARP0):
+        elif warp >= Int32(SOFTMAX_WARPS):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             self._dequant_loop(
                 ring,
                 k_smem,
-                warp - Int32(DEQUANT_K_WARP0),
+                warp - Int32(SOFTMAX_WARPS),
                 lane,
                 num_tiles,
                 first_tile,
@@ -851,24 +869,7 @@ class ErgoGlobalAttnKernel:
                 tcgen05.fence_after_thread_sync()
                 tile_start = (first_tile + i) * TILE
 
-                if const_expr(self.ld_red):
-                    vs = []
-                    raw_max = Float32(NEG_INF)
-                    for c in cutlass.range_constexpr(4):
-                        v, m = tmem_ld_max_x32(tmem_lane0, s_col + 32 * c)
-                        vs.append(v)
-                        raw_max = cute.arch.fmax(raw_max, m)
-                    tcgen05.wait_ld()
-                else:
-                    vs = [
-                        tcgen05.ld(tmem_lane0, s_col + 32 * c, "32x32b", 32)
-                        for c in range(4)
-                    ]
-                    tcgen05.wait_ld()
-                    raw_max = Float32(NEG_INF)
-                    for c in cutlass.range_constexpr(4):
-                        for e in cutlass.range_constexpr(32):
-                            raw_max = cute.arch.fmax(raw_max, vs[c][e])
+                vs, raw_max = tmem_ld_row_max(tmem_lane0, s_col, self.ld_red)
 
                 if tile_start + TILE > new_from:
                     # Tiles holding the new keys: causal mask, then rescale.
