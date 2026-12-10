@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import types
+import weakref
 from dataclasses import dataclass, replace
-from typing import NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import pytest
 import torch
@@ -14,19 +16,43 @@ from tests.kernels.moe.utils import (
     make_dummy_moe_config,
 )
 from tests.kernels.utils import torch_moe
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import (
     is_aiter_found,
     is_aiter_found_and_supported,
     rocm_aiter_ops,
 )
+from vllm.config import get_current_vllm_config
+from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.fused_moe.config import (
+    mxfp4_w4a8_moe_quant_config,
+    mxfp4_w4a16_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.experts import (
+    aiter_mxfp4_w4a4_moe,
+    aiter_mxfp4_w4a16_moe,
+)
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
+    aiter_triton_kernel_w4a8_moe_forward,
+)
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+    aiter_triton_kernel_w4a16_moe_forward,
+)
 from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
     activation_quant_dtype,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
+)
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.import_utils import has_humming, has_quark
 from vllm.utils.math_utils import next_power_of_2
+from vllm.utils.torch_utils import set_random_seed
 
 TRTLLM_GEN_MXFP4_AVAILABLE = (
     current_platform.is_cuda() and current_platform.is_device_capability_family(100)
@@ -44,14 +70,16 @@ HOPPER_MXFP4_BF16_AVAILABLE = (
 ROCM_AVAILABLE = current_platform.is_rocm()
 ROCM_TRITON_KERNELS_AVAILABLE = False
 ROCM_AITER_AVAILABLE = is_aiter_found()
+ROCM_GFX942 = False
 ROCM_GFX950 = False
 ROCM_GFX1250 = False
 
 if ROCM_AVAILABLE:
-    from vllm.platforms.rocm import on_gfx950, on_gfx1250
+    from vllm.platforms.rocm import on_gfx942, on_gfx950, on_gfx1250
     from vllm.utils.import_utils import has_triton_kernels
 
     ROCM_TRITON_KERNELS_AVAILABLE = has_triton_kernels()
+    ROCM_GFX942 = on_gfx942()
     ROCM_GFX950 = on_gfx950()
     ROCM_GFX1250 = on_gfx1250()
 
@@ -92,11 +120,11 @@ def enable_pickle(monkeypatch):
 @pytest.mark.parametrize(
     "model_case",
     [
-        ModelCase("vllm-project/qwen_1.5-moe-a2.7b-mxfp4", tp=2),
-        ModelCase("vllm-project/deepseek_r1_3_layers_mxfp4", tp=8),
-        ModelCase("vllm-project/Llama-4-Scout-17B-16E-Instruct-2-layers-mxfp4", tp=1),
-        ModelCase("vllm-project/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=1),
-        ModelCase("vllm-project/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=4),
+        ModelCase("vllm/qwen_1.5-moe-a2.7b-mxfp4", tp=2),
+        ModelCase("vllm/deepseek_r1_3_layers_mxfp4", tp=8),
+        ModelCase("vllm/Llama-4-Scout-17B-16E-Instruct-2-layers-mxfp4", tp=1),
+        ModelCase("vllm/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=1),
+        ModelCase("vllm/Llama-3.1-70B-Instruct-2-layers-mxfp6", tp=4),
     ],
 )
 @pytest.mark.skipif(
@@ -136,7 +164,7 @@ def test_mxfp4_loading_and_execution_moe(vllm_runner, model_case: ModelCase):
         #     assert isinstance(layer.mlp.experts.quant_method,
         #                       QuarkOCP_MX_MoEMethod)
 
-        # if model_case.model_id == "vllm-project/qwen_1.5-moe-a2.7b-mxfp4":
+        # if model_case.model_id == "vllm/qwen_1.5-moe-a2.7b-mxfp4":
         #     llm.apply_model(check_model)
         output = llm.generate_greedy("Today I am in the French Alps and", max_tokens=20)
         assert output
@@ -742,14 +770,17 @@ def test_trtllm_mxfp4_deferred_finalize(
         )
     )
     backend = Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+    experts_cls = (
+        TrtLlmMxfp4ExpertsMonolithic if monolithic else TrtLlmMxfp4ExpertsModular
+    )
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend,
+        experts_cls,
         torch.nn.Module(),
         w13,
         w2,
         w13_scale,
         w2_scale,
-        _cache_permute_indices={},
     )
     # One rank of a TP group, which deferral needs.
     moe_config = FusedMoEConfig(
@@ -770,7 +801,7 @@ def test_trtllm_mxfp4_deferred_finalize(
     kernel = make_mxfp4_moe_kernel(
         make_mxfp4_moe_quant_config(backend, w1_scale=w13_scale, w2_scale=w2_scale),
         moe_config,
-        TrtLlmMxfp4ExpertsMonolithic if monolithic else TrtLlmMxfp4ExpertsModular,
+        experts_cls,
         backend,
     )
 
@@ -895,6 +926,7 @@ def test_trtllm_mxfp4_modular_padding_robust(
     w2_q_ref, w2_scale_ref = w2_q.clone(), w2_scale.clone()
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend,
+        experts_cls,
         torch.nn.Module(),
         w13_q,
         w2_q,
@@ -902,7 +934,6 @@ def test_trtllm_mxfp4_modular_padding_robust(
         w2_scale,
         None,
         None,
-        _cache_permute_indices={},
     )
     quant_config = make_mxfp4_moe_quant_config(
         backend, w1_scale=w13_scale, w2_scale=w2_scale
@@ -1378,6 +1409,9 @@ def test_flashinfer_cutlass_mxfp4_mxfp8_fused_moe(
 def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     monkeypatch, backend_name, interleaves_weights
 ):
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (
+        FlashInferExperts,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         convert_weight_to_mxfp4_moe_kernel_format,
@@ -1412,6 +1446,7 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     )
     converted = convert_weight_to_mxfp4_moe_kernel_format(
         getattr(Mxfp4MoeBackend, backend_name),
+        FlashInferExperts,
         types.SimpleNamespace(),
         w13,
         w2,
@@ -1449,6 +1484,7 @@ def test_gpt_oss_quant_config_supplies_clamped_swiglu_params():
     from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4MoEMethod
 
     fake_method = types.SimpleNamespace(
+        moe=None,
         mxfp4_backend=Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         w13_precision_config=None,
         w2_precision_config=None,
@@ -1716,6 +1752,7 @@ class RocmBackendConfig(TypedDict):
     requires_aiter: bool
     requires_gfx950: bool
     requires_gfx1250: NotRequired[bool]
+    requires_gfx942: NotRequired[bool]
     interleaved_layout: NotRequired[bool]
     act_type: NotRequired[str]
 
@@ -1784,6 +1821,7 @@ ROCM_BACKEND_CONFIGS: dict[str, RocmBackendConfig] = {
 @pytest.mark.parametrize("topk", [4])
 @pytest.mark.parametrize("num_experts", [8])
 @pytest.mark.parametrize("num_tokens,hidden_size,intermediate_size", [(16, 256, 256)])
+@pytest.mark.parametrize("ep_size", [1, 2])
 @pytest.mark.skipif(
     not ROCM_AVAILABLE,
     reason="ROCm is required for this test",
@@ -1796,6 +1834,7 @@ def test_rocm_mxfp4_moe_oracle(
     num_tokens: int,
     hidden_size: int,
     intermediate_size: int,
+    ep_size: int,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Test ROCm MXFP4 MoE using oracle functions.
@@ -1806,6 +1845,9 @@ def test_rocm_mxfp4_moe_oracle(
     - make_mxfp4_moe_quant_config() builds a valid quant config
     - make_mxfp4_moe_kernel() creates a kernel that runs without error
     - The kernel output is within accuracy tolerance of reference
+
+    With ep_size > 1 the kernel holds rank 0's experts only and gets an expert
+    map; this checks routed-experts capture under expert parallelism.
     """
     config = ROCM_BACKEND_CONFIGS[backend_name]
 
@@ -1822,12 +1864,18 @@ def test_rocm_mxfp4_moe_oracle(
     import vllm.distributed.parallel_state as ps
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEExpertsMonolithic,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         backend_to_kernel_cls,
         convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
         make_mxfp4_moe_kernel,
         make_mxfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        RoutedExpertsSink,
     )
     from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -1848,8 +1896,29 @@ def test_rocm_mxfp4_moe_oracle(
     if experts_cls_list is None or len(experts_cls_list) == 0:
         pytest.skip(f"Backend {backend_name} not available")
 
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+
     # Use first experts class
     experts_cls = experts_cls_list[0]
+
+    # Under EP this rank holds the first num_experts / ep_size experts.
+    num_local_experts = num_experts // ep_size
+    parallel_config = FusedMoEParallelConfig.make_no_parallel()
+    expert_map = None
+    if ep_size > 1:
+        parallel_config = replace(parallel_config, ep_size=ep_size, use_ep=True)
+        if not (
+            issubclass(experts_cls, FusedMoEExpertsMonolithic)
+            and experts_cls._supports_parallel_config(parallel_config)
+        ):
+            pytest.skip(f"Backend {backend_name} has no monolithic EP path")
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda:0")
+        expert_map[:num_local_experts] = torch.arange(
+            num_local_experts, dtype=torch.int32
+        )
 
     torch.manual_seed(42)
     dtype = torch.bfloat16
@@ -1857,19 +1926,15 @@ def test_rocm_mxfp4_moe_oracle(
 
     # Create MoE config with Renormalize routing (required by monolithic kernels)
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
-    from vllm.model_executor.layers.fused_moe.config import (
-        FusedMoEParallelConfig,
-        RoutingMethodType,
-    )
 
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
         experts_per_token=topk,
         hidden_dim=hidden_size,
         intermediate_size=intermediate_size,
-        num_local_experts=num_experts,
+        num_local_experts=num_local_experts,
         num_logical_experts=num_experts,
-        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        moe_parallel_config=parallel_config,
         activation=MoEActivation[config["activation"]],
         in_dtype=dtype,
         device="cuda",
@@ -1877,13 +1942,17 @@ def test_rocm_mxfp4_moe_oracle(
     )
 
     # Create float weights in checkpoint format:
-    # w13: [num_experts, 2*intermediate_size, hidden_size]
-    # w2: [num_experts, hidden_size, intermediate_size]
+    # w13: [num_local_experts, 2*intermediate_size, hidden_size]
+    # w2: [num_local_experts, hidden_size, intermediate_size]
     w13_float = torch.randn(
-        num_experts, 2 * intermediate_size, hidden_size, dtype=dtype, device=device
+        num_local_experts,
+        2 * intermediate_size,
+        hidden_size,
+        dtype=dtype,
+        device=device,
     )
     w2_float = torch.randn(
-        num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+        num_local_experts, hidden_size, intermediate_size, dtype=dtype, device=device
     )
 
     # dynamic_mxfp4_quant expects 2D input, so reshape 3D weights
@@ -1891,13 +1960,13 @@ def test_rocm_mxfp4_moe_oracle(
     # w2: [E, H, I] -> [E*H, I] -> quantize -> [E, H, I//2]
     w13_2d = w13_float.reshape(-1, hidden_size)
     w13_quant_2d, w13_scale_2d = dynamic_mxfp4_quant(w13_2d)
-    w13_quant = w13_quant_2d.reshape(num_experts, 2 * intermediate_size, -1)
-    w13_scale = w13_scale_2d.reshape(num_experts, 2 * intermediate_size, -1)
+    w13_quant = w13_quant_2d.reshape(num_local_experts, 2 * intermediate_size, -1)
+    w13_scale = w13_scale_2d.reshape(num_local_experts, 2 * intermediate_size, -1)
 
     w2_2d = w2_float.reshape(-1, intermediate_size)
     w2_quant_2d, w2_scale_2d = dynamic_mxfp4_quant(w2_2d)
-    w2_quant = w2_quant_2d.reshape(num_experts, hidden_size, -1)
-    w2_scale = w2_scale_2d.reshape(num_experts, hidden_size, -1)
+    w2_quant = w2_quant_2d.reshape(num_local_experts, hidden_size, -1)
+    w2_scale = w2_scale_2d.reshape(num_local_experts, hidden_size, -1)
 
     # AITER conversion mutates checkpoint-format weights and scales in place.
     # Preserve their original layout for the reference calculation below.
@@ -1907,17 +1976,21 @@ def test_rocm_mxfp4_moe_oracle(
     w2_scale_ref = w2_scale.clone()
 
     w13_bias = torch.randn(
-        num_experts, 2 * intermediate_size, dtype=dtype, device=device
+        num_local_experts, 2 * intermediate_size, dtype=dtype, device=device
     )
-    w2_bias = torch.randn(num_experts, hidden_size, dtype=dtype, device=device)
+    w2_bias = torch.randn(num_local_experts, hidden_size, dtype=dtype, device=device)
 
     # Create static input scales for W4A8 backend (AITER_MXFP4_FP8)
     w13_input_scale: torch.Tensor | None = None
     w2_input_scale: torch.Tensor | None = None
     if backend_name == "AITER_MXFP4_FP8":
         # Static FP8 scales: one scale per expert
-        w13_input_scale = torch.ones(num_experts, dtype=torch.float32, device=device)
-        w2_input_scale = torch.ones(num_experts, dtype=torch.float32, device=device)
+        w13_input_scale = torch.ones(
+            num_local_experts, dtype=torch.float32, device=device
+        )
+        w2_input_scale = torch.ones(
+            num_local_experts, dtype=torch.float32, device=device
+        )
 
     # Create mock layer for oracle functions
     class MockLayer:
@@ -1986,6 +2059,16 @@ def test_rocm_mxfp4_moe_oracle(
 
         # Run kernel - use appropriate method based on impl type
         if kernel.is_monolithic:
+            # Kernels that support routed-experts capture must report the
+            # experts they routed each token to.
+            captured: list[torch.Tensor] = []
+            sink = None
+            fused_experts = kernel.impl.fused_experts
+            assert isinstance(fused_experts, FusedMoEExpertsMonolithic)
+            if fused_experts.supports_routing_replay_capture():
+                sink = RoutedExpertsSink(
+                    moe_config, lambda ids: captured.append(ids.clone())
+                )
             # Monolithic impl uses router_logits
             out = kernel.apply_monolithic(
                 hidden_states=x,
@@ -1994,10 +2077,18 @@ def test_rocm_mxfp4_moe_oracle(
                 router_logits=router_logits,
                 activation=activation,
                 global_num_experts=num_experts,
-                expert_map=None,
+                expert_map=expert_map,
                 apply_router_weight_on_input=False,
-                routing_sink=None,
+                routing_sink=sink,
             )
+            # Capture is the reason for the EP case, so it must not skip there.
+            assert sink is not None or ep_size == 1
+            if sink is not None:
+                assert len(captured) == 1
+                torch.testing.assert_close(
+                    captured[0].sort(dim=-1).values.long(),
+                    topk_ids.sort(dim=-1).values,
+                )
         else:
             # Modular impl uses topk_weights and topk_ids
             out = kernel.apply(
@@ -2020,6 +2111,10 @@ def test_rocm_mxfp4_moe_oracle(
 
     # Verify output has reasonable magnitude (not all zeros)
     assert out.abs().max() > 0.01, "Output is effectively zero"
+
+    if ep_size > 1:
+        # One rank's partial sum has no single-rank reference.
+        return
 
     # Dequantize weights for reference computation
     w13_dq = mxfp4_dequantize(w13_quant_ref.view(torch.uint8), w13_scale_ref)
@@ -2080,6 +2175,240 @@ def test_rocm_mxfp4_moe_oracle(
 
     # Check accuracy using per-backend thresholds
     check_accuracy(ref, out, atol=0.1, rtol=config["rtol"], percent=config["percent"])
+
+
+_UNSET_SWIGLU = (None, None, None)
+
+
+def _minimax_aiter_triton_mxfp4_bf16_layer(
+    monkeypatch: pytest.MonkeyPatch,
+    activation_name: str,
+    quant_swiglu: tuple[float | None, float | None, float | None],
+    model_swiglu: tuple[float | None, float | None, float | None],
+    expected_swiglu: tuple[float, float, float | None],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A MiniMax layer on `AITER_TRITON_MXFP4_BF16`, and the same layer in fp32
+    from the dequantized weights, routed by vLLM's top-k.
+
+    MiniMax-M2 and MiniMax-M3 route with an ungrouped sigmoid router and a
+    correction bias (`RoutingMethodType.MiniMax2`), and MiniMax-M3 stores
+    gate/up packed ([all gates; all ups], `SWIGLUOAI_UNINTERLEAVE`). Each
+    `*_swiglu` is (alpha, beta, clamp limit): what the quantization method
+    forwards, what the model declares, and what the layer must use.
+    """
+    import vllm.distributed.parallel_state as ps
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+        get_routing_method_type,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16ExpertsMonolithic,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_weight_to_mxfp4_moe_kernel_format,
+        make_mxfp4_moe_kernel,
+        make_mxfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+        grouped_topk,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    monkeypatch.setattr(ps, "_TP", types.SimpleNamespace(world_size=1))
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+
+    num_experts, topk, num_tokens = 32, 4, 37
+    # w13 is [E, 768, 512] and w2 is [E, 512, 384]: non-square on purpose.
+    hidden_size, intermediate_size = 512, 384
+    activation = MoEActivation[activation_name]
+    backend = Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+    routing_method = get_routing_method_type("sigmoid", topk, True, None, True)
+    assert routing_method == RoutingMethodType.MiniMax2
+    torch.manual_seed(0)
+    device, dtype = "cuda", torch.bfloat16
+
+    def quantize(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        packed, scale = dynamic_mxfp4_quant(w.view(-1, w.shape[-1]))
+        shape = (*w.shape[:-1], -1)
+        return (
+            packed.view(torch.uint8).view(shape),
+            scale.view(torch.uint8).view(shape),
+        )
+
+    w13 = torch.randn(
+        num_experts, 2 * intermediate_size, hidden_size, dtype=dtype, device=device
+    )
+    w13 *= 0.05
+    # The up half is three times the gate half, so a gate/up mix-up shows.
+    w13[:, intermediate_size:] *= 3.0
+    w2 = torch.randn(
+        num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+    )
+    w2 *= 0.05
+    w13_q, w13_s = quantize(w13)
+    w2_q, w2_s = quantize(w2)
+    # The conversion rewrites the weights in place; dequantize them first.
+    w13_dq = mxfp4_dequantize(w13_q, w13_s)
+    w2_dq = mxfp4_dequantize(w2_q, w2_s)
+
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
+    router_logits = 2.0 * torch.randn(num_tokens, num_experts, device=device)
+    routing_kwargs: dict = dict(
+        e_score_correction_bias=0.5 * torch.randn(num_experts, device=device),
+        routed_scaling_factor=2.0,
+    )
+    topk_weights, topk_ids = grouped_topk(
+        x,
+        router_logits,
+        topk,
+        True,
+        num_expert_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+        **routing_kwargs,
+    )
+    ids = topk_ids.long()
+    alpha, beta, limit = expected_swiglu
+    gate_up = torch.einsum("bsnk,bk->bsn", w13_dq[ids], x.float())
+    act = swiglu(gate_up, alpha=alpha, beta=beta, limit=limit)
+    ref = torch.einsum("bshn,bsn,bs->bh", w2_dq[ids], act, topk_weights.float())
+
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=activation,
+        in_dtype=dtype,
+        device=torch.device("cuda"),
+        routing_method=routing_method,
+        router_logits_dtype=torch.float32,
+        swiglu_alpha=model_swiglu[0],
+        swiglu_beta=model_swiglu[1],
+        swiglu_limit=model_swiglu[2],
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    w13_conv, w2_conv, w13_scale, w2_scale, _, _ = (
+        convert_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=backend,
+            experts_cls=AiterW4A16ExpertsMonolithic,
+            layer=layer,
+            w13_weight=w13_q,
+            w2_weight=w2_q,
+            w13_weight_scale=w13_s,
+            w2_weight_scale=w2_s,
+        )
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        mxfp4_backend=backend,
+        w1_scale=w13_scale,
+        w2_scale=w2_scale,
+        gemm1_alpha=quant_swiglu[0],
+        gemm1_beta=quant_swiglu[1],
+        swiglu_limit=quant_swiglu[2],
+    )
+    assert quant_config is not None
+    with set_current_vllm_config(VllmConfig()):
+        kernel = make_mxfp4_moe_kernel(
+            moe_quant_config=quant_config,
+            moe_config=moe_config,
+            experts_cls=AiterW4A16ExpertsMonolithic,
+            mxfp4_backend=backend,
+        )
+        out = kernel.apply_monolithic(
+            hidden_states=x,
+            w1=w13_conv,
+            w2=w2_conv,
+            router_logits=router_logits,
+            activation=activation,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+            routing_sink=None,
+            **routing_kwargs,
+        )
+    assert isinstance(out, torch.Tensor)
+    return out.float(), ref
+
+
+@pytest.mark.parametrize(
+    "activation_name,quant_swiglu,model_swiglu,expected_swiglu",
+    [
+        pytest.param(
+            "SWIGLUOAI_UNINTERLEAVE",
+            (1.702, 1.0, 7.0),
+            _UNSET_SWIGLU,
+            (1.702, 1.0, 7.0),
+            id="minimax_m3",
+        ),
+        # A quantization method that forwards only the clamp limit.
+        pytest.param(
+            "SWIGLUOAI_UNINTERLEAVE",
+            (None, None, 7.0),
+            (1.702, 1.0, None),
+            (1.702, 1.0, 7.0),
+            id="swiglu_from_model_config",
+        ),
+        pytest.param(
+            "SWIGLUOAI_UNINTERLEAVE",
+            (1.702, None, 7.0),
+            _UNSET_SWIGLU,
+            (1.702, 0.0, 7.0),
+            id="swiglu_without_residual",
+        ),
+        pytest.param(
+            "SILU", _UNSET_SWIGLU, _UNSET_SWIGLU, (1.0, 0.0, None), id="minimax_m2"
+        ),
+    ],
+)
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm with a supported AITER install",
+)
+@torch.inference_mode()
+def test_aiter_triton_mxfp4_bf16_minimax(
+    activation_name: str,
+    quant_swiglu: tuple[float | None, float | None, float | None],
+    model_swiglu: tuple[float | None, float | None, float | None],
+    expected_swiglu: tuple[float, float, float | None],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    out, ref = _minimax_aiter_triton_mxfp4_bf16_layer(
+        monkeypatch, activation_name, quant_swiglu, model_swiglu, expected_swiglu
+    )
+    # bf16 kernel against fp32 reference: 0.0029 over 20 seeds per case. A
+    # wrong alpha, residual, clamp, gate/up layout, router, correction bias or
+    # scaling factor gives 0.086 or more; 0.015 is the log midpoint.
+    relative_error = (out - ref).norm() / ref.norm()
+    assert relative_error < 0.015, f"relative L2 error {relative_error:.4f}"
+
+
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm with a supported AITER install",
+)
+@torch.inference_mode()
+def test_aiter_triton_mxfp4_bf16_swigluoai_uninterleave_requires_clamp_limit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with pytest.raises(AssertionError, match="requires gemm1_clamp_limit"):
+        _minimax_aiter_triton_mxfp4_bf16_layer(
+            monkeypatch,
+            "SWIGLUOAI_UNINTERLEAVE",
+            (1.702, 1.0, None),
+            _UNSET_SWIGLU,
+            (1.702, 1.0, None),
+        )
 
 
 @pytest.mark.parametrize("intermediate_size_unpadded", [640, 704])
@@ -2236,6 +2565,252 @@ def test_aiter_mxfp4_moe_pad_masks_only_padding(
     for before, after in zip(weights_before, weights):
         assert torch.equal(before, after), "the MoE op modified its weights"
     torch.testing.assert_close(padded, unpadded, atol=1e-2, rtol=1e-2)
+
+
+ROCM_MXFP8_BACKEND_CONFIGS: dict[str, RocmBackendConfig] = {
+    "AITER_TRITON_MXFP8_MXFP8": {
+        "activation": "SILU",
+        "rtol": 1e-2,
+        "percent": 0.99,
+        "requires_aiter": True,
+        "requires_gfx950": False,
+        "requires_gfx942": True,
+    },
+}
+
+
+def _mxfp8_moe_reference(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    apply_router_weight_on_input: bool,
+    activation,
+) -> torch.Tensor:
+    """`torch_experts` on dequantized weights, except the intermediate
+    activation is rounded to MXFP8 before the second GEMM, like the kernel."""
+    from vllm.model_executor.layers.fused_moe.activation import apply_moe_activation
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    out = torch.zeros(x.shape[0], w2.shape[1], dtype=torch.float32, device=x.device)
+    for k in range(topk_ids.shape[1]):
+        for e in topk_ids[:, k].unique().tolist():
+            rows = (topk_ids[:, k] == e).nonzero().flatten()
+            gate = topk_weights[rows, k].float().unsqueeze(1)
+            xe = x[rows].float() * gate if apply_router_weight_on_input else x[rows]
+            h = (xe.float() @ w13[e].float().T).to(torch.bfloat16)
+            act = h.new_empty(h.shape[0], h.shape[1] // 2)
+            apply_moe_activation(activation, act, h)
+            act = mxfp8_dequantize(*mxfp8_e4m3_quantize(act)).float()
+            y = act @ w2[e].float().T
+            out[rows] += y if apply_router_weight_on_input else y * gate
+    return out.to(x.dtype)
+
+
+@pytest.mark.parametrize("backend_name", list(ROCM_MXFP8_BACKEND_CONFIGS.keys()))
+@pytest.mark.parametrize(
+    "routing_method_name,activation_name,topk,apply_router_weight_on_input",
+    [
+        ("Renormalize", "SILU", 4, False),
+        ("RenormalizeNaive", "SILU", 4, False),
+        ("MiniMax2", "SILU", 4, False),
+        ("DeepSeekV3", "SILU", 4, False),
+        ("Renormalize", "SWIGLUOAI", 4, False),
+        ("MiniMax2", "SILU", 1, True),
+    ],
+)
+@pytest.mark.parametrize("num_tokens", [1, 37, 300])
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="ROCm is required for this test")
+@torch.inference_mode()
+def test_rocm_mxfp8_moe_oracle(
+    backend_name: str,
+    routing_method_name: str,
+    activation_name: str,
+    topk: int,
+    apply_router_weight_on_input: bool,
+    num_tokens: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """MXFP8 counterpart of `test_rocm_mxfp4_moe_oracle`: the oracle picks the
+    backend and the assembled kernel matches `_mxfp8_moe_reference` on the
+    dequantized weights, routed by vLLM's top-k functions."""
+    config = ROCM_MXFP8_BACKEND_CONFIGS[backend_name]
+    if config["requires_aiter"] and not ROCM_AITER_AVAILABLE:
+        pytest.skip(f"Backend {backend_name} requires AITER")
+    if config.get("requires_gfx942") and not ROCM_GFX942:
+        pytest.skip(f"Backend {backend_name} requires GFX942")
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+        Fp8MoeBackend,
+        convert_to_fp8_moe_kernel_format,
+        make_fp8_moe_kernel,
+        make_fp8_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
+        select_mxfp8_moe_backend,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        RoutedExpertsSink,
+    )
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        fused_topk,
+    )
+    from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+        grouped_topk,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_FMOE_ENABLED", True)
+
+    # w13 is [E, 768, 512] and w2 is [E, 512, 384]: non-square on purpose.
+    num_experts, hidden_size, intermediate_size = 16, 512, 384
+    routing_method = RoutingMethodType[routing_method_name]
+    activation = MoEActivation[activation_name]
+    torch.manual_seed(42)
+    device = "cuda:0"
+
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=activation,
+        in_dtype=torch.bfloat16,
+        device="cuda",
+        routing_method=routing_method,
+        max_num_tokens=512,
+    )
+    backend, experts_cls = select_mxfp8_moe_backend(moe_config)
+    assert backend == Fp8MoeBackend[backend_name]
+
+    def quantize(*shape: int) -> tuple[torch.Tensor, torch.Tensor]:
+        w = torch.randn(*shape, dtype=torch.bfloat16, device=device) / shape[-1] ** 0.5
+        w_q, w_s = mxfp8_e4m3_quantize(w.view(-1, shape[-1]))
+        return w_q.view(shape), w_s.view(torch.uint8).view(*shape[:-1], -1)
+
+    w13_q, w13_s = quantize(num_experts, 2 * intermediate_size, hidden_size)
+    w2_q, w2_s = quantize(num_experts, hidden_size, intermediate_size)
+    # The conversion rewrites the weights in place; dequantize them first.
+    w13_dq = mxfp8_dequantize(w13_q.clone(), w13_s).to(torch.bfloat16)
+    w2_dq = mxfp8_dequantize(w2_q.clone(), w2_s).to(torch.bfloat16)
+    w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
+        experts_cls, torch.nn.Module(), w13_q, w2_q, w13_s, w2_s, None, None
+    )
+    quant_config = make_fp8_moe_quant_config(
+        fp8_backend=backend,
+        w1_scale=w13_scale,
+        w2_scale=w2_scale,
+        a1_scale=None,
+        a2_scale=None,
+        block_shape=[1, 32],
+    )
+
+    # MXFP8-representable input, so the kernel's input quantization is exact.
+    x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    x = mxfp8_dequantize(*mxfp8_e4m3_quantize(x)).to(torch.bfloat16)
+    router_logits = torch.randn(
+        num_tokens, num_experts, dtype=torch.float32, device=device
+    )
+    routing_kwargs: dict = {}
+    if routing_method in (RoutingMethodType.DeepSeekV3, RoutingMethodType.MiniMax2):
+        groups = 4 if routing_method == RoutingMethodType.DeepSeekV3 else 1
+        routing_kwargs = dict(
+            num_expert_group=groups,
+            topk_group=min(groups, 2),
+            e_score_correction_bias=0.1 * torch.randn(num_experts, device=device),
+            routed_scaling_factor=2.5,
+        )
+        topk_weights, topk_ids = grouped_topk(
+            x, router_logits, topk, True, scoring_func="sigmoid", **routing_kwargs
+        )
+    else:
+        topk_weights, topk_ids, _ = fused_topk(x, router_logits, topk, True)
+
+    captured: list[torch.Tensor] = []
+    sink = RoutedExpertsSink(moe_config, lambda ids: captured.append(ids.clone()))
+    with set_current_vllm_config(VllmConfig()):
+        kernel = make_fp8_moe_kernel(
+            moe_quant_config=quant_config,
+            moe_config=moe_config,
+            experts_cls=experts_cls,
+            fp8_backend=backend,
+        )
+        assert kernel.is_monolithic
+        out = kernel.apply_monolithic(
+            hidden_states=x,
+            w1=w13,
+            w2=w2,
+            router_logits=router_logits,
+            activation=activation,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            routing_sink=sink,
+            **routing_kwargs,
+        )
+        ref = _mxfp8_moe_reference(
+            x,
+            w13_dq,
+            w2_dq,
+            topk_weights,
+            topk_ids,
+            apply_router_weight_on_input,
+            activation,
+        )
+
+    check_accuracy(ref, out, atol=1e-2, rtol=config["rtol"], percent=config["percent"])
+    # Routed-experts capture reports the experts the reference routed to.
+    assert len(captured) == 1
+    torch.testing.assert_close(
+        captured[0].long().sort(-1).values, topk_ids.long().sort(-1).values
+    )
+
+
+def test_mxfp8_e4m3fn_to_e4m3fnuz_keeps_values():
+    """The fn -> fnuz weight conversion of gfx942 MXFP8 MoE is value-exact."""
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        dequant_mxfp8_to_bf16,
+        mxfp8_e4m3fn_to_e4m3fnuz,
+    )
+
+    gen = torch.Generator().manual_seed(0)
+    bits = torch.randint(-128, 128, (4, 64, 64), dtype=torch.int8, generator=gen)
+    bits[(bits & 0x7F) == 0x7F] = 0  # drop e4m3fn NaN encodings
+    bits[0, 0, :8] = -128  # 0x80 is -0 in fn, NaN in fnuz
+    w = bits.view(torch.float8_e4m3fn)
+    scale = torch.randint(100, 150, (4, 64, 2), dtype=torch.uint8, generator=gen)
+    scale[0, 0, 0], scale[0, 0, 1], scale[1, 0, 0] = 253, 254, 255
+
+    ref = dequant_mxfp8_to_bf16(w.clone(), scale).float()
+    w_fnuz, s_fnuz = mxfp8_e4m3fn_to_e4m3fnuz(w.clone(), scale)
+    assert w_fnuz.dtype == torch.float8_e4m3fnuz
+    assert not (w_fnuz.view(torch.int8) == -128).any()
+
+    got = (
+        w_fnuz.float().view(4, 64, 2, 32)
+        * torch.exp2(s_fnuz.float() - 127).unsqueeze(-1)
+    ).view(4, 64, 64)
+    finite = (s_fnuz != 255).repeat_interleave(32, dim=-1)
+    torch.testing.assert_close(got[finite], ref[finite], atol=0, rtol=0)
+    # 253 -> 254 stays finite; 254 and 255 cannot be bumped and become NaN.
+    assert s_fnuz[0, 0, 0] == 254
+    assert s_fnuz[0, 0, 1] == 255 and s_fnuz[1, 0, 0] == 255
 
 
 # -----------------------------------------------------------------------------
@@ -2400,15 +2975,34 @@ def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
 
 
 @pytest.mark.parametrize(
-    "moe_backend,w4a4,supported,expected",
+    "moe_backend,w4a4,supported,expected,packed,strict",
     [
         # The checkpoint's activation wins over BF16 backends listed first.
-        ("auto", True, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "CUTLASS_MXFP4_MXFP4"),
+        (
+            "auto",
+            True,
+            {"CUTLASS_MXFP4_MXFP4", "MARLIN", "EMULATION"},
+            "CUTLASS_MXFP4_MXFP4",
+            True,
+            False,
+        ),
         # No W4A4 kernel: run at BF16 rather than another quantized activation.
-        ("auto", True, {"FLASHINFER_TRTLLM_MXFP4_MXFP8", "MARLIN"}, "MARLIN"),
-        ("marlin", True, {"MARLIN"}, "MARLIN"),
+        (
+            "auto",
+            True,
+            {"FLASHINFER_TRTLLM_MXFP4_MXFP8", "MARLIN"},
+            "MARLIN",
+            False,
+            False,
+        ),
+        ("marlin", True, {"MARLIN"}, "MARLIN", False, False),
         # A BF16 checkpoint never gets its activations quantized.
-        ("auto", False, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "MARLIN"),
+        ("auto", False, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "MARLIN", False, False),
+        ("auto", False, {"EMULATION", "MARLIN"}, "MARLIN", True, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION", False, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "MARLIN", True, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION", True, True),
+        ("auto", True, {"EMULATION"}, "EMULATION", True, False),
     ],
 )
 def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
@@ -2417,13 +3011,12 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
     w4a4: bool,
     supported: set[str],
     expected: str,
+    packed: bool,
+    strict: bool,
 ):
-    """Activations run at the checkpoint's precision when a backend supports
-    it and fall back to BF16 otherwise, never to a lower precision."""
+    """Packed checkpoints prefer native BF16 to emulation outside strict mode."""
     import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Dynamic,
-    )
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
 
     def backend_to_kernel_cls(backend):
         class Experts:
@@ -2435,23 +3028,166 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
 
     monkeypatch.setattr(mxfp4_oracle, "backend_to_kernel_cls", backend_to_kernel_cls)
     monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     moe_config = make_dummy_moe_config()
     moe_config.moe_backend = moe_backend
 
-    backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(
-        moe_config, activation_key=kMxfp4Dynamic if w4a4 else None
-    )
+    activation_key = kMxfp4Dynamic if w4a4 else None
+    if packed:
+        backend = PackedMxfp4MoEMethod(moe_config, activation_key).mxfp4_backend
+    else:
+        backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(moe_config, activation_key)
 
     assert backend.name == expected
 
 
-@pytest.mark.parametrize("backend_name", ["AITER_TRITON_MXFP4_BF16", "AITER_MXFP4_FP8"])
+def _dsv4_moe_config(monkeypatch, default_vllm_config, has_hash_routing, backend):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+    from vllm.platforms import rocm
+
+    # Exercise both native MX and monolithic AITER selection on any ROCm device.
+    monkeypatch.setattr(rocm, "on_gfx950", lambda: True)
+    monkeypatch.setattr(rocm, "on_gfx1250", lambda: False)
+    monkeypatch.setattr(rocm_aiter_ops, "is_enabled", lambda: True)
+    monkeypatch.setattr(rocm_aiter_ops, "is_fused_moe_enabled", lambda: True)
+    default_vllm_config.kernel_config.moe_backend = "triton"
+    layer = FusedMoEFactory(
+        num_experts=8,
+        top_k=2,
+        hidden_size=256,
+        intermediate_size=256,
+        params_dtype=torch.bfloat16,
+        scoring_func="sqrtsoftplus",
+        e_score_correction_bias=torch.zeros(8),
+        hash_indices_table=(
+            torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+            if has_hash_routing
+            else None
+        ),
+        prefix="hash_routing_selection",
+    )
+    return layer, replace(layer.routed_experts.moe_config, moe_backend=backend)
+
+
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="ROCm backend selection")
+@pytest.mark.parametrize("has_hash_routing", [False, True])
+@pytest.mark.parametrize(
+    "backend,expected_experts",
+    [
+        ("aiter_triton_mxfp4_bf16", "AiterW4A16ExpertsMonolithic"),
+        ("aiter", "AiterMxfp4Mxfp8Experts"),
+        ("triton_unfused", "UnfusedOAITritonExperts"),
+    ],
+)
+@override_parallel_groups(SingleRankGroup())
+def test_hash_routing_backend_selection(
+    default_vllm_config,
+    monkeypatch,
+    has_hash_routing,
+    backend,
+    expected_experts,
+):
+    """Hash tables reach backend selection and hash-capable kernels."""
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_deepseek_v4_mxfp4_moe_backend,
+    )
+
+    layer, config = _dsv4_moe_config(
+        monkeypatch, default_vllm_config, has_hash_routing, backend
+    )
+    _, experts_cls = select_deepseek_v4_mxfp4_moe_backend(config)
+    assert experts_cls is not None
+    assert experts_cls.__name__ == expected_experts
+    # Monolithic kernels route internally, so they read the table from the layer.
+    assert (layer.routed_experts.hash_indices_table is not None) == has_hash_routing
+
+
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="ROCm backend selection")
+@override_parallel_groups(SingleRankGroup())
+def test_hash_routing_rejects_monolithic_without_support(
+    default_vllm_config, monkeypatch
+):
+    """A monolithic kernel that does not implement hash routing is rejected."""
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16ExpertsMonolithic,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_deepseek_v4_mxfp4_moe_backend,
+    )
+
+    monkeypatch.setattr(
+        AiterW4A16ExpertsMonolithic,
+        "_supports_hash_routing",
+        staticmethod(lambda: False),
+    )
+    _, config = _dsv4_moe_config(
+        monkeypatch, default_vllm_config, True, "aiter_triton_mxfp4_bf16"
+    )
+    with pytest.raises(ValueError, match="hash routing"):
+        select_deepseek_v4_mxfp4_moe_backend(config)
+
+
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="ROCm backend selection")
+@pytest.mark.parametrize(
+    "ep_config,has_hash_routing,rejection",
+    [
+        ({"use_ep": True, "ep_size": 8}, True, None),
+        ({"use_ep": True, "ep_size": 8, "enable_eplb": True}, True, "parallel config"),
+        ({"use_ep": True, "ep_size": 8, "dp_size": 2}, False, None),
+        ({"use_ep": True, "ep_size": 8, "dp_size": 2}, True, "hash routing"),
+        (
+            {
+                "use_ep": True,
+                "ep_size": 8,
+                "dp_size": 2,
+                "all2all_backend": "deepep_high_throughput",
+            },
+            False,
+            "parallel config",
+        ),
+    ],
+    ids=["naive_ep", "eplb", "dp_ep_ag_rs", "dp_ep_hash_routing", "dp_ep_deepep"],
+)
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_w4a16_expert_parallel_selection(
+    default_vllm_config, monkeypatch, ep_config, has_hash_routing, rejection
+):
+    """EP selects the AITER W4A16 monolithic kernel, on its own and under DP.
+
+    DP + EP rides the naive allgather/reduce-scatter prepare/finalize, so it
+    stays on this kernel; EPLB and a dispatching all2all do not. Hash routing
+    stays rejected under DP, whose all-gather does not carry `input_ids`.
+    """
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        select_deepseek_v4_mxfp4_moe_backend,
+    )
+
+    _, config = _dsv4_moe_config(
+        monkeypatch, default_vllm_config, has_hash_routing, "aiter_triton_mxfp4_bf16"
+    )
+    config = replace(
+        config, moe_parallel_config=replace(config.moe_parallel_config, **ep_config)
+    )
+    if rejection is None:
+        _, experts_cls = select_deepseek_v4_mxfp4_moe_backend(config)
+        assert experts_cls is not None
+        assert experts_cls.__name__ == "AiterW4A16ExpertsMonolithic"
+    else:
+        with pytest.raises(ValueError, match=rejection):
+            select_deepseek_v4_mxfp4_moe_backend(config)
+
+
+@pytest.mark.parametrize(
+    "backend_name",
+    ["AITER_TRITON_MXFP4_BF16", "AITER_TRITON_MXFP4_MXFP4", "AITER_MXFP4_FP8"],
+)
 @pytest.mark.parametrize("use_ep", [False, True])
 def test_aiter_mxfp4_monolithic_expert_parallel_support(
     monkeypatch: pytest.MonkeyPatch, backend_name: str, use_ep: bool
 ):
-    """Naive EP (no all-to-all) is supported by W4A16, which takes an expert_map;
-    W4A8's global routing cannot index local expert weights."""
+    """Naive EP (no all-to-all) is supported by W4A16 and W4A4, which route over
+    local experts; W4A8's global routing cannot index local expert weights."""
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
@@ -2464,6 +3200,7 @@ def test_aiter_mxfp4_monolithic_expert_parallel_support(
     )
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kFp8StaticTensorSym,
+        kMxfp4Dynamic,
         kMxfp4Static,
     )
 
@@ -2492,15 +3229,93 @@ def test_aiter_mxfp4_monolithic_expert_parallel_support(
         experts_cls,
         config,
         kMxfp4Static,
-        kFp8StaticTensorSym if backend_name == "AITER_MXFP4_FP8" else None,
+        {
+            "AITER_MXFP4_FP8": kFp8StaticTensorSym,
+            "AITER_TRITON_MXFP4_MXFP4": kMxfp4Dynamic,
+        }.get(backend_name),
         FusedMoEActivationFormat.Standard,
     )
 
-    expect_supported = not use_ep or backend_name == "AITER_TRITON_MXFP4_BF16"
+    expect_supported = not use_ep or backend_name != "AITER_MXFP4_FP8"
     assert supported is expect_supported
     if not expect_supported:
         assert reason is not None
         assert "parallel config" in reason
+
+
+_DP = {"tp_size": 2, "dp_size": 2}
+_DP_EP = {"dp_size": 2, "ep_size": 2, "use_ep": True}
+
+
+@pytest.mark.parametrize(
+    "parallel,activation,has_hash_routing,gfx1250,rejection",
+    [
+        (_DP, "SWIGLUOAI", False, False, None),
+        (_DP_EP, "SWIGLUOAI", False, False, None),
+        (
+            {**_DP_EP, "all2all_backend": "deepep_high_throughput"},
+            "SWIGLUOAI",
+            False,
+            False,
+            "parallel config",
+        ),
+        (_DP, "SWIGLUOAI", True, False, "hash routing"),
+        (_DP_EP, "SILU", False, True, "gfx1250"),
+    ],
+    ids=["dp", "dp_ep_ag_rs", "dp_ep_deepep", "dp_hash_routing", "ep_silu_gfx1250"],
+)
+def test_aiter_w4a16_monolithic_data_parallel_support(
+    monkeypatch: pytest.MonkeyPatch,
+    parallel: dict,
+    activation: str,
+    has_hash_routing: bool,
+    gfx1250: bool,
+    rejection: str | None,
+):
+    """DP attention reaches W4A16 through the naive allgather/reduce-scatter
+    prepare/finalize, so it is supported with and without EP. A dispatching
+    all2all, hash routing under DP (`input_ids` are not gathered) and EP with
+    SILU on gfx1250 (the a8w4 fallback takes no `expert_map`) are rejected."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16ExpertsMonolithic,
+    )
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEActivationFormat,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Static,
+    )
+
+    experts_cls = AiterW4A16ExpertsMonolithic
+    monkeypatch.setattr(experts_cls, "_supports_current_device", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: gfx1250)
+    config = make_dummy_moe_config(
+        num_experts=256,
+        experts_per_token=6,
+        hidden_dim=4096,
+        intermediate_size=2048,
+        activation=MoEActivation[activation],
+    )
+    config = replace(
+        config,
+        routing_method=RoutingMethodType.Renormalize,
+        has_hash_routing=has_hash_routing,
+        moe_parallel_config=replace(config.moe_parallel_config, **parallel),
+    )
+    supported, reason = experts_cls.is_supported_config(
+        experts_cls,
+        config,
+        kMxfp4Static,
+        None,
+        FusedMoEActivationFormat.Standard,
+    )
+
+    assert supported is (rejection is None), reason
+    if rejection is not None:
+        assert reason is not None and rejection in reason
 
 
 @pytest.mark.parametrize(
@@ -2755,6 +3570,670 @@ def test_emulation_a_mxfp6_moe_forward_quantizes_activations():
         "w_mxfp4_a_mxfp6_e3m2 output is bit-identical to weight-only w_mxfp4:"
         " the emulation never fake-quantized the activations"
     )
+
+
+def test_interleave_mxfp4_gate_up_bias():
+    """Triton conversion must interleave expert bias along the gate/up rows."""
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        _interleave_gate_up_rows,
+    )
+
+    bias = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.float32)
+    expected = torch.tensor([[1, 3, 2, 4], [5, 7, 6, 8]], dtype=torch.float32)
+    torch.testing.assert_close(_interleave_gate_up_rows(bias), expected)
+    torch.testing.assert_close(
+        _interleave_gate_up_rows(bias.unsqueeze(-1)),
+        expected.unsqueeze(-1),
+    )
+
+
+def test_convert_weight_to_mxfp4_cutlass_swizzles_scales_per_expert():
+    """CUTLASS W4A4 consumes the E8M0 block scales in a tiled layout.
+
+    Packed MXFP4 checkpoints (compressed-tensors, AutoRound) store flat
+    `[E, N, K // 32]` scales, so the converter has to swizzle every expert
+    while leaving the packed weights in their checkpoint form.
+    """
+    from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+        CutlassExpertsMxfp4,
+        swizzle_mxfp4_scales,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_weight_to_mxfp4_moe_kernel_format,
+    )
+
+    num_experts, hidden_size, intermediate_size = 2, 256, 128
+    w13_n = 2 * intermediate_size
+    gen = torch.Generator().manual_seed(0)
+
+    def rand_u8(*shape: int) -> torch.Tensor:
+        return torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen)
+
+    w13 = rand_u8(num_experts, w13_n, hidden_size // 2)
+    w2 = rand_u8(num_experts, hidden_size, intermediate_size // 2)
+    w13_scale = rand_u8(num_experts, w13_n, hidden_size // 32)
+    w2_scale = rand_u8(num_experts, hidden_size, intermediate_size // 32)
+
+    out_w13, out_w2, out_w13_scale, out_w2_scale, w13_bias, w2_bias = (
+        convert_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+            experts_cls=CutlassExpertsMxfp4,
+            layer=torch.nn.Module(),
+            w13_weight=w13,
+            w2_weight=w2,
+            w13_weight_scale=w13_scale,
+            w2_weight_scale=w2_scale,
+        )
+    )
+
+    # W4A4 CUTLASS reads the checkpoint packing directly; only scales move.
+    assert out_w13.data_ptr() == w13.data_ptr()
+    assert out_w2.data_ptr() == w2.data_ptr()
+    assert w13_bias is None and w2_bias is None
+
+    expected_w13_scale = torch.stack(
+        [
+            swizzle_mxfp4_scales(w13_scale[e], w13_n, hidden_size).reshape(
+                w13_n, hidden_size // 32
+            )
+            for e in range(num_experts)
+        ]
+    )
+    expected_w2_scale = torch.stack(
+        [
+            swizzle_mxfp4_scales(w2_scale[e], hidden_size, intermediate_size).reshape(
+                hidden_size, intermediate_size // 32
+            )
+            for e in range(num_experts)
+        ]
+    )
+    assert torch.equal(out_w13_scale, expected_w13_scale)
+    assert torch.equal(out_w2_scale, expected_w2_scale)
+    # A no-op here would feed the kernel scales in the wrong tile order.
+    assert not torch.equal(out_w13_scale, w13_scale)
+    assert not torch.equal(out_w2_scale, w2_scale)
+
+
+@pytest.fixture(params=["compressed_tensors", "compressed_tensors_w4a16", "inc"])
+def packed_mxfp4_quant_config(request):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.layers.quantization.inc import INCConfig
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+
+    if request.param == "native":
+        return Mxfp4Config()
+    if request.param in ("inc", "inc_w4a16", "inc_w4a16_explicit"):
+        config = {
+            "bits": 4,
+            "group_size": 32,
+            "sym": True,
+            "packing_format": "auto_round:llm_compressor",
+            "data_type": "mx_fp",
+        }
+        if request.param == "inc":
+            config.update(act_bits=4, act_group_size=32, act_data_type="mx_fp")
+        elif request.param == "inc_w4a16_explicit":
+            config["act_bits"] = 16
+        quant_config = INCConfig.from_config(config)
+    else:
+        weights = {
+            "num_bits": 4,
+            "type": "float",
+            "strategy": "group",
+            "group_size": 32,
+            "symmetric": True,
+            "dynamic": False,
+        }
+        activations = weights | {"dynamic": True}
+        if request.param == "compressed_tensors_w4a8":
+            activations |= {"num_bits": 8, "group_size": 128}
+        elif request.param == "compressed_tensors_w4a16":
+            activations = None
+        quant_config = CompressedTensorsConfig.from_config(
+            {
+                "format": "mxfp4-pack-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": weights,
+                        "input_activations": activations,
+                    }
+                },
+            }
+        )
+    return quant_config
+
+
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config,expected",
+    [("inc", kMxfp4Dynamic), ("inc_w4a16", None), ("inc_w4a16_explicit", None)],
+    indirect=["packed_mxfp4_quant_config"],
+)
+def test_inc_mxfp4_moe_uses_checkpoint_activation(
+    packed_mxfp4_quant_config, default_vllm_config, expected
+):
+    """AutoRound can omit activation metadata when it quantizes only weights."""
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    with skip_checkpoint_backend_selection():
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    assert layer.quant_method.activation_key == expected
+
+
+def test_inc_mxfp4_moe_rejects_unsupported_act_bits():
+    """Only act_bits=4 selects MXFP4 activations; others must not run as MXFP4."""
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+        INCMxfp4MoEMethod,
+    )
+
+    with pytest.raises(ValueError, match="act_bits=8"):
+        INCMxfp4MoEMethod(make_dummy_moe_config(), act_bits=8)
+
+
+@pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
+def test_inc_mxfp4_experts_are_collected_with_reload_metadata(
+    packed_mxfp4_quant_config, default_vllm_config
+):
+    """A recorded scale loader must allow its expert layer to be collected."""
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    with skip_checkpoint_backend_selection():
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    record_metadata_for_reloading(layer)
+
+    scale = layer.w2_weight_scale
+    loaded_scale = torch.full_like(scale[0], 2.0, dtype=torch.float32)
+    assert scale.weight_loader(
+        scale, loaded_scale, "w2_weight_scale", "w2", 0, return_success=True
+    )
+    assert torch.equal(scale[0], torch.full_like(scale[0], 128))
+
+    layer_ref = weakref.ref(layer)
+    del scale, layer
+    gc.collect()
+    assert layer_ref() is None
+
+
+@pytest.mark.parametrize(
+    "moe_backend,activation,strict",
+    [
+        ("deep_gemm", "mxfp8", False),
+        ("cutlass", "fp8_per_block_dynamic", False),
+        ("deep_gemm", None, False),
+        ("cutlass", None, False),
+        ("marlin", "mxfp8", True),
+    ],
+)
+def test_packed_mxfp4_rejects_incompatible_activation(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    monkeypatch,
+    moe_backend,
+    activation,
+    strict,
+):
+    """Packed loaders must use the oracle's activation and strictness checks."""
+    from vllm.config.quantization import QuantSpec
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    with pytest.raises(ValueError, match="does not support activation="):
+        _make_packed_mxfp4_layer(
+            packed_mxfp4_quant_config, moe_backend, QuantSpec(activation=activation)
+        )
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config,expected",
+    [
+        ("compressed_tensors", "CUTLASS_MXFP4_MXFP4"),
+        ("compressed_tensors_w4a16", "FLASHINFER_TRTLLM_MXFP4_BF16"),
+        ("inc", "CUTLASS_MXFP4_MXFP4"),
+        ("inc_w4a16", "FLASHINFER_TRTLLM_MXFP4_BF16"),
+    ],
+    indirect=["packed_mxfp4_quant_config"],
+)
+def test_packed_mxfp4_auto_honors_checkpoint_activation(
+    packed_mxfp4_quant_config, default_vllm_config, expected
+):
+    """Weight-only checkpoints must retain BF16 activations without an override."""
+    layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    assert layer.quant_method.mxfp4_backend.name == expected
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize(
+    "activation,expected",
+    [
+        ("mxfp4", "CUTLASS_MXFP4_MXFP4"),
+        (None, "FLASHINFER_TRTLLM_MXFP4_BF16"),
+        ("fp8_per_block_dynamic", "DEEPGEMM_MXFP4"),
+    ],
+)
+def test_packed_mxfp4_auto_honors_activation_override(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    activation,
+    expected,
+):
+    """Auto selection must follow the requested precision, including BF16."""
+    from vllm.config.quantization import QuantSpec
+
+    layer = _make_packed_mxfp4_layer(
+        packed_mxfp4_quant_config, "auto", QuantSpec(activation=activation)
+    )
+    assert layer.quant_method.mxfp4_backend.name == expected
+
+
+def test_mxfp4_cutlass_rejects_expert_bias(default_vllm_config):
+    """The common CUTLASS mapping must reject GPT-OSS's unsupported bias."""
+    from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4MoEMethod
+
+    config = replace(
+        make_dummy_moe_config(hidden_dim=256, intermediate_size=128),
+        moe_backend="cutlass",
+        has_bias=True,
+    )
+    with pytest.raises(ValueError, match="expert bias"):
+        GptOssMxfp4MoEMethod(config)
+
+
+def _make_packed_mxfp4_layer(
+    quant_config, backend, activation_override=None, *, has_bias=False
+):
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    if activation_override is not None:
+        quant_config.online_quantization_config = OnlineQuantizationConfig(
+            QuantizationConfigArgs(
+                targets={"model.layers.0.mlp.experts": activation_override}
+            )
+        )
+    config = replace(
+        make_dummy_moe_config(num_experts=2, hidden_dim=256, intermediate_size=128),
+        moe_backend=backend,
+        has_bias=has_bias,
+        activation=MoEActivation.SWIGLUOAI
+        if backend == "triton"
+        else MoEActivation.SILU,
+    )
+    manager = ExpertMapManager(
+        max_num_batched_tokens=config.max_num_tokens,
+        top_k=config.experts_per_token,
+        global_num_experts=config.num_experts,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    return RoutedExperts(
+        "model.layers.0.mlp.experts",
+        torch.bfloat16,
+        config,
+        quant_config,
+        manager,
+    )
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize("backend", ["marlin", "triton", "flashinfer_trtllm"])
+def test_packed_mxfp4_weight_only_backends_execute(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    backend,
+):
+    """Packed checkpoint names reach each backend's real weight format and GEMMs."""
+    from tests.kernels.utils import torch_experts
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
+
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(
+            packed_mxfp4_quant_config, backend, has_bias=backend == "triton"
+        )
+    method = layer.quant_method
+    assert isinstance(method, PackedMxfp4MoEMethod)
+    assert (
+        method.mxfp4_backend
+        == {
+            "marlin": Mxfp4MoeBackend.MARLIN,
+            "triton": Mxfp4MoeBackend.TRITON,
+            "flashinfer_trtllm": Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+        }[backend]
+    )
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256)
+    layer.w13_weight_scale.data.random_(122, 126)
+    layer.w2_weight_scale.data.random_(122, 126)
+    w13 = dq_mxfp4_torch(
+        layer.w13_weight_packed, layer.w13_weight_scale, torch.bfloat16
+    )
+    w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, torch.bfloat16)
+    expected_bias = None
+    if backend == "triton":
+        # SWIGLUOAI consumes adjacent gate/up rows; checkpoints store halves.
+        gate, up = w13.chunk(2, dim=1)
+        w13 = torch.stack((gate, up), dim=2).flatten(1, 2)
+        gate_bias, up_bias = layer.w13_bias.data.chunk(2, dim=1)
+        gate_bias.fill_(0.03125)
+        up_bias.fill_(-0.0625)
+        expected_bias = torch.stack((gate_bias, up_bias), dim=2).flatten(1, 2)
+    method.process_weights_after_loading(layer)
+    assert layer.w13_weight_packed is layer.w13_weight
+    assert layer.w2_weight_packed is layer.w2_weight
+    if expected_bias is not None:
+        torch.testing.assert_close(
+            layer.w13_bias, expected_bias.float(), rtol=0, atol=0
+        )
+
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda") / 10
+    ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
+    weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
+    if expected_bias is None:
+        expected = torch_experts(x, w13, w2, weights, ids, activation=layer.activation)
+    else:
+        # Triton applies bias and SwiGLU to the FP32 accumulator before rounding.
+        experts = ids[:, 0].long()
+        gate_up = torch.bmm(w13[experts].float(), x.float().unsqueeze(-1)).squeeze(-1)
+        gate_up += expected_bias[experts]
+        intermediate = swiglu(gate_up, limit=7.0, interleaved=True).to(x.dtype)
+        expected = torch.bmm(w2[experts], intermediate.unsqueeze(-1)).squeeze(-1)
+    if method.is_monolithic:
+        logits = torch.full((4, 2), -100.0, device="cuda")
+        logits.scatter_(1, ids.long(), 0.0)
+        actual = layer.forward_monolithic(x, logits)
+    else:
+        actual = layer.forward_modular(x, weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_humming(),
+    reason="Requires CUDA Humming kernels",
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config",
+    ["compressed_tensors", "compressed_tensors_w4a8", "inc"],
+    indirect=True,
+)
+@pytest.mark.parametrize("activation", [None, "mxfp8"])
+def test_packed_mxfp4_layer_activation_survives_weight_processing(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    activation,
+):
+    """Post-load processing must retain the layer's targeted activation override."""
+    from vllm.config.quantization import QuantSpec
+
+    if activation == "mxfp8" and current_platform.is_device_capability_family(90):
+        # Hopper's WGMMA kernels need FP32 activation scales, not E8M0.
+        with pytest.raises(ValueError, match="'humming' does not support activation="):
+            _make_packed_mxfp4_layer(
+                packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)
+            )
+        return
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(
+            packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)
+        )
+    layer.w13_weight_packed.data.fill_(0x12)
+    layer.w2_weight_packed.data.fill_(0x34)
+    layer.w13_weight_scale.data.fill_(125)
+    layer.w2_weight_scale.data.fill_(124)
+    layer.quant_method.process_weights_after_loading(layer)
+
+    config = layer.quant_method.moe_quant_config
+    assert config is not None
+    assert config.quant_dtype == ("float8e4m3" if activation else None)
+    assert not config.is_block_quantized
+
+
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+def test_packed_mxfp4_w4a8_executes_block_fp8(
+    packed_mxfp4_quant_config, default_vllm_config, dist_init, workspace_init
+):
+    """A real CT W4A8 layer must execute its declared block-FP8 activation."""
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a8_mxfp4 import (  # noqa: E501
+        CompressedTensorsW4A8Mxfp4MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+
+    def quant_dequant(x):
+        q, scale = per_token_group_quant_fp8(x.contiguous(), 128)
+        return (
+            (q.float().view(-1, x.shape[-1] // 128, 128) * scale[..., None])
+            .view_as(x)
+            .to(x.dtype)
+        )
+
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "deep_gemm")
+    method = layer.quant_method
+    assert isinstance(method, CompressedTensorsW4A8Mxfp4MoEMethod)
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256)
+    layer.w13_weight_scale.data.random_(122, 126)
+    layer.w2_weight_scale.data.random_(122, 126)
+    w13 = dq_mxfp4_torch(
+        layer.w13_weight_packed, layer.w13_weight_scale, torch.bfloat16
+    )
+    w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, torch.bfloat16)
+    method.process_weights_after_loading(layer)
+    assert method.moe_quant_config is not None
+    assert method.moe_quant_config.quant_dtype == torch.float8_e4m3fn
+    assert method.moe_quant_config.block_shape == [128, 128]
+
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda") / 10
+    ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
+    weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
+    expected = torch.empty_like(x)
+    quantized_x = quant_dequant(x)
+    for expert in range(2):
+        rows = ids[:, 0] == expert
+        gate, up = (quantized_x[rows] @ w13[expert].T).float().chunk(2, dim=-1)
+        intermediate = (torch.nn.functional.silu(gate) * up).to(x.dtype)
+        expected[rows] = quant_dequant(intermediate) @ w2[expert].T
+    actual = layer.forward_modular(x, weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike() or not has_quark(),
+    reason="Requires a GPU and Quark emulation support",
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config",
+    ["native", "compressed_tensors", "compressed_tensors_w4a8", "inc"],
+    indirect=True,
+)
+@pytest.mark.parametrize("activation", [None, "mxfp4"])
+def test_mxfp4_emulation_retains_layer_activation(
+    packed_mxfp4_quant_config, default_vllm_config, activation
+):
+    """Emulation must build its activation config outside the construction scope."""
+    from vllm.config.quantization import QuantSpec
+
+    layer = _make_packed_mxfp4_layer(
+        packed_mxfp4_quant_config, "emulation", QuantSpec(activation=activation)
+    )
+    config = layer.quant_method.get_fused_moe_quant_config(layer)
+    assert config.quant_dtype == activation
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike() or not has_quark(),
+    reason="Requires a GPU and Quark emulation support",
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+@pytest.mark.parametrize(
+    "strict,override",
+    [(False, None), (True, None), (False, "fp8_per_block_dynamic")],
+)
+def test_ct_w4a8_mxfp4_emulation_falls_back_only_for_checkpoint_default(
+    packed_mxfp4_quant_config, default_vllm_config, monkeypatch, strict, override
+):
+    """Unsupported FP8 falls back to BF16 or fails before weight loading."""
+    from vllm.config.quantization import QuantSpec
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    if strict or override is not None:
+        spec = QuantSpec(activation=override) if override is not None else None
+        with pytest.raises(ValueError, match="emulation.*does not support activation="):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "emulation", spec)
+    else:
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "emulation")
+        config = layer.quant_method.get_fused_moe_quant_config(layer)
+        assert config is not None
+        assert config.weight_quant_dtype == "mxfp4"
+        assert config.quant_dtype is None
+
+
+@pytest.mark.skipif(
+    not ROCM_GFX942 or not has_quark(), reason="Requires MI300 with amd-quark"
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+@pytest.mark.parametrize("strict", [False, True], ids=["fallback", "strict"])
+def test_ct_w4a8_mxfp4_auto_emulation_on_gfx942(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    monkeypatch,
+    strict,
+):
+    """Auto must preserve the supported BF16 emulation path on MI300."""
+    from tests.kernels.utils import torch_experts
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    if strict:
+        with pytest.raises(ValueError, match="emulation.*does not support activation="):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        return
+
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        inputs = torch.randn(4, 256, dtype=torch.bfloat16) / 10
+        ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32)
+        routing_weights = torch.ones(4, 1, dtype=torch.float32)
+
+    method = layer.quant_method
+    assert method.mxfp4_backend is Mxfp4MoeBackend.EMULATION
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256)
+    for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+        scale.data.fill_(124)
+    w13 = dq_mxfp4_torch(layer.w13_weight_packed, layer.w13_weight_scale, inputs.dtype)
+    w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, inputs.dtype)
+
+    method.process_weights_after_loading(layer)
+    config = method.moe_quant_config
+    assert config is not None and config.quant_dtype is None
+    expected = torch_experts(inputs, w13, w2, routing_weights, ids)
+    actual = layer.forward_modular(inputs, routing_weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU MXFP4 MoE")
+@pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
+def test_packed_mxfp4_xpu_strict_activation(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    monkeypatch,
+):
+    """Strict XPU dispatch and input preparation agree on activation precision."""
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEPrepareAndFinalizeModular,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    uses_bf16 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+    override = None
+    if uses_bf16:
+        with pytest.raises(NotImplementedError, match="No MXFP4 MoE backend supports"):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        override = QuantSpec(activation=None)
+
+    with torch.device("xpu"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto", override)
+        inputs = torch.full((4, 256), 0.125, dtype=torch.bfloat16)
+        ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32)
+        routing_weights = torch.ones(4, 1, dtype=torch.float32)
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.fill_(0x22)
+    for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+        scale.data.fill_(124)
+
+    method = layer.quant_method
+    assert method.mxfp4_backend is Mxfp4MoeBackend.XPU
+    method.process_weights_after_loading(layer)
+    config = method.moe_quant_config
+    kernel = method.moe_kernel
+    assert config is not None and kernel is not None
+    assert config.quant_dtype == (None if uses_bf16 else "mxfp4")
+    prepare_finalize = kernel.prepare_finalize
+    assert isinstance(prepare_finalize, FusedMoEPrepareAndFinalizeModular)
+    prepared, scales, *_ = prepare_finalize.prepare(
+        inputs,
+        routing_weights,
+        ids,
+        num_experts=layer.global_num_experts,
+        expert_map=layer.expert_map,
+        apply_router_weight_on_input=layer.apply_router_weight_on_input,
+        quant_config=config,
+        defer_input_quant=kernel.fused_experts.expects_unquantized_inputs,
+    )
+    if uses_bf16:
+        torch.testing.assert_close(prepared, inputs, atol=0, rtol=0)
+        assert scales is None
+    else:
+        assert prepared.shape == (4, inputs.size(-1) // 2)
+        assert scales is not None and scales.numel() > 0
+
+    output = layer.forward_modular(inputs, routing_weights, ids)
+    assert output.shape == inputs.shape
+    assert torch.isfinite(output).all()
+    assert (output > 0).all()
 
 
 # The emulation dequantizes only the batch's distinct experts, one per slot:
@@ -3030,9 +4509,10 @@ ROCM_MXFP4_ROUNDUP_CASES = [
     ("AITER_MXFP4_MXFP4", "SWIGLUOAI", 6144, 384, 6144, 384),
     # W4A4 hidden_size is still rounded to 256, unlike the intermediate.
     ("AITER_MXFP4_MXFP4", "SILU", 384, 384, 512, 384),
-    # W4A16 CK + SiTU/SILU keeps its own 128/128 carve-out.
+    # Interleaved CK backends keep the 128/128 carve-out for SiTU/SILU.
     ("AITER_MXFP4_BF16", "SITU", 384, 384, 384, 384),
     ("AITER_MXFP4_BF16", "SILU", 384, 384, 384, 384),
+    ("AITER_MXFP4_MXFP8", "SILU", 384, 384, 384, 384),
     # ... but only for those activations; anything else takes the generic ROCm arm.
     ("AITER_MXFP4_BF16", "SWIGLUOAI", 384, 384, 512, 512),
     # Backends that stay on the generic ROCm 256/256 round-up.
@@ -3080,3 +4560,438 @@ def test_rocm_mxfp4_round_up_hidden_and_intermediate(
         f"hidden {hidden_in}->{hidden} (expected {hidden_out}), "
         f"intermediate {inter_in}->{intermediate} (expected {inter_out})"
     )
+
+
+def _random_mxfp4_moe_layer(
+    num_experts: int, hidden_size: int, intermediate_size: int, device: torch.device
+) -> torch.nn.Module:
+    layer = torch.nn.Module()
+    layer.w13_weight = torch.randint(
+        0,
+        256,
+        (num_experts, 2 * intermediate_size, hidden_size // 2),
+        dtype=torch.uint8,
+        device=device,
+    )
+    layer.w2_weight = torch.randint(
+        0,
+        256,
+        (num_experts, hidden_size, intermediate_size // 2),
+        dtype=torch.uint8,
+        device=device,
+    )
+
+    # Keep the exponents near 127 (2**0) so the dequantized weights stay in a sane
+    # range and 255 (e8m0 NaN) is never hit.
+    layer.w13_weight_scale = torch.randint(
+        124,
+        131,
+        (num_experts, 2 * intermediate_size, hidden_size // 32),
+        dtype=torch.uint8,
+        device=device,
+    )
+    layer.w2_weight_scale = torch.randint(
+        124,
+        131,
+        (num_experts, hidden_size, intermediate_size // 32),
+        dtype=torch.uint8,
+        device=device,
+    )
+    layer.w13_bias = torch.randn(
+        (num_experts, 2 * intermediate_size), dtype=torch.float32, device=device
+    )
+    layer.w2_bias = torch.randn(
+        (num_experts, hidden_size), dtype=torch.float32, device=device
+    )
+    # Read off `layer`, not off the arguments, by the AITER_MXFP4_FP8 branch.
+    layer.w13_input_scale = torch.full(
+        (num_experts,), 0.1, dtype=torch.float32, device=device
+    )
+    layer.w2_input_scale = torch.full(
+        (num_experts,), 0.1, dtype=torch.float32, device=device
+    )
+    return layer
+
+
+def _mxfp4_moe_kernel_weights(
+    weight_backend: Mxfp4MoeBackend,
+    is_w4a8: bool,
+    layer: torch.nn.Module,
+    experts: slice | None = None,
+):
+    # The converter consumes the parameters it is given, so convert a copy.
+    experts = experts or slice(None)
+    sub = torch.nn.Module()
+    for name, value in vars(layer).items():
+        if isinstance(value, torch.Tensor):
+            setattr(sub, name, value[experts])
+    (
+        w13_weight,
+        w2_weight,
+        w13_scale,
+        w2_scale,
+        w13_bias,
+        w2_bias,
+    ) = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        weight_backend,
+        sub,
+        sub.w13_weight,
+        sub.w2_weight,
+        sub.w13_weight_scale,
+        sub.w2_weight_scale,
+        w13_bias=sub.w13_bias,
+        w2_bias=sub.w2_bias,
+    )
+
+    quant_config_factory = (
+        mxfp4_w4a8_moe_quant_config if is_w4a8 else mxfp4_w4a16_moe_quant_config
+    )
+    quant_config = quant_config_factory(
+        w1_scale=w13_scale,
+        w2_scale=w2_scale,
+        w1_bias=w13_bias,
+        w2_bias=w2_bias,
+    )
+    return w13_weight, w2_weight, quant_config
+
+
+@pytest.mark.skipif(
+    not (ROCM_GFX950 or ROCM_GFX1250),
+    reason="AITER MXFP4 MoE requires gfx950 or gfx1250",
+)
+@pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
+@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
+@pytest.mark.parametrize(
+    "mxfp4_backend",
+    [Mxfp4MoeBackend.AITER_MXFP4_FP8, Mxfp4MoeBackend.AITER_MXFP4_BF16],
+    ids=["w4a8", "w4a16"],
+)
+@pytest.mark.parametrize("num_experts", [32, 64, 128])
+def test_aiter_mxfp4_moe_ignores_padded_rows(
+    mxfp4_backend: Mxfp4MoeBackend,
+    num_experts: int,
+    monkeypatch: pytest.MonkeyPatch,
+    dist_init,
+) -> None:
+    """Garbage in cudagraph padding rows must not reach the unpadded outputs.
+
+    A cudagraph replay of a size-`TOKENS_PADDED` graph driven by
+    `TOKENS_UNPADDED` real tokens leaves the trailing padding row containing
+    -inf/inf/nan.
+    """
+    TOKENS_PADDED = 8
+    TOKENS_UNPADDED = 7
+
+    # `rocm_aiter_ops` snapshots the environment at import time, so setting the
+    # env var alone is not enough.
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    rocm_aiter_ops.refresh_env_variables()
+
+    set_random_seed(0)
+    device = torch.device("cuda")
+    hidden_size = 2048
+    intermediate_size = 512
+
+    num_experts = 32
+    topk = 4
+    is_w4a8 = mxfp4_backend is Mxfp4MoeBackend.AITER_MXFP4_FP8
+
+    # TODO: clean this in oracle/mxfp4.
+    # `convert_gpt_oss_weight_to_mxfp4_moe_kernel_format` maps
+    # AITER_MXFP4_BF16 onto the CK layout (`shuffle_weight_a16w4`), which the
+    # triton monolithic cannot consume -- it wants the `_swizzle_mxfp4`
+    # PrecisionConfig that the TRITON branch of the same converter produces.
+    weight_backend = (
+        Mxfp4MoeBackend.AITER_MXFP4_FP8 if is_w4a8 else Mxfp4MoeBackend.TRITON
+    )
+
+    layer = _random_mxfp4_moe_layer(num_experts, hidden_size, intermediate_size, device)
+    w13_weight, w2_weight, quant_config = _mxfp4_moe_kernel_weights(
+        weight_backend, is_w4a8, layer
+    )
+
+    hidden_states = torch.randn(
+        (TOKENS_PADDED, hidden_size), dtype=torch.bfloat16, device=device
+    )
+    gating_output = torch.randn(
+        (TOKENS_PADDED, num_experts), dtype=torch.bfloat16, device=device
+    )
+
+    hidden_states[TOKENS_UNPADDED:, 0] = float("inf")
+    hidden_states[TOKENS_UNPADDED:, 1] = float("-inf")
+    hidden_states[TOKENS_UNPADDED:, 2] = float("nan")
+
+    gating_output[TOKENS_UNPADDED:, :] = float("-inf")
+    gating_output[TOKENS_UNPADDED:, 0] = float("inf")
+    gating_output[TOKENS_UNPADDED:, 1] = float("nan")
+    gating_output[TOKENS_UNPADDED:, 2] = -float("nan")
+
+    is_padding = torch.zeros(TOKENS_PADDED, dtype=torch.bool, device=device)
+    is_padding[TOKENS_UNPADDED:] = True
+
+    # Poison memory: after `del blocks`, further `torch.empty` in routing with wrongful
+    # expert ids may read into these memory sections resulting in
+    # potential memory access fault.
+    blocks = []
+    for numel in (16, 32, 64, 128, 256, 512, 1024, 4096, 1 << 14, 1 << 16, 1 << 20):
+        blocks.append(torch.full((numel,), 100e7, dtype=torch.int32, device=device))
+    # return blocks
+    del blocks
+    torch.accelerator.synchronize()
+
+    with set_forward_context(None, get_current_vllm_config(), is_padding=is_padding):
+        if is_w4a8:
+            # AITER_MXFP4_FP8 routes through the triton monolithic expert, which
+            # does its own top-k inside `aiter.ops.triton.moe.moe_routing`.
+            output = aiter_triton_kernel_w4a8_moe_forward(
+                hidden_states=hidden_states,
+                w1=w13_weight,
+                w2=w2_weight,
+                gating_output=gating_output,
+                topk=topk,
+                renormalize=True,
+                quant_config=quant_config,
+                global_num_experts=num_experts,
+                unpadded_N_w1=2 * intermediate_size,
+                unpadded_K_w1=hidden_size,
+                unpadded_N_w2=hidden_size,
+                unpadded_K_w2=intermediate_size,
+            )
+        else:
+            output = aiter_triton_kernel_w4a16_moe_forward(
+                hidden_states=hidden_states,
+                w1=w13_weight,
+                w2=w2_weight,
+                gating_output=gating_output,
+                topk=topk,
+                renormalize=True,
+                quant_config=quant_config,
+                global_num_experts=num_experts,
+                unpadded_N_w1=2 * intermediate_size,
+                unpadded_K_w1=hidden_size,
+                unpadded_N_w2=hidden_size,
+                unpadded_K_w2=intermediate_size,
+            )
+
+    assert torch.isfinite(output[:TOKENS_UNPADDED]).all()
+
+
+# One case per routing branch of the AITER Triton MXFP4 experts.
+AITER_ROUTING_CASES: dict[str, dict[str, Any]] = {
+    "renormalize": dict(renormalize=True),
+    "softmax": dict(renormalize=False),
+    "sqrtsoftplus": dict(score_mode="sqrtsoftplus", bias=True),
+    "grouped_sigmoid": dict(
+        score_mode="sigmoid", bias=True, num_expert_group=4, topk_group=2
+    ),
+    "hash": dict(score_mode="sqrtsoftplus", hash=True),
+}
+
+
+def _aiter_routing_kwargs(
+    case: str, num_tokens: int, num_experts: int, topk: int, device: torch.device
+) -> dict[str, Any]:
+    spec = AITER_ROUTING_CASES[case]
+    kwargs: dict[str, Any] = dict(
+        renormalize=spec.get("renormalize", True),
+        score_mode=spec.get("score_mode"),
+        num_expert_group=spec.get("num_expert_group"),
+        topk_group=spec.get("topk_group"),
+        e_score_correction_bias=None,
+        routed_scaling_factor=None,
+        input_ids=None,
+        hash_indices_table=None,
+    )
+    if kwargs["score_mode"] is not None:
+        kwargs["routed_scaling_factor"] = 2.5
+    if spec.get("bias"):
+        kwargs["e_score_correction_bias"] = torch.randn(num_experts, device=device)
+    if spec.get("hash"):
+        vocab_size = 64
+        kwargs["hash_indices_table"] = torch.stack(
+            [
+                torch.randperm(num_experts, device=device)[:topk]
+                for _ in range(vocab_size)
+            ]
+        ).to(torch.int32)
+        kwargs["input_ids"] = torch.randint(
+            0, vocab_size, (num_tokens,), dtype=torch.int32, device=device
+        )
+    return kwargs
+
+
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="AITER is ROCm-only")
+@pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
+@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
+@pytest.mark.parametrize("routing", list(AITER_ROUTING_CASES))
+@pytest.mark.parametrize("ep_size", [2, 4])
+def test_aiter_w4a16_moe_expert_parallel_matches_full(
+    ep_size: int,
+    routing: str,
+    monkeypatch: pytest.MonkeyPatch,
+    dist_init,
+) -> None:
+    """Summing per-rank expert-parallel outputs must reproduce the full MoE.
+
+    Each rank holds a contiguous slice of experts and an `expert_map`; gates
+    routed to other ranks must contribute nothing (no bias, no stale rows).
+    """
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    rocm_aiter_ops.refresh_env_variables()
+
+    set_random_seed(0)
+    device = torch.device("cuda")
+    num_tokens, hidden_size, intermediate_size = 64, 2048, 512
+    num_experts, topk = 32, 4
+    local_experts = num_experts // ep_size
+
+    layer = _random_mxfp4_moe_layer(num_experts, hidden_size, intermediate_size, device)
+    hidden_states = torch.randn(
+        (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+    )
+    gating_output = torch.randn(
+        (num_tokens, num_experts), dtype=torch.bfloat16, device=device
+    )
+    routing_kwargs = _aiter_routing_kwargs(
+        routing, num_tokens, num_experts, topk, device
+    )
+
+    def forward(experts: slice | None, expert_map: torch.Tensor | None) -> torch.Tensor:
+        w13, w2, quant_config = _mxfp4_moe_kernel_weights(
+            Mxfp4MoeBackend.TRITON, False, layer, experts
+        )
+        return aiter_triton_kernel_w4a16_moe_forward(
+            hidden_states=hidden_states,
+            w1=w13,
+            w2=w2,
+            gating_output=gating_output,
+            topk=topk,
+            quant_config=quant_config,
+            global_num_experts=num_experts,
+            expert_map=expert_map,
+            unpadded_N_w1=2 * intermediate_size,
+            unpadded_K_w1=hidden_size,
+            unpadded_N_w2=hidden_size,
+            unpadded_K_w2=intermediate_size,
+            **routing_kwargs,
+        )
+
+    is_padding = torch.zeros(num_tokens, dtype=torch.bool, device=device)
+    with set_forward_context(None, get_current_vllm_config(), is_padding=is_padding):
+        full = forward(None, None).float()
+        summed = torch.zeros_like(full)
+        for rank in range(ep_size):
+            start = rank * local_experts
+            expert_map = torch.full(
+                (num_experts,), -1, dtype=torch.int32, device=device
+            )
+            expert_map[start : start + local_experts] = torch.arange(
+                local_experts, dtype=torch.int32, device=device
+            )
+            summed += forward(slice(start, start + local_experts), expert_map).float()
+
+    # Per-rank partials are rounded to bf16 before the sum.
+    torch.testing.assert_close(summed, full, atol=2e-2 * full.abs().max(), rtol=0)
+
+
+def _aiter_gate_experts(
+    hist: torch.Tensor, gather_idx: torch.Tensor, gate_scal: torch.Tensor, n_gates: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expert id and weight of each flat gate (-1 / 0 if not scheduled)."""
+    n_live = int(hist.sum())
+    experts = torch.repeat_interleave(
+        torch.arange(hist.numel(), dtype=torch.int32, device=hist.device), hist
+    )
+    gates = gather_idx[:n_live].long()
+    expert = torch.full((n_gates,), -1, dtype=torch.int32, device=hist.device)
+    weight = torch.zeros(n_gates, dtype=torch.float32, device=hist.device)
+    expert[gates] = experts
+    weight[gates] = gate_scal[:n_live].float()
+    return expert, weight
+
+
+@pytest.mark.skipif(not ROCM_AVAILABLE, reason="AITER is ROCm-only")
+@pytest.mark.skipif(not is_aiter_found_and_supported(), reason="aiter is not installed")
+@pytest.mark.skipif(torch.accelerator.device_count() == 0, reason="no gpu available")
+@pytest.mark.parametrize("routing", list(AITER_ROUTING_CASES))
+@pytest.mark.parametrize(
+    "module", [aiter_mxfp4_w4a16_moe, aiter_mxfp4_w4a4_moe], ids=["w4a16", "w4a4"]
+)
+def test_aiter_ep_local_routing_matches_global(module, routing: str) -> None:
+    """Each rank's local routing schedules exactly its share of the global gates,
+    with the same weights, and marks only those gates valid."""
+    from aiter.ops.triton.moe.moe_routing import routing as aiter_routing
+
+    set_random_seed(0)
+    device = torch.device("cuda")
+    num_tokens, num_experts, topk, ep_size = 64, 32, 4, 4
+    local_experts = num_experts // ep_size
+    n_gates = num_tokens * topk
+    gating_output = torch.randn(
+        (num_tokens, num_experts), dtype=torch.bfloat16, device=device
+    )
+    kw = _aiter_routing_kwargs(routing, num_tokens, num_experts, topk, device)
+    scale = kw["routed_scaling_factor"] or 1.0
+    bias = kw["e_score_correction_bias"]
+
+    if kw["hash_indices_table"] is not None:
+        global_rd, global_gather, _ = aiter_routing.routing_from_hash(
+            gating_output,
+            kw["hash_indices_table"],
+            kw["input_ids"],
+            topk,
+            16,
+            score_mode=kw["score_mode"],
+            renorm=kw["renormalize"],
+            routed_scaling_factor=scale,
+        )
+    elif kw["score_mode"] is not None:
+        global_rd, global_gather, _ = aiter_routing.routing(
+            gating_output,
+            topk,
+            score_mode=kw["score_mode"],
+            bias=bias.float() if bias is not None else None,
+            renorm=kw["renormalize"],
+            routed_scaling_factor=scale,
+            use_grouped_topk=kw["num_expert_group"] is not None,
+            num_expert_group=kw["num_expert_group"],
+            topk_group=kw["topk_group"],
+        )
+    else:
+        global_rd, global_gather, _ = aiter_routing.routing(
+            gating_output, topk, sm_first=not kw["renormalize"]
+        )
+    global_expert, global_weight = _aiter_gate_experts(
+        global_rd.expt_hist, global_gather, global_rd.gate_scal, n_gates
+    )
+    assert (global_expert >= 0).all()
+
+    for rank in range(ep_size):
+        start = rank * local_experts
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device=device)
+        expert_map[start : start + local_experts] = torch.arange(
+            local_experts, dtype=torch.int32, device=device
+        )
+        rd, gather_idx, _, gate_valid = module._aiter_ep_local_routing(
+            gating_output,
+            topk,
+            kw["renormalize"],
+            expert_map,
+            local_experts,
+            score_mode=kw["score_mode"],
+            bias=bias,
+            routed_scaling_factor=scale,
+            num_expert_group=kw["num_expert_group"],
+            topk_group=kw["topk_group"],
+            input_ids=kw["input_ids"],
+            hash_indices_table=kw["hash_indices_table"],
+        )
+        local_expert, local_weight = _aiter_gate_experts(
+            rd.expt_hist, gather_idx, rd.gate_scal, n_gates
+        )
+        owned = (global_expert >= start) & (global_expert < start + local_experts)
+        torch.testing.assert_close(
+            local_expert, torch.where(owned, global_expert - start, -1)
+        )
+        torch.testing.assert_close(local_weight, torch.where(owned, global_weight, 0))
+        torch.testing.assert_close(gate_valid.bool(), owned)

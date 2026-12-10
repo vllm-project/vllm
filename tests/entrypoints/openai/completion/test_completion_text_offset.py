@@ -5,7 +5,10 @@ import json
 
 import pytest
 
-from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+from vllm.entrypoints.generate.base.protocol import (
+    RequestResponseMetadata,
+    StreamOptions,
+)
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.inputs import tokens_input
@@ -113,3 +116,210 @@ def test_non_stream_response_omits_null_prompt_tokens_details():
     )
 
     assert "prompt_tokens_details" not in response.model_dump()["usage"]
+
+
+PROMPT_IDS = [9, 1, 2, 3]
+
+
+def _aborted_output(prompt_logprobs) -> RequestOutput:
+    """A request aborted mid-prefill: prompt logprobs cover only the processed
+    prompt tokens, or none of them, and nothing was generated."""
+    return RequestOutput(
+        request_id="r",
+        prompt="Hi",
+        prompt_token_ids=PROMPT_IDS,
+        prompt_logprobs=prompt_logprobs,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="",
+                token_ids=[],
+                cumulative_logprob=None,
+                logprobs=[],
+                finish_reason="abort",
+            )
+        ],
+        finished=True,
+    )
+
+
+def _echo_request(stream: bool) -> CompletionRequest:
+    return CompletionRequest(
+        model="m",
+        prompt=PROMPT_IDS,
+        max_tokens=8,
+        logprobs=0,
+        echo=True,
+        stream=stream,
+        return_tokens_as_token_ids=True,
+    )
+
+
+@pytest.mark.parametrize("prompt_logprobs", [[None], [None, _logprobs(0)], None])
+def test_echo_logprobs_of_request_aborted_mid_prefill(prompt_logprobs):
+    response = _serving().request_output_to_completion_response(
+        [_aborted_output(prompt_logprobs)],
+        _echo_request(stream=False),
+        "r",
+        0,
+        "m",
+        None,
+        RequestResponseMetadata(request_id="r"),
+    )
+
+    choice = response.choices[0]
+    assert choice.finish_reason == "abort"
+    assert choice.logprobs is not None
+    assert len(choice.logprobs.tokens) == len(PROMPT_IDS)
+    # Prompt positions the engine never reached have no logprob
+    assert choice.logprobs.token_logprobs[2:] == [None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_logprobs", [[None], [None, _logprobs(0)], None])
+async def test_stream_echo_logprobs_of_request_aborted_mid_prefill(prompt_logprobs):
+    async def results():
+        yield 0, _aborted_output(prompt_logprobs)
+
+    tokens = []
+    async for line in _serving().completion_stream_generator(
+        _echo_request(stream=True),
+        [tokens_input(PROMPT_IDS, prompt="Hi")],
+        results(),
+        "r",
+        0,
+        "m",
+        num_prompts=1,
+        tokenizer=None,
+        request_metadata=RequestResponseMetadata(request_id="r"),
+    ):
+        data = line.removeprefix("data: ").strip()
+        assert '"error"' not in data
+        if data == "[DONE]":
+            continue
+        for choice in json.loads(data)["choices"]:
+            if choice["logprobs"] is not None:
+                tokens += choice["logprobs"]["tokens"]
+
+    assert len(tokens) == len(PROMPT_IDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_tokens", [0, 8])
+async def test_stream_echo_without_logprobs_skips_prompt_padding(
+    monkeypatch, max_tokens
+):
+    def pad(*args):
+        raise AssertionError("prompt logprobs padded without logprobs requested")
+
+    monkeypatch.setattr(
+        "vllm.entrypoints.openai.completion.serving._padded_prompt_logprobs", pad
+    )
+    request = _echo_request(stream=True)
+    request.logprobs = None
+    request.max_tokens = max_tokens
+
+    async def results():
+        yield 0, _aborted_output(None)
+
+    async for line in _serving().completion_stream_generator(
+        request,
+        [tokens_input(PROMPT_IDS, prompt="Hi")],
+        results(),
+        "r",
+        0,
+        "m",
+        num_prompts=1,
+        tokenizer=None,
+        request_metadata=RequestResponseMetadata(request_id="r"),
+    ):
+        data = line.removeprefix("data: ").strip()
+        assert '"error"' not in data
+        if data != "[DONE]":
+            assert all(c["logprobs"] is None for c in json.loads(data)["choices"])
+
+
+def _echo_only_output() -> RequestOutput:
+    """Echo-only: the engine still samples one token, which the response drops."""
+    return RequestOutput(
+        request_id="r",
+        prompt="Hi",
+        prompt_token_ids=PROMPT_IDS,
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="",
+                token_ids=[7],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="length",
+            )
+        ],
+        finished=True,
+    )
+
+
+def _echo_only_request(stream: bool) -> CompletionRequest:
+    return CompletionRequest(
+        model="m",
+        prompt="Hi",
+        max_tokens=0,
+        echo=True,
+        return_token_ids=True,
+        stream=stream,
+    )
+
+
+def test_echo_only_usage_omits_the_internal_sample():
+    response = _serving().request_output_to_completion_response(
+        [_echo_only_output()],
+        _echo_only_request(stream=False),
+        "r",
+        0,
+        "m",
+        None,
+        RequestResponseMetadata(request_id="r"),
+    )
+
+    assert response.usage.prompt_tokens == len(PROMPT_IDS)
+    assert response.usage.completion_tokens == 0
+    assert response.usage.total_tokens == len(PROMPT_IDS)
+    assert response.choices[0].token_ids == []
+
+
+@pytest.mark.asyncio
+async def test_stream_echo_only_usage_omits_the_internal_sample():
+    async def results():
+        yield 0, _echo_only_output()
+
+    request = _echo_only_request(stream=True)
+    request.stream_options = StreamOptions(include_usage=True)
+
+    usage = None
+    chunk_token_ids = None
+    async for line in _serving().completion_stream_generator(
+        request,
+        [tokens_input(PROMPT_IDS, prompt="Hi")],
+        results(),
+        "r",
+        0,
+        "m",
+        num_prompts=1,
+        tokenizer=None,
+        request_metadata=RequestResponseMetadata(request_id="r"),
+    ):
+        data = line.removeprefix("data: ").strip()
+        if data == "[DONE]":
+            continue
+        chunk = json.loads(data)
+        if chunk.get("usage") is not None:
+            usage = chunk["usage"]
+        for choice in chunk["choices"]:
+            if choice.get("token_ids") is not None:
+                chunk_token_ids = choice["token_ids"]
+
+    assert usage is not None
+    assert usage["completion_tokens"] == 0
+    assert usage["total_tokens"] == len(PROMPT_IDS)
+    assert chunk_token_ids == []

@@ -489,7 +489,7 @@ class _AutomaticTritonJitKernel(VllmTritonJitKernel[TritonCompileKey]):
         if any(
             isinstance(node, ast.Call)
             and (get_ast_full_name(node.func) or "").split(".")[-1]
-            in {"WarmupIntRange", "WarmupChoices", "_when"}
+            in {"WarmupIntRange", "WarmupChoices"}
             for node in ast.walk(cases_node)
         ):
             return self._expand_warmup_cases(provider, *args, **kwargs)

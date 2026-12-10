@@ -15,6 +15,8 @@ mod model_names;
 mod render;
 mod routes;
 mod runtime;
+#[cfg(test)]
+mod serve_tests;
 mod server_info;
 mod state;
 mod tls;
@@ -32,10 +34,10 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::Request;
 pub use config::{
-    AccessLogConfig, ApiServerOptions, Config, CoordinatorMode, CorsConfig,
-    DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DefaultMmLoras, HttpListenerMode, LoraModulePath,
-    OutputLogConfig, OutputLogging, TlsConfig,
+    AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT,
+    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
+    HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
@@ -43,6 +45,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+use openssl::ssl::SslContext;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -53,18 +56,22 @@ use tonic::transport::Server as TonicServer;
 use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
-use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_model_backends};
+use vllm_chat::multimodal::MmProcessorCache;
+use vllm_chat::{ChatLlm, LoadModelBackendsOptions, LoadedModelBackends, load_model_backends};
 pub use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
+    RendererSelection,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
-use vllm_llm::EngineCoreLlm;
+pub use vllm_llm::AdmissionLimits;
+use vllm_llm::{EngineCoreLlm, Llm};
 pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
 use vllm_text::TextLlm;
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
+use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
 use crate::state::AppState;
 
@@ -109,133 +116,24 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
     }
 }
 
-/// Build the shared application state for one configured model and one engine
-/// client, including any static LoRA adapters from `--lora-modules`.
-async fn build_state(config: &Config) -> Result<Arc<AppState>> {
-    // Fix the histogram buckets before the engine connection records metrics.
-    METRICS.set_custom_histogram_buckets(config.custom_histogram_buckets.clone());
-
-    // If no served names are specified, fall back to the backend model path so
-    // that the API always has at least one valid model ID. Use the same primary
-    // public name for frontend-side metrics labels.
-    let served_model_names = effective_served_model_names(&config.model, &config.served_model_name);
-    let metrics_model_name = served_model_names[0].clone();
-
-    // Load both backends from the same model metadata so they stay in sync.
-    let loaded = load_model_backends(
-        &config.model,
-        LoadModelBackendsOptions {
-            revision: config.revision.clone(),
-            tokenizer: config.tokenizer.clone(),
-            hf_config: config.hf_config.clone(),
-            skip_tokenizer_init: config.skip_tokenizer_init,
-            hf_token: config.hf_token.clone(),
-            hf_overrides: config.hf_overrides.clone(),
-            generation_config: config.generation_config,
-            override_generation_config: config.override_generation_config.clone(),
-            renderer: config.renderer,
-            language_model_only: config.language_model_only,
-            chat_template: config.chat_template.clone(),
-            trust_request_chat_template: config.trust_request_chat_template,
-            chat_template_content_format: config.chat_template_content_format,
-            default_chat_template_kwargs: config
-                .default_chat_template_kwargs
-                .clone()
-                .unwrap_or_default(),
-            limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
-        },
-    )
-    .await
-    .context("failed to create chat/text backends")?;
-    let text_backend = loaded.text_backend;
-    let chat_backend = loaded.chat_backend;
-
-    let coordinator_mode = config.effective_coordinator_mode(text_backend.is_moe());
-    info!(
-        engine_count = config.engine_count(),
-        model_is_moe = text_backend.is_moe(),
-        ?coordinator_mode,
-        "resolved coordinator mode"
-    );
-
-    let client = EngineCoreClient::connect(EngineCoreClientConfig {
-        transport_mode: config.transport_mode.clone(),
-        coordinator_mode,
-        model_name: metrics_model_name.clone(),
-        client_index: 0,
-        engine_stats_enabled: !config.disable_log_stats,
-    })
-    .await
-    .context("failed to connect to engine core")?;
-    let server_info = ServerInfoSnapshot::new(config, &client);
-    let system_fingerprint = config
-        .fingerprint_mode
-        .fingerprint(&client.ready_responses(), client.data_parallel_size());
-
-    let llm = EngineCoreLlm::new(client)
-        .with_log_stats(config.log_stats_interval.filter(|_| !config.disable_log_stats))
-        .with_request_id_randomization(!config.disable_request_id_randomization)
-        .with_stream_interval(config.stream_interval);
-    let text = TextLlm::new(llm, text_backend)
-        .with_served_model_name(metrics_model_name)
-        .with_max_logprobs(config.max_logprobs)
-        .with_structured_outputs_backend(config.structured_outputs_backend);
-
-    let chat = ChatLlm::new(text, chat_backend)
-        .with_tool_call_parser(config.tool_call_parser.clone())
-        .with_reasoning_parser(config.reasoning_parser.clone())
-        .with_tool_strict_level(config.tool_strict_level)
-        .with_reasoning_effort_map(
-            config
-                .reasoning_effort_map
-                .iter()
-                .map(|(effort, value)| (effort.as_str().to_owned(), value.clone()))
-                .collect(),
-        )
-        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none);
-
-    let state = Arc::new(
-        AppState::new(served_model_names, chat)
-            .with_model_path(config.model.clone())
-            .with_api_server_options(config.api_server_options)
-            .with_system_fingerprint(system_fingerprint)
-            .with_server_info(server_info)
-            .with_api_keys(config.api_keys.clone())
-            .with_cors(config.cors.clone())
-            .with_access_log(config.access_log.clone())
-            .with_profiler(config.profiler.clone())
-            .with_default_mm_lora_modalities(config.default_mm_loras.keys().copied().collect()),
-    );
-
-    // Load operator-configured static LoRA adapters before serving, failing
-    // startup on any error like Python's `init_static_loras` does.
-    lora::load_static_loras(&state, &config.lora_modules, &config.default_mm_loras).await?;
-
-    Ok(state)
+/// What a server prepares before it builds its [`Llm`].
+struct Prepared {
+    tls_config: Option<SslContext>,
+    backends: LoadedModelBackends,
 }
 
-/// Run the OpenAI-compatible HTTP server until the supplied shutdown token is
-/// cancelled.
-///
-/// The server owns one `vllm-chat` facade, which in turn owns the lower
-/// `vllm-text` and `vllm-llm` layers, and shuts them down before returning.
-pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
-    serve_with_router_extension(config, shutdown, |router| router).await
-}
-
-/// Run the OpenAI-compatible HTTP server with an opt-in router extension.
-///
-/// The extension receives the finalized vLLM router and can merge additional
-/// routes before the server starts accepting requests.
-pub async fn serve_with_router_extension<F>(
-    config: Config,
-    shutdown: CancellationToken,
-    extend_router: F,
-) -> Result<()>
-where
-    F: FnOnce(Router) -> Router,
-{
-    config.validate().context("invalid OpenAI frontend configuration")?;
+/// Run the startup checks that need neither a listener nor the [`Llm`]:
+/// validate the configuration, build the TLS config, and load the model's chat
+/// and text backends.
+async fn prepare(
+    config: &ServerConfig,
+    registry: &ModelRegistry,
+    llm: &LlmSource,
+) -> Result<Prepared> {
+    config.validate(registry).context("invalid OpenAI frontend configuration")?;
+    if let LlmSource::EngineCore(engine_core) = llm {
+        (engine_core.validate(config)).context("invalid engine-core configuration")?;
+    }
 
     // Build the TLS server config once, up front, so a bad cert/key fails fast
     // before the (potentially long) engine handshake.
@@ -246,10 +144,310 @@ where
         .transpose()
         .context("invalid TLS configuration")?;
 
-    // Also check shutdown during the (potentially long) startup handshake and
-    // static LoRA loading.
-    let state = tokio::select! {
-        result = build_state(&config) => result?,
+    // Load both backends from the same model metadata so they stay in sync.
+    let backends = load_model_backends(
+        &config.model,
+        LoadModelBackendsOptions {
+            revision: config.revision.clone(),
+            tokenizer: config.tokenizer.clone(),
+            hf_config: config.hf_config.clone(),
+            skip_tokenizer_init: config.skip_tokenizer_init,
+            hf_token: config.hf_token.clone(),
+            hf_overrides: config.hf_overrides.clone(),
+            generation_config: config.generation_config,
+            override_generation_config: config.override_generation_config.clone(),
+            renderer: config.renderer.clone(),
+            tool_call_parser: config.tool_call_parser.clone(),
+            reasoning_parser: config.reasoning_parser.clone(),
+            language_model_only: config.language_model_only,
+            chat_template: config.chat_template.clone(),
+            trust_request_chat_template: config.trust_request_chat_template,
+            chat_template_content_format: config.chat_template_content_format,
+            default_chat_template_kwargs: config
+                .default_chat_template_kwargs
+                .clone()
+                .unwrap_or_default(),
+            limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
+            mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            media_access: config.media_access.clone(),
+        },
+        registry,
+    )
+    .await
+    .context("failed to create chat/text backends")?;
+    Ok(Prepared {
+        tls_config,
+        backends,
+    })
+}
+
+/// Build the shared application state for one configured model, its loaded
+/// `backends`, and its [`Llm`]. When the server drives engine-core itself,
+/// connect to it here and load any static LoRA adapters from `--lora-modules`.
+async fn build_state(
+    config: &ServerConfig,
+    llm: LlmSource,
+    backends: LoadedModelBackends,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
+) -> Result<Arc<AppState>> {
+    // If no served names are specified, fall back to the backend model path so
+    // that the API always has at least one valid model ID. Use the same primary
+    // public name for frontend-side metrics labels.
+    let served_model_names = effective_served_model_names(&config.model, &config.served_model_name);
+    let metrics_model_name = served_model_names[0].clone();
+    let LoadedModelBackends {
+        text_backend,
+        chat_backend,
+    } = backends;
+
+    let (llm, engine_core) = match llm {
+        LlmSource::EngineCore(engine_core) => {
+            let (llm, server_info) = connect_engine_core(
+                config,
+                &engine_core,
+                mm_processor_cache.as_deref(),
+                text_backend.is_moe(),
+                metrics_model_name.clone(),
+            )
+            .await?;
+            (
+                Box::new(llm) as Box<dyn Llm>,
+                Some((engine_core, server_info)),
+            )
+        }
+        LlmSource::Provided(llm) => {
+            // Its reader count comes from the engine-core handshake.
+            if mm_processor_cache.is_some() {
+                bail!("the shm multimodal processor cache requires an engine-core `Llm`");
+            }
+            (llm, None)
+        }
+    };
+    let system_fingerprint = config.fingerprint_mode.fingerprint(llm.info().fingerprint.as_ref());
+    let text = TextLlm::from_boxed(llm, text_backend)
+        .with_served_model_name(metrics_model_name)
+        .with_max_logprobs(config.max_logprobs)
+        .with_structured_outputs_backend(config.structured_outputs_backend);
+
+    let chat = ChatLlm::new(text, chat_backend)
+        .with_tool_strict_level(config.tool_strict_level)
+        .with_reasoning_effort_map(
+            config
+                .reasoning_effort_map
+                .iter()
+                .map(|(effort, value)| (effort.as_str().to_owned(), value.clone()))
+                .collect(),
+        )
+        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
+        .with_mm_processor_cache(mm_processor_cache);
+
+    let decisions = match config.decisions_read_strategy {
+        Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
+            .inspect_err(|error| warn!("/v1/systemone and /v1/decisions are off: {error}"))
+            .ok(),
+        None => None,
+    };
+
+    let mut state = AppState::new(served_model_names, chat)
+        .with_model_path(config.model.clone())
+        .with_api_server_options(config.api_server_options)
+        .with_api_keys(config.api_keys.clone())
+        .with_cors(config.cors.clone())
+        .with_access_log(config.access_log.clone())
+        .with_system_fingerprint(system_fingerprint)
+        .with_decisions(decisions);
+    if let Some((engine_core, server_info)) = &engine_core {
+        state = (state.with_engine_core_client())
+            .with_server_info(server_info.clone())
+            .with_profiler(engine_core.profiler.clone())
+            .with_default_mm_lora_modalities(
+                engine_core.default_mm_loras.keys().copied().collect(),
+            );
+    }
+    let state = Arc::new(state);
+
+    if let Some((engine_core, _)) = &engine_core {
+        // Load operator-configured static LoRA adapters before serving, failing
+        // startup on any error like Python's `init_static_loras` does.
+        lora::load_static_loras(
+            &state,
+            &engine_core.lora_modules,
+            &engine_core.default_mm_loras,
+        )
+        .await?;
+    }
+
+    Ok(state)
+}
+
+/// Connect to engine-core as `engine_core` describes and drive it through an
+/// [`EngineCoreLlm`].
+async fn connect_engine_core(
+    config: &ServerConfig,
+    engine_core: &EngineCoreConfig,
+    mm_processor_cache: Option<&MmProcessorCache>,
+    model_is_moe: bool,
+    metrics_model_name: String,
+) -> Result<(EngineCoreLlm, ServerInfoSnapshot)> {
+    let coordinator_mode = engine_core.effective_coordinator_mode(model_is_moe);
+    info!(
+        engine_count = engine_core.engine_count(),
+        model_is_moe,
+        ?coordinator_mode,
+        "resolved coordinator mode"
+    );
+
+    // Fix the histogram buckets before the engine connection records metrics.
+    METRICS.set_custom_histogram_buckets(engine_core.custom_histogram_buckets.clone());
+    let client = EngineCoreClient::connect(EngineCoreClientConfig {
+        transport_mode: engine_core.transport_mode.clone(),
+        coordinator_mode,
+        model_name: metrics_model_name,
+        client_index: 0,
+        engine_stats_enabled: !engine_core.disable_log_stats,
+        assign_kv_event_addresses: config.grpc_listener_mode.is_some(),
+    })
+    .await
+    .context("failed to connect to engine core")?;
+    let server_info = ServerInfoSnapshot::new(config, engine_core, &client);
+
+    // The handshake is complete, so the engine world size (TP * PP) is known:
+    // teach the shm cache its reader count before serving traffic. Until this
+    // runs, all cache operations safely fall back to sending items inline.
+    if let Some(cache) = mm_processor_cache {
+        // A dense headless rank reports DP=1. Coordinated ranks keep the
+        // deployment DP size and their workers have no shared cache receiver.
+        let engine = client.ready_response();
+        if engine.effective_data_parallel_size == 1 {
+            let n_readers = engine.world_size as u32;
+            info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
+            cache.set_n_readers(n_readers);
+        } else {
+            warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
+        }
+        // Any workers using the segment have opened it by now.
+        cache.unlink_name();
+    }
+
+    let llm = EngineCoreLlm::new(client)
+        .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
+        .with_request_id_randomization(!engine_core.disable_request_id_randomization)
+        .with_stream_interval(engine_core.stream_interval)
+        .with_admission_limits(engine_core.admission_limits);
+    Ok((llm, server_info))
+}
+
+/// Extra routes merged into the finalized vLLM router.
+type RouterExtension = Box<dyn FnOnce(Router) -> Router + Send>;
+
+/// Where the server's [`Llm`] comes from.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "built once per server, so boxing the config would only burden callers"
+)]
+pub enum LlmSource {
+    /// The server connects to engine-core and serves it through an
+    /// [`EngineCoreLlm`].
+    EngineCore(EngineCoreConfig),
+    /// A caller-built `Llm`, such as a router over several engines or a client
+    /// for a remote one. The server treats it as opaque, even when it is an
+    /// [`EngineCoreLlm`]: routes and gRPC services that drive the engine-core
+    /// client directly are not served.
+    ///
+    /// The server shuts it down after serving. If startup fails or is
+    /// cancelled, it is dropped without [`Llm::shutdown`], so its `Drop` must
+    /// release what it holds.
+    Provided(Box<dyn Llm>),
+}
+
+/// The OpenAI-compatible HTTP server, with an optional gRPC server.
+///
+/// The server owns one `vllm-chat` facade, which in turn owns the lower
+/// `vllm-text` and `vllm-llm` layers, and shuts them down before returning.
+pub struct Server {
+    config: ServerConfig,
+    llm: LlmSource,
+    registry: ModelRegistry,
+    extend_router: RouterExtension,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
+}
+
+impl Server {
+    /// Serve the `Llm` that `llm` describes, configured by `config`, with the
+    /// model families in `registry`.
+    pub fn new(config: ServerConfig, llm: LlmSource, registry: ModelRegistry) -> Self {
+        Self {
+            config,
+            llm,
+            registry,
+            extend_router: Box::new(|router| router),
+            mm_processor_cache: None,
+        }
+    }
+
+    /// Add an opt-in router extension.
+    ///
+    /// The extension receives the finalized vLLM router and can merge additional
+    /// routes before the server starts accepting requests.
+    pub fn router_extension(
+        mut self,
+        extend_router: impl FnOnce(Router) -> Router + Send + 'static,
+    ) -> Self {
+        self.extend_router = Box::new(extend_router);
+        self
+    }
+
+    /// Share a shm multimodal processor cache with the engine's workers, which
+    /// must have opened its segment by the end of the engine-core handshake.
+    /// Requires [`LlmSource::EngineCore`].
+    pub fn with_mm_processor_cache(
+        mut self,
+        mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    ) -> Self {
+        self.mm_processor_cache = mm_processor_cache;
+        self
+    }
+
+    /// Run the startup checks of [`Self::serve`] that need neither a listener
+    /// nor the [`Llm`], then return without listening or connecting to
+    /// engine-core.
+    pub async fn dry_run(self) -> Result<()> {
+        prepare(&self.config, &self.registry, &self.llm).await.map(drop)
+    }
+
+    /// Run the server until the supplied shutdown token is cancelled.
+    pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
+        serve(
+            self.config,
+            self.llm,
+            self.registry,
+            self.mm_processor_cache,
+            shutdown,
+            self.extend_router,
+        )
+        .await
+    }
+}
+
+async fn serve(
+    config: ServerConfig,
+    llm: LlmSource,
+    registry: ModelRegistry,
+    mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    shutdown: CancellationToken,
+    extend_router: RouterExtension,
+) -> Result<()> {
+    let manages_engine =
+        matches!(&llm, LlmSource::EngineCore(engine_core) if engine_core.manages_engine);
+
+    // Also check shutdown during the (potentially long) model loading, startup
+    // handshake and static LoRA loading.
+    let (tls_config, state) = tokio::select! {
+        result = async {
+            let Prepared { tls_config, backends } = prepare(&config, &registry, &llm).await?;
+            let state = build_state(&config, llm, backends, mm_processor_cache).await?;
+            anyhow::Ok((tls_config, state))
+        } => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
@@ -264,6 +462,12 @@ where
         .await
         .context("failed to bind listener for OpenAI server")?;
     let bind_address = listener.local_addr_display()?;
+
+    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
+    // token. Caller cancellation propagates into both protocols; if either
+    // protocol exits first, we cancel this child token so its sibling also
+    // begins a graceful drain.
+    let server_shutdown = shutdown.child_token();
 
     // Optionally bind the gRPC Inference server on a separate port. Bind
     // synchronously here so bind errors (port in use, permission denied, ...)
@@ -280,28 +484,38 @@ where
             .map(tls::build_grpc_server_config)
             .transpose()
             .context("invalid gRPC TLS configuration")?;
+        let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
         let (health_reporter, health_service) = health_reporter();
+        // Control and KvEvents drive the engine-core client directly, so they
+        // are only served over an `EngineCoreLlm`.
+        let has_engine_core = state.has_engine_core_client();
+        let control_service = has_engine_core.then(|| {
+            grpc::ControlGrpcService::new(
+                grpc::ControlServiceImpl::new(state.clone())
+                    .with_engine_shutdown(manages_engine.then(|| shutdown.clone())),
+            )
+            .max_decoding_message_size(message_limit)
+        });
+        let kv_events_service = has_engine_core.then(|| {
+            grpc::KvEventsGrpcService::new(grpc::KvEventsServiceImpl::new(
+                state.clone(),
+                server_shutdown.clone(),
+            ))
+        });
         let engine_health = grpc::EngineHealth::subscribe(state.llm());
-        let health_monitor = grpc::HealthMonitor::register(health_reporter, engine_health).await;
-        let control_service = grpc::ControlGrpcService::new(
-            grpc::ControlServiceImpl::new(state.clone())
-                .with_engine_shutdown(config.manages_engine.then(|| shutdown.clone())),
-        )
-        .max_decoding_message_size(DEFAULT_REQUEST_BODY_LIMIT_BYTES);
+        let health_monitor =
+            grpc::HealthMonitor::register(health_reporter, engine_health, has_engine_core).await;
         let inference_service =
             grpc::InferenceGrpcService::new(grpc::InferenceServiceImpl::new(state.clone()))
-                .max_decoding_message_size(DEFAULT_REQUEST_BODY_LIMIT_BYTES);
-        let render_service =
-            grpc::RenderGrpcService::new(grpc::RenderServiceImpl::new(state.clone()))
-                .max_decoding_message_size(DEFAULT_REQUEST_BODY_LIMIT_BYTES);
+                .max_decoding_message_size(message_limit);
         let svc = TonicServer::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
             .layer(middleware::request_runtime_layer(state.clone()))
             .add_service(health_service)
-            .add_service(control_service)
+            .add_optional_service(control_service)
             .add_service(inference_service)
-            .add_service(render_service);
+            .add_optional_service(kv_events_service);
         Some((addr, grpc_listener, svc, grpc_tls, health_monitor))
     } else {
         None
@@ -314,11 +528,6 @@ where
     };
     let model = model.as_str();
 
-    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
-    // token. Caller cancellation propagates into both protocols; if either
-    // protocol exits first, we cancel this child token so its sibling also
-    // begins a graceful drain.
-    let server_shutdown = shutdown.child_token();
     let force_shutdown = CancellationToken::new();
     let shutdown_deadline = Arc::new(OnceLock::new());
     let health_fut = monitor_llm_health(
@@ -496,6 +705,14 @@ where
     drop(listener);
     graceful.shutdown().await;
     Ok(())
+}
+
+/// The registry with the model families built into `vllm-chat`, for tests.
+#[cfg(test)]
+pub(crate) fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(vllm_chat::register_builtin_models);
+    registry
 }
 
 #[cfg(test)]
