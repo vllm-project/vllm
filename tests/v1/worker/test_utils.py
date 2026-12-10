@@ -1570,7 +1570,7 @@ def test_clearing_kv_caches_releases_their_allocation():
         config, [new_kv_cache_group(["layer"], spec)], num_blocks=4
     )
     kv_caches = allocate_kv_cache(kv_config, torch.device("cpu"), KVCacheLayout.LBNHC)
-    allocation = weakref.ref(kv_caches.memory.pools[0])
+    allocation = weakref.ref(kv_caches.memory.allocations[0])
     kv_caches.clear()
     assert allocation() is None
 

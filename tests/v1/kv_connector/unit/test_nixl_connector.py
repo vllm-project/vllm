@@ -2853,8 +2853,8 @@ def test_register_kv_caches(
         assert mock_wrapper_instance.get_reg_descs.called
         caches_data, _ = mock_wrapper_instance.get_reg_descs.call_args[0]
         ((base_addr, size, _tp_rank, _),) = caches_data
-        (pool,) = kv_caches.memory.pools
-        assert (base_addr, size) == (pool.data_ptr(), pool.nbytes)
+        (allocation,) = kv_caches.memory.allocations
+        assert (base_addr, size) == (allocation.data_ptr(), allocation.nbytes)
 
         # Every contiguous byte run a block of each region holds, expanded to
         # per-block windows for the layout-blind checks below.

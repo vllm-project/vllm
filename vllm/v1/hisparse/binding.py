@@ -208,13 +208,13 @@ def allocate_hisparse_kv_caches(
             kernel_block_size=kernel_block_sizes[host_group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
-    (device_pool,) = kv_caches.memory.pools
-    (device_backing,) = kv_caches.memory.backing
+    (device_allocation,) = kv_caches.memory.allocations
+    (device_ranges,) = kv_caches.memory.registration_ranges
     assert host_pool.registered is not None
     kv_caches.memory = replace(
         kv_caches.memory,
-        pools=(device_pool, backing),
-        backing=(device_backing, (host_pool.registered,)),
+        allocations=(device_allocation, backing),
+        registration_ranges=(device_ranges, (host_pool.registered,)),
         placement=get_kv_cache_placement(kv_cache_config, layout),
     )
     return kv_caches

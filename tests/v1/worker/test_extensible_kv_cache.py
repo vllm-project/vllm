@@ -138,13 +138,13 @@ def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm, lay
         host = torch.empty(64, dtype=torch.int8)
         memory = replace(
             kv_caches.memory,
-            pools=(*kv_caches.memory.pools, host[:32]),
-            backing=(*kv_caches.memory.backing, (host,)),
+            allocations=(*kv_caches.memory.allocations, host[:32]),
+            registration_ranges=(*kv_caches.memory.registration_ranges, (host,)),
         )
         committed = kv_cache.committed_memory(memory)
-        segments, (host_backing,) = committed.backing
-        assert host_backing is host
-        base = memory.pools[0].data_ptr()
+        segments, (host_range,) = committed.registration_ranges
+        assert host_range is host
+        base = memory.allocations[0].data_ptr()
         assert [s.data_ptr() - base for s in segments] == kv_cache.segment_offsets
         assert [s.nbytes for s in segments] == [2 * n for n in kv_cache.segment_strides]
         for name, regions in committed.placement.layers.items():

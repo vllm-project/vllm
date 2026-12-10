@@ -1170,9 +1170,9 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
 
     assert [buf.numel() for buf in host_buffers] == [3 * page]
     # Transports register the host pool's own range, not the views' bytes.
-    (host_backing,) = caches.memory.backing[1]
-    assert host_backing is host_pool.registered
-    assert caches.memory.pools[1] is host_buffers[0]
+    (host_range,) = caches.memory.registration_ranges[1]
+    assert host_range is host_pool.registered
+    assert caches.memory.allocations[1] is host_buffers[0]
     assert caches["source"].shape[0] == 3
     assert (
         caches["source"].untyped_storage().data_ptr()

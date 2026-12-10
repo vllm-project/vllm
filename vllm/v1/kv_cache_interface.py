@@ -1221,11 +1221,11 @@ class KVMemory:
     """The memory a worker's KV cache is in, and where each layer's pages are
     in it. Its addresses stay fixed until shutdown, across sleep and wake-up."""
 
-    pools: tuple[torch.Tensor, ...]
+    allocations: tuple[torch.Tensor, ...]
     """Each block pool's allocation, by pool ID: the bytes that placement
     offsets start from."""
 
-    backing: tuple[tuple[torch.Tensor, ...], ...]
+    registration_ranges: tuple[tuple[torch.Tensor, ...], ...]
     """Each block pool's separately backed byte ranges, by pool ID: what a
     transport registers, one memory region each. Each of the pool's segments
     lies in one range."""
@@ -1238,16 +1238,16 @@ class KVMemory:
 
     def address(self, region: KVCacheRegion) -> int:
         """The address of block 0's bytes of `region`."""
-        return self.pools[region.pool].data_ptr() + region.offset
+        return self.allocations[region.pool].data_ptr() + region.offset
 
     def region_view(self, region: KVCacheRegion, num_blocks: int) -> torch.Tensor:
         """The first `num_blocks` blocks of `region` as a `[num_blocks, length]`
         int8 tensor."""
-        pool = self.pools[region.pool].view(torch.int8)
-        return pool.as_strided(
+        allocation = self.allocations[region.pool].view(torch.int8)
+        return allocation.as_strided(
             (num_blocks, region.length),
             (region.block_stride, 1),
-            pool.storage_offset() + region.offset,
+            allocation.storage_offset() + region.offset,
         )
 
 
@@ -1262,4 +1262,4 @@ class KVCaches(dict[str, torch.Tensor]):
     def clear(self) -> None:
         """Drop the views and the memory they view."""
         super().clear()
-        self.memory = replace(self.memory, pools=(), backing=())
+        self.memory = replace(self.memory, allocations=(), registration_ranges=())

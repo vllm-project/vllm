@@ -258,7 +258,10 @@ class ExtensibleKVCache:
         """`memory`, whose device pool `allocate` returned, once committed:
         each segment's committed bytes back the device pool."""
         segments = map(self.buffer.segment_view, range(self.buffer.num_segments))
-        return replace(memory, backing=(tuple(segments), *memory.backing[1:]))
+        return replace(
+            memory,
+            registration_ranges=(tuple(segments), *memory.registration_ranges[1:]),
+        )
 
     def record_transient_peak(self) -> dict[str, Any]:
         """Fold the allocated transient since peak tracking last restarted

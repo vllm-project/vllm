@@ -329,7 +329,7 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
         assert segment.length == segment.block_stride
         assert segment.offset >= end
         end = segment.offset + NUM_BLOCKS * segment.block_stride
-    assert end <= kv_caches.memory.pools[0].numel()
+    assert end <= kv_caches.memory.allocations[0].numel()
 
 
 MAIN_KV_PAGE_BYTES = 2_048
