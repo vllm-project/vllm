@@ -646,3 +646,63 @@ async def test_client_tool_search_streaming(client: openai.AsyncOpenAI):
     assert [
         item.type for item in completed.response.output if item.type != "reasoning"
     ] == ["tool_search_call"]
+
+
+@rust_frontend_skip
+@pytest.mark.asyncio
+async def test_client_tool_search_with_previous_response_id(
+    client: openai.AsyncOpenAI,
+):
+    # Turn 1: the model searches.
+    response = await client.responses.create(
+        model=MODEL_NAME,
+        input=TOOL_SEARCH_PROMPT,
+        tools=[TOOL_SEARCH],
+        tool_choice="required",
+    )
+    [call] = [item for item in response.output if item.type == "tool_search_call"]
+
+    # Turn 2: the client sends only the search result; the server has the
+    # rest of the conversation. The result loads `jira.search_issues`.
+    response = await retry_for_tool_call(
+        client,
+        model=MODEL_NAME,
+        expected_tool_type="function_call",
+        previous_response_id=response.id,
+        input=[
+            {
+                "type": "tool_search_output",
+                "call_id": call.call_id,
+                "execution": "client",
+                "tools": [JIRA],
+            }
+        ],
+        tools=[TOOL_SEARCH],
+        tool_choice="required",
+    )
+    function_calls = [item for item in response.output if item.type == "function_call"]
+    assert function_calls, response.output
+    tool_call = function_calls[0]
+    assert (tool_call.namespace, tool_call.name) == ("jira", "search_issues")
+
+    # Turn 3: the stored history has the search result only as rendered text,
+    # but the tool it loaded can still be named in `tool_choice` and called.
+    response = await client.responses.create(
+        model=MODEL_NAME,
+        previous_response_id=response.id,
+        input=[
+            {
+                "type": "function_call_output",
+                "call_id": tool_call.call_id,
+                "output": "[]",
+            },
+            {"role": "user", "content": "No open bugs. Now list my closed bugs."},
+        ],
+        tools=[TOOL_SEARCH],
+        tool_choice={"type": "function", "name": "search_issues"},
+    )
+    function_calls = [item for item in response.output if item.type == "function_call"]
+    assert function_calls, response.output
+    tool_call = function_calls[0]
+    assert (tool_call.namespace, tool_call.name) == ("jira", "search_issues")
+    assert json.loads(tool_call.arguments)["jql"]

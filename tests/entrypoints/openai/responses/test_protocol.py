@@ -566,6 +566,190 @@ def test_response_echoes_declared_tools_only() -> None:
     assert [tool.type for tool in response.tools] == ["tool_search"]
 
 
+def _searched_response(loaded: list[dict]) -> ResponsesResponse:
+    """A stored response to a request whose search loaded `loaded`."""
+    request = ResponsesRequest.model_validate(
+        {"input": _tool_search_turn(loaded), "tools": [_TOOL_SEARCH]}
+    )
+    return ResponsesResponse.from_request(
+        request, SamplingParams(), "model", 0, [], "completed"
+    )
+
+
+def _follow_up(response: ResponsesResponse, **fields) -> ResponsesRequest:
+    """A request continuing `response`, as the server prepares it once it has
+    looked `response` up."""
+    request = ResponsesRequest.model_validate(
+        {
+            "input": "Now find the closed ones",
+            "tools": [_TOOL_SEARCH],
+            "previous_response_id": response.id,
+            **fields,
+        }
+    )
+    request.add_tool_search_tools(response._loaded_tools)
+    return request
+
+
+def test_previous_response_id_keeps_tools_loaded_by_tool_search() -> None:
+    """The stored history has the rendered search result but not the tools it
+    loaded. The follow-up gets them back, still outside the template, and
+    passes them on to the next response."""
+    response = _searched_response([_JIRA])
+    assert "jira_search" not in response.model_dump_json()
+
+    follow_up = _follow_up(response)
+
+    assert [tool.type for tool in follow_up.tools] == ["tool_search", "function"]
+    assert follow_up.tools[1].name == "jira_search"
+    assert _template_names(follow_up) == ["tool_search"]
+    next_response = ResponsesResponse.from_request(
+        follow_up, SamplingParams(), "model", 0, [], "completed"
+    )
+    assert [tool.type for tool in next_response.tools] == ["tool_search"]
+    assert next_response._loaded_tools == response._loaded_tools
+
+
+@pytest.mark.parametrize("where", ["tools", "input"])
+def test_follow_up_definitions_win_over_carried_over_tools(where) -> None:
+    """A tool the follow-up declares, or loads again, keeps its definition."""
+    newer = {**_JIRA, "description": "Search Jira issues"}
+    response = _searched_response([_JIRA])
+
+    if where == "tools":
+        follow_up = _follow_up(response, tools=[_TOOL_SEARCH, newer])
+    else:
+        follow_up = _follow_up(response, input=_tool_search_turn([newer]))
+
+    [jira] = [tool for tool in follow_up.tools if tool.type == "function"]
+    assert jira.description == "Search Jira issues"
+    # A declared tool stays in the template; a loaded one stays out of it.
+    in_template = where == "tools"
+    assert ("jira_search" in _template_names(follow_up)) is in_template
+
+
+@pytest.mark.parametrize("tools", [[_TOOL_SEARCH], []], ids=["tool_search", "none"])
+def test_named_tool_choice_can_name_a_carried_over_tool(tools) -> None:
+    response = _searched_response([_JIRA])
+
+    follow_up = _follow_up(
+        response, tools=tools, tool_choice={"type": "function", "name": "jira_search"}
+    )
+
+    assert follow_up.tool_choice.name == "jira_search"
+    assert follow_up.tools[-1].name == "jira_search"
+
+
+def test_named_tool_choice_resolves_carried_over_namespace_tools() -> None:
+    open_pr = {"type": "function", "name": "open_pr", "parameters": {}}
+    github = {"type": "namespace", "name": "github", "description": "GitHub"}
+    response = _searched_response([{**github, "tools": [open_pr]}])
+
+    follow_up = _follow_up(
+        response, tool_choice={"type": "function", "name": "open_pr"}
+    )
+
+    assert follow_up.tool_choice.name == "github__open_pr"
+
+
+def test_named_tool_choice_ambiguous_with_carried_over_namespace() -> None:
+    """A short name that a declared namespace and a carried-over namespace
+    both define is ambiguous, as when the search result is in `input`."""
+    open_pr = {"type": "function", "name": "open_pr", "parameters": {}}
+    github = {"type": "namespace", "name": "github", "description": "GitHub"}
+    gitlab = {"type": "namespace", "name": "gitlab", "description": "GitLab"}
+    response = _searched_response([{**github, "tools": [open_pr]}])
+
+    with pytest.raises(VLLMValidationError, match="ambiguous"):
+        _follow_up(
+            response,
+            tools=[_TOOL_SEARCH, {**gitlab, "tools": [open_pr]}],
+            tool_choice={"type": "function", "name": "open_pr"},
+        )
+
+
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+def test_follow_up_without_tools_can_call_carried_over_tools(tool_choice) -> None:
+    """Carried-over tools count as tools when the follow-up declares none."""
+    response = _searched_response([_JIRA])
+
+    follow_up = _follow_up(response, tools=[], tool_choice=tool_choice)
+
+    assert follow_up.tool_choice == tool_choice
+    assert [tool.name for tool in follow_up.tools] == ["jira_search"]
+
+
+def test_follow_up_without_any_tools() -> None:
+    """With no tools declared or carried over, `auto` still becomes `none`
+    and `required` is still rejected."""
+    previous = ResponsesRequest.model_validate({"input": "hi"})
+    response = ResponsesResponse.from_request(
+        previous, SamplingParams(), "model", 0, [], "completed"
+    )
+
+    assert _follow_up(response, tools=[]).tool_choice == "none"
+    with pytest.raises(VLLMValidationError, match="required"):
+        _follow_up(response, tools=[], tool_choice="required")
+
+
+@pytest.mark.parametrize("declared_in", ["search_turn", "follow_up"])
+def test_loaded_tools_carried_over_after_they_stop_being_declared(
+    declared_in,
+) -> None:
+    """A loaded tool that a request also declared (a deferred one, typically)
+    is still carried over to a later request that no longer declares it."""
+    deferred = {**_JIRA, "defer_loading": True}
+    if declared_in == "search_turn":
+        request = ResponsesRequest.model_validate(
+            {"input": _tool_search_turn([_JIRA]), "tools": [_TOOL_SEARCH, deferred]}
+        )
+        response = ResponsesResponse.from_request(
+            request, SamplingParams(), "model", 0, [], "completed"
+        )
+    else:
+        # Loaded undeclared, then declared by the next request.
+        follow_up = _follow_up(
+            _searched_response([_JIRA]), tools=[_TOOL_SEARCH, deferred]
+        )
+        response = ResponsesResponse.from_request(
+            follow_up, SamplingParams(), "model", 0, [], "completed"
+        )
+
+    last = _follow_up(response, tool_choice={"type": "function", "name": "jira_search"})
+
+    assert last.tool_choice.name == "jira_search"
+    assert [tool.type for tool in last.tools] == ["tool_search", "function"]
+    assert _template_names(last) == ["tool_search"]
+
+
+def test_tools_loaded_again_along_a_chain_are_kept_once() -> None:
+    newer = {**_JIRA, "description": "Search Jira issues"}
+    response = _searched_response([_JIRA])
+    for _ in range(3):
+        follow_up = _follow_up(response, input=_tool_search_turn([newer]))
+        response = ResponsesResponse.from_request(
+            follow_up, SamplingParams(), "model", 0, [], "completed"
+        )
+
+    assert response._loaded_tools == [newer]
+
+
+def test_named_tool_choice_for_unknown_tools_still_rejected() -> None:
+    response = _searched_response([_JIRA])
+    # With `previous_response_id`, once the earlier response's tools are added.
+    with pytest.raises(VLLMValidationError, match="not found"):
+        _follow_up(response, tool_choice={"type": "function", "name": "close_bug"})
+    # Without it, during validation as before.
+    with pytest.raises((VLLMValidationError, ValidationError), match="not found"):
+        ResponsesRequest.model_validate(
+            {
+                "input": "hi",
+                "tools": [_TOOL_SEARCH],
+                "tool_choice": {"type": "function", "name": "jira_search"},
+            }
+        )
+
+
 def test_tools_from_additional_tools_items_stay_in_the_template() -> None:
     """A tool declared by an `additional_tools` item counts as declared, even
     when a search loads it again."""
