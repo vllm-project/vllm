@@ -78,24 +78,26 @@ def bulk_copy_to_peer(dst, src, size: int, mbar, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def tmem_ld_max_x32(row: Int32, col: Int32, *, loc=None, ip=None) -> tuple:
-    """32 columns of this warp's TMEM lanes and their max in one op
+def tmem_ld_max(row: Int32, col: Int32, num: int, *, loc=None, ip=None) -> tuple:
+    """`num` columns of this warp's TMEM lanes and their max in one op
     (tcgen05.ld.red, SM103 only; no CuTe or NVVM op for it)."""
     taddr = (Int32(row) << Int32(16)) | Int32(col)
-    regs = ", ".join(f"${i}" for i in range(32))
+    regs = ", ".join(f"${i}" for i in range(num))
     out = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32()] * 33),
+        llvm.StructType.get_literal([T.f32()] * (num + 1)),
         [taddr.ir_value(loc=loc, ip=ip)],
-        f"tcgen05.ld.red.sync.aligned.32x32b.x32.max.f32 {{{regs}}}, $32, [$33];",
-        ",".join(["=f"] * 33) + ",r",
+        f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 "
+        f"{{{regs}}}, ${num}, [${num + 1}];",
+        ",".join(["=f"] * (num + 1)) + ",r",
         has_side_effects=True,
         loc=loc,
         ip=ip,
     )
     vals = [
-        Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip)) for i in range(33)
+        Float32(llvm.extractvalue(T.f32(), out, [i], loc=loc, ip=ip))
+        for i in range(num + 1)
     ]
-    return vals[:32], vals[32]
+    return vals[:num], vals[num]
 
 
 def fma4(w: Float32, v, acc: list) -> list:
@@ -877,21 +879,21 @@ class ErgoGlobalAttnKernel:
 
                 # S row and its max behind one wait_ld: SM103 reduces in the
                 # load, SM100 takes the max after the wait.
+                # 2 x 64: a 128-column load exceeds the ptxas 128-register cap.
                 vs = []
                 raw_max = Float32(NEG_INF)
-                for c in cutlass.range_constexpr(4):
-                    col = s_col + 32 * c
+                for c in cutlass.range_constexpr(2):
+                    col = s_col + 64 * c
                     if const_expr(self.ld_red):
-                        v, m = tmem_ld_max_x32(tmem_lane0, col)
+                        v, m = tmem_ld_max(tmem_lane0, col, 64)
                         raw_max = cute.arch.fmax(raw_max, m)
                     else:
-                        v = tcgen05.ld(tmem_lane0, col, "32x32b", 32)
+                        v = tcgen05.ld(tmem_lane0, col, "32x32b", 64)
                     vs.append(v)
                 tcgen05.wait_ld()
                 if const_expr(not self.ld_red):
-                    for c in cutlass.range_constexpr(4):
-                        for e in cutlass.range_constexpr(32):
-                            raw_max = cute.arch.fmax(raw_max, vs[c][e])
+                    for k in cutlass.range_constexpr(TILE):
+                        raw_max = cute.arch.fmax(raw_max, vs[k // 64][k % 64])
 
                 if tile_start + TILE > new_from:
                     # Tiles holding the new keys: causal mask, then rescale.
@@ -900,7 +902,7 @@ class ErgoGlobalAttnKernel:
                         for e in cutlass.range_constexpr(0, 32, 2):
                             k = 32 * c + e
                             x0, x1 = cute.arch.fma_packed_f32x2(
-                                (vs[c][e], vs[c][e + 1]),
+                                (vs[k // 64][k % 64], vs[k // 64][k % 64 + 1]),
                                 (scale_log2, scale_log2),
                                 (neg_max, neg_max),
                             )
@@ -942,9 +944,9 @@ class ErgoGlobalAttnKernel:
                     )
 
                     def scaled(k, vs=vs, neg_max=neg_max):
-                        v = vs[k // 32]
+                        v = vs[k // 64]
                         return cute.arch.fma_packed_f32x2(
-                            (v[k % 32], v[k % 32 + 1]),
+                            (v[k % 64], v[k % 64 + 1]),
                             (scale_log2, scale_log2),
                             (neg_max, neg_max),
                         )
