@@ -58,7 +58,7 @@ def run_worker_proc(
     set_process_title("APIServer", str(api_process_rank))
     decorate_logs()
 
-    # Build VllmConfig locally to avoid pickling it across ``spawn``.
+    # Build VllmConfig locally to avoid pickling it across `spawn`.
     vllm_config = build_vllm_config(args)
     vllm_config.parallel_config._api_process_rank = api_process_rank
     vllm_config.parallel_config._api_process_count = args.api_server_count
@@ -118,7 +118,7 @@ def _wait_for_first_exit(processes: list[BaseProcess]) -> BaseProcess:
 def _run_multi_launch(
     args: argparse.Namespace, exit_stack: contextlib.ExitStack
 ) -> None:
-    """Spawn ``args.api_server_count`` workers on one shared listening socket."""
+    """Spawn `args.api_server_count` workers on one shared listening socket."""
     num_api_servers: int = args.api_server_count
     if num_api_servers <= 0:
         raise ValueError(f"api_server_count must be > 0, got {num_api_servers}")
