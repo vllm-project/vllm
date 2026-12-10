@@ -12,7 +12,7 @@ import torch
 
 from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.worker.test_utils import _TestReplaySSMMixer
-from vllm.config import CacheConfig
+from vllm.config import AttentionConfig, CacheConfig
 from vllm.config.mamba import MambaConfig
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -679,7 +679,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
     spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     config = SimpleNamespace(
         cache_config=CacheConfig(),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
     )
     config.cache_config.kv_cache_layout = layout.name
     layer_names = ["layers.0.mixer", "layers.1.mixer"]

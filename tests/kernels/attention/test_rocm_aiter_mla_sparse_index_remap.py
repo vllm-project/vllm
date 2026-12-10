@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import AttentionConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -390,7 +391,7 @@ def _patch_init_deps(monkeypatch, *, speculative: bool = False):
         ),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         speculative_config=SimpleNamespace() if speculative else None,
-        attention_config=SimpleNamespace(hisparse_config=None, sparse_mla_shard_q=True),
+        attention_config=AttentionConfig(sparse_mla_shard_q=True),
         # One rank, so the layer takes neither the ShardQ nor the DCP path.
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,

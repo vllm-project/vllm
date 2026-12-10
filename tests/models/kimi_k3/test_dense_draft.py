@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, mamba_layer, sliding_window_layer
+from vllm.config import AttentionConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.models.config import KimiK3ForConditionalGenerationConfig
 from vllm.models.kimi_k3.common import dsa_cache
@@ -283,7 +284,7 @@ def test_packed_dsa_block_counts_a_dense_mla_draft_in_the_row(monkeypatch):
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
     )
 
     groups = GQADraftKVCacheGrouping.get_kv_cache_groups(vllm_config, specs)

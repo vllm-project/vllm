@@ -33,7 +33,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
-from vllm.config.attention import HiSparseConfig
+from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.kv_cache_planning import (
@@ -110,7 +110,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
         ),
     }
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(index_topk=128),
             max_model_len=gpu_block_size,
@@ -231,7 +231,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
             )
         )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
         # QSA has no MLA-only index_topk field.
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(),
@@ -862,7 +862,7 @@ def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
         global_groups, {"layer2": full_layer(spec_a)}
     )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
