@@ -119,6 +119,7 @@ class LLMEngine:
             collect_stats=self.collect_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
+            detokenizer_factory=renderer.get_incremental_detokenizer_factory(),
         )
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)

@@ -46,6 +46,7 @@ from vllm.v1.metrics.stats import (
 from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
 if TYPE_CHECKING:
+    from vllm.renderers.base import IncrementalDetokenizerFactory
     from vllm.v1.engine.admission_control import SharedAdmissionStats
 
 # shared empty CPU tensor used as a placeholder pooling output
@@ -306,6 +307,7 @@ class RequestState:
         queue: RequestOutputCollector | None,
         collect_stats: bool,
         stream_interval: int,
+        detokenizer_factory: "IncrementalDetokenizerFactory" = None,
     ) -> "RequestState":
         remote_prefill_cached_tokens = None
         if sampling_params := request.sampling_params:
@@ -332,6 +334,7 @@ class RequestState:
             detokenizer = IncrementalDetokenizer.from_new_request(
                 tokenizer=tokenizer,
                 request=request,
+                factory=detokenizer_factory,
             )
             max_tokens_param = sampling_params.max_tokens
             top_p = sampling_params.top_p
@@ -597,9 +600,12 @@ class OutputProcessor:
         stream_interval: int = 1,
         tracing_enabled: bool = False,
         admission_stats: "SharedAdmissionStats | None" = None,
+        detokenizer_factory: "IncrementalDetokenizerFactory" = None,
     ):
         self.collect_stats = collect_stats
         self.tokenizer = tokenizer
+        # Renderer-selected output detokenizer (None: the stock detokenizers).
+        self.detokenizer_factory = detokenizer_factory
         self.stream_interval = stream_interval
         self.request_states: dict[str, RequestState] = {}
         self.parent_requests: dict[str, ParentRequest] = {}
@@ -721,6 +727,7 @@ class OutputProcessor:
             queue=queue,
             collect_stats=self.collect_stats,
             stream_interval=self.stream_interval,
+            detokenizer_factory=self.detokenizer_factory,
         )
         self.request_states[request_id] = req_state
         if parent_req:

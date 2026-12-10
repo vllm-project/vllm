@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi K3 frontend options (`--renderer-kwargs`): the renderer's own exact
-chat encoder (fast split, token-id cache) and server-tokenized marking.
+chat encoder (fast split, token-id cache), server-tokenized marking and the
+byte-level detokenizer.
 
 A small fake of the checkpoint's TikTokenTokenizer stands in for the real one
 (its vocabulary is a git-LFS file): same method names and call structure, a
@@ -10,18 +11,25 @@ character-level "BPE", and the source pins pointed at the fake's methods."""
 
 import random
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
 import vllm.renderers.kimi_k3_frontend as frontend
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.kimi_k3_frontend import (
+    K3ByteIncrementalDetokenizer,
     K3TokenCache,
     KimiK3RendererOptions,
     build_chat_encoder,
     make_fast_split,
+    make_k3_byte_detokenizer,
     parse_bytes,
 )
+from vllm.sampling_params import SamplingParams
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
+from vllm.v1.engine.detokenizer import IncrementalDetokenizer
+from vllm.v1.engine.output_processor import OutputProcessor
 
 pytestmark = pytest.mark.cpu_test
 
@@ -188,6 +196,7 @@ def test_options_default_to_stock():
     assert not options.fast_split
     assert options.token_cache_bytes == 0
     assert not options.skip_id_validation
+    assert not options.byte_detokenizer
     assert not options.wants_chat_encoder
 
 
@@ -197,6 +206,7 @@ def test_options_parse_and_validate():
             "fast_split": True,
             "token_cache_bytes": "512M",
             "skip_id_validation": True,
+            "byte_detokenizer": True,
         }
     )
     assert options.token_cache_bytes == 512 << 20
@@ -343,7 +353,109 @@ def test_chat_encoder_disabled_when_self_test_fails(pin_fake_sources, monkeypatc
 
 
 # ---------------------------------------------------------------------------
-# Renderer
+# Byte-level detokenizer
+# ---------------------------------------------------------------------------
+
+
+def _request(skip_special_tokens: bool = True, **kwargs) -> EngineCoreRequest:
+    return EngineCoreRequest(
+        request_id="req-int",
+        external_req_id="req",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=SamplingParams(
+            skip_special_tokens=skip_special_tokens, **kwargs
+        ),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+
+class ByteTokenizer(FakeK3Tokenizer):
+    """Token ids >= 2000 are single raw bytes (id - 2000)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        model = self.model
+        orig = model.decode_single_token_bytes
+
+        def decode_single_token_bytes(token_id):
+            if 2000 <= token_id < 2256:
+                return bytes([token_id - 2000])
+            return orig(token_id)
+
+        self.model = SimpleNamespace(
+            encode=model.encode, decode_single_token_bytes=decode_single_token_bytes
+        )
+
+
+def _decode(detokenizer, token_ids):
+    return "".join(detokenizer.decode_next(t) for t in token_ids)
+
+
+def test_byte_detokenizer_holds_partial_characters_and_drops_specials():
+    tok = ByteTokenizer()
+    detok = make_k3_byte_detokenizer(tok, _request())
+    assert isinstance(detok, K3ByteIncrementalDetokenizer)
+    euro = [2000 + b for b in "€".encode()]  # three bytes
+    assert detok.decode_next(euro[0]) == ""
+    assert detok.decode_next(euro[1]) == ""
+    assert detok.decode_next(euro[2]) == "€"
+    assert _decode(detok, [ord("h"), SPECIALS["<|sep|>"], ord("i")]) == "hi"
+    # Invalid bytes become U+FFFD.
+    assert detok.decode_next(2000 + 0xFF) == "�"
+    # Ids outside the vocabulary decode to nothing.
+    assert detok.decode_next(0x110000 + 5) == ""
+
+
+def test_byte_detokenizer_keeps_specials_without_skip():
+    tok = ByteTokenizer()
+    detok = make_k3_byte_detokenizer(tok, _request(skip_special_tokens=False))
+    assert _decode(detok, [ord("a"), SPECIALS["<|sep|>"], ord("b")]) == "a<|sep|>b"
+
+
+def test_byte_detokenizer_only_for_k3_tiktoken():
+    assert make_k3_byte_detokenizer(SimpleNamespace(), _request()) is None
+
+
+def test_incremental_detokenizer_uses_the_factory():
+    tok = ByteTokenizer()
+    detok = IncrementalDetokenizer.from_new_request(
+        tok, _request(), factory=make_k3_byte_detokenizer
+    )
+    assert isinstance(detok, K3ByteIncrementalDetokenizer)
+    # No tokenizer: no detokenization, whatever the factory.
+    detok = IncrementalDetokenizer.from_new_request(
+        None, _request(), factory=make_k3_byte_detokenizer
+    )
+    assert type(detok) is IncrementalDetokenizer
+
+
+def test_output_processor_streams_through_the_factory():
+    tok = ByteTokenizer()
+    processor = OutputProcessor(
+        tok, collect_stats=False, detokenizer_factory=make_k3_byte_detokenizer
+    )
+    processor.add_request(_request(), prompt=None)
+    state = processor.request_states["req-int"]
+    assert isinstance(state.detokenizer, K3ByteIncrementalDetokenizer)
+    euro = [2000 + b for b in "€".encode()]
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="req-int",
+                new_token_ids=[ord("a"), SPECIALS["<|sep|>"], *euro],
+            )
+        ]
+    )
+    assert state.detokenizer.output_text == "a€"
+
+
+# ---------------------------------------------------------------------------
+# Through the renderer
 # ---------------------------------------------------------------------------
 
 

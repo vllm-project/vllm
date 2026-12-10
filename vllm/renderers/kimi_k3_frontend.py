@@ -38,6 +38,17 @@ Every option is off by default, which keeps the stock K3 renderer path.
     tokenizer as ``server_tokenized``, so the input processor skips its
     O(prompt) out-of-vocabulary scan. User-supplied token ids are still
     checked.
+
+``byte_detokenizer`` (bool)
+    Detokenize outputs byte-level, the way the Rust (Dynamo) detokenizer
+    does, so a frontend on vLLM's chat processor streams the same text as one
+    on Dynamo's Rust processor: K3's XTML markers (``<|open|>``,
+    ``<|close|>``, ...) are added tokens outside ``all_special_ids``, so the
+    slow detokenizer prints them under ``skip_special_tokens`` and pads
+    added-token boundaries with spaces. Here every tiktoken special id is
+    dropped under ``skip_special_tokens`` and nothing is inserted. Served by
+    the renderer's detokenizer factory
+    (``BaseRenderer.get_incremental_detokenizer_factory``).
 """
 
 import hashlib
@@ -56,6 +67,12 @@ from typing import Any
 import regex as re
 
 from vllm.logger import init_logger
+from vllm.tokenizers import TokenizerLike
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.detokenizer import (
+    BaseIncrementalDetokenizer,
+    IncrementalDetokenizer,
+)
 
 logger = init_logger(__name__)
 
@@ -120,6 +137,7 @@ class KimiK3RendererOptions:
     fast_split: bool = False
     token_cache_bytes: int = 0
     skip_id_validation: bool = False
+    byte_detokenizer: bool = False
 
     @classmethod
     def names(cls) -> frozenset[str]:
@@ -133,7 +151,7 @@ class KimiK3RendererOptions:
                 f"Unknown Kimi K3 renderer_kwargs: {sorted(unknown)}; "
                 f"supported: {sorted(cls.names())}"
             )
-        for name in ("fast_split", "skip_id_validation"):
+        for name in ("fast_split", "skip_id_validation", "byte_detokenizer"):
             if name in kwargs and not isinstance(kwargs[name], bool):
                 raise ValueError(
                     f"renderer_kwargs.{name} must be a bool, got {kwargs[name]!r}"
@@ -472,3 +490,71 @@ def build_chat_encoder(
         f"{options.token_cache_bytes} bytes" if cache is not None else "off",
     )
     return encoder
+
+
+# ---------------------------------------------------------------------------
+# Byte-level detokenizer
+# ---------------------------------------------------------------------------
+
+
+def k3_tiktoken_specials(tokenizer: Any) -> frozenset[int] | None:
+    """Special ids of a Kimi K3 TikTokenTokenizer (a tiktoken model and a
+    ``special_tokens`` map), else None."""
+    model = getattr(tokenizer, "model", None)
+    special = getattr(tokenizer, "special_tokens", None)
+    if not isinstance(special, dict) or not hasattr(model, "decode_single_token_bytes"):
+        return None
+    return frozenset(special.values())
+
+
+class K3ByteIncrementalDetokenizer(BaseIncrementalDetokenizer):
+    """Output token bytes decoded as UTF-8 a token at a time, the way the Rust
+    detokenizer does: while the pending bytes end inside a character, the
+    whole pending run is held (none of it is emitted, and a run still
+    incomplete when the stream ends is dropped); invalid bytes become U+FFFD.
+    Special ids are dropped under skip_special_tokens; no prompt context."""
+
+    def __init__(
+        self,
+        tokenizer: TokenizerLike,
+        request: EngineCoreRequest,
+        specials: frozenset[int],
+    ) -> None:
+        super().__init__(request)
+        params = request.sampling_params
+        assert params is not None
+        self._specials = specials
+        model = tokenizer.model  # type: ignore[attr-defined]
+        self._token_bytes = model.decode_single_token_bytes
+        self._skip_special = params.skip_special_tokens
+        self._pending = b""
+
+    def decode_next(self, next_token_id: int) -> str:
+        if self._skip_special and next_token_id in self._specials:
+            return ""
+        try:
+            data = self._token_bytes(next_token_id)
+        except KeyError:
+            # Outside the tiktoken vocabulary (e.g. padded embedding rows).
+            return ""
+        self._pending += data
+        try:
+            text = self._pending.decode("utf-8")
+        except UnicodeDecodeError as e:
+            if e.reason == "unexpected end of data" and e.end == len(self._pending):
+                return ""  # ends inside a character: hold the whole run
+            text = self._pending.decode("utf-8", errors="replace")
+        self._pending = b""
+        return text
+
+
+def make_k3_byte_detokenizer(
+    tokenizer: TokenizerLike, request: EngineCoreRequest
+) -> IncrementalDetokenizer | None:
+    """Detokenizer factory for ``byte_detokenizer``: the byte-level
+    detokenizer for K3 tiktoken tokenizers, None (the stock choice) for
+    anything else."""
+    specials = k3_tiktoken_specials(tokenizer)
+    if specials is None:
+        return None
+    return K3ByteIncrementalDetokenizer(tokenizer, request, specials)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from transformers import PreTrainedTokenizerBase
 
@@ -31,8 +31,12 @@ from .kimi_k3_frontend import (
     K3ChatEncoder,
     KimiK3RendererOptions,
     build_chat_encoder,
+    make_k3_byte_detokenizer,
 )
 from .params import ChatParams, TokenizeParams
+
+if TYPE_CHECKING:
+    from .base import IncrementalDetokenizerFactory
 
 logger = init_logger(__name__)
 
@@ -302,6 +306,11 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         except AssertionError as e:
             # The checkpoint's encoder asserts on request values it rejects.
             raise VLLMValidationError(str(e)) from e
+
+    def get_incremental_detokenizer_factory(self) -> "IncrementalDetokenizerFactory":
+        if self.options.byte_detokenizer:
+            return make_k3_byte_detokenizer
+        return None
 
     def _mark_server_tokenized(self, prompt: DictPrompt) -> None:
         if self.options.skip_id_validation:

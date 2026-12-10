@@ -16,6 +16,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers import ChatParams
 from vllm.renderers.base import SERVER_TOKENIZED_KEY
 from vllm.renderers.kimi_k3 import KimiK3Renderer, _merge_k3_media_io_kwargs
+from vllm.renderers.kimi_k3_frontend import make_k3_byte_detokenizer
 from vllm.renderers.registry import RENDERER_REGISTRY, renderer_from_config
 from vllm.tokenizers.registry import TokenizerRegistry
 
@@ -373,6 +374,7 @@ def test_renderer_options_default_to_stock():
     )
 
     assert SERVER_TOKENIZED_KEY not in prompt
+    assert renderer.get_incremental_detokenizer_factory() is None
     assert renderer._chat_encoder is None
 
 
@@ -390,6 +392,13 @@ async def test_skip_id_validation_marks_chat_prompts():
     # The mark reaches the engine input.
     engine_input = renderer._process_tokens(prompt)
     assert engine_input.get("server_tokenized") is True
+
+
+def test_byte_detokenizer_option_selects_the_factory():
+    renderer = _make_renderer(
+        StubTokenizer([1]), renderer_kwargs={"byte_detokenizer": True}
+    )
+    assert renderer.get_incremental_detokenizer_factory() is make_k3_byte_detokenizer
 
 
 def test_renderer_rejects_unknown_renderer_kwargs():

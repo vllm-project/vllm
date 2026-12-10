@@ -3,6 +3,7 @@
 import sys
 from abc import ABC, abstractmethod
 from bisect import bisect_left
+from collections.abc import Callable
 
 import tokenizers.decoders
 from tokenizers import Tokenizer
@@ -97,12 +98,22 @@ class IncrementalDetokenizer:
         cls,
         tokenizer: TokenizerLike | None,
         request: EngineCoreRequest,
+        factory: Callable[
+            [TokenizerLike, EngineCoreRequest], "IncrementalDetokenizer | None"
+        ]
+        | None = None,
     ) -> "IncrementalDetokenizer":
         assert request.sampling_params is not None
 
         if tokenizer is None:
             # No tokenizer => skipping detokenization.
             return IncrementalDetokenizer()
+
+        if factory is not None:
+            # A renderer-selected detokenizer (None means the stock choice).
+            detokenizer = factory(tokenizer, request)
+            if detokenizer is not None:
+                return detokenizer
 
         if uses_fast_detokenizer(tokenizer):
             # Fast tokenizer => use tokenizers library DecodeStream.

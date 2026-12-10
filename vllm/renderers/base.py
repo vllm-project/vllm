@@ -71,11 +71,21 @@ from .params import ChatParams, TokenizeParams, merge_kwargs
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
 
     from vllm.config import VllmConfig
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
         ConversationMessage,
+    )
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.engine.detokenizer import IncrementalDetokenizer
+
+    # A renderer's incremental detokenizer choice for one request: a
+    # detokenizer, or None for the stock choice.
+    IncrementalDetokenizerFactory = (
+        Callable[[TokenizerLike, EngineCoreRequest], IncrementalDetokenizer | None]
+        | None
     )
 
 logger = init_logger(__name__)
@@ -270,6 +280,15 @@ class BaseRenderer(ABC, Generic[_T]):
                 f"{cls.__name__} does not accept renderer_kwargs "
                 f"{sorted(unknown)} (supported: {supported})."
             )
+
+    def get_incremental_detokenizer_factory(self) -> "IncrementalDetokenizerFactory":
+        """The output detokenizer this renderer picks, if any.
+
+        The output processor calls the factory for each new request; it
+        returns a detokenizer or None for the stock choice. The default (no
+        factory) keeps the stock detokenizers.
+        """
+        return None
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.
