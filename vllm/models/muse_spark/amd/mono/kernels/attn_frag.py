@@ -65,8 +65,8 @@ Merge: item = (group, row) -> one output row of 64 d. NR = 1: CTA 2i (merge_top:
 BLOCKS - NI + i) merges item i with 512 threads (32 segment lanes x 16 d-quads); NR >= 2:
 NR / 2 items a CTA. Poll the group's flags, load the partials, merge (max trick; a split
 without keys for the row has m = -inf) per thread, over lanes and over waves, out = o / l ->
-bf16 -> attn_o and the same rows as tagged pairs (P_AO), which the consumer (K3 stage O, HA ng)
-polls directly.
+bf16 (gate_eps, K3: then x rms(x) sigmoid(g) per head) -> attn_o and the same rows as tagged
+pairs (P_AO), which the consumer (K3 stage O, HA ng) polls directly.
 
 Descriptor (int64 words, device memory; vllm_desc): 0 q, 1 the KV cache base, 2 its block stride
 in elements (a value), 3 block table, 4 seq_lens, 5 attn_o (out), 6 part (scratch of
@@ -98,6 +98,7 @@ from .dev import (
     WAVES,
     ballot,
     bf16_pair,
+    butterfly,
     hw_exp2,
     ld_i32,
     ld_i32_if,
@@ -107,12 +108,15 @@ from .dev import (
     mb_put,
     mb_put2,
     mfma_bf16,
+    o_apply,
+    o_ss,
     permlane_swap,
     readlane,
     rsrc,
     traced,
     uniform,
     xred,
+    xshfl,
 )
 
 HKV, QPK, HD, BS, TILE, NQ = 2, 8, 64, 16, 64, 8
@@ -164,6 +168,7 @@ def make(
     if_flag=True,
     merge_top=False,
     bal=False,
+    gate_eps=None,
 ):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention; kv_fp8 = an e4m3
     cache. It stages enough page ids a CTA for maxk keys a request (PGN); maxk = the most keys a
@@ -178,7 +183,10 @@ def make(
     bal (full attention, NR = 2): a kv head's BLOCKS / HKV CTAs are split between the two
     requests in proportion to their keys (a plan computed on device), instead of a fixed
     CPG a request; a request's CTAs are contiguous and the merge folds a variable count of
-    partials."""
+    partials.
+    gate_eps: the merge publishes bf16(o rms(o) sigmoid(g)) per head (eps in the rms)
+    instead of o; `run(..., gate=(g, g_stride))` gives the gate rows (bf16, row
+    stride g_stride elements, the output's columns)."""
     assert swa or (nq == NQ and qcm == 0), (
         "full attention: nq / qcm are SWA-only options"
     )
@@ -207,6 +215,8 @@ def make(
     assert not bal or (not swa and NR == 2), "bal: full attention at NR = 2"
     SPT = -(-(BAL_CB if bal else CPG) // SL)
     assert IPC * TPI == THREADS and WPI >= 1 and NI <= 16 * 128 and PGMAX == THREADS
+    # the gated merge: a row's 16 d-quad lanes are one DPP row of a wave
+    assert gate_eps is None or TPI % 64 == 0
     WIN = WIN_SWA if swa else 0
     PGN = PGMAX  # page ids staged a CTA (LDS)
 
@@ -1189,7 +1199,7 @@ def make(
         )
 
     @traced
-    def merge(d, tag, health, tid, bid, lane, wave, L):
+    def merge(d, tag, health, tid, bid, lane, wave, L, gate):
         if const_expr(MTOP):
             has = bid >= BLOCKS - NI
             item = bid - (BLOCKS - NI)
@@ -1262,6 +1272,17 @@ def make(
                         CM_DEV,
                     )
                 )
+            tok = row // QPK
+            head = kvh * QPK + row % QPK
+            gcol = head * HD + 4 * dq
+            if const_expr(gate_eps is not None):
+                gw = ld_vec_if(
+                    tt < 16,
+                    gate[0],
+                    ((nq * req + tok) * gate[1] + gcol) // 2,
+                    2,
+                    OOB_BOUND,
+                )
             M = fx.Float32(NEG)
             for k in range_constexpr(SPT):
                 M = oks[k].select(fmax(M, mls[k][0].bitcast(fx.Float32)), M)
@@ -1311,12 +1332,16 @@ def make(
                 f = fx.Float32(1.0) / (Ls > fx.Float32(0.0)).select(Ls, fx.Float32(1.0))
                 if const_expr(kv_fp8):
                     f = f * d.vs
-                tok = row // QPK
-                head = kvh * QPK + row % QPK
-                w2 = fx.Vector.from_elements(
-                    [bf16_pair(A[0] * f, A[1] * f), bf16_pair(A[2] * f, A[3] * f)],
-                    fx.Int32,
-                )
+                xw = [bf16_pair(A[0] * f, A[1] * f), bf16_pair(A[2] * f, A[3] * f)]
+                if const_expr(gate_eps is not None):
+                    # the head's 64 d on lanes 0..15 (4 a lane): a lane pair sums its
+                    # 8 values in the order k3.o_gate does (bitwise with it)
+                    gpw = [xshfl(w, 1) for w in xw]
+                    gev = (dq % 2) == 0
+                    gsq = [gev.select(a, b) for a, b in zip(xw + gpw, gpw + xw)]
+                    gss = butterfly(o_ss(gsq), (2, 4, 8))
+                    xw = o_apply(xw, [gw[0], gw[1]], gss, HD, gate_eps)
+                w2 = fx.Vector.from_elements(xw, fx.Int32)
                 if const_expr(nq == NQ):
                     store_row(d, tag, req, tok, head, dq, w2)
                 else:
@@ -1327,8 +1352,9 @@ def make(
                     if tt == 0:
                         mb_put(tag, d.part + fx.Int64(P_IF), item, fx.Int32(1))
 
-    def run(dptr, tag, health, tid, bid, lane, wave, L):
+    def run(dptr, tag, health, tid, bid, lane, wave, L, gate=None):
         """The whole fragment; returns (the attn_o pointer, the tagged attn_o rows)."""
+        assert (gate is None) == (gate_eps is None)
         d = desc(dptr)
         pl = None
         if const_expr(bal):
@@ -1339,7 +1365,7 @@ def make(
             split(d, tag, tid, bid, lane, wave, L)
         else:
             split_w(d, tag, tid, bid, lane, wave, L, pl)
-        merge(d, tag, health, tid, bid, lane, wave, L)
+        merge(d, tag, health, tid, bid, lane, wave, L, gate)
         return d.out, d.part + fx.Int64(P_AO)
 
     return SimpleNamespace(
@@ -1354,6 +1380,7 @@ def make(
         + ("_mt" if MTOP else "")
         + ("_bal" if bal else "")
         + (f"_pc{NCH}" if (not swa and NCH > 1) else "")
+        + (f"_g{gate_eps:g}" if gate_eps is not None else "")
         + f"_{_SRC_HASH}",
     )
 

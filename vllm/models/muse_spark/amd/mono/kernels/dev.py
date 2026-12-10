@@ -42,6 +42,7 @@ from __future__ import annotations
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
+from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from flydsl._mlir.dialects import llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import range_constexpr, rocdl
@@ -294,6 +295,28 @@ def bf_lo(w):
 
 def bf_hi(w):
     return (w & fx.Int32(-65536)).bitcast(fx.Float32)
+
+
+def o_ss(xv):
+    """The fp32 sum of squares of the bf16 pairs xv, in order (one gated o-norm lane)."""
+    ss = fx.Float32(0.0)
+    for w in xv:
+        ss = ss + bf_lo(w) * bf_lo(w) + bf_hi(w) * bf_hi(w)
+    return ss
+
+
+def o_apply(xv, gv, ss, hd, eps):
+    """bf16(x rms(x) sigmoid(g)) of the bf16 pairs xv / gv; ss = the head's sum of
+    squares over its hd values."""
+    rstd = fx.Float32(1.0) / hw_sqrt(ss * fx.Float32(1.0 / hd) + fx.Float32(eps))
+
+    def sig(x):
+        return fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(x * fx.Float32(-LOG2E)))
+
+    return [
+        bf16_pair(bf_lo(x) * rstd * sig(bf_lo(g)), bf_hi(x) * rstd * sig(bf_hi(g)))
+        for x, g in zip(xv, gv)
+    ]
 
 
 def fp4x8_bf16(word, scale_f32):
