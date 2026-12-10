@@ -288,33 +288,46 @@ def mamba2_in_proj_group_name(group: Sequence[str]) -> str:
 
 
 @functools.cache
-def _stores_in_proj_slices(model: str, revision: str | None, mixer_name: str) -> bool:
+def _stores_in_proj_slices(
+    model: str, revision: str | None, mixer_name: str
+) -> bool | None:
+    """Whether the checkpoint stores in_proj as one tensor per slice (e.g.
+    `.mixer.x_proj.`); None when its tensor names are unknown."""
     names = get_safetensors_params_metadata(model, revision=revision)
+    if not names:
+        return None
     suffixes = [f".{mixer_name}.{name}_proj." for name in MAMBA2_IN_PROJ_SLICES]
     return any(suffix in name for name in names for suffix in suffixes)
+
+
+def _is_fused_checkpoint(
+    checkpoint: tuple[str, str | None] | None, prefix: str
+) -> bool:
+    """Whether the checkpoint `(model, revision)` is known to store the mixer
+    `prefix`'s in_proj as one tensor."""
+    mixer_name = prefix.rpartition(".")[2]
+    return (
+        checkpoint is not None
+        and _stores_in_proj_slices(*checkpoint, mixer_name) is False
+    )
 
 
 def mamba2_in_proj_groups(
     quant_config: QuantizationConfig | None,
     prefix: str,
-    model: str | None = None,
-    revision: str | None = None,
+    checkpoint: tuple[str, str | None] | None = None,
 ) -> list[tuple[str, ...]]:
     """Groups the in_proj slices by weight format, so each format runs as one
     GEMM. Slices can only differ in checkpoints that store them as separate
-    tensors (`z_proj`, `x_proj`, ...); for any other checkpoint `model`, e.g. a
-    fused one whose exclusions name a slice, there is one group, the in_proj."""
+    tensors (`z_proj`, `x_proj`, ...); a checkpoint known to store the fused
+    in_proj, e.g. one whose exclusions name a slice, keeps one group."""
     groups: dict[Hashable, list[str]] = {}
     for name in MAMBA2_IN_PROJ_SLICES:
         key = None
         if quant_config is not None:
             key = quant_config.get_linear_format(f"{prefix}.{name}_proj")
         groups.setdefault(key, []).append(name)
-    if (
-        len(groups) > 1
-        and model is not None
-        and not _stores_in_proj_slices(model, revision, prefix.rpartition(".")[2])
-    ):
+    if len(groups) > 1 and _is_fused_checkpoint(checkpoint, prefix):
         return [MAMBA2_IN_PROJ_SLICES]
     return [tuple(group) for group in groups.values()]
 
@@ -444,11 +457,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.groups_ssm_state_size = self.n_groups * self.ssm_state_size
         self.conv_dim = intermediate_size + 2 * self.groups_ssm_state_size
 
-        self.in_proj_groups = mamba2_in_proj_groups(
-            quant_config,
-            prefix,
-            *((model_config.model, model_config.revision) if model_config else ()),
+        checkpoint = (
+            (model_config.model, model_config.revision) if model_config else None
         )
+        self.in_proj_groups = mamba2_in_proj_groups(quant_config, prefix, checkpoint)
         if len(self.in_proj_groups) > 1 and n_groups % self.tp_size != 0:
             raise ValueError(
                 "Mamba2 in_proj slices with different weight formats require the "
@@ -488,6 +500,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     use_bias,
                     quant_config,
                     prefix,
+                    checkpoint,
                 )
         else:
             # This is the n_groups == 1 case,
@@ -722,6 +735,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         bias: bool,
         quant_config: QuantizationConfig | None,
         prefix: str,
+        checkpoint: tuple[str, str | None] | None,
     ) -> None:
         name = mamba2_in_proj_group_name(group)
         if len(group) == 1:
@@ -734,11 +748,14 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
         else:
             # When the config gives the group's name a different format from its
-            # slices, register the group so the config resolves it through them;
-            # a fused checkpoint's own in_proj entry still resolves by name.
-            if quant_config is not None and quant_config.get_linear_format(
-                f"{prefix}.{name}"
-            ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):
+            # slices, register the group so the config resolves it through them.
+            # A fused checkpoint's in_proj resolves by its own name.
+            if (
+                quant_config is not None
+                and quant_config.get_linear_format(f"{prefix}.{name}")
+                != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj")
+                and not (name == "in_proj" and _is_fused_checkpoint(checkpoint, prefix))
+            ):
                 # Copy before adding the group: the mapping can be the model
                 # class's own dict, which configure_quant_config passes by reference.
                 quant_config.packed_modules_mapping = {

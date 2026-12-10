@@ -852,7 +852,10 @@ class NemotronHForCausalLM(
         # them only when TP splits the groups; otherwise in_proj is replicated.
         if config.n_groups % get_tensor_model_parallel_world_size() == 0:
             stacked = mamba2_in_proj_stacked_mapping(self.model, self.quant_config)
-            self.hf_to_vllm_mapper |= WeightsMapper(orig_to_new_stacked=stacked)
+            assert self.hf_to_vllm_mapper is not None
+            self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
+                orig_to_new_stacked=stacked
+            )
 
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(

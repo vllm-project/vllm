@@ -30,6 +30,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptFp8Config,
     ModelOptMixedPrecisionConfig,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
@@ -40,6 +41,7 @@ SIZES = dict(zip(MAMBA2_IN_PROJ_SLICES, (64, 64, 16, 16, 4)))
 # Slices grouped by format, in the order mamba2_in_proj_groups returns them.
 THREE_FORMATS = [("z",), ("x",), ("B", "C", "dt")]
 NON_ADJACENT = [("z", "C"), ("x",), ("B", "dt")]
+Z_ALONE = [("z",), ("x", "B", "C", "dt")]  # x, B, C and dt need no concatenation
 LAYER_IDS = itertools.count()  # each mixer registers a unique layer name
 
 cuda_only = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
@@ -87,7 +89,7 @@ def project(mixer, x):
     return torch.cat([gate, ssm_in[..., -rest:]], dim=-1)
 
 
-def make_mixer(quant_config=None, prefix=None):
+def make_mixer(quant_config=None, prefix=None, model_config=None):
     return MambaMixer2(
         hidden_size=HIDDEN,
         ssm_state_size=STATE,
@@ -98,9 +100,18 @@ def make_mixer(quant_config=None, prefix=None):
         n_groups=GROUPS,
         num_heads=HEADS,
         head_dim=HEAD_DIM,
+        model_config=model_config,
         quant_config=quant_config,
         prefix=prefix or f"model.layers.{next(LAYER_IDS)}.mixer",
     )
+
+
+def save_names(path, names):
+    """A safetensors file with tensors of the given names under layers.0.mixer."""
+    from safetensors.torch import save_file
+
+    tensors = {f"backbone.layers.0.mixer.{n}.weight": torch.zeros(1) for n in names}
+    save_file(tensors, path / "model.safetensors")
 
 
 @pytest.fixture
@@ -125,21 +136,53 @@ def test_each_format_runs_as_one_group(bf16_cuda, groups):
     ]
 
 
-@pytest.mark.parametrize("per_slice", [False, True], ids=["fused", "per-slice"])
-def test_slices_split_only_in_per_slice_checkpoints(tmp_path, per_slice):
+@pytest.mark.parametrize(
+    "names, split",
+    [
+        (["in_proj"], False),
+        ([f"{s}_proj" for s in MAMBA2_IN_PROJ_SLICES], True),
+        ([], True),
+    ],
+    ids=["fused", "per-slice", "unknown"],
+)
+def test_slices_split_unless_the_checkpoint_is_fused(tmp_path, names, split):
     """A fused checkpoint keeps one in_proj even when its exclusions name a slice
-    (e.g. `*.dt_proj`), since there is no slice tensor to load apart."""
-    from safetensors.torch import save_file
-
-    names = [f"{s}_proj" for s in MAMBA2_IN_PROJ_SLICES] if per_slice else ["in_proj"]
-    save_file(
-        {f"backbone.layers.0.mixer.{name}.weight": torch.zeros(1) for name in names},
-        tmp_path / "model.safetensors",
-    )
+    (e.g. `*.dt_proj`). Without tensor names (e.g. streamed or dummy weights),
+    the config decides."""
+    if names:
+        save_names(tmp_path, names)
     groups = mamba2_in_proj_groups(
-        FormatConfig(THREE_FORMATS), "model.layers.0.mixer", str(tmp_path)
+        FormatConfig(THREE_FORMATS), "model.layers.0.mixer", (str(tmp_path), None)
     )
-    assert groups == (THREE_FORMATS if per_slice else [MAMBA2_IN_PROJ_SLICES])
+    assert groups == (THREE_FORMATS if split else [MAMBA2_IN_PROJ_SLICES])
+
+
+@cuda_only
+def test_fused_checkpoint_keeps_a_slice_exclusion_off_in_proj(bf16_cuda, tmp_path):
+    """An exact z_proj exclusion in a fused FP8 checkpoint names no stored tensor,
+    so the fused in_proj stays FP8 instead of failing as partly excluded."""
+    from vllm.config import ModelConfig
+
+    transformers = pytest.importorskip("transformers")
+    transformers.NemotronHConfig(
+        hidden_size=HIDDEN, num_hidden_layers=1
+    ).save_pretrained(tmp_path)
+    save_names(tmp_path, ["in_proj"])
+    prefix = f"model.layers.{next(LAYER_IDS)}.mixer"
+    config = ModelOptFp8Config("FP8", True, None, [f"{prefix}.z_proj"])
+    model_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+    mixer = make_mixer(config, prefix, model_config)
+    assert mixer.in_proj_groups == [MAMBA2_IN_PROJ_SLICES]
+    assert "in_proj" not in config.packed_modules_mapping
+    assert not isinstance(mixer.in_proj.quant_method, UnquantizedLinearMethod)
+
+
+@cuda_only
+def test_formats_need_tp_to_divide_n_groups(bf16_cuda, monkeypatch):
+    # With n_groups % tp != 0, in_proj replicates groups and has no slice layout.
+    monkeypatch.setattr(mamba_mixer2, "get_tensor_model_parallel_world_size", lambda: 4)
+    with pytest.raises(ValueError, match="divide n_groups"):
+        make_mixer(FormatConfig(THREE_FORMATS))
 
 
 @cuda_only
@@ -168,7 +211,7 @@ def test_group_mapping_leaves_the_model_class_mapping_alone(bf16_cuda):
 
 @cuda_only
 @pytest.mark.parametrize("tp_rank", [None, 1], ids=["tp1", "tp2-rank1"])
-@pytest.mark.parametrize("groups", [THREE_FORMATS, NON_ADJACENT], ids=str)
+@pytest.mark.parametrize("groups", [THREE_FORMATS, NON_ADJACENT, Z_ALONE], ids=str)
 def test_per_slice_tensors_load_into_groups(bf16_cuda, monkeypatch, groups, tp_rank):
     """Per-slice tensors give the fused in_proj output; at TP=2, each rank gets
     its rows of every slice."""
