@@ -71,7 +71,7 @@ def attnres_row(
 ):
     """One row: ``prefix`` [m, sl] (device scope, just written), ``bank`` [m, nbk, sl]
     (snapshots 0 .. nvb - 1), ``cw`` f32 [H], ``w_o`` bf16 [H]; ``c["xs_of"]`` /
-    ``c["xs_own"]`` the scalar exchange region [src][m][V]. ``emit(q, live, vec)``
+    ``c["xs_own"]`` the scalar exchange region ``[src][m][V]``. ``emit(q, live, vec)``
     gets the 8 normalized bf16 columns 8 q .. of the slice; with ``write`` the
     prefix becomes bank row nvb (device scope: a later seam of the launch may read
     it); ``bank_cm`` CM_DEV when an earlier seam of this launch wrote the bank.

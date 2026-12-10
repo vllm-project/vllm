@@ -188,8 +188,8 @@ def check(key: DraftPostBuild) -> None:
 
 
 def ar_half_pairs() -> int:
-    """One AR region of one parity, in words: ``[src rank][token][column
-    pair]``, MAX_S tokens."""
+    """One AR region of one parity, in words:
+    ``[src rank][token][column pair]``, MAX_S tokens."""
     return TP * MAX_S * HIDDEN // 2
 
 
@@ -578,7 +578,7 @@ def rows_store(c, loaded, k):
 
 @traced
 def store_part(c, acc, task):
-    """A qkv task's 16 rows x S tokens, f32 -> QKVP [task][row][token] (device
+    """A qkv task's 16 rows x S tokens, f32 -> QKVP ``[task][row][token]`` (device
     scope), then its flag."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)

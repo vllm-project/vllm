@@ -72,8 +72,8 @@ once for all of a row's heads, instead of once per 16 heads:
     to 4 (the O rescale is skipped while it does), so P <= 2^8 as above.
   * PV: the S register layout is the PV B operand when the K order is
     k = 8g + i <-> token 16(i // 4) + 4g + i % 4, which the tr8 V^T reads use.
-  * KV tiles of 32 tokens (latent 2 x [32][256 B] XOR-swizzled, rope
-    [32][128 B], scales [32][16 B]) are gathered into 2 LDS stages (tile i + 1
+  * KV tiles of 32 tokens (latent 2 x ``[32][256 B]`` XOR-swizzled, rope
+    ``[32][128 B]``, scales ``[32][16 B]``) are gathered into 2 LDS stages (tile i + 1
     while tile i is computed) by global_load ... lds on 64-bit per-lane
     addresses. The DMAs carry an alias scope that every LDS access is declared
     not to alias, so the compiler does not wait for the in-flight tile before

@@ -330,8 +330,9 @@ def _rearm(base, i, live, cm):
 
 
 def sent_ix(src, col, t, s, width):
-    """The word of (source rank, bf16 pair at ``col``, token t) in a [rank][token]
-    [width] sentinel all-reduce region, blocked [src][16 columns][token][8 pairs]
+    """The word of (source rank, bf16 pair at ``col``, token t) in a
+    ``[rank][token][width]`` sentinel all-reduce region, blocked
+    ``[src][16 columns][token][8 pairs]``
     so ``sent_item``'s consecutive items read consecutive words."""
     return ((src * (width // 16) + col // 16) * s + t) * 8 + (col % 16) // 2
 

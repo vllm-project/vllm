@@ -116,7 +116,7 @@ def tag_push(c, src, lds, m, sl, dst, d0, ldd, w0, nw):
 
 @flyc.jit
 def tag_reduce(c, m, sl, w0, nw, emit):
-    """The owner sums its slice's TP tagged partials (rs region [src][m][sl]) and
+    """The owner sums its slice's TP tagged partials (rs region ``[src][m][sl]``) and
     hands ``emit(row, col, words)`` 2 packed bf16 pair words a unit."""
     q4 = sl // 4
     for it in range(w0, m * q4, nw):
