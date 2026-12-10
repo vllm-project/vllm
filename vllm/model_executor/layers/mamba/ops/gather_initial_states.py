@@ -9,7 +9,7 @@ from vllm.triton_utils import tl, triton
 
 # Index/mask slices (mixed batches) and strides (spec-decode block tables)
 # vary in serving. state_ptr is unspecialized because the pool's size picks
-# the ROCm buffer-op variant; its row alignment is asserted and hinted instead.
+# the ROCm buffer-op variant; aligned pools get an explicit row alignment hint.
 @triton.jit(
     do_not_specialize=[
         "state_ptr",
@@ -29,6 +29,7 @@ def _gather_initial_states_kernel(
     stride_has_initial_state,
     row_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    state_rows_aligned: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
@@ -45,7 +46,9 @@ def _gather_initial_states_kernel(
     ).to(tl.int1)
     state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
     state_idx = tl.where(has_initial_state, state_idx, 0)
-    state_row = tl.multiple_of(state_ptr + state_idx * stride_state_batch, 16)
+    state_row = state_ptr + state_idx * stride_state_batch
+    if state_rows_aligned:
+        state_row = tl.multiple_of(state_row, 16)
     values = tl.load(
         state_row + offsets,
         mask=mask & has_initial_state,
@@ -76,9 +79,10 @@ def gather_initial_states(
     row_size = state[0].numel()
     # Mamba pages may pad stride(0), but each state row remains dense.
     assert state[0].is_contiguous()
-    # The kernel hints 16-byte aligned state rows.
-    assert state.data_ptr() % 16 == 0
-    assert state.stride(0) * state.element_size() % 16 == 0
+    state_stride = state.stride(0)
+    state_rows_aligned = (
+        state.data_ptr() % 16 == 0 and state_stride * state.element_size() % 16 == 0
+    )
     output = torch.empty(
         (indices.numel(), *state.shape[1:]),
         dtype=state.dtype if dtype is None else dtype,
@@ -91,11 +95,12 @@ def gather_initial_states(
         indices,
         has_initial_state,
         output,
-        state.stride(0),
+        state_stride,
         indices.stride(0),
         has_initial_state.stride(0),
         row_size=row_size,
         BLOCK_SIZE=block_size,
+        state_rows_aligned=state_rows_aligned,
         num_warps=8,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
