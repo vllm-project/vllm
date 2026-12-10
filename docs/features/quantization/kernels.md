@@ -82,21 +82,28 @@ kernels:
 
 ## NVFP4 on Radeon 8060S
 
-On ROCm gfx1151 with `flydsl>=0.4.1` installed, automatic selection uses the
-FlyDSL backend for dense NVFP4 layers with BF16 or FP16 activations. It repacks
-the compressed weights at load time. The selector uses the output grid and
-K dimension to choose a wave32 WMMA schedule with fused weight decode. Long
-prefill on narrow projections can decode the layer once before GEMM. W4A4
-checkpoints use the NVFP4 activation quantize/dequantize step. W4A16 layers
-use activations in the model dtype.
+The FlyDSL backend for dense NVFP4 layers targets ROCm gfx1151 (RDNA 3.5) and
+requires `flydsl>=0.4.1`. It repacks the compressed weights at load time.
+The selector uses the output grid and K dimension to choose a wave32 WMMA
+schedule with fused weight decode. Long prefill on narrow projections can
+decode the layer once before GEMM.
 
-You can select the backend for W4A4 layers with:
+Both activation schemes use BF16 or FP16 WMMA.
+
+- **W4A16 (`nvfp4_w4a16`)** feeds BF16 or FP16 activations directly into the
+  GEMM with packed NVFP4 weights.
+- **W4A4 (`nvfp4_w4a4`)** emulates FP4 activation rounding by quantizing and
+  dequantizing the activations before the 16-bit GEMM.
+
+Both modes match their reference emulation paths within the tolerances checked
+by the kernel correctness tests.
+
+Use the `nvfp4_w4a16` key to select FlyDSL for weight-only NVFP4 layers:
 
 ```bash
-vllm serve <nvfp4-checkpoint> \
-  --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a4":"flydsl"}}'
+vllm serve <weight-only-nvfp4-checkpoint> \
+  --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"flydsl"}}'
 ```
 
-Use the `nvfp4_w4a16` key for weight-only layers or `emulation` for the
-per-forward weight dequantization baseline. MoE expert layers have their own
-backend selection.
+Set that key to `emulation` to use per-forward weight dequantization.
+MoE expert layers have their own backend selection.

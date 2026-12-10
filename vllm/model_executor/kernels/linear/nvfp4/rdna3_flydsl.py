@@ -17,6 +17,8 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 from .rdna3.config import NVFP4_GROUP_SIZE, select_config
 
+_SUPPORTED_ACTIVATION_DTYPES = (torch.bfloat16, torch.float16)
+
 
 @cache
 def _has_flydsl() -> bool:
@@ -79,7 +81,13 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
 
         from vllm.platforms.rocm import on_gfx1151
 
-        if not on_gfx1151():
+        # Keep early capability probes free of HIP context initialization.
+        if torch.cuda.is_initialized():
+            arch = torch.cuda.get_device_properties("cuda").gcnArchName
+            supported = arch.partition(":")[0] == "gfx1151"
+        else:
+            supported = on_gfx1151()
+        if not supported:
             return False, "FlyDSL NVFP4 requires gfx1151"
         if not _has_flydsl():
             return False, "FlyDSL NVFP4 requires flydsl >= 0.4.1"
@@ -94,7 +102,7 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
         dtype = config.act_dtype
         if dtype is None and model_config is not None:
             dtype = model_config.dtype
-        if dtype not in (None, torch.bfloat16, torch.float16):
+        if dtype is not None and dtype not in _SUPPORTED_ACTIVATION_DTYPES:
             return False, "FlyDSL NVFP4 requires BF16 or FP16 activations"
         return True, None
 
@@ -118,6 +126,8 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if x.dtype not in _SUPPORTED_ACTIVATION_DTYPES:
+            raise ValueError("FlyDSL NVFP4 requires BF16 or FP16 activations")
         x_2d = x.reshape(-1, x.size(-1)).contiguous()
         if not self.config.use_a16:
             x_2d = ref_nvfp4_quant_dequant(
