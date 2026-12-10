@@ -1502,49 +1502,69 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
             tier.shutdown()
 
 
-def test_fs_finished_job_results(fs_tier):
+@pytest.mark.parametrize(
+    "already_stored, expected_blocks",
+    [
+        pytest.param(False, 2, id="write-new-blocks"),
+        pytest.param(True, 0, id="skip-existing-blocks"),
+    ],
+)
+def test_fs_finished_store_results(fs_tier, already_stored, expected_blocks):
     tier, _ = fs_tier
-    stored_keys = [key(1), key(2)]
-    block_size = tier._block_size
+    keys = [key(1), key(2)]
+    if already_stored:
+        tier.submit_store(make_job(1, keys))
+        (seed_result,) = drain(tier)
+        assert seed_result.success
+        assert all(os.path.isfile(tier.file_mapper.get_file_name(k)) for k in keys)
 
-    for job_id, expected_bytes in ((1, 2 * block_size), (2, 0)):
-        tier.submit_store(make_job(job_id, stored_keys))
-        (result,) = drain(tier)
-        assert result.job_id == job_id
-        assert result.success is True
-        assert result.successful_keys is None
-        assert result.transfer_bytes == expected_bytes
+    tier.submit_store(make_job(2, keys))
+    (result,) = drain(tier)
+    assert result.job_id == 2
+    assert result.success is True
+    assert result.successful_keys is None
+    assert result.transfer_bytes == expected_blocks * tier._block_size
+    assert list(tier.get_finished_jobs()) == []
 
-    # Each row specifies the keys materialization makes available and the
-    # expected result. Only the first two keys have files on disk.
-    missing_key = key(3)
-    load_cases = [
-        (stored_keys, True, None, 2 * block_size),
-        ([], True, None, 0),
-        (None, True, None, 0),
-        ([missing_key], False, None, 0),
-        ([*stored_keys, missing_key], False, tuple(stored_keys), 2 * block_size),
-    ]
-    for job_id, (keys, success, successful_keys, expected_bytes) in enumerate(
-        load_cases, start=3
-    ):
+
+@pytest.mark.parametrize(
+    "allocated_ids, success, successful_ids, expected_blocks",
+    [
+        pytest.param([1, 2], True, None, 2, id="read-all-blocks"),
+        pytest.param([], True, None, 0, id="all-blocks-in-primary"),
+        pytest.param(None, True, None, 0, id="allocation-failed"),
+        pytest.param([3], False, None, 0, id="failed-load"),
+        pytest.param([1, 2, 3], False, (1, 2), 2, id="partial-read"),
+    ],
+)
+def test_fs_finished_load_results(
+    fs_tier, allocated_ids, success, successful_ids, expected_blocks
+):
+    tier, _ = fs_tier
+    tier.submit_store(make_job(1, [key(1), key(2)]))
+    (seed_result,) = drain(tier)
+    assert seed_result.success
+
+    allocation = None
+    if allocated_ids is not None:
         allocation = (
-            None if keys is None else (keys, np.arange(len(keys), dtype=np.int32))
+            [key(i) for i in allocated_ids],
+            np.arange(len(allocated_ids), dtype=np.int32),
         )
-        job = TieringTransferJob(
-            job_id=job_id,
-            req_context=_CTX,
-            is_promotion=True,
-            keys=[*stored_keys, missing_key],
-            alloc_fn=lambda _, __, allocation=allocation: allocation,
-        )
-        tier.submit_load(job)
-        (result,) = drain(tier)
-        assert result.job_id == job_id
-        assert result.success is success
-        assert result.successful_keys == successful_keys
-        assert result.transfer_bytes == expected_bytes
-
+    job = TieringTransferJob(
+        job_id=2,
+        req_context=_CTX,
+        is_promotion=True,
+        keys=[key(i) for i in (allocated_ids or [1, 2])],
+        alloc_fn=lambda _keys, _ctx: allocation,
+    )
+    tier.submit_load(job)
+    (result,) = drain(tier)
+    assert result.job_id == 2
+    assert result.success is success
+    expected_keys = None if successful_ids is None else tuple(map(key, successful_ids))
+    assert result.successful_keys == expected_keys
+    assert result.transfer_bytes == expected_blocks * tier._block_size
     assert list(tier.get_finished_jobs()) == []
 
 
