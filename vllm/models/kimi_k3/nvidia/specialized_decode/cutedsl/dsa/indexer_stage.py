@@ -66,7 +66,20 @@ class IndexerStage:
                     "'{\"sparse_indexer_dcp_topk_exchange\": \"one_round\"}')"
                 )
                 self.local_topk = 0
-        if self.local_topk:
+        # DcpExchange's top-k hook for this layer (built before the specialized
+        # decode, dsa_kernels.dcp_exchange): `merge_rows` serves the steps it
+        # admits with or without the #63 merge, so the DSA sparse core keeps its
+        # rows source (MergeRows) where the merge is unavailable.
+        from vllm.model_executor.layers.sparse_attn_indexer import (
+            DCP_DECODE_TOPK_HOOKS,
+        )
+
+        self.exchange = bool(
+            rows
+            and impl is not None
+            and indexer.k_cache.prefix in DCP_DECODE_TOPK_HOOKS
+        )
+        if self.serves_rows:
             device = indexer.topk_indices_buffer.device
             # K wide: the exact merge gives a rank up to K of a row's keys (a
             # saturated row: more than its N local candidates).
@@ -82,6 +95,12 @@ class IndexerStage:
         # The fused DCP indexer (PreparedDsa.prepare_cache; None: DeepGEMM).
         self.fused = None
         # -----------------------------------------------------------------------
+
+    @property
+    def serves_rows(self) -> bool:
+        """Whether `merge_rows` can give a step this rank's KV rows (the #63
+        merge, or DcpExchange's top-k); else the op and the slot filter run."""
+        return bool(self.local_topk) or self.exchange
 
     def query(self, q_fp8, rows, batch):
         """The stock op's (query, its scales or None) of the first `rows` rows of a
@@ -157,7 +176,7 @@ class IndexerStage:
             dcp_topk_merge_fits,
         )
 
-        if not self.local_topk:
+        if not self.serves_rows:
             return None, 0
         indexer = self.indexer
         index_md = get_forward_context().attn_metadata[indexer.k_cache.prefix]

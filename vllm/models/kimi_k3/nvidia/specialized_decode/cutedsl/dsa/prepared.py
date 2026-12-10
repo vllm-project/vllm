@@ -517,7 +517,7 @@ class PreparedDsa:
             self.cores = {(b, q): rows[b] for b, q in self.shapes}
             sharding = dcp_size, self.indexer.dcp_rank
             # The merge's rows are narrower than the top-k: plan both widths.
-            merged = self.indexer_stage.local_topk
+            merged = self.indexer_stage.serves_rows
             widths = (self.indexer_stage.dcp_rows.shape[1],) if merged else ()
             self.fi = FlashInferCore(
                 self.impl,
@@ -552,11 +552,12 @@ class PreparedDsa:
         self.strict = strict and target_topology(
             self.rubin, self.dcp, self.dcp, max(queries)
         )
-        if self.strict and self.fp8 and not local_topk:
+        if self.strict and self.fp8 and not self.indexer_stage.serves_rows:
             refuse(
                 "DSA indexer (PreparedDsa)",
-                "dcp_local_topk is 0 under DCP16: no #63 merge, every step would run "
-                "the stock sparse_attn_indexer op and the Triton slot filter",
+                "dcp_local_topk is 0 under DCP16 and no DcpExchange top-k: no #63 "
+                "merge, every step would run the stock sparse_attn_indexer op and "
+                "the Triton slot filter",
             )
         # The fused DCP indexer feeds the #63 merge (RUBIN_DCP_FUSED_INDEXER). On
         # an MXFP4 indexer cache its scorer (IndexerScoreFp4: DeepGEMM's logits bit
@@ -593,7 +594,9 @@ class PreparedDsa:
         self.dsa_layer = getattr(self.indexer, "dsac_layer", -1)
         self.core_kernels: dict = {}
         dsac = getattr(self.indexer, "dsac", None)
-        if dsac is not None and self.fi is not None and local_topk and self.dcp > 1:
+        # (its rows: the #63 merge, or DcpExchange's top-k without it: MergeRows)
+        serves = self.indexer_stage.serves_rows
+        if dsac is not None and self.fi is not None and serves and self.dcp > 1:
             from ....dsa_kernels.dsa_core.decode import MergeRows
 
             self.dsac = dsac
@@ -605,7 +608,7 @@ class PreparedDsa:
             self.dsac is not None
             and SSC_ROWS
             and sms > GB300_SMS
-            and local_topk <= 192
+            and 0 < local_topk <= 192  # (SSC cuts the #63 merge's candidates)
             and local_topk % 32 == 0
         ):
             from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import box_words
@@ -1047,7 +1050,7 @@ class PreparedDsa:
                     wait(*mailbox, stream(self.device))
 
         late = late_fork(batch, self.rubin, self.dcp > 1)
-        if late and EARLY_FORK_WITHOUT_MERGE and not self.indexer_stage.local_topk:
+        if late and EARLY_FORK_WITHOUT_MERGE and not self.indexer_stage.serves_rows:
             # No #63 merge (dcp_local_topk 0: the SP DB decode, DcpExchange inside the
             # stock op): nothing calls after_logits, so a late fork would launch at the
             # join, serialized after the top-k. Fork beside the index chain instead.
@@ -1108,7 +1111,7 @@ class PreparedDsa:
         if self.fi is not None:
             kv, stride_rows = self.fi.rows(cache, md.block_size)
             merged: tuple[Any, Any] | None = None
-            if topk is None and self.indexer_stage.local_topk:
+            if topk is None and self.indexer_stage.serves_rows:
                 stage = self.query_stage
                 args = stage.q_fp8, stage.head_w, md, stride_rows, batch
                 late, self.late_query = self.late_query, None
