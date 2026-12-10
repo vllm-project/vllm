@@ -527,7 +527,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
     supports_pre_processed_weights = True
-    power_of_two_weight_scales = True
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe)

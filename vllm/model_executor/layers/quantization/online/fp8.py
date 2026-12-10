@@ -46,6 +46,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.online.moe_base import (
     OnlineMoEMethodBase,
 )
@@ -131,6 +132,8 @@ def _per_block_cast_to_fp8_pow2(
 
     Values with power-of-two group scales, such as MXFP4, stay exact when the
     exponents within a block span no more than the FP8 format.
+    Unlike `per_block_cast_to_fp8(use_ue8m0=True)`, it does not clamp the block
+    maximum and it counts the values FP8 rounded.
 
     Args:
         x: The 2D weight.
@@ -920,7 +923,9 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
-        if not getattr(self.requantization_source, "power_of_two_weight_scales", False):
+        # MXFP4 (E8M0) scales are powers of two, which power-of-two block scales
+        # keep exact.
+        if not isinstance(self.requantization_source, Mxfp4MoEMethod):
             for expert in range(num_experts):
                 w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
                     w13_weight[expert],
@@ -934,18 +939,26 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
                 )
             return w13, w2, w13_scale, w2_scale
 
-        # Fused shared experts come last and may not have power-of-two scales.
+        # Fused shared experts come last; their scales need not be powers of two,
+        # so they take the regular cast.
         num_routed = num_experts - layer.expert_map_manager.num_fused_shared_experts
         rounded = torch.zeros((), dtype=torch.int64, device=w13.device)
         for expert in range(num_experts):
+            if expert >= num_routed:
+                w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
+                    w13_weight[expert], block_size=block_size, use_ue8m0=False
+                )
+                w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
+                    w2_weight[expert], block_size=block_size, use_ue8m0=False
+                )
+                continue
             w13[expert], w13_scale[expert], w13_rounded = _per_block_cast_to_fp8_pow2(
                 w13_weight[expert], block_size
             )
             w2[expert], w2_scale[expert], w2_rounded = _per_block_cast_to_fp8_pow2(
                 w2_weight[expert], block_size
             )
-            if expert < num_routed:
-                rounded += w13_rounded + w2_rounded
+            rounded += w13_rounded + w2_rounded
         if num_rounded := int(rounded):
             logger.warning_once(
                 "Block-FP8 requantization rounded %d of %d routed expert weights: "
