@@ -17,8 +17,7 @@ use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
-use tracing::{debug, error, info};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, debug, error, info};
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream, ChatEventStreamTrait,
     ChatRequest, CollectedAssistantMessage, FinishReason,
@@ -58,8 +57,8 @@ use crate::routes::output_log::{
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
-    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp,
+    InstrumentStreamExt as _, ResolvedRequestContext, openai_sse_stream, resolve_request_context,
+    sse_response, unix_timestamp,
 };
 
 /// Lower a chat completion request for `/v1/chat/completions/render`.
@@ -147,8 +146,8 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream =
-            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
+        let sse_stream = openai_sse_stream(merge_choice_chunk_streams(chunk_streams))
+            .instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,
