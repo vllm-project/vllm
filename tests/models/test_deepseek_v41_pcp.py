@@ -18,6 +18,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 )
 from vllm.models.deepseek_v41.nvidia import model as model_module
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import vllm_ops
 
 
 @pytest.mark.parametrize(
@@ -185,7 +186,7 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
         model_module, "sp_all_gather", lambda tensor: tensor.repeat_interleave(2, dim=0)
     )
     monkeypatch.setattr(
-        torch.ops.vllm if is_amd else model_module,
+        vllm_ops if is_amd else model_module,
         "hc_collapse_triton",
         lambda hidden, mix: hidden,
     )
