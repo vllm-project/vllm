@@ -158,7 +158,7 @@ vllm serve /path/to/the/model/in/the/container \
   --master-addr <HEAD_NODE_IP> --headless
 ```
 
-Each node binds Gloo, and the head node advertises its scheduler message queue, on the interface that routes to `--master-addr`, so the CPU control traffic uses the same network as the rendezvous. Set `GLOO_SOCKET_IFNAME` or `VLLM_HOST_IP` on a node to override this.
+Each node binds Gloo, and the head node advertises its scheduler message queue, on the interface that routes to `--master-addr`. If that route selects a loopback address, vLLM falls back to the default route. Set `GLOO_SOCKET_IFNAME` or `VLLM_HOST_IP` on a node to override this.
 
 ## Optimizing network communication for tensor parallelism
 

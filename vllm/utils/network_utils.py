@@ -51,7 +51,7 @@ def close_sockets(sockets: Sequence[zmq.Socket | zmq.asyncio.Socket]):
 
 def get_ip(peer: str | None = None) -> str:
     """Return this host's address: `VLLM_HOST_IP` if set, else the address of
-    the interface that routes to `peer`, else of the default route."""
+    a non-loopback interface that routes to `peer`, else of the default route."""
     host_ip = envs.VLLM_HOST_IP
     if "HOST_IP" in os.environ and "VLLM_HOST_IP" not in os.environ:
         logger.warning(
@@ -72,7 +72,9 @@ def get_ip(peer: str | None = None) -> str:
             )[0]
             with socket.socket(family, socket.SOCK_DGRAM) as s:
                 s.connect(addr)
-                return s.getsockname()[0]
+                ip = s.getsockname()[0]
+                if not ipaddress.ip_address(ip).is_loopback:
+                    return ip
 
     # try ipv4
     try:

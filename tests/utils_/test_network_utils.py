@@ -3,6 +3,7 @@
 import os
 import socket
 import threading
+from unittest.mock import MagicMock
 
 import psutil
 import pytest
@@ -50,15 +51,36 @@ def _call_with_timeout(func, timeout: float = 10.0):
     return result["value"]
 
 
-def test_get_ip_uses_interface_routing_to_peer(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    "family,source_ip,expected_ip",
+    [
+        (socket.AF_INET, "10.100.208.2", "10.100.208.2"),
+        (socket.AF_INET6, "fd00::2", "fd00::2"),
+        (socket.AF_INET, "127.0.0.1", "10.0.0.2"),
+        (socket.AF_INET, "127.0.1.1", "10.0.0.2"),
+        (socket.AF_INET6, "::1", "10.0.0.2"),
+    ],
+)
+def test_get_ip_uses_non_loopback_route(
+    monkeypatch: pytest.MonkeyPatch, family, source_ip, expected_ip
+):
     monkeypatch.delenv("VLLM_HOST_IP", raising=False)
-    assert network_utils.get_ip("127.0.0.1") == "127.0.0.1"
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sock.getsockname.side_effect = [(source_ip, 0), ("10.0.0.2", 0)]
+    monkeypatch.setattr(socket, "socket", lambda *args: sock)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(family, socket.SOCK_DGRAM, 0, "", (source_ip, 80))],
+    )
+    assert network_utils.get_ip("head-node") == expected_ip
     monkeypatch.setenv("VLLM_HOST_IP", "10.1.2.3")
-    assert network_utils.get_ip("127.0.0.1") == "10.1.2.3"
+    assert network_utils.get_ip("head-node") == "10.1.2.3"
 
 
-def test_set_gloo_interface_for_binds_route_to_peer(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("VLLM_HOST_IP", raising=False)
+def test_set_gloo_interface_for_preserves_overrides(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "")
     loopback = next(
         name
