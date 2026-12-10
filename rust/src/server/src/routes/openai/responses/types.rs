@@ -271,7 +271,7 @@ pub enum ResponseToolChoiceObject {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesRequest {
     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::json_body::flattened")]
     pub echo: ResponseEchoFields,
     /// The model ID served by this frontend. Optional; defaults to the
     /// served model when omitted.

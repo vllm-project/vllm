@@ -5561,6 +5561,7 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "llm-multimodal",
+ "mime",
  "openssl",
  "paste",
  "prost",

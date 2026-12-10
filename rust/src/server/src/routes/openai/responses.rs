@@ -44,6 +44,7 @@ use self::types::{
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, engine_error, server_error};
+use crate::json_body::JsonBody;
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
@@ -54,9 +55,9 @@ use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_ti
 pub async fn create_responses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<ResponsesRequest>, JsonRejection>,
+    body: Result<JsonBody, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
+    let body: ResponsesRequest = body?.parse()?;
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
     let lora_resolution = state

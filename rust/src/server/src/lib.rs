@@ -7,6 +7,7 @@ mod config;
 mod error;
 mod fingerprint;
 mod grpc;
+mod json_body;
 mod listener;
 mod lora;
 mod middleware;

@@ -183,33 +183,33 @@ fn exceeds_body_limit(error: &JsonRejection) -> bool {
 ///
 /// Note: because Serde buffers `#[serde(flatten)]` fields before deserializing
 /// the flattened struct, `serde_path_to_error` reports the path up to the
-/// enclosing struct (or `None` when flattened at the root).
+/// enclosing struct (or `None` when flattened at the root), unless the member
+/// is read with [`crate::json_body::flattened`] through
+/// [`crate::json_body::JsonBody`].
 fn serde_rejection_param<E: std::error::Error + 'static>(
     prefix: &str,
     error: &(dyn std::error::Error + 'static),
 ) -> Option<String> {
-    use std::fmt::Write as _;
-
-    use serde_path_to_error::Segment;
-
     let path = std::iter::successors(Some(error), |error| error.source())
         .find_map(|error| error.downcast_ref::<serde_path_to_error::Error<E>>())?
         .path();
-    let mut out = String::new();
-    for segment in path {
-        match segment {
-            Segment::Map { key } => {
-                let _ = write!(out, ".{key}");
-            }
-            Segment::Seq { index } => {
-                let _ = write!(out, ".{index}");
-            }
-            // Skip Rust enum variant names and unknown placeholders so
-            // internal type names do not leak into `param`.
-            Segment::Enum { .. } | Segment::Unknown => {}
-        }
-    }
+    let out: String = param_segments(path).map(|segment| format!(".{segment}")).collect();
     (!out.is_empty()).then(|| format!("{prefix}{out}"))
+}
+
+/// The keys and indices of a deserialization path, as `param` names them.
+pub(crate) fn param_segments(
+    path: &serde_path_to_error::Path,
+) -> impl Iterator<Item = String> + '_ {
+    use serde_path_to_error::Segment;
+
+    path.iter().filter_map(|segment| match segment {
+        Segment::Map { key } => Some(key.clone()),
+        Segment::Seq { index } => Some(index.to_string()),
+        // Skip Rust enum variant names and unknown placeholders so internal
+        // type names do not leak into `param`.
+        Segment::Enum { .. } | Segment::Unknown => None,
+    })
 }
 
 impl IntoResponse for ApiError {

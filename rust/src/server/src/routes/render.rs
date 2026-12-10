@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -12,7 +13,9 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::from_fn;
 use axum::routing::{get, post};
-use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
@@ -20,6 +23,7 @@ use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
+use crate::json_body::JsonBody;
 use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
@@ -272,14 +276,33 @@ fn resolve_mm_payload(mm_payload: Option<MmPayload>, return_mm_kwargs: Option<bo
     })
 }
 
-/// A Messages request plus the render options Python's Messages request also
-/// carries.
+/// The render options Python's Messages and Responses requests also carry,
+/// read from the same body as the route's request.
 #[derive(Deserialize)]
-pub(crate) struct MessagesRenderRequest {
-    #[serde(flatten)]
-    request: MessagesRequest,
+#[serde(remote = "Self")]
+struct RenderOptions {
     mm_payload: Option<MmPayload>,
     return_mm_kwargs: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for RenderOptions {
+    /// Only from an object: from an array, the derived impl would take the
+    /// elements as the options and blame one of them for the body's shape.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = RenderOptions;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RenderOptions, A::Error> {
+                RenderOptions::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
 }
 
 /// `/v1/messages/render` on both the render-only server and, with
@@ -291,13 +314,21 @@ pub(crate) struct MessagesRenderRequest {
 pub(crate) async fn render_messages<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<MessagesRenderRequest>, JsonRejection>,
+    body: Result<JsonBody, JsonRejection>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let Json(MessagesRenderRequest {
+    let (
+        RenderOptions {
+            mm_payload,
+            return_mm_kwargs,
+        },
         request,
-        mm_payload,
-        return_mm_kwargs,
-    }) = body?;
+    ): (_, MessagesRequest) = {
+        // Scoped so the raw body is released before rendering. The options
+        // are read first, as their errors came first when they were fields
+        // beside the flattened request.
+        let body = body?;
+        (body.parse()?, body.parse()?)
+    };
     let model = request.model().to_string();
     let lora_resolution = state.resolve_model(Some(&model)).await;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
@@ -329,16 +360,6 @@ pub(crate) async fn render_messages<S: RenderContext>(
     )?))
 }
 
-/// A Responses request plus the render options Python's Responses request also
-/// carries.
-#[derive(Deserialize)]
-pub(crate) struct ResponsesRenderRequest {
-    #[serde(flatten)]
-    request: ResponsesRequest,
-    mm_payload: Option<MmPayload>,
-    return_mm_kwargs: Option<bool>,
-}
-
 /// `/v1/responses/render` on both the render-only server and, with
 /// `--enable-scale-out`, the engine-backed server. The body is lowered by the
 /// `/v1/responses` route's own conversion, so the tokens are the ones that
@@ -348,13 +369,21 @@ pub(crate) struct ResponsesRenderRequest {
 pub(crate) async fn render_responses<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<ResponsesRenderRequest>, JsonRejection>,
+    body: Result<JsonBody, JsonRejection>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let Json(ResponsesRenderRequest {
+    let (
+        RenderOptions {
+            mm_payload,
+            return_mm_kwargs,
+        },
         request,
-        mm_payload,
-        return_mm_kwargs,
-    }) = body?;
+    ): (_, ResponsesRequest) = {
+        // Scoped so the raw body is released before rendering. The options
+        // are read first, as their errors came first when they were fields
+        // beside the flattened request.
+        let body = body?;
+        (body.parse()?, body.parse()?)
+    };
     if request.previous_response_id.is_some() {
         bail_invalid_request!(
             param = "previous_response_id",

@@ -21,6 +21,7 @@ indexmap.workspace = true
 itertools.workspace = true
 libc.workspace = true
 llm-multimodal.workspace = true
+mime.workspace = true
 openssl.workspace = true
 paste.workspace = true
 prost.workspace = true
