@@ -280,7 +280,9 @@ With `--tokens-only`, the same handler is also served at `POST /abort_requests` 
 Set `--remote-generation-url` to the worker’s gRPC address. This requires `--max-model-len` to be the worker’s effective context limit in tokens. Use the same model on both sides. The frontend and worker can use different `--served-model-name` aliases for that model.
 
 ```bash
-vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-model-len 512
+vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url https://worker.example.com:50051 --max-model-len 512
 ```
+
+For an `https://` worker URL, the frontend verifies the host against the certificate and uses OpenSSL's default trust store. To trust a private CA, set `SSL_CERT_FILE` to a PEM trust bundle before starting the frontend. The worker must serve gRPC over TLS with HTTP/2. Use `http://` for a plaintext worker connection on a trusted network.
 
 The frontend sends stop strings to a worker that has a tokenizer, and the worker ends the request on a match. The worker matches stop strings with its own tokenizer and checks them against its own `VLLM_MAX_STOP_STRINGS`, so use the same tokenizer and the same `VLLM_MAX_STOP_STRINGS` on both sides. With a different tokenizer, the frontend may not find a match the worker stopped on, and the stop string stays in the text. With `--skip-tokenizer-init` or `--tokens-only` on the worker, the frontend matches stop strings itself and cancels the request. The frontend reads this from the worker's `vllm.Control` service whenever the worker turns serving, and matches stop strings itself if that read fails. Where that service is not reachable, for example behind a gateway that routes only `vllm.Inference`, the frontend assumes a tokenizer, so a worker without one returns an error for stop strings; route `vllm.Control` to such workers.

@@ -13,7 +13,7 @@ steps:
         - exit_status: -10  # Agent was lost
           limit: 2
 
-  - label: ":docker: :smoking: Non-root smoke tests"
+  - label: ":docker: :smoking: Image smoke tests"
     key: image-build-smoke-test
     depends_on:
       - image-build
@@ -60,6 +60,7 @@ steps:
         fi
         echo non-root invariants OK
       '
+    - 'bash .buildkite/scripts/test-release-image-tls.sh "$IMAGE_TAG"'
     retry:
       automatic:
         - exit_status: -1  # Agent was lost

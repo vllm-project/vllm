@@ -4,6 +4,7 @@
 //! [`Llm`] over a remote `vllm.Inference` gRPC endpoint.
 
 mod convert;
+mod tls;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt, TryStreamExt};
+use openssl::ssl::{SslConnector, SslMethod};
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -39,6 +41,15 @@ const MODEL_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 1 << 30;
 
+/// Errors setting up a remote generation channel.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error("invalid remote generation URL")]
+    Url(#[from] tonic::transport::Error),
+    #[error("failed to configure TLS for remote generation")]
+    Tls(#[from] openssl::error::ErrorStack),
+}
+
 /// Token-only client for a vllm.Inference endpoint.
 pub struct GrpcLlm {
     readiness: watch::Receiver<bool>,
@@ -53,14 +64,18 @@ pub struct GrpcLlm {
 
 impl GrpcLlm {
     /// Open the generation channel lazily, using the caller's context limit.
+    /// HTTPS verifies the worker's certificate using the OpenSSL trust store.
     pub fn from_url(
         url: String,
         max_model_len: NonZeroU32,
-    ) -> std::result::Result<Self, tonic::transport::Error> {
-        Ok(Self::new(
-            Endpoint::from_shared(url)?.connect_lazy(),
-            max_model_len,
-        ))
+    ) -> std::result::Result<Self, ConnectError> {
+        let endpoint = Endpoint::from_shared(url)?;
+        let channel = if endpoint.uri().scheme_str() == Some("https") {
+            tls::connect_lazy(endpoint, SslConnector::builder(SslMethod::tls_client())?)?
+        } else {
+            endpoint.connect_lazy()
+        };
+        Ok(Self::new(channel, max_model_len))
     }
 
     /// Generate over `channel`, using the caller's context limit.

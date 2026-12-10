@@ -7,12 +7,17 @@ license.workspace = true
 [dependencies]
 asynk-strim-attr.workspace = true
 futures.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy"] }
+openssl.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 thiserror-ext.workspace = true
 tokio.workspace = true
+tokio-openssl.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
 tonic-health.workspace = true
+tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 vllm-engine-core-client.workspace = true

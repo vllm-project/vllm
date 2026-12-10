@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from openai_harmony import ToolDescription, ToolNamespaceConfig
 
@@ -112,7 +113,18 @@ class MCPToolServer(ToolServer):
         self.harmony_tool_descriptions = {}
         self.urls: dict[str, str] = {}
         for url in tool_urls:
-            url = f"http://{url}/sse"
+            url = url.strip()
+            is_url = ":/" in url
+            if not is_url:
+                url = f"http://{url}/sse"
+            endpoint = urlsplit(url)
+            if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
+                raise ValueError("MCP tool server must be host:port or an HTTP(S) URL")
+            if is_url and (endpoint.username is not None or "#" in url):
+                raise ValueError(
+                    "MCP tool server URL must omit credentials and fragments"
+                )
+            url = endpoint._replace(path=endpoint.path or "/sse").geturl()
             initialize_response, list_tools_response = await list_server_and_tools(url)
 
             list_tools_response = post_process_tools_description(list_tools_response)
@@ -134,9 +146,9 @@ class MCPToolServer(ToolServer):
                 self.urls[tool_from_mcp.name] = url
             else:
                 logger.warning(
-                    "Tool %s already exists. Ignoring duplicate tool server %s",
+                    "Tool %s already exists. Ignoring duplicate tool server on %s",
                     tool_from_mcp.name,
-                    url,
+                    endpoint.hostname,
                 )
         logger.info(
             "MCPToolServer initialized with tools: %s",
