@@ -25,6 +25,7 @@ use super::developer::DeveloperRole;
 use super::error::TemplateError;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
+    renders_tool_references,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
@@ -192,6 +193,8 @@ pub(super) struct CompiledChatTemplate {
     env: Environment<'static>,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
+    /// Whether the template renders `tool_reference` parts.
+    renders_tool_references: bool,
 }
 
 /// How a template's content format is chosen.
@@ -234,10 +237,12 @@ impl CompiledChatTemplate {
             &|ctx| render(&env, ctx),
             probe,
         );
+        let renders_tool_references = renders_tool_references(&|ctx| render(&env, ctx), probe);
         Ok(Self {
             env,
             content_format,
             developer_role,
+            renders_tool_references,
         })
     }
 
@@ -258,6 +263,11 @@ impl CompiledChatTemplate {
     /// How developer messages reach this template.
     pub fn developer_role(&self) -> DeveloperRole {
         self.developer_role
+    }
+
+    /// Whether this template renders `tool_reference` parts.
+    pub fn renders_tool_references(&self) -> bool {
+        self.renders_tool_references
     }
 }
 

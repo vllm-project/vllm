@@ -173,28 +173,11 @@ impl ContentCapabilities {
             render(messages, tools).is_some_and(|prompt| renders_texts(&prompt, expected))
         };
 
-        let probe_tool = probe_tool();
-        let tool_round_trip = [
-            probe_message("user", text_parts(&[PROBE_USER])),
-            TemplateMessage {
-                tool_calls: Some(vec![TemplateToolCall {
-                    // 9 alphanumeric characters: Mistral templates reject other IDs.
-                    id: "call00000".to_string(),
-                    r#type: "function",
-                    function: TemplateToolFunction {
-                        name: probe_tool.function.name.clone(),
-                        arguments: JsonValue::Object(Default::default()),
-                    },
-                }]),
-                ..probe_message("assistant", text_parts(&[""]))
-            },
-            TemplateMessage {
-                tool_call_id: Some("call00000".to_string()),
-                ..probe_message("tool", text_parts(&[PROBE_TOOL]))
-            },
-        ];
-        let typed_tool = render(&tool_round_trip, Some(std::slice::from_ref(&probe_tool)))
-            .is_some_and(|prompt| renders_texts(&prompt, &[PROBE_USER, PROBE_TOOL]));
+        let typed_tool = render(
+            &tool_round_trip(text_parts(&[PROBE_TOOL])),
+            Some(&[probe_tool()]),
+        )
+        .is_some_and(|prompt| renders_texts(&prompt, &[PROBE_USER, PROBE_TOOL]));
 
         let text_only = [probe_message(
             "user",
@@ -320,6 +303,63 @@ impl ContentCapabilities {
             .peekable();
         media.peek().is_some().then(|| media.all(|renders| renders))
     }
+}
+
+/// Whether the template renders `tool_reference` parts, as GLM-5.3's prints
+/// each referenced tool's definition from `tools`: a tool result referencing a
+/// deferred tool must print that tool's description more often than the same
+/// result as text. Python only checks the source for "tool_reference", which
+/// a template may mention without expanding the part.
+pub(super) fn renders_tool_references(
+    render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
+    ctx: &ProbeContext<'_>,
+) -> bool {
+    let mut tool = probe_tool();
+    tool.function.defer_loading = Some(true);
+    let name = tool.function.name.clone();
+    let description = tool.function.description.clone().expect("probe tool has a description");
+    let tools = [tool];
+    let descriptions = |tool_result| {
+        render(TemplateContext {
+            messages: &tool_round_trip(tool_result),
+            add_generation_prompt: true,
+            continue_final_message: false,
+            tools: Some(&tools),
+            documents: None,
+            template_kwargs: ctx.template_kwargs,
+            special_tokens: ctx.special_tokens,
+        })
+        .ok()
+        .map(|prompt| prompt.matches(description.as_str()).count())
+    };
+    let referenced = descriptions(TemplateContent::OpenAi(vec![
+        TemplateContentPart::ToolReference { name },
+    ]));
+    let unreferenced = descriptions(text_parts(&[PROBE_TOOL]));
+    matches!((referenced, unreferenced), (Some(referenced), Some(unreferenced)) if referenced > unreferenced)
+}
+
+/// A user turn, an assistant call of the probe tool, and the call's result.
+fn tool_round_trip(tool_result: TemplateContent) -> [TemplateMessage<'static>; 3] {
+    [
+        probe_message("user", text_parts(&[PROBE_USER])),
+        TemplateMessage {
+            tool_calls: Some(vec![TemplateToolCall {
+                // 9 alphanumeric characters: Mistral templates reject other IDs.
+                id: "call00000".to_string(),
+                r#type: "function",
+                function: TemplateToolFunction {
+                    name: probe_tool().function.name,
+                    arguments: JsonValue::Object(Default::default()),
+                },
+            }]),
+            ..probe_message("assistant", text_parts(&[""]))
+        },
+        TemplateMessage {
+            tool_call_id: Some("call00000".to_string()),
+            ..probe_message("tool", tool_result)
+        },
+    ]
 }
 
 pub(super) fn probe_message(
@@ -745,5 +785,45 @@ mod tests {
             unused_part_macro          string string=true  parts=[] media=[]
             macro_bound_to_content     openai string=true  parts=[user,system,assistant,tool] media=[image]
             custom_input_format        string string=false parts=[] media=[]"#]].assert_eq(&snapshot);
+    }
+
+    /// A template renders tool references when it expands the referenced
+    /// tool's definition, not when it only names the part.
+    #[test]
+    fn probes_whether_templates_render_tool_references() {
+        let cases = [
+            (
+                "glm_5_3",
+                include_str!("../glm5_next/fixtures/glm_5_3.jinja"),
+            ),
+            (
+                "qwen3",
+                include_str!("../../../tests/templates/qwen3.jinja"),
+            ),
+            // Python takes this template's mention of the part for support.
+            (
+                "names_reference",
+                "{%- for m in messages %}{%- if m.content is not string and m.content[0].type == 'tool_reference' %}<ref>{{ m.content[0].name }}</ref>{%- else %}{{ m.content }}{%- endif %}{%- endfor %}{%- for t in tools %}{{ t.function.description }}{%- endfor %}",
+            ),
+        ];
+        let summary = cases
+            .iter()
+            .map(|(name, template)| {
+                let template = CompiledChatTemplate::new(
+                    template.to_string(),
+                    ChatTemplateContentFormatOption::Auto,
+                    None,
+                    &ProbeContext::default(),
+                )
+                .expect("template should compile");
+                format!("{name}: {}", template.renders_tool_references())
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        expect![[r#"
+            glm_5_3: true
+            qwen3: false
+            names_reference: false"#]]
+        .assert_eq(&summary);
     }
 }
