@@ -101,6 +101,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # it counts the ranks that push here.
         self._hb_handshake_notif_only = True
 
+        # TTL (seconds) for unmatched D-side PUSH_REG registrations stashed on P.
+        # Matches the scheduler's ``push_registration_timeout`` (defaulting to
+        # ``decoder_kv_blocks_ttl``) so P never drops an in-flight registration
+        # before D's own watchdog expires.
+        decoder_kv_blocks_ttl = self.kv_transfer_config.get_from_extra_config(
+            "decoder_kv_blocks_ttl", 480
+        )
+        self._push_registration_timeout: float = float(
+            self.kv_transfer_config.get_from_extra_config(
+                "push_registration_timeout",
+                decoder_kv_blocks_ttl,
+            )
+        )
+
         # Push-specific state.
         # P-side: outgoing WRITE handles awaiting completion, keyed by
         # request_id. Mutated by writer (submit) and main thread
@@ -122,6 +136,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # not yet been matched with a finished P request. Keyed by transfer_id
         # since D request ids can repeat across D instances.
         self._pending_d_registrations: dict[TransferId, dict[str, Any]] = {}
+        # Writer-thread owned monotonic deadlines for `_pending_d_registrations`,
+        # kept in non-decreasing insertion order so expired entries can be
+        # evicted in O(k) without scanning the whole dict.
+        self._pending_d_registration_deadlines: dict[TransferId, float] = {}
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -141,6 +159,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # ``_push_finished_blocks`` so an unmatched entry doesn't keep the
         # writer busy-polling forever.
         self._evict_finished_inbox: queue.Queue[str] = queue.Queue()
+        # Main thread → writer: transfer_ids of P requests that ended without
+        # producing blocks (e.g. client abort). Writer drops any matching entry
+        # from ``_pending_d_registrations`` immediately.
+        self._evict_pending_reg_inbox: queue.Queue[TransferId] = queue.Queue()
         # Handshakes that have just completed and are ready for the WRITE on wthread
         self._deferred_push_inbox = queue.Queue[tuple[str, BlockIds, dict[str, Any]]]()
 
@@ -252,6 +274,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 )
             self._push_writer_wake.set()
 
+        if metadata.push_aborted_transfer_ids:
+            for transfer_id in metadata.push_aborted_transfer_ids:
+                self._evict_pending_reg_inbox.put(transfer_id)
+            self._push_writer_wake.set()
+
         self._step_housekeeping()
 
     # --- Writer thread ------------------------------------------------- #
@@ -300,6 +327,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self._push_finished_blocks.pop(rid, None)
                     self._push_kv_checksums.pop(rid, None)
 
+                # 3c. Evict pending D registrations for P requests that ended
+                # without producing blocks to push (e.g. aborted during prefill).
+                while True:
+                    try:
+                        aborted_tid = self._evict_pending_reg_inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._pending_d_registrations.pop(aborted_tid, None)
+                    self._pending_d_registration_deadlines.pop(aborted_tid, None)
+
+                # 3d. Drop unmatched D registrations whose TTL has elapsed
+                # (e.g. PUSH_REG arrived after P's lease expired or after abort).
+                self._evict_expired_pending_registrations()
+
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
                     for notif in notifs:
@@ -315,6 +356,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # progress is event-driven (see module docstring).
             if self._push_finished_blocks:
                 self._push_writer_stop.wait(timeout=sleep_s)
+            elif self._pending_d_registration_deadlines:
+                earliest = next(iter(self._pending_d_registration_deadlines.values()))
+                wait_s = max(0.0, earliest - time.perf_counter())
+                self._push_writer_wake.wait(timeout=wait_s)
+                self._push_writer_wake.clear()
             else:
                 self._push_writer_wake.wait()
                 self._push_writer_wake.clear()
@@ -340,11 +386,40 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._do_start_push_kv(fin_id, blocks, reg_data)
         else:
             self._pending_d_registrations[transfer_id] = reg_data
+            # Pop before re-inserting so duplicate PUSH_REGs stay in
+            # non-decreasing deadline order for O(k) early-stop eviction.
+            self._pending_d_registration_deadlines.pop(transfer_id, None)
+            self._pending_d_registration_deadlines[transfer_id] = (
+                time.perf_counter() + self._push_registration_timeout
+            )
+
+    def _evict_expired_pending_registrations(self) -> None:
+        """Drop unmatched D registrations whose TTL has elapsed."""
+        if not self._pending_d_registration_deadlines:
+            return
+        now = time.perf_counter()
+        expired: list[TransferId] = []
+        for transfer_id, deadline in self._pending_d_registration_deadlines.items():
+            if deadline > now:
+                break
+            expired.append(transfer_id)
+        for transfer_id in expired:
+            self._pending_d_registration_deadlines.pop(transfer_id, None)
+            reg_data = self._pending_d_registrations.pop(transfer_id, None)
+            rid = reg_data.get("request_id") if reg_data else None
+            logger.warning(
+                "NixlPushConnector: dropping unmatched PUSH_REG for "
+                "transfer_id=%s (request %s) after %.1fs",
+                transfer_id,
+                rid,
+                self._push_registration_timeout,
+            )
 
     def _handle_finished_blocks(
         self, request_id: str, blocks: BlockIds, transfer_id: TransferId
     ) -> None:
         matched = self._pending_d_registrations.pop(transfer_id, None)
+        self._pending_d_registration_deadlines.pop(transfer_id, None)
         if matched is not None:
             self._do_start_push_kv(request_id, blocks, matched)
             return

@@ -414,7 +414,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
     writes: list[str]
 
     @classmethod
-    def fresh(cls) -> Self:
+    def fresh(cls, *, push_registration_timeout: float = 30.0) -> Self:
         w = object.__new__(cls)
 
         # Push-specific state managed by NixlPushConnectorWorker.
@@ -430,10 +430,13 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_kv_checksums = {}
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
+        w._pending_d_registration_deadlines = {}
+        w._push_registration_timeout = push_registration_timeout
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
         w._evict_finished_inbox = queue.Queue()
+        w._evict_pending_reg_inbox = queue.Queue()
         w._deferred_push_inbox = queue.Queue()
         w._push_writer_wake = threading.Event()
         w._push_writer_stop = threading.Event()
@@ -2271,3 +2274,300 @@ def test_layer_handshake_rejects_unsupported_geometry(
     assert not worker.kv_caches_base_addr
     with pytest.raises(KeyError):
         worker.transfer_topo.get_engine_info(metadata.engine_id)
+
+
+class TestUnmatchedPushRegEviction:
+    """Verify unmatched P-side PUSH_REG entries are evicted rather than leaked."""
+
+    def test_aborted_prefill_evicts_stashed_push_reg_immediately(self):
+        """When P aborts a prefill request after D already sent PUSH_REG,
+        the scheduler notifies the worker and the writer drops the stashed
+        registration immediately without waiting for the TTL."""
+        from vllm.v1.request import RequestStatus
+
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+
+        p_req = _make_request(
+            request_id="req-p-abort", is_d_side=False, transfer_id="xfer-abort"
+        )
+        p_req.status = RequestStatus.FINISHED_ABORTED
+
+        delay_free, transfer_params = sched.request_finished(p_req, ([1, 2],))
+        assert delay_free is False
+        assert transfer_params is None
+        assert "req-p-abort" in sched._reqs_not_processed
+        assert "xfer-abort" in sched._aborted_push_transfer_ids
+        assert sched.has_pending_push_work() is True
+
+        scheduler_output = MagicMock()
+        scheduler_output.scheduled_new_reqs = []
+        scheduler_output.scheduled_cached_reqs = MagicMock(
+            req_ids=[], resumed_req_ids=set()
+        )
+        with patch.object(
+            sched.__class__.__mro__[1],
+            "build_connector_meta",
+            return_value=NixlConnectorMetadata(),
+        ):
+            meta = sched.build_connector_meta(scheduler_output)
+
+        assert meta.push_aborted_transfer_ids == {"xfer-abort"}
+        assert sched._aborted_push_transfer_ids == set()
+        assert sched.has_pending_push_work() is False
+
+        # Drive the real writer loop with a long TTL to prove immediate eviction.
+        w = _StubWriterWorker.fresh(push_registration_timeout=480.0)
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.return_value = {}
+        w._step_housekeeping = MagicMock()  # type: ignore[method-assign]
+        w._send_heartbeats = MagicMock()  # type: ignore[method-assign]
+
+        notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            _registration_data("req-d-abort", transfer_id="xfer-abort")
+        )
+        w._handle_push_reg_notif(notif)
+        assert "xfer-abort" in w._pending_d_registrations
+        assert "xfer-abort" in w._pending_d_registration_deadlines
+
+        w.start_load_kv(meta)
+
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            deadline = time.perf_counter() + 2.0
+            while "xfer-abort" in w._pending_d_registrations:
+                if time.perf_counter() > deadline:
+                    pytest.fail("writer did not evict aborted pending registration")
+                time.sleep(0.01)
+            assert w._pending_d_registrations == {}
+            assert w._pending_d_registration_deadlines == {}
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
+
+    def test_push_reg_after_prefill_lease_expiry_is_evicted_by_ttl(self, caplog):
+        """A PUSH_REG arriving after P's lease has expired (so finished blocks
+        were already evicted) must be dropped once its TTL elapses, even when
+        the engine is otherwise idle."""
+        caplog.set_level(
+            logging.WARNING,
+            logger="vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker",
+        )
+        w = _StubWriterWorker.fresh(push_registration_timeout=0.05)
+        w.nixl_wrapper = MagicMock()
+
+        # Simulate P finishing blocks, then lease expiring and evicting them.
+        w._handle_finished_blocks("req-p-exp", ([10, 11],), "xfer-late")
+        w._evict_finished_inbox.put("req-p-exp")
+
+        late_notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            _registration_data("req-d-late", transfer_id="xfer-late")
+        )
+        delivered = False
+
+        def _get_notifs():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"decode-agent": [late_notif]}
+            return {}
+
+        w.nixl_wrapper.get_new_notifs.side_effect = _get_notifs
+
+        stashed = threading.Event()
+        evicted = threading.Event()
+        orig_handle = w._handle_push_reg_notif
+        orig_evict = w._evict_expired_pending_registrations
+
+        def _track_handle(notif: bytes) -> None:
+            orig_handle(notif)
+            if "xfer-late" in w._pending_d_registrations:
+                stashed.set()
+
+        def _track_evict() -> None:
+            had = "xfer-late" in w._pending_d_registrations
+            orig_evict()
+            if had and "xfer-late" not in w._pending_d_registrations:
+                evicted.set()
+
+        w._handle_push_reg_notif = _track_handle  # type: ignore[method-assign]
+        w._evict_expired_pending_registrations = _track_evict  # type: ignore[method-assign]
+
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            # First wake delivers the eviction and late PUSH_REG; no further
+            # wakeups are sent so eviction must be driven by the writer's
+            # deadline-bounded wait.
+            w._push_writer_wake.set()
+            assert stashed.wait(timeout=2.0), "late PUSH_REG was never stashed"
+            assert evicted.wait(timeout=2.0), (
+                "unmatched PUSH_REG after lease expiry was not evicted"
+            )
+            assert w._push_finished_blocks == {}
+            assert w._pending_d_registrations == {}
+            assert w._pending_d_registration_deadlines == {}
+            assert w.start_push_calls == []
+            assert "xfer-late" in caplog.text
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
+
+    def test_push_reg_arriving_after_abort_is_evicted_by_ttl(self):
+        """If PUSH_REG arrives after P's abort eviction already ran, the TTL
+        fallback still drops it."""
+        w = _StubWriterWorker.fresh(push_registration_timeout=0.05)
+        w.nixl_wrapper = MagicMock()
+
+        # Abort eviction runs in step 3c before the late PUSH_REG arrives in
+        # step 4 of the same writer iteration.
+        w._evict_pending_reg_inbox.put("xfer-post-abort")
+        late_notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            _registration_data("req-d-post", transfer_id="xfer-post-abort")
+        )
+        delivered = False
+
+        def _get_notifs():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"decode-agent": [late_notif]}
+            return {}
+
+        w.nixl_wrapper.get_new_notifs.side_effect = _get_notifs
+
+        stashed = threading.Event()
+        evicted = threading.Event()
+        orig_handle = w._handle_push_reg_notif
+        orig_evict = w._evict_expired_pending_registrations
+
+        def _track_handle(notif: bytes) -> None:
+            orig_handle(notif)
+            if "xfer-post-abort" in w._pending_d_registrations:
+                stashed.set()
+
+        def _track_evict() -> None:
+            had = "xfer-post-abort" in w._pending_d_registrations
+            orig_evict()
+            if had and "xfer-post-abort" not in w._pending_d_registrations:
+                evicted.set()
+
+        w._handle_push_reg_notif = _track_handle  # type: ignore[method-assign]
+        w._evict_expired_pending_registrations = _track_evict  # type: ignore[method-assign]
+
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            w._push_writer_wake.set()
+            assert stashed.wait(timeout=2.0), "post-abort PUSH_REG was never stashed"
+            assert evicted.wait(timeout=2.0), (
+                "post-abort PUSH_REG was not evicted by TTL"
+            )
+            assert w._pending_d_registrations == {}
+            assert w._pending_d_registration_deadlines == {}
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
+
+    def test_duplicate_push_reg_preserves_monotonic_eviction_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Re-receiving PUSH_REG for transfer A refreshes its deadline and
+        moves it behind transfer B so B still expires on time."""
+        clock = [100.0]
+        monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+
+        w = _StubWriterWorker.fresh(push_registration_timeout=10.0)
+        notif_a = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            _registration_data("req-a", transfer_id="xfer-a")
+        )
+        notif_b = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            _registration_data("req-b", transfer_id="xfer-b")
+        )
+
+        # t=100: A arrives (deadline 110).
+        w._handle_push_reg_notif(notif_a)
+        # t=102: B arrives (deadline 112).
+        clock[0] = 102.0
+        w._handle_push_reg_notif(notif_b)
+        # t=105: duplicate A arrives (deadline refreshed to 115, after B).
+        clock[0] = 105.0
+        w._handle_push_reg_notif(notif_a)
+
+        assert list(w._pending_d_registration_deadlines.keys()) == [
+            "xfer-b",
+            "xfer-a",
+        ]
+
+        # At t=112: B expires while A stays alive.
+        clock[0] = 112.0
+        w._evict_expired_pending_registrations()
+        assert "xfer-b" not in w._pending_d_registrations
+        assert "xfer-b" not in w._pending_d_registration_deadlines
+        assert "xfer-a" in w._pending_d_registrations
+
+        # At t=115: A expires too.
+        clock[0] = 115.0
+        w._evict_expired_pending_registrations()
+        assert w._pending_d_registrations == {}
+        assert w._pending_d_registration_deadlines == {}
+
+    def test_matched_push_reg_clears_deadline(self):
+        """Matching a stashed registration clears its deadline too."""
+        w = _StubWriterWorker.fresh(push_registration_timeout=30.0)
+        notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            _registration_data("req-ok", transfer_id="xfer-ok")
+        )
+        w._handle_push_reg_notif(notif)
+        assert "xfer-ok" in w._pending_d_registrations
+        assert "xfer-ok" in w._pending_d_registration_deadlines
+
+        w._handle_finished_blocks("req-p-ok", ([1, 2],), "xfer-ok")
+        assert len(w.start_push_calls) == 1
+        assert w._pending_d_registrations == {}
+        assert w._pending_d_registration_deadlines == {}
+
+    def test_finished_blocks_match_before_ttl_eviction_on_same_iteration(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """If P's finished blocks arrive in the inbox by the time the writer
+        wakes at the registration's deadline, matching runs before eviction."""
+        clock = [100.0]
+        monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+
+        w = _StubWriterWorker.fresh(push_registration_timeout=10.0)
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.return_value = {}
+
+        notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+            _registration_data("req-buzzer", transfer_id="xfer-buzzer")
+        )
+        w._handle_push_reg_notif(notif)
+
+        # Clock advances past deadline, AND finished blocks are already queued.
+        clock[0] = 111.0
+        w._finished_blocks_inbox.put(("req-p-buzzer", ([3, 4],), "xfer-buzzer", None))
+
+        matched = threading.Event()
+        orig_do = w._do_start_push_kv
+
+        def _track(*args):
+            orig_do(*args)
+            matched.set()
+
+        w._do_start_push_kv = _track  # type: ignore[method-assign]
+
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            assert matched.wait(timeout=2.0), "finished blocks should match before TTL"
+            assert w._pending_d_registrations == {}
+            assert w._pending_d_registration_deadlines == {}
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
