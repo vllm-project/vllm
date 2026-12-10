@@ -133,6 +133,7 @@ Batch invariance has been tested and verified on the following models:
 - **Mistral**: `mistralai/Mistral-7B-v0.3`
 - **GLM-4 series**: `zai-org/glm-4-9b-chat`
 - **Phi series**: `microsoft/Phi-3.5-mini-instruct`, `microsoft/phi-4`
+- **Phi-4-mini** (`microsoft/Phi-4-mini-instruct`) with the Transformers modeling backend and `TRITON_ATTN`
 - **Granite 3.1 (MoE)**: `ibm-granite/granite-3.1-1b-a400m-instruct`, `ibm-granite/granite-3.1-3b-a800m-instruct`
 - **Granite 3.1 (Dense)**: `ibm-granite/granite-3.1-2b-instruct`, `ibm-granite/granite-3.1-8b-instruct`
 - **EXAONE 4.0 series**: `LGAI-EXAONE/EXAONE-4.0-1.2B`, `LGAI-EXAONE/EXAONE-4.0.1-32B`, `LGAI-EXAONE/EXAONE-4.0-32B`
