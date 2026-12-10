@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Benchmark the gfx950 native MXFP6 W6A16 MoE experts against the bf16
+"""Benchmark the native MXFP6 W6A16 MoE experts against the bf16
 `TritonExperts` and the OCP MX emulation experts they replace.
 
 Layers are cycled through copies larger than the last-level cache, and each

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native MXFP6 (OCP MX E2M3 / E3M2) weight-only MoE for AMD CDNA4 (gfx950).
+"""Native MXFP6 (OCP MX E2M3 / E3M2) weight-only MoE for AMD gfx942 and gfx950.
 
 The expert weights are re-tiled at load into `RocmMxfp6LinearKernel`'s layout,
 one tile matrix per expert, and the expert GEMMs convert them to bf16 in
@@ -13,6 +13,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.kernels.linear.mxfp6.rocm_native import (
+    RocmMxfp6LinearKernel,
     _a_row_layout,
     _dequant,
     _mfma_layout,
@@ -119,12 +120,57 @@ _PK32_CONS = ",".join(["=v"] * 16 + ["v"] * 4 + [f"~{{v{i}}}" for i in range(22)
 
 
 def _pk32_asm(fmt: str) -> str:
+    if not current_platform.supports_mx():
+        return _pk32_asm_cdna3(fmt)
     op = "bf16_fp6" if fmt == "e2m3" else "bf16_bf6"
     return (
         "v_mov_b64 v[0:1], $16\nv_mov_b64 v[2:3], $17\nv_mov_b64 v[4:5], $18\n"
         f"s_nop 1\nv_cvt_scalef32_pk32_{op} v[6:21], v[0:5], $19\ns_nop 1\n"
         + "\n".join(f"v_mov_b32 ${i}, v{6 + i}" for i in range(16))
     )
+
+
+def _pk32_asm_cdna3(fmt: str) -> str:
+    """`_pk32_asm` for gfx942, converting as `_cvt_bf16_cdna3` does: the
+    32-bit window at bit 12t - 10 holds code 2t at bits 10..15 and code 2t + 1
+    at bits 16..21, which a packed shift moves to 26..31."""
+    sh, mask, bias = ("3", "0x8f808f80", "0x74007400")
+    if fmt == "e3m2":
+        sh, mask, bias = ("2", "0x9f009f00", "0x6c006c00")
+    asm = [
+        "v_mov_b64 v[0:1], $16",
+        "v_mov_b64 v[2:3], $17",
+        "v_mov_b64 v[4:5], $18",
+        # E8M0 0 (fp32 0) to 2^-127 and 255 (inf) to NaN, as gfx950 reads them.
+        "v_max_u32 v6, 0x400000, $19",
+        "v_add_u32 v12, 0x800000, v6",
+        "v_ashrrev_i32 v12, 31, v12",
+        "v_and_b32 v12, 0x400000, v12",
+        "v_or_b32 v6, v6, v12",
+        f"v_mov_b32 v7, {mask}",
+        f"v_mov_b32 v8, {bias}",
+        "v_bfrev_b32 v9, 1",  # -0.0
+        "v_mov_b32 v10, 0xa0000",  # packed shifts 0 and 10
+        "v_mov_b32 v11, 0x7060302",  # selects the high halves of two dwords
+    ]
+    for t in range(16):
+        i, s = divmod(12 * t - 10, 32)
+        if t == 0:
+            asm.append("v_lshlrev_b32 v12, 10, v0")
+        elif i == 5:
+            asm.append(f"v_lshrrev_b32 v12, {s}, v5")
+        else:
+            asm.append(f"v_alignbit_b32 v12, v{i + 1}, v{i}, {s}")
+        asm += [
+            "v_pk_lshlrev_b16 v12, v10, v12",
+            f"v_pk_ashrrev_i16 v12, {sh}, v12 op_sel_hi:[0,1]",
+            "v_and_b32 v12, v7, v12",
+            "v_pk_mul_f16 v12, v12, v8",
+            "v_fma_mix_f32 v13, v12, v6, v9 op_sel_hi:[1,0,0]",
+            "v_fma_mix_f32 v14, v12, v6, v9 op_sel:[1,0,0] op_sel_hi:[1,0,0]",
+            f"v_perm_b32 ${t}, v14, v13, v11",
+        ]
+    return "\n".join(asm)
 
 
 @triton.jit
@@ -178,13 +224,21 @@ def _mxfp6_moe_dot_kernel(
             dtype=(tl.int32,) * 16, is_pure=True, pack=1,
         )  # fmt: skip
         # Register i holds elements 2i (low half) and 2i + 1 of the block.
-        o = [
-            tl.join(
-                (v << 16).to(tl.float32, bitcast=True).to(tl.bfloat16),
-                (v & -65536).to(tl.float32, bitcast=True).to(tl.bfloat16),
-            )
-            for v in r
-        ]
+        if tl.target_info.is_hip_cdna3():  # no bf16 conversion instruction
+            o = [
+                tl.join(v.to(tl.int16), (v >> 16).to(tl.int16)).to(
+                    tl.bfloat16, bitcast=True
+                )
+                for v in r
+            ]
+        else:
+            o = [
+                tl.join(
+                    (v << 16).to(tl.float32, bitcast=True).to(tl.bfloat16),
+                    (v & -65536).to(tl.float32, bitcast=True).to(tl.bfloat16),
+                )
+                for v in r
+            ]
         t = tl.join(
             tl.join(
                 tl.join(tl.join(o[0], o[1]), tl.join(o[2], o[3])),
@@ -208,14 +262,17 @@ _DOT_BLOCK_M = 128
 
 def _moe_cfg(num_blocks: int, block_m: int, N: int, Kp: int) -> tuple[int, int, int]:
     """(BN, KW, WN) for about num_blocks routed [block_m, Kp] x [Kp, N] tiles.
-    Swept on MI350X: split K while too few CTAs would stream the weights."""
+    Swept on MI350X and MI300X: split K while too few CTAs would stream the
+    weights."""
     kw = 1
     while num_blocks * N // 64 * kw < 256 and kw < 4 and (Kp // 256) % (2 * kw) == 0:
         kw *= 2
     if kw > 1:
         return 32, kw, 2
     # N is padded to 64: a 128-wide tile must not run past the last expert.
-    return (128, 1, 2) if block_m == 32 and triton.cdiv(N, 64) % 2 == 0 else (64, 1, 4)
+    # gfx942 is faster with 64-wide tiles throughout.
+    wide = block_m == 32 and triton.cdiv(N, 64) % 2 == 0
+    return (128, 1, 2) if wide and current_platform.supports_mx() else (64, 1, 4)
 
 
 def _mxfp6_moe_gemm(
@@ -238,7 +295,9 @@ def _mxfp6_moe_gemm(
     num_m = num_valid if naive else triton.cdiv(sorted_ids.numel(), block_m)
     if block_m == _DOT_BLOCK_M:
         n64 = triton.cdiv(N, 64)  # padded N in 64-row tiles
-        bn = 256 if n64 % 4 == 0 else 128 if n64 % 2 == 0 else 64
+        # gfx942 is faster with tiles up to 128 wide.
+        wide = n64 % 4 == 0 and current_platform.supports_mx()
+        bn = 256 if wide else 128 if n64 % 2 == 0 else 64
         _mxfp6_moe_dot_kernel[(num_m * triton.cdiv(N, bn),)](
             x, w, w_scale, out, topk_weights, sorted_ids, expert_ids, num_post, N, K,
             Kp, num_valid, top_k, x.stride(0), *w.stride()[:2], *w_scale.stride()[:2],
@@ -261,7 +320,7 @@ def _mxfp6_moe_gemm(
 
 
 class RocmMxfp6Experts(TritonExperts):
-    """MXFP6 weight-only (W6A16) MoE experts for gfx950."""
+    """MXFP6 weight-only (W6A16) MoE experts for gfx942 and gfx950."""
 
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(moe_config, quant_config)
@@ -273,7 +332,7 @@ class RocmMxfp6Experts(TritonExperts):
 
     @staticmethod
     def _supports_current_device() -> bool:
-        return current_platform.is_rocm() and current_platform.supports_mx()
+        return RocmMxfp6LinearKernel.is_supported()[0]
 
     @staticmethod
     def _supports_quant_scheme(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native gfx950 MXFP6 W6A16 MoE experts (`RocmMxfp6Experts`) against the
+"""Native MXFP6 W6A16 MoE experts (`RocmMxfp6Experts`) against the
 bf16 MoE of the dequantized (`dequant_mxfp6`) weights the emulation runs."""
 
 import pytest
@@ -8,22 +8,34 @@ import torch
 
 from tests.kernels.utils import torch_experts
 from vllm.platforms import current_platform
+from vllm.platforms.rocm import on_gfx942
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_rocm() or not current_platform.supports_mx(),
-    reason="native MX MoE requires CDNA4 (gfx95x)",
+    not current_platform.is_rocm()
+    or not (current_platform.supports_mx() or on_gfx942()),
+    reason="native MXFP6 MoE requires gfx942 or gfx95x",
 )
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk  # noqa: E402
 from tests.kernels.moe.utils import make_dummy_moe_config  # noqa: E402
 from tests.kernels.quantization.test_rocm_mxfp6_linear import (  # noqa: E402
+    _pack,
     _random_mxfp6,
+)
+from vllm.model_executor.kernels.linear.mxfp6.rocm_native import (  # noqa: E402
+    _dequant,
+    repack_mxfp6_weight,
 )
 from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
     ocp_mx_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.rocm_mxfp6_moe import (  # noqa: E402
+    _DOT_BLOCK_M,
     RocmMxfp6Experts,
+    _mxfp6_moe_gemm,
+)
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (  # noqa: E402
+    moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (  # noqa: E402
     MoEPrepareAndFinalizeNoDPEPModular,
@@ -109,3 +121,18 @@ def test_moe_matches_dequantized(
     # Both round the intermediate activations to bf16, in different places:
     # allow two bf16 epsilons of the output's scale.
     torch.testing.assert_close(out, ref, atol=ref.abs().max().item() / 64, rtol=0)
+
+
+@pytest.mark.parametrize("fmt", ["e2m3", "e3m2"])
+def test_dot_kernel_converts_every_code_exactly(fmt):
+    """One-hot activations through the tl.dot kernel read the weight back:
+    every code under every E8M0 scale whose values stay finite (0 to 250)."""
+    codes = torch.arange(64, dtype=torch.int32, device="cuda").repeat(251, 4)
+    scale = torch.arange(251, device="cuda").to(torch.uint8)[:, None].repeat(1, 8)
+    w, s = repack_mxfp6_weight(_pack(codes), scale)
+    x = torch.eye(256, dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros(256, 1, dtype=torch.int32, device="cuda")
+    route = moe_align_block_size(ids, _DOT_BLOCK_M, 1, None)
+    out = torch.empty(256, 251, dtype=torch.bfloat16, device="cuda")
+    _mxfp6_moe_gemm(x, w[None], s[None], out, None, *route, 256, 1, _DOT_BLOCK_M, fmt)
+    torch.testing.assert_close(out.T, _dequant(w, s, 251, 256, fmt), atol=0, rtol=0)
