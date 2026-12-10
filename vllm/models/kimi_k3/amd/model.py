@@ -47,6 +47,7 @@ from ..common.mm_preprocess import (
     KimiK3MultiModalProcessor,
     KimiK3ProcessingInfo,
 )
+from .encoder_cudagraph import KimiK3EncoderCudaGraphMixin
 from .linear import KimiLinearForCausalLM
 
 
@@ -58,6 +59,7 @@ from .linear import KimiLinearForCausalLM
 class KimiK3ForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
+    KimiK3EncoderCudaGraphMixin,
     SupportsPP,
     SupportsQuant,
     SupportsEagle3,
@@ -79,7 +81,7 @@ class KimiK3ForConditionalGeneration(
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality == "image":
+        if modality in ("image", "image_embeds"):
             return "<|kimi_image_placeholder|>"
         raise ValueError(f"Unsupported modality: {modality}")
 
@@ -91,6 +93,7 @@ class KimiK3ForConditionalGeneration(
         super().__init__()
         model_config = vllm_config.model_config
         config: KimiK3Config = model_config.hf_config
+        self.model_config = model_config
         self.config = config
         quant_config = vllm_config.quant_config
 
@@ -138,7 +141,6 @@ class KimiK3ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
-        self.media_placeholder: int = self.config.media_placeholder_token_id
 
     def _maybe_ignore_quant_config(
         self, quant_config: QuantizationConfig | None
@@ -195,6 +197,10 @@ class KimiK3ForConditionalGeneration(
         return media_features
 
     def embed_multimodal(self, **kwargs: object) -> NestedTensors | None:
+        if (image_embeds := kwargs.get("image_embeds")) is not None:
+            assert isinstance(image_embeds, torch.Tensor)
+            num_tokens = cast(torch.Tensor, kwargs["image_num_tokens"])
+            return image_embeds.split(num_tokens.flatten().tolist())
         media_input = self._parse_and_validate_media_input(**kwargs)
         if media_input is None:
             return None
@@ -223,16 +229,6 @@ class KimiK3ForConditionalGeneration(
 
     def get_model_state_cls(self) -> type:
         return self.language_model.get_model_state_cls()
-
-    def copy_inputs_before_cuda_graphs(self, input_buffers, **kwargs):
-        return self.language_model.mamba_cache.copy_inputs_before_cuda_graphs(
-            input_buffers, **kwargs
-        )
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
-            batch_size
-        )
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):

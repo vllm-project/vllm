@@ -38,12 +38,12 @@ class StubTokenizer:
         return list(self.token_ids)
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "kimi_k3"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockModelConfig:
     runner_type: str = "generate"
     is_multimodal_model: bool = False
@@ -56,12 +56,12 @@ class MockModelConfig:
     renderer_num_workers: int = 1
 
 
-@dataclass
+@dataclass(slots=True)
 class MockParallelConfig:
     _api_process_rank: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class MockVllmConfig:
     model_config: MockModelConfig
     parallel_config: MockParallelConfig
@@ -182,6 +182,20 @@ def test_apply_chat_template_translates_standard_thinking_kwargs():
     assert "thinking_effort" not in kwargs
     assert "enable_thinking" not in kwargs
     assert "reasoning_effort" not in kwargs
+
+
+def test_apply_chat_template_reports_encoder_assertion_as_validation_error():
+    """An effort the checkpoint's encoder asserts on is a client error."""
+
+    class AssertingTokenizer(StubTokenizer):
+        def apply_chat_template(self, conversation, **kwargs) -> list[int]:
+            raise AssertionError("Unsupported thinking_effort='medium'")
+
+    renderer = _make_renderer(AssertingTokenizer([]), model_type="kimi_k31")
+    params = ChatParams(chat_template_kwargs={"reasoning_effort": "medium"})
+
+    with pytest.raises(VLLMValidationError, match="Unsupported thinking_effort"):
+        renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
 
 
 @pytest.mark.parametrize("reasoning_effort", ["low", "high", "max"])
@@ -342,6 +356,45 @@ def test_render_messages_returns_token_prompt():
     assert prompt == {"prompt_token_ids": [1, 2, 3]}
     assert "multi_modal_data" not in prompt
     assert conversation[0]["role"] == "user"
+
+
+@pytest.mark.asyncio
+async def test_render_messages_keeps_text_parts_separate():
+    """K3's encoder joins text parts with no separator, like the checkpoint's
+    and the Rust frontend's rendering, so they must not arrive pre-joined."""
+    tokenizer = StubTokenizer([1, 2, 3])
+    renderer = _make_renderer(tokenizer)
+    parts = [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]
+    messages = [
+        {"role": "user", "content": parts},
+        {
+            "role": "assistant",
+            "content": None,
+            "refusal": "I cannot help.",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_0",
+            "content": [{**part, "type": "input_text"} for part in parts],
+        },
+    ]
+
+    renderer.render_messages(messages, ChatParams())
+    await renderer.render_messages_async(messages, ChatParams())
+
+    for conversation in tokenizer.conversations:
+        assert [message["content"] for message in conversation] == [
+            parts,
+            [{"type": "text", "text": "I cannot help."}],
+            parts,
+        ]
 
 
 def test_render_messages_derives_private_xtml_tool_attrs():

@@ -40,8 +40,6 @@ from .utils import (
     maybe_prefix,
 )
 
-KVCache = tuple[torch.Tensor, torch.Tensor]
-
 
 class Mamba2DecoderLayer(nn.Module):
     def __init__(
@@ -259,12 +257,6 @@ class Mamba2ForCausalLM(
         )
 
         return hidden_states
-
-    def copy_inputs_before_cuda_graphs(self, input_buffers, **kwargs):
-        return self.mamba_cache.copy_inputs_before_cuda_graphs(input_buffers, **kwargs)
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.mamba_cache.get_seqlen_agnostic_capture_inputs(batch_size)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         logits = self.logits_processor(self.lm_head, hidden_states)

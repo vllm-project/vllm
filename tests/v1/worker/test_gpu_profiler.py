@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
+import subprocess
+import sys
 import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -654,6 +656,7 @@ class TestIsUriPath:
             ("s3://bucket/path", True),
             ("hdfs://cluster/path", True),
             ("abfs://container/path", True),
+            ("az://container/path", True),
             ("http://example.com/path", True),
             ("https://example.com/path", True),
             # Local paths - should return False
@@ -1403,3 +1406,36 @@ def test_proton_cuda_graph_replay_attribution_on_gpu(tmp_path, context, output_f
     finally:
         wrapper.shutdown()
     assert not list(tmp_path.glob(".proton_cuda_graph_session*"))
+
+
+_CHILD_PROFILE = """
+import vllm  # noqa: F401  # runs vllm.env_override before torch
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+x = torch.randn(256, 256, device="cuda")
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+    x @ x
+    torch.cuda.synchronize()
+print(sum(e.device_type == torch.autograd.DeviceType.CUDA for e in prof.events()))
+"""
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm() or bool(os.environ.get("ROCP_TOOL_LIBRARIES")),
+    reason="ROCm only, and torch.profiler has to be the only rocprofiler tool",
+)
+def test_rocm_profiler_sees_child_gpu_kernels():
+    """After this process uses the GPU, rocprofiler-sdk exports
+    ROCPROFILER_REGISTER_LIBRARY; a child process's GPU kernels must still
+    reach torch.profiler (see env_override)."""
+    torch.ones(1, device="cuda").sum().item()
+    # No env=: rocprofiler-sdk exports the variable via setenv(), not os.environ.
+    result = subprocess.run(
+        [sys.executable, "-c", _CHILD_PROFILE],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert int(result.stdout.split()[-1]) > 0

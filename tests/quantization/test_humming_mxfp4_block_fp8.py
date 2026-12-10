@@ -131,29 +131,53 @@ def test_default_activation_quant_config_defers_to_humming():
 
 @pytest.mark.skipif(not has_humming(), reason="humming is not installed")
 @pytest.mark.parametrize(
-    "capability,user_override,expected_group_size",
+    "capability,activation_key,override_is_set,expected_key,expected_group_size",
     [
-        (90, None, 128),
-        (90, kMxfp8Dynamic, 32),
-        (100, None, 32),
+        (90, kMxfp8Dynamic, False, kFp8Dynamic128Sym, 128),
+        (90, kMxfp8Dynamic, True, ValueError, None),
+        (100, kMxfp8Dynamic, False, kMxfp8Dynamic, 32),
+        (100, kMxfp8Dynamic, True, kMxfp8Dynamic, 32),
+        (90, None, True, None, None),
     ],
 )
-def test_checkpoint_mxfp8_runs_as_block_fp8_on_hopper(
-    monkeypatch, capability, user_override, expected_group_size
+def test_humming_activation_key_preserves_explicit_overrides(
+    monkeypatch,
+    capability,
+    activation_key,
+    override_is_set,
+    expected_key,
+    expected_group_size,
 ):
-    """A checkpoint's MXFP8 MoE activations (e.g. DeepSeek V4) run as block
-    FP8 on Humming's SM90 kernels; an explicit user request is honored."""
+    """Resolve checkpoint defaults before conversion, retain explicit formats,
+    and reject explicit MXFP8 that Hopper's FP32-scale kernels cannot run."""
     from vllm.model_executor.layers.fused_moe.oracle import mxfp4
     from vllm.platforms import current_platform
 
+    # Patch the class, not the instance: before pytest 9.2, undoing an instance
+    # patch leaves the class attribute shadowed in the instance's __dict__.
     monkeypatch.setattr(
-        current_platform, "is_device_capability_family", lambda cap: cap == capability
+        type(current_platform),
+        "is_device_capability_family",
+        classmethod(lambda cls, cap: cap == capability),
     )
-    monkeypatch.setattr(mxfp4, "_user_moe_activation_override", lambda: user_override)
     monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
 
-    schema = mxfp4._humming_input_schema(kMxfp8Dynamic)
+    if expected_key is ValueError:
+        with pytest.raises(ValueError, match="does not support activation="):
+            mxfp4._resolve_humming_activation_key(
+                activation_key, activation_override_is_set=override_is_set
+            )
+        return
+    resolved_key = mxfp4._resolve_humming_activation_key(
+        activation_key, activation_override_is_set=override_is_set
+    )
+    assert resolved_key == expected_key
+    schema = mxfp4._humming_input_schema(resolved_key)
+    if expected_key is None:
+        assert schema is None
+        return
 
+    assert schema is not None
     assert str(schema.a_dtype) == "float8e4m3"
     assert schema.input_scale_group_size == expected_group_size
 
@@ -184,10 +208,13 @@ def test_humming_nvfp4_linear_declares_executed_activation(
     from vllm.platforms.interface import DeviceCapability
 
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    # Patch the class, not the instance: before pytest 9.2, undoing an instance
+    # patch leaves a bound `@cache` classmethod in current_platform.__dict__,
+    # which cloudpickle cannot pickle when a later test calls LLM.apply_model.
     monkeypatch.setattr(
-        current_platform,
+        type(current_platform),
         "get_device_capability",
-        lambda device_id=0: DeviceCapability(*capability),
+        classmethod(lambda cls, device_id=0: DeviceCapability(*capability)),
     )
     monkeypatch.setattr(
         type(humming_schema.current_device),

@@ -179,7 +179,7 @@ class Dots3NoteDecodeMetadata(MLACommonDecodeMetadata):
     query_len: int
 
 
-@dataclass
+@dataclass(slots=True)
 class _SlidingWindowChunk:
     req_start: int
     req_end: int
@@ -194,7 +194,7 @@ class _SlidingWindowChunk:
     max_seq_len_k: int
 
 
-@dataclass
+@dataclass(slots=True)
 class _SlidingWindowMetadata:
     chunks: list[_SlidingWindowChunk]
     workspace: torch.Tensor
@@ -345,24 +345,6 @@ class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
         assert len(windows) == 1, f"Mixed sliding windows in a group: {windows}"
         self.sliding_window = windows.pop()
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-
-    def _reserve_attn_logits_workspace(self) -> None:
-        if not is_workspace_manager_initialized():
-            return
-        batch = self.vllm_config.scheduler_config.max_num_seqs
-        max_query_len = self.reorder_batch_threshold or 1
-        gather_len = (self.sliding_window + max_query_len - 1 + 7) // 8 * 8
-        current_workspace_manager().get_simultaneous(
-            (
-                (
-                    batch,
-                    gather_len,
-                    self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
-                ),
-                self.model_config.dtype,
-            ),
-            ((batch, gather_len), torch.bool),
-        )
 
     def _build_decode(
         self,

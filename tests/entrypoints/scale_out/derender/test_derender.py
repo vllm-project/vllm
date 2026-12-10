@@ -19,11 +19,13 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     ParseContext,
 )
 from vllm.outputs import CompletionOutput
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
+from vllm.utils.mistral import is_mistral_tokenizer
 
-MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 
 @pytest.fixture(scope="module")
@@ -442,6 +444,7 @@ async def test_derender_chat_metrics_passthrough(client):
     actual = response.json()["metrics"]
     assert set(actual) == {
         "time_to_first_token_ms",
+        "time_to_first_content_token_ms",
         "generation_time_ms",
         "queue_time_ms",
         "mean_itl_ms",
@@ -1712,7 +1715,6 @@ def _ensure_harmony_vocab():
 def harmony_server():
     _ensure_harmony_vocab()
     args = [
-        "--trust-remote-code",
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "openai",
@@ -1733,7 +1735,7 @@ async def harmony_client(harmony_server):
 
 @pytest.fixture(scope="module")
 def harmony_tokenizer():
-    return get_tokenizer(HARMONY_MODEL, trust_remote_code=True)
+    return get_tokenizer(HARMONY_MODEL)
 
 
 def _harmony_extract_assistant_ids(
@@ -1852,9 +1854,7 @@ def harmony_default_server():
     otherwise harmony markup leaks unparsed into derender output.
     """
     _ensure_harmony_vocab()
-    with RemoteLaunchRenderServer(
-        HARMONY_MODEL, ["--trust-remote-code"]
-    ) as remote_server:
+    with RemoteLaunchRenderServer(HARMONY_MODEL, []) as remote_server:
         yield remote_server
 
 
@@ -1959,7 +1959,10 @@ def _derender_hermes_chat(
     parser_cls: type | None = None,
 ):
     tokenizer = get_tokenizer(MODEL_NAME)
-    renderer = MagicMock()
+    renderer = MagicMock(
+        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     model_config = MagicMock()
     model_config.model = MODEL_NAME
@@ -1968,8 +1971,6 @@ def _derender_hermes_chat(
         model_config,
         renderer,
         request_logger=None,
-        chat_template="{{ messages }}",
-        chat_template_content_format="auto",
         enable_auto_tools=True,
         tool_parser="hermes",
     )
@@ -2070,7 +2071,10 @@ def test_derender_chat_drops_tool_calls_with_none_tool_choice(use_stub_parser):
 
 
 def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs):
-    renderer = MagicMock()
+    renderer = MagicMock(
+        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     renderer.get_eos_token_id.return_value = tokenizer.eos_token_id
     renderer._executor = None
@@ -2082,8 +2086,6 @@ def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs)
         model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
         **kwargs,
     )
 
@@ -2266,7 +2268,7 @@ def test_generate_derender_role_is_response_role(tokenizer):
         finish_reason="stop",
     )
 
-    ((message, _),) = derenderer._derender_text_choices(
+    ((message, _),), _ = derenderer._derender_text_choices(
         [output], ParseContext().to_chat_request(), 0, None
     )
 

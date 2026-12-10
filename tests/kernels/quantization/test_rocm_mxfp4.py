@@ -687,17 +687,27 @@ def test_asm_fp4_scale_swizzle_rejects_non_2d():
     ],
     ids=["tuned", "preshuffle_untuned", "asm_untuned", "misaligned_scale"],
 )
+@pytest.mark.parametrize("batch_invariant", [False, True])
 def test_aiter_mxfp4_asm_layout_follows_aiter_tuned_configs(
-    asm_tuned, preshuffle_tuned, weight_shape, scale_shape, expected, monkeypatch
+    asm_tuned,
+    preshuffle_tuned,
+    weight_shape,
+    scale_shape,
+    expected,
+    batch_invariant,
+    monkeypatch,
 ):
     """A layer takes the ASM layout only when aiter has tuned configs for both
-    the ASM GEMM and the preshuffled Triton GEMM, and the scale can be swizzled.
-    Otherwise it stays on the Triton layout."""
+    the ASM GEMM and the preshuffled Triton GEMM, the scale can be swizzled and
+    batch invariance is off. Otherwise it stays on the Triton layout."""
     from torch.nn.parameter import Parameter
 
+    import vllm.envs as envs
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.kernels.linear.mxfp4.aiter import AiterMxfp4LinearKernel
 
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
+    expected = expected and not batch_invariant
     monkeypatch.setattr(rocm_aiter_ops, "is_asm_fp4_gemm_tuned", lambda n, k: asm_tuned)
     monkeypatch.setattr(
         rocm_aiter_ops,

@@ -64,15 +64,28 @@ class RowParallelLinearWithLoRA(BaseLinearLayerWithLoRA):
             )
             input_parallel = split_input[self.tp_rank].contiguous()
 
-        # Matrix multiply.
+        reduce_results = self.base_layer.reduce_results and self.tp_size > 1
+        deferred_bias = None
+        if (
+            reduce_results
+            and not self.base_layer.skip_bias_add
+            and current_platform.defer_lora_linear_bias()
+        ):
+            deferred_bias = self.base_layer.bias
         bias_ = (
             None
-            if (self.tp_rank > 0 or self.base_layer.skip_bias_add)
+            if (
+                deferred_bias is not None
+                or self.tp_rank > 0
+                or self.base_layer.skip_bias_add
+            )
             else self.base_layer.bias
         )
         output_parallel = self.apply(input_parallel, bias_)
-        if self.base_layer.reduce_results and self.tp_size > 1:
+        if reduce_results:
             output = tensor_model_parallel_all_reduce(output_parallel)
+            if deferred_bias is not None:
+                output = output + deferred_bias
         else:
             output = output_parallel
 
@@ -116,10 +129,9 @@ class RowParallelLinearWithShardedLoRA(RowParallelLinearWithLoRA):
         return lora_b
 
     def apply(self, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        output = self._get_quant_method().apply(self.base_layer, x, bias)
-
+        out_orig_shape = (*x.shape[:-1], -1)
         x = x.view(-1, x.shape[-1])
-        output, out_orig_shape = output.view(-1, output.shape[-1]), output.shape
+        output = self._get_quant_method().apply(self.base_layer, x, bias)
         buffer = torch.zeros(
             (self.n_slices, x.shape[0], self.lora_a_stacked[0].shape[2]),
             dtype=torch.float32,

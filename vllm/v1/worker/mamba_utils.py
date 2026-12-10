@@ -17,7 +17,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.core.kv_cache_utils import is_mamba_align_group, is_mamba_group
+from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -532,7 +532,8 @@ def preprocess_mamba_align_fused_kernel(
       3. Advance state_idx to the new running block. Reset num_accepted to 1
          when the block changes: the migrated convolution state
          now sits at the start of the new block and must be read with the neutral
-         accepted-token bias. ReplaySSM ring cursors are migrated separately.
+         accepted-token bias. The pre-copy moves the ReplaySSM ring trackers
+         with the rest of the page.
     """
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_reqs
@@ -587,7 +588,7 @@ def precopy_mamba_align_fused_kernel(
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
 ):
-    """Pre-copy mamba "align" state across block boundaries.
+    """Pre-copy mamba state across block boundaries.
 
     Before the forward pass, copy each request's last SSM/conv state from its
     previous block column into the new window block column, so the kernels read
@@ -673,10 +674,10 @@ def get_mamba_group_params(
     groups."""
     groups = [kv_cache_config.kv_cache_groups[i] for i in mamba_group_ids]
     params = [cast(MambaManager.Params, g.manager_config.params) for g in groups]
-    assert (
-        len({g.block_size for g in groups}) == 1
-        and len({(p.num_speculative_blocks, p.mamba_cache_mode) for p in params}) == 1
-    ), "all mamba groups must share cache scheduling parameters"
+    scheduling = {(p.num_speculative_blocks, p.enable_prefix_caching) for p in params}
+    assert len({g.block_size for g in groups}) == 1 and len(scheduling) == 1, (
+        "all mamba groups must share cache scheduling parameters"
+    )
     return groups[0].block_size, params[0].num_speculative_blocks
 
 
@@ -718,19 +719,20 @@ def _get_mamba_gpu_state_copy_funcs(
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
             spec.mamba_type != MambaAttentionBackendEnum.MAMBA2
-            or len(spec.shapes) != 5
-            or len(spec.dtypes) != 5
+            or len(spec.shapes) != 6
+            or len(spec.dtypes) != 6
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
                 "ReplaySSM trackers require two canonical Mamba2 "
-                "states and three ring states"
+                "states, three ring states and the ring trackers"
             )
-        state_copy_funcs += (get_temporal_copy_spec,) * 3
+        # The rings and their trackers move together between block columns.
+        state_copy_funcs += (get_temporal_copy_spec,) * 4
     return state_copy_funcs
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class MambaSpecDecodeGPUContext:
     """Context for GPU-side Mamba state copy operations during the
     fused postprocess path.
@@ -959,7 +961,7 @@ class MambaSpecDecodeGPUContext:
                 if uses_replayssm_trackers:
                     if len(kv_caches) != len(state_copy_funcs):
                         raise ValueError(
-                            "ReplaySSM trackers require five bound Mamba2 states"
+                            "ReplaySSM trackers require six bound Mamba2 states"
                         )
                     mixers.append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
@@ -1083,7 +1085,7 @@ class MambaSpecDecodeGPUContext:
             self.replayssm = ReplaySSMModelContext.create(
                 replayssm_groups,
                 self.num_accepted_tokens_snapshot.numel(),
-                materialize_prefixes=is_mamba_align_group(
+                materialize_prefixes=is_mamba_prefix_caching_group(
                     kv_cache_config.kv_cache_groups[self.mamba_group_ids[0]]
                 ),
             )

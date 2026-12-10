@@ -31,7 +31,8 @@
 #      NODE_RANK=1 bash vllm_disagg.sh decode
 #      bash vllm_disagg.sh bench
 #
-# Cluster config: cluster.sh (sourced). Model flags: models.yaml.
+# Cluster config: cluster.sh, or the file named by CLUSTER_ENV_IN or CLUSTER_ENV
+# (CLUSTER_ENV_IN wins if both are set); sourced. Model flags: models.yaml.
 # Parallelism: WIDE_EP_MODE=0 tp (independent TP servers) | 1 ep (DP+EP groups).
 # =============================================================================
 set -euo pipefail
@@ -87,7 +88,7 @@ resolve_parallel_sizes() {
 # ----------------------------------------------------------------- load config
 # Sources cluster.sh and resolves WIDE_EP_MODE -> PARALLEL_MODE (tp|ep).
 load_config() {
-    CLUSTER_ENV="${CLUSTER_ENV:-${SCRIPT_DIR}/cluster.sh}"
+    CLUSTER_ENV="${CLUSTER_ENV_IN:-${CLUSTER_ENV:-${SCRIPT_DIR}/cluster.sh}}"
     [[ -f "${CLUSTER_ENV}" ]] || die "cluster env file not found: ${CLUSTER_ENV}"
     # shellcheck disable=SC1090
     source "${CLUSTER_ENV}"
@@ -289,6 +290,8 @@ PY
 
 # Read model-specific flags from models.yaml (mode + role aware) into globals:
 #   MODEL_BASE_FLAGS / MODEL_ROLE_FLAGS / MODEL_EXPERIMENTAL_FLAGS -> MODEL_CONFIG
+# CLUSTER_SERVE_FLAGS (optional; cluster env file or environment) is appended
+# after them, so it overrides models.yaml. Same rules: no spaces inside a value.
 # Also exports the model's env: block (only if not already set; caller env wins).
 load_model_flags() {
     [[ -f "${MODELS_YAML}" ]] || die "models.yaml not found: ${MODELS_YAML}"
@@ -324,7 +327,7 @@ for k, v in env.items():
         print(f"export {k}={q(v)}")
 PY
 )"
-    MODEL_CONFIG="${MODEL_BASE_FLAGS} ${MODEL_ROLE_FLAGS} ${MODEL_EXPERIMENTAL_FLAGS}"
+    MODEL_CONFIG="${MODEL_BASE_FLAGS} ${MODEL_ROLE_FLAGS} ${MODEL_EXPERIMENTAL_FLAGS} ${CLUSTER_SERVE_FLAGS:-}"
 }
 
 # Build the TP-mode (WIDE_EP_MODE=0) serve command into the global CMD array.
@@ -384,11 +387,14 @@ build_ep_cmd() {
         CMD+=(--gpu-memory-utilization 0.75)
     fi
 
-    if [[ "${IS_MASTER}" == "1" ]]; then
-        CMD+=(--api-server-count="${DP_SIZE}")
-        local kv_cfg read_mode_kv
-        read_mode_kv="$(moriio_read_mode_kv)"
-        kv_cfg=$(cat <<EOF
+    local kv_cfg read_mode_kv peer_hosts
+    read_mode_kv="$(moriio_read_mode_kv)"
+    if [[ "${ROLE}" == "prefill" ]]; then
+        peer_hosts=$(printf '"%s",' "${IP_ARRAY[@]:xP:yD}")
+    else
+        peer_hosts=$(printf '"%s",' "${IP_ARRAY[@]:0:xP}")
+    fi
+    kv_cfg=$(cat <<EOF
 {
   "kv_connector": "MoRIIOConnector",
   "kv_role": "${KV_ROLE}",
@@ -400,16 +406,22 @@ build_ep_cmd() {
     "http_port": "${port}",
     "local_ping_port": "${LOCAL_PING_PORT}",
     "handshake_port": "${HANDSHAKE_PORT}",
-    "notify_port": "${NOTIFY_PORT}"${read_mode_kv}
+    "notify_port": "${NOTIFY_PORT}",
+    "remote_hosts": [${peer_hosts%,}],
+    "remote_dp_size_local": ${DP_SIZE}${read_mode_kv}
   }
 }
 EOF
 )
+    if [[ "${IS_MASTER}" == "1" ]]; then
+        CMD+=(--api-server-count="${DP_SIZE}")
         if [[ "${KV_CONNECTOR:-}" == Nixl* ]]; then kv_cfg="$(nixl_kv_cfg)"; fi
         CMD+=(--kv-transfer-config "${kv_cfg}")
         log "role=${ROLE} mode=ep MASTER node_rank=${NODE_RANK} dp_size=${DP_GROUP_SIZE} dp_local=${DP_SIZE} tp=${TP_SIZE} dp_addr=${DP_MASTER_ADDR} kv_role=${KV_ROLE} all2all=${backend} read_mode=${MORIIO_READ_MODE}"
     else
         CMD+=(--data-parallel-start-rank "${DP_START_RANK}" --headless)
+        if [[ "${KV_CONNECTOR:-}" == Nixl* ]]; then kv_cfg="$(nixl_kv_cfg)"; fi
+        CMD+=(--kv-transfer-config "${kv_cfg}")
         log "role=${ROLE} mode=ep CHILD  node_rank=${NODE_RANK} dp_size=${DP_GROUP_SIZE} dp_local=${DP_SIZE} tp=${TP_SIZE} dp_start_rank=${DP_START_RANK} dp_addr=${DP_MASTER_ADDR} all2all=${backend}"
     fi
 }
@@ -440,6 +452,7 @@ configure_decode() {
 # Expects role globals set by configure_prefill/configure_decode.
 build_server_cmd() {
     HOST_IP="${IP_ARRAY[$NODE_RANK]:-}"   # own IP for --host binding, if known
+    [[ "${KV_CONNECTOR:-}" == Nixl* ]] && export VLLM_NIXL_SIDE_CHANNEL_HOST="${VLLM_NIXL_SIDE_CHANNEL_HOST:-${HOST_IP}}"
     load_model_flags
     LOGF="${LOG_PATH}/${ROLE}_${PARALLEL_MODE}_node${NODE_RANK}_$(date +%Y%m%d_%H%M%S).log"
     CMD=(vllm serve "${MODEL_PATH}")
