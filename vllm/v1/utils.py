@@ -824,9 +824,7 @@ def report_usage_stats(
     )
 
     # CompilationMode is an IntEnum; report the name for readability in dashboards.
-    compilation_mode = (
-        compilation_config.mode.name if compilation_config.mode is not None else None
-    )
+    compilation_mode = compilation_config.mode.name
 
     # Speculative decoding fields default to None when spec decode is disabled.
     spec_decode_method = (
