@@ -4,7 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias, cast
 
 from openai.types.responses import (
     ResponseCodeInterpreterCallCodeDeltaEvent,
@@ -1432,8 +1432,8 @@ class ResponsesResponse(OpenAIBaseModel):
             # The declared tools, without the ones only tool search loaded.
             tools=request.template_tools(),
             top_p=sampling_params.top_p,
-            background=request.background,
-            max_output_tokens=sampling_params.max_tokens,
+            background=cast(bool, request.background),
+            max_output_tokens=cast(int, sampling_params.max_tokens),
             max_tool_calls=request.max_tool_calls,
             previous_response_id=request.previous_response_id,
             prompt=request.prompt,
@@ -1452,7 +1452,7 @@ class ResponsesResponse(OpenAIBaseModel):
             status=status,
             text=request.text,
             top_logprobs=sampling_params.logprobs,
-            truncation=request.truncation,
+            truncation=cast(Literal["auto", "disabled"], request.truncation),
             user=request.user,
             usage=usage,
             metrics=metrics,

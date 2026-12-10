@@ -12,6 +12,7 @@ from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
     CompletionResponse,
 )
+from vllm.entrypoints.openai.decisions.protocol import DecisionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     DerenderChatRequest,
@@ -55,6 +56,7 @@ AnyRequest: TypeAlias = (
     CompletionLikeRequest
     | ChatLikeRequest
     | SpeechToTextRequest
+    | DecisionRequest
     | ResponsesRequest
     | GenerateRequest
 )

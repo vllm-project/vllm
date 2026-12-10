@@ -329,9 +329,12 @@ class NextTokenStrategy(ReadStrategy):
                 },
             ),
         )
+        chat_template_kwargs: dict[str, Any] = params.chat_template_kwargs | {
+            "chat_template": params.chat_template
+        }
         probe = tokenizer.apply_chat_template(
             [{"role": "user", "content": "x"}],
-            **(params.chat_template_kwargs | {"chat_template": params.chat_template}),
+            **chat_template_kwargs,
         )
         if isinstance(probe, str):
             probe = tokenizer.encode(probe, add_special_tokens=False)
