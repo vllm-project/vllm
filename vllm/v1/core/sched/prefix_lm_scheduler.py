@@ -9,11 +9,12 @@ off, so the rest of the prompt is prefilled in one step."""
 import copy
 import hashlib
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 
 from vllm.logger import init_logger
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -53,12 +54,23 @@ def prefix_lm_len(
     return None
 
 
-def prefix_lm_salt(prefix_token_ids: Sequence[int], cache_salt: str | None) -> str:
-    """PrefixLM `cache_salt`: namespace, prefix digest, then the caller's salt."""
-    digest = hashlib.sha256(
-        np.asarray(prefix_token_ids, dtype="<i8").tobytes()
-    ).hexdigest()
-    salt = PREFIX_LM_SALT + digest
+def prefix_lm_salt(
+    prefix_token_ids: Sequence[int],
+    cache_salt: str | None,
+    mm_features: Sequence[MultiModalFeatureSpec] = (),
+) -> str:
+    """PrefixLM `cache_salt`: namespace, prefix digest, then the caller's salt.
+    The digest also covers each multimodal item that starts in the prefix, which
+    its placeholder ids do not identify."""
+    digest = hashlib.sha256(np.asarray(prefix_token_ids, dtype="<i8").tobytes())
+    for feature in mm_features:
+        position = feature.mm_position
+        if position.offset < len(prefix_token_ids):
+            identifier = feature.identifier.encode()
+            # -1 cannot be a token id, so it ends the token ids unambiguously.
+            fields = [-1, position.offset, position.length, len(identifier)]
+            digest.update(np.asarray(fields, dtype="<i8").tobytes() + identifier)
+    salt = PREFIX_LM_SALT + digest.hexdigest()
     return f"{salt}:{cache_salt}" if cache_salt else salt
 
 
@@ -68,22 +80,27 @@ def _request_prefix_lm_len(request: Request) -> int | None:
 
 
 class PrefixLMScheduler(Scheduler):
+    keeps_media_prefix: ClassVar[bool] = False
+    """Whether requests with multimodal inputs keep their prefix length, for
+    models that read such prompts under the mask; see `PrefixLMMediaScheduler`."""
+
     def __new__(cls, *args, **kwargs):
         # Model hooks pick this class before async scheduling is decided, so
         # build the async twin here when the engine runs async.
         vllm_config = kwargs["vllm_config"] if "vllm_config" in kwargs else args[0]
-        if cls is PrefixLMScheduler and vllm_config.scheduler_config.async_scheduling:
-            cls = PrefixLMAsyncScheduler
+        if vllm_config.scheduler_config.async_scheduling:
+            cls = _ASYNC_TWINS.get(cls, cls)
         return super().__new__(cls)
 
     def add_request(self, request: Request) -> None:
         params = request.sampling_params or request.pooling_params
         if (
-            (request.resumable or request.mm_features)
+            (request.resumable or (request.mm_features and not self.keeps_media_prefix))
             and params is not None
             and PREFIX_LM_LEN in (_extra(params) or {})
         ):
-            # Later inputs and encoder budgets can cut such a prompt short.
+            # Later inputs can extend a streamed prompt, and only models that
+            # opt in read prompts with media under the mask.
             logger.warning_once(
                 "Requests with streamed or multimodal inputs ignore %s",
                 PREFIX_LM_LEN,
@@ -115,7 +132,9 @@ class PrefixLMScheduler(Scheduler):
             # Earlier blocks depend on later embeddings that the token digest misses.
             if request.prompt_embeds is not None:
                 request.prefix_cache_hit_limit = 0
-            own = prefix_lm_salt(request.prompt_token_ids[:prefix_len], None)
+            own = prefix_lm_salt(
+                request.prompt_token_ids[:prefix_len], None, request.mm_features
+            )
             if salt == own or (salt and salt.startswith(f"{own}:")):
                 return
             salt = f"{own}:{salt}" if salt else own
@@ -144,3 +163,20 @@ class PrefixLMScheduler(Scheduler):
 
 
 class PrefixLMAsyncScheduler(PrefixLMScheduler, AsyncScheduler): ...
+
+
+class PrefixLMMediaScheduler(PrefixLMScheduler):
+    """For models that read prompts with media under the mask. Chunked prefill
+    is off, so the base scheduler prefills such a prompt from its cache hit in
+    one step or defers it, and the salt covers the media in the prefix."""
+
+    keeps_media_prefix = True
+
+
+class PrefixLMMediaAsyncScheduler(PrefixLMMediaScheduler, AsyncScheduler): ...
+
+
+_ASYNC_TWINS: dict[type[PrefixLMScheduler], type[PrefixLMScheduler]] = {
+    PrefixLMScheduler: PrefixLMAsyncScheduler,
+    PrefixLMMediaScheduler: PrefixLMMediaAsyncScheduler,
+}

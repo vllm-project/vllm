@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Check PrefixLM scheduling with Mamba and sliding-window cache groups."""
 
+import hashlib
+
+import numpy as np
 import pytest
 import torch
 
@@ -16,10 +19,11 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.prefix_lm_scheduler import (
     PREFIX_LM_LEN,
     PrefixLMAsyncScheduler,
+    PrefixLMMediaAsyncScheduler,
+    PrefixLMMediaScheduler,
     PrefixLMScheduler,
     prefix_lm_len,
     prefix_lm_salt,
@@ -52,20 +56,34 @@ SLIDING_WINDOW = sliding_window_layer(
 def make_scheduler(
     budget: int = 256,
     cls: type[Scheduler] = PrefixLMScheduler,
-    layer: KVCacheLayerConfig = MAMBA,
+    layer: KVCacheLayerConfig | None = MAMBA,
     retention: int | None = None,
     runner: RunnerOption = "auto",
+    images: bool = False,
+    **kwargs,
 ):
     return create_scheduler(
+        # A multimodal model, whose processor needs its tokenizer.
+        model="llava-hf/llava-1.5-7b-hf" if images else "facebook/opt-125m",
         max_num_batched_tokens=budget,
         enable_chunked_prefill=False,
         max_model_len=budget,
         enable_prefix_caching=True,
-        skip_tokenizer_init=True,
+        skip_tokenizer_init=not images,
         mamba_layer_config=layer,
         scheduler_cls=cls,
         prefix_cache_retention_interval=retention,
         runner=runner,
+        **kwargs,
+    )
+
+
+def image(identifier: str, offset: int, length: int = 16) -> MultiModalFeatureSpec:
+    return MultiModalFeatureSpec(
+        data=MultiModalKwargsItem.dummy(),
+        mm_position=PlaceholderRange(offset=offset, length=length),
+        identifier=identifier,
+        modality="image",
     )
 
 
@@ -83,7 +101,11 @@ def make_request(
     """A PrefixLM request with the strategy's salt, or causal if prefix_len is None.
     A pooling request sends the prefix length in `PoolingParams.extra_kwargs`."""
     if salt == "own":
-        salt = None if prefix_len is None else prefix_lm_salt(prompt[:prefix_len], None)
+        salt = (
+            None
+            if prefix_len is None
+            else prefix_lm_salt(prompt[:prefix_len], None, mm_features or ())
+        )
     extra = None if prefix_len is None else {PREFIX_LM_LEN: prefix_len}
     sampling_params = pooling_params = None
     if pooling:
@@ -128,10 +150,13 @@ def step(scheduler: Scheduler, *requests: Request) -> dict[str, tuple[int, int]]
     }
 
 
-@pytest.mark.parametrize("cls", [PrefixLMScheduler, PrefixLMAsyncScheduler])
+@pytest.mark.parametrize(
+    "cls", [PrefixLMScheduler, PrefixLMAsyncScheduler, PrefixLMMediaScheduler]
+)
 def test_hits_stop_at_the_prefix_and_prompts_prefill_whole(cls):
     """Hits stop at a prefix of the same tokens and length, and the rest of the
-    prompt is prefilled in one step, also where Mamba alignment would split it."""
+    prompt is prefilled in one step, also where Mamba alignment would split it.
+    Text prompts are read the same way by models that read media."""
     scheduler = make_scheduler(cls=cls)
     prefix = list(range(100, 140))
     # The questions share their first 24 tokens: blocks [0, 64) match.
@@ -259,25 +284,22 @@ def test_requests_get_the_salt_of_their_prefix(prefix_len, salt, hit, expected):
     assert request.cache_salt == expected.format(**salts)
 
 
-def test_streamed_requests_are_read_causally():
+@pytest.mark.parametrize("cls", [PrefixLMScheduler, PrefixLMMediaScheduler])
+def test_streamed_requests_are_read_causally(cls):
     request = make_request("streamed", list(range(70)), 40, resumable=True)
-    step(make_scheduler(), request)
+    step(make_scheduler(cls=cls), request)
     assert PREFIX_LM_LEN not in (request.sampling_params.extra_args or {})
     assert request.cache_salt.startswith("causal:")
 
 
 @pytest.mark.parametrize("pooling", [False, True])
 def test_multimodal_requests_are_read_causally(pooling):
-    """The encoder budget can end a step inside a prompt with media, so the
-    scheduler drops the prefix length from both kinds of params."""
-    image = MultiModalFeatureSpec(
-        data=MultiModalKwargsItem.dummy(),
-        mm_position=PlaceholderRange(offset=8, length=16),
-        identifier="image",
-        modality="image",
-    )
+    """A model that does not opt in to media reads prompts with media causally,
+    so the scheduler drops the prefix length from both kinds of params."""
     prompt = list(range(70))
-    request = make_request("image", prompt, 40, pooling=pooling, mm_features=[image])
+    request = make_request(
+        "image", prompt, 40, pooling=pooling, mm_features=[image("a", 8)]
+    )
     sent = request.sampling_params or request.pooling_params
     make_scheduler().add_request(request)
     assert (
@@ -288,8 +310,118 @@ def test_multimodal_requests_are_read_causally(pooling):
     assert prefix_lm_len(sent, prompt) == 40
 
 
+@pytest.mark.parametrize("cls", [PrefixLMMediaScheduler, PrefixLMMediaAsyncScheduler])
+@pytest.mark.parametrize("pooling", [False, True])
+def test_media_schedulers_keep_the_prefix_of_requests_with_media(cls, pooling):
+    prompt = list(range(70))
+    items = [image("a", 8)]
+    request = make_request(
+        "image", prompt, 40, salt=None, pooling=pooling, mm_features=items
+    )
+    make_scheduler(cls=cls).add_request(request)
+    assert (
+        prefix_lm_len(request.sampling_params or request.pooling_params, prompt) == 40
+    )
+    assert request.cache_salt == prefix_lm_salt(prompt[:40], None, items)
+
+
+def test_the_salt_covers_the_items_that_start_in_the_prefix():
+    """An image's placeholder ids are the same for any image of its size, so the
+    salt digests each item's identifier, offset and length. A text prefix keeps
+    the digest of its token ids, and items after the prefix leave it unchanged."""
+    prefix = list(range(100, 140))
+    text = prefix_lm_salt(prefix, None)
+    digest = hashlib.sha256(np.asarray(prefix, dtype="<i8").tobytes()).hexdigest()
+    assert text == f"prefix-lm:{digest}"
+    assert prefix_lm_salt(prefix, None, [image("a", 40)]) == text
+    salts = [
+        prefix_lm_salt(prefix, None, items)
+        for items in (
+            [image("a", 8)],
+            [image("b", 8)],
+            [image("a", 9)],
+            [image("a", 8, length=17)],
+            # An item that crosses the prefix end also changes its KV.
+            [image("a", 32)],
+            [image("a", 8), image("b", 24)],
+            [image("b", 8), image("a", 24)],
+        )
+    ]
+    assert len({text, *salts}) == 1 + len(salts)
+
+
+@pytest.mark.parametrize(
+    "state,other",
+    [(["a"], ["b"]), (["a", "b"], ["a", "c"]), (["a", "b"], ["b", "a"])],
+)
+def test_states_that_differ_only_in_an_image_share_no_blocks(state, other):
+    """The block hash covers an image from its first block on, but under the mask
+    every prefix block depends on it, including the block before the images."""
+    scheduler = make_scheduler(cls=PrefixLMMediaScheduler, layer=None, images=True)
+    prompt = list(range(100, 170))
+
+    def read(req_id: str, identifiers: list[str]) -> Request:
+        items = [image(i, offset) for i, offset in zip(identifiers, (24, 40))]
+        return make_request(req_id, prompt, 60, salt=None, mm_features=items)
+
+    first, second = read("first", state), read("second", other)
+    assert step(scheduler, first) == {"first": (0, 70)}
+    assert step(scheduler, second) == {"second": (0, 70)}
+    assert not set(first.block_hashes) & set(second.block_hashes)
+    assert step(scheduler, read("first again", state)) == {"first again": (48, 22)}
+
+
+def test_a_hit_that_ends_inside_an_image_prefills_the_rest_whole():
+    """A later question hits the state's blocks up to 48, inside the image at
+    [40, 56), and the step runs the rest of the prompt, the image's last tokens
+    included."""
+    scheduler = make_scheduler(cls=PrefixLMMediaScheduler, layer=None, images=True)
+    state = list(range(100, 160))
+    q1, q2 = (state + [i] * 10 for i in (1, 2))
+    items = [image("a", 40)]
+
+    assert step(scheduler, make_request("q1", q1, 60, mm_features=items)) == {
+        "q1": (0, 70)
+    }
+    assert step(scheduler, make_request("q2", q2, 60, mm_features=items)) == {
+        "q2": (48, 22)
+    }
+
+
+def test_a_request_the_encoder_defers_is_later_prefilled_whole():
+    """Without chunked prefill, a prompt whose image the encoder cache cannot
+    take this step waits instead of running up to the image, and is prefilled
+    in one step later, as its blocks require."""
+    scheduler = make_scheduler(
+        2048,
+        cls=PrefixLMMediaScheduler,
+        layer=None,
+        images=True,
+        encoder_cache_size=1024,
+    )
+    busy = make_request(
+        "busy", list(range(700)), None, mm_features=[image("busy", 50, 600)]
+    )
+    held = make_request(
+        "held", list(range(1000, 1700)), 680, mm_features=[image("new", 50, 600)]
+    )
+    # The second image needs 600 of the 424 encoder cache slots left.
+    assert step(scheduler, busy, held) == {"busy": (0, 700)}
+    assert not scheduler.encoder_cache_manager.get_cached_input_ids(held)
+    assert step(scheduler) == {"held": (0, 700)}
+
+
+@pytest.mark.parametrize(
+    "cls,twin",
+    [
+        (PrefixLMScheduler, PrefixLMAsyncScheduler),
+        (PrefixLMMediaScheduler, PrefixLMMediaAsyncScheduler),
+    ],
+)
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_async_scheduling_builds_the_async_twin(monkeypatch, async_scheduling):
+def test_async_scheduling_builds_the_async_twin(
+    monkeypatch, cls, twin, async_scheduling
+):
     # Keep the platform from deciding async scheduling.
     monkeypatch.setattr(
         type(current_platform), "check_and_update_config", classmethod(lambda *_: None)
@@ -298,8 +430,7 @@ def test_async_scheduling_builds_the_async_twin(monkeypatch, async_scheduling):
         enable_prefix_caching=True,
         skip_tokenizer_init=True,
         mamba_layer_config=MAMBA,
-        scheduler_cls=PrefixLMScheduler,
+        scheduler_cls=cls,
         async_scheduling=async_scheduling,
     )
-    assert isinstance(scheduler, PrefixLMScheduler)
-    assert isinstance(scheduler, AsyncScheduler) == async_scheduling
+    assert type(scheduler) is (twin if async_scheduling else cls)
