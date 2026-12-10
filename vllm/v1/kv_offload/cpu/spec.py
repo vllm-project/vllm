@@ -58,6 +58,13 @@ class CPUOffloadingSpec(OffloadingSpec):
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
         definitions: dict[str, OffloadingMetricMetadata] = {
+            CPUOffloadingMetrics.HINT_ACTIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "KV hint actions the CPU offloading tier acted on, labeled "
+                    "by action type and outcome (applied, ignored, rejected)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of CPU KV-cache space currently pinned by active "
