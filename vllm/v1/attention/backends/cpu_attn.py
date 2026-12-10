@@ -509,13 +509,17 @@ def _split_kv_cache(
     head_size elements followed by V's block_size * head_size_v."""
     num_blocks, num_kv_heads, block_size, packed_size = kv_cache.size()
     head_size_v = packed_size - head_size
-    key_cache, value_cache = kv_cache.view(num_blocks, num_kv_heads, -1).split(
-        [block_size * head_size, block_size * head_size_v], dim=-1
+    stride_0, stride_1 = kv_cache.stride(0), kv_cache.stride(1)
+    key_cache = kv_cache.as_strided(
+        (num_blocks, num_kv_heads, block_size, head_size),
+        (stride_0, stride_1, head_size, 1),
     )
-    return (
-        key_cache.view(num_blocks, num_kv_heads, block_size, head_size),
-        value_cache.view(num_blocks, num_kv_heads, block_size, head_size_v),
+    value_cache = kv_cache.as_strided(
+        (num_blocks, num_kv_heads, block_size, head_size_v),
+        (stride_0, stride_1, head_size_v, 1),
+        kv_cache.storage_offset() + block_size * head_size,
     )
+    return key_cache, value_cache
 
 
 @functools.lru_cache(maxsize=1)
