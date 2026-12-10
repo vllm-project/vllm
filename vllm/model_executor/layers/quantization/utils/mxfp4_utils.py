@@ -338,6 +338,8 @@ def _compute_quant_and_scale(src_tensor, valid_src_mask):
 
     dequant_scale_rounded = dequant_scale_exponent.to(tl.float32, bitcast=True)
     quant_scale = tl.where(dequant_scale_rounded == 0, 0, 1.0 / dequant_scale_rounded)
+    # exp2 may flush the subnormal 2**-127; its reciprocal is normal.
+    quant_scale = tl.where(scale_e8m0_unbiased == -127, 2.0**127, quant_scale)
 
     f32_tensor = tl.reshape(
         f32_tensor, [BLOCK_SIZE_OUT_DIM, BLOCK_SIZE_QUANT_MX_SCALE, 32]

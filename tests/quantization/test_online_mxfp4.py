@@ -183,6 +183,20 @@ def test_mxfp4_quantization_correctness(backend: str, dtype: torch.dtype):
 
 
 @pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Requires NVIDIA Triton code generation."
+)
+def test_mxfp4_triton_preserves_small_bfloat16_values():
+    values = [2.0**-124, 2.0**-125, 2.0**-126, 0.0, 1.0]
+    x = torch.tensor(values, dtype=torch.bfloat16, device="cuda")
+    x = x[:, None].expand(-1, 32).contiguous()
+
+    packed, scale, _ = downcast_to_mxfp(x, axis=-1)
+
+    assert scale.flatten().tolist() == [0x01, 0x00, 0x00, 0x00, 0x7D]
+    assert packed.tolist() == [[value] * 16 for value in [0x66, 0x66, 0x44, 0x00, 0x66]]
+
+
+@pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Only tested on ROCm/CUDA."
 )
 @pytest.mark.parametrize("tp_size", [2, 4, 8])
