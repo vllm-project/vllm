@@ -43,6 +43,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize(
+    ("counts", "capacity", "graph_mode", "expected"),
+    [
+        ([1] * 8, 1024, "FULL", 1),
+        ([17] + [0] * 7, 1024, "FULL", 3),
+        ([1024] * 8, 1024, "FULL", 1024),
+        ([0] * 8, 1024, "FULL", None),
+        ([8] * 8, 1024, "NONE", None),
+        ([8] * 8, 1024, "PIECEWISE", None),
+        ([513] + [1] * 7, 512, "FULL", None),
+        ([1025] + [1] * 7, 2048, "FULL", None),
+    ],
+)
+def test_ergo_fused_ep_policy_uses_dp_wide_rows(counts, capacity, graph_mode, expected):
+    from vllm.config import CUDAGraphMode
+    from vllm.models.ergo.amd.fused_ep import fused_ep_rows_hint
+
+    assert fused_ep_rows_hint(counts, capacity, CUDAGraphMode[graph_mode]) == expected
+
+
 # Helpers -----------------------------------------------------------------
 
 
@@ -1255,6 +1275,43 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+        AiterMxfp4Mxfp8Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    config = make_dummy_moe_config(
+        num_experts=256,
+        experts_per_token=8,
+        hidden_dim=8192,
+        intermediate_size=2048,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    # The oracle supplies no activation key for either of these two candidates.
+    # The fixed MXFP8 variant still cannot execute gate-only ReLU².
+    supported, reason = AiterMxfp4Experts.is_supported_config(
+        AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert supported, reason
+    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
+        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert not supported
+    assert reason == "AITER ReLU² MXFP4 requires BF16 activations"
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
 def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy():
     """The gfx950 AITER MXFP4 W4A16 MoE path should match the dequantized
     MXFP4 reference."""
@@ -2165,3 +2222,42 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
         intermediate % alignment == 0
     )
     assert _aiter_accepts_intermediate(padded, num_tokens)
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="Ergo AITER routing targets gfx950")
+@pytest.mark.parametrize("num_tokens", [2, 384])
+@pytest.mark.parametrize("score_case", ["normal", "tied", "near-tied"])
+@pytest.mark.parametrize("use_padding", [False, True])
+def test_ergo_flat_router_matches_aiter(
+    num_tokens: int, score_case: str, use_padding: bool
+):
+    from aiter import biased_grouped_topk
+
+    from vllm.models.ergo.amd.flat_router import flat_routes_from_logits
+
+    generator = torch.Generator(device="cuda").manual_seed(137)
+    logits = torch.randn((num_tokens, 256), device="cuda", generator=generator)
+    bias = 0.13 * torch.randn(256, device="cuda", generator=generator)
+    if score_case != "normal":
+        logits.fill_(0.5)
+        bias.zero_()
+        if score_case == "near-tied":
+            bias[:16] = torch.arange(16, device="cuda", dtype=torch.float32) * 2**-24
+    padding = (
+        (torch.arange(num_tokens + 1, device="cuda") % 11 == 1)[1:]
+        if use_padding
+        else None
+    )
+    scale = math.sqrt(8)
+    expected_weights = torch.empty((num_tokens, 8), device="cuda", dtype=torch.float32)
+    expected_ids = torch.empty_like(expected_weights, dtype=torch.int32)
+    biased_grouped_topk(logits, bias, expected_weights, expected_ids, 8, 8, True, 1.0)
+    expected_weights.mul_(scale)
+    if padding is not None:
+        expected_weights.masked_fill_(padding[:, None], 0)
+        expected_ids.masked_fill_(padding[:, None], -1)
+
+    weights, ids = flat_routes_from_logits(logits, bias, scale, padding)
+
+    torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
+    torch.testing.assert_close(weights, expected_weights, atol=2e-7, rtol=0)
