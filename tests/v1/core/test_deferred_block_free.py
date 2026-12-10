@@ -30,8 +30,16 @@ pytestmark = pytest.mark.cpu_test
 
 # Allow overriding the model with a local path for offline environments.
 MODEL = os.environ.get("VLLM_TEST_DEFER_FREE_MODEL", "facebook/opt-125m")
+SCHEDULER_LOGGER = "vllm.v1.core.sched.scheduler"
+KV_RELEASE_LOG = "Released KV cache references for request %s"
 STOP_TOKEN_ID = 42
 NUM_PROMPT_TOKENS = 33  # 3 blocks with block_size=16
+
+
+def _kv_release_logs(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records if record.msg == KV_RELEASE_LOG
+    ]
 
 
 def _make_model_runner_output(
@@ -142,7 +150,8 @@ def test_gate_disabled_without_connector():
     assert pool.get_num_free_blocks() == num_free_initially
 
 
-def test_finish_defers_free_until_inflight_step_done():
+def test_finish_defers_free_until_inflight_step_done(caplog_vllm):
+    caplog_vllm.set_level("DEBUG", logger=SCHEDULER_LOGGER)
     scheduler = _create_deferring_scheduler()
     pool = scheduler.kv_cache_manager.block_pool
     num_free_initially = pool.get_num_free_blocks()
@@ -160,14 +169,18 @@ def test_finish_defers_free_until_inflight_step_done():
     assert len(scheduler.deferred_frees) == 1
     assert pool.get_num_free_blocks() == num_free_running
 
+    assert not _kv_release_logs(caplog_vllm)
+
     # Step 2's output is processed: every GPU write of step 2 has
     # completed, so the blocks can now be returned to the pool.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+    assert _kv_release_logs(caplog_vllm) == [KV_RELEASE_LOG % request.request_id]
 
 
-def test_finish_frees_immediately_when_no_inflight_step():
+def test_finish_frees_immediately_when_no_inflight_step(caplog_vllm):
+    caplog_vllm.set_level("DEBUG", logger=SCHEDULER_LOGGER)
     scheduler = _create_deferring_scheduler()
     pool = scheduler.kv_cache_manager.block_pool
     num_free_initially = pool.get_num_free_blocks()
@@ -190,9 +203,11 @@ def test_finish_frees_immediately_when_no_inflight_step():
     assert request.is_finished()
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+    assert _kv_release_logs(caplog_vllm) == [KV_RELEASE_LOG % request.request_id]
 
 
-def test_abort_defers_free():
+def test_abort_defers_free(caplog_vllm):
+    caplog_vllm.set_level("DEBUG", logger=SCHEDULER_LOGGER)
     scheduler = _create_deferring_scheduler()
     pool = scheduler.kv_cache_manager.block_pool
     num_free_initially = pool.get_num_free_blocks()
@@ -210,13 +225,28 @@ def test_abort_defers_free():
     assert len(scheduler.deferred_frees) == 1
     assert pool.get_num_free_blocks() == num_free_running
 
+    assert not _kv_release_logs(caplog_vllm)
+
     # Step 2's output: now the blocks can be freed.
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+    assert _kv_release_logs(caplog_vllm) == [KV_RELEASE_LOG % request.request_id]
 
 
-def test_preempt_defers_free_and_clears_bookkeeping():
+def test_abort_before_kv_allocation_does_not_log_release(caplog_vllm):
+    caplog_vllm.set_level("DEBUG", logger=SCHEDULER_LOGGER)
+    scheduler = _create_deferring_scheduler()
+    (request,) = create_requests(num_requests=1, num_tokens=NUM_PROMPT_TOKENS)
+    scheduler.add_request(request)
+
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+    assert not _kv_release_logs(caplog_vllm)
+
+
+def test_preempt_defers_free_and_clears_bookkeeping(caplog_vllm):
+    caplog_vllm.set_level("DEBUG", logger=SCHEDULER_LOGGER)
     scheduler = _create_deferring_scheduler()
     pool = scheduler.kv_cache_manager.block_pool
     num_free_initially = pool.get_num_free_blocks()
@@ -244,6 +274,7 @@ def test_preempt_defers_free_and_clears_bookkeeping():
     scheduler.update_from_output(out1, _make_model_runner_output(out1))
     assert not scheduler.deferred_frees
     assert pool.get_num_free_blocks() == num_free_initially
+    assert not _kv_release_logs(caplog_vllm)
 
 
 @pytest.mark.parametrize(
@@ -485,13 +516,14 @@ def test_non_async_abort_defers_via_last_sched_seq():
     assert pool.get_num_free_blocks() == num_free_initially
 
 
-def test_cow_retentions_deferred_until_copy_step_processed():
+def test_cow_retentions_deferred_until_copy_step_processed(caplog_vllm):
     """The endpoints of a queued KV block copy must stay out of the free
     pool until the step that runs the copy has been processed. Freed
     earlier, an endpoint can be reallocated (e.g. as a PD KV-load
     destination) and overwritten by a transfer that is not ordered against
     the copy still pending in the in-flight step.
     """
+    caplog_vllm.set_level("DEBUG", logger=SCHEDULER_LOGGER)
     scheduler = _create_deferring_scheduler()
     pool = scheduler.kv_cache_manager.block_pool
     manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
@@ -542,6 +574,7 @@ def test_cow_retentions_deferred_until_copy_step_processed():
     assert src_block.ref_cnt == 0
     assert dst_block.ref_cnt == 0
     assert not scheduler.deferred_frees
+    assert not _kv_release_logs(caplog_vllm)
     out2 = scheduler.schedule()
     assert [r.req_id for r in out2.scheduled_new_reqs] == ["late"]
 
