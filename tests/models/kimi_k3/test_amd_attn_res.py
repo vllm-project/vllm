@@ -129,6 +129,8 @@ def test_amd_attn_res_matches_reference(
         pytest.param(17, 5, 7168, True, True, True, id="padded-write-add"),
         pytest.param(3, 8, 7168, True, False, True, id="full-add-norm"),
         pytest.param(320, 4, 7168, True, False, False, id="prefill-add"),
+        pytest.param(255, 8, 7168, True, False, False, id="decode-limit"),
+        pytest.param(256, 2, 7168, True, True, True, id="prefill-limit-write"),
     ],
 )
 def test_amd_attn_res_fused_contract(

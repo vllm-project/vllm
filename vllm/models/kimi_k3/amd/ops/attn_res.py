@@ -11,6 +11,7 @@
 import torch
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
+from vllm.platforms.rocm import on_gfx950
 from vllm.triton_utils import tl, triton
 
 
@@ -43,6 +44,7 @@ def _attn_res_kernel(
     BLOCK_L: tl.constexpr,
     BLOCK_D: tl.constexpr,
     LOOP_STAGES: tl.constexpr,
+    STREAM: tl.constexpr,
 ):
     row_idx = tl.program_id(0).to(tl.int64)
     tl.assume(row_idx >= 0)
@@ -58,6 +60,10 @@ def _attn_res_kernel(
         tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D
     )
     d_mask = d_offsets < hidden_size
+    # STREAM marks the single-use streams (delta, block sources, output) as
+    # non-temporal, which keeps a large launch from evicting the prefix rows.
+    cm_in: tl.constexpr = ".cg" if STREAM else ""
+    cm_out: tl.constexpr = ".cs" if STREAM else ""
 
     updated_prefix = tl.load(
         prefix_ptr + row_idx * stride_prefix_m + d_offsets,
@@ -69,6 +75,7 @@ def _attn_res_kernel(
             delta_ptr + row_idx * stride_delta_m + d_offsets,
             mask=d_mask,
             other=0.0,
+            cache_modifier=cm_in,
         ).to(tl.float32)
         updated_prefix += delta
         # Match the BF16 prefix-add result before using it as a residual source.
@@ -128,6 +135,7 @@ def _attn_res_kernel(
                 mask=(source_mask[:, None] & ~is_prefix[:, None] & d_mask[None, :]),
                 other=0.0,
                 eviction_policy="evict_first",
+                cache_modifier=cm_in,
             ).to(tl.float32)
             values = tl.where(is_prefix[:, None], updated_prefix[None, :], block_values)
             reciprocal_std = tl.rsqrt(
@@ -167,11 +175,12 @@ def _attn_res_kernel(
         scale = tl.maximum(amax, 1e-10) * (1.0 / QUANT_MAX)
         inv_scale = 1.0 / scale
         output = tl.minimum(tl.maximum(output * inv_scale, -QUANT_MAX), QUANT_MAX)
-        tl.store(output_scale_ptr + row_idx, scale)
+        tl.store(output_scale_ptr + row_idx, scale, cache_modifier=cm_out)
     tl.store(
         output_ptr + row_idx * stride_output_m + d_offsets,
         output.to(output_ptr.dtype.element_ty),
         mask=d_mask,
+        cache_modifier=cm_out,
     )
 
 
@@ -212,7 +221,8 @@ def attn_res(
     # Decode covers every source (num_blocks + the prefix) in one tile, so the
     # online softmax is a single pass. Prefill keeps one-source tiles and
     # software-pipelines the source loop instead.
-    if num_tokens >= 256:
+    is_prefill = num_tokens >= 256
+    if is_prefill:
         block_l, num_warps, loop_stages = 1, 4, 2
     else:
         block_l, num_warps, loop_stages = (
@@ -246,6 +256,7 @@ def attn_res(
         BLOCK_L=block_l,
         BLOCK_D=triton.next_power_of_2(hidden_size),
         LOOP_STAGES=loop_stages,
+        STREAM=is_prefill and on_gfx950(),
         num_warps=num_warps,
         num_stages=2,
     )
