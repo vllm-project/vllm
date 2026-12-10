@@ -3272,7 +3272,7 @@ class Scheduler(SchedulerInterface):
             logger.info(
                 "%s ranks by the GPU prefix cache only: enable KV cache events "
                 "(--kv-events-config) for the KV connector's CPU tier, such as "
-                "LMCache's, to count too.",
+                "LMCache's or vLLM's CPU offloading, to count too.",
                 self.policy.value,
             )
             return None
@@ -3281,10 +3281,30 @@ class Scheduler(SchedulerInterface):
             # chunks may be stored under a LoRA its events do not name.
             return None
         transfer = self.vllm_config.kv_transfer_config
-        if transfer is None or transfer.kv_connector != "LMCacheMPConnector":
-            # The mirror follows LMCache's multi-process connector, whose
-            # events report both stores and evictions of its CPU tier.
+        name = None if transfer is None else transfer.kv_connector
+        if name == "LMCacheMPConnector":
+            chunk_blocks = self._lmcache_tier_chunk_blocks()
+        elif name == "OffloadingConnector":
+            chunk_blocks = self._offloading_tier_chunk_blocks()
+        elif name == "SimpleCPUOffloadConnector":
+            # One event per vLLM block, loaded per block; with a disk tier
+            # its events name that medium, which the mirror skips.
+            chunk_blocks = 0
+        else:
+            # Other connectors' events may not report their tier's evictions.
+            chunk_blocks = None
+        if chunk_blocks is None:
             return None
+        from vllm.utils.hashing import get_hash_fn_by_name
+
+        hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
+        return TierMirror(self.hash_block_size, hash_fn, chunk_blocks)
+
+    def _lmcache_tier_chunk_blocks(self) -> int | None:
+        """0 (the grid is LMCache's chunk, learned from its events) when the
+        mirror can follow LMCache's multi-process connector; None if not."""
+        transfer = self.vllm_config.kv_transfer_config
+        assert transfer is not None
         servers = transfer.get_from_extra_config("lmcache.mp.server_urls", None)
         if isinstance(servers, str):
             servers = servers.split(",")
@@ -3297,10 +3317,30 @@ class Scheduler(SchedulerInterface):
         # while the mirror follows the tier as it changes.
         if bool(transfer.get_from_extra_config("lmcache.mp.eager_prefetch", False)):
             return None
-        from vllm.utils.hashing import get_hash_fn_by_name
+        return 0
 
-        hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
-        return TierMirror(self.hash_block_size, hash_fn)
+    def _offloading_tier_chunk_blocks(self) -> int | None:
+        """vLLM blocks per offloaded chunk, when the mirror can follow vLLM's
+        native offloading connector; None if not."""
+        transfer = self.vllm_config.kv_transfer_config
+        assert transfer is not None
+        if not transfer.get_from_extra_config("self_describing_kv_events", False):
+            # Without it, stores are announced by key alone (no tokens).
+            logger.info(
+                "%s ranks by the GPU prefix cache only: set "
+                "kv_connector_extra_config.self_describing_kv_events for the "
+                "offloading connector's CPU tier to count too.",
+                self.policy.value,
+            )
+            return None
+        config = getattr(
+            getattr(self.connector, "connector_scheduler", None), "config", None
+        )
+        blocks_per_chunk = getattr(config, "blocks_per_chunk", None)
+        tokens_per_hash = getattr(config, "tokens_per_hash", None)
+        if not blocks_per_chunk or tokens_per_hash != self.hash_block_size:
+            return None
+        return blocks_per_chunk
 
     def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
         """Each request's cached prefix: the GPU prefix cache's, as

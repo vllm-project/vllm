@@ -177,11 +177,15 @@ class TierMirror:
     LMCache's), mirrored from the connector's KV events.
 
     A connector that publishes `BlockStored` / `BlockRemoved` events for its
-    own medium (LMCache's `LMCacheMPConnector` does, for its CPU tier, with
-    `enable_kv_cache_events`) reports each stored chunk's tokens and parent.
-    Chaining vLLM's own block hashes over those tokens gives the vLLM block
-    hash at each chunk's end, so whether a waiting request's prefix is on the
-    tier is a lookup of its own block hashes, with no call to the connector.
+    own medium reports each stored entry's tokens and parent: LMCache's
+    `LMCacheMPConnector` one entry per LMCache chunk, vLLM's native
+    `OffloadingConnector` (with `self_describing_kv_events`) and
+    `SimpleCPUOffloadConnector` one per vLLM block. Chaining vLLM's own block
+    hashes over those tokens gives the vLLM block hash at each entry's end, so
+    whether a waiting request's prefix is on the tier is a lookup of its own
+    block hashes, with no call to the connector. Hits are counted in whole
+    chunks of the connector's load grid: the entry size, unless the connector
+    loads in larger chunks (`chunk_blocks`).
 
     A request's tier hit runs from the end of its GPU hit (the connector loads
     only what the GPU cache lacks) through whole chunks held on the tier, up to
@@ -206,9 +210,16 @@ class TierMirror:
     # Chunks stored before their parent was seen, awaiting it.
     MAX_ORPHANS = 1 << 12
 
-    def __init__(self, block_size: int, hash_fn: Callable[[Any], bytes]) -> None:
+    def __init__(
+        self,
+        block_size: int,
+        hash_fn: Callable[[Any], bytes],
+        chunk_blocks: int = 0,
+    ) -> None:
         self.block_size = block_size
         self.hash_fn = hash_fn
+        # Tokens per stored entry; one size, so entry ends stay on one grid.
+        self._entry_size = 0
         # Held chunks: vLLM block hash at the chunk's end, and how many
         # announcements hold it (one per announcement, defensively).
         self._end: dict[ExternalBlockHash, BlockHash] = {}
@@ -220,8 +231,10 @@ class TierMirror:
         self._orphans: dict[ExternalBlockHash, tuple[ExternalBlockHash, list[int]]]
         self._orphans = {}
         self._children: dict[ExternalBlockHash, list[ExternalBlockHash]] = {}
-        # vLLM blocks per chunk; one size, so chunk ends stay on one grid.
-        self.chunk_blocks = 0
+        # vLLM blocks per chunk the connector loads: a hit counts whole
+        # chunks. Given, or else the entry size, learned from the first one.
+        self._fixed_chunk_blocks = chunk_blocks
+        self.chunk_blocks = chunk_blocks
 
     def __bool__(self) -> bool:
         return bool(self._held)
@@ -257,12 +270,16 @@ class TierMirror:
             return
         if any(getattr(event, "extra_keys", None) or ()):
             return
-        if self.chunk_blocks and size != self.chunk_blocks * bs:
+        if self._entry_size and size != self._entry_size:
             return
+        if self._fixed_chunk_blocks % (size // bs):
+            return  # entries must tile the connector's chunks
         tokens = event.token_ids
         if len(tokens) != len(event.block_hashes) * size:
-            return  # only whole chunks are mirrored, each with its tokens
-        self.chunk_blocks = size // bs
+            return  # only whole entries are mirrored, each with its tokens
+        self._entry_size = size
+        if not self._fixed_chunk_blocks:
+            self.chunk_blocks = size // bs
         parent = event.parent_block_hash
         for i, chunk_hash in enumerate(event.block_hashes):
             self._place(chunk_hash, parent, tokens[i * size : (i + 1) * size])

@@ -12,6 +12,9 @@ import random
 
 import pytest
 
+from tests.v1.kv_connector.unit.offloading_connector.utils import (  # noqa: F401
+    request_runner,
+)
 from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
@@ -654,3 +657,140 @@ def test_tier_mirror_robust_to_duplicates_media_and_chunk_sizes():
     mirror.apply([bad])
     assert 78 not in mirror._end
     assert mirror.chunk_blocks == 4 and len(mirror._end) == 1
+
+
+# --- vLLM's native CPU offloading, mirrored from its self-describing events ---
+
+
+def _native_events(prompt, num_chunks, blocks_per_chunk=4, removed=()):
+    """BlockStored (then BlockRemoved for chunk indices in `removed`) events
+    as vLLM's OffloadingConnector publishes them for `prompt`'s first chunks,
+    built by its own events tracker from a request with real block hashes."""
+    from tests.v1.kv_connector.unit.offloading_connector.test_events import (
+        _group_config,
+        _record_chunks,
+        _removed_event,
+        _stored_event,
+        _tracker,
+    )
+
+    (req,) = _prompt_requests([prompt])
+    tracker = _tracker()
+    group = _group_config(block_size=16, blocks_per_chunk=blocks_per_chunk)
+    keys = _record_chunks(tracker, req, group, num_chunks)
+    events = list(tracker.take_events([_stored_event(keys)]))
+    if removed:
+        gone = [keys[i] for i in removed]
+        events += list(tracker.take_events([_removed_event(gone)]))
+    return req, events
+
+
+def test_native_offloading_events_feed_the_mirror():
+    # The tracker announces each vLLM block of a chunk; the mirror chains
+    # them to the request's own block hashes and counts whole chunks.
+    prompt = list(range(3000, 3000 + 16 * 13))
+    req, events = _native_events(prompt, num_chunks=3)
+    assert len(events) == 3 and all(e.block_size == 16 for e in events)
+    mirror = pending_tree.TierMirror(16, sha256, chunk_blocks=4)
+    mirror.apply(events)
+    assert mirror.hit_blocks(req.block_hashes) == 12
+    # From a GPU hit's end, chunk-aligned, as the connector looks up.
+    assert mirror.hit_blocks(req.block_hashes, start=4) == 12
+    # Evicting the middle chunk stops the hit before it.
+    _, events = _native_events(prompt, num_chunks=3, removed=(1,))
+    mirror = pending_tree.TierMirror(16, sha256, chunk_blocks=4)
+    mirror.apply(events)
+    assert mirror.hit_blocks(req.block_hashes) == 4
+    # A storage-tier copy does not count until it is back on CPU.
+    from vllm.distributed.kv_events import MEDIUM_STORAGE
+
+    _, events = _native_events(prompt, num_chunks=2)
+    for event in events:
+        event.medium = MEDIUM_STORAGE
+    mirror = pending_tree.TierMirror(16, sha256, chunk_blocks=4)
+    mirror.apply(events)
+    assert not mirror
+
+
+def test_native_offloading_hit_counts_whole_offloaded_chunks():
+    # One block of a 4-block chunk on CPU is not a hit the connector loads.
+    prompt = list(range(6000, 6000 + 16 * 9))
+    (req,) = _prompt_requests([prompt])
+    one_block = BlockStored(
+        block_hashes=[11],
+        parent_block_hash=None,
+        token_ids=prompt[:16],
+        block_size=16,
+        lora_id=None,
+        medium="CPU",
+        lora_name=None,
+    )
+    mirror = pending_tree.TierMirror(16, sha256, chunk_blocks=4)
+    mirror.apply([one_block])
+    assert mirror and mirror.hit_blocks(req.block_hashes) == 0
+    # Entries that do not tile the connector's chunks are not mirrored.
+    mirror = pending_tree.TierMirror(16, sha256, chunk_blocks=3)
+    mirror.apply([_stored([prompt[:32]], None)[0]])  # a 2-block entry
+    assert not mirror
+
+
+def test_native_offloading_walk_ranks_by_the_cpu_tier():
+    scheduler = _peek_scheduler()
+    hot = list(range(20000, 20000 + 16 * 12 + 5))
+    cold = list(range(40000, 40000 + 16 * 12 + 5))
+    _, events = _native_events(hot, num_chunks=2)
+    scheduler.tier_mirror = pending_tree.TierMirror(16, sha256, chunk_blocks=4)
+    scheduler.tier_mirror.apply(events)
+    reqs = _prompt_requests([cold, hot, cold[:100] + hot])
+    for r in reqs:
+        scheduler.add_request(r)
+    scheduler._reorder_waiting_peek_lpm()
+    assert _order(scheduler) == ["p1", "p0", "p2"]
+    assert scheduler._peek_cached_tokens(list(scheduler.waiting))[0] == 128
+
+
+def test_tier_mirror_built_for_native_offloading(request_runner):
+    # Against the real OffloadingConnector: the grid is its offloaded chunk.
+    runner = request_runner(
+        block_size=16, num_gpu_blocks=64, async_scheduling=False, blocks_per_chunk=4
+    )
+    scheduler = runner.scheduler
+    scheduler.pending_tree_hits = True
+    scheduler.num_hash_lookahead_tokens = 0
+    mirror = scheduler._make_tier_mirror()
+    assert mirror is not None and mirror.chunk_blocks == 4
+    # Without self-describing events, stores carry no tokens to chain.
+    transfer = scheduler.vllm_config.kv_transfer_config
+    transfer.kv_connector_extra_config["self_describing_kv_events"] = False
+    assert scheduler._make_tier_mirror() is None
+
+
+def test_tier_mirror_built_for_simple_cpu_offloading():
+    scheduler = _lmcache_scheduler()
+    scheduler.vllm_config.kv_transfer_config.kv_connector = (
+        "SimpleCPUOffloadConnector"
+    )
+    mirror = scheduler._make_tier_mirror()
+    assert mirror is not None and mirror.chunk_blocks == 0
+    # Its per-block events: each block an entry, loaded per block.
+    prompt = list(range(9000, 9000 + 16 * 5))
+    (req,) = _prompt_requests([prompt])
+    parent = None
+    for i, h in enumerate([101, 102, 103]):
+        mirror.apply(
+            [
+                BlockStored(
+                    block_hashes=[h],
+                    parent_block_hash=parent,
+                    token_ids=prompt[16 * i : 16 * (i + 1)],
+                    block_size=16,
+                    lora_id=None,
+                    medium="CPU",
+                    lora_name=None,
+                )
+            ]
+        )
+        parent = h
+    assert mirror.chunk_blocks == 1 and mirror.hit_blocks(req.block_hashes) == 3
+    mirror.apply([BlockRemoved(block_hashes=[102], medium="CPU")])
+    assert mirror.hit_blocks(req.block_hashes) == 1
