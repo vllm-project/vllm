@@ -453,6 +453,19 @@ def _get_kv_cache_bytes_per_block(
     return round_up(bytes_per_block, math.lcm(*alignments))
 
 
+def _group_layers_by_spec(group: KVCacheGroup) -> dict[KVCacheSpec, list[str]]:
+    """The group's layers by spec, in the order its spec regions are placed.
+
+    Layers with the same spec are placed together, in order of first appearance.
+    `get_kv_cache_config_from_groups` and HiSparse's
+    `_build_hisparse_kv_cache_tensors` place the regions in this order.
+    """
+    layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
+    for layer_name, spec in group.kv_cache_specs.items():
+        layers_by_spec[spec].append(layer_name)
+    return layers_by_spec
+
+
 def validate_kv_cache_layout(
     layout: KVCacheLayout,
     kv_cache_groups: list[KVCacheGroup],
@@ -531,12 +544,8 @@ def get_kv_cache_config_from_groups(
 
     kv_cache_tensors = []
     for group in kv_cache_groups:
-        layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
-        for layer_name, spec in group.kv_cache_specs.items():
-            layers_by_spec[spec].append(layer_name)
-
         byte_offset = 0
-        for spec, layer_names in layers_by_spec.items():
+        for spec, layer_names in _group_layers_by_spec(group).items():
             block_stride = interleaved_block_stride
             padded_page = _get_layer_block_stride(spec)
             if block_stride is None and padded_page != spec.page_size_bytes:
