@@ -105,13 +105,14 @@ def stream_wrappers_worker_fn():
                     if bind_generic
                     else (cuda_stream, generic_stream)
                 )
-                assert comm._comm_for(first) is comm.comm
+                assert comm._resolve_stream(first)[0] is comm.comm
                 comm.bind_stream(first)
-                bound_comm = comm._comm_for(second)
+                bound_comm, bound_stream = comm._resolve_stream(second)
                 assert bound_comm is not comm.comm
+                assert (bound_stream.value or 0) == cuda_handle
                 comm.bind_stream(second)
-                assert comm._comm_for(first) is bound_comm
-                assert comm._comm_for(second) is bound_comm
+                assert comm._resolve_stream(first)[0] is bound_comm
+                assert comm._resolve_stream(second)[0] is bound_comm
 
                 tensor = torch.full((4,), comm.rank + 1, device=device)
                 for wrapper in (cuda_stream, generic_stream):
@@ -119,9 +120,9 @@ def stream_wrappers_worker_fn():
                     torch.testing.assert_close(result, torch.full_like(tensor, 3))
 
         standalone_stream = torch.Stream(device=device)
-        assert comm._comm_for(standalone_stream) is comm.comm
+        assert comm._resolve_stream(standalone_stream)[0] is comm.comm
         comm.bind_stream(standalone_stream)
-        assert comm._comm_for(standalone_stream) is not comm.comm
+        assert comm._resolve_stream(standalone_stream)[0] is not comm.comm
         tensor = torch.full((4,), comm.rank + 1, device=device)
         standalone_stream.wait_stream(torch.accelerator.current_stream(device))
         result = comm.all_reduce(tensor, stream=standalone_stream)

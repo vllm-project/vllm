@@ -286,15 +286,7 @@ class PyNcclCommunicator:
                 f"Stream device {stream_device} does not match "
                 f"communicator device {self.device}"
             )
-        handle = getattr(stream, "cuda_stream", None)
-        if handle is None:
-            handle = getattr(stream, "native_handle", None)
-        if handle is None:
-            raise TypeError(
-                f"Unsupported stream type: {type(stream)}. "
-                "Expected torch.cuda.Stream or torch.Stream."
-            )
-        return handle
+        return stream.native_handle
 
     def bind_stream(self, stream: torch.Stream) -> None:
         """Give the collectives issued on `stream` their own communicator, so
@@ -306,11 +298,6 @@ class PyNcclCommunicator:
             return
         assert self.group is not None
         self._stream_comms[stream_handle] = PyNcclCommunicator(self.group, self.device)
-
-    def _comm_for(self, stream: torch.Stream) -> ncclComm_t:
-        handle = self._stream_handle(stream)
-        stream_comm = self._stream_comms.get(handle) if self._stream_comms else None
-        return self.comm if stream_comm is None else stream_comm.comm
 
     def _resolve_stream(
         self, stream: torch.Stream | None

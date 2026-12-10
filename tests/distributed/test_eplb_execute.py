@@ -553,7 +553,8 @@ def _test_async_transfer_layer_without_mtp_worker(
             total_physical_experts,
             new_redundancy_config,
         )
-        # Swap the first layer's rank assignments to guarantee remote transfers.
+        # Swap the first layer's rank assignments so a 2-rank setup with
+        # num_local_experts < num_logical_experts always triggers remote transfers.
         new_indices[0] = old_indices[0].roll(num_local_experts)
 
         expert_weights = create_expert_weights(
@@ -591,7 +592,11 @@ def _test_async_transfer_layer_without_mtp_worker(
                 stream=stream,
                 layer_idx=layer_idx,
             )
-            if layer_idx == 0:
+            if (
+                layer_idx == 0
+                and world_size == 2
+                and num_local_experts < num_logical_experts
+            ):
                 assert transfer_metadata.recv_count > 0
             stream.synchronize()
             move_from_buffer(
