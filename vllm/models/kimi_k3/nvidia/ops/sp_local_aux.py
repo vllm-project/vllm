@@ -10,7 +10,8 @@ projects all rows on every rank. When the speculator opts in
 sm107_specialized prefill is selected, a large eager step instead gathers only the
 final hidden states and hands the drafter the local aux shards as a
 `SequenceShardedAux`: each rank projects its own shard's rows and all-gathers the
-projected rows. CUDA-graph captures and small steps keep the packed gather.
+projected rows. Small steps and every step that runs, warms up or captures a CUDA
+graph (forward context cudagraph_runtime_mode != NONE) keep the packed gather.
 """
 
 import torch
@@ -24,4 +25,16 @@ __all__ = ["MIN_TOKENS", "SequenceShardedAux", "use_local_aux"]
 
 
 def use_local_aux(num_rows: int) -> bool:
-    return num_rows >= MIN_TOKENS and not torch.cuda.is_current_stream_capturing()
+    """Local aux shards only for eager steps of >= MIN_TOKENS rows. A step that
+    runs (or warms up / captures) a CUDA graph keeps the packed gather, so the
+    graph's persistent aux outputs hold every row (store_capture_output) and
+    piecewise capture sizes may exceed MIN_TOKENS."""
+    if num_rows < MIN_TOKENS or torch.cuda.is_current_stream_capturing():
+        return False
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    return not (
+        is_forward_context_available()
+        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+    )
