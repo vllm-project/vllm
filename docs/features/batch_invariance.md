@@ -157,9 +157,15 @@ When batch invariance is enabled, vLLM:
 4. Under tensor parallelism, keeps custom all-reduce on with a fixed reduction order (both custom kernels sum the ranks in the same order, and large inputs are reduced in fixed-size chunks), and disables FlashInfer, AITER and QuickReduce all-reduce
 5. On CUDA devices with tuned matmul table entries for the model's bf16 unquantized forward linear layers (Ada, Hopper, Blackwell),
    runs without `torch.compile` using breakable CUDA graphs so tile configs follow the runtime batch size; set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to opt out.
+   This does not apply when FlashInfer's GEMM serves those layers (item 9).
 6. Splits the LoRA shrink reduction into 8 fixed K chunks that are summed in a fixed order instead of with atomics
 7. Uses separate shrink and expand kernels for MoE LoRA, keeping the reduction and output-rounding path independent of batch size.
 8. On CUDA, prefers a batch-invariant mixed-precision linear kernel (Humming) for weight-only quantized layers; when none is available, compressed-tensors WNA16 layers unpack the weight and use the batch-invariant matmul
+9. On SM100, SM103 and SM107, runs the bf16 unquantized linear layers and the bf16 LM head on FlashInfer's
+   batch-invariant GEMM (`mm_bf16(..., batch_invariant=True)`) instead of the Triton persistent matmul. It computes the
+   same bits as the Triton kernel; the FlashInfer autotune pass at startup compiles its kernels before CUDA graph capture.
+10. On SM10x, runs NVFP4 (W4A4) and MXFP8 linear layers on FlashInfer's batch-invariant classes (`mm_fp4` / `mm_mxfp8`
+    with `batch_invariant=True`), ahead of CUTLASS NVFP4 and MXFP8 emulation.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

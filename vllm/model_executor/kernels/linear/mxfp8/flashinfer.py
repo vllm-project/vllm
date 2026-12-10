@@ -3,6 +3,7 @@
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -20,7 +21,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.utils import flashinfer as vllm_flashinfer
-from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_cutedsl
+from vllm.utils.flashinfer import (
+    has_flashinfer,
+    has_flashinfer_batch_invariant_gemm,
+    has_flashinfer_cutedsl,
+)
 from vllm.utils.math_utils import round_up
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
@@ -187,6 +192,7 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
     # The CuTe-DSL MXFP8 GEMM stores its bf16/fp16 output with TMA, which needs
     # 16-byte aligned rows, so N must be a multiple of 8.
     _N_ALIGNMENT = 8
+    _MM_KWARGS: dict = {"backend": "cute-dsl"}
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data  # [N, K]
@@ -233,7 +239,7 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
             input_scale,
             weight_scale,
             out_dtype=out_dtype,
-            backend="cute-dsl",
+            **self._MM_KWARGS,
         )
         if padded_n != N:
             output = output[:, :N].contiguous()
@@ -243,6 +249,34 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
 
         output_shape = (*input_shape[:-1], N)
         return output.view(output_shape)
+
+
+class FlashInferBatchInvariantMxfp8LinearKernel(FlashInferCutedslMxfp8LinearKernel):
+    """FlashInfer's batch-invariant MXFP8 GEMM, `mm_mxfp8(..., batch_invariant=True)`,
+    under VLLM_BATCH_INVARIANT on SM10x. Every configuration of the class computes
+    the same bits, and none depends on the row count. It keeps the CuTe-DSL
+    kernel's layout: a K-major weight with N padded to 8, 128x4 swizzled scales."""
+
+    _MM_KWARGS: dict = {"backend": "auto", "batch_invariant": True}
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not (envs.VLLM_BATCH_INVARIANT and has_flashinfer_batch_invariant_gemm()):
+            return False, "requires VLLM_BATCH_INVARIANT=1, SM10x and FlashInfer"
+        return True, None
+
+    @classmethod
+    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        K = c.weight_shape[1]
+        if K % MXFP8_BLOCK_SIZE != 0:
+            return False, f"requires K divisible by {MXFP8_BLOCK_SIZE}, got K={K}"
+        return True, None
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
 
 class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):

@@ -172,6 +172,13 @@ def has_flashinfer_bf16_gemm() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_gemm() -> bool:
+    """Return whether FlashInfer's batch-invariant BF16 GEMM
+    (`mm_bf16(..., batch_invariant=True)`) can run on this device: SM10x."""
+    return has_flashinfer() and current_platform.is_device_capability_family(100)
+
+
+@functools.cache
 def has_flashinfer_concat_mla_kv_quant_fp8() -> bool:
     """Return whether FlashInfer exposes the MLA K/V pack + fp8 cast API."""
     if not has_flashinfer():
@@ -1080,6 +1087,7 @@ if has_flashinfer():
         backend: str,
         block_size: int = 16,
         use_nvfp4: bool = True,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
 
@@ -1094,6 +1102,7 @@ if has_flashinfer():
             use_8x4_sf_layout=use_8x4_sf_layout,
             use_nvfp4=use_nvfp4,
             backend=backend,
+            batch_invariant=batch_invariant,
         )
 
     def flashinfer_mm_fp4_fake(
@@ -1107,6 +1116,7 @@ if has_flashinfer():
         backend: str,
         block_size: int = 16,
         use_nvfp4: bool = True,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         return torch.empty(A.shape[0], B.shape[1], dtype=dtype, device=A.device)
 
@@ -1286,6 +1296,7 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
@@ -1298,6 +1309,7 @@ if has_flashinfer():
             out_dtype=out_dtype,
             backend=backend,
             use_8x4_sf_layout=use_8x4_sf_layout,
+            batch_invariant=batch_invariant,
         )
 
     def mm_mxfp8_fake(
@@ -1308,6 +1320,7 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         # A is [m, k], B is [k, n] -> output [m, n]
         return torch.empty(A.shape[0], B.shape[1], dtype=out_dtype, device=A.device)
@@ -1320,6 +1333,35 @@ if has_flashinfer():
 
     mm_mxfp8 = eager_bypass_custom_op("mm_mxfp8", _mm_mxfp8)
 
+    def _flashinfer_mm_bf16_batch_invariant(
+        x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
+        from flashinfer import mm_bf16
+
+        # The flag replaces the backends with one specified kernel class, which
+        # accepts only backend="auto" (mm_bf16 defaults to "cudnn").
+        return mm_bf16(
+            x,
+            weight.t(),
+            bias=bias,
+            out_dtype=torch.bfloat16,
+            backend="auto",
+            batch_invariant=True,
+        )
+
+    def _flashinfer_mm_bf16_batch_invariant_fake(
+        x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
+        return x.new_empty((x.shape[0], weight.shape[0]))
+
+    # Opaque to Dynamo: the class picks its configuration from the batch at run
+    # time, inside the op, so a compiled forward does not freeze that choice.
+    direct_register_custom_op(
+        op_name="flashinfer_mm_bf16_batch_invariant",
+        op_func=_flashinfer_mm_bf16_batch_invariant,
+        fake_impl=_flashinfer_mm_bf16_batch_invariant_fake,
+    )
+
 
 def flashinfer_scaled_fp4_mm(
     a: torch.Tensor,
@@ -1331,6 +1373,7 @@ def flashinfer_scaled_fp4_mm(
     backend: str,
     block_size: int = 16,
     use_nvfp4: bool = True,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     assert a.ndim == 2 and b.ndim == 2
     assert block_scale_a.ndim == 2 and block_scale_b.ndim == 2
@@ -1357,6 +1400,7 @@ def flashinfer_scaled_fp4_mm(
         backend=backend,
         block_size=block_size,
         use_nvfp4=use_nvfp4,
+        batch_invariant=batch_invariant,
     )
 
 
