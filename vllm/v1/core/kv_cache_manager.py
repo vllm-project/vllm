@@ -310,6 +310,7 @@ class KVCacheManager:
             num_tokens=request.num_tokens,
             num_hits=num_hits,
             preempted=request.num_preemptions > 0,
+            shared_prefix_misses=request.shared_prefix_misses,
         )
 
     def get_computed_blocks(
@@ -354,6 +355,7 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length, request.num_tokens
             )
         )
+        request.shared_prefix_misses = num_uncached
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
@@ -398,6 +400,7 @@ class KVCacheManager:
             tokens, shared-prefix boundary) plus `hit_diverged`.
 
         """
+        request.shared_prefix_misses = 0
         coordinator = self.coordinator
         if not (
             self.kv_cache_config.has_mamba_layers

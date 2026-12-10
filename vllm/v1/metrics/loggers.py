@@ -692,6 +692,20 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_prefix_cache_hits, per_engine_labelvalues
         )
 
+        counter_prefix_cache_shared_prefix_misses = self._counter_cls(
+            name="vllm:prefix_cache_shared_prefix_misses",
+            documentation=(
+                "Shared-prefix tokens the local hybrid lookup matched and then "
+                "left out of the hit because another KV cache group (e.g. Mamba "
+                "or sliding window) had no reusable state there. New requests "
+                "only."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_prefix_cache_shared_prefix_misses = create_metric_per_engine(
+            counter_prefix_cache_shared_prefix_misses, per_engine_labelvalues
+        )
+
         #
         # External - KV connector prefix cache
         #
@@ -1186,6 +1200,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             )
             self.counter_prefix_cache_hits[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.hits
+            )
+            self.counter_prefix_cache_shared_prefix_misses[engine_idx].inc(
+                scheduler_stats.prefix_cache_stats.shared_prefix_misses
             )
 
             labelvalues = self.per_engine_labelvalues[engine_idx]

@@ -7192,6 +7192,76 @@ def test_swa_reachable_block_mask_final_partial_segment():
     assert reachable_blocks(250) == {246, 247, 248, 249}
 
 
+def _lookup_and_record(manager, request, num_preemptions=0):
+    """Look up `request` and record its prefix-cache stats as admission does."""
+    request.num_preemptions = num_preemptions
+    _, num_hits, _ = manager.get_computed_blocks(request)
+    manager.record_prefix_cache_stats(request, num_hits)
+    assert manager.prefix_cache_stats is not None
+    return num_hits, manager.prefix_cache_stats
+
+
+@pytest.mark.parametrize("retention_interval", [0, None])
+@pytest.mark.parametrize("num_preemptions", [0, 1])
+def test_shared_prefix_misses_report_unreused_attention_match(
+    retention_interval, num_preemptions
+):
+    """Attention matches a shared prefix but Mamba has no state inside it, so
+    the reconciled hit is empty. Report the matched tokens, or the loss looks
+    like "no shared prefix". Dense retention does not help: no state was saved
+    mid-chunk. Preempted re-admissions stay out, as they do for `hits`."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"]),
+        max_model_len=8192,
+        hash_block_size=block_size,
+        retention_interval=retention_interval,
+        collect_stats=True,
+    )
+    shared = [7] * (2 * block_size)
+    seed = make_request("seed", shared + [50] * (2 * block_size), block_size, sha256)
+    assert manager.allocate_slots(seed, seed.num_tokens) is not None
+
+    request = make_request("req", shared + [60] * (2 * block_size), block_size, sha256)
+    num_hits, stats = _lookup_and_record(manager, request, num_preemptions)
+    assert num_hits == 0
+    assert stats.shared_prefix_misses == (0 if num_preemptions else 2 * block_size)
+
+
+@pytest.mark.parametrize(
+    "retention_interval,expected_hits,expected_misses", [(None, 64, 16), (0, 0, 80)]
+)
+def test_shared_prefix_misses_complement_the_reconciled_hit(
+    retention_interval, expected_hits, expected_misses
+):
+    """Attention matches 80 shared tokens and Mamba state can exist only at its
+    64-token block boundary. The counter is what attention matched beyond the
+    reconciled hit, including the remainder no Mamba boundary covers."""
+    hash_block_size, mamba_block_size = 16, 64
+    config = _make_hybrid_kv_cache_config(hash_block_size, 200, ["full", "mamba"])
+    _replace_group(config, 1, block_size=mamba_block_size)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=8192,
+        hash_block_size=hash_block_size,
+        retention_interval=retention_interval,
+        collect_stats=True,
+    )
+    shared = [7] * 80
+    seed = make_request("seed", shared + [50] * 120, hash_block_size, sha256)
+    for chunk_end in (mamba_block_size, seed.num_tokens):
+        new_tokens = chunk_end - seed.num_computed_tokens
+        assert manager.allocate_slots(seed, new_tokens) is not None
+        seed.num_computed_tokens = chunk_end
+        manager.new_step_starts()
+    manager.free(seed)
+
+    request = make_request("req", shared + [60] * 120, hash_block_size, sha256)
+    num_hits, stats = _lookup_and_record(manager, request)
+    assert num_hits == expected_hits
+    assert stats.shared_prefix_misses == expected_misses
+
+
 def test_swa_reachable_block_mask_pins_shared_prefix():
     """SWA analog of the Mamba pin: the shared-prefix junction must keep the
     `need`-block sliding-window tail ending on that boundary (not a single
