@@ -53,7 +53,6 @@ SM103_SKINNY_FP8_BLOCK_GEMM_PLANS: dict[tuple[int, int], SkinnyFp8BlockGemmPlan]
     (512, 2048): {
         2: C(2, 128, 1, 2048),
         4: C(4, 128, 1, 2048),
-        16: C(16, 128, 2, 2048),
     },
 }
 
