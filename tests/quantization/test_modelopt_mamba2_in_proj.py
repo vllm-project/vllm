@@ -252,10 +252,10 @@ def _three_format_checkpoints(src: Path, split: Path, fused: Path) -> None:
         z = split_tensors.pop(key).split(E2E_SIZES)[0]
         hidden = z.shape[1]
         split_tensors[f"{mixer}.z_proj.weight"] = z
-        fused = [z.float()]
+        dequantized = [z.float()]
         for name, rows in zip(FP8_SCALES, E2E_SIZES[1:3]):
             q = torch.randint(-4, 5, (rows, hidden), generator=generator).float()
-            fused.append(q * FP8_SCALES[name])
+            dequantized.append(q * FP8_SCALES[name])
             split_tensors[f"{mixer}.{name}_proj.weight"] = q.to(torch.float8_e4m3fn)
             split_tensors[f"{mixer}.{name}_proj.weight_scale"] = torch.tensor(
                 FP8_SCALES[name]
@@ -269,8 +269,8 @@ def _three_format_checkpoints(src: Path, split: Path, fused: Path) -> None:
             dtype=torch.uint8,
             generator=generator,
         )
-        fused.append(break_fp4_bytes(codes, torch.float32) * NVFP4_SCALE)
-        fused_tensors[key] = torch.cat(fused).bfloat16()
+        dequantized.append(break_fp4_bytes(codes, torch.float32) * NVFP4_SCALE)
+        fused_tensors[key] = torch.cat(dequantized).bfloat16()
         for name, part in zip(("C", "dt"), codes.split(E2E_SIZES[3:])):
             split_tensors[f"{mixer}.{name}_proj.weight"] = part
             split_tensors[f"{mixer}.{name}_proj.weight_scale"] = torch.ones(
