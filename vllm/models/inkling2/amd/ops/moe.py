@@ -448,6 +448,11 @@ def _fused_route_kernel(
             0,
             pid // N_TILES,
         )
+        if pid == 0:
+            # The masks start empty: other routing paths leave `Masks`
+            # (their counts) as they are.
+            experts = tl.arange(0, LOCAL_POW2)
+            tl.store(Masks + experts, 0, experts < NUM_LOCAL)
         tl.debug_barrier()
         tl.atomic_add(Counters + _ROUTERS_DONE, 1, sem="release")
     else:
@@ -562,6 +567,137 @@ def _route_tokens_kernel(
             Counts, Starts, Tiles, NUM_LOCAL, LOCAL_POW2, TILE, max_ctas, CTAS_POW2
         )
         tl.store(Counters + _TOKENS_DONE, 0)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _route_blocks_kernel(
+    Partials,
+    Bias,
+    ExpertBounds,
+    Padding,
+    Counts,
+    Ids,
+    Ranks,
+    Weights,
+    T,
+    route_scale,
+    E: tl.constexpr,
+    E_POW2: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_LOCAL: tl.constexpr,
+    LOCAL_POW2: tl.constexpr,
+    BT: tl.constexpr,
+    SORT: tl.constexpr,
+):
+    # Selects the experts of `BT` tokens (stores their local index, -1: not
+    # local or padding) and ranks their local rows within their experts:
+    # the block's rows are counted per local expert, each expert's range is
+    # reserved with one atomic on `Counts` (zeroed beforehand), and the rows
+    # take consecutive ranks in it in (token, slot) order. `_place_kernel`
+    # lays the rows out once every block has counted.
+    bias = _load_bias(Bias, E, E_POW2)
+    lo = tl.load(ExpertBounds)
+    hi = tl.load(ExpertBounds + 1)
+    tokens = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
+    valid = tokens < T
+    tokens = tl.minimum(tokens, T - 1)
+    padding = ~valid
+    if Padding is not None:
+        padding = padding | tl.load(Padding + tokens)
+    ids, weights = _select_experts(
+        Partials, bias, tokens, T, route_scale, E, E_POW2, GROUPS, TOPK, SORT
+    )
+    local = tl.reshape(_local_experts(ids, lo, hi, padding), (BT * TOPK,))
+    experts = tl.arange(0, LOCAL_POW2)
+    hits = (local[:, None] == experts[None, :]).to(tl.int32)
+    counts = tl.sum(hits, 0)
+    base = tl.atomic_add(
+        Counts + experts,
+        counts,
+        mask=(counts > 0) & (experts < NUM_LOCAL),
+        sem="relaxed",
+    )
+    base = tl.where(counts > 0, base, 0)
+    rank = tl.sum(hits * (tl.cumsum(hits, 0) - hits + base[None, :]), 1)
+    slots = tokens[:, None] * TOPK + tl.arange(0, TOPK)[None, :]
+    store = valid[:, None] & (slots >= 0)
+    tl.store(Ranks + slots, tl.reshape(rank, (BT, TOPK)), store)
+    tl.store(Ids + slots, tl.reshape(local, (BT, TOPK)), store)
+    tl.store(Weights + slots, weights, store)
+
+
+@triton.jit(do_not_specialize=["max_ctas"])
+def _place_kernel(
+    X,
+    Counts,
+    Ids,
+    Ranks,
+    Weights,
+    Src2Dst,
+    Gammas,
+    Rows,
+    Tiles,
+    QValues,
+    QScales,
+    max_ctas,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_LOCAL: tl.constexpr,
+    LOCAL_POW2: tl.constexpr,
+    TILE: tl.constexpr,
+    TILES_PER_PROGRAM: tl.constexpr,
+    HEAD: tl.constexpr,
+    TAIL: tl.constexpr,
+    BROADCAST: tl.constexpr,
+):
+    # `_place_experts` and `_scatter_kernel` in one pass, from the final
+    # `Counts` of `_route_blocks_kernel`: every program lays out the
+    # experts' rows itself (`TILE`-row tiles in expert order), places token
+    # `pid`'s rows and stores `TILES_PER_PROGRAM` tiles of the `Tiles`
+    # metadata.
+    pid = tl.program_id(0)
+    token = pid.to(tl.int64)
+    experts = tl.arange(0, LOCAL_POW2)
+    counts = tl.load(Counts + experts, experts < NUM_LOCAL, other=0)
+    tiles = tl.cdiv(counts, TILE)
+    tile_ends = tl.cumsum(tiles, 0)
+    starts = (tile_ends - tiles) * TILE
+    row_starts = tl.cumsum(counts, 0) - counts
+    slots = token * TOPK + tl.arange(0, TOPK)
+    local = tl.load(Ids + slots)
+    rank = tl.load(Ranks + slots)
+    routed = local >= 0
+    mine = experts[None, :] == local[:, None]
+    dst = tl.where(routed, tl.sum(tl.where(mine, starts[None, :], 0), 1) + rank, -1)
+    tl.store(Src2Dst + slots, dst)
+    tl.store(Gammas + dst, tl.load(Weights + slots), routed)
+    row = tl.sum(tl.where(mine, row_starts[None, :], 0), 1) + rank
+    tl.store(Rows + row, dst, routed)
+    # The expert of tile c is the number of experts whose tiles end at or
+    # before it. Tiles past the last are left as they are.
+    num_tiles = tl.sum(tiles, 0)
+    ctas = pid * TILES_PER_PROGRAM + tl.arange(0, TILES_PER_PROGRAM)
+    expert = tl.sum((tile_ends[None, :] <= ctas[:, None]).to(tl.int32), 1)
+    ends = starts + counts
+    end = tl.sum(tl.where(experts[None, :] == expert[:, None], ends[None, :], 0), 1)
+    tl.store(Tiles + ctas, expert, ctas < num_tiles)
+    tl.store(
+        Tiles + max_ctas + ctas, tl.minimum((ctas + 1) * TILE, end), ctas < num_tiles
+    )
+    if pid == 0:
+        tl.store(Tiles + 2 * max_ctas, num_tiles)
+        tl.store(Tiles + 2 * max_ctas + 1, num_tiles * TILE)
+        tl.store(Tiles + 2 * max_ctas + 2, tl.sum(counts, 0))
+    quantized = _quantize_x(X, token, H, HEAD, TAIL)
+    _store_x(QValues, QScales, quantized, dst, H, HEAD, TAIL, TILE, BROADCAST)
+
+
+# Batches of at least this many tokens route `ROUTE_BLOCK` tokens per
+# program (`_route_blocks_kernel`, `_place_kernel`).
+ROUTE_BLOCKS_MIN_TOKENS = 129
+ROUTE_BLOCK = 4
+ROUTE_SMALL_BLOCK_MAX_TOKENS = 1024
 
 
 @triton.jit
@@ -687,8 +823,67 @@ def route(
         )
         return outputs, quantized
 
-    partials = k_group_partials(x, gate_weight)
     local_pow2 = triton.next_power_of_2(num_local)
+    scatter_meta = dict(
+        H=hidden,
+        TOPK=topk,
+        TILE=plan.tile,
+        HEAD=head,
+        TAIL=tail,
+        BROADCAST=tokens < 512,
+        num_warps=2,
+        enable_fp_fusion=False,
+    )
+    if tokens >= ROUTE_BLOCKS_MIN_TOKENS:
+        # The logits' K-group partials stay split at every size (the same
+        # sums, in the same order, as one GEMM over all groups), and the
+        # GEMM zeroes `counts` for the blocks' atomics.
+        partials = k_group_partials(
+            x, gate_weight, split=True, zero=counts, **_router_tiles(tokens)
+        )
+        block = ROUTE_BLOCK if tokens <= ROUTE_SMALL_BLOCK_MAX_TOKENS else 8
+        _route_blocks_kernel[(triton.cdiv(tokens, block),)](
+            partials,
+            bias,
+            expert_bounds,
+            is_padding,
+            counts,
+            ids,
+            ranks,
+            weights,
+            tokens,
+            route_scale,
+            E=experts,
+            E_POW2=triton.next_power_of_2(experts),
+            GROUPS=partials.shape[0],
+            TOPK=topk,
+            NUM_LOCAL=num_local,
+            LOCAL_POW2=local_pow2,
+            BT=block,
+            SORT=False,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        # Every program stores two tiles of the metadata: at least 128 tokens
+        # have at most 2 * tokens tiles.
+        assert plan.max_ctas <= 2 * tokens
+        _place_kernel[(tokens,)](
+            x,
+            counts,
+            ids,
+            ranks,
+            weights,
+            *outputs,
+            *quantized,
+            plan.max_ctas,
+            NUM_LOCAL=num_local,
+            LOCAL_POW2=local_pow2,
+            TILES_PER_PROGRAM=2,
+            **scatter_meta,
+        )
+        return outputs, quantized
+
+    partials = k_group_partials(x, gate_weight, zero=counts)
     starts = torch.empty(3 * local_pow2, dtype=torch.int32, device=device)
     _route_tokens_kernel[(tokens,)](
         partials,
@@ -738,6 +933,18 @@ def route(
         enable_fp_fusion=False,
     )
     return outputs, quantized
+
+
+def _router_tiles(tokens: int) -> dict:
+    """Router GEMM tiles of `k_group_partials` for the blocks path: small
+    tiles fill the GPU at decode sizes. The partials do not depend on the
+    tiles."""
+    if tokens <= ROUTER_SMALL_TILES_MAX_TOKENS:
+        return dict(block_m=16, block_n=64, num_warps=4)
+    return dict(block_m=64, block_n=128, num_warps=8)
+
+
+ROUTER_SMALL_TILES_MAX_TOKENS = 1024
 
 
 @triton.jit

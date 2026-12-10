@@ -66,7 +66,16 @@ def _k_group_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     SPLIT: tl.constexpr,
+    Zero,
+    ZERO_N: tl.constexpr,
+    ZERO_POW2: tl.constexpr,
 ):
+    # With `Zero`, the first program also zeroes `Zero[:ZERO_N]` (int32).
+    if Zero is not None:
+        first = (tl.program_id(0) == 0) & (tl.program_id(1) == 0)
+        if first & (tl.program_id(2) == 0):
+            offs = tl.arange(0, ZERO_POW2)
+            tl.store(Zero + offs, 0, offs < ZERO_N)
     _k_group_tile(
         X,
         W,
@@ -94,18 +103,34 @@ def _k_group_sum_kernel(Partials, Y, MN, GROUPS: tl.constexpr, BLOCK: tl.constex
 
 
 def k_group_partials(
-    x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.float32
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+    split: bool | None = None,
+    zero: torch.Tensor | None = None,
+    block_m: int | None = None,
+    block_n: int | None = None,
+    num_warps: int | None = None,
 ) -> torch.Tensor:
     """fp32 partials [G, T, N] of `x @ weight.T` whose in-order sum over G is
     the reference `linear`. G is 1 (already summed, in `out_dtype`) when
-    there are enough rows to fill the GPU without splitting K."""
+    there are enough rows to fill the GPU without splitting K, unless
+    `split` says otherwise. The GEMM also zeroes the int32 `zero`. The
+    tiles (`block_m`, `block_n`, `num_warps`) do not change the result."""
     assert x.is_contiguous() and weight.is_contiguous()
+    assert zero is None or (zero.dtype == torch.int32 and zero.is_contiguous())
     tokens, hidden = x.shape
     n = weight.shape[0]
-    block_m = 16 if tokens <= 128 else 64
-    block_n = 32 if tokens <= 16 else 64 if tokens <= 256 else 128
+    if block_m is None:
+        block_m = 16 if tokens <= 128 else 64
+    if block_n is None:
+        block_n = 32 if tokens <= 16 else 64 if tokens <= 256 else 128
+    if num_warps is None:
+        num_warps = 4 if block_n <= 64 else 8
     groups = triton.cdiv(hidden, 1024)
-    split = groups > 1 and tokens < 4096
+    if split is None:
+        split = tokens < 4096
+    split = split and groups > 1
     out = torch.empty(
         (groups if split else 1, tokens, n),
         dtype=torch.float32 if split else out_dtype,
@@ -126,7 +151,10 @@ def k_group_partials(
         block_m,
         block_n,
         split,
-        num_warps=4 if block_n <= 64 else 8,
+        zero,
+        0 if zero is None else zero.numel(),
+        1 if zero is None else triton.next_power_of_2(zero.numel()),
+        num_warps=num_warps,
         # Two stages of the largest tiles fit in the LDS of gfx942 (64 KB) and
         # gfx950 (160 KB).
         num_stages=2,
