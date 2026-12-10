@@ -235,7 +235,7 @@ def _write_kv(kv, bt, kv_seq):
     kv[bt[0, pos // page].long(), 0, pos % page] = kv_seq
 
 
-def _run_global(q, kv, bt, kv_seq, seq_len, num_clusters=15, v_scale=0.25):
+def _run_global(q, kv, bt, kv_seq, seq_len, num_ctas=None, v_scale=0.25):
     """Launch the kernel twice; check against FP32 and that the rerun (after
     the workspace counters reset themselves) is bitwise equal. Returns the FP32
     reference."""
@@ -245,9 +245,7 @@ def _run_global(q, kv, bt, kv_seq, seq_len, num_clusters=15, v_scale=0.25):
     seq_lens = torch.tensor([seq_len], dtype=torch.int32, device=q.device)
     outs = [torch.full_like(q, float("nan")) for _ in range(2)]
     for out in outs:
-        ga.ergo_global_attn(
-            q, kv, bt, seq_lens, out, scale, k_scale, v_scale, num_clusters
-        )
+        ga.ergo_global_attn(q, kv, bt, seq_lens, out, scale, k_scale, v_scale, num_ctas)
     ref = _global_ref(q, kv_seq, seq_len, scale, k_scale, v_scale)
     _check_global(outs[0], ref, seq_len)
     assert torch.equal(outs[0], outs[1])
@@ -271,8 +269,8 @@ def _check_global(out, ref, seq_len):
 # 1, 2 and 3 softmax warps (10 = MAX_QT).
 @pytest.mark.parametrize("m", [1, 5, 10])
 def test_global_attention(m):
-    """Global kernel vs FP32 at seq_len below M, one partial cluster, and all
-    clusters with leftover tiles. Only the first seq_len rows are written each
+    """Global kernel vs FP32 at seq_len below M, two tiles (two CTAs), and
+    every CTA with leftover tiles. Only the first seq_len rows are written each
     time, so the FP8 NaN past them must not reach the output."""
     q, kv, bt, kv_seq = _global_case(m, 32768, m)
     for seq_len in (1, 129, 32768):
@@ -283,25 +281,26 @@ def test_global_attention(m):
 def test_global_attention_edge_cases():
     from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
-    # Online-softmax rescale after O has accumulated a tile: 16 tiles on one
-    # cluster (2 per CTA) and a dominant key 200 in CTA 0's second tile. Its
+    # Online-softmax rescale after O has accumulated a tile: 16 tiles on 8
+    # CTAs (2 per CTA) and a dominant key 200 in CTA 0's second tile. Its
     # score ~ 0.5 * 4 * sum|q| / sqrt(128) ~ 18, others ~ N(0, 0.7).
     q, kv, bt, kv_seq = _global_case(10, 2048, 1)
     kv_seq[200, :128] = 4.0
     _write_kv(kv, bt, kv_seq)
-    _run_global(q.abs(), kv, bt, kv_seq, 2048, num_clusters=1)
+    _run_global(q.abs(), kv, bt, kv_seq, 2048, num_ctas=8)
 
-    # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16.
+    # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16. The FP16
+    # partials hold values before v_scale, which the combine applies.
     q, kv, bt, kv_seq = _global_case(10, 2048, 0)
     kv_seq[:, 128:] = (kv_seq[:, 128:].float().abs() + 2).to(kv_seq.dtype)
     _write_kv(kv, bt, kv_seq)
     ref = _run_global(q, kv, bt, kv_seq, 2048, v_scale=5e4)
     assert ref.abs().amin() > torch.finfo(torch.float16).max
 
-    # 129 tiles per CTA on one cluster: many wraps of the ring and its phases.
+    # 129 tiles per CTA on 8 CTAs: many wraps of the ring and its phases.
     q, kv, bt, kv_seq = _global_case(10, 131073, 0)
     _write_kv(kv, bt, kv_seq)
-    _run_global(q, kv, bt, kv_seq, 131073, num_clusters=1)
+    _run_global(q, kv, bt, kv_seq, 131073, num_ctas=8)
 
     backing = torch.empty(
         8, 1, 128, 256, dtype=torch.float8_e4m3fn, device=torch.device("cuda")

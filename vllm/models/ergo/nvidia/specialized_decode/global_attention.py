@@ -6,17 +6,19 @@ One request verifying q_tokens <= 10 tokens, 8 query heads sharing one KV head o
 paged FP8 E4M3 K|V. Query rows (token * 8 + head, <= 80) sit on MMA M / TMEM
 lanes, so each softmax thread owns one row: row max and sum stay thread-local.
 
-16 warps, setmaxnreg 208 / 120 / 120 / 64 in the main loop:
+16 warps, setmaxnreg 224 / 120 / 120 / 48 per warpgroup:
   - warps 0..3:   softmax. Q, S and P live in TMEM (P overwrites its S tile).
   - warps 4..7:   K dequant, FP8 SW128 ring -> BF16 SW128 K-major SMEM.
   - warps 8..11:  V dequant, FP8 SW128 ring -> BF16 SW128 MN-major SMEM.
   - warps 12..15: 13 TMA K, 14 TMA V, 15 MMA, 12 idle.
 SMEM: 2 x 32 KB FP8 ring + 2 x 32 KB BF16 K + 2 x 32 KB BF16 V (192 KB).
 
-15 clusters x 8 CTAs split the 128-key tiles (the first total_tiles % 120 CTAs take
-one more). Within a cluster each CTA merges one head over DSMEM; across
-clusters the last to arrive merges FP32 partials from the workspace. K/V slots
->= seq_len are zeroed before dequant, so FP8 NaN never reaches 0 * NaN.
+One CTA per SM splits the 128-key tiles (the first total_tiles % CTAs take one
+more). Each CTA stages its rows' normalized partials (FP16) and LSEs (FP32) in
+SMEM and writes them to the workspace with all threads; a PDL-chained combine
+kernel, one CTA per (token, head) row, merges every CTA's partial of its row.
+K/V slots >= seq_len are zeroed before dequant, so FP8 NaN never reaches
+0 * NaN.
 """
 
 from functools import cache
@@ -29,6 +31,7 @@ from cutlass import (
     BFloat16,
     Boolean,
     Float8E4M3FN,
+    Float16,
     Float32,
     Int32,
     Int64,
@@ -38,10 +41,9 @@ from cutlass import (
     const_expr,
 )
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm, nvvm
+from cutlass._mlir.dialects import nvvm
 from cutlass.cute.nvgpu import CacheEvictionPriority, CopyG2ROp, CopyUniversalOp
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
-from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental.cuda import (
     TensorMap,
     TensorMapFloatOOBFill,
@@ -58,33 +60,11 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
     tma_load_2d,
 )
 
-
-@dsl_user_op
-def bulk_copy_to_peer(dst, src, size: int, mbar, *, loc=None, ip=None) -> None:
-    """cp.async.bulk of `size` bytes from this CTA's SMEM `src` to a peer's
-    (`dst`, `mbar`: map_dsmem_ptr pointers), completing on the peer's mbarrier."""
-    llvm.inline_asm(
-        None,
-        [Int32(p.toint()).ir_value(loc=loc, ip=ip) for p in (dst, src, mbar)]
-        + [Int32(size).ir_value(loc=loc, ip=ip)],
-        "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes"
-        " [$0], [$1], $3, [$2];",
-        "r,r,r,r",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
 # --- Constants ----------------------------------------------------------------
 
 HEADS = 8
-CLUSTER_SIZE = HEADS  # one CTA per query head
 HEAD_DIM = 128
 MAX_QT = 10
-# The most 8-CTA clusters a 148-SM GPU runs in one wave (more spilled into a
-# second wave); the cross-cluster merge keeps every cluster's row in registers.
-MAX_CLUSTERS = 15
 TILE = 128
 FP8_STAGES = 2  # 32 KB each (K | V)
 K_STAGES = 2  # 32 KB BF16 each
@@ -100,23 +80,29 @@ MMA_WARP = 15
 WARPS = 16
 THREADS = 32 * WARPS
 # setmaxnreg registers per thread for each warpgroup (softmax, K dequant, V
-# dequant, TMA / MMA): 4 x 32 x (208 + 120 + 120 + 64) = 65,536. Every warp
-# switches to REG_MERGE for the merge tail.
-REG_SOFTMAX = 208
+# dequant, TMA / MMA): 4 x 32 x (224 + 120 + 120 + 48) = 65,536.
+REG_SOFTMAX = 224
 REG_DEQUANT = 120
-REG_TMA_MMA = 64
-REG_MERGE = 128
+REG_TMA_MMA = 48
 
 RESCALE = 16.0
 BAR_TMEM = 1
 NEG_BIG = -1e30
 NEG_INF = float("-inf")
 LOG2E = 1.4426950408889634
-COUNTER_BYTES = 64
 SW128_ROW = 128
 HALF_BYTES = TILE * SW128_ROW  # 64 BF16 dims of a tile
-# One partial row: HEAD_DIM FP32 dims, then its LSE (padded to 16 B).
-SLOT_BYTES = 4 * HEAD_DIM + 16
+# One partial row: HEAD_DIM FP16 dims, then the FP32 LSE (padded to 16 B).
+# FP16 halves the workspace traffic of FP32 partials, which measured ~2 us per
+# layer slower at 32K-100K. It is safe: partials are O / l before v_scale, a
+# convex combination of FP8 V, so |x| <= 448 (no overflow), the combine
+# accumulates in FP32, and the LSE that sets the weights stays FP32. Measured
+# error matches FP32 partials; BF16 partials (3 fewer mantissa bits) had ~20%
+# more.
+SLOT_BYTES = 2 * HEAD_DIM + 16
+SLOT_F = SLOT_BYTES // 4
+LSE_F = HEAD_DIM // 2  # LSE offset in FP32 words
+COMBINE_WARPS = 16
 # TMEM: Q as BF16 pairs [0, 64), S/P double buffer [64, 320), O [320, 448).
 TMEM_Q = 0
 TMEM_S = HEAD_DIM // 2
@@ -135,18 +121,13 @@ TMEM_O = TMEM_S + 2 * TILE
 
 
 class ErgoGlobalAttnKernel:
-    def __init__(self, num_clusters: int, q_tokens: int, ld_red: bool):
-        assert 1 <= num_clusters <= MAX_CLUSTERS and 1 <= q_tokens <= MAX_QT
-        self.num_clusters = num_clusters
+    def __init__(self, num_ctas: int, q_tokens: int, ld_red: bool):
+        assert num_ctas >= 1 and 1 <= q_tokens <= MAX_QT
+        self.num_ctas = num_ctas
         self.q_tokens = q_tokens
         self.ld_red = ld_red
         self.q_rows = q_tokens * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
-        # slot and recv (HEADS x peer_bytes each) reuse the FP8 ring and BF16 K
-        # after the main loop.
-        self.peer_bytes = q_tokens * SLOT_BYTES
-        assert HEADS * self.peer_bytes <= FP8_STAGES * 2 * TILE * HEAD_DIM  # FP8 K|V
-        assert HEADS * self.peer_bytes <= K_STAGES * TILE * HEAD_DIM * 2  # BF16 K
 
     @cute.jit
     def __call__(
@@ -172,15 +153,18 @@ class ErgoGlobalAttnKernel:
             swizzle=TensorMapSwizzle.s128b,
             oob_fill=TensorMapFloatOOBFill.none,
         )
-        self.kernel(
-            kv_tmap, q, block_table, seq_lens, out, workspace, scale_log2, v_scale
-        ).launch(
-            grid=(CLUSTER_SIZE * self.num_clusters, 1, 1),
+        self.kernel(kv_tmap, q, block_table, seq_lens, workspace, scale_log2).launch(
+            grid=(self.num_ctas, 1, 1),
             block=(THREADS, 1, 1),
-            cluster=(CLUSTER_SIZE, 1, 1),
             stream=stream,
             use_pdl=True,
             min_blocks_per_mp=1,
+        )
+        self.combine(seq_lens, out, workspace, v_scale).launch(
+            grid=(self.q_rows, 1, 1),
+            block=(32 * COMBINE_WARPS, 1, 1),
+            stream=stream,
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -190,10 +174,8 @@ class ErgoGlobalAttnKernel:
         q: cute.Tensor,
         block_table: cute.Tensor,
         seq_lens: cute.Tensor,
-        out: cute.Tensor,
         workspace: cute.Tensor,
         scale_log2: Float32,
-        v_scale: Float32,
     ) -> None:
         thread_idx, _, _ = cute.arch.thread_idx()
         cta_idx, _, _ = cute.arch.block_idx()
@@ -201,17 +183,12 @@ class ErgoGlobalAttnKernel:
         # branches); warp_idx() with make_warp_uniform measured 0.1-0.2 us slower.
         warp = thread_idx >> 5
         lane = thread_idx & 31
-        cta_rank = cute.arch.block_idx_in_cluster()
-        cluster_idx = cta_idx // CLUSTER_SIZE
 
         seq_len = seq_lens[0]
         total_tiles = (seq_len + TILE - 1) // TILE
-        active_clusters = cutlass.min(
-            Int32(self.num_clusters),
-            cutlass.max(Int32(1), (total_tiles + CLUSTER_SIZE - 1) // CLUSTER_SIZE),
-        )
-        # Idle clusters just exit: an exiting CTA counts as a PDL trigger.
-        if cluster_idx >= active_clusters:
+        # Every active CTA has at least one tile; the rest exit (an exiting CTA
+        # counts as a PDL trigger).
+        if cta_idx >= total_tiles:
             nvvm.exit()
 
         alloc = cutlass.memory.SmemAllocator()
@@ -228,25 +205,8 @@ class ErgoGlobalAttnKernel:
         v_smem = alloc.allocate_tensor(
             BFloat16, cute.make_layout((tile_elems, V_STAGES)), byte_alignment=1024
         )
-        # After the main loop, this CTA's partials by owner head reuse the ring
-        # and peers' partials land in BF16 K: [dim | lse, token, head or rank].
-        slot_f = SLOT_BYTES // 4
-        slot = cute.make_tensor(
-            cute.recast_ptr(ring.iterator, dtype=Float32),
-            cute.make_layout((slot_f, self.q_tokens, HEADS)),
-        )
-        recv = cute.make_tensor(
-            cute.recast_ptr(k_smem.iterator, dtype=Float32),
-            cute.make_layout((slot_f, self.q_tokens, CLUSTER_SIZE)),
-        )
         s_tmem_base = alloc.allocate_tensor(
             Int32, cute.make_layout(1), byte_alignment=8
-        )
-        s_is_last = alloc.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
-        # (active_clusters, cluster_idx) for the merge tail: re-read from
-        # SMEM rather than held in registers across the setmaxnreg changes.
-        s_merge_meta = alloc.allocate_tensor(
-            Int32, cute.make_layout(2), byte_alignment=4
         )
         fp8_k_full_mbar = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
         fp8_k_empty_mbar = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
@@ -261,15 +221,13 @@ class ErgoGlobalAttnKernel:
         p_hi_full_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
         o_done_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
         q_full_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
-        recv_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
 
         softmax_threads = self.softmax_warps * 32
-        total_ctas = self.num_clusters * CLUSTER_SIZE
-        # The first total_tiles % total_ctas CTAs take one extra tile, so the
+        # The first total_tiles % num_ctas CTAs take one extra tile, so the
         # PDL-gated last tile (on the last CTA) never waits behind an extra one.
         # With fewer tiles than CTAs, CTA i takes tile i.
-        base_t = total_tiles // Int32(total_ctas)
-        rem_t = total_tiles % Int32(total_ctas)
+        base_t = total_tiles // Int32(self.num_ctas)
+        rem_t = total_tiles % Int32(self.num_ctas)
         first_tile = Int32(0)
         num_tiles = Int32(0)
         if cta_idx < rem_t:
@@ -284,8 +242,6 @@ class ErgoGlobalAttnKernel:
                 nvvm.prefetch(kv_tmap.get_ptr().ir_value(), tensormap=True)
         if warp == Int32(TMA_V_WARP):
             with cute.arch.elect_one():
-                s_merge_meta[0] = active_clusters
-                s_merge_meta[1] = cluster_idx
                 for s in cutlass.range_constexpr(FP8_STAGES):
                     cute.arch.mbarrier_init(fp8_k_full_mbar + s, 1)
                     cute.arch.mbarrier_init(fp8_k_empty_mbar + s, DEQUANT_WARPS * 32)
@@ -303,20 +259,17 @@ class ErgoGlobalAttnKernel:
                     cute.arch.mbarrier_init(p_hi_full_mbar + b, softmax_threads)
                     cute.arch.mbarrier_init(o_done_mbar + b, 1)
                 cute.arch.mbarrier_init(q_full_mbar, softmax_threads)
-                cute.arch.mbarrier_init(recv_mbar, 1)
                 cute.arch.mbarrier_init_fence()
-                cute.arch.mbarrier_arrive_and_expect_tx(
-                    recv_mbar, (CLUSTER_SIZE - 1) * self.peer_bytes
-                )
         cute.arch.barrier()
 
         new_from = seq_len - self.q_tokens
         tmem_bar_threads = 32 * (self.softmax_warps + 1)
-
-        # Peers' bulk copies into recv start once every thread of the cluster
-        # has arrived. slot and recv reuse the FP8 ring and BF16 K: the TMA,
-        # dequant and MMA warps (their writers and readers) arrive only when
-        # done.
+        # Partials [dim | lse, row] staged in the FP8 ring: free once the last
+        # PV is done, which is after TMA and dequant are finished with it.
+        stage = cute.make_tensor(
+            cute.recast_ptr(ring.iterator, dtype=Float32),
+            cute.make_layout((SLOT_F, self.q_rows)),
+        )
         # K and V each: FP8 ring full / empty, then BF16 stage full / empty.
         k_mbars = (fp8_k_full_mbar, fp8_k_empty_mbar, k_full_mbar, k_empty_mbar)
         v_mbars = (fp8_v_full_mbar, fp8_v_empty_mbar, v_full_mbar, v_empty_mbar)
@@ -325,11 +278,9 @@ class ErgoGlobalAttnKernel:
         if warp == Int32(TMA_K_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
             self._tma_loop(*tma_args, k_mbars, 0)
-            cute.arch.cluster_arrive()
         elif warp == Int32(TMA_V_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
             self._tma_loop(*tma_args, v_mbars, 1)
-            cute.arch.cluster_arrive()
         elif warp == Int32(MMA_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
             cute.arch.griddepcontrol_wait()
@@ -340,51 +291,38 @@ class ErgoGlobalAttnKernel:
                 barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads
             )
             tbase = s_tmem_base[0]
-            if num_tiles > Int32(0):
-                cute.arch.mbarrier_wait(q_full_mbar, 0)
-                tcgen05.fence_after_thread_sync()
-                # S is double-buffered: QK of tile i + 1 runs ahead of PV of
-                # tile i.
-                qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
-                pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar)
-                pv_mbars += (o_done_mbar,)
-                self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
-                for i in range(num_tiles - 1):
-                    self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
-                    self._issue_pv(v_smem, tbase, i, *pv_mbars)
-                last = num_tiles - 1
-                self._issue_pv(v_smem, tbase, last, *pv_mbars)
-                # recv reuses BF16 K: the last MMA must be done.
-                cute.arch.mbarrier_wait(o_done_mbar + last % 2, (last // 2) & 1)
-            cute.arch.cluster_arrive()
+            cute.arch.mbarrier_wait(q_full_mbar, 0)
+            tcgen05.fence_after_thread_sync()
+            # S is double-buffered: QK of tile i + 1 runs ahead of PV of tile i.
+            qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
+            pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar)
+            pv_mbars += (o_done_mbar,)
+            self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
+            for i in range(num_tiles - 1):
+                self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
+                self._issue_pv(v_smem, tbase, i, *pv_mbars)
+            self._issue_pv(v_smem, tbase, num_tiles - 1, *pv_mbars)
         elif warp == Int32(IDLE_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            cute.arch.cluster_arrive_relaxed()
         elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             dw = warp - Int32(SOFTMAX_WARPS + DEQUANT_WARPS)
             self._dequant_loop(*dequant_args, v_smem, dw, v_mbars, 1)
-            cute.arch.fence_view_async_shared()
-            cute.arch.cluster_arrive()
         elif warp >= Int32(SOFTMAX_WARPS):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             dw = warp - Int32(SOFTMAX_WARPS)
             self._dequant_loop(*dequant_args, k_smem, dw, k_mbars, 0)
-            cute.arch.fence_view_async_shared()
-            cute.arch.cluster_arrive()
         elif warp >= Int32(self.softmax_warps):  # idle: q_rows fill fewer warps
             cute.arch.setmaxregister_increase(REG_SOFTMAX)
-            cute.arch.cluster_arrive_relaxed()
         else:
             cute.arch.setmaxregister_increase(REG_SOFTMAX)
-            cute.arch.cluster_arrive_relaxed()
             cute.arch.griddepcontrol_wait()
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
             tcgen05.fence_after_thread_sync()
             softmax_mbars = (q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar)
             softmax_mbars += (o_done_mbar,)
             self._softmax(
-                slot,
+                stage,
                 s_tmem_base[0],
                 q,
                 warp,
@@ -396,87 +334,136 @@ class ErgoGlobalAttnKernel:
                 softmax_mbars,
             )
 
+        # The combine waits for this grid to finish anyway; triggering before the
+        # main loop measured no faster.
         cute.arch.griddepcontrol_launch_dependents()
-        cute.arch.fence_view_async_shared()
         tcgen05.fence_before_thread_sync()
         cute.arch.barrier()
         if warp == Int32(MMA_WARP):
             tcgen05.fence_after_thread_sync()
             tcgen05.dealloc()
-
-        # One register size for every warp, so the merge tail compiles once
-        # at 128 registers without spills.
-        if warp < Int32(SOFTMAX_WARPS):
-            cute.arch.setmaxregister_decrease(REG_MERGE)
-        else:
-            cute.arch.setmaxregister_increase(REG_MERGE)
-        # Merge tail; re-read from SMEM (see s_merge_meta).
-        cluster_idx = s_merge_meta[1]
-        active_clusters = s_merge_meta[0]
-        cute.arch.cluster_wait()
-        if warp == Int32(0):
-            with cute.arch.elect_one():
-                # Staggered peer order so the 7 copies don't all target one CTA.
-                for d in cutlass.range_constexpr(1, CLUSTER_SIZE):
-                    peer = (cta_rank + Int32(d)) & Int32(CLUSTER_SIZE - 1)
-                    bulk_copy_to_peer(
-                        cute.arch.map_dsmem_ptr(
-                            recv[None, None, cta_rank].iterator, peer
-                        ),
-                        slot[None, None, peer].iterator,
-                        self.peer_bytes,
-                        cute.arch.map_dsmem_ptr(recv_mbar, peer),
-                    )
-        cute.arch.mbarrier_wait(recv_mbar, 0)
-        cute.arch.cluster_arrive_relaxed()
-
-        # Cross-cluster workspace: ticket counters, then FP32 partials
-        # [dim | lse, token, cluster, rank].
-        counters = cute.make_tensor(
-            cute.recast_ptr(workspace.iterator, dtype=Uint32),
-            cute.make_layout(COUNTER_BYTES // 4),
+        # The staged rows to this CTA's workspace block [dim | lse, row]: every
+        # thread stores consecutive 16 B chunks.
+        words = SLOT_F * self.q_rows
+        src = cute.make_tensor(
+            cute.recast_ptr(ring.iterator, dtype=Float32), cute.make_layout(words)
         )
+        dst = cute.make_tensor(
+            cute.recast_ptr(workspace.iterator, dtype=Float32)
+            + cute.assume(cta_idx * words, divby=4),
+            cute.make_layout(words),
+        )
+        copy = cute.make_copy_atom(CopyUniversalOp(), Float32, num_bits_per_copy=128)
+        for i in cutlass.range_constexpr((words // 4 + THREADS - 1) // THREADS):
+            idx = thread_idx + i * THREADS
+            if idx < words // 4:
+                tmp = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+                cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
+                cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
+
+    # --- Combine: one CTA per (token, head) row ---------------------------------
+
+    @cute.kernel
+    def combine(
+        self,
+        seq_lens: cute.Tensor,
+        out: cute.Tensor,
+        workspace: cute.Tensor,
+        v_scale: Float32,
+    ) -> None:
+        """Merge the row's partials of all active CTAs: warp w takes CTAs w,
+        w + 16, ... (4 dims per lane, every load issued before the reduction,
+        through L2 since other SMs wrote them), then warp 0 merges the 16 warp
+        results through SMEM."""
+        thread_idx, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+        warp = thread_idx >> 5
+        lane = thread_idx & 31
+        # Trigger first: the next kernel's prologue overlaps the whole merge
+        # (its griddepcontrol_wait still waits for this grid to finish). Measured
+        # 0.4-0.9 us faster per layer than triggering after the wait or at the end.
+        cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.griddepcontrol_wait()
+        total_tiles = (seq_lens[0] + TILE - 1) // TILE
+        n = cutlass.min(Int32(self.num_ctas), total_tiles)
         parts = cute.make_tensor(
-            cute.recast_ptr(workspace.iterator + COUNTER_BYTES, dtype=Float32),
-            cute.make_layout(
-                (
-                    SLOT_BYTES // 4,
-                    self.q_tokens,
-                    self.num_clusters,
-                    CLUSTER_SIZE,
-                )
-            ),
+            cute.recast_ptr(workspace.iterator, dtype=Float32),
+            cute.make_layout((SLOT_F, self.q_rows, self.num_ctas)),
         )
-        if warp < Int32(self.q_tokens):
-            self._merge_within_cluster(
-                slot,
-                recv,
-                warp,
-                lane,
-                cta_rank,
-                cluster_idx,
-                active_clusters,
-                parts,
-                out,
-                v_scale,
+        rows = parts[None, row, None]  # [dim | lse, cta]
+        per_warp = (self.num_ctas + COMBINE_WARPS - 1) // COMBINE_WARPS
+        vbuf = cute.make_rmem_tensor(cute.make_layout((4, per_warp)), Float32)
+        vbuf.fill(0.0)
+        lses = [Float32(NEG_BIG)] * per_warp
+        for k in cutlass.range_constexpr(per_warp):
+            c = warp + Int32(COMBINE_WARPS * k)
+            if c < n:
+                lses[k] = Float32(
+                    cute.arch.load(rows[None, c].iterator + LSE_F, Float32, cop="cg")
+                )
+                ptr = cute.recast_ptr(rows[None, c].iterator, dtype=Float16)
+                v = cute.arch.load(
+                    ptr + 4 * lane, ir.VectorType.get([4], Float16.mlir_type), cop="cg"
+                )
+                vbuf[None, k].store(cute.TensorSSA(v, (4,), Float16).to(Float32))
+        mx = Float32(NEG_BIG)
+        for k in cutlass.range_constexpr(per_warp):
+            mx = cute.arch.fmax(mx, lses[k])
+        acc = [Float32(0.0)] * 4
+        weight_sum = Float32(0.0)
+        for k in cutlass.range_constexpr(per_warp):
+            w = cute.math.exp2(lses[k] - mx, fastmath=True)
+            if const_expr(k > 0):
+                w = cutlass.select_(
+                    warp + Int32(COMBINE_WARPS * k) < n, w, Float32(0.0)
+                )
+            weight_sum = weight_sum + w
+            v = vbuf[None, k]
+            for e in cutlass.range_constexpr(0, 4, 2):
+                acc[e], acc[e + 1] = cute.arch.fma_packed_f32x2(
+                    (w, w), (v[e], v[e + 1]), (acc[e], acc[e + 1])
+                )
+        # Warp results [dim | max, sum, warp] through SMEM; warps with no CTA
+        # (n < 16) carry weight 0.
+        alloc = cutlass.memory.SmemAllocator()
+        red = alloc.allocate_tensor(
+            Float32, cute.make_layout((HEAD_DIM + 2, COMBINE_WARPS)), byte_alignment=16
+        )
+        for e in cutlass.range_constexpr(4):
+            red[4 * lane + e, warp] = acc[e]
+        if lane == Int32(0):
+            red[HEAD_DIM, warp] = cutlass.select_(warp < n, mx, Float32(NEG_BIG))
+            red[HEAD_DIM + 1, warp] = cutlass.select_(
+                warp < n, weight_sum, Float32(0.0)
             )
-        if active_clusters > Int32(1):
-            # Partials written: one ticket per CTA, the last cluster merges.
-            cute.arch.barrier()
-            if thread_idx == Int32(0):
-                arrived = cute.arch.atomic_add(
-                    counters.iterator + cta_rank, Uint32(1), sem="acq_rel", scope="gpu"
-                )
-                last = arrived == Uint32(active_clusters - 1)
-                if last:
-                    cute.arch.atomic_exch(counters.iterator + cta_rank, Uint32(0))
-                s_is_last[0] = Int32(last)
-            cute.arch.barrier()
-            if warp < Int32(self.q_tokens) and s_is_last[0] != Int32(0):
-                self._merge_across_clusters(
-                    parts, warp, lane, cta_rank, active_clusters, out, v_scale
-                )
-        cute.arch.cluster_wait()
+        cute.arch.barrier()
+        if warp == Int32(0):
+            m = red[HEAD_DIM, lane % COMBINE_WARPS]
+            s = red[HEAD_DIM + 1, lane % COMBINE_WARPS]
+            m_all = cute.arch.warp_reduction_max(m)
+            f = cutlass.select_(
+                lane < COMBINE_WARPS,
+                cute.math.exp2(m - m_all, fastmath=True),
+                Float32(0),
+            )
+            tot = cute.arch.warp_reduction_sum(f * s)
+            res = [Float32(0.0)] * 4
+            for wi in cutlass.range_constexpr(COMBINE_WARPS):
+                weight = cute.arch.shuffle_sync(f, wi)
+                for e in cutlass.range_constexpr(4):
+                    res[e] = res[e] + weight * red[4 * lane + e, wi]
+            inv = cutlass.select_(
+                tot > Float32(0.0), cute.arch.rcp_approx(tot) * v_scale, Float32(0.0)
+            )
+            o = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
+            for e in cutlass.range_constexpr(4):
+                o[e] = res[e] * inv
+            token = row // HEADS
+            head = row % HEADS
+            dst = cute.local_tile(
+                out[token, None], (4,), (head * (HEAD_DIM // 4) + lane,)
+            )
+            dst.store(o.load().to(BFloat16))
 
     # --- TMA warps (one for K, one for V) -------------------------------------
 
@@ -721,7 +708,7 @@ class ErgoGlobalAttnKernel:
     @cute.jit
     def _softmax(
         self,
-        slots,
+        parts,
         tbase,
         q,
         warp,
@@ -733,342 +720,201 @@ class ErgoGlobalAttnKernel:
         mbars,
     ) -> None:
         q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar, o_done_mbar = mbars
-        cp16 = cute.make_copy_atom(CopyUniversalOp(), Float32, num_bits_per_copy=128)
         r = 32 * warp + lane
         tmem_lane0 = 32 * warp
         valid_row = r < Int32(self.q_rows)
         token = r // HEADS
-        slot = slots[None, token, r % HEADS]
-        lse_dim = HEAD_DIM
+        lse_dim = LSE_F
         quad = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
 
-        if num_tiles == Int32(0):
-            if valid_row:
-                quad.fill(0.0)
-                for c in cutlass.range_constexpr(HEAD_DIM // 4):
-                    cute.copy(cp16, quad, cute.local_tile(slot, (4,), (c,)))
-                slot[lse_dim] = Float32(NEG_BIG)
-        else:
-            # This thread's Q row (token * heads + head) as BF16 pairs into
-            # TMEM columns [tmem_q, tmem_q + 64) of its lane: QK's A operand.
-            q_by_row = cute.make_tensor(
-                q.iterator,
-                cute.make_layout((self.q_rows, HEAD_DIM), stride=(HEAD_DIM, 1)),
-            )
-            # Every Q byte is read once: skip L1.
-            g2r = cute.make_copy_atom(
-                CopyG2ROp(),
-                BFloat16,
-                num_bits_per_copy=256,
-                l1c_evict_priority=CacheEvictionPriority.NO_ALLOCATE,
-            )
-            frag = cute.make_rmem_tensor(cute.make_layout((HEAD_DIM,)), BFloat16)
-            src = q_by_row[cutlass.min(r, Int32(self.q_rows - 1)), None]
-            cute.copy(g2r, cute.flat_divide(src, (16,)), cute.flat_divide(frag, (16,)))
-            words = cute.recast_tensor(frag, Float32)
-            buf = cute.make_rmem_tensor(cute.make_layout((16,)), Float32)
-            for c in cutlass.range_constexpr(4):
-                for k in cutlass.range_constexpr(16):
-                    buf[k] = cutlass.select_(valid_row, words[16 * c + k], Float32(0.0))
-                tcgen05.st(tmem_lane0, tbase + TMEM_Q + 16 * c, "32x32b", 16, buf)
-            tcgen05.wait_st()
-            tcgen05.fence_before_thread_sync()
-            cute.arch.mbarrier_arrive(q_full_mbar)
+        # This thread's Q row (token * heads + head) as BF16 pairs into
+        # TMEM columns [tmem_q, tmem_q + 64) of its lane: QK's A operand.
+        q_by_row = cute.make_tensor(
+            q.iterator,
+            cute.make_layout((self.q_rows, HEAD_DIM), stride=(HEAD_DIM, 1)),
+        )
+        # Every Q byte is read once: skip L1.
+        g2r = cute.make_copy_atom(
+            CopyG2ROp(),
+            BFloat16,
+            num_bits_per_copy=256,
+            l1c_evict_priority=CacheEvictionPriority.NO_ALLOCATE,
+        )
+        frag = cute.make_rmem_tensor(cute.make_layout((HEAD_DIM,)), BFloat16)
+        src = q_by_row[cutlass.min(r, Int32(self.q_rows - 1)), None]
+        cute.copy(g2r, cute.flat_divide(src, (16,)), cute.flat_divide(frag, (16,)))
+        words = cute.recast_tensor(frag, Float32)
+        buf = cute.make_rmem_tensor(cute.make_layout((16,)), Float32)
+        for c in cutlass.range_constexpr(4):
+            for k in cutlass.range_constexpr(16):
+                buf[k] = cutlass.select_(valid_row, words[16 * c + k], Float32(0.0))
+            tcgen05.st(tmem_lane0, tbase + TMEM_Q + 16 * c, "32x32b", 16, buf)
+        tcgen05.wait_st()
+        tcgen05.fence_before_thread_sync()
+        cute.arch.mbarrier_arrive(q_full_mbar)
 
-            neg_max = Float32(0.0)  # -(running max), log2 domain
-            row_sum = Float32(0.0)
-            s = cute.make_rmem_tensor(cute.make_layout((TILE,)), Float32)
-            row_lim = new_from + token  # causal: last key this row sees
+        neg_max = Float32(0.0)  # -(running max), log2 domain
+        row_sum = Float32(0.0)
+        s = cute.make_rmem_tensor(cute.make_layout((TILE,)), Float32)
+        row_lim = new_from + token  # causal: last key this row sees
 
-            for i in range(num_tiles):
-                b = i % 2
-                s_col = tbase + TMEM_S + b * TILE
-                cute.arch.mbarrier_wait(s_full_mbar + b, (i // 2) & 1)
-                tcgen05.fence_after_thread_sync()
-                tile_start = (first_tile + i) * TILE
+        for i in range(num_tiles):
+            b = i % 2
+            s_col = tbase + TMEM_S + b * TILE
+            cute.arch.mbarrier_wait(s_full_mbar + b, (i // 2) & 1)
+            tcgen05.fence_after_thread_sync()
+            tile_start = (first_tile + i) * TILE
 
-                # S row and its max behind one wait_ld: SM103 reduces in the
-                # load, SM100 takes the max after the wait.
-                # S row as 2 x 64 columns (a 128-column load exceeds the ptxas
-                # 128-register cap) and its raw max.
-                if const_expr(self.ld_red):  # SM103: the load also reduces
-                    v0, m0 = tcgen05.ld_red_max(tmem_lane0, s_col, 64)
-                    v1, m1 = tcgen05.ld_red_max(tmem_lane0, s_col + 64, 64)
-                    tcgen05.wait_ld()
-                    raw_max = cute.arch.fmax(m0, m1)
-                else:
-                    v0 = tcgen05.ld(tmem_lane0, s_col, "32x32b", 64)
-                    v1 = tcgen05.ld(tmem_lane0, s_col + 64, "32x32b", 64)
-                    tcgen05.wait_ld()
-                    raw_max = Float32(NEG_INF)
-                    for v in (v0, v1):
-                        for k in cutlass.range_constexpr(64):
-                            raw_max = cute.arch.fmax(raw_max, v[k])
-                vs = [v0, v1]
+            # S row and its max behind one wait_ld: SM103 reduces in the
+            # load, SM100 takes the max after the wait.
+            # S row as 2 x 64 columns (a 128-column load exceeds the ptxas
+            # 128-register cap) and its raw max.
+            if const_expr(self.ld_red):  # SM103: the load also reduces
+                v0, m0 = tcgen05.ld_red_max(tmem_lane0, s_col, 64)
+                v1, m1 = tcgen05.ld_red_max(tmem_lane0, s_col + 64, 64)
+                tcgen05.wait_ld()
+                raw_max = cute.arch.fmax(m0, m1)
+            else:
+                v0 = tcgen05.ld(tmem_lane0, s_col, "32x32b", 64)
+                v1 = tcgen05.ld(tmem_lane0, s_col + 64, "32x32b", 64)
+                tcgen05.wait_ld()
+                raw_max = Float32(NEG_INF)
+                for v in (v0, v1):
+                    for k in cutlass.range_constexpr(64):
+                        raw_max = cute.arch.fmax(raw_max, v[k])
+            vs = [v0, v1]
 
-                if tile_start + TILE > new_from:
-                    # Tiles holding the new keys: causal mask, then rescale.
-                    tmax = Float32(NEG_INF)
-                    for c in cutlass.range_constexpr(4):
-                        for e in cutlass.range_constexpr(0, 32, 2):
-                            k = 32 * c + e
-                            x0, x1 = cute.arch.fma_packed_f32x2(
-                                (vs[k // 64][k % 64], vs[k // 64][k % 64 + 1]),
-                                (scale_log2, scale_log2),
-                                (neg_max, neg_max),
-                            )
-                            x0 = cutlass.select_(
-                                tile_start + k <= row_lim, x0, Float32(NEG_INF)
-                            )
-                            x1 = cutlass.select_(
-                                tile_start + k + 1 <= row_lim, x1, Float32(NEG_INF)
-                            )
-                            s[k] = x0
-                            s[k + 1] = x1
-                            tmax = cute.arch.fmax(tmax, cute.arch.fmax(x0, x1))
-                    delta, neg_max, row_sum = self._update_max(
-                        tmax,
-                        tmem_lane0,
-                        tbase,
-                        i,
-                        valid_row,
-                        neg_max,
-                        row_sum,
-                        o_done_mbar,
-                    )
-                    for k in cutlass.range_constexpr(0, TILE, 2):
-                        s[k], s[k + 1] = cute.arch.add_packed_f32x2(
-                            (s[k], s[k + 1]), (delta, delta)
-                        )
-                    row_sum = self._exp_store_p(
-                        lambda k: (s[k], s[k + 1]),
-                        tmem_lane0,
-                        s_col,
-                        row_sum,
-                        p_lo_full_mbar + b,
-                    )
-                else:
-                    # Unmasked: rescale from the raw max first, then one pass.
-                    _, neg_max, row_sum = self._update_max(
-                        raw_max * scale_log2 + neg_max,
-                        tmem_lane0,
-                        tbase,
-                        i,
-                        valid_row,
-                        neg_max,
-                        row_sum,
-                        o_done_mbar,
-                    )
-
-                    def scaled(k, vs=vs, neg_max=neg_max):
-                        v = vs[k // 64]
-                        return cute.arch.fma_packed_f32x2(
-                            (v[k % 64], v[k % 64 + 1]),
+            if tile_start + TILE > new_from:
+                # Tiles holding the new keys: causal mask, then rescale.
+                tmax = Float32(NEG_INF)
+                for c in cutlass.range_constexpr(4):
+                    for e in cutlass.range_constexpr(0, 32, 2):
+                        k = 32 * c + e
+                        x0, x1 = cute.arch.fma_packed_f32x2(
+                            (vs[k // 64][k % 64], vs[k // 64][k % 64 + 1]),
                             (scale_log2, scale_log2),
                             (neg_max, neg_max),
                         )
-
-                    row_sum = self._exp_store_p(
-                        scaled, tmem_lane0, s_col, row_sum, p_lo_full_mbar + b
+                        x0 = cutlass.select_(
+                            tile_start + k <= row_lim, x0, Float32(NEG_INF)
+                        )
+                        x1 = cutlass.select_(
+                            tile_start + k + 1 <= row_lim, x1, Float32(NEG_INF)
+                        )
+                        s[k] = x0
+                        s[k + 1] = x1
+                        tmax = cute.arch.fmax(tmax, cute.arch.fmax(x0, x1))
+                delta, neg_max, row_sum = self._update_max(
+                    tmax,
+                    tmem_lane0,
+                    tbase,
+                    i,
+                    valid_row,
+                    neg_max,
+                    row_sum,
+                    o_done_mbar,
+                )
+                for k in cutlass.range_constexpr(0, TILE, 2):
+                    s[k], s[k + 1] = cute.arch.add_packed_f32x2(
+                        (s[k], s[k + 1]), (delta, delta)
                     )
-                tcgen05.wait_st()
-                tcgen05.fence_before_thread_sync()
-                cute.arch.mbarrier_arrive(p_hi_full_mbar + b)
-
-            # Epilogue: normalized O rows and their log2-sum-exp into slot.
-            last = num_tiles - 1
-            cute.arch.mbarrier_wait(o_done_mbar + last % 2, (last // 2) & 1)
-            tcgen05.fence_after_thread_sync()
-            inv_sum = cutlass.select_(
-                row_sum > Float32(0.0), cute.arch.rcp_approx(row_sum), Float32(0.0)
-            )
-            # Both halves in flight before one wait: the merge waits on this.
-            ovs = [
-                tcgen05.ld(tmem_lane0, tbase + TMEM_O + 64 * c, "32x32b", 64)
-                for c in range(2)
-            ]
-            tcgen05.wait_ld()
-            for c in cutlass.range_constexpr(2):
-                o_vals = ovs[c]
-                if valid_row:
-                    for e in cutlass.range_constexpr(16):
-                        quad[0], quad[1] = cute.arch.mul_packed_f32x2(
-                            (o_vals[4 * e], o_vals[4 * e + 1]), (inv_sum, inv_sum)
-                        )
-                        quad[2], quad[3] = cute.arch.mul_packed_f32x2(
-                            (o_vals[4 * e + 2], o_vals[4 * e + 3]), (inv_sum, inv_sum)
-                        )
-                        cute.copy(
-                            cp16, quad, cute.local_tile(slot, (4,), (16 * c + e,))
-                        )
-            if valid_row:
-                slot[lse_dim] = cutlass.select_(
-                    row_sum > Float32(0.0),
-                    cute.math.log2(row_sum, fastmath=True) - neg_max,
-                    Float32(NEG_BIG),
+                row_sum = self._exp_store_p(
+                    lambda k: (s[k], s[k + 1]),
+                    tmem_lane0,
+                    s_col,
+                    row_sum,
+                    p_lo_full_mbar + b,
+                )
+            else:
+                # Unmasked: rescale from the raw max first, then one pass.
+                _, neg_max, row_sum = self._update_max(
+                    raw_max * scale_log2 + neg_max,
+                    tmem_lane0,
+                    tbase,
+                    i,
+                    valid_row,
+                    neg_max,
+                    row_sum,
+                    o_done_mbar,
                 )
 
-    # --- Cluster & cross-cluster merge tail -----------------------------------
+                def scaled(k, vs=vs, neg_max=neg_max):
+                    v = vs[k // 64]
+                    return cute.arch.fma_packed_f32x2(
+                        (v[k % 64], v[k % 64 + 1]),
+                        (scale_log2, scale_log2),
+                        (neg_max, neg_max),
+                    )
 
-    @cute.jit
-    def _merge_within_cluster(
-        self,
-        slot,
-        recv,
-        warp,
-        lane,
-        cta_rank,
-        cluster_idx,
-        active_clusters,
-        parts,
-        out,
-        v_scale,
-    ) -> None:
-        """Merge the cluster's 8 partials of this rank's head: one warp per
-        token, 4 dims per lane. Our own partial never left slot."""
-        lse_dim = HEAD_DIM
-        token = warp
-        chunk = lane
-        cp16 = cute.make_copy_atom(CopyUniversalOp(), Float32, num_bits_per_copy=128)
-        slot_f = SLOT_BYTES // 4
-        lses = []
-        chunks = []
-        for src in cutlass.range_constexpr(CLUSTER_SIZE):
-            addr = cutlass.select_(
-                Int32(src) == cta_rank,
-                slot[None, token, src].iterator.toint(),
-                recv[None, token, src].iterator.toint(),
-            )
-            row = cute.make_tensor(
-                cute.make_ptr(Float32, addr, cute.AddressSpace.smem, assumed_align=16),
-                cute.make_layout(slot_f),
-            )
-            lses.append(row[lse_dim])
-            v = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-            cute.copy(cp16, cute.local_tile(row, (4,), (chunk,)), v)
-            chunks.append(v)
-        # Merge the partials (log2-sum-exp lses, 4 normalized dims each).
-        mx = Float32(NEG_BIG)
-        for src in cutlass.range_constexpr(CLUSTER_SIZE):
-            mx = cute.arch.fmax(mx, lses[src])
-        acc = [Float32(0.0)] * 4
-        weight_sum = Float32(0.0)
-        for src in cutlass.range_constexpr(CLUSTER_SIZE):
-            w = cute.math.exp2(lses[src] - mx, fastmath=True)
-            weight_sum = weight_sum + w
-            v = chunks[src]
-            for e in cutlass.range_constexpr(0, 4, 2):
-                acc[e], acc[e + 1] = cute.arch.fma_packed_f32x2(
-                    (w, w), (v[e], v[e + 1]), (acc[e], acc[e + 1])
+                row_sum = self._exp_store_p(
+                    scaled, tmem_lane0, s_col, row_sum, p_lo_full_mbar + b
                 )
-        if active_clusters == Int32(1):
-            self._store_out(acc, weight_sum, v_scale, out, token, cta_rank, chunk)
-        else:
-            inv_sum = cutlass.select_(
-                weight_sum > Float32(0.0),
-                cute.arch.rcp_approx(weight_sum),
-                Float32(0.0),
-            )
-            res = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-            for e in cutlass.range_constexpr(4):
-                res[e] = acc[e] * inv_sum
-            part = parts[None, token, cluster_idx, cta_rank]
-            cute.copy(cp16, res, cute.local_tile(part, (4,), (chunk,)))
-            if chunk == Int32(0):
-                part[lse_dim] = cutlass.select_(
-                    weight_sum > Float32(0.0),
-                    mx + cute.math.log2(weight_sum, fastmath=True),
-                    Float32(NEG_BIG),
-                )
+            tcgen05.wait_st()
+            tcgen05.fence_before_thread_sync()
+            cute.arch.mbarrier_arrive(p_hi_full_mbar + b)
 
-    @cute.jit
-    def _merge_across_clusters(
-        self, parts, warp, lane, cta_rank, active_clusters, out, v_scale
-    ) -> None:
-        """The last cluster to arrive merges every cluster's partial of this
-        rank's head: one warp per token, 4 dims per lane. All loads go out
-        before the reduction (one L2 round trip), predicated to the rows that
-        were written: unwritten rows would miss L2 on the critical path."""
-        token = warp
-        chunk = lane
-        rows = parts[None, token, None, cta_rank]  # [dim | lse, cluster]
-        vbuf = cute.make_rmem_tensor(cute.make_layout((4, self.num_clusters)), Float32)
-        vbuf.fill(0.0)
-        lse_lane = Float32(NEG_BIG)
-        if lane < active_clusters:
-            lse_lane = Float32(
-                cute.arch.load(rows[None, lane].iterator + HEAD_DIM, Float32, cop="cg")
-            )
-        for z in cutlass.range_constexpr(self.num_clusters):
-            if Int32(z) < active_clusters:
-                # Through L2 (ld.global.cg): other SMs wrote these rows, so L1
-                # may hold stale lines.
-                quad = cute.local_tile(rows[None, z], (4,), (chunk,))
-                v = cute.arch.load(
-                    quad.iterator, ir.VectorType.get([4], Float32.mlir_type), cop="cg"
-                )
-                vbuf[None, z].store(cute.TensorSSA(v, (4,), Float32))
-        mx = Float32(cute.arch.warp_redux_sync(lse_lane, "fmax"))
-        w_lane = cutlass.select_(
-            lane < active_clusters,
-            cute.math.exp2(lse_lane - mx, fastmath=True),
-            Float32(0.0),
-        )
-        weight_sum = w_lane
-        for off in cutlass.range_constexpr(5):
-            weight_sum = weight_sum + cute.arch.shuffle_sync_bfly(
-                weight_sum, offset=1 << off
-            )
-
-        acc = [Float32(0.0)] * 4
-        for z in cutlass.range_constexpr(self.num_clusters):
-            w = cute.arch.shuffle_sync(w_lane, offset=z)
-            v = vbuf[None, z]
-            for e in cutlass.range_constexpr(0, 4, 2):
-                acc[e], acc[e + 1] = cute.arch.fma_packed_f32x2(
-                    (w, w), (v[e], v[e + 1]), (acc[e], acc[e + 1])
-                )
-        self._store_out(acc, weight_sum, v_scale, out, token, cta_rank, chunk)
-
-    @cute.jit
-    def _store_out(self, acc, weight_sum, v_scale, out, token, cta_rank, chunk) -> None:
-        """Normalized dims [4 chunk, 4 chunk + 4) of this rank's head, as BF16."""
+        # Epilogue: normalized O rows (FP16) and their log2-sum-exp into the
+        # staging area; rows past q_rows are not stored.
+        slot = parts[None, cutlass.min(r, Int32(self.q_rows - 1))]
+        last = num_tiles - 1
+        cute.arch.mbarrier_wait(o_done_mbar + last % 2, (last // 2) & 1)
+        tcgen05.fence_after_thread_sync()
         inv_sum = cutlass.select_(
-            weight_sum > Float32(0.0),
-            cute.arch.rcp_approx(weight_sum) * v_scale,
-            Float32(0.0),
+            row_sum > Float32(0.0), cute.arch.rcp_approx(row_sum), Float32(0.0)
         )
-        res = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-        for e in cutlass.range_constexpr(4):
-            res[e] = acc[e] * inv_sum
-        dst = cute.local_tile(
-            out[token, None], (4,), (cta_rank * (HEAD_DIM // 4) + chunk,)
-        )
-        dst.store(res.load().to(BFloat16))
+        # Both halves in flight before one wait: the merge waits on this.
+        ovs = [
+            tcgen05.ld(tmem_lane0, tbase + TMEM_O + 64 * c, "32x32b", 64)
+            for c in range(2)
+        ]
+        tcgen05.wait_ld()
+        for c in cutlass.range_constexpr(2):
+            o_vals = ovs[c]
+            if valid_row:
+                for e in cutlass.range_constexpr(16):
+                    quad[0], quad[1] = cute.arch.mul_packed_f32x2(
+                        (o_vals[4 * e], o_vals[4 * e + 1]), (inv_sum, inv_sum)
+                    )
+                    quad[2], quad[3] = cute.arch.mul_packed_f32x2(
+                        (o_vals[4 * e + 2], o_vals[4 * e + 3]), (inv_sum, inv_sum)
+                    )
+                    vals = cute.make_tensor(
+                        cute.recast_ptr(slot.iterator, dtype=Float16),
+                        cute.make_layout(HEAD_DIM),
+                    )
+                    cute.local_tile(vals, (4,), (16 * c + e,)).store(
+                        quad.load().to(Float16)
+                    )
+        if valid_row:
+            slot[lse_dim] = cutlass.select_(
+                row_sum > Float32(0.0),
+                cute.math.log2(row_sum, fastmath=True) - neg_max,
+                Float32(NEG_BIG),
+            )
 
 
 # --- Public API ---------------------------------------------------------------
 
 
 @cache
-def _workspace(device: int, num_clusters: int) -> torch.Tensor:
-    """Cross-cluster counters and FP32 partials, sized for MAX_QT tokens.
-    Zeroed once; every launch resets its counters. Shared by all launches on
-    the device, which therefore must not run concurrently (the decode graph
-    runs its global layers one after another on one stream)."""
-    nbytes = COUNTER_BYTES + HEADS * num_clusters * MAX_QT * SLOT_BYTES
+def _sm_count(device: int) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@cache
+def _workspace(device: int, num_ctas: int) -> torch.Tensor:
+    """FP16 partials and FP32 LSEs [row, cta], sized for MAX_QT tokens. Shared
+    by all launches on the device, which therefore must not run concurrently
+    (the decode graph runs its global layers one after another on one stream)."""
+    nbytes = HEADS * num_ctas * MAX_QT * SLOT_BYTES
     return torch.zeros(nbytes, dtype=torch.uint8, device=device)
 
 
-def unsupported(
-    kv_cache: torch.Tensor, q_tokens: int, heads: int, num_clusters: int = 15
-) -> str | None:
+def unsupported(kv_cache: torch.Tensor, q_tokens: int, heads: int) -> str | None:
     if not 1 <= q_tokens <= MAX_QT:
         return f"q_tokens={q_tokens} outside 1..{MAX_QT}"
     if heads != HEADS:
         return f"{heads} query heads per KV head, kernel needs {HEADS}"
-    if not 1 <= num_clusters <= MAX_CLUSTERS:
-        return f"num_clusters={num_clusters} outside 1..{MAX_CLUSTERS}"
     if kv_cache.dim() != 4 or kv_cache.dtype not in (torch.float8_e4m3fn, torch.uint8):
         return f"kv_cache {kv_cache.dtype} {tuple(kv_cache.shape)}"
     pages, hkv, page_slots, row = kv_cache.shape
@@ -1085,8 +931,14 @@ def unsupported(
     return None
 
 
+def compile_global_attn(q_tokens: int, num_ctas: int | None = None):
+    """num_ctas: one per SM by default (a single wave)."""
+    device = torch.accelerator.current_device_index()
+    return _compile(q_tokens, num_ctas or _sm_count(device), device)
+
+
 @cache
-def compile_global_attn(num_clusters: int, q_tokens: int):
+def _compile(q_tokens: int, num_ctas: int, device: int):
     assert_not_capturing("Ergo global attention")
     width = HEADS * HEAD_DIM
     rows = make_fake_tensor(BFloat16, (q_tokens, width), (width, 1), assumed_align=32)
@@ -1097,10 +949,10 @@ def compile_global_attn(num_clusters: int, q_tokens: int):
         (TILE * row_bytes, TILE * row_bytes, row_bytes, 1),
         assumed_align=32,
     )
-    _workspace(torch.accelerator.current_device_index(), num_clusters)
+    _workspace(device, num_ctas)
     ld_red = torch.cuda.get_device_capability() >= (10, 3)
     return cute.compile(
-        ErgoGlobalAttnKernel(num_clusters, q_tokens, ld_red),
+        ErgoGlobalAttnKernel(num_ctas, q_tokens, ld_red),
         rows,
         kv,
         make_fake_tensor(
@@ -1125,7 +977,7 @@ def ergo_global_attn(
     scale: float,
     k_scale: float,
     v_scale: float,
-    num_clusters: int = 15,
+    num_ctas: int | None = None,
 ) -> torch.Tensor:
     """One request of q.shape[0] tokens: q and out [q_tokens, heads * head_dim] BF16
     contiguous (q 32B-aligned), kv_cache [pages, 1, 128, 2 * head_dim] FP8
@@ -1134,14 +986,15 @@ def ergo_global_attn(
     compile_global_attn) and must not run concurrently. Under PDL, seq_lens,
     block_table, and historical KV (< seq_len - q_tokens) must be stable before
     launch; q and the final q_tokens KV rows are gated by griddepcontrol_wait."""
-    kernel = compile_global_attn(num_clusters, q.shape[0])
+    num_ctas = num_ctas or _sm_count(q.device.index)
+    kernel = _compile(q.shape[0], num_ctas, q.device.index)
     kernel(
         q,
         kv_cache.view(torch.uint8),
         block_table,
         seq_lens,
         out,
-        _workspace(q.device.index, num_clusters),
+        _workspace(q.device.index, num_ctas),
         scale * k_scale * LOG2E,
         v_scale,
     )

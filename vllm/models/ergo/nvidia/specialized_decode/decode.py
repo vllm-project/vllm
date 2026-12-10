@@ -76,10 +76,6 @@ ROUTING_TILE = 8
 # at 9 rows.
 SHARED_UP = UnpoolerShape(2, 512, 1, OPROJ.token_tile)
 
-# Global attention clusters of 8 CTAs (one per head): 120 CTAs, one wave on a
-# 148-SM B300.
-GLOBAL_CLUSTERS = 15
-
 
 def inverse_scales(attn: nn.Module) -> tuple[float, float]:
     """(1 / k_scale, 1 / v_scale) of an FP8 cache, as the stock insert."""
@@ -280,9 +276,9 @@ class SpecializedDecode:
             # cache before its shape is used.
             heads = layer.attention.q_size // ga.HEAD_DIM
             if window is None:
-                reason = ga.unsupported(kv_cache, self.q, heads, GLOBAL_CLUSTERS)
+                reason = ga.unsupported(kv_cache, self.q, heads)
                 if reason is None:
-                    ga.compile_global_attn(GLOBAL_CLUSTERS, self.q)
+                    ga.compile_global_attn(self.q)
             else:
                 reason = swa.unsupported(kv_cache, window, self.q, heads)
                 if reason is None:
@@ -376,7 +372,6 @@ class SpecializedDecode:
                 float(attn.impl.scale),
                 attn._k_scale_float,
                 attn._v_scale_float,
-                GLOBAL_CLUSTERS,
             )
         else:
             assert isinstance(decode, FlashInferTrtllmAPIDecode)
