@@ -64,7 +64,7 @@ class FlashInferWarmupCache(WarmupCache):
         vllm_config = daemon.vllm_config
         # Mirrors the gate in the engine's kernel warmup.
         if (
-            vllm_config.kernel_config.enable_flashinfer_autotune is False
+            not vllm_config.kernel_config.enable_flashinfer_autotune
             or not has_flashinfer()
             or not current_platform.has_device_capability(90)
             or is_draft_model_cacheable(vllm_config.speculative_config)
