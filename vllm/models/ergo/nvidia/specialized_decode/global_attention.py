@@ -109,7 +109,6 @@ REG_MERGE = 128
 
 RESCALE = 16.0
 BAR_TMEM = 1
-BAR_MERGE = 2
 NEG_BIG = -1e30
 NEG_INF = float("-inf")
 LOG2E = 1.4426950408889634
@@ -448,7 +447,6 @@ class ErgoGlobalAttnKernel:
                 )
             ),
         )
-        merge_threads = self.q_tokens * 32
         if warp < Int32(self.q_tokens):
             self._merge_cluster(
                 slot,
@@ -462,25 +460,22 @@ class ErgoGlobalAttnKernel:
                 out,
                 v_scale,
             )
-            if active_clusters > Int32(1):
-                # Only the merge threads wrote partials: a named barrier over them.
-                cute.arch.barrier(barrier_id=BAR_MERGE, number_of_threads=merge_threads)
-                if thread_idx == Int32(0):
-                    arrived = cute.arch.atomic_add(
-                        counters.iterator + cta_rank,
-                        Uint32(1),
-                        sem="acq_rel",
-                        scope="gpu",
-                    )
-                    last = arrived == Uint32(active_clusters - 1)
-                    if last:
-                        cute.arch.atomic_exch(counters.iterator + cta_rank, Uint32(0))
-                    s_is_last[0] = Int32(last)
-                cute.arch.barrier(barrier_id=BAR_MERGE, number_of_threads=merge_threads)
-                if s_is_last[0] != Int32(0):
-                    self._merge_clusters(
-                        parts, warp, lane, cta_rank, active_clusters, out, v_scale
-                    )
+        if active_clusters > Int32(1):
+            # Partials written: one ticket per CTA, the last cluster merges.
+            cute.arch.barrier()
+            if thread_idx == Int32(0):
+                arrived = cute.arch.atomic_add(
+                    counters.iterator + cta_rank, Uint32(1), sem="acq_rel", scope="gpu"
+                )
+                last = arrived == Uint32(active_clusters - 1)
+                if last:
+                    cute.arch.atomic_exch(counters.iterator + cta_rank, Uint32(0))
+                s_is_last[0] = Int32(last)
+            cute.arch.barrier()
+            if warp < Int32(self.q_tokens) and s_is_last[0] != Int32(0):
+                self._merge_clusters(
+                    parts, warp, lane, cta_rank, active_clusters, out, v_scale
+                )
         cute.arch.cluster_wait()
 
     # --- TMA warps (one for K, one for V) -------------------------------------
