@@ -15,6 +15,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.platform_utils import num_compute_units
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
@@ -41,16 +42,11 @@ _FP8_FEW_CUS_PROFILES = (
 )
 
 
-@functools.cache
-def _num_compute_units() -> int:
-    return current_platform.num_compute_units()
-
-
 def _fp8_few_cus_profile(
     base_programs: int, cdna_version: int
 ) -> tuple[int, ...] | None:
     """(block_n, splits, warps) for FP8 dots on 128-CU CDNA4, else None."""
-    if cdna_version != 4 or _num_compute_units() > 128:
+    if cdna_version != 4 or num_compute_units() > 128:
         return None
     profile = next(p for limit, *p in _FP8_FEW_CUS_PROFILES if base_programs < limit)
     return tuple(profile) or None

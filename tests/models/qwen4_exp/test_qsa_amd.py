@@ -27,6 +27,7 @@ from vllm.models.qwen4_exp.amd.qsa_indexer import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import set_random_seed
 
 pytestmark = pytest.mark.skipif(
@@ -766,13 +767,16 @@ def test_qsa_fp8_few_cus_profile(
     base_programs: int,
     expected: tuple[int, int, int] | None,
 ) -> None:
-    monkeypatch.setattr(qsa_ops, "_num_compute_units", lambda: num_cus)
+    monkeypatch.setattr(qsa_ops, "num_compute_units", lambda: num_cus)
     assert qsa_ops._fp8_few_cus_profile(base_programs, cdna_version) == expected
 
 
 @requires_qsa_kernels
 @pytest.mark.parametrize("cdna_version", [3, 4])
-@pytest.mark.parametrize("kv_dtype", ["bf16", "fp16", "fp8"])
+# FP8 on 128-CU CDNA4 takes the MI350P launch table, at 256 CUs the shared rule.
+@pytest.mark.parametrize(
+    "kv_dtype,num_cus", [("bf16", 256), ("fp16", 256), ("fp8", 128), ("fp8", 256)]
+)
 @pytest.mark.parametrize(
     "num_rows,num_query_heads,num_kv_heads,page_size",
     [
@@ -807,10 +811,12 @@ def test_qsa_sparse_paged_attention_matches_reference(
     num_kv_heads: int,
     page_size: int,
     kv_dtype: str,
+    num_cus: int,
     query_gain: float = 1.0,
 ) -> None:
     # Every CDNA version's launch profile runs on any ROCm GPU.
     monkeypatch.setattr(qsa_ops, "get_cdna_version", lambda: cdna_version)
+    monkeypatch.setattr(qsa_ops, "num_compute_units", lambda: num_cus)
     torch.manual_seed(2)
     head_dim = 256
     num_requests = 2
@@ -940,6 +946,7 @@ def test_qsa_sparse_paged_attention_fp8_large_queries(
         num_kv_heads,
         page_size,
         kv_dtype="fp8",
+        num_cus=num_compute_units(),
         query_gain=256.0,
     )
 
