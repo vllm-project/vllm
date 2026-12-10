@@ -408,8 +408,21 @@ class ServingGenerativeScoring(BaseServing):
             else:
                 prompt_token_ids = query_token_ids + item_token_ids
 
-            # Truncate to max_model_len - 1 to leave room for 1 output token
+            # Truncate to max_model_len - 1 to leave room for 1 output token.
+            # Reject when truncation would completely discard a non-empty item
+            # (or query when item_first=True) rather than silently scoring
+            # without it.
             max_prompt_len = max_model_len - 1
+            if not request.item_first and item_token_ids and len(query_token_ids) >= max_prompt_len:
+                raise ValueError(
+                    f"Query length ({len(query_token_ids)} tokens) leaves no room for "
+                    f"scored items within max_model_len - 1 ({max_prompt_len} tokens)."
+                )
+            if request.item_first and query_token_ids and len(item_token_ids) >= max_prompt_len:
+                raise ValueError(
+                    f"Item length ({len(item_token_ids)} tokens) leaves no room for "
+                    f"the query within max_model_len - 1 ({max_prompt_len} tokens)."
+                )
             if len(prompt_token_ids) > max_prompt_len:
                 prompt_token_ids = prompt_token_ids[:max_prompt_len]
 
