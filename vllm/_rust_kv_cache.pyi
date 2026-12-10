@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Type stubs for the native `vllm._rust_kv_cache` PyO3 extension."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Protocol, TypeAlias
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -126,9 +126,6 @@ class KVCacheManagerCore:
     def truncate_view(
         self, view: NativeBlockView, num_computed_tokens: int
     ) -> NativeBlockView: ...
-    def set_reclaim_callback(
-        self, callback: Callable[[str, int, int], bool] | None
-    ) -> None: ...
     def allocate_slots(
         self,
         request: KVCacheRequest,

@@ -921,7 +921,6 @@ class RustKVCacheManager:
         self.metrics_collector = metrics_collector
         self.prefix_cache_stats = PrefixCacheStats() if collect_stats else None
         self.mamba_shared_prefix_checkpoint = mamba_shared_prefix_checkpoint
-        self._reclaim_blocks: Callable[[str, int, int], bool] | None = None
 
         cache_hit_alignment_tokens = (
             effective_block_sizes[0]
@@ -1179,13 +1178,13 @@ class RustKVCacheManager:
     # ------------------------------------------------------------------
 
     @property
-    def reclaim_blocks(self) -> Callable[[str, int, int], bool] | None:
-        return self._reclaim_blocks
+    def reclaim_blocks(self) -> None:
+        return None
 
     @reclaim_blocks.setter
     def reclaim_blocks(self, callback: Callable[[str, int, int], bool] | None) -> None:
-        self._reclaim_blocks = callback
-        self._core.set_reclaim_callback(callback)
+        if callback is not None:
+            raise NotImplementedError("RustKVCacheManager does not reclaim blocks")
 
     @property
     def usage(self) -> float:

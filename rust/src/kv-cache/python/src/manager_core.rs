@@ -426,7 +426,6 @@ impl PyManagerConfig {
 pub(crate) struct KVCacheManagerCore {
     max_model_len: usize,
     empty_kv_cache_blocks: Py<PyAny>,
-    reclaim_callback: Option<Py<PyAny>>,
     coordinator: KVCacheCoordinator,
     outputs: StepOutputs,
 }
@@ -486,7 +485,6 @@ impl KVCacheManagerCore {
         Ok(Self {
             max_model_len,
             empty_kv_cache_blocks,
-            reclaim_callback: None,
             coordinator,
             outputs: StepOutputs::default(),
         })
@@ -560,10 +558,6 @@ impl KVCacheManagerCore {
         ))
     }
 
-    fn set_reclaim_callback(&mut self, callback: Option<Py<PyAny>>) {
-        self.reclaim_callback = callback;
-    }
-
     #[pyo3(signature = (
         request,
         num_new_tokens,
@@ -580,7 +574,8 @@ impl KVCacheManagerCore {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn allocate_slots(
-        slf: &Bound<'_, Self>,
+        &mut self,
+        py: Python<'_>,
         request: &Bound<'_, PyAny>,
         num_new_tokens: usize,
         num_new_computed_tokens: usize,
@@ -594,7 +589,6 @@ impl KVCacheManagerCore {
         watermark_blocks: usize,
         skip_zeroing_group_ids: Option<Vec<usize>>,
     ) -> Result<Py<PyAny>> {
-        let py = slf.py();
         if num_new_tokens == 0 && num_external_computed_tokens == 0 && num_new_computed_tokens == 0
         {
             return Err(PyValueError::new_err(
@@ -603,23 +597,21 @@ impl KVCacheManagerCore {
             .into());
         }
 
-        let mut core = slf.borrow_mut();
-
         let mut req_reader = PyRequestReader::new(request);
         let req = req_reader.read_alloc(
-            core.coordinator.needs_prompt_metadata(),
-            core.coordinator.has_remove_skipped(),
+            self.coordinator.needs_prompt_metadata(),
+            self.coordinator.has_remove_skipped(),
         )?;
         let request_id: &str = &req.request_id;
-        let mut req_id_opt = core.coordinator.req_ids().get(request_id);
+        let mut req_id_opt = self.coordinator.req_ids().get(request_id);
 
         let num_local_computed_tokens = req.num_computed_tokens + num_new_computed_tokens;
         let unclamped_total = num_local_computed_tokens + num_external_computed_tokens;
-        let clamped_total = unclamped_total.min(core.max_model_len);
+        let clamped_total = unclamped_total.min(self.max_model_len);
         let num_tokens_main_model = clamped_total + num_new_tokens;
-        let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(core.max_model_len);
+        let num_tokens = (num_tokens_main_model + num_lookahead_tokens).min(self.max_model_len);
 
-        let prefill_end = if core.coordinator.has_mamba_prefix_cached()
+        let prefill_end = if self.coordinator.has_mamba_prefix_cached()
             && (full_sequence_must_fit || num_tokens_main_model > unclamped_total + 1)
         {
             let req_num_tokens = req_reader.num_tokens()?;
@@ -631,32 +623,29 @@ impl KVCacheManagerCore {
         let resolved_computed = new_computed_blocks.map(ComputedBlocks::resolve);
         let explicit_computed = resolved_computed.as_ref().map(ResolvedComputed::as_groups);
 
-        let mut full_shortfall: isize = 0;
         if full_sequence_must_fit {
-            let full_num_tokens = req_reader.num_tokens()?.min(core.max_model_len);
-            let full_required = core.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
+            let full_num_tokens = req_reader.num_tokens()?.min(self.max_model_len);
+            let full_required = self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
                 req_id: req_id_opt,
                 num_tokens: full_num_tokens,
                 num_tokens_main_model: full_num_tokens,
                 num_encoder_tokens,
                 total_computed_tokens: clamped_total,
                 num_local_computed_tokens,
-                computed_groups: explicit_computed.unwrap_or(core.coordinator.empty_groups()),
+                computed_groups: explicit_computed.unwrap_or(self.coordinator.empty_groups()),
                 prefill_end,
                 num_prompt_tokens: req.num_prompt_tokens,
                 apply_admission_cap: true,
             })?;
-            full_shortfall = (full_required + watermark_blocks) as isize
-                - core.coordinator.pool.num_free_blocks() as isize;
-            if full_shortfall > 0 && core.reclaim_callback.is_none() {
+            if full_required + watermark_blocks > self.coordinator.pool.num_free_blocks() {
                 return Ok(py.None());
             }
         }
 
-        let processed_computed_tokens = if core.coordinator.has_remove_skipped() {
+        let processed_computed_tokens = if self.coordinator.has_remove_skipped() {
             let processed = clamped_total.saturating_sub(req.num_in_flight_tokens);
             if let Some(req_id) = req_id_opt {
-                core.coordinator.remove_skipped_blocks_by_id(
+                self.coordinator.remove_skipped_blocks_by_id(
                     req_id,
                     processed,
                     req.num_prompt_tokens,
@@ -667,47 +656,28 @@ impl KVCacheManagerCore {
             0
         };
 
-        let needed = core.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
+        let needed = self.coordinator.get_num_blocks_to_allocate(&CoordAllocCheck {
             req_id: req_id_opt,
             num_tokens,
             num_tokens_main_model,
             num_encoder_tokens,
             total_computed_tokens: unclamped_total,
             num_local_computed_tokens,
-            computed_groups: explicit_computed.unwrap_or(core.coordinator.empty_groups()),
+            computed_groups: explicit_computed.unwrap_or(self.coordinator.empty_groups()),
             prefill_end,
             num_prompt_tokens: req.num_prompt_tokens,
             apply_admission_cap: false,
         })?;
-        let available = core.coordinator.pool.num_free_blocks() as isize - reserved_blocks as isize;
-        let deficit = ((needed + watermark_blocks) as isize - available).max(full_shortfall);
-        if deficit > 0 {
-            let any_computed =
-                explicit_computed.is_some_and(|groups| groups.iter().any(|g| !g.is_empty()));
-            let Some(cb) = (!any_computed)
-                .then(|| core.reclaim_callback.as_ref().map(|c| c.clone_ref(py)))
-                .flatten()
-            else {
-                return Ok(py.None());
-            };
-            let avail_after_watermark = available - watermark_blocks as isize;
-            // Release the mutable borrow before invoking Python so the reclaim
-            // callback can safely re-enter KVCacheManagerCore (e.g. free / evict).
-            drop(core);
-            let reclaimed =
-                cb.bind(py).call1((request_id, deficit, avail_after_watermark))?.is_truthy()?;
-            if !reclaimed {
-                return Ok(py.None());
-            }
-            core = slf.borrow_mut();
-            req_id_opt = core.coordinator.req_ids().get(request_id);
+        let available = self.coordinator.pool.num_free_blocks() as isize - reserved_blocks as isize;
+        if (needed + watermark_blocks) as isize > available {
+            return Ok(py.None());
         }
 
         let KVCacheManagerCore {
             coordinator,
             outputs,
             ..
-        } = &mut *core;
+        } = &mut *self;
 
         if explicit_computed.is_some() || num_external_computed_tokens > 0 {
             let skip_zeroing = skip_zeroing_group_ids.as_deref().unwrap_or(&[]);
@@ -733,7 +703,7 @@ impl KVCacheManagerCore {
         )?;
 
         if delay_cache_blocks {
-            return core.wrap_alloc_result(py, new_groups);
+            return self.wrap_alloc_result(py, new_groups);
         }
 
         if coordinator.has_mamba_prefix_cached() && num_tokens_main_model > unclamped_total + 1 {
@@ -778,7 +748,7 @@ impl KVCacheManagerCore {
                 req.num_computed_tokens,
             )?;
         }
-        core.wrap_alloc_result(py, new_groups)
+        self.wrap_alloc_result(py, new_groups)
     }
 
     #[pyo3(signature = (

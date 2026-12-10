@@ -1731,49 +1731,21 @@ def test_rust_kv_cache_block_ids_add_preserves_metadata_lookup():
     assert rs_empty._block_lookup is rs_mgr.block_pool.blocks
 
 
-def test_rust_reclaim_callback_reentrancy_parity():
-    """Verify reclaim_blocks callbacks can re-enter RustKVCacheManager (e.g.
-    freeing a victim request and reading usage) during allocate_slots without
-    raising a PyO3 BorrowMutError."""
+def test_rust_manager_rejects_reclaim_callbacks():
     pytest.importorskip("vllm._rust_kv_cache")
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     bs = 16
-    # 1 null block + 3 usable blocks: r0 takes 2, r1 needs 2 -> deficit of 1.
-    cfg = _make_hybrid_kv_cache_config(bs, num_blocks=4, spec_types=["full"])
-    kwargs = dict(
-        kv_cache_config=cfg,
+    mgr = RustKVCacheManager(
+        kv_cache_config=_make_hybrid_kv_cache_config(bs, 4, ["full"]),
         max_model_len=128,
         scheduler_block_size=bs,
         hash_block_size=bs,
         enable_caching=True,
     )
-
-    def run(mgr_cls):
-        mgr = mgr_cls(**kwargs)
-        victim = make_request("victim", list(range(32)), bs, sha256)
-        assert mgr.allocate_slots(victim, 32) is not None
-
-        reclaim_calls: list[tuple[str, int, int, float]] = []
-
-        def reclaim(req_id: str, deficit: int, avail: int) -> bool:
-            # Re-enter manager both read-only and mutably while inside allocate_slots.
-            usage_before = mgr.usage
-            mgr.free(victim)
-            reclaim_calls.append((req_id, deficit, avail, usage_before))
-            return True
-
-        mgr.reclaim_blocks = reclaim
-        incoming = make_request("incoming", list(range(100, 132)), bs, sha256)
-        allocated = mgr.allocate_slots(incoming, 32)
-        assert allocated is not None
-        return reclaim_calls, mgr.get_block_ids("incoming"), mgr.usage
-
-    py_res = run(KVCacheManager)
-    rs_res = run(RustKVCacheManager)
-    assert rs_res[0] == py_res[0]
-    assert len(rs_res[0]) == 1
-    assert rs_res[2] == pytest.approx(py_res[2])
+    mgr.reclaim_blocks = None
+    with pytest.raises(NotImplementedError):
+        mgr.reclaim_blocks = lambda req_id, deficit, avail: True
 
 
 def test_rust_failed_free_does_not_recycle_req_id():
