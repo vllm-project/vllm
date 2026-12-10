@@ -58,17 +58,6 @@ def test_publish_makes_blocks_hittable_and_release_keeps_them_readable():
     assert pool.get_cached_block(HASHES[0], [0]) is not None
 
 
-def test_reuse_watcher_fires_when_a_released_block_is_handed_out():
-    pool = make_pool(num_blocks=16)  # 15 usable blocks, so a quarter is 3
-    sets = pool.pin_blocks_by_hash(HASHES[:2], [0], 16)
-    assert sets
-    seen = []
-    pool.release_pinned(sets[0], on_reuse=seen.append)
-    handed = pool.get_new_blocks(15)
-    assert sets[0].blocks[0] in handed
-    assert seen
-
-
 def test_a_fully_resident_plan_reserves_nothing():
     pool = make_pool()
     sets = pool.pin_blocks_by_hash(HASHES[:2], [0], 16)
@@ -126,6 +115,36 @@ def test_every_group_gets_its_own_set():
 def test_events_on_declines_instead_of_diverging():
     pool = make_pool(events=True)
     assert pool.pin_blocks_by_hash(HASHES[:2], [0], 16) is None
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "A live reservation keeps its blocks out of the free queue, so "
+        "BlockPool.reset_prefix_cache() returns False and logs 'Failed to "
+        "reset prefix cache because some blocks (4) are not freed yet'. "
+        "Scheduler.reset_prefix_cache() resets the pools first "
+        "(vllm/v1/core/sched/scheduler.py:3645) and only afterwards clears "
+        "the connector (line 3678), so an in-flight prefetch "
+        "cannot be released in time and a safe fix needs a core-side drain."
+    ),
+)
+def test_reset_prefix_cache_with_a_live_reservation():
+    """What a core-side fix has to deliver: a reset that is not refused."""
+    pool = make_pool()
+    sets = pool.pin_blocks_by_hash(HASHES[:4], [0], 16)
+    assert sets
+    assert pool.reset_prefix_cache() is True
+
+
+def test_reset_prefix_cache_is_declined_while_a_reservation_is_live():
+    """The interaction the xfail above documents, and its settled counterpart."""
+    pool = make_pool()
+    sets = pool.pin_blocks_by_hash(HASHES[:4], [0], 16)
+    assert sets
+    assert pool.reset_prefix_cache() is False
+    pool.release_pinned(sets[0])
+    assert pool.reset_prefix_cache() is True
 
 
 if __name__ == "__main__":

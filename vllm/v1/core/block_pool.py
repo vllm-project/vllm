@@ -838,18 +838,13 @@ class BlockPool:
                 num_tokens=(i + 1) * pinned.block_size,
             )
 
-    def release_pinned(
-        self,
-        pinned: PinnedBlockSet,
-        on_reuse: Callable[[KVCacheBlock], None] | None = None,
-    ) -> None:
+    def release_pinned(self, pinned: PinnedBlockSet) -> None:
         """Give a reserved set back to the pool, keeping it readable.
 
         The blocks keep their hashes, so a request that arrives after this call
-        still hits them; `on_reuse` fires when the pool hands one of them to
-        somebody else, which is the signal to stop reading it.
+        still hits them.
         """
-        self.unpin_blocks(pinned.blocks, on_reuse or _on_pinned_reuse)
+        self.unpin_blocks(pinned.blocks, _on_pinned_reuse)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks so they are evicted after uncached blocks
