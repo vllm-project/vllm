@@ -200,7 +200,6 @@ hardware_overrides:
       - "--language-model-only"
       - "--compilation-config"
       - '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
-      - "--no-enable-prefix-caching"
       - "--enable-chunked-prefill"
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
@@ -304,8 +303,8 @@ guide: |
   run on Triton BF16 MoE.
 
   On AMD, the recipe's commands are text-only (`--language-model-only`), use the
-  V2 model runner, disable prefix caching, enable chunked prefill, and request
-  breakable `FULL_AND_PIECEWISE` graphs. The ROCm MoE path supports the Tensor
+  V2 model runner, enable chunked prefill, and request breakable
+  `FULL_AND_PIECEWISE` graphs. The ROCm MoE path supports the Tensor
   Parallel and Tensor + Expert Parallel strategies; data-parallel strategies
   are not available on AMD.
 
