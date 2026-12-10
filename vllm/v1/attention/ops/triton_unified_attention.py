@@ -1531,11 +1531,9 @@ def unified_attention(
         and config_module.supports_profile_layout(q, k, v)
         and out.is_contiguous()
         and not use_alibi_slopes
-        and not use_alibi_sqrt
         and not use_qq_bias
         and sinks is None
         and mm_prefix_range is None
-        and not mm_prefix_clamp_sliding_window
         and not use_rswa
         and chunk_lookback == -1
         and output_scale is None

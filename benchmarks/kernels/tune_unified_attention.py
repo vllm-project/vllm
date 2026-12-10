@@ -34,11 +34,11 @@ For variable-length batches, pass `--workloads workloads.json` with a JSON list:
       [[1, 512], [1, 8192]]
     ]
 
-Use `--num-blocks 2048 32768` to repeat each workload with fixed KV-cache
-pool sizes; the default sizes the pool from each batch's KV lengths.
-
 Each pair is [Q, KV]. The file replaces the sequence/batch range options;
 model properties still come from `--model`. No file is needed for CLI inputs.
+
+Use `--num-blocks 2048 32768` to repeat each workload with fixed KV-cache
+pool sizes; the default sizes the pool from each batch's KV lengths.
 
 Set `VLLM_TRITON_USE_TD=0` for pointer loads or `1` for tensor descriptors.
 The default follows serving: tensor descriptors on XPU and pointer loads on
@@ -245,7 +245,7 @@ def model_workloads(args):
                 "seq_threshold_3d": args.seq_threshold_3d
                 if args.seq_threshold_3d is not None
                 else 128 // kv_heads,
-                "num_segments": 16,
+                "num_segments": args.num_segments,
             }
         )
         if num_blocks is not None:
@@ -690,6 +690,12 @@ def parse_args(argv=None):
         help="Serving 3D dispatch threshold (default: 128 // per-GPU KV heads); "
         "override to match graph-capture settings",
     )
+    parser.add_argument(
+        "--num-segments",
+        type=int,
+        default=16,
+        help="Requested 3D softmax segments (power of two, default: 16)",
+    )
     parser.add_argument("--block-size", type=int, default=32)
     parser.add_argument(
         "--num-blocks",
@@ -710,6 +716,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.num_rounds <= 0:
         parser.error("--num-rounds must be positive")
+    if args.num_segments <= 0 or args.num_segments & (args.num_segments - 1):
+        parser.error("--num-segments must be a positive power of two")
     if not math.isfinite(args.warmup_ms) or args.warmup_ms < 0:
         parser.error("--warmup-ms must be finite and nonnegative")
     if not math.isfinite(args.rep_ms) or args.rep_ms <= 0:
