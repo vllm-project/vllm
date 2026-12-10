@@ -6,14 +6,11 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
 from vllm.utils.flashinfer import (
     flashinfer_quant_nvfp4_8x4_sf_layout,
 )
-
-logger = init_logger(__name__)
 
 current_platform.import_kernels()
 
@@ -335,11 +332,13 @@ def fused_qk_norm_rope(
     eps: float,
     q_weight: torch.Tensor,
     k_weight: torch.Tensor,
-    cos_sin_cache: torch.Tensor,
+    cos_sin_cache: torch.Tensor | None,
     is_neox: bool,
-    position_ids: torch.Tensor,
+    position_ids: torch.Tensor | None,
     forced_token_heads_per_warp: int = -1,
 ) -> None:
+    """Per-head Q/K RMSNorm then RoPE, in place on `qkv`. Without
+    `cos_sin_cache` and `position_ids` only the norm is applied (NoPE)."""
     torch.ops._C.fused_qk_norm_rope(
         qkv,
         num_heads_q,
@@ -748,6 +747,38 @@ def moe_w4a8_decode_rdna3(
         w2,
         w2_scale,
         w2_zp,
+    )
+
+
+def moe_q4_wmma_gemm_rdna3(
+    a: torch.Tensor,
+    c: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+    topk_weights: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    a_div: int,
+    output_topk: int,
+    block_size_m: int,
+    use_v2_format: bool,
+) -> None:
+    torch.ops._rocm_C.moe_q4_wmma_gemm_rdna3(
+        a,
+        c,
+        w,
+        scales,
+        qzeros,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        a_div,
+        output_topk,
+        block_size_m,
+        use_v2_format,
     )
 
 
@@ -2089,6 +2120,31 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         return torch.empty((a.size(0), b_q.size(0)), dtype=a.dtype, device=a.device)
 
 
+def wvSplitK_int8(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    scale: torch.Tensor,
+    cu_count: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.wvSplitK_int8(weight, activation, scale, bias, cu_count)
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int8"):
+
+    @register_fake("_rocm_C::wvSplitK_int8")
+    def _wvSplitK_int8_fake(
+        in_a: torch.Tensor,
+        in_b: torch.Tensor,
+        in_scale: torch.Tensor,
+        in_bias: torch.Tensor | None,
+        CuCount: int,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (in_b.size(0), in_a.size(0)), dtype=in_b.dtype, device=in_b.device
+        )
+
+
 def wvSplitKrc(
     a: torch.Tensor, b: torch.Tensor, cu_count: int, bias: torch.Tensor = None
 ) -> torch.Tensor:
@@ -2782,9 +2838,12 @@ def fused_muse_spark_qknorm_rope_kv_insert(
     v_scale: torch.Tensor | None = None,
     q_fp8_out: torch.Tensor | None = None,
     q_scale: torch.Tensor | None = None,
+    q_weight: torch.Tensor | None = None,
+    k_weight: torch.Tensor | None = None,
 ) -> None:
-    """In-place weightless QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
+    """In-place QK RMSNorm + GPT-J RoPE, optionally writing k/v to cache.
 
+    The norm is weightless unless fp32 `q_weight` and `k_weight` are given.
     When `kv_cache` is given, the caller must skip the attention layer's own KV write.
     With `q_fp8_out`, write scaled E4M3 Q there instead of rewriting Q in `qkv`.
     """
@@ -2805,6 +2864,8 @@ def fused_muse_spark_qknorm_rope_kv_insert(
         v_scale,
         q_fp8_out,
         q_scale,
+        q_weight,
+        k_weight,
     )
 
 
@@ -3011,7 +3072,10 @@ def fused_gdn_decode_post_conv_mtp(
     scale: float = 128**-0.5,
     norm_eps: float = 1e-5,
     output_gate_activation: str = "silu",
+    enable_pdl: bool = False,
 ) -> torch.Tensor:
+    """When enable_pdl=True (SM90+), state and metadata may load before waiting
+    on the predecessor writing mixed_qkv."""
     if out is None:
         out = torch.empty_like(output_gate)
     torch.ops._C.fused_gdn_decode_post_conv_mtp(
@@ -3030,6 +3094,7 @@ def fused_gdn_decode_post_conv_mtp(
         scale,
         norm_eps,
         output_gate_activation,
+        enable_pdl,
     )
     return out
 

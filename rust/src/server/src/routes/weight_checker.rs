@@ -86,7 +86,7 @@ pub async fn weight_checker(
         },
         WeightCheckerAction::Compare => {
             let baseline = body.baseline.ok_or_else(|| {
-                ApiError::invalid_body("action='compare' requires a 'baseline' object")
+                ApiError::json_parse_error("action='compare' requires a 'baseline' object", None)
             })?;
             let mismatches = mismatches(&weight_checksums(client, body.model).await?, &baseline);
             WeightCheckerResponse::Compare {
