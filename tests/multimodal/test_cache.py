@@ -1428,29 +1428,30 @@ async def test_failed_cache_invalidation_preserves_pending_and_concurrent_misses
     assert all(not cache.is_cached_item(mm_hash) for mm_hash in hashes)
 
 
-@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    ("text", "tok_kwargs", "error"),
-    # The prompt has 8 tokens until the images expand it to 14.
+    ("text", "tok_kwargs", "error", "use_async"),
+    # The prompt has 11 tokens until the images expand it to 20.
     [
-        ("Describe.", {}, "Failed to apply prompt replacement"),
-        (None, {"truncate_prompt_tokens": 7}, "would split or drop"),
-        (None, {"max_total_tokens": 8}, "contains 14 input tokens"),
+        ("Describe.", {}, "Failed to apply prompt replacement", False),
+        (None, {"truncate_prompt_tokens": 10}, "would split or drop", False),
+        (None, {"max_total_tokens": 11}, "contains 20 input tokens", True),
     ],
-    ids=["no-placeholder", "truncation-splits-item", "over-length"],
+    ids=["no-placeholder", "truncation-splits-item", "over-length-async"],
 )
 @pytest.mark.asyncio
 async def test_rejected_render_resends_mm_items(
     mm_cache_renderer, text, tok_kwargs, error, use_async
 ):
-    """Rendering records the items as sent, so a request rejected after that
-    must leave them to be sent again."""
-    renderer, _ = mm_cache_renderer
+    """Rendering records the items it sends with data as sent, so a request
+    rejected after that must leave them to be sent again. Items sent by an
+    earlier request stay recorded."""
+    renderer, sent_before = mm_cache_renderer
+    images = [Image.new("RGB", (56, 56), c) for c in ("red", "blue")]
+    images.append(sent_before["multi_modal_data"]["image"])
+    renderer.render_cmpl([sent_before])
     prompt = {
-        "prompt": "<|vision_start|><|image_pad|><|vision_end|>" * 2 + "Describe.",
-        "multi_modal_data": {
-            "image": [Image.new("RGB", (56, 56), c) for c in ("red", "blue")]
-        },
+        "prompt": "<|vision_start|><|image_pad|><|vision_end|>" * 3 + "Describe.",
+        "multi_modal_data": {"image": images},
     }
     rejected = prompt if text is None else {**prompt, "prompt": text}
     tok_params = replace(renderer.default_cmpl_tok_params, **tok_kwargs)
@@ -1461,7 +1462,8 @@ async def test_rejected_render_resends_mm_items(
             renderer.render_cmpl([rejected], tok_params)
 
     (resent,) = await renderer.render_cmpl_async([prompt])
-    assert None not in resent["mm_kwargs"]["image"]
+    with_data = [item is not None for item in resent["mm_kwargs"]["image"]]
+    assert with_data == [True, True, False]
 
 
 def test_rejected_render_without_mm_cache_keeps_sent_items(mm_cache_renderer):

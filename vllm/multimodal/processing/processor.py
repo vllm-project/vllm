@@ -41,6 +41,7 @@ from ..inputs import (
     MultiModalKwargsItems,
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
+    mm_hashes_with_data,
 )
 from ..parse import MultiModalDataItems, MultiModalUUIDItems, VideoProcessorItems
 from .context import BaseProcessingInfo, TimingContext, profiling_media
@@ -2120,9 +2121,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                     mm_res=mm_res,
                 )
         except Exception:
-            # The cache recorded these items as sent, but this request is rejected.
+            # The cache recorded the new items as sent, but this request is rejected.
             if inputs.cache is not None:
-                for mm_hash in flatten_2d_lists(mm_res.hashes.values()):
+                for mm_hash in mm_hashes_with_data(mm_res.hashes, mm_res.kwargs):
                     inputs.cache.invalidate(mm_hash)
             raise
 
