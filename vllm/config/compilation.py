@@ -918,7 +918,7 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
-    local_cache_dir: str = field(default=None, init=False)  # type: ignore
+    local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
     fast_moe_cold_start: bool | None = None
@@ -1018,6 +1018,17 @@ class CompilationConfig:
             "cudagraph_copy_inputs",
         }
 
+        if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:
+            # Custom Inductor passes can read their source from disk in uuid().
+            ignored_factors.update(
+                {
+                    "compile_cache_save_format",
+                    "compile_ranges_endpoints",
+                    "dynamic_shapes_config",
+                    "inductor_passes",
+                    "inductor_compile_config",
+                }
+            )
         return get_compile_factors(self, ignored_factors)
 
     def __repr__(self) -> str:
@@ -1096,7 +1107,6 @@ class CompilationConfig:
         return value
 
     @field_validator(
-        "level",
         "mode",
         "cudagraph_mode",
         "max_cudagraph_capture_size",
@@ -1278,8 +1288,7 @@ class CompilationConfig:
         if self.mode is None:
             raise ValueError(
                 "No compilation mode is set. This method should only be "
-                "called via vllm config where the level is set if none is "
-                "provided."
+                "called via vllm config where the mode is set if none is provided."
             )
         if self.mode == CompilationMode.NONE:
             raise ValueError("No compilation mode is set.")
@@ -1327,7 +1336,7 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
-        self.compile_sizes = computed_compile_sizes  # type: ignore
+        self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
         self.cudagraph_capture_sizes.sort()

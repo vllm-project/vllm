@@ -749,8 +749,9 @@ def test_rust_frontend_receives_resolved_logging_config(
     monkeypatch, cli_args, level, formatter, warns
 ):
     """Logging arguments are not among the non-default args. The resolved
-    level and formatter reach --args-json as logging_config; the fields that
-    configure Python logging only are warned about."""
+    level and formatter reach the Rust frontend as `--logging-config`, outside
+    `--args-json`, since they are process-level; the fields that configure
+    Python logging only are warned about."""
     import subprocess as subprocess_mod
 
     from vllm.entrypoints.common.cli_args import make_arg_parser
@@ -801,8 +802,10 @@ def test_rust_frontend_receives_resolved_logging_config(
         sock.close()
 
     [(cmd, _)] = popen_calls
+    logging_config = json.loads(cmd[cmd.index("--logging-config") + 1])
+    assert logging_config == {"log_level": level, "formatter": formatter}
     args_json = json.loads(cmd[cmd.index("--args-json") + 1])
-    assert args_json["logging_config"] == {"log_level": level, "formatter": formatter}
+    assert "logging_config" not in args_json
     assert warning.called == warns
 
 
@@ -818,7 +821,17 @@ def test_rust_frontend_receives_resolved_logging_config(
                 "VLLM_HTTP_MAX_REQUEST_BODY_SIZE": "0",
                 "VLLM_LOG_STATS_INTERVAL": "inf",
                 "VLLM_ENABLE_COHERE_API": "1",
+                "VLLM_USE_MODELSCOPE": "True",
+                "VLLM_REQUEST_BODY_LOG_LEVEL": "info",
+                "VLLM_LORA_RESOLVER_CACHE_DIR": "/loras",
+                "VLLM_LORA_RESOLVER_HF_REPO_LIST": "org/adapters",
+                "VLLM_MEDIA_CACHE": "/tmp/media",
+                "VLLM_MEDIA_FETCH_MAX_RETRIES": "1",
+                "VLLM_MAX_IMAGE_PIXELS": "1000000",
+                "VLLM_VIDEO_LOADER_BACKEND": "opencv",
+                "VLLM_MAX_MEDIA_PREPROCESSING_BYTES": "0",
                 "VLLM_MAX_TOKENIZE_TOKENS": "4096",
+                "VLLM_MAX_COMPLETION_PROMPTS": " 5 ",
                 "VLLM_API_KEY": "env-key",
             },
             {
@@ -827,21 +840,42 @@ def test_rust_frontend_receives_resolved_logging_config(
                 "http_max_request_body_size": 0,
                 "log_stats_interval": sys.float_info.max,
                 "enable_cohere_api": True,
+                "use_modelscope": True,
+                "request_body_log_level": "INFO",
+                "lora_resolver_cache_dir": "/loras",
+                "lora_resolver_hf_repo_list": "org/adapters",
+                "media_cache": "/tmp/media",
+                "media_fetch_max_retries": 1,
+                "max_image_pixels": 1000000,
+                "video_loader_backend": "opencv",
+                "max_media_preprocessing_bytes": 0,
                 "max_tokenize_tokens": 4096,
+                "max_completion_prompts": 5,
                 "api_key": "env-key",
             },
         ),
-        # Off values leave a feature the Rust frontend refuses disabled.
+        # Off values are passed too; unset values are left out.
         (
             [],
             {
                 "VLLM_SERVER_DEV_MODE": "0",
                 "VLLM_ENABLE_COHERE_API": "0",
                 "VLLM_ENABLE_RESPONSES_API_STORE": "0",
+                "VLLM_USE_MODELSCOPE": "false",
+                "VLLM_ENFORCE_STRICT_TOOL_CALLING": "False",
+                "VLLM_MEDIA_URL_ALLOW_REDIRECTS": "0",
+                "VLLM_MEDIA_CACHE": "",
                 "VLLM_MAX_TOKENIZE_TOKENS": " ",
                 "VLLM_API_KEY": "",
             },
-            {},
+            {
+                "server_dev_mode": False,
+                "enable_cohere_api": False,
+                "enable_responses_api_store": False,
+                "use_modelscope": False,
+                "enforce_strict_tool_calling": False,
+                "media_url_allow_redirects": False,
+            },
         ),
         # The CLI flag takes precedence over the environment variable.
         (

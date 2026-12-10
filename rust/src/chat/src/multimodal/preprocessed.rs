@@ -19,7 +19,7 @@ const MAX_DEPTH: usize = 32;
 /// then stably sort features by their prompt offsets.
 /// Encoder cache identifiers are supplied by the producer, which must bind
 /// them to the feature content.
-pub(super) fn validate_features(features: &mut [MmFeatureSpec], prompt_len: usize) -> Result<()> {
+pub(crate) fn validate_features(features: &mut [MmFeatureSpec], prompt_len: usize) -> Result<()> {
     for feature in features.iter() {
         if feature.identifier.is_empty() {
             bail_invalid_preprocessed_multimodal!("feature identifier must be nonempty");
@@ -123,10 +123,10 @@ pub(super) fn validate_batching<'a>(
     Ok(())
 }
 
+/// Validate the inline fields of one item. The map may be empty: a pixel-less
+/// feature carries only the fields the engine reads besides the encoder, and
+/// a model may read none.
 fn validate_kwargs(kwargs: &MmKwargsItem) -> Result<()> {
-    if kwargs.is_empty() {
-        bail_invalid_preprocessed_multimodal!("kwargs must contain at least one field");
-    }
     for (key, elem) in kwargs {
         if key.is_empty() {
             bail_invalid_preprocessed_multimodal!("kwargs field name must be nonempty");
@@ -216,6 +216,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: Some("processor-hash".to_owned()),
+            is_metadata_only: false,
         }
     }
 
@@ -371,6 +372,19 @@ mod tests {
                 Some(MmKwargValue::Tensor(tensor));
             assert!(info.prepare_preprocessed(vec![item], 4).is_err());
         }
+    }
+
+    /// A pixel-less item of a model that reads no fields besides the encoder
+    /// carries an empty kwargs map; only a missing map means cache-only.
+    #[test]
+    fn inline_features_accept_empty_kwargs() {
+        let info = qwen3_vl_info();
+        let mut item = feature(0, batched());
+        item.data = Some(BTreeMap::new());
+        assert_eq!(
+            info.prepare_preprocessed(vec![item.clone()], 4).unwrap(),
+            [item]
+        );
     }
 
     #[test]
