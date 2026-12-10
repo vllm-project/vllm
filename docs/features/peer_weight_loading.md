@@ -4,7 +4,7 @@ In multi-replica deployments of large models, restarting a failed replica or sca
 
 With `--load-format modelexpress`, vLLM uses [ModelExpress](https://github.com/ai-dynamo/modelexpress) (`ModelExpressModelLoader`) to register each healthy worker's post-processed GPU weight tensors with [NIXL](https://github.com/ai-dynamo/nixl) (UCX/RDMA) and publish lightweight address metadata to a `modelexpress-server`. New or restarted replicas with matching parallelism pull their sharded GPU tensors directly from a live serving peer over RDMA or NVLink:
 
-- **Zero serving interruption on the donor**: One-sided RDMA reads copy weights directly from the donor's GPU memory while the donor continues serving online traffic.
+- **Low donor impact during peer reads**: One-sided RDMA reads copy weights directly from the donor's GPU memory while the donor continues serving online traffic (in 5x NVIDIA H200 `TP=2` `Qwen2.5-0.5B-Instruct` and 8x NVIDIA H200 `TP=4`/`EP=4` `DeepSeek-V4.1-Flash` validation runs, donors served continuous requests with zero HTTP errors during peer pulls).
 - **Multi-GPU and multi-node support**: Works across tensor, pipeline, and expert parallelism (`TP`, `PP`, `EP`). Each recovering worker pulls only its corresponding partition from a matching peer worker, without the single-GPU or network-socket restrictions of CRIU-based [Initialized Engine Snapshots](initialized_snapshots.md).
 - **Atomic readiness**: Weights are transferred during model loading before the HTTP server binds `/health`, so partially initialized replicas are never exposed to a load balancer.
 
@@ -22,12 +22,12 @@ With `--load-format modelexpress`, vLLM uses [ModelExpress](https://github.com/a
 
 ## Prerequisites
 
-1. **Metadata server**: Run a `modelexpress-server` reachable by all replicas (it stores only worker tensor addresses and source identities, not weight data).
-2. **Python packages**: Install the ModelExpress client and the NIXL runtime matching your CUDA version (for example, `nixl-cu12` or `nixl-cu13`) in the vLLM environment:
+1. **Metadata server**: Run a `modelexpress-server` reachable by all replicas (it stores only worker tensor addresses and source identities, not weight data). For authenticated deployments, configure server and client tokens per ModelExpress's [ServiceAccount Authentication](https://github.com/ai-dynamo/modelexpress/blob/main/docs/DEPLOYMENT.md#serviceaccount-authentication) and [Client Authentication](https://github.com/ai-dynamo/modelexpress/blob/main/docs/CONFIGURATION.md#client-authentication) guides.
+2. **Python packages**: Install the ModelExpress client from commit `79fdf11251660bfea4fb4127ca01edbb63a01f53` or newer (which includes `MX_LOAD_STRATEGY_CHAIN=RDMA_ONLY` from `ai-dynamo/modelexpress#1068`; PyPI `modelexpress==0.8.0` predates it) and the NIXL runtime matching your CUDA version (for example, `nixl-cu12` or `nixl-cu13`):
 
 ```bash
 uv pip install \
-    "git+https://github.com/ai-dynamo/modelexpress@main#subdirectory=modelexpress_client/python" \
+    "git+https://github.com/ai-dynamo/modelexpress@79fdf11251660bfea4fb4127ca01edbb63a01f53#subdirectory=modelexpress_client/python" \
     nixl
 ```
 
@@ -47,16 +47,19 @@ vllm serve Qwen/Qwen3-32B \
     --port 8000
 ```
 
-When no peer exists yet for this identity, the first replica loads weights from the underlying model source once, runs post-load processing, registers its GPU tensor shards with NIXL, and publishes its metadata to `modelexpress-server`.
+When no peer exists yet for this identity, the default `INFERENCE` strategy chain loads weights from the underlying model source once, runs post-load processing, registers its GPU tensor shards with NIXL, and publishes its metadata to `modelexpress-server`.
 
 ### 2. Scale out or recover a crashed replica from a live peer
 
-Start additional replicas (or respawn a crashed replica on a replacement node) with the same model, parallelism configuration, and `MX_MODEL_REVISION`. Setting `MX_LOAD_STRATEGY_CHAIN=INFERENCE` instructs ModelExpress to pull from an existing GPU peer:
+Start additional replicas (or respawn a crashed replica on a replacement node) with the same model, parallelism configuration, and `MX_MODEL_REVISION`.
+
+- By default (`MX_LOAD_STRATEGY_CHAIN="INFERENCE"`), ModelExpress follows a **peer-first** chain: it pulls over RDMA from a matching live GPU peer when one is available, and falls back to storage loading if no peer matches.
+- To **require** a live peer pull and fail fast instead of falling back to storage (recommended when verifying peer topology, and required in RL deployments where storage holds stale base weights), set `MX_LOAD_STRATEGY_CHAIN="RDMA_ONLY"` (see [RDMA-only loading](https://github.com/ai-dynamo/modelexpress/blob/main/docs/DEPLOYMENT.md#rdma-only-loading)):
 
 ```bash
 export MX_SERVER_ADDRESS="10.0.0.10:8001"
 export MX_MODEL_REVISION="prod-v1"
-export MX_LOAD_STRATEGY_CHAIN="INFERENCE"
+export MX_LOAD_STRATEGY_CHAIN="RDMA_ONLY"  # or omit to allow storage fallback via INFERENCE
 
 vllm serve Qwen/Qwen3-32B \
     --tensor-parallel-size 4 \
@@ -78,7 +81,7 @@ ModelExpress matches donors and receivers using a content-addressed `SourceIdent
 - Model revision (`MX_MODEL_REVISION`, or a pinned 40-character Hugging Face commit SHA via `--revision`)
 
 !!! warning
-    If any identity field differs between the donor and the restarting replica (for example, `MX_MODEL_REVISION` is unset when loading from a local directory, or `--tensor-parallel-size` changed), the replica will not match the live peer and may fall back to cold storage loading. Always pin `MX_MODEL_REVISION` (and `MX_MODEL_NAME_OVERRIDE` if host mount paths vary) across a replica pool.
+    If any identity field differs between the donor and the restarting replica (for example, `MX_MODEL_REVISION` is unset when loading from a local directory, or `--tensor-parallel-size` changed), the replica will not match the live peer: `RDMA_ONLY` raises an error at startup, while the default `INFERENCE` chain falls back to cold storage loading. Always pin `MX_MODEL_REVISION` (and `MX_MODEL_NAME_OVERRIDE` if host mount paths vary) across a replica pool.
 
 ### Colocated Replicas on the Same Host (Port Isolation)
 
@@ -102,9 +105,6 @@ vllm serve ... --tensor-parallel-size 2 --load-format modelexpress --port 8001
 
 For standard online serving where weights are static, peer recovery ends as soon as `/health` returns `200`.
 
-In reinforcement learning (RL) rollouts where a trainer continuously mutates weights in place (for example, via `--weight-transfer-config '{"backend": "nccl"}'`), `--load-format modelexpress` automatically serves the donor's **latest in-place updated GPU weights** to recovering peers. Only two extra control-plane steps are required after startup:
+In reinforcement learning (RL) rollouts where a trainer continuously mutates weights in place (`VLLM_RELOAD_MODE=direct`, for example via `--weight-transfer-config '{"backend": "nccl"}'`), `--load-format modelexpress` with `MX_LOAD_STRATEGY_CHAIN=RDMA_ONLY` pulls the donor's **latest in-place updated GPU weights**. Recovering an RL replica adds digest verification via `POST /weight_checker` (`"match": true`), version stamping via `POST /update_weight_version`, and rebuilding the stateful weight-transfer group.
 
-1. Align the recovered replica's reported version via `POST /update_weight_version`.
-2. Tear down the broken transfer communicator and re-initialize the weight-transfer group (such as NCCL) to include the recovered replica for subsequent training steps.
-
-See [Rollout Fault Tolerance and Replica Recovery](../training/fault_tolerance.md) for the complete RL lifecycle and control-plane code example.
+See [Rollout Fault Tolerance and Replica Recovery](../training/fault_tolerance.md) for the complete RL lifecycle, fencing requirements, and failure-recovery code example.
