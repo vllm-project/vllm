@@ -1651,11 +1651,48 @@ presets:
           lookup_async: true
           load_async: true
           lazy_recheck_async: true
+    companion_overrides:
+      kv_offload:umbp:
+        description: >-
+          SSD-tiered UMBP server for this lane: a 64 GB DRAM pool over local NVMe.
+          Run it inside the preset's pinned image with all node GPUs, --ipc=host,
+          the NVMe filesystem mounted and --ulimit memlock=-1:-1; wait for
+          `[StandaloneServer] listening` before starting vllm serve.
+        env:
+          UMBP_DRAM_CAPACITY: '64000000000'
+          UMBP_SSD_EVICTED_TRACK_KEYS: '2000000'
+          SSD_BYTES: '2000000000000'
+          STAGING_SLOTS: '262144'
+          SSD_ROOT: /mnt/nvme/umbp
+          SHARD_COUNT: '8'
+          SOCKET_DIR: /dev/shm/umbp
+        command: |
+          # SSD_ROOT must be a dedicated directory on local NVMe (not tmpfs); SSD_BYTES
+          # is the total across all shards. Remove only this run's cache.* directory
+          # after both processes stop.
+          set -eo pipefail
+          mkdir -p "$SSD_ROOT" "$SOCKET_DIR"
+          test "$(df -T "$SSD_ROOT" | awk 'NR==2 {print $2}')" != tmpfs
+          test "$(df -B1 --output=avail "$SSD_ROOT" | tail -1)" -ge "$SSD_BYTES"
+          CACHE_DIR=$(mktemp -d "$SSD_ROOT/cache.XXXXXXXX")
+          SHARDS=""
+          for ((i=0; i<SHARD_COUNT; i++)); do
+            mkdir -p "$CACHE_DIR/s$i"
+            SHARDS+="${SHARDS:+,}$CACHE_DIR/s$i"
+          done
+          printf '{"backends":{"dram":{"type":"dram","capacity":"%sB"},"ssd":{"type":"ssd","capacity":"%sB","path":"%s","staging_slots":%s}},"tiers":[{"name":"hot","backends":{"dram":1},"offload_to":["ssd"],"offload_trigger":"on_evict","high_watermark":0.95,"low_watermark":0.9},{"name":"cold","backends":{"ssd":1},"high_watermark":0.95,"low_watermark":0.9}]}' \
+            "$UMBP_DRAM_CAPACITY" "$SSD_BYTES" "$SHARDS" "$STAGING_SLOTS" > "$SOCKET_DIR/policy.json"
+          export UMBP_BACKEND_POLICY="$SOCKET_DIR/policy.json"
+          export UMBP_STANDALONE_ADDRESS="unix://$SOCKET_DIR/standalone.grpc.sock"
+          export UMBP_DRAM_USE_HUGEPAGES=0 UMBP_SSD_ENABLED=0
+          export UMBP_EMBEDDED_DRAM_PAGE_SIZE=65536 UMBP_DISTRIBUTED_DRAM_PAGE_SIZE=65536
+          export UMBP_SSD_SEGMENT_SIZE=67108864 UMBP_SSD_DURABILITY=relaxed UMBP_SSD_DIRECT_IO=1 UMBP_SSD_VERIFY_CRC=1
+          export UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES=0 UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH=0 MORI_UMBP_LOG_LEVEL=INFO
+          MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
+          export LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$MORI_DIR/umbp_standalone_server" "$UMBP_STANDALONE_ADDRESS"
     points:
       c32_2tb:
-        json_args:
-          '--speculative-config':
-            num_speculative_tokens: 7
         label: 32 (2 TB, lazy)
         concurrency: 32
         args:
@@ -1665,6 +1702,9 @@ presets:
           - '64'
         env:
           UMBP_COALESCE_RANGES: '1'
+        json_args:
+          '--speculative-config':
+            num_speculative_tokens: 7
       c64_2tb:
         label: 64 (2 TB, lazy)
         concurrency: 64
@@ -1689,6 +1729,10 @@ presets:
         env:
           UMBP_COALESCE_RANGES: '1'
           UMBP_TORCH_CAP_RESERVE_GIB: '4'
+        companion_overrides:
+          kv_offload:umbp:
+            env:
+              STAGING_SLOTS: '1048576'
       c96_6tb:
         label: 96 (6 TB, eager)
         concurrency: 96
@@ -1705,6 +1749,12 @@ presets:
             kv_connector_extra_config:
               lazy_offload: false
               lazy_recheck_async: null
+        companion_overrides:
+          kv_offload:umbp:
+            env:
+              SSD_BYTES: '6000000000000'
+              STAGING_SLOTS: '1048576'
+              UMBP_SSD_EVICTED_TRACK_KEYS: null
     runbook: |
       These points passed the [InferenceX sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48256787494).
       The pinned image includes the UMBP allocator-cap fix and its ROCm memory-query dependency.
@@ -1722,53 +1772,11 @@ presets:
       | c96_2tb | 2000000000000 | 1048576 | 64 GiB | lazy |
       | c96_6tb | 6000000000000 | 1048576 | 64 GiB | eager |
 
-      Run the service below **instead of the generic DRAM-only UMBP Server tab**, inside the preset's
-      pinned image. Give the server access to all node GPUs, share `/dev/shm` with the engine through
-      `--ipc=host`, mount the local NVMe filesystem, and allow pinned memory with `--ulimit memlock=-1:-1`.
-      Set the parameters below for the available storage and the desired pool; no concurrency value
-      is needed by the server. Use a dedicated SSD directory and one service per socket.
-      The measured lazy runs additionally exported `UMBP_SSD_EVICTED_TRACK_KEYS=2000000`; the eager run
-      left that variable unset. The example below sets it for lazy offloading; for the eager configuration,
-      replace that export with `unset UMBP_SSD_EVICTED_TRACK_KEYS`. This controls evicted-key tracking,
-      not the engine's lazy/eager mode.
-
-      ```bash
-      export UMBP_DRAM_CAPACITY=64000000000
-      export UMBP_SSD_EVICTED_TRACK_KEYS=2000000
-      SSD_BYTES=2000000000000
-      STAGING_SLOTS=262144
-      SSD_ROOT=/mnt/nvme/umbp
-      SHARD_COUNT=8
-      SOCKET_DIR=/dev/shm/umbp
-
-      set -eo pipefail
-      mkdir -p "$SSD_ROOT" "$SOCKET_DIR"
-      test "$(df -T "$SSD_ROOT" | awk 'NR==2 {print $2}')" != tmpfs
-      test "$(df -B1 --output=avail "$SSD_ROOT" | tail -1)" -ge "$SSD_BYTES"
-      CACHE_DIR=$(mktemp -d "$SSD_ROOT/cache.XXXXXXXX")
-      SHARDS=""
-      for ((i=0; i<SHARD_COUNT; i++)); do
-        mkdir -p "$CACHE_DIR/s$i"
-        SHARDS+="${SHARDS:+,}$CACHE_DIR/s$i"
-      done
-      printf '{"backends":{"dram":{"type":"dram","capacity":"%sB"},"ssd":{"type":"ssd","capacity":"%sB","path":"%s","staging_slots":%s}},"tiers":[{"name":"hot","backends":{"dram":1},"offload_to":["ssd"],"offload_trigger":"on_evict","high_watermark":0.95,"low_watermark":0.9},{"name":"cold","backends":{"ssd":1},"high_watermark":0.95,"low_watermark":0.9}]}' \
-        "$UMBP_DRAM_CAPACITY" "$SSD_BYTES" "$SHARDS" "$STAGING_SLOTS" > "$SOCKET_DIR/policy.json"
-      export UMBP_BACKEND_POLICY="$SOCKET_DIR/policy.json"
-      export UMBP_STANDALONE_ADDRESS="unix://$SOCKET_DIR/standalone.grpc.sock"
-      export UMBP_DRAM_USE_HUGEPAGES=0 UMBP_SSD_ENABLED=0
-      export UMBP_EMBEDDED_DRAM_PAGE_SIZE=65536 UMBP_DISTRIBUTED_DRAM_PAGE_SIZE=65536
-      export UMBP_SSD_SEGMENT_SIZE=67108864 UMBP_SSD_DURABILITY=relaxed UMBP_SSD_DIRECT_IO=1 UMBP_SSD_VERIFY_CRC=1
-      export UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES=0 UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH=0 MORI_UMBP_LOG_LEVEL=INFO
-      MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
-      export LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-      "$MORI_DIR/umbp_standalone_server" "$UMBP_STANDALONE_ADDRESS"
-      ```
-
-      The engine's connector endpoint must match `UMBP_STANDALONE_ADDRESS`. Wait for
-      `[StandaloneServer] listening` before starting the engine, and keep the server running until
-      the engine stops. `UMBP_SSD_ENABLED=0` disables the legacy SSD setup; the backend policy enables
-      the SSD tier. The cache uses relaxed durability. After stopping both processes, remove only
-      the `cache.*` directory created for this service instance.
+      Each point's UMBP Server tab sets these values. The measured lazy runs exported
+      `UMBP_SSD_EVICTED_TRACK_KEYS=2000000` and the eager run left it unset; it controls evicted-key
+      tracking, not the engine's lazy/eager mode. `UMBP_SSD_ENABLED=0` disables the legacy SSD setup;
+      the backend policy enables the SSD tier. The cache uses relaxed durability, so start each run
+      in a fresh `cache.*` directory, as the server tab does.
 
   # MI355X AgentX 1P2D: one TP4 prefill engine feeds two TP4 decode engines over Mooncake
   # RDMA, on the image and engine settings of mi355x_agentx above.
