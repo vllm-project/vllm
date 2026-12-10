@@ -222,8 +222,10 @@ Indexer KV is transferred to its GPU cache group.
 
 HiSparse does not keep a private CPU copy of indexer KV. The indexer remains a
 normal prefix-cacheable GPU cache group. If `OffloadingConnector` is configured
-with HiSparse, it stores and restores that group through the generic KV
-offloading path; HiSparse continues to own only the main sparse-attention host tier.
+with HiSparse, it stores and restores that group, and every other
+prefix-cacheable group that is not host-resident (such as the linear-attention
+state of hybrid models), through the generic KV offloading path; HiSparse
+continues to own only the main sparse-attention host tier.
 
 The two prefix sources can have different hit lengths. When the HiSparse host
 prefix extends beyond the device indexer prefix, the scheduler asks
