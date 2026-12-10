@@ -1812,6 +1812,26 @@ class ModelConfig:
                         f"dcp_size // pcp_size ({dcp_over_tp}) for GQA/MQA."
                     )
 
+                # A DCP group covers dcp_over_tp consecutive TP ranks, and
+                # each run of replicas_per_head consecutive TP ranks holds one
+                # KV head. Attention gathers the group's queries and runs them
+                # against each rank's own KV head, so a group that straddles
+                # two runs would attend queries against the wrong head.
+                if replicas_per_head % dcp_over_tp != 0:
+                    dcp_desc = (
+                        "`--decode-context-parallel-size` "
+                        f"({decode_context_parallel_size})"
+                        if prefill_context_parallel_size == 1
+                        else f"dcp_size // pcp_size ({dcp_over_tp})"
+                    )
+                    raise ValueError(
+                        f"{dcp_desc} must divide the number of TP ranks that "
+                        f"share each KV head ({replicas_per_head}) for "
+                        f"`--tensor-parallel-size` ({tensor_parallel_size}) and "
+                        f"{total_num_kv_heads} model KV heads; otherwise a DCP "
+                        "group holds two KV heads."
+                    )
+
         # torch_shm uses a single IPC queue to rank 0; DP>1 is
         # incompatible because API servers can't know which
         # CoreEngine the scheduler will assign work to. TP>1 is
