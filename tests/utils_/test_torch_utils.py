@@ -1,26 +1,58 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import numpy as np
 import pytest
 import torch
 
 from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
+    LayerName,
+    async_tensor_h2d,
     available_cpu_count,
     common_broadcastable_dtype,
     current_stream,
     fp8_k_nvfp4_v_cache_split_views,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
-    is_quantized_kv_cache,
     set_default_torch_dtype,
+    set_random_seed,
     set_torch_threads_for_runtime,
     startup_omp_num_threads,
+    weak_ref_tensors,
 )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_weak_ref_tensors_does_not_keep_nested_tensors_alive() -> None:
+    # CUDA graph wrappers weak-ref model outputs such as
+    # (hidden_states, [aux_hidden_states, ...]); no tensor may stay pinned.
+    # Inductor graph partition outputs can also carry hoisted LayerNames.
+    hidden, aux = (torch.empty(1 << 20, device="cuda") for _ in range(2))
+    layer_name = LayerName("model.layers.0.self_attn.attn")
+    out = weak_ref_tensors((hidden, [aux], 3, layer_name))
+    assert isinstance(out, tuple)
+    weak_hidden, weak_list, size, name = out
+    assert isinstance(weak_list, list) and size == 3 and name is layer_name
+    assert weak_hidden.data_ptr() == hidden.data_ptr()
+    assert weak_list[0].data_ptr() == aux.data_ptr()
+    nbytes = hidden.nbytes + aux.nbytes
+    allocated = torch.accelerator.memory_allocated()
+    del hidden, aux
+    assert torch.accelerator.memory_allocated() == allocated - nbytes
+
+
+def test_weak_ref_tensors_rejects_unknown_nested_types() -> None:
+    with pytest.raises(ValueError):
+        weak_ref_tensors((1, [None]))
 
 
 def test_nvfp4_4over6_cache_dtype() -> None:
     from vllm.config.cache import CacheConfig
-    from vllm.v1.kv_cache_interface import KVQuantMode, get_kv_quant_mode
+    from vllm.v1.kv_cache_interface import (
+        KVQuantMode,
+        get_kv_quant_mode,
+        is_quantized_kv_cache,
+    )
 
     cache_config = CacheConfig(cache_dtype="nvfp4_4over6")
 
@@ -45,7 +77,11 @@ def test_set_default_torch_dtype_restores_dtype_after_exception() -> None:
 
 def test_fp8_k_nvfp4_v_cache_dtype() -> None:
     from vllm.config.cache import CacheConfig
-    from vllm.v1.kv_cache_interface import KVQuantMode, get_kv_quant_mode
+    from vllm.v1.kv_cache_interface import (
+        KVQuantMode,
+        get_kv_quant_mode,
+        is_quantized_kv_cache,
+    )
 
     cache_config = CacheConfig(cache_dtype="fp8_k_nvfp4_v")
 
@@ -55,21 +91,25 @@ def test_fp8_k_nvfp4_v_cache_dtype() -> None:
 
 
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
-@pytest.mark.parametrize("head_size", [128, 256])
-def test_fp8_k_nvfp4_v_cache_split_views(layout: str, head_size: int) -> None:
-    num_pages, block_size, num_heads = 2, 64, 4
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@pytest.mark.parametrize("num_heads", [1, 2, 4, 8])
+@pytest.mark.parametrize("padding", [0, 16])
+def test_fp8_k_nvfp4_v_cache_split_views(
+    layout: str, head_size: int, num_heads: int, padding: int
+) -> None:
+    num_pages, block_size = 2, 64
     value_dim = head_size // 2
     scale_dim = head_size // 16
     total_dim = head_size + value_dim + scale_dim
 
-    if layout == "NHD":
-        physical = torch.zeros(
-            num_pages, block_size, num_heads, total_dim, dtype=torch.uint8
-        )
-    else:
-        physical = torch.zeros(
-            num_pages, num_heads, block_size, total_dim, dtype=torch.uint8
-        )
+    items_per_page = block_size * num_heads
+    widths = [items_per_page * d for d in (head_size, value_dim, scale_dim)]
+    # Model a layer view into a wider row with other data on both sides.
+    page_end = padding + sum(widths)
+    rows = torch.zeros(num_pages, page_end + padding, dtype=torch.uint8)
+    payload = rows[:, padding:page_end]
+    inner = (block_size, num_heads) if layout == "NHD" else (num_heads, block_size)
+    physical = payload.view(num_pages, *inner, total_dim)
 
     key, value, value_scale = fp8_k_nvfp4_v_cache_split_views(physical, head_size)
     assert key.shape == (*physical.shape[:3], head_size)
@@ -79,9 +119,13 @@ def test_fp8_k_nvfp4_v_cache_split_views(layout: str, head_size: int) -> None:
     assert value.dtype == torch.uint8
     assert value_scale.dtype == torch.float8_e4m3fn
 
-    items_per_page = block_size * num_heads
-    assert value.storage_offset() == items_per_page * head_size
-    assert value_scale.storage_offset() == items_per_page * (head_size + value_dim)
+    assert all(t.stride(0) == rows.stride(0) for t in (key, value, value_scale))
+    for marker, view in enumerate((key, value, value_scale), 1):
+        view[1].view(torch.uint8).fill_(marker)
+    for marker, region in enumerate(payload[1].split(widths), 1):
+        assert (region == marker).all()
+    assert not rows[0].any()
+    assert not rows[1, :padding].any() and not rows[1, page_end:].any()
 
 
 def test_fp8_k_nvfp4_v_cache_split_views_rejects_invalid_input() -> None:
@@ -137,6 +181,10 @@ def test_is_lossless_cast(src_dtype, tgt_dtype, expected_result):
         ([torch.bool, torch.int8], torch.int8),
         ([torch.bool, torch.int8, torch.float16], torch.float16),
         ([torch.bool, torch.int8, torch.float16, torch.complex32], torch.complex32),  # noqa: E501
+        # Neither is a lossless cast target for the other
+        ([torch.float16, torch.bfloat16], torch.bfloat16),
+        ([torch.bfloat16, torch.float16], torch.bfloat16),
+        ([torch.bfloat16, torch.float8_e4m3fn], torch.bfloat16),
     ],
 )
 def test_common_broadcastable_dtype(dtypes, expected_result):
@@ -243,3 +291,40 @@ def test_runtime_threads_override_vllm_set_omp_num_threads(
     torch.set_num_threads(3)
     set_torch_threads_for_runtime()
     assert torch.get_num_threads() == 1
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+)
+def test_async_tensor_h2d_staging(device):
+    """Staging must preserve values while normalizing dtype and layout."""
+    # Non-contiguous source with a dtype conversion: would previously sync.
+    src = torch.arange(12, dtype=torch.int64).reshape(3, 4).T
+    result = async_tensor_h2d(src, device=device, dtype=torch.int32)
+    assert result.dtype == torch.int32
+    assert result.is_contiguous()
+    assert torch.equal(result.cpu(), src.to(torch.int32))
+
+    # numpy and list sources still work.
+    assert torch.equal(
+        async_tensor_h2d(np.arange(4, dtype=np.int64), device=device),
+        torch.arange(4, device=device),
+    )
+    assert torch.equal(
+        async_tensor_h2d([1, 2, 3], device=device, dtype=torch.int32),
+        torch.tensor([1, 2, 3], dtype=torch.int32, device=device),
+    )
+
+
+def test_set_random_seed_differs_per_data_parallel_index():
+    """Unseeded requests draw from the global RNGs; DP engines sharing the engine
+    seed must get distinct, reproducible streams, and index 0 keeps the seed."""
+
+    def draws(*args):
+        set_random_seed(*args)
+        return np.random.randint(2**31, size=4).tolist(), torch.rand(4).tolist()
+
+    assert draws(42, 0) == draws(42)
+    assert draws(42, 1) == draws(42, 1)
+    assert len({str(draws(42, i)) for i in range(4)}) == 4
+    assert draws(42, 1) != draws(43, 1)

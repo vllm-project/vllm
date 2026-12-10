@@ -16,7 +16,7 @@
 # limitations under the License.
 """Inference-only Idefics3 model compatible with HuggingFace weights."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAlias
 
 import torch
@@ -29,8 +29,9 @@ from transformers import (
 )
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -39,6 +40,7 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
@@ -51,6 +53,7 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
     cached_encode,
 )
+from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -69,13 +72,12 @@ from .utils import AutoWeightsLoader, maybe_prefix
 
 
 class Idefics3ImagePixelInputs(TensorSchema):
-    """
-    Dimensions:
-        - bn: Batch size * number of images
-        - bnp: Batch size * number of images * number of patches
-        - c: Number of channels (3)
-        - h: Height
-        - w: Width
+    """Dimensions:
+    - bn: Batch size * number of images
+    - bnp: Batch size * number of images * number of patches
+    - c: Number of channels (3)
+    - h: Height
+    - w: Width
     """
 
     type: Literal["pixel_values"]
@@ -85,11 +87,10 @@ class Idefics3ImagePixelInputs(TensorSchema):
 
 
 class Idefics3ImageEmbeddingInputs(TensorSchema):
-    """
-    Dimensions:
-        - bn: Batch size * number of images
-        - f: Image feature size
-        - h: Hidden size (must match the hidden size of language model backbone)
+    """Dimensions:
+    - bn: Batch size * number of images
+    - f: Image feature size
+    - h: Hidden size (must match the hidden size of language model backbone)
     """
 
     type: Literal["image_embeds"]
@@ -137,7 +138,7 @@ class Idefics3ProcessingInfo(BaseProcessingInfo):
             mm_kwargs=mm_kwargs,
         )
 
-        return num_patches
+        return max(num_patches, 1)
 
     def _get_image_token(self, processor: Idefics3Processor) -> tuple[str, str, str]:
         image_token = processor.image_token
@@ -221,51 +222,49 @@ class Idefics3DummyInputsBuilder(BaseDummyInputsBuilder[Idefics3ProcessingInfo])
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        num_images = mm_counts.get("image", 0)
         hf_processor = self.info.get_hf_processor()
         image_processor: Idefics3ImageProcessor = hf_processor.image_processor
         longest_edge = image_processor.max_image_size["longest_edge"]
-
-        image_overrides = mm_options.get("image")
 
         return {
             "image": self._get_dummy_images(
                 width=longest_edge,
                 height=longest_edge,
-                num_images=num_images,
-                overrides=image_overrides,
+                num_images=mm_counts.get("image", 0),
+                overrides=mm_options.get("image"),
             )
         }
 
 
 class Idefics3MultiModalProcessor(BaseMultiModalProcessor[Idefics3ProcessingInfo]):
-    def _apply_hf_processor_main(
+    def _get_hf_mm_inputs(
         self,
         mm_items: MultiModalDataItems,
-        hf_processor_mm_kwargs: Mapping[str, object],
-    ) -> BatchFeature:
-        valid_mm_items = mm_items.select(
-            {k for k, c in mm_items.get_all_counts().items() if c > 0}
-        )
-        mm_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
-
-        if not mm_data:
-            return BatchFeature(dict(passthrough_data))
+        hf_kwargs: Mapping[str, object],
+    ) -> HFMultiModalInputs:
+        hf_inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
 
         image_processor = self.info.get_hf_processor().image_processor
         if getattr(image_processor, "backend", "pil") == "pil":
-            hf_processor_mm_kwargs = {
-                "input_data_format": "channels_last",
-                **hf_processor_mm_kwargs,
-            }
+            hf_inputs = hf_inputs._replace(
+                hf_kwargs={
+                    "input_data_format": "channels_last",
+                    **hf_inputs.hf_kwargs,
+                }
+            )
 
-        processed_data = self.info.ctx.call_hf_processor(
-            self.info.get_hf_processor(**hf_processor_mm_kwargs),
-            mm_data,
-            hf_processor_mm_kwargs,
-        )
+        return hf_inputs
+
+    def _postprocess_hf_mm_data(
+        self,
+        mm_data: Mapping[str, object],
+        hf_processor_mm_kwargs: Mapping[str, object],
+        processed_data: BatchFeature,
+    ) -> BatchFeature:
+        if not mm_data:
+            return processed_data
 
         images = mm_data.get("images", [])
         mm_items = self.info.parse_mm_data({"image": images}, validate=False)
@@ -290,7 +289,11 @@ class Idefics3MultiModalProcessor(BaseMultiModalProcessor[Idefics3ProcessingInfo
         processed_data["pixel_values"].squeeze_(0)
         processed_data["pixel_attention_mask"].squeeze_(0)
 
-        processed_data.update(passthrough_data)
+        # The HF processor pads into a float32 buffer; restore raw uint8 pixels.
+        if self.info.ctx.get_mm_config().mm_device_do_normalize:
+            processed_data["pixel_values"] = processed_data["pixel_values"].to(
+                torch.uint8
+            )
 
         return processed_data
 
@@ -423,6 +426,7 @@ class Idefics3Model(nn.Module):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, "vision_model"),
         )
+        self.input_norm = build_mm_input_norm(vllm_config.model_config, layout="bchw")
         self.connector = Idefics3Connector(
             config,
             quant_config,
@@ -449,16 +453,9 @@ class Idefics3Model(nn.Module):
     ) -> torch.Tensor:
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
-        pixel_values = pixel_values.to(
-            dtype=self.vision_model.embeddings.patch_embedding.weight.dtype
-        )  # fp16 compatibility
-
         if remove_padding:
-            # Remove padding images - padding images are full 0.
-            nb_values_per_image = pixel_values.shape[1:].numel()
-            real_images_inds = (pixel_values == 0.0).sum(
-                dim=(-1, -2, -3)
-            ) != nb_values_per_image
+            # Remove padding images - padding images have no valid pixels.
+            real_images_inds = pixel_attention_mask.flatten(1).any(dim=1)
             with gpu_sync_allowed():
                 pixel_values = pixel_values[real_images_inds].contiguous()
 
@@ -468,6 +465,9 @@ class Idefics3Model(nn.Module):
                     real_images_inds
                 ].contiguous()
 
+        pixel_values = self.input_norm(
+            pixel_values, self.vision_model.embeddings.patch_embedding.weight.dtype
+        )
         patch_attention_mask = self.get_patch_attention_mask(pixel_attention_mask)
 
         # Get sequence from the vision encoder
@@ -526,7 +526,7 @@ class Idefics3Model(nn.Module):
 class Idefics3ForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsLoRA, SupportsEncoderCudaGraph
 ):
-    supports_encoder_cudagraph = True
+    supports_mm_device_do_normalize = True
 
     packed_modules_mapping = {
         "qkv_proj": [
@@ -722,6 +722,7 @@ class Idefics3ForConditionalGeneration(
         device: torch.device,
         dtype: torch.dtype,
         path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
     ):
         from vllm.v1.worker.encoder_cudagraph_defs import (
             EncoderCudaGraphCaptureInputs,
@@ -732,8 +733,13 @@ class Idefics3ForConditionalGeneration(
             (token_budget + self.model.image_seq_len - 1) // self.model.image_seq_len,
             1,
         )
-        dummy_pixel_values = torch.randn(
-            num_tiles, 3, image_size, image_size, device=device, dtype=dtype
+        dummy_pixel_values = torch.zeros(
+            num_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=self.model.input_norm.input_dtype or dtype,
         )
         dummy_pixel_attention_mask = torch.ones(
             num_tiles, image_size, image_size, device=device, dtype=torch.bool
@@ -771,14 +777,14 @@ class Idefics3ForConditionalGeneration(
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
         image_features = self.model.image_pixels_to_features(
-            inputs["pixel_values"],
-            pixel_attention_mask=inputs["pixel_attention_mask"],
+            values["pixel_values"],
+            pixel_attention_mask=values["pixel_attention_mask"],
             remove_padding=False,
-            position_ids=inputs["position_ids"],
+            position_ids=values["position_ids"],
         )
         image_features = self.model.connector(image_features)
         return image_features.flatten(0, 1)
@@ -827,29 +833,21 @@ class Idefics3ForConditionalGeneration(
         return loader.load_weights(weights)
 
     def get_mm_mapping(self) -> MultiModelKeys:
-        """
-        Get the module prefix in multimodal models
-        """
+        """Get the module prefix in multimodal models."""
         return MultiModelKeys.from_string_field(
             language_model="model.text_model",
             connector="model.connector",
             tower_model="model.vision_model",
         )
 
-    def get_num_mm_encoder_tokens(
+    def get_mm_lora_token_counts(
         self,
-        num_image_tokens: int,
-    ) -> int:
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        del modality, mm_kwargs
         hf_config = self.config
         scale_factor = hf_config.scale_factor
-
-        return num_image_tokens * scale_factor**2
-
-    def get_num_mm_connector_tokens(
-        self,
-        num_vision_tokens: int,
-    ) -> int:
-        hf_config = self.config
-        scale_factor = hf_config.scale_factor
-
-        return num_vision_tokens // scale_factor**2
+        return num_mm_embeds * scale_factor**2, num_mm_embeds

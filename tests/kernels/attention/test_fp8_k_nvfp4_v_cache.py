@@ -7,19 +7,25 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+if torch.version.cuda is None:
+    pytest.skip("requires a CUDA build of PyTorch", allow_module_level=True)
+
 from tests.kernels.quantization.nvfp4_utils import dequant_nvfp4_kv_cache
-from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.torch_utils import fp8_k_nvfp4_v_cache_split_views
+from vllm.utils.torch_utils import (
+    fp8_k_nvfp4_v_cache_split_views,
+    nvfp4_split_data_scale,
+)
 from vllm.v1.attention.backends.flashinfer import (
     FlashInferBackend,
     FlashInferDecodeKernel,
     FlashInferMetadataBuilder,
 )
 
-pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100),
-    reason="FP8-K/NVFP4-V TRTLLM-gen attention requires SM100",
+requires_blackwell = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="requires SM100 or SM103",
 )
 
 
@@ -51,34 +57,61 @@ def test_fp8_k_nvfp4_v_rejects_sm107() -> None:
         use_sparse=False,
         use_mm_prefix=False,
     )
-    assert (
-        FlashInferBackend.supports_combination(
-            **kwargs, device_capability=DeviceCapability(10, 3)
-        )
-        is None
-    )
     reason = FlashInferBackend.supports_combination(
         **kwargs, device_capability=DeviceCapability(10, 7)
     )
-    assert reason == "fp8_k_nvfp4_v is not supported on SM107"
+    assert reason == "fp8_k_nvfp4_v requires SM100 or SM103"
 
 
-@pytest.mark.parametrize("head_size", [128, 256])
-def test_fp8_k_nvfp4_v_accepts_supported_head_sizes(head_size: int) -> None:
-    assert (
-        FlashInferBackend.supports_combination(
-            head_size=head_size,
-            dtype=torch.bfloat16,
-            kv_cache_dtype="fp8_k_nvfp4_v",
-            block_size=64,
-            use_mla=False,
-            has_sink=False,
-            use_sparse=False,
-            use_mm_prefix=False,
-            device_capability=DeviceCapability(10, 3),
-        )
-        is None
+@pytest.mark.parametrize(
+    "head_size,advertised,has_sizer,error",
+    [
+        (128, True, True, None),
+        (256, True, True, None),
+        (64, True, True, "head_size=128 or 256"),
+        (128, False, True, "TRTLLM-Gen registry"),
+        (256, None, False, "TRTLLM-Gen registry"),
+        (128, True, False, "counter-sizing helper"),
+    ],
+)
+def test_mixed_selection_checks_installed_package(
+    monkeypatch, head_size, advertised, has_sizer, error
+):
+    from flashinfer import artifacts, utils
+
+    sm = DeviceCapability(10, 3)
+    monkeypatch.setattr(
+        utils,
+        "get_trtllm_gen_mixed_decode_num_qo_heads",
+        (lambda h, kv: h) if has_sizer else None,
+        raising=False,
     )
+    if advertised is None:
+        monkeypatch.delattr(artifacts, "supports_trtllm_gen_mixed_kv", raising=False)
+    else:
+
+        def supports(capability, dim, page):
+            assert (capability, dim, page) == (sm, head_size, 64)
+            return advertised
+
+        monkeypatch.setattr(
+            artifacts, "supports_trtllm_gen_mixed_kv", supports, raising=False
+        )
+    reason = FlashInferBackend.supports_combination(
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="fp8_k_nvfp4_v",
+        block_size=64,
+        use_mla=False,
+        has_sink=False,
+        use_sparse=False,
+        use_mm_prefix=False,
+        device_capability=sm,
+    )
+    if error is None:
+        assert reason is None
+    else:
+        assert reason is not None and error in reason
 
 
 def test_fp8_k_nvfp4_v_routes_spec_decode_to_context() -> None:
@@ -86,13 +119,13 @@ def test_fp8_k_nvfp4_v_routes_spec_decode_to_context() -> None:
     builder.vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
-            parallel_drafting=False,
+            max_num_new_slots_for_drafting=0,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     builder.flashinfer_trtllm_api_decode_kernel = FlashInferDecodeKernel.TRTLLM_GEN
     builder.is_kvcache_fp8_k_nvfp4_v = True
-    builder.use_dedicated_xqa = False
+    builder.use_fa2_native_decode = False
 
     builder._init_reorder_batch_threshold(
         1,
@@ -110,6 +143,7 @@ def test_fp8_k_nvfp4_v_routes_spec_decode_to_context() -> None:
     assert builder.reorder_batch_threshold == 4
 
 
+@requires_blackwell
 @torch.inference_mode()
 def test_fp8_k_nvfp4_v_store_rejects_fp16() -> None:
     page_size, num_heads, head_size = 64, 1, 128
@@ -140,6 +174,76 @@ def test_fp8_k_nvfp4_v_store_rejects_fp16() -> None:
         )
 
 
+@requires_blackwell
+@torch.inference_mode()
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+@pytest.mark.parametrize("num_heads", [1, 4])
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+def test_mixed_store_matches_homogeneous(
+    kv_cache_factory_flashinfer, head_size: int, num_heads: int, layout: str
+) -> None:
+    d, h = head_size, num_heads
+    k = torch.randn(5, h, d, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    slots = torch.tensor([68, 0, -1, 63, 3], device="cuda")
+    ks, vs = (torch.tensor([s], device="cuda") for s in (0.5, 2.0))
+    dims = (2, h, 64) if layout == "HND" else (2, 64, h)
+    mixed = torch.full(
+        (*dims, d + d // 2 + d // 16), 37, dtype=torch.uint8, device="cuda"
+    )
+    if layout == "HND":
+        mixed = mixed.transpose(1, 2)
+    store = torch.ops._C_cache_ops.reshape_and_cache_flash
+    store(k, v, mixed, mixed, slots, "fp8_k_nvfp4_v", ks, vs)
+    key, value, sf = fp8_k_nvfp4_v_cache_split_views(mixed, d)
+    for fmt in ("fp8", "nvfp4"):
+        (ref_k,), (ref_v,) = kv_cache_factory_flashinfer(
+            2, 64, 1, h, d, fmt, k.dtype, cache_layout=layout
+        )
+        for ref in (ref_k, ref_v):
+            ref.view(torch.uint8).fill_(37)
+        store(k, v, ref_k, ref_v, slots, fmt, ks, vs)
+        if fmt == "fp8":
+            assert torch.equal(key.view(torch.uint8), ref_k.view(torch.uint8))
+        else:
+            ref_data, ref_sf = nvfp4_split_data_scale(ref_v)
+            assert torch.equal(value, ref_data)
+            assert torch.equal(sf.view(torch.uint8), ref_sf.view(torch.uint8))
+
+
+@requires_blackwell
+@torch.inference_mode()
+@pytest.mark.parametrize("head_size", [64, 128, 256])
+def test_mixed_store_single_local_kv_head(head_size: int) -> None:
+    # Fused projection rows remain strided across tokens. Only the singleton
+    # head stride is arbitrary; it may differ between K and V.
+    d = head_size
+    qkv = torch.randn(5, 6 * d, dtype=torch.bfloat16, device="cuda")
+    key = qkv.as_strided((5, 1, d), (6 * d, 1, 1), 4 * d)
+    value = qkv.as_strided((5, 1, d), (6 * d, 0, 1), 5 * d)
+    slots = torch.tensor([67, 0, -1, 63, 8], device="cuda")
+    scale = torch.ones(1, device="cuda")
+    cache = torch.full(
+        (2, 64, 1, d + d // 2 + d // 16), 37, device="cuda", dtype=torch.uint8
+    )
+    expected = cache.clone()
+
+    def store(k, v, out):
+        torch.ops._C_cache_ops.reshape_and_cache_flash(
+            k, v, out, out, slots, "fp8_k_nvfp4_v", scale, scale
+        )
+
+    store(key.contiguous(), value.contiguous(), expected)
+    store(key, value, cache)
+    assert torch.equal(cache, expected)
+    with pytest.raises(RuntimeError, match="contiguous K/V inner dimensions"):
+        store(key[..., ::2], value[..., ::2], cache)
+    multi = qkv.as_strided((5, 2, d), (6 * d, 2 * d, 1))
+    with pytest.raises(RuntimeError, match="contiguous K/V inner dimensions"):
+        store(multi, multi, cache.expand(-1, -1, 2, -1))
+
+
+@requires_blackwell
 @torch.inference_mode()
 @pytest.mark.parametrize("head_size", [128, 256])
 def test_fp8_k_nvfp4_v_store_and_native_decode(head_size: int) -> None:

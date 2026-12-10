@@ -4,6 +4,7 @@
 import importlib.util
 
 import numpy as np
+import openai
 import pybase64 as base64
 import pytest
 import requests
@@ -33,7 +34,6 @@ def test_single_content(model_name: str):
         "--dtype",
         "float16",
         "--enforce-eager",
-        "--trust-remote-code",
         "--max-num-seqs",
         "32",
         "--model-impl",
@@ -158,3 +158,29 @@ def test_multi_content(model_name: str):
 
         assert chat_completion.id is not None
         assert len(chat_completion.choices) == 1
+
+        # Rows moved between images keep the total but not the per-image sizes
+        with pytest.raises(openai.BadRequestError, match="image_embeds"):
+            client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_embeds",
+                                "image_embeds": {
+                                    "image_embeds": tensor2base64(
+                                        torch.zeros(num_rows, 8192)
+                                    ),
+                                    "image_grid_thw": tensor2base64(
+                                        torch.tensor([1, 22, 40])
+                                    ),
+                                },
+                            }
+                            for num_rows in (221, 219)
+                        ],
+                    }
+                ],
+                max_tokens=5,
+            )

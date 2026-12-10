@@ -2,60 +2,167 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Verify native mixed FMHA against the real vLLM writer, not a simulated pack."""
 
+from math import log
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 
-@pytest.mark.skipif(torch.version.cuda is None, reason="requires a CUDA build of vLLM")
-def test_direct_reader_without_trtllm(monkeypatch):
-    fi = pytest.importorskip("flashinfer")
-    from vllm.v1.attention.backends import flashinfer as backend
+@pytest.fixture
+def fi_backend():
+    if torch.version.cuda is None:
+        pytest.skip("requires CUDA builds of vLLM and FlashInfer, not a GPU")
+    pytest.importorskip("flashinfer")
+    from vllm.v1.attention.backends import flashinfer
 
-    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", True)
-    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL", "direct")
+    return flashinfer
+
+
+@pytest.mark.parametrize(
+    ("direct", "has_api", "dim", "expected"),
+    [
+        (True, True, 128, None),
+        (True, True, 256, None),
+        (True, True, 64, "head_size=128 or 256"),
+        (True, False, 128, "lacks paged_fp8_k_nvfp4_v_fmha"),
+        (False, True, 128, "registry does not advertise"),
+    ],
+)
+def test_mixed_reader_requires_only_its_own_implementation(
+    monkeypatch, direct, has_api, dim, expected, fi_backend
+):
+    import flashinfer as fi
+    from flashinfer import artifacts
+
+    flashinfer = fi_backend
+
+    monkeypatch.setattr(flashinfer.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", direct)
     monkeypatch.setattr(
-        backend.current_platform, "is_device_capability_family", lambda x: x == 100
+        fi, "paged_fp8_k_nvfp4_v_fmha", object if has_api else None, raising=False
+    )
+
+    def check_registry(*args):
+        assert not direct, "direct attention must not consult a cubin registry"
+        return False
+
+    monkeypatch.setattr(
+        artifacts, "supports_trtllm_gen_mixed_kv", check_registry, raising=False
+    )
+    reason = flashinfer.FlashInferBackend.supports_combination(
+        dim,
+        torch.bfloat16,
+        "fp8_k_nvfp4_v",
+        64,
+        False,
+        False,
+        False,
+        False,
+        flashinfer.DeviceCapability(10, 3),
+    )
+    if expected is None:
+        assert reason is None
+    else:
+        assert reason and expected in reason
+
+
+def test_direct_reader_skips_trtllm_decode_workspace(monkeypatch, fi_backend):
+    flashinfer = fi_backend
+    monkeypatch.setattr(flashinfer.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", True)
+    monkeypatch.setattr(
+        flashinfer.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL", "direct"
+    )
+    monkeypatch.setattr(
+        flashinfer,
+        "can_use_trtllm_attention",
+        lambda *a, **kw: pytest.fail("direct decoder probed TRTLLM"),
+    )
+    monkeypatch.setattr(
+        flashinfer.current_platform, "is_device_capability_family", lambda x: x == 100
     )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(disable_flashinfer_q_quantization=False),
-        cache_config=None,
+        attention_config=SimpleNamespace(
+            flashinfer_paged_backend="trtllm-gen",
+            disable_flashinfer_q_quantization=False,
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    monkeypatch.setattr(backend, "get_current_vllm_config_or_none", lambda: config)
-
-    def unexpected_probe(*args, **kwargs):
-        pytest.fail("direct mixed attention should not probe TRTLLM")
-
-    monkeypatch.setattr(backend, "supports_trtllm_attention", unexpected_probe)
-    monkeypatch.setattr(backend, "can_use_trtllm_attention", unexpected_probe)
-    mixed = "fp8_k_nvfp4_v"
-    cls = backend.FlashInferBackend
-    args = (128, torch.bfloat16, mixed, 64, False, False, False, False)
-    sm = backend.DeviceCapability(10, 3)
-    assert cls.supports_kv_cache_dtype(mixed)
-    monkeypatch.setattr(fi, "paged_fp8_k_nvfp4_v_fmha", None, raising=False)
-    assert (
-        cls.supports_combination(*args, sm)
-        == "Installed FlashInfer lacks paged_fp8_k_nvfp4_v_fmha"
-    )
-    monkeypatch.setattr(fi, "paged_fp8_k_nvfp4_v_fmha", lambda: None)
-    assert cls.supports_combination(*args, sm) is None
-    impl = backend.FlashInferImpl(8, 128, 0.125, 2, None, None, mixed)
+    monkeypatch.setattr(flashinfer, "get_current_vllm_config_or_none", lambda: config)
+    impl = flashinfer.FlashInferImpl(8, 128, 0.125, 2, None, None, "fp8_k_nvfp4_v")
     assert impl.supports_quant_query_input
-    assert impl._trtllm_multi_ctas_kv_counter_buffer is None
+    assert impl._multi_ctas_kv_counter_buffer is None
 
-    # The opt-in only affects mixed KV. Homogeneous and legacy gates are unchanged.
-    monkeypatch.setattr(backend, "supports_trtllm_attention", lambda **kwargs: False)
-    assert cls.supports_kv_cache_dtype("fp8")
-    assert not cls.supports_kv_cache_dtype("nvfp4")
-    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL", "staged")
-    monkeypatch.setattr(backend, "force_use_trtllm_attention", lambda: None)
-    with pytest.raises(ValueError, match="Staged mixed prefill requires"):
-        backend.FlashInferImpl(8, 128, 0.125, 2, None, None, mixed)
-    monkeypatch.setattr(backend.envs, "VLLM_FLASHINFER_MIXED_KV_QMUL", False)
-    assert not cls.supports_kv_cache_dtype(mixed)
+
+def test_direct_metadata_preserves_layout_and_device_views(fi_backend):
+    builder = object.__new__(fi_backend.FlashInferMetadataBuilder)
+    builder.is_kvcache_fp8_k_nvfp4_v = builder.use_mixed_qmul = True
+    builder.use_doc_segments = False
+    builder.mm_prefix_query_ranges = None
+    layout = object()
+    builder.cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
+    builder.q_data_type_prefill = builder.q_data_type_decode = torch.float8_e4m3fn
+    offsets = torch.tensor([0, 1, 4], dtype=torch.int32)
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=4,
+        causal=True,
+        max_query_len=3,
+        max_seq_len=84,
+        seq_lens=torch.tensor([84, 19], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[2, 0], [1, -1]], dtype=torch.int32),
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+    )
+    meta = builder.build(0, common)
+    assert meta.kv_cache_layout is layout
+    assert (meta.num_decode_tokens, meta.num_prefill_tokens) == (1, 3)
+    batch = meta.mixed_qmul
+    assert batch is not None and (batch.max_query_len, batch.max_seq_len) == (3, 84)
+    assert batch.block_table.data_ptr() == common.block_table_tensor.data_ptr()
+    assert batch.seq_lens.data_ptr() == common.seq_lens.data_ptr()
+    assert batch.query_start_loc.data_ptr() == offsets.data_ptr()
+
+
+@pytest.mark.parametrize("head_size", [128, 256])
+@pytest.mark.parametrize("layout_name", ["LBHNC", "LBNHC"])
+def test_mixed_allocator_page_capacity(fi_backend, head_size, layout_name):
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheTensor,
+        KVQuantMode,
+        create_kv_cache_views,
+    )
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    elements = 64 * 2 * head_size
+    budget = 450 * elements
+    for mode, pages in (
+        (KVQuantMode.FP8_PER_TENSOR, 225),
+        (KVQuantMode.FP8_K_NVFP4_V, 288),
+        (KVQuantMode.NVFP4, 400),
+    ):
+        spec = fi_backend.FlashInferBackend.customize_spec(
+            AttentionSpec(
+                block_size=64,
+                num_kv_heads=2,
+                head_size=head_size,
+                dtype=torch.uint8,
+                kv_quant_mode=mode,
+            )
+        )
+        page = spec.page_size_bytes
+        assert page * pages == budget
+        raw = torch.zeros(2 * page, dtype=torch.int8)
+        desc = KVCacheTensor(
+            size=raw.numel(),
+            layers=["attn"],
+            layer_stride=raw.numel(),
+            block_stride=page,
+        )
+        (view,) = create_kv_cache_views(raw, spec, 2, KVCacheLayout[layout_name], desc)
+        view[1].fill_(1)
+        assert not raw[:page].any()
+        assert raw[page:].eq(1).all()
 
 
 def test_staged_prefill_budget_falls_back_before_allocation():
@@ -84,6 +191,43 @@ def test_staged_prefill_budget_falls_back_before_allocation():
     assert sentinel.item() == 17.0
 
 
+def _exact_attention_inputs(dim, device):
+    tokens, heads = 69, 2
+    rng = torch.Generator(device=device).manual_seed(23)
+    exponents = torch.randint(
+        -3, 4, (tokens, heads, dim // 16), device=device, generator=rng
+    )
+    # Every group of 16 and its scale are exactly representable in NVFP4.
+    v = (6 * (2.0**exponents)).repeat_interleave(16, -1).bfloat16()
+    k = torch.zeros_like(v)
+    positions = torch.arange(tokens, device=device)[:, None]
+    kv_heads = torch.arange(heads, device=device)
+    k[..., -1] = 2 * ((positions + kv_heads) % 2) - 1
+    q = torch.zeros(tokens, heads * 4, dim, device=device)
+    q[..., -1] = 2 * (torch.arange(heads * 4, device=device) % 2) - 1
+    # Logits are +/-log(2): a matching sign has four times the other weight.
+    w = torch.where(k[..., -1:].repeat_interleave(4, 1) == q[..., -1:], 4.0, 1.0)
+    expected = (v.float().repeat_interleave(4, 1) * w).cumsum(0) / w.cumsum(0)
+    return k, v, q.to(torch.float8_e4m3fn), expected
+
+
+@pytest.mark.parametrize("dim", [128, 256])
+def test_writer_reader_oracle_observes_last_key_lane(dim):
+    k, v, q, expected = _exact_attention_inputs(dim, "cpu")
+    keys = k.float().repeat_interleave(4, 1).transpose(0, 1)
+    values = v.float().repeat_interleave(4, 1).transpose(0, 1)
+
+    def attention(keys):
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.float().transpose(0, 1), keys, values, is_causal=True, scale=log(2)
+        ).transpose(0, 1)
+
+    torch.testing.assert_close(attention(keys), expected)
+    wrong = attention(torch.zeros_like(keys))
+    # Last row is also the one-token decode case.
+    assert not torch.allclose(wrong[-1], expected[-1], rtol=0.006, atol=0.01)
+
+
 @pytest.mark.parametrize("dim,layout", [(128, "HND"), (256, "NHD")])
 def test_vllm_packed_writer_to_qmul(dim, layout):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
@@ -97,7 +241,9 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
     device = "cuda"
-    pages, heads, page, tokens = 3, 2, 64, 69
+    k, v, q, expected = _exact_attention_inputs(dim, device)
+    tokens, heads, _ = k.shape
+    pages, page = 3, 64
     width = dim + dim // 2 + dim // 16
     shape = (pages, heads, page, width)
     if layout == "HND":
@@ -110,14 +256,6 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
         )
     # Unwritten K and scale bytes may encode NaNs, including within a live page.
     writer_cache.fill_(0x7F)
-    # Scale variation across tokens AND channel groups exposes a linear/swizzled
-    # mismatch. Six times a power of two is exactly representable by the writer.
-    rng = torch.Generator(device=device).manual_seed(23)
-    exponents = torch.randint(
-        -3, 4, (tokens, heads, dim // 16), device=device, generator=rng
-    )
-    v = (6 * (2.0**exponents)).repeat_interleave(16, -1).bfloat16()
-    k = torch.zeros_like(v)
     slots = torch.arange(tokens, device=device)
     slots = torch.where(slots < page, 2 * page + slots, slots - page)
     scale = torch.tensor(0.5, device=device)
@@ -126,7 +264,6 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
     )
     views = fp8_k_nvfp4_v_cache_split_views(writer_cache, dim)
     k_cache, v_cache, sf = (x.transpose(1, 2) for x in views)
-    q = torch.ones((tokens, heads * 4, dim), device=device).to(torch.float8_e4m3fn)
     out = torch.empty_like(q, dtype=torch.bfloat16)
     table = torch.tensor([[2, 0]], device=device, dtype=torch.int32)
     length = torch.tensor([tokens], device=device, dtype=torch.int32)
@@ -142,13 +279,9 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
             ptr,
             max_q_len=n,
             out=out[:n],
-            qk_scale=0.5 / dim**0.5,
+            qk_scale=0.5 * log(2),
             v_scale=0.5,
         )
-        # K=0 makes causal attention a uniform average. Compute the answer
-        # directly from the original values, without reading any packed bytes.
-        denom = torch.arange(1, tokens + 1, device=device)[:, None, None]
-        expected = (v.float().cumsum(0) / denom).repeat_interleave(4, dim=1)
         torch.testing.assert_close(
             out[:n].float(), expected[-n:], rtol=0.006, atol=0.01
         )
@@ -166,7 +299,7 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
                 max_q_len=n,
                 num_decodes=0,
                 num_decode_tokens=0,
-                qk_scale=0.5 / dim**0.5,
+                qk_scale=0.5 * log(2),
                 v_scale=0.5,
                 get_workspace=lambda: torch.empty(
                     256 << 20, device=device, dtype=torch.uint8
