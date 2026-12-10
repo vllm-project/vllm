@@ -9,7 +9,7 @@ own K/V.
 """
 
 from dataclasses import dataclass
-from functools import cache, lru_cache
+from functools import cache
 from typing import Any
 
 import torch
@@ -17,7 +17,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.utils.math_utils import cdiv, next_power_of_2
+from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
 
 # K/V dtypes are BF16, FP8 (float8_e4m3fn Q and K/V) or NVFP4 (uint8 rows with
@@ -26,8 +26,6 @@ from vllm.utils.platform_utils import num_compute_units
 
 # Query rows per BF16/FP8 route, the best on Qwen3.8 prefill shapes.
 GROUP_SIZE = 8
-# Group sizes the NVFP4 suggestion may pick.
-_NVFP4_GROUPS = (1, 2, 3, 4, 5, 6, 7, 8, 16, 32)
 
 
 def is_flashinfer_qsa_supported(
@@ -66,58 +64,9 @@ def _wide_group_fits(
     return 0 <= needed <= max_smem
 
 
-@lru_cache
-def _plan_workspace_size(
-    rows: int,
-    routes: int,
-    group: int,
-    num_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    page_size: int,
-    max_seq_len: int,
-    block_topk: int,
-    block_size: int,
-    kv_dtype: torch.dtype,
-    device: torch.device,
-    split_kv: bool,
-) -> int:
-    """One plan's workspace bytes. Only shapes matter, so placeholder tensors
-    stand in."""
-    from flashinfer.attention.prims_ts import (
-        get_q_token_kv_block_sparse_workspace_size,
-    )
-
-    q = torch.empty(1, dtype=_q_dtype(kv_dtype), device=device).expand(
-        rows, num_heads, head_dim
-    )
-    row = head_dim // 2 + head_dim // 16 if kv_dtype == torch.uint8 else head_dim
-    k = torch.empty(1, dtype=kv_dtype, device=device).expand(
-        1, num_kv_heads, page_size, row
-    )
-    table = torch.empty(1, dtype=torch.int32, device=device).expand(
-        1, cdiv(max_seq_len, page_size)
-    )
-    qo_indptr = torch.empty(routes + 1, dtype=torch.int32, device=device)
-    return get_q_token_kv_block_sparse_workspace_size(
-        q,
-        k,
-        table,
-        block_topk=block_topk,
-        max_seq_len_kv=max_seq_len,
-        qo_indptr=qo_indptr,
-        group_size=group,
-        kv_block_size=block_size,
-        split_kv=split_kv,
-        out_dtype=torch.bfloat16,
-    )
-
-
 def qsa_primts_workspace_size(
     max_num_batched_tokens: int,
     max_num_seqs: int,
-    max_decode_query_len: int,
-    capture_sizes: list[int],
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
@@ -128,61 +77,30 @@ def qsa_primts_workspace_size(
     kv_dtype: torch.dtype,
     device: torch.device,
 ) -> int:
-    """Worst-case workspace bytes over every plan the builder makes."""
+    """Workspace bytes shared by every plan the builder makes."""
+    from flashinfer.attention.prims_ts import (
+        get_q_token_kv_block_sparse_max_workspace_size,
+    )
+
     nvfp4 = kv_dtype == torch.uint8
-
-    def size(rows: int, routes: int, group: int, split_kv: bool) -> int:
-        return _plan_workspace_size(
-            rows,
-            routes,
-            group,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            page_size,
-            max_seq_len,
-            block_topk,
-            block_size,
-            kv_dtype,
-            device,
-            split_kv,
-        )
-
-    max_group = 128 // (num_heads // num_kv_heads)
-
-    def supported(group: int, limit: int) -> bool:
-        return group <= min(max_group, limit) and (
-            group <= 8
-            or (
-                block_size <= 16
-                and _wide_group_fits(group, max_seq_len, block_size, device)
-            )
-        )
-
-    # Prefill: full groups plus at most one shorter route per request. Any
-    # dtype falls back to G=1 for padded rows or empty requests.
-    tokens = max_num_batched_tokens
-    sizes = [
-        size(tokens, min(tokens, cdiv(tokens, g) + max_num_seqs), g, False)
-        for g in (_NVFP4_GROUPS if nvfp4 else (1, GROUP_SIZE))
-        if not nvfp4 or supported(g, tokens)
-    ]
-    if nvfp4:  # only NVFP4 runs decode on PrimTS
-        decode_tokens = min(
-            tokens,
-            max(max(capture_sizes, default=1), max_num_seqs * max_decode_query_len),
-        )
-        # Split-KV scratch is non-monotonic in routes while splits_kv > 1
-        # (routes <= ~2 * num_sms); past that it grows up to decode_tokens.
-        num_sms = num_compute_units(device.index)
-        decode_routes = [*range(1, min(decode_tokens, 2 * num_sms) + 1), decode_tokens]
-        sizes += [
-            size(min(decode_tokens, routes * g), routes, g, True)
-            for g in _NVFP4_GROUPS
-            if supported(g, min(max_decode_query_len, decode_tokens))
-            for routes in decode_routes
-        ]
-    return cdiv(max(sizes, default=0), 256) * 256
+    return get_q_token_kv_block_sparse_max_workspace_size(
+        max_num_batched_tokens,
+        max_num_seqs,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        block_topk=block_topk,
+        max_seq_len_kv=max_seq_len,
+        device=device,
+        q_dtype=_q_dtype(kv_dtype),
+        kv_dtype=kv_dtype,
+        out_dtype=torch.bfloat16,
+        kv_block_size=block_size,
+        # Only NVFP4 runs decode (split-KV) and picks its group size per step.
+        group_sizes=None if nvfp4 else (1, GROUP_SIZE),
+        split_kv=None if nvfp4 else False,
+    )
 
 
 # Both tables start num_decodes rows in, so their alignment varies per step;

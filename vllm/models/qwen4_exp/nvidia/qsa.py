@@ -233,8 +233,6 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self.primts_workspace_bytes = qsa_primts_workspace_size(
             scheduler_config.max_num_batched_tokens,
             scheduler_config.max_num_seqs,
-            self.max_decode_query_len,
-            vllm_config.compilation_config.cudagraph_capture_sizes or [],
             num_heads,
             kv_cache_spec.num_kv_heads,
             kv_cache_spec.head_size,
@@ -1002,8 +1000,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     logits_bytes += qsa_primts_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
                         cfg.scheduler_config.max_num_seqs,
-                        1,
-                        [],
                         self.num_heads,
                         self.num_kv_heads,
                         self.head_dim,

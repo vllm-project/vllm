@@ -538,8 +538,6 @@ def nvfp4_reader_inputs():
         qsa_primts_workspace_size(
             max_num_batched_tokens=8,
             max_num_seqs=2,
-            max_decode_query_len=5,
-            capture_sizes=[8],
             num_heads=4,
             num_kv_heads=2,
             head_dim=256,
@@ -2270,7 +2268,7 @@ def test_qsa_flashinfer_prefill_correctness(
     )
     workspace = torch.zeros(
         qsa_primts_workspace_size(
-            num_rows, len(requests), 1, [], **geometry, device=torch.device("cuda")
+            num_rows, len(requests), **geometry, device=torch.device("cuda")
         ),
         dtype=torch.uint8,
         device="cuda",
