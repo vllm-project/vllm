@@ -49,6 +49,8 @@ class Target:
     tensor: str
     real: torch.Tensor
     byte_offset: int  # in its storage, as `begin_direct_reload` viewed it
+    storage: int
+    dtype: torch.dtype  # as `begin_direct_reload` restored it
 
 
 class Targets:
@@ -59,15 +61,14 @@ class Targets:
     def __init__(self, model: torch.nn.Module):
         self.by_storage: dict[int, Target] = {}
         self.by_name: dict[tuple[str, str], Target] = {}
-        # per storage, its checkpoint tensors' dtypes as `begin` restored them
-        self.dtypes: dict[int, set[torch.dtype]] = defaultdict(set)
         for name, t in loadable_tensors(model):
             if hasattr(t, "_ckpt"):
                 module, _, key = name.rpartition(".")
-                target = Target(module, key, t, t.storage_offset() * t.dtype.itemsize)
+                storage = t.untyped_storage()._cdata
+                offset = t.storage_offset() * t.dtype.itemsize
+                target = Target(module, key, t, offset, storage, t.dtype)
                 # writes into a storage are labelled with its first target
-                self.by_storage.setdefault(t.untyped_storage()._cdata, target)
-                self.dtypes[t.untyped_storage()._cdata].add(t.dtype)
+                self.by_storage.setdefault(storage, target)
                 self.by_name[(module, key)] = target
 
 
@@ -363,4 +364,15 @@ def trace_loads(
     lonely = [n for n in sink.fallback if n not in sink.wrote and n not in reasons]
     for name, reason in sink.fallback.items():
         reasons.setdefault(name, reason)
+    # A plan replays copies, not a loader's `param.data = <view in another dtype>`.
+    retyped = {
+        t.storage: t for t in targets.by_name.values() if t.real.dtype != t.dtype
+    }
+    for name, copies in sink.copies.items():
+        for t in (retyped[c.storage] for c in copies if c.storage in retyped):
+            reasons.setdefault(
+                name,
+                f"its loader re-views a {t.dtype} checkpoint tensor as "
+                f"{t.real.dtype}, which a plan cannot replay",
+            )
     return Traced(sink.copies, reasons, lonely, sink.lost, list(sink.stops))

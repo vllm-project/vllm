@@ -178,7 +178,7 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         for name, e in entries.items()
         if e.writes is not None
     }
-    loads = _check_coverage(model, reported, traced)
+    loads = _check_coverage(model, reported, traced, targets)
     plan = LoadPlan(entries=entries, dests=dests, loads=loads)
     _report(plan, time.perf_counter() - t0)
     return plan
@@ -242,24 +242,27 @@ def _copy_all(batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]]) -
 
 
 def _check_coverage(
-    model: torch.nn.Module, reported: set[str] | None, traced: Traced
+    model: torch.nn.Module,
+    reported: set[str] | None,
+    traced: Traced,
+    targets: Targets,
 ) -> frozenset[str] | None:
     """Raise unless the declared names load every parameter cold start
     loaded, as `finish_reload` would; return the parameters they load."""
-    required = model.__dict__.get("_required_params")
-    if reported is None or not required:  # not reported, or a dummy start
-        return None if reported is None else frozenset(reported)
+    if reported is None:
+        return None
     if traced.lost:
-        # A stop lost what load_weights reported for the names before it.
-        if required - reported:
-            logger.warning(
-                "load plan: a bake stop hid what load_weights loaded for %d "
-                "names (e.g. %s); updates count as loading all cold start loaded",
-                len(traced.lost),
-                traced.lost[:3],
-            )
-        return frozenset(reported | required)
-    if not traced.stopped:  # a stopped name's fallback reports at finish
+        # A stop lost what load_weights reported for the names before it:
+        # credit them every checkpoint tensor on a storage they wrote.
+        wrote = {c.storage for n in traced.lost for c in traced.copies.get(n, ())}
+        reported = reported | {
+            f"{t.module}.{t.tensor}" if t.module else t.tensor
+            for t in targets.by_name.values()
+            if t.storage in wrote
+        }
+    # a dummy start sets what is required at its first update; a stopped
+    # name falls back, and its `load_weights` reports at finish
+    if model.__dict__.get("_required_params") and not traced.stopped:
         preserved = model.__dict__.get("_preserved_params", ())
         check_loads_complete(model, reported, preserved)
     return frozenset(reported)
@@ -334,12 +337,6 @@ def _write(
     target = targets.by_storage.get(copy.storage)
     if target is None:
         raise Fallback("copies into a tensor that is not a checkpoint tensor")
-    # A plan replays copies, not a loader's re-view of its destination.
-    if copy.dtype not in (held := targets.dtypes[copy.storage]):
-        raise Fallback(
-            f"copies into a {'/'.join(map(str, held))} checkpoint tensor through "
-            f"a {copy.dtype} view, which a plan cannot replay"
-        )
     size = (cast or dtype).itemsize
     rel = copy.byte_offset - target.byte_offset
     if rel % size or target.byte_offset % size:

@@ -652,6 +652,18 @@ def test_copy_time_dtype_change_stays_direct(loader, sent, held, cast):
     assert dest.dtype == (cast or sent)
 
 
+def test_write_through_a_byte_view_stays_direct():
+    """MegaMoE scales: an int32 parameter written through a transient uint8
+    view. Only a loader that re-types the parameter itself falls back."""
+    make, _ = _single(
+        lambda p, w: p.unsqueeze(-1).view(U8).copy_(w.unflatten(-1, (-1, 4))),
+        shape=(2,),
+        dtype=torch.int32,
+    )
+    _, plan = _check_plan_equals_cold_start(make, {"layer.weight": ((8,), U8)})
+    assert plan.get_dest("layer.weight") is not None
+
+
 def test_tensors_sharing_one_storage():
     """Two checkpoint tensors on one storage: each write lands in its own
     tensor, whichever tensor names the storage, and both count as loaded."""
@@ -737,6 +749,29 @@ def test_meta_failure_is_not_called_a_value_read():
     reason = plan.entries["a.weight"].reason or ""
     assert "fails on meta" in reason and "reads tensor values" not in reason
     assert plan.get_dest("b.weight") is not None
+
+
+def test_a_bake_stop_keeps_the_completeness_check():
+    """A stop hides what `load_weights` reported for the names before it; a
+    parameter no declared name loads is still refused."""
+
+    def loader(model, param, loaded):
+        param.copy_(loaded if bool(loaded.sum() > 0) else -loaded)
+
+    make_two, shapes = _two_names(loader)
+
+    def make():
+        model = make_two()
+        model.c = _Layer()
+        model.c.weight = _param(4)
+        return model
+
+    model = _cold_start(make, _checkpoint({**shapes, "c.weight": ((4,), BF16)}, 0))
+    declared = dict(reversed(shapes.items()))  # `a`, which stops, comes last
+    start_reload(model)
+    plan = plan_loads(model, _metadata(declared))
+    with pytest.raises(RuntimeError, match=r"did not load 1 .*c\.weight"):
+        _planned_reload(model, plan, _checkpoint(declared, 1))
 
 
 class _Paired(_Toy):
