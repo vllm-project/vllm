@@ -497,19 +497,28 @@ def test_prefill_checkpoint_resumes_suffix(
         (16, [37, 4096], [False, True]),
     ],
 )
+@pytest.mark.parametrize("with_checkpoint", [False, True])
 @torch.inference_mode()
 def test_aiter_flashkda_prefill_matches_triton(
-    monkeypatch, heads, lengths, has_initial
+    monkeypatch, heads, lengths, has_initial, with_checkpoint
 ):
     """With `flashkda` on ROCm the layer's prefill runs AITER FlashKDA on
     the paged state and output in place, and matches the Triton chunk path
-    to bf16 precision (chunk size 32 vs 64)."""
+    to bf16 precision (chunk size 32 vs 64), checkpoint included."""
     from types import SimpleNamespace
 
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.mamba import kda_checkpoint
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+    )
+    from vllm.model_executor.layers.mamba.kda_checkpoint import (
+        FlashKDAPrefillCheckpointExporter,
+    )
     from vllm.models.glm5next.common import kda
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+    from vllm.v1.worker.workspace import WorkspaceManager
 
     # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
@@ -533,7 +542,14 @@ def test_aiter_flashkda_prefill_matches_triton(
     layer.kda_prefill_conv = "causal_conv1d"
     layer._conv_state_dim_first = False
     layer._triton_checkpoint_spec = ((len(lengths), heads, D, D), torch.float32)
-    layer._checkpoint_exporter = None
+    layer._checkpoint_exporter = (
+        FlashKDAPrefillCheckpointExporter(state_len=state_len)
+        if with_checkpoint
+        else None
+    )
+    workspace = WorkspaceManager(device)
+    monkeypatch.setattr(kda, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(kda_checkpoint, "current_workspace_manager", lambda: workspace)
     layer.conv1d = SimpleNamespace(
         weight=0.5 * torch.randn(width, 1, 4, device=device), bias=None
     )
@@ -555,6 +571,16 @@ def test_aiter_flashkda_prefill_matches_triton(
     nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
         cu_cpu, device=device
     )
+    checkpoint = None
+    if with_checkpoint:
+        # Only the second row has a checkpoint, mid-row, into slot 3.
+        offsets = [0, 64 * max(1, lengths[1] // 128)]
+        checkpoint = MambaPrefillCheckpointMetadata(
+            torch.tensor(offsets, dtype=torch.int32, device=device),
+            torch.tensor([0, 3], dtype=torch.int32, device=device),
+            offsets=offsets,
+            query_lens=list(lengths),
+        )
     metadata = GDNAttentionMetadata(
         num_prefills=len(lengths),
         num_prefill_tokens=num_tokens,
@@ -568,6 +594,7 @@ def test_aiter_flashkda_prefill_matches_triton(
         non_spec_state_indices_tensor=torch.tensor(
             [1, 2], dtype=torch.int32, device=device
         ),
+        checkpoint=checkpoint,
         nums_dict=nums,
         batch_ptr=batch_ptr,
         token_chunk_offset_ptr=chunk_offsets,
@@ -597,16 +624,17 @@ def test_aiter_flashkda_prefill_matches_triton(
             (1, num_tokens, heads, D), float("nan"), device=device, dtype=torch.bfloat16
         )
         layer._forward(raw_qkv, gate, beta, out, gate[0])
-        return out, recurrent
+        return out, recurrent, conv
 
-    triton_out, triton_recurrent = run("triton")
+    triton_out, triton_recurrent, triton_conv = run("triton")
     assert not prefill_calls
-    out, recurrent = run("aiter_flashkda")
-    assert len(prefill_calls) == 1
+    out, recurrent, conv = run("aiter_flashkda")
+    assert len(prefill_calls) == (2 if with_checkpoint else 1)
 
     torch.testing.assert_close(out, triton_out, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(recurrent, triton_recurrent, rtol=2e-2, atol=2e-2)
-    written = slice(1, 3)
+    torch.testing.assert_close(conv, triton_conv, rtol=0, atol=0)
+    written = slice(1, 4 if with_checkpoint else 3)
     for actual, expected in (
         (out, triton_out),
         (recurrent[written], triton_recurrent[written]),

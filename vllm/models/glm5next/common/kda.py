@@ -255,10 +255,11 @@ class _AiterFlashKDASplit:
 
     head_lens: list[int]
     head_cu_seqlens: torch.Tensor
-    head_index: torch.Tensor
+    # A slice when the token range is contiguous, else each token's index.
+    head_index: torch.Tensor | slice
     tail_lens: list[int]
     tail_cu_seqlens: torch.Tensor
-    tail_index: torch.Tensor
+    tail_index: torch.Tensor | slice
     tail_rows: torch.Tensor
     tail_has_initial_state: torch.Tensor
 
@@ -298,13 +299,28 @@ def _aiter_flashkda_split(
     if tail_rows:
         starts = [0, *itertools.accumulate(lens)]
         tail_lens = [lens[row] - heads[row] for row in tail_rows]
+        if tail_rows == [len(lens) - 1]:
+            head_total = sum(heads)
+            head = (
+                async_tensor_h2d(
+                    [0, *itertools.accumulate(heads)], device, torch.int32
+                ),
+                slice(0, head_total),
+            )
+            tail = (
+                async_tensor_h2d([0, tail_lens[0]], device, torch.int32),
+                slice(head_total, starts[-1]),
+            )
+        else:
+            head = _packed_segments(starts[:-1], heads, device)
+            tail = _packed_segments(
+                [starts[row] + heads[row] for row in tail_rows], tail_lens, device
+            )
         split = _AiterFlashKDASplit(
             heads,
-            *_packed_segments(starts[:-1], heads, device),
+            *head,
             tail_lens,
-            *_packed_segments(
-                [starts[row] + heads[row] for row in tail_rows], tail_lens, device
-            ),
+            *tail,
             tail_rows=async_tensor_h2d(tail_rows, device, torch.int64),
             tail_has_initial_state=torch.ones(
                 len(tail_rows), dtype=torch.bool, device=device
@@ -898,12 +914,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         exported, then the rest of the row runs."""
 
         def run(index, cu, lens, rows, has_initial):
-            parts = (
-                (q, k, v, g, beta)
-                if index is None
-                else tuple(t.index_select(1, index) for t in (q, k, v, g, beta))
-            )
-            part_out = out if index is None else torch.empty_like(parts[2])
+            parts = (q, k, v, g, beta)
+            part_out = out
+            if isinstance(index, slice):
+                parts = tuple(t[:, index] for t in parts)
+                part_out = out[:, index]
+            elif index is not None:
+                parts = tuple(t.index_select(1, index) for t in parts)
+                part_out = torch.empty_like(parts[2])
             rocm_aiter_ops.kda_flashkda_prefill(
                 q=parts[0],
                 k=parts[1],
@@ -920,7 +938,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 out=part_out,
                 query_lens_cpu=lens,
             )
-            if index is not None:
+            if isinstance(index, torch.Tensor):
                 out.index_copy_(1, index, part_out)
 
         split = (
