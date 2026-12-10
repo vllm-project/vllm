@@ -19,7 +19,7 @@ from torch import nn
 from tests.kernels.quantization.nvfp4_utils import break_fp4_bytes
 from tests.models.utils import check_logprobs_close
 from vllm.model_executor.layers import linear
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.mamba import mamba_mixer2
 from vllm.model_executor.layers.mamba.mamba_mixer2 import (
     MAMBA2_IN_PROJ_SLICES,
@@ -204,53 +204,13 @@ def test_per_slice_tensors_load_into_groups(bf16_cuda, monkeypatch, groups, tp_r
     torch.testing.assert_close(project(model.model.layer.mixer, x), expected)
 
 
-@cuda_only
-def test_fp8_slices_with_own_scales_load_into_one_group(bf16_cuda):
-    """Per-slice FP8 tensors with their own weight scales load into the slices of
-    one group, which requantizes them to its max scale. With small integers and
-    power-of-two scales, x, B, C and dt run as one exact FP8 GEMM."""
-    torch.manual_seed(0)
-    w_scale, in_scale = 2.0**-4, 2.0**-3
-    scales = dict(zip(MAMBA2_IN_PROJ_SLICES[1:], (2.0**-5, 2.0**-4, 2.0**-7, 2.0**-6)))
-    rows = {
-        name: torch.randint(-2, 3, (size, HIDDEN)).float()
-        for name, size in SIZES.items()
-    }
-    config = ModelOptFp8Config("FP8", True, None, ["*.z_proj"])
-    model = nn.Module()
-    model.model = nn.Module()
-    model.model.layer = nn.Module()
-    mixer = model.model.layer.mixer = make_mixer(config)
-    assert mixer.in_proj_groups == Z_ALONE
-    weights = [("model.layer.mixer.z_proj.weight", (rows["z"] * w_scale).bfloat16())]
-    for name, scale in scales.items():
-        prefix = f"model.layer.mixer.{name}_proj"
-        weights += [
-            (f"{prefix}.weight", rows[name].to(torch.float8_e4m3fn)),
-            (f"{prefix}.weight_scale", torch.tensor(scale, dtype=torch.float)),
-            (f"{prefix}.input_scale", torch.tensor(in_scale, dtype=torch.float)),
-        ]
-    stacked = mamba2_in_proj_stacked_mapping(model.model, config)
-    mapper = WeightsMapper(orig_to_new_stacked=stacked)
-    AutoWeightsLoader(model).load_weights(weights, mapper=mapper)
-    assert mixer.x_B_C_dt_proj.weight_scale.tolist() == list(scales.values())
-    for module in mixer.modules():
-        if isinstance(module, LinearBase):
-            module.quant_method.process_weights_after_loading(module)
-    x = (torch.randint(-2, 3, (3, HIDDEN)).float() * in_scale).bfloat16()
-    dequantized = torch.cat(
-        [rows[name] * scales.get(name, w_scale) for name in MAMBA2_IN_PROJ_SLICES]
-    )
-    expected = (x.float() @ dequantized.T).bfloat16()
-    torch.testing.assert_close(project(mixer, x), expected, rtol=0, atol=0)
-
-
-# End to end: a tiny Nemotron-H whose Mamba2 in_proj has z in BF16, x in FP8 and
-# B, C and dt in NVFP4, against the same model with the dequantized fused in_proj.
-# The FP8 and NVFP4 weights lie on their grids, so only FP8 activations differ.
+# End to end: a tiny Nemotron-H whose Mamba2 in_proj has z in BF16, x and B in FP8
+# with their own weight scales, and C and dt in NVFP4, against the same model with
+# the dequantized fused in_proj. The x_B group requantizes x to B's scale, and all
+# weights stay on their grids, so only FP8 activations differ.
 E2E_HEADS, E2E_HEAD_DIM, E2E_STATE = 64, 16, 64
 E2E_SIZES = [E2E_HEADS * E2E_HEAD_DIM] * 2 + [E2E_STATE, E2E_STATE, E2E_HEADS]
-FP8_SCALE, NVFP4_SCALE = 2.0**-7, 2.0**-8
+FP8_SCALES, NVFP4_SCALE = {"x": 2.0**-7, "B": 2.0**-6}, 2.0**-8
 
 
 def _tiny_nemotron_h(path: Path) -> None:
@@ -289,22 +249,29 @@ def _three_format_checkpoints(src: Path, split: Path, fused: Path) -> None:
     split_tensors, fused_tensors, layers = dict(tensors), dict(tensors), {}
     for key in [k for k in tensors if k.endswith(".mixer.in_proj.weight")]:
         mixer = key.removesuffix(".in_proj.weight")
-        z, x, *rest = tensors[key].split(E2E_SIZES)
+        z = split_tensors.pop(key).split(E2E_SIZES)[0]
         hidden = z.shape[1]
-        x_q = torch.randint(-4, 5, x.shape, generator=generator).float()
-        rows = sum(E2E_SIZES[2:])
-        codes = torch.randint(
-            0, 256, (rows, hidden // 2), dtype=torch.uint8, generator=generator
-        )
-        nvfp4 = break_fp4_bytes(codes, torch.float32) * NVFP4_SCALE
-        fused_tensors[key] = torch.cat([z.float(), x_q * FP8_SCALE, nvfp4]).bfloat16()
-        del split_tensors[key]
         split_tensors[f"{mixer}.z_proj.weight"] = z
-        split_tensors[f"{mixer}.x_proj.weight"] = x_q.to(torch.float8_e4m3fn)
-        split_tensors[f"{mixer}.x_proj.weight_scale"] = torch.tensor(FP8_SCALE)
-        split_tensors[f"{mixer}.x_proj.input_scale"] = torch.tensor(2.0**-5)
-        layers[f"{mixer}.x_proj"] = {"quant_algo": "FP8"}
-        for name, part in zip(("B", "C", "dt"), codes.split(E2E_SIZES[2:])):
+        fused = [z.float()]
+        for name, rows in zip(FP8_SCALES, E2E_SIZES[1:3]):
+            q = torch.randint(-4, 5, (rows, hidden), generator=generator).float()
+            fused.append(q * FP8_SCALES[name])
+            split_tensors[f"{mixer}.{name}_proj.weight"] = q.to(torch.float8_e4m3fn)
+            split_tensors[f"{mixer}.{name}_proj.weight_scale"] = torch.tensor(
+                FP8_SCALES[name]
+            )
+            split_tensors[f"{mixer}.{name}_proj.input_scale"] = torch.tensor(2.0**-5)
+            layers[f"{mixer}.{name}_proj"] = {"quant_algo": "FP8"}
+        codes = torch.randint(
+            0,
+            256,
+            (sum(E2E_SIZES[3:]), hidden // 2),
+            dtype=torch.uint8,
+            generator=generator,
+        )
+        fused.append(break_fp4_bytes(codes, torch.float32) * NVFP4_SCALE)
+        fused_tensors[key] = torch.cat(fused).bfloat16()
+        for name, part in zip(("C", "dt"), codes.split(E2E_SIZES[3:])):
             split_tensors[f"{mixer}.{name}_proj.weight"] = part
             split_tensors[f"{mixer}.{name}_proj.weight_scale"] = torch.ones(
                 part.shape[0], hidden // 16
