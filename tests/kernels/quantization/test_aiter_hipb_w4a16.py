@@ -151,6 +151,27 @@ def test_process_weights_layout(has_zp, dist_init):
         assert layer.weight_scale.stride() == (num_groups, 1)
 
 
+def test_zero_points_retired_and_reprocessed(dist_init):
+    """Once folded into the scale buffer the zero-point parameter is retired,
+    and a reload (checkpoint data written back, processing rerun) rebuilds the
+    same buffer from it."""
+    from vllm.model_executor.utils import kernel_parameters
+
+    set_random_seed(0)
+    K, N, G = 1024, 256, 128
+    kernel = _kernel(_config(K, N, G, True))
+    layer, *_ = _build_layer(K, N, G, True, torch.float16)
+    ckpt = {name: p.data.clone() for name, p in layer.named_parameters()}
+    kernel.process_weights_after_loading(layer)
+    assert "weight_zero_point" not in kernel_parameters(layer)
+    first = layer.weight_scale.data.clone()
+
+    for name, p in layer.named_parameters():
+        p.data = ckpt[name].clone()
+    kernel.process_weights_after_loading(layer)
+    torch.testing.assert_close(layer.weight_scale.data, first, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("layout", ["compressed_tensors", "gptq", "packed_along_n"])
 def test_k_order_bytes(layout, dist_init):
     """Checkpoints packed along K (compressed-tensors, GPTQ) are reinterpreted

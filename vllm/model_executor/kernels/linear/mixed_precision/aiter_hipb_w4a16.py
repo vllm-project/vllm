@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     unpack_quantized_values_into_int32,
 )
 from vllm.model_executor.parameter import permute_param_layout_
+from vllm.model_executor.utils import retire_parameter
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 
@@ -229,9 +230,11 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
             # from one allocation: it becomes the scale parameter, so the
             # scales are stored once.
             _, w_s, w_zp = self._get_weight_params(layer)
-            assert w_zp is not None
+            assert w_zp is not None and self.w_zp_name is not None
             scale = rocm_aiter_ops.hipb_w4a16_scale_buffer(w_s.data, w_zp.data)
             self._transform_param(layer, self.w_s_name, lambda x: scale)
+            # Not `_retire_unused_zp`: a reload reruns this and needs `w_zp_name`.
+            retire_parameter(layer, self.w_zp_name)
 
     def apply_weights(
         self,
