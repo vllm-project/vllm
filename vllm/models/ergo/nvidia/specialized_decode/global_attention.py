@@ -413,22 +413,19 @@ class ErgoGlobalAttnKernel:
         weight_sum = Float32(0.0)
         for k in cutlass.range_constexpr(per_warp):
             w = cute.math.exp2(lses[k] - mx, fastmath=True)
-            if const_expr(k > 0):
-                w = cutlass.select_(warp + Int32(MERGE_WARPS * k) < n, w, Float32(0.0))
+            w = cutlass.select_(warp + Int32(MERGE_WARPS * k) < n, w, Float32(0.0))
             weight_sum = weight_sum + w
             acc.store(acc.load() + vbuf[None, k].load() * w)
         # Warp results [dim | max, sum, warp] through SMEM (columns padded to
-        # 16 B); warps with no CTA (n < 16) carry weight 0.
+        # 16 B); warps with no CTA (n < 16) carry max NEG_BIG and weight 0.
         alloc = cutlass.memory.SmemAllocator()
         red = alloc.allocate_tensor(
             Float32, cute.make_layout((HEAD_DIM + 4, MERGE_WARPS)), byte_alignment=16
         )
         cute.local_tile(red[None, warp], (4,), (lane,)).store(acc.load())
         if lane == Int32(0):
-            red[HEAD_DIM, warp] = cutlass.select_(warp < n, mx, Float32(NEG_BIG))
-            red[HEAD_DIM + 1, warp] = cutlass.select_(
-                warp < n, weight_sum, Float32(0.0)
-            )
+            red[HEAD_DIM, warp] = mx
+            red[HEAD_DIM + 1, warp] = weight_sum
         cute.arch.barrier()
         if warp == Int32(0):
             m = red[HEAD_DIM, lane % MERGE_WARPS]
