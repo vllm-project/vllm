@@ -190,9 +190,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# gfx1250: the AITER ops insert and attend an NVFP4 K/V cache.
-_NVFP4_KV_AITER = on_gfx1250()
-
 
 def _sparse_attention_layer_ids(config: PreTrainedConfig) -> set[int]:
     """Layer ids whose attention runs the extra sparse "index" branch."""
@@ -854,7 +851,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # index cache.
         self.use_nvfp4_kv = get_kv_quant_mode(self.kv_cache_dtype).is_nvfp4
         self.akr_qkv_insert = akr_attn.qkv_on(self)
-        self.nvfp4_kv_aiter = self.use_nvfp4_kv and _NVFP4_KV_AITER
+        self.nvfp4_kv_aiter = self.use_nvfp4_kv and on_gfx1250()
         # Whether the attention can emit MXFP8 for o_proj; resolved on first use.
         self._o_proj_mxfp8: bool | None = None
         # Indexer and main attention are separate impls. This indexer is
@@ -1935,7 +1932,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 vllm_config,
                 msa_indexer_selected=self.msa_indexer_impl_cls is not None,
             )
-            if use_nvfp4_kv and not _NVFP4_KV_AITER:
+            if use_nvfp4_kv and not on_gfx1250():
                 # A TP collective (IPC buffers), outside graph capture.
                 if not akr_config.on("indexer"):
                     init_rocm_nvfp4_indexer_decode_cp(
