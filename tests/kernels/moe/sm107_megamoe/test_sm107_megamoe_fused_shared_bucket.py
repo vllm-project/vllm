@@ -296,3 +296,74 @@ def test_fused_shared_rows_cover_the_fused_buckets(tokens, rows):
 
 def test_fused_shared_rows_without_fused_buckets():
     assert X.fused_shared_rows(()) == 0
+
+
+# -- EP32 main bucket from the inference record (129-256 tokens per rank) -----------
+
+
+@pytest.mark.parametrize("cap", [180, 200, 240, 256])
+def test_ep32_main_bucket_fuses_two_blocks(cap):
+    """EP32 decode (mns 90 / 100 / 120 -> 180 / 200 / 240 tokens per rank) gets [128
+    fused, cap fused two-block]; above 192 the main bucket comes from the EP32
+    inference record and used to keep the side-stream shared expert."""
+    layer = _layer(cap, 32)
+    small0, main = layer.buckets
+    assert (small0.max_tokens, main.max_tokens) == (128, cap)
+    assert main.variant == "inference"
+    assert _enable(layer)
+    got = [
+        (b.variant, b.max_tokens, b.knobs, b.shared, b.max_sm_count)
+        for b in layer.buckets
+    ]
+    assert got == [
+        ("genphase", 128, X.RUBIN_GENPHASE_FUSED_SHARED_KNOBS, (HIDDEN, INTER), None),
+        ("genphase", cap, X.RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK, (HIDDEN, INTER),
+         None),
+    ]
+    assert layer.buckets[1].die_sm_mask32 == main.die_sm_mask32
+    assert _enable(layer)  # idempotent
+    for b in layer.buckets:  # the kernel's admission rules (raises)
+        C.RubinMoeConfig.make(layer.problem, b, rank=0, world_size=32)
+    assert X.fused_shared_rows(layer.buckets) == -(-cap // 4) * 4
+
+
+@pytest.mark.parametrize("cap", [300, 512])
+def test_ep32_main_bucket_above_256_keeps_side_stream(cap):
+    layer = _layer(cap, 32)
+    main = layer.buckets[1]
+    assert _enable(layer)
+    assert layer.buckets[1] == main and main.shared is None
+
+
+@pytest.mark.parametrize("cap", [200, 240])
+def test_ep32_selection_on_ep16_world_fuses(cap):
+    """An EP16 world that selects buckets as at EP32 (knob_world_size=32, the bench
+    emulation) carries the note, and the layer (ep_size 16) fuses the main bucket."""
+    X.select_rubin_bucket.cache_clear()
+    problem = C.RubinMoeProblem(quant_kind="nvfp4")
+    buckets, notes = X.select_rubin_buckets(
+        problem, 16, cap, prefill_worker=False, knob_world_size=32
+    )
+    assert X.RUBIN_EP32_WIDE_MAIN_NOTE in notes
+    layer = SimpleNamespace(
+        prefill_worker=False,
+        buckets=buckets,
+        bucket=buckets[-1],
+        problem=problem,
+        ep_size=16,
+        fused_decode_eligible=X.RUBIN_FUSED_DECODE_NOTE in notes,
+        ep32_wide_main=X.RUBIN_EP32_WIDE_MAIN_NOTE in notes,
+    )
+    assert _enable(layer)
+    assert [(b.variant, b.max_tokens, b.shared is not None) for b in layer.buckets] == [
+        ("genphase", 128, True), ("genphase", cap, True)]
+
+
+@pytest.mark.parametrize("world,tokens,prefill,noted", [
+    (16, 2048, False, False), (16, 240, False, False), (32, 200, False, True),
+    (32, 200, True, False)])
+def test_ep32_wide_main_note_scope(world, tokens, prefill, noted):
+    X.select_rubin_bucket.cache_clear()
+    problem = C.RubinMoeProblem(quant_kind="nvfp4")
+    _, notes = X.select_rubin_buckets(problem, world, tokens, prefill_worker=prefill)
+    assert (X.RUBIN_EP32_WIDE_MAIN_NOTE in notes) == noted

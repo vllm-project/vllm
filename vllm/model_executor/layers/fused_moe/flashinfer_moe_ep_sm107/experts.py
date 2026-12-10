@@ -205,6 +205,23 @@ RUBIN_GENPHASE_FUSED_SHARED_KNOBS = RUBIN_GENPHASE_DECODE_KNOBS
 # unchanged); larger buckets keep the side-stream shared expert.
 RUBIN_FUSED_SHARED_MAX_TOKENS = 192
 RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS = 256
+
+# EP32 decode servers (RUBIN_GENPHASE_DECODE_EP_SIZES) take their main bucket above
+# 192 tokens per rank (max-num-seqs 100 / 120 = MNBT 800 / 960: 200 / 240 tokens)
+# from the EP32 inference record, so neither rule above fuses it: those steps ran the
+# inference kernel plus the side-stream MXFP8 shared expert. Such an inference bucket
+# of at most RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS takes the same fused two-block
+# form as the EP32 180 bucket (mns 90) and the EP16 240 bucket: GenPhase,
+# RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK, shared expert fused. Measured (4 nodes, EP32
+# bucket choice emulated, mns 100, B84 / 90 / 96 / 100): 30.21 / 31.85 / 32.73 /
+# 33.63 -> 28.37 / 29.69 / 30.53 / 31.78 ms/step. Routed rows are bitwise equal to the
+# unfused GenPhase bucket; vs the inference kernel rel-L2 <= 2.2e-3 (same-dtype
+# reorder).
+# select_rubin_buckets adds this note when it picked an NVFP4 decode server's buckets
+# as at EP32 (its world_size or the bench knob_world_size); the layer records it
+# (ep32_wide_main), so the rule keys on how the buckets were selected, not on the
+# runtime EP size (an EP16 world emulating EP32 bucket choice fires it too).
+RUBIN_EP32_WIDE_MAIN_NOTE = "EP32 wide-EP main bucket eligible for the fused shared expert"
 RUBIN_GENPHASE_FUSED_SHARED_KNOBS_2BLK = dataclasses.replace(
     RUBIN_GENPHASE_FUSED_SHARED_KNOBS,
     decode_impl=tuple(
@@ -553,6 +570,12 @@ def select_rubin_buckets(
         # EP16 inference-kernel decode: eligible for the wide-EP decode bucket with
         # the shared expert fused in (enable_fused_shared adds it).
         extra_notes = (RUBIN_FUSED_DECODE_NOTE,)
+    if (
+        problem.quant_kind == "nvfp4"
+        and not prefill_worker
+        and world_size in RUBIN_GENPHASE_DECODE_EP_SIZES
+    ):
+        extra_notes = (*extra_notes, RUBIN_EP32_WIDE_MAIN_NOTE)
     for bucket in (*buckets, main):
         RubinMoeConfig.make(problem, bucket, rank=0, world_size=world_size)
     extra = tuple(f"[{b.variant} {b.max_tokens}] decode bucket, {own}" for b in buckets)
@@ -850,6 +873,7 @@ class Sm107MegaMoEExperts(nn.Module):
             )
         self.bucket = self.buckets[-1]
         self.fused_decode_eligible = RUBIN_FUSED_DECODE_NOTE in notes
+        self.ep32_wide_main = RUBIN_EP32_WIDE_MAIN_NOTE in notes
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         # Whether forward gets a 1/TP sequence-parallel shard (see ep_tokens).
         self.sequence_parallel = False
@@ -1284,7 +1308,25 @@ class Sm107MegaMoEExperts(nn.Module):
                     and bucket.knobs == RUBIN_GENPHASE_DECODE_KNOBS
                     and bucket.max_tokens <= RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS
                 )
+                or (
+                    # EP32 main bucket from the inference record (RUBIN_EP32_WIDE_MAIN_NOTE)
+                    bucket.variant == "inference"
+                    and (
+                        getattr(self, "ep32_wide_main", False)
+                        or self.ep_size in RUBIN_GENPHASE_DECODE_EP_SIZES
+                    )
+                    and bucket.max_tokens <= RUBIN_FUSED_SHARED_GENPHASE_MAX_TOKENS
+                )
             ) and self.problem.quant_kind == "nvfp4":
+                if (
+                    bucket.variant == "inference"
+                    and bucket.max_tokens > RUBIN_FUSED_SHARED_MAX_TOKENS
+                ):
+                    logger.info_once(
+                        "Rubin MegaMoE: EP32 wide-EP main bucket %d (inference "
+                        "record) runs GenPhase 2BLK with the fused shared expert.",
+                        bucket.max_tokens,
+                    )
                 bucket = dataclasses.replace(
                     bucket,
                     variant="genphase",
