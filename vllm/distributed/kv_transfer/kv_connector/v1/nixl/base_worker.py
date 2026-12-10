@@ -623,7 +623,7 @@ class NixlBaseConnectorWorker:
         self.block_size = (
             math.lcm(*transfer_block_sizes)
             if transfer_block_sizes
-            else cast(int, vllm_config.cache_config.block_size)
+            else vllm_config.cache_config.block_size
         )
         self._layer_specs: dict[str, KVCacheSpec] = {
             name: spec
