@@ -149,7 +149,6 @@ def allocate_kv_caches(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
-    kernel_block_sizes: list[int] | None = None,
     device: str | None = None,
 ) -> tuple[KVCacheConfig, KVCaches]:
     """Place `kv_cache_groups` as the engine core does and allocate them as a
@@ -161,7 +160,6 @@ def allocate_kv_caches(
         kv_cache_config,
         torch.device(device or current_platform.device_type),
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
-        kernel_block_sizes,
     )
     return kv_cache_config, kv_caches
 

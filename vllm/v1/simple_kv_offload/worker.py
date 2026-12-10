@@ -116,12 +116,7 @@ class SimpleCPUOffloadWorker:
             for index, segment in enumerate(device_segments)
         }
 
-        # Compute per-tensor bytes_per_block. Tensors may have different
-        # page_size_bytes (e.g., layers of one group with varying head_size).
-        per_tensor_bpb = [
-            t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
-        ]
-        total_bytes_per_block = sum(per_tensor_bpb)
+        total_bytes_per_block = sum(s.block_stride for s in device_segments)
 
         self.num_cpu_blocks = self._resolve_num_cpu_blocks(
             self.disk_capacity_bytes if self.disk_mode else self.cpu_capacity_bytes,

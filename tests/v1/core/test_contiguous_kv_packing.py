@@ -311,9 +311,9 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
     )
     kv_caches = _bind(config, layout.name)
     placement = kv_caches.memory.placement
-    assert placement.layers.keys() == _pages(groups).keys()
+    pages = _pages(groups)
+    assert placement.layers.keys() == pages.keys()
     for name, regions in placement.layers.items():
-        spec = next(g.kv_cache_specs[name] for g in groups if name in g.layer_names)
         for block in (0, NUM_BLOCKS - 1):
             viewed = _viewed_bytes(kv_caches[name], block)
             starts = [r.offset + block * r.block_stride for r in regions]
@@ -321,7 +321,7 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout):
                 start + i for start, r in zip(starts, regions) for i in range(r.length)
             }
             assert min(held) == min(viewed) and viewed <= held
-            assert len(held) == spec.page_size_bytes
+            assert len(held) == pages[name]
         for region in regions:
             segment = placement.segment_of(region)
             assert (

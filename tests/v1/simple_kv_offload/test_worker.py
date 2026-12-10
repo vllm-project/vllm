@@ -99,43 +99,29 @@ def _make_worker(
     return SimpleCPUOffloadWorker(None, kv_cache_config, cpu_capacity_bytes)
 
 
-def _allocate_pages(
-    names: list[str], num_blocks: int, padding: int = 0
-) -> tuple[KVCacheConfig, KVCaches]:
-    """`names` in one cache group, back to back, one BLOCK_BYTES page per
-    block each; `padding` spare bytes follow the last layer."""
-    spec = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
-    )
-    assert spec.page_size_bytes == BLOCK_BYTES
-    config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=len(names) * num_blocks * BLOCK_BYTES + padding,
-                layers=names,
-                layer_stride=num_blocks * BLOCK_BYTES,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[make_kv_cache_group_from_specs(dict.fromkeys(names, spec))],
-    )
-    return config, allocate_kv_cache(config, torch.device("cuda"), KVCacheLayout.LBNHC)
+# One BLOCK_BYTES page per block.
+_PAGE_SPEC = AttentionSpec(
+    block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+)
 
 
-def _allocate_dense(
-    spec: KVCacheSpec, num_blocks: int, num_layers: int, layout: KVCacheLayout
+def _allocate(
+    names: list[str],
+    num_blocks: int,
+    spec: KVCacheSpec = _PAGE_SPEC,
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    padding: int = 0,
 ) -> tuple[KVCacheConfig, KVCaches]:
-    """`num_layers` layers of `spec` in one dense allocation, laid out by `layout`."""
-    names = [f"layer.{i}" for i in range(num_layers)]
+    """`names` in one cache group of `spec`, in one dense allocation laid out by
+    `layout`; `padding` spare bytes follow the last layer."""
     layer_stride, block_stride, *_ = compute_layout_strides(
-        spec, num_blocks, num_layers, layout
+        spec, num_blocks, len(names), layout
     )
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=num_layers * num_blocks * spec.page_size_bytes,
+                size=len(names) * num_blocks * spec.page_size_bytes + padding,
                 layers=names,
                 layer_stride=layer_stride,
                 block_stride=block_stride,
@@ -177,7 +163,7 @@ def active_cpu_offload_connector(dist_init):
             },
         ),
     )
-    cache_config, kv_caches = _allocate_pages(["k"], NUM_BLOCKS)
+    cache_config, kv_caches = _allocate(["k"], NUM_BLOCKS)
     gpu = kv_caches.memory.pools[0].view(NUM_BLOCKS, BLOCK_BYTES)
     ensure_kv_transfer_initialized(config, cache_config)
     connector = get_kv_transfer_group()
@@ -424,7 +410,9 @@ def test_register_shared_kv_cache_storage(monkeypatch, layout: KVCacheLayout):
         head_size=2,
         dtype=torch.float16,
     )
-    kv_cache_config, kv_caches = _allocate_dense(spec, num_blocks, num_layers, layout)
+    kv_cache_config, kv_caches = _allocate(
+        [f"layer.{i}" for i in range(num_layers)], num_blocks, spec, layout
+    )
     worker = _make_worker(
         kv_cache_config=kv_cache_config,
         cpu_capacity_bytes=kv_caches.memory.pools[0].nbytes,
@@ -455,7 +443,7 @@ def test_explicit_cpu_blocks_bound_live_worker_allocation(monkeypatch, num_layer
     """Different live KV strides must honor the same explicit CPU pool size."""
     num_blocks = 4
     names = [f"layer.{i}" for i in range(num_layers)]
-    config, caches = _allocate_pages(names, num_blocks)
+    config, caches = _allocate(names, num_blocks)
     worker = SimpleCPUOffloadWorker(None, config, 8 * BLOCK_BYTES, num_cpu_blocks=4)
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
     try:
@@ -482,7 +470,7 @@ def test_explicit_cpu_blocks_reject_heavier_worker_before_allocation(
     capacity_bytes, count, local_capacity
 ):
     """A count that fits the scheduler's stage must fail on a smaller worker."""
-    config, caches = _allocate_pages(["layer.0", "layer.1"], num_blocks=4)
+    config, caches = _allocate(["layer.0", "layer.1"], num_blocks=4)
     worker = SimpleCPUOffloadWorker(None, config, capacity_bytes, num_cpu_blocks=count)
     with pytest.raises(ValueError, match=f"local offload capacity {local_capacity}"):
         worker.register_kv_caches(caches)
@@ -491,7 +479,7 @@ def test_explicit_cpu_blocks_reject_heavier_worker_before_allocation(
 
 def test_register_kv_cache_storage_with_trailing_padding(monkeypatch):
     num_blocks = 4
-    config, kv_caches = _allocate_pages(["layer.0"], num_blocks, padding=100)
+    config, kv_caches = _allocate(["layer.0"], num_blocks, padding=100)
     worker = _make_worker(
         kv_cache_config=config, cpu_capacity_bytes=num_blocks * BLOCK_BYTES
     )
@@ -520,7 +508,9 @@ def test_register_separate_kv_head_groups(monkeypatch):
         num_head_slots=2,
         state_content_bytes=2 * 2 * 2,
     )
-    kv_cache_config, kv_caches = _allocate_dense(spec, num_blocks, num_layers, layout)
+    kv_cache_config, kv_caches = _allocate(
+        [f"layer.{i}" for i in range(num_layers)], num_blocks, spec, layout
+    )
     worker = _make_worker(
         kv_cache_config=kv_cache_config,
         cpu_capacity_bytes=kv_caches.memory.pools[0].nbytes,
@@ -822,9 +812,7 @@ def test_disk_backend_alignment_only_required_for_direct_io(
 def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_free):
     """Store then load returns the same bytes on ordinary or HugeTLB pages."""
     num_layers, num_blocks = 2, 4
-    config, caches = _allocate_pages(
-        [f"layer.{i}" for i in range(num_layers)], num_blocks
-    )
+    config, caches = _allocate([f"layer.{i}" for i in range(num_layers)], num_blocks)
     (raw,) = caches.memory.pools
     raw.copy_(torch.arange(raw.numel(), device="cuda") % 127)
     page = hugepage_with_free(1) if hugepages else None

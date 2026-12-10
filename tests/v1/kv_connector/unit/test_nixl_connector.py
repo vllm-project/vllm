@@ -2823,14 +2823,10 @@ def test_register_kv_caches(
             if separate_kv_head_groups
             else None,
         )
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["layer0", "layer1", "layer2", "layer3"], kv_cache_spec
-                )
-            ],
+        kv_cache_config, kv_caches = allocate_kv_caches(
+            vllm_config,
+            [KVCacheGroupSpec(["layer0", "layer1", "layer2", "layer3"], kv_cache_spec)],
+            num_blocks,
         )
         # Create connector
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
@@ -2851,9 +2847,6 @@ def test_register_kv_caches(
         # Reassure the shutdown() check that the thread is terminated
         mock_thread.return_value.is_alive.return_value = False
 
-        _, kv_caches = allocate_kv_caches(
-            vllm_config, kv_cache_config.kv_cache_groups, num_blocks
-        )
         connector.register_kv_caches(kv_caches)
 
         # The worker registers the one allocation, whole.
@@ -2966,17 +2959,17 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
             [f"group{group_idx}.layer{idx}" for idx in range(num_layers)]
             for group_idx, (_, num_layers) in enumerate(groups)
         ]
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(layer_names, layer)
-                for layer_names, (layer, _) in zip(group_layers, groups)
-            ],
-        )
         vllm_config = create_vllm_config(attention_backend="TRITON_ATTN")
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.kv_cache_layout = "BLHNC"
+        kv_cache_config, kv_caches = allocate_kv_caches(
+            vllm_config,
+            [
+                make_kv_cache_group(layer_names, layer)
+                for layer_names, (layer, _) in zip(group_layers, groups)
+            ],
+            num_blocks,
+        )
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
@@ -2996,9 +2989,6 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
             len(layer_names) * spec.page_size_bytes
             for layer_names, spec in zip(group_layers, specs)
         }
-        _, kv_caches = allocate_kv_caches(
-            vllm_config, kv_cache_config.kv_cache_groups, num_blocks
-        )
         (segment,) = kv_caches.memory.placement.segments
         assert segment.block_stride == packed_block_len
         connector.register_kv_caches(kv_caches)
@@ -5078,7 +5068,7 @@ def test_compatibility_hash_validation(
     )
     kv_cache_config, kv_caches = allocate_kv_caches(
         local_vllm_config,
-        make_kv_cache_config(block_size=block_size, num_blocks=2).kv_cache_groups,
+        make_kv_cache_config(block_size=block_size).kv_cache_groups,
         num_blocks=2,
         device="cpu",
     )

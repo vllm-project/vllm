@@ -960,10 +960,6 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     from vllm.v1.worker.gpu import attn_utils
 
     host, old_device, new_device = (torch.tensor([float(i)]) for i in range(3))
-    placement = KVCachePlacement(segments=(), layers={})
-    monkeypatch.setattr(
-        extensible_kv_cache, "get_kv_cache_placement", lambda config, layout: placement
-    )
     monkeypatch.setattr(
         attn_utils,
         "get_shared_kv_cache_layers",
@@ -993,7 +989,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
             committed_views=lambda config, layout, sizes: {"device": new_device},
-            buffer=SimpleNamespace(num_segments=0, segment_view=None),
+            committed_memory=lambda memory, config, layout: memory,
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
@@ -1022,7 +1018,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
                 "device": old_device,
                 "device_reader": old_device,
             },
-            KVMemory(pools=(), backing=(), placement=placement, kernel_block_sizes=()),
+            KVMemory((), (), KVCachePlacement(segments=(), layers={}), ()),
         ),
     )
 

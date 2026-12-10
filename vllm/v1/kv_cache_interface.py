@@ -1167,8 +1167,8 @@ def get_kv_cache_placement(
     segments: set[KVCacheRegion] = set()
     layers: dict[str, tuple[KVCacheRegion, ...]] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
-        _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
-        pool = int(tensor.host_resident)
+        group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+        pool = kv_cache_config.block_pool_ids[group_id]
         num_blocks = kv_cache_config.num_blocks_of(tensor)
         runs = _page_runs(spec, num_blocks, layout, tensor)
         stride = tensor.block_stride
@@ -1183,9 +1183,7 @@ def get_kv_cache_placement(
                 for offset, length in runs
             )
             segments.update(
-                KVCacheRegion(
-                    pool, 0 if in_block else region.offset, stride, stride, num_blocks
-                )
+                region._replace(offset=0 if in_block else region.offset, length=stride)
                 for region in regions
             )
     return KVCachePlacement(tuple(sorted(segments)), layers)
@@ -1259,3 +1257,8 @@ class KVCaches(dict[str, torch.Tensor]):
     def __init__(self, views: Mapping[str, torch.Tensor], memory: KVMemory):
         super().__init__(views)
         self.memory = memory
+
+    def clear(self) -> None:
+        """Drop the views and the memory they view."""
+        super().clear()
+        self.memory = replace(self.memory, pools=(), backing=())

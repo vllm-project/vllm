@@ -1464,9 +1464,10 @@ class NixlBaseConnectorWorker:
         # Regions are arrays of the kernel blocks the attention kernels split a
         # cache group's blocks into (hybrid MLA+SSM splits attention, not SSM).
         config = self.kv_cache_config
+        memory = kv_caches.memory
         self._physical_blocks_per_group = [
             config.kv_cache_groups[group_id].block_size
-            // kv_caches.memory.kernel_block_sizes[group_id]
+            // memory.kernel_block_sizes[group_id]
             for group_id in config.transfer_group_ids
         ]
         self.transfer_topo = TransferTopology(
@@ -1519,7 +1520,7 @@ class NixlBaseConnectorWorker:
             self.use_host_buffer,
         )
 
-        registration_ranges: dict[int, tuple[int, int, int, str]] = {}
+        registration_ranges: dict[str, dict[int, tuple[int, int, int, str]]] = {}
         layout = KVCacheLayout[self.kv_cache_layout].layer_view_order
         region_mem_types: list[str] = []
         base_addrs: list[int] = []
@@ -1562,22 +1563,22 @@ class NixlBaseConnectorWorker:
             )
             if self.use_host_buffer:
                 # Our own staging copy of the layer: compact blocks.
-                memory = cache.untyped_storage()
-                memory_ptr, memory_len = memory.data_ptr(), memory.nbytes()
+                storage = cache.untyped_storage()
+                memory_ptr, memory_len = storage.data_ptr(), storage.nbytes()
                 base_addr = cache.data_ptr()
                 block_stride = block_len = cache.stride(0) * cache.element_size()
                 num_blocks = cache.shape[0]
                 contiguous = True
             else:
                 # A page of several runs (heads apart) starts at its first.
-                regions = kv_caches.memory.placement.layers[layer_name]
-                base_addr = kv_caches.memory.address(regions[0])
-                memory = next(
+                regions = memory.placement.layers[layer_name]
+                base_addr = memory.address(regions[0])
+                backing = next(
                     b
-                    for b in kv_caches.memory.backing
+                    for b in memory.backing
                     if 0 <= base_addr - b.data_ptr() < b.nbytes
                 )
-                memory_ptr, memory_len = memory.data_ptr(), memory.nbytes
+                memory_ptr, memory_len = backing.data_ptr(), backing.nbytes
                 block_stride = regions[0].block_stride // physical_blocks
                 block_len = sum(r.length for r in regions) // physical_blocks
                 num_blocks = regions[0].num_blocks * physical_blocks
@@ -1589,8 +1590,8 @@ class NixlBaseConnectorWorker:
                 mem_type = self.nixl_memory_type
                 region_device_id = max(cache.get_device(), 0)
                 self.device_id = region_device_id
-            registration_ranges.setdefault(
-                memory_ptr, (memory_ptr, memory_len, region_device_id, mem_type)
+            registration_ranges.setdefault(mem_type, {}).setdefault(
+                memory_ptr, (memory_ptr, memory_len, region_device_id, "")
             )
             if cache.ndim == 4 and layer_spec.has_layer_views:
                 block = byte_view(cache)
@@ -1629,14 +1630,8 @@ class NixlBaseConnectorWorker:
                 "models without Mamba layers."
             )
         self._registration_ranges = {
-            mem_type: [
-                (start, length, device_id, "")
-                for start, length, device_id, range_mem_type in (
-                    registration_ranges.values()
-                )
-                if range_mem_type == mem_type
-            ]
-            for mem_type in sorted(set(region_mem_types))
+            mem_type: list(ranges.values())
+            for mem_type, ranges in sorted(registration_ranges.items())
             if not (mem_type == "DRAM" and self._skip_dram_xfer)
         }
 

@@ -3,6 +3,7 @@
 
 import copy
 import functools
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -115,6 +116,37 @@ def test_views_stay_valid_across_commits(vmm, layout):
         # Grow-only and clamped to capacity.
         kv_cache.commit(NUM_BLOCKS + 5)
         assert kv_cache.num_committed_blocks == NUM_BLOCKS
+    finally:
+        kv_cache.free()
+
+
+@requires_cuda
+def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm):
+    """Connectors register each segment's committed bytes rather than the
+    reservation, and every other pool's own registration range."""
+    layout = KVCacheLayout.LBNHC
+    config, _ = _make_config(layout)
+    device = torch.device("cuda")
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        memory = allocate_kv_cache(
+            config, device, layout, allocate=kv_cache.allocate
+        ).memory
+        kv_cache.commit(2)
+        host = torch.empty(64, dtype=torch.int8)
+        memory = replace(
+            memory,
+            pools=(*memory.pools, host[:32]),
+            backing=(*memory.backing, host),
+        )
+        committed_config = copy.copy(config)
+        committed_config.num_blocks = 2
+        committed = kv_cache.committed_memory(memory, committed_config, layout)
+        *segments, host_backing = committed.backing
+        assert host_backing is host
+        base = memory.pools[0].data_ptr()
+        assert [s.data_ptr() - base for s in segments] == kv_cache.segment_offsets
+        assert {r.num_blocks for r in committed.placement.segments} == {2}
     finally:
         kv_cache.free()
 

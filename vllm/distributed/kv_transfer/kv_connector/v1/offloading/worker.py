@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
-from dataclasses import replace
 
 import torch
 
@@ -104,7 +103,7 @@ class OffloadingConnectorWorker:
                             "attention backend that takes the full block size."
                         )
                 elif isinstance(spec, MambaSpec):
-                    unpadded = replace(spec, page_size_padded=None).page_size_bytes
+                    unpadded = spec.unpadded_page_size_bytes
                 else:
                     raise NotImplementedError
                 regions = memory.placement.layers[layer_name]
@@ -128,17 +127,11 @@ class OffloadingConnectorWorker:
             and kv_cache_config.hisparse_host_num_blocks is None
         ):
             segment = memory.placement.segment_of(packed_region)
+            stride = segment.block_stride
             self._init_worker(
                 CanonicalKVCaches(
-                    [
-                        CanonicalKVCacheTensor(
-                            memory.region_view(segment), segment.block_stride
-                        )
-                    ],
-                    [
-                        [CanonicalKVCacheRef(0, segment.block_stride)]
-                        for _ in selected_group_ids
-                    ],
+                    [CanonicalKVCacheTensor(memory.region_view(segment), stride)],
+                    [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
                 )
             )
             return
@@ -157,11 +150,7 @@ class OffloadingConnectorWorker:
 
             first_layer_name = tensor_layer_names[0]
             for tensor in tensors_per_block[first_layer_name]:
-                block_tensors.append(
-                    CanonicalKVCacheTensor(
-                        tensor=tensor, page_size_bytes=tensor.shape[1]
-                    )
-                )
+                block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))
 
                 curr_tensor_idx = len(block_tensors) - 1
                 for layer_name in tensor_layer_names:

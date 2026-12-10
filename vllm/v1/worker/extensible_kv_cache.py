@@ -47,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCaches,
     KVCacheTensor,
+    KVMemory,
     create_kv_cache_views,
     get_kv_cache_placement,
     layer_spec_for_tensor,
@@ -159,7 +160,7 @@ class ExtensibleKVCache:
             for segment in get_kv_cache_placement(kv_cache_config, layout).segments
             if segment.pool == 0
         ]
-        end = segments[0].offset
+        end = 0
         for segment in segments:
             if segment.offset < end:
                 raise ValueError("KV cache segments overlap.")
@@ -252,6 +253,20 @@ class ExtensibleKVCache:
                 )
                 kv_caches[layer_name] = view
         return kv_caches
+
+    def committed_memory(
+        self, memory: KVMemory, kv_cache_config: KVCacheConfig, layout: KVCacheLayout
+    ) -> KVMemory:
+        """`memory` once committed: each segment's committed bytes back the
+        device pool, and the placement has `kv_cache_config`'s block count."""
+        return replace(
+            memory,
+            backing=(
+                *map(self.buffer.segment_view, range(self.buffer.num_segments)),
+                *memory.backing[1:],
+            ),
+            placement=get_kv_cache_placement(kv_cache_config, layout),
+        )
 
     def record_transient_peak(self) -> dict[str, Any]:
         """Fold the allocated transient since peak tracking last restarted
@@ -519,14 +534,13 @@ def extend_kv_cache(
     """
     kv_cache = runner.extensible_kv_cache
     assert kv_cache is not None
+    layout = runner.cache_config.get_resolved_kv_cache_layout()
     kv_cache_config = copy.copy(kv_cache_config)
     kv_cache_config.num_blocks = num_blocks
     # Connectors that derive geometry from the config must see the committed
     # storages the rebuilt views will have.
     kv_cache_config.kv_cache_tensors = kv_cache.committed_kv_cache_tensors(
-        kv_cache_config,
-        runner.cache_config.get_resolved_kv_cache_layout(),
-        num_blocks,
+        kv_cache_config, layout, num_blocks
     )
     ensure_kv_transfer_initialized(runner.vllm_config, kv_cache_config)
     # Config resolution rejects `custom_mem_pool`; a connector that wants the
@@ -560,7 +574,6 @@ def extend_kv_cache(
         kv_cache.physical_bytes / (1 << 30),
     )
     forward_context = runner.compilation_config.static_forward_context
-    layout = runner.cache_config.get_resolved_kv_cache_layout()
     allocated = runner.kv_caches_by_layer
     committed = kv_cache.committed_views(
         runner.kv_cache_config, layout, runner.kernel_block_sizes
@@ -601,18 +614,9 @@ def extend_kv_cache(
         runner.kv_caches = [
             cache for cache in views.values() if cache.device == runner.device
         ]
-    # Connectors register each segment's committed bytes, not the reservation.
-    buffer = kv_cache.buffer
     runner.kv_caches_by_layer = KVCaches(
         views,
-        replace(
-            allocated.memory,
-            backing=(
-                *map(buffer.segment_view, range(buffer.num_segments)),
-                *allocated.memory.pools[1:],
-            ),
-            placement=get_kv_cache_placement(runner.kv_cache_config, layout),
-        ),
+        kv_cache.committed_memory(allocated.memory, runner.kv_cache_config, layout),
     )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer
