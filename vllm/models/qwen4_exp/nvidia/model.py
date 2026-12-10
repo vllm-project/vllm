@@ -98,7 +98,7 @@ from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
-from .qsa import Qwen4ExpQSAAttention
+from .qsa import Qwen4ExpQSAAttention, qsa_packed_hybrid_block_size
 
 
 def without_modelopt_fp4(
@@ -1022,6 +1022,18 @@ class Qwen4ExpForCausalLM(
             ),
         )
 
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        return qsa_packed_hybrid_block_size(
+            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
+        )
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
@@ -1067,6 +1079,7 @@ class Qwen4ExpForConditionalGeneration(
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
 
     requires_raw_input_tokens = True
+    get_packed_hybrid_block_size = Qwen4ExpForCausalLM.get_packed_hybrid_block_size
 
     packed_modules_mapping = Qwen3_5ForConditionalGeneration.packed_modules_mapping | {
         "qkv_proj": Qwen4ExpForCausalLM.packed_modules_mapping["qkv_proj"],
