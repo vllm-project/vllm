@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
+use educe::Educe;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -21,6 +22,7 @@ use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 
 use crate::lora::{LoraModelResolution, check_lora_module};
+use crate::middleware::ApiKeyAuth;
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
 use crate::tls::ServerTls;
@@ -30,7 +32,8 @@ use crate::{
 };
 
 /// Configuration for the engine-free text rendering server.
-#[derive(Debug)]
+#[derive(Educe)]
+#[educe(Debug)]
 pub struct RenderConfig {
     pub model: String,
     pub revision: Option<String>,
@@ -78,6 +81,9 @@ pub struct RenderConfig {
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
     pub tls: Option<TlsConfig>,
+    /// API keys accepted as bearer tokens for guarded routes.
+    #[educe(Debug(ignore))]
+    pub api_keys: Vec<String>,
 }
 
 impl RenderConfig {
@@ -283,6 +289,7 @@ pub async fn serve_render(
     shutdown: CancellationToken,
 ) -> Result<()> {
     config.validate(&registry).context("invalid render server configuration")?;
+    let auth = ApiKeyAuth::new(&config.api_keys).context("failed to hash configured API keys")?;
     let server_tls = config
         .tls
         .as_ref()
@@ -315,7 +322,9 @@ pub async fn serve_render(
         "starting engine-free Rust render server"
     );
 
-    axum::serve(listener, crate::routes::render::build_router(state))
+    let router = crate::routes::render::build_router(state, auth);
+    drop(config);
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
         .context("render server failed")
@@ -381,6 +390,7 @@ mod tests {
             media_access: Default::default(),
             media_concurrency: NonZeroUsize::MIN,
             tls: None,
+            api_keys: Vec::new(),
         }
     }
 

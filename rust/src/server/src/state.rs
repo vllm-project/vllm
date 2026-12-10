@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use openssl::error::ErrorStack;
-use openssl::hash::{MessageDigest, hash};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
@@ -21,21 +20,13 @@ use crate::config::{AccessLogConfig, ApiServerOptions, CorsConfig, LoraModulePat
 use crate::lora::{
     LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
 };
+use crate::middleware::ApiKeyAuth;
 use crate::model_names::ServedModelNames;
 use crate::routes::decisions::NextTokenReads;
 use crate::runtime::build_request_runtime;
 use crate::server_info::{ServerInfoConfigFormat, ServerInfoSnapshot};
 
 const SHUTDOWN_REFCOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-pub(crate) type ApiKeyHash = [u8; 32];
-
-pub(crate) fn hash_api_key(api_key: &str) -> Result<ApiKeyHash, ErrorStack> {
-    let digest = hash(MessageDigest::sha256(), api_key.as_bytes())?;
-    let mut api_key_hash = [0; 32];
-    api_key_hash.copy_from_slice(&digest);
-    Ok(api_key_hash)
-}
 
 /// Shared router state for the minimal single-model OpenAI server.
 pub struct AppState {
@@ -55,8 +46,7 @@ pub struct AppState {
     pub access_log: AccessLogConfig,
     /// Runtime server information returned by `/server_info`, when available.
     server_info: Option<ServerInfoSnapshot>,
-    /// SHA-256 hashes of API keys accepted as bearer tokens for guarded routes.
-    api_key_hashes: Vec<ApiKeyHash>,
+    pub(crate) api_key_auth: ApiKeyAuth,
     /// Number of in-flight inference requests currently owned by this frontend.
     server_load: AtomicU64,
     /// Dynamic LoRA adapter registry.
@@ -97,7 +87,7 @@ impl AppState {
             cors: CorsConfig::default(),
             access_log: AccessLogConfig::default(),
             server_info: None,
-            api_key_hashes: Vec::new(),
+            api_key_auth: ApiKeyAuth::default(),
             server_load: AtomicU64::new(0),
             lora_manager: LoraManager::new(),
             model_path: None,
@@ -193,20 +183,8 @@ impl AppState {
 
     /// Configure API keys accepted by guarded HTTP routes.
     pub fn with_api_keys(mut self, api_keys: Vec<String>) -> Result<Self, ErrorStack> {
-        self.api_key_hashes = api_keys
-            .into_iter()
-            .filter(|key| !key.is_empty())
-            .map(|key| hash_api_key(&key))
-            .collect::<Result<_, _>>()?;
+        self.api_key_auth = ApiKeyAuth::new(&api_keys)?;
         Ok(self)
-    }
-
-    pub(crate) fn has_api_keys(&self) -> bool {
-        !self.api_key_hashes.is_empty()
-    }
-
-    pub(crate) fn api_key_hashes(&self) -> &[ApiKeyHash] {
-        &self.api_key_hashes
     }
 
     /// The primary model name echoed back in API responses (the first served
