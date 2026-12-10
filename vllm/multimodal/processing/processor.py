@@ -2113,11 +2113,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             )
         mm_res = self._cached_apply_hf_processor(inputs, timing_ctx)
 
-        with timing_ctx.record("apply_prompt_updates"):
-            prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
-                mm_items=inputs.mm_data_items,
-                mm_res=mm_res,
-            )
+        try:
+            with timing_ctx.record("apply_prompt_updates"):
+                prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
+                    mm_items=inputs.mm_data_items,
+                    mm_res=mm_res,
+                )
+        except Exception:
+            # The cache recorded these items as sent, but this request is rejected.
+            if inputs.cache is not None:
+                for mm_hash in flatten_2d_lists(mm_res.hashes.values()):
+                    inputs.cache.invalidate(mm_hash)
+            raise
 
         mm_placeholder_ranges = {
             modality: [item.to_range() for item in placeholders]

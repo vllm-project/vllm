@@ -4,6 +4,7 @@ import asyncio
 import multiprocessing as mp
 import threading
 from contextlib import suppress
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, Mock
@@ -16,6 +17,7 @@ from PIL import Image
 from vllm import PoolingParams
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.cache import (
     BaseMultiModalReceiverCache,
     LruKeyReplicatedReceiverCache,
@@ -1424,6 +1426,54 @@ async def test_failed_cache_invalidation_preserves_pending_and_concurrent_misses
 
     renderer._drain_mm_cache_invalidations()
     assert all(not cache.is_cached_item(mm_hash) for mm_hash in hashes)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    ("text", "tok_kwargs", "error"),
+    # The prompt has 8 tokens until the images expand it to 14.
+    [
+        ("Describe.", {}, "Failed to apply prompt replacement"),
+        (None, {"truncate_prompt_tokens": 7}, "would split or drop"),
+        (None, {"max_total_tokens": 8}, "contains 14 input tokens"),
+    ],
+    ids=["no-placeholder", "truncation-splits-item", "over-length"],
+)
+@pytest.mark.asyncio
+async def test_rejected_render_resends_mm_items(
+    mm_cache_renderer, text, tok_kwargs, error, use_async
+):
+    """Rendering records the items as sent, so a request rejected after that
+    must leave them to be sent again."""
+    renderer, _ = mm_cache_renderer
+    prompt = {
+        "prompt": "<|vision_start|><|image_pad|><|vision_end|>" * 2 + "Describe.",
+        "multi_modal_data": {
+            "image": [Image.new("RGB", (56, 56), c) for c in ("red", "blue")]
+        },
+    }
+    rejected = prompt if text is None else {**prompt, "prompt": text}
+    tok_params = replace(renderer.default_cmpl_tok_params, **tok_kwargs)
+    with pytest.raises(VLLMValidationError, match=error):
+        if use_async:
+            await renderer.render_cmpl_async([rejected], tok_params)
+        else:
+            renderer.render_cmpl([rejected], tok_params)
+
+    (resent,) = await renderer.render_cmpl_async([prompt])
+    assert None not in resent["mm_kwargs"]["image"]
+
+
+def test_rejected_render_without_mm_cache_keeps_sent_items(mm_cache_renderer):
+    """Renders that skip the cache, as /tokenize does, record nothing as sent."""
+    renderer, prompt = mm_cache_renderer
+    renderer.render_cmpl([prompt])
+    tok_params = replace(renderer.default_cmpl_tok_params, max_total_tokens=5)
+    with pytest.raises(VLLMValidationError, match="contains 8 input tokens"):
+        renderer.render_cmpl([prompt], tok_params, skip_mm_cache=True)
+
+    (cached,) = renderer.render_cmpl([prompt])
+    assert cached["mm_kwargs"]["image"][0] is None
 
 
 _SLEEP_VISION_PROMPT = (
