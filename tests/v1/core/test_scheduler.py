@@ -73,6 +73,10 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.request_queue import (
+    SchedulingPolicy,
+    create_request_queue,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -91,6 +95,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
+    QueuedWorkloadTally,
     ScheduledWorkload,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails
@@ -1772,6 +1777,21 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
 def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     scheduler = create_scheduler(cache_aware_admission_window=4, **kwargs)
     assert scheduler.cache_aware_window == 0
+
+
+def test_reorder_head_preserves_tail_and_tally():
+    tally = QueuedWorkloadTally()
+    queue = create_request_queue(SchedulingPolicy.FCFS, tally=tally)
+    requests = create_requests(num_requests=6, num_tokens=32)
+    for request in requests:
+        queue.add_request(request)
+
+    before = tally.summary()
+    new_head = [requests[2], requests[0], requests[1]]
+    queue.reorder_head(new_head)
+
+    assert list(queue) == new_head + requests[3:]
+    assert tally.summary() == before
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
