@@ -1891,22 +1891,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _warmup_flashinfer_long_prefill(
         self, qkv_or_qkvz: torch.Tensor, v_dim: int
     ) -> None:
-        """Compile the FlashInfer path at the width real prefills reach.
+        """Compile the FlashInfer kernels long prefills dispatch to.
 
-        FlashInfer chooses among its own architecture specializations from the
-        longest sequence in the batch, so the single-chunk warmup above only
-        reaches the general one. This runs the shape a full prefill batch has,
-        which is where the chunk-parallel kernel is picked.
+        Serving offers FlashInfer its chunk-parallel route only from
+        _FI_GDN_PREFILL_CP_MIN_TOKENS tokens and with fewer (sequence, head)
+        tiles than SMs (see _forward_flashinfer_prefill), and FlashInfer picks
+        its specializations from the longest sequence, so the single-chunk
+        warmup does not reach them. This runs one sequence at the width real
+        prefills are batched to, on a state pool as serving does.
         """
-        from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
-
         T = int(self.max_prefill_tokens)
-        if T <= FLA_CHUNK_SIZE:
+        device = qkv_or_qkvz.device
+        num_v_heads = self.num_v_heads // self.tp_size
+        if T < _FI_GDN_PREFILL_CP_MIN_TOKENS or num_v_heads >= (
+            current_platform.num_compute_units(device.index)
+        ):
             return
 
-        device = qkv_or_qkvz.device
         dtype = qkv_or_qkvz.dtype
-        num_v_heads = self.num_v_heads // self.tp_size
         num_k_heads = self.num_k_heads // self.tp_size
         _, state_dtype = self.get_state_dtype()
 
@@ -1935,18 +1937,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             dtype=state_dtype,
         )
         try:
-            self.chunk_gated_delta_rule(
-                q=q.unsqueeze(0),
-                k=k.unsqueeze(0),
-                v=v.unsqueeze(0),
-                g=g.unsqueeze(0),
-                beta=beta.unsqueeze(0),
-                initial_state=state,
-                output_final_state=True,
-                cu_seqlens=torch.tensor([0, T], device=device, dtype=torch.int32),
-                use_qk_l2norm_in_kernel=False,
-                max_seq_len=T,
-                cu_seqlens_cpu=torch.tensor([0, T], dtype=torch.int32),
+            self._warmup_flashinfer_prefill_variants(
+                q.unsqueeze(0),
+                k.unsqueeze(0),
+                v.unsqueeze(0),
+                g.unsqueeze(0),
+                beta.unsqueeze(0),
+                state,
+                cp_only=True,
             )
         except Exception:
             if self.gdn_prefill_backend_requested == self.gdn_prefill_backend:
@@ -2160,6 +2158,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         g: torch.Tensor,
         beta: torch.Tensor,
         state: torch.Tensor,
+        cp_only: bool = False,
     ) -> None:
         """Compile every FlashInfer GDN prefill kernel a batch can dispatch to.
 
@@ -2168,7 +2167,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output. A single sequence under `use_cp="auto"` takes the CP route
         wherever the heuristic can pick it; `use_cp=False` forces the other,
         which serving runs with and without separate write rows (see
-        _forward_flashinfer_prefill).
+        _forward_flashinfer_prefill). `cp_only` runs only the `use_cp="auto"`
+        calls, the ones whose kernel depends on the sequence length.
         """
         # g arrives in log space (from _warmup_prefill_kernels); FlashInfer
         # takes exp(g).
@@ -2182,12 +2182,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             buffer = state_checkpoints[:1]
             slots = torch.zeros(1, device=q.device, dtype=torch.int64)
             checkpoint_configs += [(buffer, None), (buffer, slots)]
-        cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int32)
+        T = q.shape[1]
+        cu_seqlens = torch.tensor([0, T], device=q.device, dtype=torch.int32)
+        cu_seqlens_cpu = torch.tensor([0, T], dtype=torch.int32)
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
         # A one-slot pool, indexed like serving's int32 block-table slots.
         state_indices = torch.zeros(1, device=q.device, dtype=torch.int32)
         for use_cp, write_indices, (state_checkpoints, slots) in itertools.product(
-            ("auto", False), (None, state_indices), checkpoint_configs
+            ("auto",) if cp_only else ("auto", False),
+            (None, state_indices),
+            checkpoint_configs,
         ):
             # Write rows rule out CP, and checkpoint slots come with them.
             if (use_cp and write_indices is not None) or (
@@ -2208,10 +2212,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 use_cp=use_cp,
                 state_checkpoints=state_checkpoints,
                 checkpoint_cu_starts=checkpoint_cu_starts if has_checkpoint else None,
-                checkpoint_every_n_tokens=q.shape[1] if has_checkpoint else 0,
+                checkpoint_every_n_tokens=T if has_checkpoint else 0,
                 checkpoint_state_indices=slots,
                 state_indices=state_indices,
                 output_state_indices=write_indices,
+                max_seq_len=T,
+                cu_seqlens_cpu=cu_seqlens_cpu,
             )
 
     def _warm_flydsl_prefill(
