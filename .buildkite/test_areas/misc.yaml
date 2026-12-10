@@ -1086,6 +1086,7 @@ steps:
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    - pytest -v -s tests/v1/determinism/test_sparse_mla_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py

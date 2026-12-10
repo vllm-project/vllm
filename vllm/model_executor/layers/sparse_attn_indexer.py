@@ -44,6 +44,7 @@ from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
     get_indexer_topk,
+    top_k_per_row_batch_invariant,
 )
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -464,6 +465,7 @@ def _varlen_decode_rows(
     logits_dtype: torch.dtype,
     start: int,
     end: int,
+    bi: bool = False,
 ) -> None:
     """The varlen (SM100) decode logits, candidate selection and top-k of rows
     `[start, end)`, with the slice's own DeepGEMM schedule."""
@@ -488,7 +490,7 @@ def _varlen_decode_rows(
     )
     row_ends = seq_lens.view(-1)
     selector = get_indexer_topk(topk_backend)
-    if not selector.takes_bf16_logits(logits, topk_tokens, end - start):
+    if bi or not selector.takes_bf16_logits(logits, topk_tokens, end - start):
         logits = as_fp32_logits(logits, row_ends)
     if candidate_blocks is not None:
         candidates = candidate_blocks[start:end]
@@ -516,6 +518,7 @@ def _varlen_decode_rows(
         topk_indices_buffer[start:end, :topk_tokens],
         topk_tokens,
         max_seq_len,
+        bi=bi,
     )
 
 
@@ -648,6 +651,7 @@ def sparse_attn_indexer(
     attn_metadata = forward_context.attn_metadata
     fp8_dtype = current_platform.fp8_dtype()
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
+    bi = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
 
     if candidate_blocks is not None:
         # Candidate blocks are request-local; the DCP-sharded logits layout
@@ -657,7 +661,7 @@ def sparse_attn_indexer(
         )
         assert candidate_block_size > 0
 
-    fused_mqa_topk = use_fused_mqa_topk(
+    fused_mqa_topk = not bi and use_fused_mqa_topk(
         query_shape=q_quant.shape[1:],
         topk=topk_tokens,
         fp4_cache=use_fp4_cache,
@@ -670,13 +674,14 @@ def sparse_attn_indexer(
     fp32_decode_logits = topk_backend != "deep_select" or dcp_world_size != 1
 
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
+    decode_chunk_itemsize = torch.float32.itemsize if bi else logits_dtype.itemsize
     chunk_decode = (
         decode_budget > 0
         and current_platform.is_device_capability_family(100)
         and not use_pcp
         and dcp_world_size == 1
         and topk_backend in ("auto", "persistent")
-        and topk_tokens in (512, 1024, 2048)
+        and (bi or topk_tokens in (512, 1024, 2048))
     )
 
     # assert isinstance(attn_metadata, dict)
@@ -727,12 +732,13 @@ def sparse_attn_indexer(
         copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
         decode_copy_bytes = copy_bytes if fp32_decode_logits else 0
         if chunk_decode:
-            # A decode chunk holds at most the budget, read in place by top-k.
+            # A decode chunk holds at most the budget, read in place by top-k
+            # (plus an FP32 copy when BI upcasts non-FP32 logits).
             max_decode_tokens = min(
                 max_decode_tokens,
-                decode_budget // (logits_dtype.itemsize * max_model_len),
+                decode_budget // (decode_chunk_itemsize * max_model_len),
             )
-            decode_copy_bytes = 0
+            decode_copy_bytes = copy_bytes if bi else 0
         decode_width = max_model_len
         if not use_pcp:
             # Decode rows score only this rank's KV shard, as below.
@@ -1033,7 +1039,7 @@ def sparse_attn_indexer(
                         )
                         # DeepSelect ranks the bf16 logits in place of their exact
                         # fp32 copy; fp32 logits keep the per-row top-k.
-                        use_deep_select = get_indexer_topk(
+                        use_deep_select = not bi and get_indexer_topk(
                             topk_backend
                         ).prefill_takes_bf16_logits(
                             logits, topk_tokens, prefill_dcp_world_size
@@ -1070,6 +1076,11 @@ def sparse_attn_indexer(
                             end=row_ends,
                             output_idx=topk_indices[rows],
                             mask_out_of_range=True,
+                        )
+                    elif bi:
+                        assert row_starts is None
+                        top_k_per_row_batch_invariant(
+                            logits, row_ends, topk_indices[rows], topk_tokens
                         )
                     else:
                         get_indexer_topk(topk_backend).forward_prefill(
@@ -1168,6 +1179,11 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
+        if bi:
+            # FULL graphs retain the capture bound. Eager steps can use less storage.
+            max_model_len = min(
+                max_model_len, max(1, attn_metadata_narrowed.max_seq_len)
+            )
         if chunk_decode:
             assert decode_metadata.indices is not None
             assert decode_metadata.global_seq_lens is None
@@ -1176,7 +1192,7 @@ def sparse_attn_indexer(
                 num_padded_tokens,
                 max_model_len,
                 decode_budget,
-                logits_dtype.itemsize,
+                decode_chunk_itemsize,
             )
             if ranges:
                 padded_q_scale, decode_weights = mqa_logits_mx_inputs(
@@ -1203,6 +1219,7 @@ def sparse_attn_indexer(
                         logits_dtype,
                         start,
                         end,
+                        bi=bi,
                     )
                 return topk_indices_buffer
         # With localized (DCP) seq_lens a row scores only this rank's KV
@@ -1247,9 +1264,12 @@ def sparse_attn_indexer(
             )
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
             # one context length per row.
-            if dcp_world_size != 1 or not get_indexer_topk(
-                topk_backend
-            ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
+            selector = get_indexer_topk(topk_backend)
+            if (
+                dcp_world_size != 1
+                or bi
+                or not selector.takes_bf16_logits(logits, topk_tokens, logits.shape[0])
+            ):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
         if candidate_blocks is not None:
@@ -1296,6 +1316,7 @@ def sparse_attn_indexer(
             topk_indices,
             topk_tokens,
             attn_metadata_narrowed.max_seq_len,
+            bi=bi,
         )
 
         if decode_metadata.global_seq_lens is not None:
@@ -1368,6 +1389,11 @@ direct_register_custom_op(
 )
 
 
+def validate_batch_invariant_topk_backend(backend: str) -> None:
+    if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda() and backend != "auto":
+        raise RuntimeError("CUDA BI requires sparse_indexer_topk_backend='auto'")
+
+
 @CustomOp.register("sparse_attn_indexer")
 class SparseAttnIndexer(CustomOp):
     """Sparse Attention Indexer Custom Op Layer. This layer is extracted as a
@@ -1432,6 +1458,7 @@ class SparseAttnIndexer(CustomOp):
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        validate_batch_invariant_topk_backend(self.topk_backend)
         get_indexer_topk(self.topk_backend)
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
