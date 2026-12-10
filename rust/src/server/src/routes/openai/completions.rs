@@ -37,7 +37,10 @@ use super::utils::logprobs::{
 use super::utils::metrics::PerRequestMetrics;
 use super::utils::types::{StreamResponseEnvelope, Usage};
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_request_error};
+use crate::error::{
+    ApiError, bail_invalid_request, bail_server_error, engine_error, server_error,
+    text_request_error,
+};
 use crate::lora::LoraModelResolution;
 use crate::render::RenderContext;
 use crate::routes::openai::completions::types::{
@@ -58,7 +61,10 @@ use crate::utils::{
     unix_timestamp,
 };
 
-/// Lower a completions request into one text request per prompt.
+/// Lower a completions request into one text request per prompt for
+/// `/v1/completions/render`.
+///
+/// Render-only: rejects beam search, which a `GenerateRequest` cannot carry.
 pub(crate) fn lower_completion_request(
     request: CompletionRequest,
     lora_resolution: &LoraModelResolution,
@@ -66,6 +72,12 @@ pub(crate) fn lower_completion_request(
     processors: &impl RenderContext,
 ) -> Result<Vec<TextRequest>, ApiError> {
     let prepared = prepare_completion_request(request, lora_resolution, ctx, processors)?;
+    if prepared.beam_search.is_some() {
+        bail_invalid_request!(
+            param = "use_beam_search",
+            "Beam search is not supported by the render endpoint"
+        );
+    }
     Ok(prepared.prompts.into_iter().map(|prompt| prompt.text_request).collect())
 }
 
@@ -935,6 +947,7 @@ mod tests {
                         },
                         weight_versions: None,
                         routed_experts: None,
+                        aux_objects: None,
                     }),
                 )),
             ])
@@ -1079,6 +1092,7 @@ mod tests {
                     },
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                 }),
             )),
         ];
@@ -1245,6 +1259,7 @@ mod tests {
                         spec_decode_metrics: None,
                         weight_versions: None,
                         routed_experts: None,
+                        aux_objects: None,
                         timestamps: vllm_llm::RequestTimestamps::default(),
                     }),
                 ))
@@ -1306,6 +1321,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 }),
             )),
@@ -1374,6 +1390,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 }),
             )),
@@ -1446,6 +1463,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 }),
             )),
@@ -1506,6 +1524,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 }),
             )),
@@ -1571,6 +1590,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: vllm_llm::RequestTimestamps {
                         queued_ts: 10.0,
                         scheduled_ts: 10.2,
@@ -1666,6 +1686,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 }),
             )),
@@ -1727,6 +1748,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
             timestamps: Default::default(),
         }
     }
@@ -1979,6 +2001,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 }),
             )),
@@ -2040,6 +2063,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 }),
             )),

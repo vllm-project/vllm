@@ -28,7 +28,7 @@ from vllm.utils.math_utils import cdiv
 
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
-from .cache import CacheConfig
+from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -49,11 +49,16 @@ from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
-from .mamba import MambaBackendEnum, MambaConfig
+from .mamba import (
+    MambaBackendEnum,
+    MambaConfig,
+    decode_backend_ssm_dtypes,
+    prefill_backend_ssm_dtypes,
+)
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -158,7 +163,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # recipe can start.
         # HYV4 also runs without torch.compile, preserving runtime-shape
         # kernel selection during graph capture.
-        # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
+        # Qwen3.5 and Qwen4Exp run eager models under vllm/models/*/amd.
         # GLM DSA benefits from breakable CUDA graphs on ROCm.
         return (
             frozenset(
@@ -169,6 +174,10 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                    "Qwen4ExpMTP",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -1805,14 +1814,14 @@ class VllmConfig:
                     self.speculative_config, self.scheduler_config
                 )
 
-        if (
-            self.mamba_config.enable_stochastic_rounding
-            and self.cache_config.mamba_ssm_cache_dtype != "float16"
+        if self.mamba_config.enable_stochastic_rounding and (
+            self.cache_config.mamba_ssm_cache_dtype
+            not in ("float16", *QUANTIZED_MAMBA_SSM_DTYPES)
         ):
             raise ValueError(
                 "Stochastic rounding for Mamba cache requires "
-                "the SSM cache to be float16. Please set it explicitly, "
-                "by specifying `--mamba-ssm-cache-dtype float16`, or disable "
+                "the SSM cache to be float16, int8 or fp8. Please set it "
+                "explicitly, e.g. `--mamba-ssm-cache-dtype float16`, or disable "
                 "stochastic rounding by not specifying "
                 "`--enable-mamba-cache-stochastic-rounding`."
             )
@@ -2275,6 +2284,10 @@ class VllmConfig:
             )
         current_platform.check_and_update_config(self)
 
+        # Model and platform hooks can disable chunked prefill or change its budget.
+        if self.model_config is not None:
+            self.resolve_unchunked_prefill()
+
         # After the platform hook, which has the last word on async scheduling.
         if (
             self.diffusion_config is not None
@@ -2305,10 +2318,22 @@ class VllmConfig:
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
+        self._validate_kv_checksum()
 
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
         self._set_compile_ranges()
+
+        if (
+            self.parallel_config.all2all_timeout_seconds is not None
+            and self.parallel_config.all2all_backend not in ALL2ALL_TIMEOUT_BACKENDS
+        ):
+            raise ValueError(
+                "--all2all-timeout-seconds needs an all2all backend with a "
+                "configurable GPU timeout "
+                f"({', '.join(ALL2ALL_TIMEOUT_BACKENDS)}), but the backend in use is"
+                f" {self.parallel_config.all2all_backend!r}."
+            )
 
         if self.parallel_config.all2all_backend == "moonep":
             if (
@@ -3623,6 +3648,30 @@ class VllmConfig:
                 "with pipeline parallelism"
             )
 
+    def _validate_kv_checksum(self) -> None:
+        """Validate `kv_transfer_config.enable_kv_checksum` against the platform
+        and parallel setup."""
+        if (
+            self.kv_transfer_config is None
+            or not self.kv_transfer_config.enable_kv_checksum
+        ):
+            return
+        from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+            kv_checksum_platform_supported,
+        )
+
+        if not kv_checksum_platform_supported():
+            raise ValueError(
+                "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
+            )
+        if (
+            self.parallel_config.decode_context_parallel_size > 1
+            or self.parallel_config.prefill_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "KV checksums (enable_kv_checksum) do not support context parallelism."
+            )
+
     def _validate_batch_sharded_sampling(self) -> None:
         """Validate `enable_batch_sharded_sampling` against the rest of the config."""
         if not self.parallel_config.enable_batch_sharded_sampling:
@@ -3780,6 +3829,47 @@ class VllmConfig:
                     f"{', '.join(unsupported)}"
                 )
 
+    def resolve_unchunked_prefill(self, *, no_kv_cache: bool = False) -> None:
+        """Validate the step budget, or fit the context after KV cache discovery."""
+        scheduler = self.scheduler_config
+        if no_kv_cache:
+            if scheduler.enable_chunked_prefill:
+                logger.warning("Disabling chunked prefill for model without KV cache")
+                scheduler.enable_chunked_prefill = False
+            if self.cache_config.enable_prefix_caching:
+                logger.warning(
+                    "Disabling prefix caching for model without KV cache: "
+                    "there are no blocks to share (see vllm-project/vllm#55049)."
+                )
+                self.cache_config.enable_prefix_caching = False
+
+        limit = scheduler.max_unchunked_prompt_len(
+            self.speculative_config, self.is_mm_encoder_only
+        )
+        if limit is None:
+            return
+        # Generation admits at most max_model_len - 1 input tokens.
+        model = self.model_config
+        output_slots = 1 if model.runner_type == "generate" else 0
+        if limit >= model.max_model_len - output_slots:
+            return
+        if not no_kv_cache or limit <= 0:
+            raise ValueError(
+                f"Chunked prefill is disabled, but one step fits only {limit} "
+                "prompt tokens with the configured budget and draft slots. "
+                "Increase max_num_batched_tokens (and max_num_scheduled_tokens, "
+                f"if set), or decrease max_model_len ({model.max_model_len})."
+            )
+        # Workers are already sized, so fit the context to the step budget.
+        logger.warning(
+            "Lowering max_model_len from %d to %d for a model without KV "
+            "cache. Increase --max-num-batched-tokens (and "
+            "--max-num-scheduled-tokens, if set) to accept longer prompts.",
+            model.max_model_len,
+            limit + output_slots,
+        )
+        model.max_model_len = limit + output_slots
+
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
@@ -3906,6 +3996,46 @@ class VllmConfig:
         if mamba_block_size_is_set and not self.cache_config.enable_prefix_caching:
             raise ValueError(
                 "--mamba-block-size can only be set with --enable-prefix-caching"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_mamba_ssm_cache_dtype(self) -> "VllmConfig":
+        """Check the SSM state dtype against what the Mamba backends declare."""
+        ssm_dtype = self.cache_config.mamba_ssm_cache_dtype
+        if ssm_dtype not in QUANTIZED_MAMBA_SSM_DTYPES:
+            return self
+        use_replayssm = self.cache_config.use_replayssm
+        for kind, backend, supported in (
+            (
+                "decode",
+                self.mamba_config.backend,
+                decode_backend_ssm_dtypes(self.mamba_config.backend, use_replayssm),
+            ),
+            (
+                "prefill",
+                self.mamba_config.prefill_backend,
+                prefill_backend_ssm_dtypes(self.mamba_config.prefill_backend),
+            ),
+        ):
+            if ssm_dtype not in supported:
+                name = backend.value + (
+                    " ReplaySSM" if kind == "decode" and use_replayssm else ""
+                )
+                raise ValueError(
+                    f"--mamba-ssm-cache-dtype {ssm_dtype} is not supported by "
+                    f"the {name} Mamba {kind} backend (supported: "
+                    f"{', '.join(supported)})"
+                )
+        # Limits of the FlashInfer ReplaySSM scaled-state kernel.
+        if self.mamba_config.ssu_algorithm not in (None, "auto"):
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {ssm_dtype} requires the automatic "
+                "SSU algorithm"
+            )
+        if self.model_config is not None and self.model_config.dtype != torch.bfloat16:
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {ssm_dtype} requires BF16 activations"
             )
         return self
 
