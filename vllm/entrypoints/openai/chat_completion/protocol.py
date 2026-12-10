@@ -871,6 +871,43 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
         return data
 
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_text_response_format(cls, data):
+        """Reject `response_format` with type "text" that sets `json_schema`.
+
+        A "text" response format means unconstrained output; a schema passed
+        alongside it is silently ignored today, which renders a prompt that
+        does not match the client's intent. OpenAI rejects this with 400.
+        """
+        if not isinstance(data, dict):
+            return data
+        response_format = data.get("response_format")
+        if response_format is None:
+            return data
+
+        rf_type = (
+            response_format.get("type")
+            if isinstance(response_format, dict)
+            else getattr(response_format, "type", None)
+        )
+        if rf_type != "text":
+            return data
+
+        json_schema = (
+            response_format.get("json_schema")
+            if isinstance(response_format, dict)
+            else getattr(response_format, "json_schema", None)
+        )
+        if json_schema is not None:
+            raise VLLMValidationError(
+                "'json_schema' cannot be provided when response_format type "
+                "is 'text'. Use type 'json_schema' to constrain the output.",
+                parameter="response_format.json_schema",
+            )
+        return data
+
     @model_validator(mode="before")
     @classmethod
     def validate_stream_options(cls, data):
@@ -1054,6 +1091,67 @@ class ChatCompletionRequest(OpenAIBaseModel):
             " match any of the specified `tools`",
             parameter="tool_choice",
         )
+
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_tool_call_result_pairing(cls, data):
+        """Reject tool results that do not correspond to prior tool calls."""
+        if isinstance(data, ValueError):
+            raise data
+        if not isinstance(data, dict):
+            return data
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return data
+
+        # tool_call ids from assistant messages awaiting a `tool` result
+        pending_calls: set[str] = set()
+        # (index of the assistant message, id) for calls with no result yet
+        unanswered: list[tuple[int, str]] = []
+
+        for i, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+
+            if role == "assistant":
+                tool_calls = msg.get("tool_calls") or []
+                if not isinstance(tool_calls, list):
+                    continue
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function")
+                    call_id = call.get("id") or (
+                        function.get("name")
+                        if isinstance(function, dict)
+                        else None
+                    )
+                    # OpenAI accepts empty/missing ids; fall back to the
+                    # function name so rule 3 can still pair them.
+                    pending_calls.add(call_id)
+                    unanswered.append((i, call_id))
+            elif role == "tool":
+                tool_call_id = msg.get("tool_call_id")
+                if tool_call_id not in pending_calls:
+                    raise VLLMValidationError(
+                        f"Invalid 'tool_call_id' provided in 'messages' at "
+                        f"index {i}: '{tool_call_id}' not found in "
+                        "'tool_calls' of previous assistant message.",
+                        parameter="messages",
+                    )
+                pending_calls.remove(tool_call_id)
+
+        if unanswered:
+            i, call_id = unanswered[0]
+            raise VLLMValidationError(
+                f"An assistant message with 'tool_calls' at index {i} "
+                f"(tool_call_id '{call_id}') must be followed by tool "
+                "messages responding to each 'tool_call_id'.",
+                parameter="messages",
+            )
+        return data
 
     @model_validator(mode="before")
     @classmethod

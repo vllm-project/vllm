@@ -717,3 +717,155 @@ def test_non_integer_logprobs_rejected(field_name, value):
             messages=[{"role": "user", "content": "hello"}],
             **{field_name: value},
         )
+
+
+def test_text_response_format_with_json_schema_rejected():
+    """response_format type 'text' with a json_schema must be a clean 400
+    validation error, not a silently ignored schema (issue #73163, check 2)."""
+    with pytest.raises(
+        VLLMValidationError, match="cannot be provided when response_format type"
+    ) as exc_info:
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "hello"}],
+            response_format={
+                "type": "text",
+                "json_schema": {
+                    "name": "out",
+                    "schema": {"type": "object"},
+                },
+            },
+        )
+    assert exc_info.value.parameter == "response_format.json_schema"
+
+
+@pytest.mark.parametrize(
+    "response_format",
+    [
+        {"type": "text"},
+        {"type": "json_schema", "json_schema": {"name": "out", "schema": {}}},
+        {"type": "json_object"},
+    ],
+)
+def test_other_response_formats_unaffected(response_format):
+    """The text+schema check must not fire for other response_format types."""
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hello"}],
+        response_format=response_format,
+    )
+
+
+def test_orphan_tool_result_rejected():
+    """A tool message whose tool_call_id matches no prior assistant tool
+    call must be rejected before rendering (issue #73163, check 1 rule 2)."""
+    with pytest.raises(VLLMValidationError, match="not found in") as exc_info:
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_missing",
+                    "content": "sunny",
+                },
+            ],
+        )
+    assert exc_info.value.parameter == "messages"
+
+
+def test_unanswered_tool_call_rejected():
+    """An assistant tool call with no following tool result must be rejected
+    before rendering (issue #73163, check 1 rule 3)."""
+    with pytest.raises(
+        VLLMValidationError, match="must be followed by tool messages"
+    ):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": "{}",
+                            },
+                        }
+                    ],
+                },
+            ],
+        )
+
+
+def test_well_formed_tool_sequence_accepted():
+    """Parallel calls answered in order, with extra user turns in between,
+    must remain accepted (no regression for valid clients)."""
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "f1", "arguments": "{}"},
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "f2", "arguments": "{}"},
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": "a"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "b"},
+        ],
+    )
+
+
+def test_interleaved_calls_and_results_accepted():
+    """call -> result -> call -> result within one request is valid."""
+    tool_call = lambda i: {
+        "id": f"call_{i}",
+        "type": "function",
+        "function": {"name": f"f{i}", "arguments": "{}"},
+    }
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call(1)]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call(2)]},
+            {"role": "tool", "tool_call_id": "call_2", "content": "b"},
+        ],
+    )
+
+
+def test_duplicate_call_id_second_result_rejected():
+    """Duplicate ids are not enforced (rule 1, matches OpenAI), but a tool
+    result still answers only one pending call — the second result for the
+    same id is an orphan and must be rejected."""
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "f", "arguments": "{}"},
+    }
+    with pytest.raises(VLLMValidationError, match="not found in"):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "a"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "b"},
+            ],
+        )
