@@ -144,7 +144,8 @@ steps:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
-  - pytest -v -s tests/entrypoints/serve/instrumentator/test_basic.py
+  # The Rust frontend does not serve /v1/cache_config.
+  - pytest -v -s tests/entrypoints/serve/instrumentator/test_basic.py -k "not cache_config"
   - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
   # The Rust frontend has no multimodal processor cache, so it rejects cache-only features, and
   # it does not implement --mm-tensor-refs-config (S3 kwargs_refs).

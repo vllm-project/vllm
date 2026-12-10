@@ -204,6 +204,7 @@ The `--api-key` flag (or `VLLM_API_KEY` environment variable) provides authentic
 When `--api-key` is configured, the following endpoints require Bearer token authentication:
 
 - `/v1/models` - List available models
+- `/v1/cache_config` - Resolved KV cache block size
 - `/v1/chat/completions` - Chat completions
 - `/v1/chat/completions/batch` - Batch chat completions
 - `/v1/chat/completions/render` - Render chat completion requests (available on `vllm serve` only when `--enable-scale-out` is set, or on `vllm launch render`)
