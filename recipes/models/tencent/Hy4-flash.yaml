@@ -11,10 +11,10 @@ meta:
     - multimodal
   related_recipes:
     - "tencent/Hy4-preview"
-  # The ROCm sparse MLA path requires gfx950, so MI300X and MI325X (gfx942) cannot run it.
+  # gfx942 (MI300X / MI325X) runs the BF16 KV cache; fp8_ds_mla and DFly need gfx950.
   hardware:
-    mi300x: unsupported
-    mi325x: unsupported
+    mi300x: supported
+    mi325x: supported
     mi350x: supported
     mi355x: verified
 
@@ -146,8 +146,9 @@ guide: |
 
   Both checkpoints are verified on 8x MI355X with TP8 and DFly; TEP has not
   been run on AMD. MI350X is the same gfx950 architecture and is supported,
-  but has not been run. The ROCm path needs gfx950, so MI300X and MI325X are
-  not supported.
+  but has not been run. MI300X and MI325X (gfx942) are supported with the BF16
+  KV cache (the default) and without DFly: drop `--speculative-config`, since
+  `fp8_ds_mla` and DFly need gfx950.
 
   ```bash
   docker run --device=/dev/kfd --device=/dev/dri --group-add video \

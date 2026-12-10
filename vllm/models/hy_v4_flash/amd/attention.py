@@ -25,6 +25,23 @@ from .compressed_indexer import FlashCompressedIndexer
 from .swa import FlashSparseBackend, FlashSWABackend, FlashWindowIndexer
 
 
+def validate_rocm_kv_cache_dtype(cache_dtype: str) -> None:
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
+
+    if not (on_gfx942() or on_gfx950()):
+        raise NotImplementedError("Flash sparse MLA on ROCm requires gfx942 or gfx950")
+    # Per-tensor fp8 KV is not validated for Flash on ROCm.
+    if cache_dtype not in ("auto", "bfloat16", "fp8_ds_mla"):
+        raise ValueError("HYV4 Flash on ROCm requires BF16 or fp8_ds_mla KV cache")
+    # fp8_ds_mla decodes through AITER's Triton sparse_mla_fwd, which is
+    # gfx950-only; gfx942 runs the BF16 latent cache with attention sinks.
+    if cache_dtype == "fp8_ds_mla" and not on_gfx950():
+        raise NotImplementedError(
+            "HYV4 Flash with kv_cache_dtype=fp8_ds_mla requires gfx950; "
+            "use the BF16 KV cache (--kv-cache-dtype auto) on gfx942"
+        )
+
+
 class HYV4FlashMLAAttention(MLAAttention):
     # Window rows index only live slots, which fp8_ds_mla reads paged.
     supports_fp8_ds_mla_sliding_window = True
@@ -73,14 +90,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.topk_snapshot = None
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
-        from vllm.platforms.rocm import on_gfx950
-
-        if not on_gfx950():
-            raise NotImplementedError("Flash sparse MLA on ROCm requires gfx950")
-        # Per-tensor fp8 KV is not validated for Flash on ROCm.
-        cache_dtype = vllm_config.cache_config.cache_dtype
-        if cache_dtype not in ("auto", "bfloat16", "fp8_ds_mla"):
-            raise ValueError("HYV4 Flash on ROCm requires BF16 or fp8_ds_mla KV cache")
+        validate_rocm_kv_cache_dtype(vllm_config.cache_config.cache_dtype)
         if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
             raise ValueError("Flash sparse MLA requires latent512 + rotary64 KV")
         if (

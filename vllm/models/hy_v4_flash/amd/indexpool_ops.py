@@ -6,15 +6,21 @@ import torch
 import torch.nn.functional as F
 
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 INDEX_DIM = 128
-FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 
-def fwht_quantize(vectors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def fwht_quantize(
+    vectors: torch.Tensor, fp8_dtype: torch.dtype | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     if vectors.ndim != 2 or vectors.shape[1] != INDEX_DIM:
         raise ValueError("IndexPool quantization requires [rows, 128] vectors")
+    # The paged scorer reads the cache as the platform FP8 type. On gfx942 that
+    # is e4m3fnuz: its max is 240 (not 448), and byte 0x80 is NaN, not -0.
+    fp8_dtype = fp8_dtype or current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
     x = vectors.float()
     stride = 1
     while stride < INDEX_DIM:
@@ -24,9 +30,9 @@ def fwht_quantize(vectors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         stride *= 2
     x = x * INDEX_DIM**-0.5
     scale = torch.exp2(
-        torch.ceil(torch.log2(x.abs().amax(-1).clamp_min(1e-4) / FP8_MAX))
+        torch.ceil(torch.log2(x.abs().amax(-1).clamp_min(1e-4) / fp8_max))
     )
-    quant = (x / scale[:, None]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    quant = (x / scale[:, None]).clamp(-fp8_max, fp8_max).to(fp8_dtype)
     return quant, scale
 
 

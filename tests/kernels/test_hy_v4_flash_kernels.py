@@ -61,7 +61,9 @@ def _rotate_reference(x, positions):
     return torch.cat((nope, rotated.to(x.dtype)), dim=-1)
 
 
-def _fwht_quantize_reference(vectors):
+def _fwht_quantize_reference(vectors, fp8_dtype=None):
+    fp8_dtype = fp8_dtype or current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
     x = vectors.float()
     stride = 1
     while stride < 128:
@@ -70,8 +72,10 @@ def _fwht_quantize_reference(vectors):
         x = torch.stack((left + right, left - right), dim=1).reshape(vectors.shape)
         stride *= 2
     x = x * 128**-0.5
-    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1).clamp_min(1e-4) / 448)))
-    quant = (x / scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    scale = torch.exp2(
+        torch.ceil(torch.log2(x.abs().amax(-1).clamp_min(1e-4) / fp8_max))
+    )
+    quant = (x / scale[:, None]).clamp(-fp8_max, fp8_max).to(fp8_dtype)
     return quant, scale
 
 
@@ -752,10 +756,15 @@ def _hadamard(n, device):
 @requires_rocm
 @pytest.mark.parametrize("rows", [0, 1, 37, 1024])
 @pytest.mark.parametrize("strided", [False, True], ids=["bf16", "strided_fp32"])
-def test_amd_fwht_quantize_matches_dense_hadamard(rows, strided):
+@pytest.mark.parametrize(
+    "fp8_dtype",
+    [None, torch.float8_e4m3fn, torch.float8_e4m3fnuz],
+    ids=["platform", "e4m3fn", "e4m3fnuz"],
+)
+def test_amd_fwht_quantize_matches_dense_hadamard(rows, strided, fp8_dtype):
     """FP8 codes and power-of-two scales round the orthonormal Hadamard
-    transform to within half an e4m3 ulp, bitwise equal to the NVIDIA reference.
-    """
+    transform to within half an e4m3 ulp, bitwise equal to the reference, for
+    both OCP e4m3 (gfx950) and e4m3fnuz (gfx942)."""
     from vllm.models.hy_v4_flash.amd.indexpool_ops import fwht_quantize
 
     magnitude = 10 ** (torch.rand(rows, 1, device="cuda") * 6 - 3)
@@ -765,15 +774,23 @@ def test_amd_fwht_quantize_matches_dense_hadamard(rows, strided):
         data[1, 5] = 3e4
     vectors = data[:, 64:192] if strided else data[:, :128].bfloat16()
 
-    quant, scale = fwht_quantize(vectors)
+    quant, scale = fwht_quantize(vectors, fp8_dtype)
 
+    expected_dtype = fp8_dtype or current_platform.fp8_dtype()
+    fp8_max = torch.finfo(expected_dtype).max
+    assert quant.dtype == expected_dtype
     exact = vectors.double() @ _hadamard(128, "cuda") * 128**-0.5
     amax = exact.abs().amax(-1).clamp_min(1e-4)
-    assert torch.equal(scale.double(), torch.exp2(torch.ceil(torch.log2(amax / 448))))
+    assert torch.equal(
+        scale.double(), torch.exp2(torch.ceil(torch.log2(amax / fp8_max)))
+    )
+    if expected_dtype == torch.float8_e4m3fnuz:
+        # 0x80 is NaN in e4m3fnuz; the paged scorer would drop that key.
+        assert not bool((quant.view(torch.uint8) == 0x80).any())
     scale = scale.double()[:, None]
     error = (quant.double() * scale - exact).abs()
     assert bool((error <= (2**-4 + 1e-5) * exact.abs() + 2**-10 * scale).all())
-    expected_quant, expected_scale = _fwht_quantize_reference(vectors)
+    expected_quant, expected_scale = _fwht_quantize_reference(vectors, fp8_dtype)
     assert torch.equal(quant.view(torch.uint8), expected_quant.view(torch.uint8))
     assert torch.equal(scale.float().flatten(), expected_scale)
 
