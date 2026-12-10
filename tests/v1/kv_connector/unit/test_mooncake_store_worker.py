@@ -3626,7 +3626,7 @@ def pp_stage_layouts(tmp_path, monkeypatch):
             _FakeModelConfig, "get_total_num_hidden_layers", lambda _: num_layers
         )
         monkeypatch.setattr(
-            worker, "_draft_layer_names", lambda _: frozenset(draft_layers)
+            worker, "draft_layer_names", lambda _: frozenset(draft_layers)
         )
         stage = range(*worker.get_pp_indices(num_layers, rank, pp_size))
         stage_groups = [

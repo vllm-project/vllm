@@ -33,6 +33,7 @@ class _EventPlaceholder:
         self.record = noop
         self.wait = noop
         self.synchronize = noop
+        self.query = lambda: True
 
 
 class _StreamPlaceholder:
