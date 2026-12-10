@@ -101,14 +101,73 @@ def test_kpool_decode_topk_backend_never_auto_selects_aiter_under_full_cudagraph
     )
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only workspace")
-def test_kpool_profiling_reserves_decode_logits_workspace(
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only warmup")
+def test_kpool_aiter_topk_warmup_matches_decode_shape(
     monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit aiter backend warms FlyDSL at the kpool decode shape:
+    k // kpool pools over max_pool_len columns, up to the decode row bound."""
+    from types import SimpleNamespace
+
+    from transformers import Glm5NextTextConfig
+
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config import SchedulerConfig
+    from vllm.models.glm5next.amd.sparse_indexer import SparseAttnIndexerKpool
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        _GFX942_FLYDSL_DECODE_TOP_K_KERNEL as kernel,
+    )
+
+    registered: list[dict] = []
+    monkeypatch.setattr(kernel, "register_warmup", lambda **kw: registered.append(kw))
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_gfx942_dsa_decode_top_k_enabled", lambda: True
+    )
+
+    text_cfg = Glm5NextTextConfig(index_kpool=4)
+    max_num_seqs, num_spec, max_model_len = 64, 3, 262_144
+    max_pool_len = max_model_len // text_cfg.index_kpool
+    cfg = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=8192,
+            max_model_len=max_model_len,
+            is_encoder_decoder=False,
+        ),
+        kernel_config={"sparse_indexer_topk_backend": "aiter"},
+    )
+    cfg.model_config = SimpleNamespace(hf_text_config=text_cfg)
+    cfg.speculative_config = SimpleNamespace(num_speculative_tokens=num_spec)
+    with set_current_vllm_config(cfg):
+        SparseAttnIndexerKpool(
+            k_cache=None,
+            quant_block_size=128,
+            scale_fmt="ue8m0",
+            topk_tokens=text_cfg.index_topk,
+            head_dim=text_cfg.index_head_dim,
+            max_pool_len=max_pool_len,
+            max_total_seq_len=max_model_len,
+            topk_indices_buffer=torch.empty(8, 2176, dtype=torch.int32, device="cuda"),
+        )
+
+    select_k = text_cfg.index_topk // text_cfg.index_kpool
+    rows = max_num_seqs * (1 + num_spec)
+    (kwargs,) = registered
+    assert kernel.get_warmup_keys(**kwargs) == [
+        kernel.CompileKey(select_k, max_pool_len, 1),
+        kernel.CompileKey(select_k, max_pool_len, rows),
+    ]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only workspace")
+@pytest.mark.parametrize("backend", ["torch", "aiter"])
+def test_kpool_profiling_reserves_decode_logits_workspace(
+    monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     """Profiling must reserve worst-case decode logits in WorkspaceManager so a
     subsequent decode step of SparseAttnIndexerKpool does not grow a locked
     workspace when decode_rows * max_pool_len * 4 exceeds the prefill gather
-    workspace."""
+    workspace. On gfx942, an explicit aiter decode reaches AITER's top-k."""
     from types import SimpleNamespace
 
     from transformers import Glm5NextTextConfig
@@ -116,6 +175,7 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import CacheConfig, SchedulerConfig
     from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
     from vllm.models.glm5next.amd.sparse_indexer import SparseAttnIndexerKpool
     from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
     from vllm.models.glm5next.common.model import get_sparse_topk_buffer_width
@@ -130,9 +190,22 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
     )
 
     monkeypatch.setattr(rocm_aiter_ops, "is_enabled", lambda: True)
+    aiter_calls: list[int] = []
+    if backend == "aiter":
+        monkeypatch.setattr(rocm_aiter_ops, "is_indexer_top_k_enabled", lambda: False)
+        monkeypatch.setattr(
+            rocm_aiter_ops, "is_gfx942_dsa_decode_top_k_enabled", lambda: True
+        )
+
+        def decode_topk(logits, next_n, row_ends, out, k) -> None:
+            aiter_calls.append(k)
+            out.fill_(-1)
+
+        monkeypatch.setattr(rocm_aiter_ops, "indexer_top_k_decode", decode_topk)
+    get_indexer_topk.cache_clear()
 
     device = torch.device("cuda")
-    text_cfg = Glm5NextTextConfig()
+    text_cfg = Glm5NextTextConfig(index_kpool=4)
     head_dim = text_cfg.index_head_dim
     n_heads = text_cfg.index_n_heads
     topk_tokens = text_cfg.index_topk
@@ -158,7 +231,7 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
             is_encoder_decoder=False,
         ),
         cache_config=CacheConfig(block_size=128),
-        kernel_config={"sparse_indexer_topk_backend": "torch"},
+        kernel_config={"sparse_indexer_topk_backend": backend},
     )
     cfg.speculative_config = SimpleNamespace(num_speculative_tokens=num_spec)
 
@@ -254,5 +327,9 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
                 index_kpool=index_kpool,
             )
         assert out is topk_buf
+        assert aiter_calls == (
+            [topk_tokens // index_kpool] if backend == "aiter" else []
+        )
     finally:
         reset_workspace_manager()
+        get_indexer_topk.cache_clear()

@@ -662,7 +662,7 @@ def sparse_attn_indexer_kpool(
             index_kpool=index_kpool,
             full_cudagraph=full_cudagraph,
         )
-        get_indexer_topk(resolved_backend)(
+        get_indexer_topk(resolved_backend, allow_gfx942_aiter=True)(
             logits,
             seq_lens,
             next_n,

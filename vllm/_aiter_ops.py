@@ -3451,8 +3451,8 @@ class rocm_aiter_ops:
     @if_aiter_supported
     def is_gfx942_dsa_decode_top_k_enabled(cls) -> bool:
         """MI300X/MI325X (gfx942, 304 CUs) have one tuned AITER indexer top-k:
-        FlyDSL's multi-block kernel, for DSA decode and for decode on an
-        explicit `aiter` backend."""
+        FlyDSL's multi-block kernel, for DSA decode and for kpool decode on
+        an explicit `aiter` backend."""
         from vllm.platforms.rocm import get_cdna_version
         from vllm.utils.platform_utils import num_compute_units
 
@@ -3546,7 +3546,7 @@ class rocm_aiter_ops:
 
         On MI300X/MI325X, unstable calls without `values` run AITER's FlyDSL
         kernel; callers bound them with `is_indexer_top_k_supported`, except
-        on an explicit `aiter` backend.
+        kpool decode on an explicit `aiter` backend.
 
         Args:
             logits: Per-row scores of shape `[num_rows, max_model_len]`.

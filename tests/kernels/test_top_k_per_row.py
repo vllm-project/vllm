@@ -1238,7 +1238,9 @@ def test_gfx942_explicit_aiter_kpool_decode_topk_matches_per_row(
     logits.masked_fill_(columns[None, :] >= row_ends.reshape(-1, 1), 1e20)
 
     aiter = torch.full((rows, top_k), -777, dtype=torch.int32, device="cuda")
-    get_indexer_topk("aiter")(logits, seq_lens, next_n, aiter, top_k, num_columns)
+    get_indexer_topk("aiter", allow_gfx942_aiter=True)(
+        logits, seq_lens, next_n, aiter, top_k, num_columns
+    )
     _assert_matches_in_tree(logits, next_n, seq_lens, row_ends, aiter)
 
 
@@ -3252,13 +3254,13 @@ def _patch_aiter_topk(monkeypatch, decode_kernel, enabled: bool = True) -> None:
     monkeypatch.setattr(rocm_aiter_ops, "indexer_top_k_decode", decode_kernel)
 
 
-def _make_topk(backend: str):
+def _make_topk(backend: str, **kwargs):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
 
     cfg = VllmConfig(kernel_config={"sparse_indexer_topk_backend": backend})
     with set_current_vllm_config(cfg):
-        return SparseIndexerTopk()
+        return SparseIndexerTopk(**kwargs)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
@@ -3292,10 +3294,13 @@ def test_sparse_indexer_topk_backend_resolution_aiter(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="no tuned indexer top-k kernels"):
         _make_topk("aiter").resolve_backend(logits, 2048, 8)
 
-    # MI300X/MI325X have one tuned kernel, FlyDSL's decode top-k.
+    # MI300X/MI325X run FlyDSL's decode top-k only for callers that opt in.
     _enable_gfx942_dsa_topk(monkeypatch)
     assert _make_topk("auto").resolve_backend(logits, 512, 8) == "per_row"
-    assert _make_topk("aiter").resolve_backend(logits, 512, 8) == "aiter"
+    with pytest.raises(RuntimeError, match="no tuned indexer top-k kernels"):
+        _make_topk("aiter").resolve_backend(logits, 512, 8)
+    opted_in = _make_topk("aiter", allow_gfx942_aiter=True)
+    assert opted_in.resolve_backend(logits, 512, 8) == "aiter"
 
     _patch_aiter_topk(monkeypatch, decode_kernel, enabled=False)
     assert _make_topk("auto").resolve_backend(logits, 2048, 8) == "per_row"

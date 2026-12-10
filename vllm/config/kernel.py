@@ -518,8 +518,8 @@ class KernelConfig:
       strong position skew or many ties at the k-th value are slower)
     - "torch": Use a plain torch.topk implementation (debug reference)
     - "aiter": Use AITER's top_k_per_row_decode kernel on ROCm gfx950, and
-      for decode on gfx942 with 304 CUs (MI300X/MI325X). Requires
-      VLLM_ROCM_USE_AITER
+      for GLM-5-next kpool decode on gfx942 with 304 CUs (MI300X/MI325X).
+      Requires VLLM_ROCM_USE_AITER
 
     Explicit values raise RuntimeError when their constraints are not met.
 
