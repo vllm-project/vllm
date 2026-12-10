@@ -32,7 +32,7 @@ from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.serial_utils import EMBED_DTYPES, ENDIANNESS, binary2tensor
 
-MODEL_NAME = "vllm-project/multilingual-e5-small"
+MODEL_NAME = "vllm/multilingual-e5-small"
 DUMMY_CHAT_TEMPLATE = """{% for message in messages %}{{message['role'] + ': ' + message['content'] + '\\n'}}{% endfor %}"""  # noqa: E501
 DTYPE = "bfloat16"
 input_text = "The best thing about vLLM is that it supports many different models"
@@ -112,6 +112,20 @@ def test_pooling_rejects_media_before_fetching_on_text_model(
         media_server.shutdown()
         thread.join()
         media_server.server_close()
+
+
+def test_pooling_rejects_request_tokenizer_options(server: RemoteOpenAIServer):
+    response = requests.post(
+        server.url_for("pooling"),
+        json={
+            "model": MODEL_NAME,
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"padding": False},
+        },
+        timeout=10,
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "chat_template_kwargs"
 
 
 @pytest.fixture(scope="module")

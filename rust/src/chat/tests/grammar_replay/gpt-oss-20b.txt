@@ -1,0 +1,143 @@
+# auto (from_token_zero)
+sequence
+  star
+    or
+      sequence
+        tag `<|channel|>analysis<|message|>` text `<|end|>`
+        `<|start|>assistant`
+      sequence
+        tag `<|channel|>commentary<|message|>` text `<|end|>`
+        `<|start|>assistant`
+  or
+    tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>final json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>analysis <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>final <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>commentary json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>analysis json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>final json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>commentary <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>analysis <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>final <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>final json<|message|>` text `<|end|>` | ``
+    tag `<|channel|>final <|constrain|>json<|message|>` text `<|end|>` | ``
+    tag `<|channel|>final<|message|>` text `<|end|>` | ``
+
+# required (from_token_zero)
+sequence
+  star
+    or
+      sequence
+        tag `<|channel|>analysis<|message|>` text `<|end|>`
+        `<|start|>assistant`
+      sequence
+        tag `<|channel|>commentary<|message|>` text `<|end|>`
+        `<|start|>assistant`
+  or
+    tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>final json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>analysis <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>final <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>commentary json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>analysis json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>final json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>commentary <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>analysis <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag ` to=functions.add<|channel|>final <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+
+# named (from_token_zero)
+sequence
+  star
+    or
+      sequence
+        tag `<|channel|>analysis<|message|>` text `<|end|>`
+        `<|start|>assistant`
+      sequence
+        tag `<|channel|>commentary<|message|>` text `<|end|>`
+        `<|start|>assistant`
+  or
+    tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>final json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>analysis <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag ` to=functions.get_weather<|channel|>final <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>analysis to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+    tag `<|channel|>final to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+
+# auto_schema_calls (from_token_zero)
+or
+  sequence
+    star
+      or
+        sequence
+          tag `<|channel|>analysis<|message|>` text `<|end|>`
+          `<|start|>assistant`
+        sequence
+          tag `<|channel|>commentary<|message|>` text `<|end|>`
+          `<|start|>assistant`
+    or
+      tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag ` to=functions.get_weather<|channel|>final json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag ` to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag ` to=functions.get_weather<|channel|>analysis <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag ` to=functions.get_weather<|channel|>final <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag `<|channel|>commentary to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag `<|channel|>analysis to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag `<|channel|>final to=functions.get_weather json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag `<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag `<|channel|>analysis to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag `<|channel|>final to=functions.get_weather <|constrain|>json<|message|>` json({ location: string }) `<|end|>` | ``
+      tag ` to=functions.add<|channel|>commentary json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag ` to=functions.add<|channel|>analysis json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag ` to=functions.add<|channel|>final json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag ` to=functions.add<|channel|>commentary <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag ` to=functions.add<|channel|>analysis <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag ` to=functions.add<|channel|>final <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag `<|channel|>commentary to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag `<|channel|>analysis to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag `<|channel|>final to=functions.add json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag `<|channel|>commentary to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag `<|channel|>analysis to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+      tag `<|channel|>final to=functions.add <|constrain|>json<|message|>` json({ y: number, x: number, items: string[] }) `<|end|>` | ``
+  sequence
+    star
+      sequence
+        tag `<|channel|>analysis<|message|>` text `<|end|>`
+        `<|start|>assistant`
+    or
+      tag `<|channel|>final json<|message|>` json({ answer: string }) `<|end|>` | ``
+      tag `<|channel|>final <|constrain|>json<|message|>` json({ answer: string }) `<|end|>` | ``

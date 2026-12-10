@@ -68,9 +68,12 @@ setup_buildx_builder() {
         docker buildx use "${BUILDER_NAME}"
         docker buildx inspect --bootstrap
     else
-        # No local buildkitd, no existing builder - create new docker-container builder
+        # No local buildkitd, no existing builder - create new docker-container builder.
+        # network=host so RUN steps can reach the EC2 instance metadata service
+        # for sccache's S3 credentials, as in image_build_cpu.sh.
         echo "No local buildkitd found, using docker-container driver"
-        docker buildx create --name "${BUILDER_NAME}" --driver docker-container --use
+        docker buildx create --name "${BUILDER_NAME}" --driver docker-container \
+            --driver-opt network=host --use
         docker buildx inspect --bootstrap
     fi
 
@@ -164,28 +167,35 @@ prepare_cache_tags() {
     TEST_CACHE_ECR="936637512419.dkr.ecr.us-east-1.amazonaws.com/vllm-ci-test-cache"
     MAIN_CACHE_ECR="936637512419.dkr.ecr.us-east-1.amazonaws.com/vllm-ci-postmerge-cache"
 
+    if [[ "${TAG_SUFFIX}" == "-torch-nightly-arm64" ]]; then
+        # A cache hit would keep an older torch nightly: build cold, as before.
+        CACHE_TO="" CACHE_FROM="" CACHE_FROM_BASE_BRANCH="" CACHE_FROM_MAIN=""
+        export CACHE_TO CACHE_FROM CACHE_FROM_BASE_BRANCH CACHE_FROM_MAIN
+        return 0
+    fi
+
     if [[ "$BUILDKITE_PULL_REQUEST" == "false" ]]; then
         if [[ "$BUILDKITE_BRANCH" == "main" ]]; then
-            cache="${MAIN_CACHE_ECR}:latest"
+            cache="${MAIN_CACHE_ECR}:latest${TAG_SUFFIX}"
         else
             clean_branch=$(clean_docker_tag "$BUILDKITE_BRANCH")
-            cache="${TEST_CACHE_ECR}:${clean_branch}"
+            cache="${TEST_CACHE_ECR}:${clean_branch}${TAG_SUFFIX}"
         fi
         CACHE_TO="$cache"
         CACHE_FROM="$cache"
         CACHE_FROM_BASE_BRANCH="$cache"
     else
-        CACHE_TO="${TEST_CACHE_ECR}:pr-${BUILDKITE_PULL_REQUEST}"
-        CACHE_FROM="${TEST_CACHE_ECR}:pr-${BUILDKITE_PULL_REQUEST}"
+        CACHE_TO="${TEST_CACHE_ECR}:pr-${BUILDKITE_PULL_REQUEST}${TAG_SUFFIX}"
+        CACHE_FROM="${TEST_CACHE_ECR}:pr-${BUILDKITE_PULL_REQUEST}${TAG_SUFFIX}"
         if [[ "$BUILDKITE_PULL_REQUEST_BASE_BRANCH" == "main" ]]; then
-            CACHE_FROM_BASE_BRANCH="${MAIN_CACHE_ECR}:latest"
+            CACHE_FROM_BASE_BRANCH="${MAIN_CACHE_ECR}:latest${TAG_SUFFIX}"
         else
             clean_base=$(clean_docker_tag "$BUILDKITE_PULL_REQUEST_BASE_BRANCH")
-            CACHE_FROM_BASE_BRANCH="${TEST_CACHE_ECR}:${clean_base}"
+            CACHE_FROM_BASE_BRANCH="${TEST_CACHE_ECR}:${clean_base}${TAG_SUFFIX}"
         fi
     fi
 
-    CACHE_FROM_MAIN="${MAIN_CACHE_ECR}:latest"
+    CACHE_FROM_MAIN="${MAIN_CACHE_ECR}:latest${TAG_SUFFIX}"
     export CACHE_TO CACHE_FROM CACHE_FROM_BASE_BRANCH CACHE_FROM_MAIN
 }
 
@@ -332,12 +342,25 @@ BRANCH=$4
 IMAGE_TAG=$5
 IMAGE_TAG_LATEST=${6:-} # only used for main branch, optional
 
+# The tag's suffix after the commit names the image variant. The cache refs
+# carry it too: a cache ref keeps only its last export, so the x86 and arm64
+# (GH200/DGX Spark, arm64.hcl) images must not share one.
+TAG_SUFFIX="${IMAGE_TAG##*:"${BUILDKITE_COMMIT}"}"
+case "${TAG_SUFFIX}" in
+    "" | -torch-nightly | -arm64 | -torch-nightly-arm64) ;;
+    *)
+        echo "Unexpected image tag ${IMAGE_TAG}: expected <repo>:${BUILDKITE_COMMIT}[-torch-nightly][-arm64]" >&2
+        exit 1
+        ;;
+esac
+
 # When TORCH_NIGHTLY=1, build the base CI image against PyTorch nightly so the
 # entire existing pipeline runs on nightly torch (CUDA/GPU lane only). Delegate
 # to the dedicated nightly build (PYTORCH_NIGHTLY=1, CUDA 13.0) and tag it at the
 # normal IMAGE_TAG that every test step already pulls -- no separate image tag,
-# no duplicate "vLLM Against PyTorch Nightly" pipeline section.
-if [[ "${TORCH_NIGHTLY:-0}" == "1" ]]; then
+# no duplicate "vLLM Against PyTorch Nightly" pipeline section. The arm64 image
+# stays on bake: arm64.hcl passes PYTORCH_NIGHTLY itself.
+if [[ "${TORCH_NIGHTLY:-0}" == "1" && "${TAG_SUFFIX}" != *-arm64 ]]; then
     echo "--- :warning: TORCH_NIGHTLY=1 -- building base image on PyTorch nightly"
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     exec "${SCRIPT_DIR}/image_build_torch_nightly.sh" \
@@ -353,6 +376,10 @@ CI_HCL_PATH="${CI_HCL_PATH:-/tmp/ci.hcl}"
 ZSTD_HCL_PATH="${ZSTD_HCL_PATH:-.buildkite/image_build/zstd.hcl}"
 BUILDKIT_SOCKET="/run/buildkit/buildkitd.sock"
 BAKE_FILES=(-f "${VLLM_BAKE_FILE_PATH}" -f "${CI_HCL_PATH}" -f "${ZSTD_HCL_PATH}")
+if [[ "${TAG_SUFFIX}" == *-arm64 ]]; then
+    TARGET="test-ci-arm64"
+    BAKE_FILES+=(-f .buildkite/image_build/arm64.hcl)
+fi
 
 prepare_cache_tags
 ecr_login

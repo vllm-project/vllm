@@ -57,12 +57,6 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config, prefix)
-        # The draft stream stays replicated even when the target runs SP.
-        if getattr(self, "is_sequence_parallel", False):
-            self.is_sequence_parallel = False
-            self.is_sequence_parallel_input = False
-            self.self_attn.is_sequence_parallel_output = False
-            self.self_attn.o_proj.reduce_results = True
         config = vllm_config.model_config.hf_config
         self.self_attn.causal = True
         if (self.self_attn.rotary_emb is not None) != config.use_rope:
@@ -284,7 +278,10 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
         )
         if self._rotary_emb is not None:
             positions = context_positions.repeat(num_layers)
-            all_k_flat, _ = self._rotary_emb(
+            # With the RoPE custom op disabled, calling the module dispatches to
+            # forward_native, which replaces the FP32 table (shared with draft
+            # layer 0) with a BF16 copy.
+            all_k_flat, _ = self._rotary_emb.forward_cuda(
                 positions,
                 all_k_flat,
                 # CUDA RoPE updates both operands in place. Aliasing the same
@@ -463,6 +460,3 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         if hasattr(self, "sample_sequential"):
             # The fused rounds sample in draft ids, so they need d2t = 0.
             self.d2t_is_identity = not self.draft_id_to_target_id.any().item()
-
-
-EntryClass = MuseSparkDSparkForCausalLM
