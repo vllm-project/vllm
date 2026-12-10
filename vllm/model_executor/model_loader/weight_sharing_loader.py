@@ -2,14 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load a daemon or engine's weights from a peer (`--load-format weight_sharing`)."""
 
-import gc
 from dataclasses import replace
 
 import torch
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.weight_sharing import WeightSharingConfig, parse_peer_addresses
-from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
@@ -83,7 +81,7 @@ class WeightSharingLoader(BaseModelLoader):
         rank = global_rank()
         address = self._peer_address(rank, config)
         token = config.resolve_token()
-        transport = SeedTransport(seed_config=SeedConfig(None, address, token))
+        transport = SeedTransport(seed_config=SeedConfig(source=address, token=token))
         cache_key = build_weight_cache_key(vllm_config, model_config)
         shard = WeightShard(cache_key, model_config.model, d2d=transport)
         payload = transport.fetch(WeightShardSeed(shard), None)
@@ -105,31 +103,19 @@ class WeightSharingLoader(BaseModelLoader):
     ) -> torch.nn.Module:
         config = vllm_config.weight_sharing_config or WeightSharingConfig()
         try:
-            model: torch.nn.Module | None = self._load_from_peer(
-                vllm_config, model_config, prefix, config
-            )
-            error: Exception | None = None
+            return self._load_from_peer(vllm_config, model_config, prefix, config)
         except Exception as e:
-            model, error = None, e
-
-        failure = self._agree(error)
-        if failure is None:
-            assert model is not None
-            return model
-        if not config.fallback:
-            raise error if error is not None else RuntimeError(failure)
-        logger.warning("Peer weight copy failed (%s); loading from disk", failure)
-        model = None
-        gc.collect()
-        if torch.accelerator.is_available():
-            torch.accelerator.empty_cache()
+            if not config.fallback:
+                raise
+            logger.warning("Peer weight copy failed (%s); loading from disk", e)
         fallback_load_config = replace(
             self.load_config,
             load_format="auto",
             model_loader_extra_config={},
         )
-        fallback_loader = DefaultModelLoader(fallback_load_config)
-        return fallback_loader.load_model(vllm_config, model_config, prefix)
+        return DefaultModelLoader(fallback_load_config).load_model(
+            vllm_config, model_config, prefix
+        )
 
     @staticmethod
     def _peer_address(rank: int, config: WeightSharingConfig) -> tuple[str, int]:
@@ -147,21 +133,3 @@ class WeightSharingLoader(BaseModelLoader):
             raise ValueError(f"No static peer address for rank {rank}")
         host, base_port = addresses[node_index]
         return host, base_port + (rank % ranks_per_node)
-
-    @staticmethod
-    def _agree(error: Exception | None) -> str | None:
-        world_group = get_world_group()
-        if world_group.world_size <= 1:
-            return (str(error) or repr(error)) if error is not None else None
-        errors: list[str | None] = [None] * world_group.world_size
-        torch.distributed.all_gather_object(
-            errors, error and repr(error), world_group.cpu_group
-        )
-        failed = [
-            f"{rank}: {message}"
-            for rank, message in enumerate(errors)
-            if message is not None
-        ]
-        if failed:
-            return "peer copy failed on rank(s) " + "; ".join(failed)
-        return None

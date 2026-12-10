@@ -34,7 +34,7 @@ class WeightSharingConfig:
     ranks_per_node: int | None = Field(default=None, ge=1)
     """Global ranks per source node (defaults to visible device count)."""
     export: bool = True
-    """Export post-processed weights after warmup for peers to copy."""
+    """Export post-processed weights after loading for peers to copy."""
     port: int = Field(default=29700, ge=1, le=65535)
     """Base TCP port for this engine's in-process seed transport."""
     token_file: str | None = None

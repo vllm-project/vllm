@@ -364,7 +364,7 @@ Mooncake RDMA and requires `--seed-token`.
 `--load-format weight_sharing` copies a running `vllm serve` engine's weights
 over Mooncake RDMA without a daemon. Setting `--weight-sharing-config.peers`
 auto-selects `weight_sharing` when `--load-format` is `auto`; engines export
-after warmup (`export=true`) on `port + (rank % ranks_per_node)`.
+after loading (`export=true`) on `port + (rank % ranks_per_node)`.
 
 ```bash
 # Source engine

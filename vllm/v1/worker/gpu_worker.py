@@ -665,6 +665,9 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
+        if self.weight_sharing_session is not None:
+            self.weight_sharing_session.share(self.model_runner.get_model())
+
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
         # valid when requests arrive.
@@ -1057,10 +1060,7 @@ class Worker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
-            compilation_times = self._compile_or_warm_up_model()
-        if self.weight_sharing_session is not None:
-            self.weight_sharing_session.share(self.model_runner.get_model())
-        return compilation_times
+            return self._compile_or_warm_up_model()
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1886,8 +1886,8 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
-        if (session := getattr(self, "weight_sharing_session", None)) is not None:
-            session.close()
+        if self.weight_sharing_session is not None:
+            self.weight_sharing_session.close()
             self.weight_sharing_session = None
 
         self.elastic_ep_executor.shutdown()
