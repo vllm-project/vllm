@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import errno
 import socket
 import threading
 
@@ -53,10 +54,13 @@ def test_get_open_port(monkeypatch: pytest.MonkeyPatch):
         m.setenv("VLLM_PORT", "5678")
         # make sure we can get multiple ports, even if the env var is set
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1:
+            s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s1.bind(("localhost", get_open_port()))
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+                s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s2.bind(("localhost", get_open_port()))
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s3:
+                    s3.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     s3.bind(("localhost", get_open_port()))
 
 
@@ -86,6 +90,7 @@ def test_get_open_ports_list_with_vllm_port(monkeypatch: pytest.MonkeyPatch):
         try:
             for p in ports:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("localhost", p))
                 sockets.append(s)
         finally:
@@ -128,6 +133,7 @@ def test_get_open_port_ephemeral_skips_reserved_range(
     """An ephemeral port that happens to fall in the reserved range is
     replaced by a rescan starting past the range."""
     base = 42323
+    released: list[int] = []
     with monkeypatch.context() as m:
         m.delenv("VLLM_PORT", raising=False)
         m.setenv("VLLM_DP_MASTER_PORT", str(base))
@@ -138,7 +144,9 @@ def test_get_open_port_ephemeral_skips_reserved_range(
                 base if start_port is None else start_port
             ),
         )
+        m.setattr(network_utils, "_release_held_port", released.append)
         assert _call_with_timeout(get_open_port) == base + 10
+    assert released == [base]
 
 
 def test_get_open_port_ephemeral_without_dp_master_port(
@@ -151,6 +159,7 @@ def test_get_open_port_ephemeral_without_dp_master_port(
         m.delenv("VLLM_DP_MASTER_PORT", raising=False)
         port = _call_with_timeout(get_open_port)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("localhost", port))
 
 
@@ -296,6 +305,131 @@ def test_split_host_port():
 def test_join_host_port():
     assert join_host_port("127.0.0.1", 5555) == "127.0.0.1:5555"
     assert join_host_port("::1", 5555) == "[::1]:5555"
+
+
+def test_consecutive_open_ports_stay_reserved(monkeypatch: pytest.MonkeyPatch):
+    """Selecting a port reserves it, so the next call cannot return it.
+
+    Callers do not bind between acquisitions. Issue #28498.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("", 0))
+        start = probe.getsockname()[1]
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_PORT", str(start))
+        m.delenv("VLLM_DP_MASTER_PORT", raising=False)
+        ports = [_call_with_timeout(get_open_port) for _ in range(3)]
+    assert len(ports) == len(set(ports))
+    for port in ports:
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as contender,
+            pytest.raises(OSError) as exc_info,
+        ):
+            contender.bind(("127.0.0.1", port))
+        assert exc_info.value.errno == errno.EADDRINUSE
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", port))
+
+
+def test_get_open_port_retries_address_in_use(monkeypatch: pytest.MonkeyPatch):
+    """A bind conflict skips that port, and an exhausted scan raises."""
+    binds: list[int] = []
+
+    class FakeSocket:
+        def __init__(self, *args, **kwargs):
+            self._port = None
+
+        def bind(self, address):
+            port = address[1]
+            binds.append(port)
+            if port in (25000, 25001):
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+            self._port = port
+
+        def getsockname(self):
+            return ("0.0.0.0", self._port)
+
+        def setsockopt(self, *args, **kwargs):
+            return None
+
+        def close(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    monkeypatch.setattr(network_utils.socket, "socket", FakeSocket)
+    assert network_utils._get_open_port(start_port=25000, max_attempts=5) == 25002
+    assert binds == [25000, 25001, 25002]
+
+    binds.clear()
+    with pytest.raises(RuntimeError, match="Could not find open port"):
+        network_utils._get_open_port(start_port=25000, max_attempts=2)
+    assert binds == [25000, 25001]
+
+
+def test_make_zmq_socket_retries_ephemeral_bind_conflict():
+    """tcp://host:0 is retried when the kernel reports the port was taken."""
+    binds: list[str] = []
+
+    class FakeSocket:
+        def setsockopt(self, *args, **kwargs):
+            return None
+
+        def bind(self, path: str):
+            binds.append(path)
+            if len(binds) == 1:
+                raise zmq.ZMQError(errno.EADDRINUSE)
+
+    class FakeCtx:
+        def socket(self, socket_type):
+            return FakeSocket()
+
+    make_zmq_socket(FakeCtx(), "tcp://127.0.0.1:0", zmq.PULL)
+    assert binds == ["tcp://127.0.0.1:0", "tcp://127.0.0.1:0"]
+
+
+def test_make_zmq_socket_binds_held_open_port(monkeypatch: pytest.MonkeyPatch):
+    """A port reserved by get_open_port is still bindable by libzmq."""
+    with monkeypatch.context() as m:
+        m.delenv("VLLM_PORT", raising=False)
+        m.delenv("VLLM_DP_MASTER_PORT", raising=False)
+        port = get_open_port()
+    ctx = zmq.Context()
+    zsock = None
+    try:
+        zsock = make_zmq_socket(ctx, f"tcp://127.0.0.1:{port}", zmq.PULL)
+        endpoint = zsock.getsockopt(zmq.LAST_ENDPOINT).decode()
+        assert endpoint.endswith(f":{port}")
+    finally:
+        if zsock is not None:
+            zsock.close(linger=0)
+        ctx.term()
+
+
+def test_make_zmq_socket_keeps_explicit_port_on_conflict():
+    """An explicit TCP port is not replaced; peers may already have it."""
+    binds: list[str] = []
+
+    class FakeSocket:
+        def setsockopt(self, *args, **kwargs):
+            return None
+
+        def bind(self, path: str):
+            binds.append(path)
+            raise zmq.ZMQError(errno.EADDRINUSE)
+
+    class FakeCtx:
+        def socket(self, socket_type):
+            return FakeSocket()
+
+    with pytest.raises(zmq.ZMQError):
+        make_zmq_socket(FakeCtx(), "tcp://127.0.0.1:29550", zmq.PULL)
+    assert binds == ["tcp://127.0.0.1:29550"]
 
 
 def test_zmq_socket_ctx_propagates_keyboard_interrupt():
