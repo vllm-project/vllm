@@ -798,6 +798,15 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            if (
+                tracker := active_peak_tracker.get()
+            ) is not None and tracker.has_unexcluded_compile:
+                # Non-AOT compilation ran with discard_peak=False; reset the
+                # tracker and profile the compiled forward alone.
+                tracker.reset()
+                self.model_runner.profile_run(
+                    randomize_inputs=self.randomize_dummy_inputs
+                )
             self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner

@@ -3,7 +3,7 @@
 
 import gc
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -390,6 +390,106 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
     with pytest.raises(Profiled):
         gpu_worker.Worker.determine_available_memory(worker)
     assert get_current_vllm_config_or_none() is None
+
+
+@pytest.mark.parametrize(
+    "discard_peak,compiles,expected",
+    [
+        # Non-AOT compile (discard_peak=False): compile and forward share one
+        # block, so PeakTracker flags it and determine_available_memory resets
+        # the tracker and re-profiles the compiled forward alone.
+        (False, True, ["profile", "reset", "profile", "dbo"]),
+        # AOT compile (discard_peak=True): monitor_torch_compile already
+        # excludes the compile peak via PeakTracker.exclude_since.
+        (True, True, ["profile", "dbo"]),
+        # Warm boot (no backend compilation): single profiling pass.
+        (False, False, ["profile", "dbo"]),
+    ],
+)
+def test_memory_profile_measures_the_forward_alone_after_compiling(
+    monkeypatch, discard_peak, compiles, expected
+):
+    """A non-AOT compile inside the profile pass runs with discard_peak=False
+    and peaks above the forward. Reset the tracker and re-profile once, while
+    leaving AOT compiles (already excluded by PeakTracker) and warm boots on a
+    single pass."""
+    from vllm.compilation.counter import compilation_counter
+    from vllm.compilation.monitor import monitor_torch_compile
+    from vllm.config import CompilationMode
+    from vllm.utils.mem_utils import PeakTracker, active_peak_tracker
+
+    events = []
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.VLLM_COMPILE,
+            compilation_time=0.0,
+            encoder_compilation_time=0.0,
+        ),
+        compile_debug_dump_path=lambda: None,
+    )
+
+    class Profiled(Exception):
+        pass
+
+    def profile_run(*, randomize_inputs=False):
+        events.append("profile")
+        if events.count("profile") == 1:
+            with monitor_torch_compile(vllm_config, discard_peak=discard_peak):
+                if compiles:
+                    monkeypatch.setattr(
+                        compilation_counter,
+                        "num_backend_compilations",
+                        compilation_counter.num_backend_compilations + 1,
+                    )
+
+    tracker_holder = []
+
+    @contextmanager
+    def memory_profiling(*args, **kwargs):
+        tracker = PeakTracker.__new__(PeakTracker)
+        tracker.device = None
+        tracker.excluded_floor = 123
+        tracker.has_unexcluded_compile = False
+        tracker_holder.append(tracker)
+        token = active_peak_tracker.set(tracker)
+        try:
+            yield
+        finally:
+            active_peak_tracker.reset(token)
+        raise Profiled
+
+    worker = SimpleNamespace(
+        vllm_config=vllm_config,
+        randomize_dummy_inputs=False,
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
+        model_runner=SimpleNamespace(profile_run=profile_run, model_memory_usage=0),
+        init_snapshot=SimpleNamespace(free_memory=2, device_=None),
+        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
+        _reserve_dbo_workspaces=lambda: events.append("dbo"),
+    )
+    monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
+    monkeypatch.setattr(gpu_worker, "memory_profiling", memory_profiling)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "memory_stats",
+        lambda dev: {"allocated_bytes.all.peak": 456},
+    )
+    monkeypatch.setattr(
+        torch.accelerator,
+        "reset_peak_memory_stats",
+        lambda dev: (
+            events.append("reset")
+            if not (discard_peak and events.count("profile") == 1)
+            else None
+        ),
+    )
+
+    with pytest.raises(Profiled):
+        gpu_worker.Worker.determine_available_memory(worker)
+    assert events == expected
+    if not discard_peak and compiles:
+        assert tracker_holder[0].excluded_floor == 0
+        assert not tracker_holder[0].has_unexcluded_compile
 
 
 @pytest.mark.parametrize(
