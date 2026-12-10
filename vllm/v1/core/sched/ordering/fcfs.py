@@ -11,23 +11,21 @@ from vllm.v1.request import RequestStatus
 
 class FCFSOrdering(Ordering):
     """First come, first served. Preempts the last-admitted running request,
-    which resumes ahead of the waiting requests."""
+    which resumes ahead of the waiting requests.
 
-    def create_queue(self) -> RequestQueue:
-        return FCFSRequestQueue()
-
-
-class CacheAwareFCFSOrdering(FCFSOrdering):  # unref: ignore[unused-class]
-    """FCFS that, once KV cache usage reaches a threshold, moves the requests
-    with the deepest cached prefix to the front of a window at the head of the
-    waiting queue (`--cache-aware-admission-window`)."""
-
-    refreshes_queues = True
+    With `--cache-aware-admission-window`, once KV cache usage reaches a
+    threshold, moves the requests with the deepest cached prefix to the front
+    of a window at the head of the waiting queue."""
 
     def __init__(self, context: OrderingContext) -> None:
         super().__init__(context)
         self.window = context.scheduler_config.cache_aware_admission_window
         self.threshold = context.scheduler_config.cache_aware_admission_threshold
+        # Cache-aware admission needs a prefix cache to consult.
+        self.refreshes_queues = bool(self.window) and context.enable_prefix_caching
+
+    def create_queue(self) -> RequestQueue:
+        return FCFSRequestQueue()
 
     def refresh_queues(
         self,

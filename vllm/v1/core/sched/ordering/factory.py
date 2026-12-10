@@ -24,26 +24,14 @@ class OrderingFactory:
     @classmethod
     def create_ordering(cls, context: OrderingContext) -> Ordering:
         """The ordering of `SchedulerConfig.policy`."""
-        config = context.scheduler_config
-        name: str = config.policy
+        name: str = context.scheduler_config.policy
         if name not in cls._registry:
             raise ValueError(f"Unknown scheduling policy: {name}")
-        if (
-            name == "fcfs"
-            and config.cache_aware_admission_window
-            and context.enable_prefix_caching
-        ):
-            # Cache-aware admission needs a prefix cache to consult, and
-            # reorders by position, which only a FCFS queue has.
-            name = "fcfs_cache_aware"
         return cls._registry[name]()(context)
 
 
 OrderingFactory.register_ordering(
     "fcfs", "vllm.v1.core.sched.ordering.fcfs", "FCFSOrdering"
-)
-OrderingFactory.register_ordering(
-    "fcfs_cache_aware", "vllm.v1.core.sched.ordering.fcfs", "CacheAwareFCFSOrdering"
 )
 OrderingFactory.register_ordering(
     "priority", "vllm.v1.core.sched.ordering.priority", "PriorityOrdering"
