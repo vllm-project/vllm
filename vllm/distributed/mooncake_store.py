@@ -11,6 +11,7 @@ import regex as re
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
+DEFAULT_DISK_STAGING_BUFFER_SIZE = 1280 * 1024 * 1024  # 1.25 GiB
 DEFAULT_TENANT_ID = "default"
 
 
@@ -34,6 +35,7 @@ class MooncakeStoreConfig:
     mode: MooncakeMode = "embedded"
     global_segment_size: int = DEFAULT_GLOBAL_SEGMENT_SIZE
     local_buffer_size: int = DEFAULT_LOCAL_BUFFER_SIZE
+    disk_staging_buffer_size: int = DEFAULT_DISK_STAGING_BUFFER_SIZE
     enable_offload: bool = False
     tenant_id: str = DEFAULT_TENANT_ID
     # ``device_name`` of each physical GPU's store client, indexed by
@@ -57,6 +59,8 @@ class MooncakeStoreConfig:
                 )
         if self.local_buffer_size <= 0:
             raise ValueError("local_buffer_size must be > 0")
+        if self.disk_staging_buffer_size <= 0:
+            raise ValueError("disk_staging_buffer_size must be > 0")
         if self.mode == "embedded" and self.global_segment_size == 0:
             raise ValueError("embedded mode requires global_segment_size > 0")
         if self.mode == "standalone-store" and self.global_segment_size != 0:
@@ -66,6 +70,14 @@ class MooncakeStoreConfig:
     def from_file(file_path: str) -> "MooncakeStoreConfig":
         with open(file_path) as file:
             config = json.load(file)
+        raw_staging_size = config.get("disk_staging_buffer_size")
+        if raw_staging_size is None:
+            env_staging_size = os.getenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES")
+            raw_staging_size = (
+                env_staging_size.strip()
+                if env_staging_size and env_staging_size.strip()
+                else DEFAULT_DISK_STAGING_BUFFER_SIZE
+            )
         return MooncakeStoreConfig(
             metadata_server=config.get("metadata_server", ""),
             master_server_address=config.get("master_server_address", ""),
@@ -78,6 +90,7 @@ class MooncakeStoreConfig:
             local_buffer_size=_parse_size(
                 config.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE)
             ),
+            disk_staging_buffer_size=_parse_size(raw_staging_size),
             enable_offload=bool(config.get("enable_offload", False)),
             tenant_id=_normalize_tenant_id(config.get("tenant_id", DEFAULT_TENANT_ID)),
             device_name_per_gpu=config.get("device_name_per_gpu"),
