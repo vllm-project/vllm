@@ -129,8 +129,6 @@ def _build_serving_tokens(engine: AsyncLLM, **kwargs) -> ServingTokens:
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     serving = ServingTokens(
         engine,

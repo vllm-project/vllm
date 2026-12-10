@@ -1067,10 +1067,15 @@ def tokenize_prompt(
     *,
     want_offsets: bool = False,
 ) -> HfTokensPrompt:
-    """Tokenize text, preserving an optional mask for truncated echoes."""
-    # The mask identifies truncated text inputs even when no tokens were added.
-    want_special_tokens_mask = (
-        params.needs_detokenization and params.truncate_prompt_tokens is not None
+    """Tokenize text, preserving an optional mask for truncation and echoes."""
+    # With an explicit side, `TokenizeParams` truncates the prompt instead of
+    # the tokenizer and keeps the tokens that the mask marks as added, so the
+    # mask is needed only if the tokenizer adds special tokens. Echoes use it
+    # with or without a side: it identifies truncated text inputs even when no
+    # tokens were added.
+    want_special_tokens_mask = params.truncate_prompt_tokens is not None and (
+        params.needs_detokenization
+        or (params.truncation_side is not None and params.add_special_tokens)
     )
     kwargs = params.get_encode_kwargs()
     if want_offsets:
@@ -1156,6 +1161,18 @@ class BaseHfRenderer(BaseRenderer[_T]):
 
 class HfRenderer(BaseHfRenderer[HfTokenizer]):
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+
+    def resolve_chat_template(
+        self, tools: list[dict[str, Any]] | None = None
+    ) -> str | None:
+        """Resolve the configured HF template for the given tool definitions."""
+        config = self.chat_template_config
+        return resolve_chat_template(
+            self.get_tokenizer(),
+            config.chat_template if config is not None else None,
+            tools,
+            model_config=self.model_config,
+        )
 
     def __init__(
         self,

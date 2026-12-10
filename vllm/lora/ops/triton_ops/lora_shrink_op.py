@@ -324,7 +324,7 @@ def _lora_shrink(
     if partials is not None:
         BLOCK_K = 256
         SPLIT_K = FIXED_SHRINK_SPLIT_K
-    EVEN_K = K % (BLOCK_K * SPLIT_K) == 0  # type: ignore
+    EVEN_K = K % (BLOCK_K * SPLIT_K) == 0
 
     # TODO (varun): This grid formulation maximizes parallelization at the
     # cost of wasteful thread block launch when only few of the input tokens

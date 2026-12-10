@@ -69,6 +69,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
@@ -146,6 +147,9 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     """
     key = get_input_quant_key(linear)
     if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym):
+        return key
+    # Block-FP8 checkpoints: the norm writes one scale per 128 columns.
+    if key == kFp8Dynamic128Sym and linear.input_size_per_partition % 128 == 0:
         return key
     # The norm writes block scales for exactly K = hidden_size, in whole
     # 4-column scale tiles (weights only require K % 32 == 0).
@@ -253,7 +257,7 @@ class Qwen3_5RMSNorm(nn.Module):
             return None, *self(x, residual)
 
         assert linear is not None
-        if key == kFp8DynamicTokenSym:
+        if key in (kFp8DynamicTokenSym, kFp8Dynamic128Sym):
             scale = None
         elif key == kNvfp4Dynamic:
             scale = linear.input_global_scale_inv
@@ -535,7 +539,9 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             self.layers[self.start_layer], "mlp_output_is_partial", False
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         if get_pp_group().is_last_rank:
@@ -595,10 +601,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
-            if residual is not None:
-                residual = sequence_parallel_chunk(residual)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -615,11 +619,6 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             )
 
         if not get_pp_group().is_last_rank:
-            if self.use_sequence_parallel:
-                # PP transport expects full-token tensors replicated across TP ranks.
-                packed = torch.cat([hidden_states, residual], dim=-1)
-                packed = tensor_model_parallel_all_gather(packed, 0)[:full_num_tokens]
-                hidden_states, residual = packed.chunk(2, dim=-1)
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
@@ -724,10 +723,6 @@ class Qwen3_5ForCausalLMBase(
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = layers
-
-    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
 
     def forward(
         self,

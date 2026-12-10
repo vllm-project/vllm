@@ -14,16 +14,20 @@ class WaitingPrefillEstimator:
     scheduling policies that size their decisions from the prefill backlog.
     Prefix-cache lookups are memoized across steps."""
 
-    def __init__(self, kv_cache_manager: "KVCacheManager"):
+    def __init__(self, kv_cache_manager: "KVCacheManager", prefix_replay_tokens: int):
         self.kv_cache_manager = kv_cache_manager
+        self.prefix_replay_tokens = prefix_replay_tokens
         # (num_tokens, prefix-cache hit, probed cached prefix) of waiting requests.
         self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
 
     def num_prefill_tokens(self, request: Request) -> int:
         """Estimated tokens left to prefill for a waiting request: those not
         already computed (e.g. loaded by a KV connector), which the scheduler
-        resumes from without a prefix-cache lookup, or else not prefix-cached."""
-        done = request.num_computed_tokens or self._num_cached_tokens(request)
+        resumes from without a prefix-cache lookup, or else not prefix-cached.
+        SWA bounded replay recomputes the last window of a prefix-cache hit."""
+        done = request.num_computed_tokens or max(
+            0, self._num_cached_tokens(request) - self.prefix_replay_tokens
+        )
         return max(0, request.num_tokens - done)
 
     def _num_cached_tokens(self, request: Request) -> int:

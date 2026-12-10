@@ -203,6 +203,15 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler Side Methods
     ############################################################
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        # A bidirectional producer also pulls KV from D.
+        return super().has_unordered_loads or bool(
+            self._kv_transfer_config.get_from_extra_config(
+                "bidirectional_kv_xfer", False
+            )
+        )
+
     def get_finished_count(self) -> int | None:
         return None
 
