@@ -25,8 +25,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
-    moe_align_block_size,
+from vllm.model_executor.layers.fused_moe.fused_moe import (
+    _prepare_expert_assignment,
+    _weights_host_resident,
 )
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -37,6 +38,17 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.triton_utils import gl, gluon, tl, triton
+
+
+@gluon.jit
+def _block_rows(sorted_ids_ptr, pid_m, num_valid, BM: gl.constexpr, L: gl.constexpr,
+                NAIVE: gl.constexpr):  # fmt: skip
+    offs = gl.arange(0, BM, L)
+    if NAIVE:
+        rows = gl.where(offs == 0, pid_m, num_valid)
+    else:
+        rows = gl.load(sorted_ids_ptr + pid_m * BM + offs)
+    return rows
 
 
 @gluon.jit
@@ -67,15 +79,19 @@ def _mxfp6_moe_kernel(
     WN: gl.constexpr,
     MUL_WEIGHT: gl.constexpr,
     EVEN_K: gl.constexpr,
+    NAIVE: gl.constexpr,
 ):
     """Row t of the sorted block, for its expert e: out[t] = x[t // top_k] @
-    W_e[n0:n0 + BN]^T, times topk_weights[t] if MUL_WEIGHT."""
+    W_e[n0:n0 + BN]^T, times topk_weights[t] if MUL_WEIGHT. NAIVE: block i is
+    the single routed row i and expert_ids are the flat topk_ids."""
     LO: gl.constexpr = gl.SliceLayout(0, _mfma_layout(KW, WN))
     pid_m = gl.program_id(0)
     if pid_m * BM >= gl.load(num_post_ptr):
         return
     n0 = gl.program_id(1) * BN
-    tok = gl.load(sorted_ids_ptr + pid_m * BM + gl.arange(0, BM, gl.SliceLayout(1, LO)))
+    tok = _block_rows(
+        sorted_ids_ptr, pid_m, num_valid, BM, gl.SliceLayout(1, LO), NAIVE
+    )
     on = n0 + gl.arange(0, BN, layout=gl.SliceLayout(0, LO))
     valid = tok < num_valid
     out_ptrs = out_ptr + tok[:, None] * stride_om + on[None, :]
@@ -84,8 +100,8 @@ def _mxfp6_moe_kernel(
     if e == -1:  # expert on another EP rank
         gl.store(out_ptrs, gl.zeros([BM, BN], out_ptr.dtype.element_ty, LO), mask=mask)
         return
-    a_tok = gl.load(
-        sorted_ids_ptr + pid_m * BM + gl.arange(0, BM, _a_row_layout(KW, WN))
+    a_tok = _block_rows(
+        sorted_ids_ptr, pid_m, num_valid, BM, _a_row_layout(KW, WN), NAIVE
     )
     r = _mxfp6_tile(
         x_ptr, w_ptr + e * stride_we, s_ptr + e * stride_se,
@@ -208,7 +224,7 @@ def _mxfp6_moe_gemm(
     w_scale: torch.Tensor,
     out: torch.Tensor,
     topk_weights: torch.Tensor | None,
-    sorted_ids: torch.Tensor,
+    sorted_ids: torch.Tensor | None,
     expert_ids: torch.Tensor,
     num_post: torch.Tensor,
     num_valid: int,
@@ -218,11 +234,12 @@ def _mxfp6_moe_gemm(
 ) -> None:
     N, K = out.shape[-1], x.shape[-1]
     Kp = w.shape[-1] * 32 // 3
+    naive = sorted_ids is None  # one block per routed row
+    num_m = num_valid if naive else triton.cdiv(sorted_ids.numel(), block_m)
     if block_m == _DOT_BLOCK_M:
         n64 = triton.cdiv(N, 64)  # padded N in 64-row tiles
         bn = 256 if n64 % 4 == 0 else 128 if n64 % 2 == 0 else 64
-        grid = (triton.cdiv(sorted_ids.numel(), block_m) * triton.cdiv(N, bn),)
-        _mxfp6_moe_dot_kernel[grid](
+        _mxfp6_moe_dot_kernel[(num_m * triton.cdiv(N, bn),)](
             x, w, w_scale, out, topk_weights, sorted_ids, expert_ids, num_post, N, K,
             Kp, num_valid, top_k, x.stride(0), *w.stride()[:2], *w_scale.stride()[:2],
             out.stride(-2), ASM=_pk32_asm(fmt), CONS=_PK32_CONS, BM=block_m, BN=bn,
@@ -234,12 +251,12 @@ def _mxfp6_moe_gemm(
     # Each expert routed to pads its tokens to whole blocks.
     num_blocks = min(E, num_valid) * triton.cdiv(triton.cdiv(num_valid, E), block_m)
     bn, kw, wn = _moe_cfg(num_blocks, block_m, N, Kp)
-    grid = (triton.cdiv(sorted_ids.numel(), block_m), triton.cdiv(N, bn))
-    _mxfp6_moe_kernel[grid](
+    _mxfp6_moe_kernel[(num_m, triton.cdiv(N, bn))](
         x, w, w_scale, out, topk_weights, sorted_ids, expert_ids, num_post, N, K,
         Kp, num_valid, top_k, x.stride(0), *w.stride()[:2], *w_scale.stride()[:2],
         out.stride(-2), FMT=fmt, BM=block_m, BN=bn, KW=kw, WN=wn,
-        MUL_WEIGHT=topk_weights is not None, EVEN_K=Kp == K, num_warps=kw * wn,
+        MUL_WEIGHT=topk_weights is not None, EVEN_K=Kp == K, NAIVE=naive,
+        num_warps=kw * wn,
     )  # fmt: skip
 
 
@@ -334,9 +351,10 @@ class RocmMxfp6Experts(TritonExperts):
         block_m = 16 if tokens_per_expert <= 8 else 32
         if tokens_per_expert > 32:
             block_m = _DOT_BLOCK_M
-        sorted_ids, expert_ids, num_post = moe_align_block_size(
-            topk_ids, block_m, E if expert_map is None else global_num_experts,
-            expert_map,
+        sorted_ids, expert_ids, num_post = _prepare_expert_assignment(
+            topk_ids, {"BLOCK_SIZE_M": block_m}, num_tokens, top_k,
+            E if expert_map is None else global_num_experts, expert_map,
+            weights_host_resident=_weights_host_resident(w1, w2),
         )  # fmt: skip
         cache1 = _resize_cache(workspace2, (num_tokens * top_k, N))
         cache2 = _resize_cache(workspace13, (num_tokens * top_k, N2))

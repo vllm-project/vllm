@@ -42,7 +42,7 @@ def _experts(e: int, n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @pytest.mark.parametrize("weight_dtype", ["mxfp6_e2m3", "mxfp6_e3m2"])
-# 1 token leaves most experts empty, 64 tokens use 32-row blocks and 300 the
+# 1 token skips the alignment (without EP), 64 tokens use 32-row blocks and 300 the
 # tl.dot kernel; fp16 activations take the dequantized path.
 @pytest.mark.parametrize(
     "m,dtype",
