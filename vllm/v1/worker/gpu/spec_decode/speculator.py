@@ -210,9 +210,7 @@ class DraftModelSpeculator(BaseSpeculator):
             hc_mult = getattr(self.draft_model_config.hf_config, "hc_mult", 1)
             self.hidden_size = self.hidden_size * hc_mult
         self.vocab_size = self.draft_model_config.get_vocab_size()
-        # The draft's dtype: the target's, unless the speculator config resolves
-        # another (DFlashSpeculatorConfig.resolve_draft_dtype).
-        self.dtype = self.draft_model_config.dtype
+        self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction

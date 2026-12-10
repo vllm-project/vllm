@@ -83,6 +83,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
         )
         super().__init__(vllm_config, device)
+        # The draft may run in its own dtype (see
+        # DFlashSpeculatorConfig.resolve_draft_dtype).
+        self.dtype = self.draft_model_config.dtype
 
         # See SpeculativeConfig.prefill_context_kv_only.
         self.context_kv_only = speculative_config.prefill_context_kv_only
