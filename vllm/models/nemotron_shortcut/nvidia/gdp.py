@@ -474,6 +474,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if self.use_gdp_replayssm:
             self.gdp_replay_trackers = gdp_replay_trackers or GdpReplayTrackers()
             self.gdp_replay_layer = self.gdp_replay_trackers.register(prefix)
+            # The model runner commits each step through it after sampling.
+            self.sampled_state_hook = self.gdp_replay_trackers
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
         self.g_clamp_value = getattr(config, "gdp_g_clamp_value", None)

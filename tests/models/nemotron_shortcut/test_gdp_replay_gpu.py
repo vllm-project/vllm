@@ -482,18 +482,32 @@ def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
     ]
 
 
+@pytest.fixture(autouse=True)
+def _commit_in_the_forward(monkeypatch):
+    """These tests run layers step after step with no model runner, so the
+    forward commits; the kernel test below also covers the after-sampling
+    commit."""
+    monkeypatch.setenv("VLLM_GDP_REPLAY_COMMIT", "forward")
+
+
+@pytest.mark.parametrize("after_sampling", [False, True], ids=["forward", "sampled"])
 @pytest.mark.parametrize("num_groups", [1, 4, 11])
 @pytest.mark.parametrize("tokens,padded", [(4, 5), (8, 3), (1, 7)])
-def test_commit_step_kernel_matches_the_reference(num_groups, tokens, padded):
+def test_commit_step_kernel_matches_the_reference(
+    num_groups, tokens, padded, after_sampling
+):
     """The commit-and-plan kernel against `GdpReplayTrackers.commit` over many
     steps with flushes, ragged windows and padding rows: the cursors at the
     first group's blocks, every group's slots read as a block-table column,
     the ragged-window map, and a fresh seed per GDP layer every step (11
-    groups take a second launch)."""
+    groups take a second launch). With the commit after sampling, the plan
+    kernel only plans and `_commit_sampled_kernel` commits each step (two
+    trailing batch rows stand for prefill rows); the plans must not change."""
     generator = torch.Generator().manual_seed(tokens)
     num_layers, conv_rows, batch = 6, 12, min(padded, 3)
     num_blocks = 1 + num_groups * batch
     kernel, reference = GdpReplayTrackers(), GdpReplayTrackers()
+    kernel.commit_after_sampling = after_sampling
     for layer in range(num_layers):
         kernel.register(f"layer{layer}")
     kernel.bind(torch.zeros(num_blocks, conv_rows, 1, device="cuda"))
@@ -505,14 +519,21 @@ def test_commit_step_kernel_matches_the_reference(num_groups, tokens, padded):
     ]
     # The spec block tables' first columns, as the layers pass them: strided.
     columns = [s.unsqueeze(1).repeat(1, tokens + 1).cuda()[:, 0] for s in slots]
+    # Each step's windows, and what the next step commits for them.
+    valids, accepteds = [], []
     prev = torch.zeros(batch, dtype=torch.int64)
+    for _ in range(65):
+        valids.append(torch.randint(1, tokens + 1, (batch,), generator=generator))
+        accepteds.append(
+            torch.minimum(
+                torch.randint(1, tokens + 1, (batch,), generator=generator),
+                prev.clamp(min=1),
+            ).to(torch.int32)
+        )
+        prev = valids[-1].to(torch.int64)
     seen_seeds: set[int] = set()
-    for _ in range(64):
-        valid = torch.randint(1, tokens + 1, (batch,), generator=generator)
-        accepted = torch.minimum(
-            torch.randint(1, tokens + 1, (batch,), generator=generator),
-            prev.clamp(min=1),
-        ).to(torch.int32)
+    for step_index in range(64):
+        valid, accepted = valids[step_index], accepteds[step_index]
         loc = torch.zeros(batch + 1, dtype=torch.int32)
         loc[1:] = valid.cumsum(0)
         num_rows = int(loc[-1])
@@ -525,6 +546,9 @@ def test_commit_step_kernel_matches_the_reference(num_groups, tokens, padded):
             padded,
             num_rows,
         )
+        if after_sampling:
+            sampled = torch.cat([accepteds[step_index + 1], torch.full((2,), 7)])
+            kernel.commit_sampled(sampled.to(torch.int32).cuda(), batch + 2)
         base, hist_len, bank = reference.commit(
             slots[0], accepted, valid.to(torch.int32)
         )
@@ -542,11 +566,23 @@ def test_commit_step_kernel_matches_the_reference(num_groups, tokens, padded):
         else:
             assert steps[0].dst is not None
             assert steps[0].dst.cpu().tolist() == _ragged_dst(loc, tokens)
-        for name in ("base", "hist_len", "ring_bank", "prev_query_len"):
-            torch.testing.assert_close(
-                getattr(kernel, name).cpu(), getattr(reference, name)
-            )
-        prev = valid.to(torch.int64)
+        if after_sampling:
+            # One step ahead of the reference, which commits at the next plan.
+            ahead = GdpReplayTrackers()
+            ahead.bind(torch.zeros(num_blocks, conv_rows, 1))
+            ahead.trackers.copy_(reference.trackers)
+            ahead.commit(slots[0], accepteds[step_index + 1], valid.to(torch.int32))
+            ahead.prev_query_len[slots[0].long()] = 0
+            names = ("base", "hist_len", "ring_bank", "prev_query_len")
+            for name in names:
+                torch.testing.assert_close(
+                    getattr(kernel, name).cpu(), getattr(ahead, name)
+                )
+        else:
+            for name in ("base", "hist_len", "ring_bank", "prev_query_len"):
+                torch.testing.assert_close(
+                    getattr(kernel, name).cpu(), getattr(reference, name)
+                )
         drawn = kernel.seeds[:, 0].cpu().tolist()
         assert all(0 <= s < 2**32 for s in drawn)
         assert len(set(drawn)) == num_layers and not set(drawn) & seen_seeds

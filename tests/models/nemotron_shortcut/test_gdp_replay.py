@@ -394,19 +394,30 @@ class _Pool:
         self.free.insert(0, block)
 
 
+@pytest.fixture(autouse=True)
+def _commit_in_the_forward(monkeypatch):
+    """Most tests here drive the planning op alone, which commits only when the
+    commit runs in the forward; the over-many-steps test covers both."""
+    monkeypatch.setenv("VLLM_GDP_REPLAY_COMMIT", "forward")
+
+
+@pytest.mark.parametrize("after_sampling", [False, True], ids=["forward", "sampled"])
 @pytest.mark.parametrize("seed", [0, 1, 2])
 @pytest.mark.parametrize("num_groups,tokens", [(4, 4), (4, 8), (3, 2), (1, 4)])
 def test_every_group_gets_its_requests_cursors_over_many_steps(
-    seed, num_groups, tokens
+    seed, num_groups, tokens, after_sampling
 ):
     """Requests arrive (every group resets its new blocks, as the prefill
     does), finish and free blocks that later go to any group, sit out steps and
     change batch order; ragged windows and padding rows. Every group's plan
-    carries its own blocks and the request's cursors by the op's rule."""
+    carries its own blocks and the request's cursors by the op's rule, whether
+    a step is committed at the next forward or right after sampling (the
+    runner then passes every batch row, prefill rows after the planned ones)."""
     rng = random.Random(seed)
     modulus = 4 + 4 * ((tokens + 3) // 4)
     num_blocks = 1 + num_groups * 24
     trackers = _bound_trackers(num_blocks, modulus)
+    trackers.commit_after_sampling = after_sampling
     pool = _Pool(num_blocks, rng)
     live: dict[int, dict] = {}
     next_request = 0
@@ -417,7 +428,12 @@ def test_every_group_gets_its_requests_cursors_over_many_steps(
                     pool.give(block)
         while len(live) < 20 and rng.random() < 0.6:
             blocks = [pool.take() for _ in range(num_groups)]
-            live[next_request] = {"blocks": blocks, "prev": 0, "expected": (0, 0, 0)}
+            live[next_request] = {
+                "blocks": blocks,
+                "prev": 0,
+                "kept": 1,
+                "expected": (0, 0, 0),
+            }
             trackers.reset(torch.tensor(blocks, dtype=torch.int32))
             next_request += 1
         requests = [r for r in live if rng.random() < 0.9]
@@ -428,7 +444,7 @@ def test_every_group_gets_its_requests_cursors_over_many_steps(
         valid = [
             rng.randint(1, tokens) if rng.random() < 0.3 else tokens for _ in requests
         ]
-        accepted = [rng.randint(1, max(live[r]["prev"], 1)) for r in requests]
+        accepted = [live[r]["kept"] for r in requests]
         loc = torch.zeros(batch + 1, dtype=torch.int32)
         loc[1:] = torch.tensor(valid).cumsum(0)
         padded = batch + rng.choice([0, 0, 1, 3])
@@ -446,12 +462,20 @@ def test_every_group_gets_its_requests_cursors_over_many_steps(
             padded,
             int(loc[-1]),
         )
+        kept = [rng.randint(1, v) for v in valid]
+        if after_sampling:
+            prefill_rows = rng.choice([0, 2])
+            trackers.commit_sampled(
+                torch.tensor(kept + [7] * prefill_rows, dtype=torch.int32),
+                batch + prefill_rows,
+            )
         for row, request in enumerate(requests):
             state = live[request]
             state["expected"] = _reference_commit(
                 *state["expected"], state["prev"], accepted[row], modulus
             )
             state["prev"] = valid[row]
+            state["kept"] = kept[row]
             for g, step in enumerate(steps):
                 assert int(step.slots[row]) == state["blocks"][g]
                 assert (

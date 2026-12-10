@@ -391,6 +391,10 @@ class MambaHybridModelState(DefaultModelState):
                     max(num_sampled, 1),
                 )
 
+        if num_reqs and not isinstance(num_sampled, int):
+            for hook in self._sampled_state_hooks():
+                hook.commit_sampled(num_sampled, num_reqs)
+
         if self.recoverssm is not None:
             self.recoverssm.commit_step(
                 num_sampled,
@@ -424,6 +428,21 @@ class MambaHybridModelState(DefaultModelState):
             idx_mapping,
             num_computed_tokens,
         )
+
+    def _sampled_state_hooks(self) -> list[Any]:
+        """Model-owned recurrent-state bookkeeping that commits a step right
+        after sampling: each distinct `sampled_state_hook` of the model's
+        layers (GDP replay's trackers), found once."""
+        hooks = getattr(self, "_sampled_hooks", None)
+        if hooks is None:
+            context = self.vllm_config.compilation_config.static_forward_context
+            found: dict[int, Any] = {}
+            for layer in context.values():
+                hook = getattr(layer, "sampled_state_hook", None)
+                if hook is not None:
+                    found[id(hook)] = hook
+            hooks = self._sampled_hooks = list(found.values())
+        return hooks
 
     def _publish_replayssm_trackers(
         self,
