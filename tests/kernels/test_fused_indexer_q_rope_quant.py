@@ -21,7 +21,6 @@ from unittest import mock
 import pytest
 import torch
 
-from tests.kernels.utils import assert_fp8_explained_by_one_bf16_ulp
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -224,7 +223,24 @@ def test_fused_indexer_q_rope_quant_matches_unfused(
             f"/ {q_scale_ref.numel()} bytes differ"
         )
 
+    # fp8 tensors aren't directly comparable via torch.equal — reinterpret as int8.
     assert isinstance(q_quant_fused, torch.Tensor)
+    ref_bits = q_quant_ref.view(torch.int8)
+    fused_bits = q_quant_fused.view(torch.int8)
+    if current_platform.is_rocm():
+        # On ROCm the reference and fused RoPE may round a value one bf16 ulp apart,
+        # so also accept a byte that quantizes a bf16 neighbor of the reference.
+        q_rot = _rope_reference(positions, q, cos_sin_cache).view(-1, HEAD_DIM)
+        _, q_scale = per_token_group_quant_fp8(q_rot, HEAD_DIM, use_ue8m0=True)
+        for end in (-torch.inf, torch.inf):
+            neighbor = torch.nextafter(q_rot, q_rot.new_tensor(end)).float() / q_scale
+            bits = neighbor.to(q_quant_ref.dtype).view(torch.int8).view_as(ref_bits)
+            ref_bits = torch.where(bits == fused_bits, fused_bits, ref_bits)
+    assert torch.equal(ref_bits, fused_bits), (
+        f"q_quant_fused mismatch: "
+        f"{(ref_bits != fused_bits).sum().item()} / {ref_bits.numel()} bytes differ"
+    )
+
     assert weights_fused.dtype == torch.float32, (
         f"The weights dtype is {weights_fused.dtype}, but torch.float32 was expected."
     )
@@ -232,25 +248,6 @@ def test_fused_indexer_q_rope_quant_matches_unfused(
         f"weights mismatch: max abs diff "
         f"{(weights_ref - weights_fused).abs().max().item()}"
     )
-
-    if current_platform.is_rocm():
-        # Equal weights mean equal scales, so a differing byte must come from a
-        # one-ulp difference in the RoPE output.
-        q_rot = _rope_reference(positions, q, cos_sin_cache).view(-1, HEAD_DIM)
-        _, q_scale = per_token_group_quant_fp8(
-            q_rot.contiguous(), HEAD_DIM, use_ue8m0=True
-        )
-        assert_fp8_explained_by_one_bf16_ulp(
-            q_quant_fused.view(-1, HEAD_DIM), q_rot, q_scale.view(-1, 1)
-        )
-    else:
-        # fp8 tensors aren't directly comparable via torch.equal — reinterpret as int8.
-        ref_bits = q_quant_ref.view(torch.int8)
-        fused_bits = q_quant_fused.view(torch.int8)
-        assert torch.equal(ref_bits, fused_bits), (
-            f"q_quant_fused mismatch: "
-            f"{(ref_bits != fused_bits).sum().item()} / {ref_bits.numel()} bytes differ"
-        )
 
 
 @pytest.mark.skipif(not has_cutedsl(), reason="cutedsl (cutlass) not installed")
