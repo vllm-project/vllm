@@ -4,7 +4,6 @@
 import pytest
 import torch
 
-import vllm.config
 import vllm.ir.ops
 from tests.compile.backend import TestBackend
 from vllm.compilation.passes.fusion.add_rms_fusion import (
@@ -14,7 +13,12 @@ from vllm.compilation.passes.fusion.add_rms_fusion import (
 from vllm.compilation.passes.fx_utils import find_op_nodes, is_func
 from vllm.compilation.passes.utility.noop_elimination import NoOpEliminationPass
 from vllm.compilation.passes.utility.post_cleanup import PostCleanupPass
-from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -71,7 +75,7 @@ def vllm_config():
     config = VllmConfig(
         compilation_config=CompilationConfig(mode=CompilationMode.VLLM_COMPILE)
     )
-    with vllm.config.set_current_vllm_config(config):
+    with set_current_vllm_config(config):
         torch.set_default_device("cuda")
         torch.set_default_dtype(torch.bfloat16)
         torch.manual_seed(0)

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import cast
-
 from xgrammar import StructuralTag
 from xgrammar.structural_tag import TokenFormat, TokenTriggeredTagsFormat
 
@@ -18,7 +16,7 @@ from vllm.tokenizers.ergo import (
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 
 
-class ErgoEngineToolParser(ErgoParserToolAdapter):  # type: ignore[valid-type, misc]
+class ErgoEngineToolParser(ErgoParserToolAdapter):
     structural_tag_model = "ergo"
     # Calls are framed by CONTROL ids, so `auto` holds them to a declared tool
     # even without a strict tool; arguments stay free unless the tool is strict.
@@ -40,7 +38,8 @@ class ErgoEngineToolParser(ErgoParserToolAdapter):  # type: ignore[valid-type, m
         # request validation compiles without a vocabulary, so the markers are
         # matched by id. Between calls the turn may only open a call or end: no
         # other special id.
-        tokenizer = cast(ErgoTokenizer, self.model_tokenizer)
+        tokenizer = self.model_tokenizer
+        assert isinstance(tokenizer, ErgoTokenizer)
         control_ids = tokenizer.control_ids
         start, end = control_ids[FUNCTION_START], control_ids[FUNCTION_END]
         calls = tag.format

@@ -3675,6 +3675,12 @@
         "lineCount": 1
       },
       {
+        "rule": "unsupported-base",
+        "startColumn": 53,
+        "endColumn": 64,
+        "lineCount": 1
+      },
+      {
         "rule": "missing-union-attribute",
         "startColumn": 25,
         "endColumn": 51,

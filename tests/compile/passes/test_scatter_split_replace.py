@@ -5,15 +5,18 @@ import pytest
 import torch
 import torch.nn as nn
 
-import vllm
-import vllm.config
 from tests.compile.backend import TestBackend
 from vllm import _custom_ops as ops
 from vllm.compilation.passes.utility.scatter_split_replace import (
     ScatterSplitReplacementPass,
 )
 from vllm.compilation.passes.utility.split_coalescing import SplitCoalescingPass
-from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.platforms import current_platform
 
@@ -89,7 +92,7 @@ def test_scatter_split_replace(dtype):
             mode=CompilationMode.VLLM_COMPILE,
         ),
     )
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         # ScatterSplitReplacementPass requires SplitCoalescingPass to be run before it
         coalesce_pass = SplitCoalescingPass(vllm_config)
         replace_pass = ScatterSplitReplacementPass(vllm_config)
