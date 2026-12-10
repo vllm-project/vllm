@@ -48,28 +48,30 @@ weights with no tensor moved. A model not listed is untested, not
 unsupported; to test yours, see
 [How to Test](../../contributing/model/weight_reload.md#how-to-test).
 
-✅︎ in the CI column means the family is tested in CI by
+✅︎ in the Load plan column means the family also reloads correctly through a
+[load plan](../../contributing/model/weight_reload.md#load-plans). ✅︎ in the CI
+column means the family is tested in CI by
 [test_reload_refit.py](../../../tests/model_executor/model_loader/test_reload_refit.py).
 
 ### Supported
 
-| Architecture | Models | Example HF Models | CI |
-| ------------ | ------ | ----------------- | -- |
-| `BeamForCausalLM` | Beam | `reflection/Beam-1.0-501B-A23B-NVFP4`, etc. | |
-| `DeepseekV3ForCausalLM` | DeepSeek-V3 | `deepseek-ai/DeepSeek-V3`, etc. | ✅︎ |
-| `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | `deepseek-ai/DeepSeek-V3.2`, etc. | |
-| `DeepseekV4ForCausalLM`, `DeepseekV41ForCausalLM` | DeepSeek-V4, DeepSeek-V4.1 | `deepseek-ai/DeepSeek-V4-Pro`, `deepseek-ai/DeepSeek-V4.1-Flash`, etc. | |
-| `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo-bf16`, etc. | |
-| `GlmMoeDsaForCausalLM` | GLM-5, GLM-5.3 | `nvidia/GLM-5.3-NVFP4`, etc. | |
-| `Glm5NextForCausalLM`, `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | `zai-org/GLM-5.3-Flash` | |
-| `GptOssForCausalLM` | GPT-OSS | `openai/gpt-oss-20b`, `openai/gpt-oss-120b` | ✅︎ |
-| `InklingForCausalLM`, `InklingForConditionalGeneration` | Inkling | `thinkingmachines/Inkling-NVFP4` | |
-| `KimiK3ForConditionalGeneration` | Kimi-K3 | `moonshotai/Kimi-K3` | |
-| `MuseSparkForConditionalGeneration` | Muse Spark | `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`, etc. | |
-| `NemotronHForCausalLM` | Nemotron-H | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16`, etc. | ✅︎ |
-| `Qwen3ForCausalLM` | Qwen3 | `Qwen/Qwen3-0.6B`, etc. | ✅︎ |
-| `Qwen3MoeForCausalLM` | Qwen3-MoE | `Qwen/Qwen3-30B-A3B-FP8`, etc. | ✅︎ |
-| `Qwen3_5ForCausalLM`, `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForCausalLM`, `Qwen3_5MoeForConditionalGeneration` | Qwen3.5, Qwen3.8 | `Qwen/Qwen3.8-27B`, `Inferact/Qwen3.8-2.4T-A95B-NVFP4`, etc. | |
+| Architecture | Models | Example HF Models | Load plan | CI |
+| ------------ | ------ | ----------------- | --------- | -- |
+| `BeamForCausalLM` | Beam | `reflection/Beam-1.0-501B-A23B-NVFP4`, etc. | ✅︎ | |
+| `DeepseekV3ForCausalLM` | DeepSeek-V3 | `deepseek-ai/DeepSeek-V3`, etc. | ✅︎ | ✅︎ |
+| `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | `deepseek-ai/DeepSeek-V3.2`, etc. | [#69074](https://github.com/vllm-project/vllm/pull/69074) | |
+| `DeepseekV4ForCausalLM`, `DeepseekV41ForCausalLM` | DeepSeek-V4, DeepSeek-V4.1 | `deepseek-ai/DeepSeek-V4-Pro`, `deepseek-ai/DeepSeek-V4.1-Flash`, etc. | ✅︎ | |
+| `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo-bf16`, etc. | ✅︎ | |
+| `GlmMoeDsaForCausalLM` | GLM-5, GLM-5.3 | `nvidia/GLM-5.3-NVFP4`, etc. | [#69074](https://github.com/vllm-project/vllm/pull/69074) | |
+| `Glm5NextForCausalLM`, `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | `zai-org/GLM-5.3-Flash` | [#69074](https://github.com/vllm-project/vllm/pull/69074) | |
+| `GptOssForCausalLM` | GPT-OSS | `openai/gpt-oss-20b`, `openai/gpt-oss-120b` | ✅︎ | ✅︎ |
+| `InklingForCausalLM`, `InklingForConditionalGeneration` | Inkling | `thinkingmachines/Inkling-NVFP4` | ✅︎ | |
+| `KimiK3ForConditionalGeneration` | Kimi-K3 | `moonshotai/Kimi-K3` | | |
+| `MuseSparkForConditionalGeneration` | Muse Spark | `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`, etc. | ✅︎ | |
+| `NemotronHForCausalLM` | Nemotron-H | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16`, etc. | ✅︎ | ✅︎ |
+| `Qwen3ForCausalLM` | Qwen3 | `Qwen/Qwen3-0.6B`, etc. | ✅︎ | ✅︎ |
+| `Qwen3MoeForCausalLM` | Qwen3-MoE | `Qwen/Qwen3-30B-A3B-FP8`, etc. | ✅︎ | ✅︎ |
+| `Qwen3_5ForCausalLM`, `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForCausalLM`, `Qwen3_5MoeForConditionalGeneration` | Qwen3.5, Qwen3.8 | `Qwen/Qwen3.8-27B`, `Inferact/Qwen3.8-2.4T-A95B-NVFP4`, etc. | ✅︎ | |
 
 A draft-only update is supported: with draft-model speculative decoding (DFlash), the drafter can be reloaded alone.
 
@@ -113,6 +115,7 @@ Under `auto`, a refused configuration falls back to layerwise reload and logs
 | Load plan | A rank that reloads layerwise, EPLB, or online quantization | **Refused at engine init** by the NCCL engine with `use_load_plan`, [sharded RDT](engines/sharded_rdt.md), `nccl_m2n` and `sparse_disk` | |
 | Load plan | A name whose loader does more than view and copy | Sent through `load_weights` for that name, still a direct reload; see [Load Plans](../../contributing/model/weight_reload.md#load-plans) | |
 | Load plan | Models whose sparse-attention indexer's `wk` and `weights_proj` share one storage: DeepSeek-V3.2, GLM-5.x (GLM-5.3-Flash included), HY-V4, dots3 | **Reload raises** at finish (completeness check) | [#69074](https://github.com/vllm-project/vllm/pull/69074) |
+| Load plan | Kimi-K3 | **Incorrect after reload**, intermittently: generations diverged after 1 of 3 planned reloads although every compared tensor matched a fresh start; under investigation | |
 | Feature | FP8 KV cache whose checkpoint `k_scale`/`v_scale` change between updates, on FlashInfer and FlashInfer MLA (bmm scales), or FULL-graph decode with host-only scales | **Incorrect after reload:** kernels keep the cold-start scales | [#68032](https://github.com/vllm-project/vllm/pull/68032), [#69050](https://github.com/vllm-project/vllm/pull/69050), [#69051](https://github.com/vllm-project/vllm/pull/69051) (deferred fixes) |
 
 ### Model and Kernel Refusals
