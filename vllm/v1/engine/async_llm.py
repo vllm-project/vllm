@@ -40,6 +40,7 @@ from vllm.exceptions import (
 )
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
+from vllm.lora.dp_manager import DPLoRALoader, resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import STREAM_FINISHED, PoolingRequestOutput, RequestOutput
@@ -214,6 +215,10 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
+        lora_mode = resolve_dp_lora_mode(
+            vllm_config.lora_config, vllm_config.parallel_config
+        )
+        self.lora_loader = DPLoRALoader() if lora_mode == "static" else None
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -554,6 +559,7 @@ class AsyncLLM(EngineClient):
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
+        await self._ensure_lora_loaded(request.lora_request)
         self.input_processor.assign_request_id(request)
 
         # We start the output_handler on the first call to add_request() so
@@ -617,11 +623,7 @@ class AsyncLLM(EngineClient):
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
 
         # Add the EngineCoreRequest to EngineCore (separate process).
-        try:
-            await self.engine_core.add_request_async(request)
-        except BaseException:
-            await self.abort(request.request_id, internal=True)
-            raise
+        await self.engine_core.add_request_async(request)
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
@@ -667,6 +669,7 @@ class AsyncLLM(EngineClient):
             params=sampling_params,
             **inputs,  # type: ignore[arg-type]
         )
+        await self._ensure_lora_loaded(final_req.lora_request)
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
@@ -1383,9 +1386,18 @@ class AsyncLLM(EngineClient):
     async def compute_weight_checksums(self) -> list[dict[str, str]]:
         return await self.engine_core.compute_weight_checksums_async()
 
+    async def _ensure_lora_loaded(self, lora_request: LoRARequest | None) -> None:
+        if self.lora_loader is not None and lora_request is not None:
+            await self.add_lora(lora_request)
+
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
-        return await self.engine_core.add_lora_async(lora_request)
+        if self.lora_loader is None:
+            return await self.engine_core.add_lora_async(lora_request)
+        await self.lora_loader.ensure_loaded(
+            lora_request, self.engine_core.add_lora_async
+        )
+        return True
 
     async def remove_lora(self, lora_id: int) -> bool:
         """Remove an already loaded LoRA adapter."""

@@ -30,7 +30,6 @@ from vllm.distributed.elastic_ep.external_elastic_ep import (
 )
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
-from vllm.lora.dp_manager import DPLoRALoader, resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
@@ -1600,7 +1599,6 @@ class DPAsyncMPClient(AsyncMPClient):
     ):
         self.current_wave = 0
         parallel_config = vllm_config.parallel_config
-        lora_mode = resolve_dp_lora_mode(vllm_config.lora_config, parallel_config)
         self.external_eep_coordinator: ExternalElasticEPScaleCoordinator | None = None
         if parallel_config.enable_elastic_ep and (
             parallel_config.data_parallel_external_lb
@@ -1616,8 +1614,6 @@ class DPAsyncMPClient(AsyncMPClient):
             client_index,
             renderer,
         )
-
-        self.lora_loader = DPLoRALoader() if lora_mode == "static" else None
 
         # List of [waiting, running, kv_cache_usage] per engine.
         # Used only by DPLBAsyncMPClient subclass.
@@ -1725,16 +1721,8 @@ class DPAsyncMPClient(AsyncMPClient):
             run_engine_stats_update_task()
         )
 
-    async def add_lora_async(self, lora_request: LoRARequest) -> bool:
-        if self.lora_loader is None:
-            return await super().add_lora_async(lora_request)
-        await self.lora_loader.ensure_loaded(lora_request, super().add_lora_async)
-        return True
-
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         self._ensure_stats_update_task()
-        if self.lora_loader is not None and request.lora_request is not None:
-            await self.add_lora_async(request.lora_request)
 
         request.current_wave = self.current_wave
         request.client_index = self.client_index
