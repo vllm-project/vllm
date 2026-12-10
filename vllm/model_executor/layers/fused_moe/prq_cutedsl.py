@@ -6,9 +6,9 @@ the decode/prefill row split of CuTe DSL MoE calls.
 One stored PRQ weight set serves both phases. Prefill rows run with NVFP4
 activations (A4: `CuteDslMoEWrapper`, quant mode `prq2_w2a4` or
 `prq1_w1a4`). Decode rows run with BF16 activations (A16: the W4A16 runner
-with PRQ seed weights). Both kernels read the same seeds (PRQ2: int32 seed
-pairs `[E, N, K/16]`; PRQ1: uint16 seeds `[E, N, K/16]`) and signed G128
-E4M3 scales `[E, N, K/128]`. A shared expert runs as a 1-expert call.
+with PRQ seed weights). Both kernels read the same seeds, the ModelOpt uint8
+seed bytes (PRQ2 `[E, N, K/4]`, PRQ1 `[E, N, K/8]`) as loaded, and the signed
+G128 E4M3 scales `[E, N, K/128]`. A shared expert runs as a 1-expert call.
 
 These calls run inside the piecewise CUDA graphs (no splitting op). A FULL
 graph holds a uniform decode batch and runs A16 on all rows. Every other call
@@ -70,7 +70,8 @@ def cutedsl_moe_supported(prq: bool = False) -> bool:
     """Whether this device runs the FlashInfer CuTe DSL MoE kernels with BF16
     activations: SM100 or SM103 and a FlashInfer with the W4A16 runner. With
     `prq`, also the PRQ seed weights (FlashInfer releases without them
-    reject the PRQ quant modes)."""
+    reject the PRQ quant modes, and older ones take seed words, not the uint8
+    seed bytes)."""
     if not current_platform.is_cuda() or not any(
         current_platform.is_device_capability(c) for c in (100, 103)
     ):
@@ -84,8 +85,14 @@ def cutedsl_moe_supported(prq: bool = False) -> bool:
         return False
     if not prq:
         return True
+    from flashinfer.fused_moe.cute_dsl import moe_utils
+
     params = inspect.signature(CuteDslFusedMoEW4A16Runner).parameters
-    return "prq2_weights" in params and "prq1_weights" in params
+    return (
+        "prq2_weights" in params
+        and "prq1_weights" in params
+        and hasattr(moe_utils, "prq_seed_words")
+    )
 
 
 def check_prq_recipe(recipe, prefix: str) -> None:
@@ -339,14 +346,12 @@ def tuning() -> bool:
 
 
 # ---------------------------------------------------------------- PRQ experts
-def kernel_tensors(seeds: torch.Tensor, scales: torch.Tensor, quant_algo: str):
-    """FlashInfer views of PRQ seeds and E4M3 scales (no copy): PRQ2 uint16
-    seeds [E, N, K/8] as int32 seed pairs, PRQ1 uint16 seeds [E, N, K/16] as
-    stored, scales as uint8."""
-    seeds = seeds.contiguous()
-    if quant_algo == "PRQ2":
-        seeds = seeds.view(torch.int32)
-    return seeds, scales.contiguous().view(torch.uint8)
+def kernel_tensors(seeds: torch.Tensor, scales: torch.Tensor):
+    """The FlashInfer operands (no copy): PRQ seed bytes (uint8) as they are,
+    E4M3 scales viewed as uint8."""
+    if seeds.dtype != torch.uint8:
+        raise ValueError(f"PRQ CuTe DSL seeds must be uint8 bytes, got {seeds.dtype}")
+    return seeds.contiguous(), scales.contiguous().view(torch.uint8)
 
 
 class PrqCuteDslMoE:
@@ -384,8 +389,8 @@ class PrqCuteDslMoE:
             raise ValueError("PRQ CuTe DSL MoE: w13 and w2 shapes do not match")
         if self.hidden % 128 or self.intermediate % 128:
             raise ValueError("PRQ CuTe DSL MoE needs H and I divisible by 128")
-        self.w13, self.w13_scale = kernel_tensors(w13_seeds, w13_scales, algo)
-        self.w2, self.w2_scale = kernel_tensors(w2_seeds, w2_scales, algo)
+        self.w13, self.w13_scale = kernel_tensors(w13_seeds, w13_scales)
+        self.w2, self.w2_scale = kernel_tensors(w2_seeds, w2_scales)
         codebook = {"prq1_codebook": recipe.codebook} if algo == "PRQ1" else {}
         common = dict(
             num_experts=self.num_experts,

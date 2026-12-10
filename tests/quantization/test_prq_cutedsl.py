@@ -356,10 +356,10 @@ def test_ep_weight_loader_keeps_only_local_experts(monkeypatch):
     method.moe = _moe_config(use_ep=True, ep_rank=1)
     method.expert_offset = 4
     param = torch.nn.Parameter(
-        torch.zeros(4, 256, 16, dtype=torch.uint16), requires_grad=False
+        torch.zeros(4, 256, 32, dtype=torch.uint8), requires_grad=False
     )
     param.prq_loaded = set()  # as create_weights leaves it
-    weight = torch.full((256, 16), 7, dtype=torch.uint16)
+    weight = torch.full((256, 32), 7, dtype=torch.uint8)
     assert not method.weight_loader(param, weight, "w", "w1", 2, return_success=True)
     with pytest.raises(ValueError, match="invalid PRQ expert index"):
         method.weight_loader(param, weight, "w", "w1", 99, return_success=True)
@@ -455,16 +455,17 @@ def test_cutedsl_mixed_call_matches_separate_calls(monkeypatch):
     the decode rows and A4 on the prefill rows, run apart."""
     torch.manual_seed(0)
     experts, hidden, inter, top_k, rows, decode = 8, 256, 256, 2, 24, 5
-    w13 = torch.randint(0, 1 << 16, (experts, inter, hidden // 8), device="cuda")
-    w2 = torch.randint(0, 1 << 16, (experts, hidden, inter // 8), device="cuda")
+    # PRQ2 seed bytes: K / 4 per row.
+    w13 = torch.randint(0, 256, (experts, inter, hidden // 4), device="cuda")
+    w2 = torch.randint(0, 256, (experts, hidden, inter // 4), device="cuda")
     scale = lambda n, k: (torch.rand(experts, n, k // 128, device="cuda") * 0.02).to(
         torch.float8_e4m3fn
     )
     split = _split(bound=8)
     runtime = cd.PrqCuteDslMoE(
-        w13.to(torch.uint16),
+        w13.to(torch.uint8),
         scale(inter, hidden),
-        w2.to(torch.uint16),
+        w2.to(torch.uint8),
         scale(hidden, inter),
         recipe=G128,
         split=split,
@@ -495,15 +496,16 @@ def test_cutedsl_graph_replay_matches_eager(monkeypatch, rows):
     count of all rows (within the bound) equals A16 alone."""
     torch.manual_seed(0)
     experts, hidden, inter, top_k, bound = 8, 256, 256, 2, 16
-    w13 = torch.randint(0, 1 << 16, (experts, inter, hidden // 8), device="cuda")
-    w2 = torch.randint(0, 1 << 16, (experts, hidden, inter // 8), device="cuda")
+    # PRQ2 seed bytes: K / 4 per row.
+    w13 = torch.randint(0, 256, (experts, inter, hidden // 4), device="cuda")
+    w2 = torch.randint(0, 256, (experts, hidden, inter // 4), device="cuda")
     scale = lambda n, k: (torch.rand(experts, n, k // 128, device="cuda") * 0.02).to(
         torch.float8_e4m3fn
     )
     runtime = cd.PrqCuteDslMoE(
-        w13.to(torch.uint16),
+        w13.to(torch.uint8),
         scale(inter, hidden),
-        w2.to(torch.uint16),
+        w2.to(torch.uint8),
         scale(hidden, inter),
         recipe=G128,
         split=_split(bound=bound),
