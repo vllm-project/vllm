@@ -390,9 +390,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Read every stage of the remote rank; each holds a slice of the
             # layers when the remote is pipeline-parallel.
             for stage in stages.values():
-                local_block_descs_ids, remote_block_descs_ids = self._compute_desc_ids(
-                    stage, rank, local_ids, remote_ids
-                )
+                try:
+                    local_block_descs_ids, remote_block_descs_ids = (
+                        self._compute_desc_ids(stage, rank, local_ids, remote_ids)
+                    )
+                except (IndexError, OverflowError, ValueError) as error:
+                    self._log_failure(
+                        failure_type="transfer_setup_failed",
+                        req_id=req_id,
+                        msg="Declining read with invalid descriptor IDs",
+                        error=error,
+                        dst_engine_id=engine_id,
+                        remote_rank=rank,
+                    )
+                    self._handle_failed_transfer(
+                        req_id, None, self._recv_failures, error=error
+                    )
+                    return
                 # Once a read routes the request to failure reporting, the
                 # scheduler may free and reuse its blocks, so no sibling READs
                 # may be posted (and P must not be notified).
