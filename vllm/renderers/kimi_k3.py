@@ -22,6 +22,7 @@ from vllm.renderers.chat_utils.chat_message import (
 from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
 from vllm.utils.async_utils import make_async
+from vllm.v1.token_buffer import rfind_token_sequences
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
@@ -36,9 +37,11 @@ _K3_MEDIA_IO_DEFAULTS: dict[str, dict[str, Any]] = {"image": {"image_mode": None
 _K3_THINKING_EFFORTS = ("low", "high", "max")
 _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
 # Closing markers of an assistant message that ends in its response channel,
-# and the empty response channel that follows its think channel.
+# the empty response channel that follows its think channel, and an empty
+# think channel.
 _K3_MESSAGE_END = "<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"
 _K3_EMPTY_RESPONSE = "<|close|>think<|sep|><|open|>response<|sep|>"
+_K3_EMPTY_THINK = "<|open|>think<|sep|><|close|>think<|sep|>"
 
 
 def _merge_k3_media_io_kwargs(
@@ -287,12 +290,12 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             raise VLLMValidationError(str(e)) from e
 
     @cached_property
-    def _open_message_ids(self) -> tuple[list[int], list[int]]:
-        """Token ids of `_K3_MESSAGE_END` and `_K3_EMPTY_RESPONSE`."""
+    def _open_message_ids(self) -> tuple[list[int], ...]:
+        """Token ids of the three assistant-message marker runs."""
         encode = self.get_tokenizer().encode
-        return (
-            encode(_K3_MESSAGE_END, add_special_tokens=False),
-            encode(_K3_EMPTY_RESPONSE, add_special_tokens=False),
+        return tuple(
+            encode(markers, add_special_tokens=False)
+            for markers in (_K3_MESSAGE_END, _K3_EMPTY_RESPONSE, _K3_EMPTY_THINK)
         )
 
     def _render_open_message(
@@ -300,9 +303,11 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     ) -> list[int]:
         """Render an assistant message without its closing markers.
 
-        With an empty response, its think channel is left open instead.
+        With an empty response, its think channel is left open instead. An
+        empty think channel is not rendered before a response, as Moonshot's
+        partial mode does not send one.
         """
-        end_ids, empty_ids = self._open_message_ids
+        end_ids, empty_response_ids, empty_think_ids = self._open_message_ids
         token_ids: list[int] = []
         if message.get("role") == "assistant":
             # Without thinking_effort=None the tokenizer adds its default
@@ -321,8 +326,11 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
                 parameter="continue_final_message",
             )
         token_ids = token_ids[: -len(end_ids)]
-        if token_ids[-len(empty_ids) :] == empty_ids:
-            token_ids = token_ids[: -len(empty_ids)]
+        if token_ids[-len(empty_response_ids) :] == empty_response_ids:
+            return token_ids[: -len(empty_response_ids)]
+        start = rfind_token_sequences(token_ids, (empty_think_ids,))[0]
+        if start >= 0:
+            del token_ids[start : start + len(empty_think_ids)]
         return token_ids
 
     def _tokenize_prompt(
