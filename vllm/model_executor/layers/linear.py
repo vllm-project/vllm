@@ -47,7 +47,11 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import is_flashinfer_cutedsl_bf16_gemm_supported
+from vllm.utils.flashinfer import (
+    flashinfer_cutedsl_bf16_buckets_from_config,
+    is_flashinfer_cutedsl_bf16_gemm_supported,
+    set_flashinfer_cutedsl_bf16_buckets,
+)
 
 logger = init_logger(__name__)
 
@@ -183,6 +187,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
         )
         if self._auto_cutedsl:
             linear_backend = "flashinfer_cutedsl"
+        if linear_backend == "flashinfer_cutedsl" and config is not None:
+            # The M buckets of these GEMMs: the CUDA graph capture sizes up to 32
+            # (kernel_warmup sets them again from the final config).
+            set_flashinfer_cutedsl_bf16_buckets(
+                flashinfer_cutedsl_bf16_buckets_from_config(config)
+            )
         self._gemm_impl = dispatch_unquantized_gemm(linear_backend)
 
     def create_weights(

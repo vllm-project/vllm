@@ -177,6 +177,12 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
     return moe
 
 
+@pytest.fixture(autouse=True)
+def _reset_cutedsl_bf16_buckets(monkeypatch):
+    """The CuTe-DSL BF16 pass sets process-wide M buckets; undo it per test."""
+    monkeypatch.setattr(fi_utils, "_cutedsl_bf16_buckets", None)
+
+
 def _make_runner(modules, *, max_tokens: int = 8192):
     """Create a runner carrying only the state used by FlashInfer warmup."""
     return SimpleNamespace(
@@ -184,6 +190,9 @@ def _make_runner(modules, *, max_tokens: int = 8192):
         vllm_config=SimpleNamespace(
             model_config=None,
             kernel_config=SimpleNamespace(linear_backend="torch"),
+            compilation_config=SimpleNamespace(
+                cudagraph_capture_sizes=[1, 2, 4, 8, 16, 24, 32, 48, 64]
+            ),
             attention_config=SimpleNamespace(hisparse_config=None),
             parallel_config=SimpleNamespace(
                 enable_elastic_ep=False,
@@ -870,16 +879,26 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
 
 @pytest.mark.parametrize("backend", ["auto", "flashinfer_cutedsl"])
 @pytest.mark.parametrize(
-    "max_tokens,num_tokens,buckets",
-    [(8192, 32, (1, 2, 4, 8, 16, 32)), (16, 16, (1, 2, 4, 8, 16))],
+    "max_tokens,capture_sizes,num_tokens,buckets",
+    [
+        (8192, [1, 2, 4, 8, 16, 24, 32, 48, 64], 32, (1, 2, 4, 8, 16, 24, 32)),
+        (16, [1, 2, 4, 8, 16], 16, (1, 2, 4, 8, 16)),
+        (8192, [1, 2, 4, 12, 24], 24, (1, 2, 4, 12, 24)),
+        (8192, [], 32, None),  # no CUDA graphs: FlashInfer's own buckets
+    ],
 )
 def test_cutedsl_bf16_autotune_is_one_bounded_dummy_run(
-    monkeypatch, backend, max_tokens, num_tokens, buckets
+    monkeypatch, backend, max_tokens, capture_sizes, num_tokens, buckets
 ):
+    """The pass tunes the CUDA graph sizes up to 32 with one dummy run of the
+    largest; it sets no buckets around the run, so other operations keep theirs.
+    """
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     runner = _make_runner([], max_tokens=max_tokens)
     runner.vllm_config.kernel_config.linear_backend = backend
+    runner.vllm_config.compilation_config.cudagraph_capture_sizes = capture_sizes
+    monkeypatch.setattr(fi_utils, "_cutedsl_bf16_buckets", None)
     events = Mock()
 
     @contextmanager
@@ -897,16 +916,12 @@ def test_cutedsl_bf16_autotune_is_one_bounded_dummy_run(
         fi_utils, "is_flashinfer_cutedsl_bf16_gemm_supported", lambda: True
     )
     monkeypatch.setattr(fi_utils, "autotune", autotune)
-    monkeypatch.setattr(
-        fi_utils,
-        "flashinfer_get_hybrid_num_tokens_buckets",
-        lambda n: tuple(b for b in (1, 2, 4, 8, 16, 32, 64) if b <= n),
-    )
 
     warmup._run_flashinfer_cutedsl_bf16_autotune(runner)
 
+    assert fi_utils.get_flashinfer_cutedsl_bf16_buckets() == buckets
     assert events.mock_calls == [
-        call.enter(tuning_buckets=buckets, round_up=True),
+        call.enter(),
         call.dummy_run(
             num_tokens=num_tokens,
             skip_eplb=True,
@@ -941,9 +956,7 @@ def test_cutedsl_bf16_autotune_compiles_in_parallel(monkeypatch, preset, expecte
         fi_utils, "is_flashinfer_cutedsl_bf16_gemm_supported", lambda: True
     )
     monkeypatch.setattr(fi_utils, "autotune", autotune)
-    monkeypatch.setattr(
-        fi_utils, "flashinfer_get_hybrid_num_tokens_buckets", lambda n: (1, n)
-    )
+    monkeypatch.setattr(fi_utils, "_cutedsl_bf16_buckets", None)
 
     warmup._run_flashinfer_cutedsl_bf16_autotune(runner)
 

@@ -194,13 +194,23 @@ def test_flashinfer_cutedsl_bf16_unavailable_backend_uses_auto_gemm(
     assert gemm is layer_utils.cuda_unquantized_gemm
 
 
-def _tune_low_m(gemm, weight: torch.Tensor, bias: torch.Tensor | None) -> None:
-    """The startup pass: one M = 32 call with the M buckets up to 32."""
+_LOW_M_BUCKETS = (1, 2, 4, 8, 16, 24, 32)
+
+
+@pytest.fixture(autouse=True)
+def _cutedsl_bf16_buckets(monkeypatch):
+    """The M buckets the startup pass sets: CUDA graph sizes up to 32."""
     import vllm.utils.flashinfer as fi_utils
 
-    buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(32)
-    assert buckets == (1, 2, 4, 8, 16, 32)
-    with fi_utils.autotune(tuning_buckets=buckets, round_up=True):
+    monkeypatch.setattr(fi_utils, "_cutedsl_bf16_buckets", _LOW_M_BUCKETS)
+
+
+def _tune_low_m(gemm, weight: torch.Tensor, bias: torch.Tensor | None) -> None:
+    """The startup pass: one M = 32 call under autotune(); the GEMM wrapper
+    enters the M buckets itself."""
+    import vllm.utils.flashinfer as fi_utils
+
+    with fi_utils.autotune():
         gemm(None, _bf16(32, weight.shape[1]), weight, bias)
 
 

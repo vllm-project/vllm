@@ -574,11 +574,13 @@ def _run_flashinfer_cutedsl_bf16_autotune(runner: "GPUModelRunner") -> None:
     """Tune the FlashInfer CuTe-DSL GEMMs of unquantized linear layers.
 
     They run only M <= 32 and fall back to torch above, so the dummy runs of
-    max_num_batched_tokens never reach them. One dummy run of 32 tokens with
-    the M buckets up to 32 tunes every BF16 GEMM shape the model runs there.
+    max_num_batched_tokens never reach them. Their M buckets are the CUDA graph
+    capture sizes up to 32 (`flashinfer_bf16_mm` enters them around every call,
+    here and in serving), so one dummy run of the largest of them tunes every
+    BF16 GEMM shape the model runs at each bucket. The pass itself sets no
+    buckets: other operations tune and look up with their own.
     """
     import vllm.utils.flashinfer as fi_utils
-    from vllm.model_executor.layers.utils import _FLASHINFER_CUTEDSL_BF16_MAX_M
 
     # UnquantizedLinearMethod selects them for both of these backends.
     linear_backend = runner.vllm_config.kernel_config.linear_backend
@@ -587,15 +589,17 @@ def _run_flashinfer_cutedsl_bf16_autotune(runner: "GPUModelRunner") -> None:
         or not fi_utils.is_flashinfer_cutedsl_bf16_gemm_supported()
     ):
         return
+    buckets = fi_utils.flashinfer_cutedsl_bf16_buckets_from_config(runner.vllm_config)
+    fi_utils.set_flashinfer_cutedsl_bf16_buckets(buckets)
     num_tokens = min(
-        _FLASHINFER_CUTEDSL_BF16_MAX_M, runner.scheduler_config.max_num_batched_tokens
+        buckets[-1] if buckets else fi_utils.FLASHINFER_CUTEDSL_BF16_MAX_M,
+        runner.scheduler_config.max_num_batched_tokens,
     )
-    tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(num_tokens)
     # Compile the CuTe-DSL tactics in parallel (FlashInfer v0.7.7rc2); an
     # explicit user setting wins.
     os.environ.setdefault("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4")
     start = time.perf_counter()
-    with fi_utils.autotune(tuning_buckets=tuning_buckets, round_up=True):
+    with fi_utils.autotune():
         runner._dummy_run(
             num_tokens=num_tokens,
             skip_eplb=True,
@@ -604,8 +608,10 @@ def _run_flashinfer_cutedsl_bf16_autotune(runner: "GPUModelRunner") -> None:
             skip_attn=True,
         )
     logger.info(
-        "FlashInfer CuTe-DSL BF16 GEMM autotune with token buckets %s took %.2fs.",
-        tuning_buckets,
+        "FlashInfer CuTe-DSL BF16 GEMM autotune with %d tokens and M buckets %s "
+        "took %.2fs.",
+        num_tokens,
+        buckets if buckets is not None else "(FlashInfer defaults)",
         time.perf_counter() - start,
     )
 
