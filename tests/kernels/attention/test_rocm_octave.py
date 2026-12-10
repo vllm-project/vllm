@@ -33,7 +33,7 @@ def _arch() -> str | None:
     if 3 <= rdna < 4:  # RDNA3 and RDNA3.5 share the WMMA tier
         return "rdna3"
     # gfx950 (CDNA4) runs the CDNA3 MFMA kernels.
-    return "cdna3" if get_cdna_version() in (3, 4) else None
+    return "cdna" if get_cdna_version() in (3, 4) else None
 
 
 ARCH = _arch()
@@ -1393,25 +1393,39 @@ def _window_tables(entries, hkv, dev, dtype=torch.float16):
 
 
 @pytest.mark.skipif(
-    ARCH not in ("rdna3", "rdna4", "cdna3"),
+    ARCH not in ("rdna3", "rdna4", "cdna"),
     reason="sparse decode needs RDNA3, RDNA4 or CDNA (portable tier)",
 )
 @pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
 @pytest.mark.parametrize(
-    "hkv,group,splits,window,dtype",
+    "hkv,group,splits,window,dtype,reps",
     [
-        (hkv, 6, 64, window, torch.float16)
+        (hkv, 6, 64, window, torch.float16, 1)
         for hkv in (1, 2)
         for window in ("off", "on", "evicted")
     ]
     + (
-        [(1, 12, 32, "on", torch.bfloat16), (1, 12, 1, "evicted", torch.bfloat16)]
+        [
+            (1, 12, 32, "on", torch.bfloat16, 1),
+            (1, 12, 1, "evicted", torch.bfloat16, 1),
+        ]
         if ARCH == "rdna4"
+        else []
+    )
+    + (
+        # Qwen4's GQA group 8 in bf16: the fused packed + window launch, a
+        # single packed split, and more queries than the fused launch takes.
+        [
+            (2, 8, 64, "on", torch.bfloat16, 1),
+            (2, 8, 2, "on", torch.bfloat16, 1),
+            (2, 8, 64, "on", torch.bfloat16, 3),
+        ]
+        if ARCH == "cdna"
         else []
     ),
 )
 def test_sparse_decode_matches_reference(
-    cache_dtype, hkv, group, splits, window, dtype, sparse_kernel
+    cache_dtype, hkv, group, splits, window, dtype, reps, sparse_kernel
 ):
     """Sparse (top-k) decode as qwen4_exp QSA runs it: each query reads the
     logical positions in its index row, -1 entries are holes. With the window
@@ -1449,7 +1463,7 @@ def test_sparse_decode_matches_reference(
         wtags[::2] = -7
         stags[::2] = -7
 
-    q_to_req = torch.tensor([0, 1, 1, 2, 0, 1, 2], dtype=torch.int32, device=dev)
+    q_to_req = torch.tensor([0, 1, 1, 2, 0, 1, 2] * reps, dtype=torch.int32, device=dev)
     num_q, topk = q_to_req.numel(), 512
     qpos = torch.tensor(
         [lens[r] - 1 - 37 * i for i, r in enumerate(q_to_req.tolist())],
