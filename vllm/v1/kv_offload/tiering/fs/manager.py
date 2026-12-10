@@ -14,8 +14,12 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
               (hash-based subdirectories to limit directory fan-out)
 """
 
+import concurrent.futures
+import functools
 import json
+import mmap
 import os
+import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
@@ -32,7 +36,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.file_mapper import FileMapper, ShardedFileMapper
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
@@ -95,13 +99,14 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        path_sharding: str | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
             blocks_per_chunk.
         parent_ctx: Handles into the composing tiering manager.
         tier_type: Tier type identifier, set by SecondaryTierFactory.
-        root_dir: Root directory for block files.
+        root_dir: Root directory for block files, or comma-separated roots.
         n_read_threads: Number of read-priority I/O threads.
         n_write_threads: Number of write-priority I/O threads.
         enable_kv_events: Emit BlockStored KV events for blocks
@@ -113,6 +118,8 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        path_sharding: Set to ``"by_block_hash"`` to shard blocks across
+            multiple storage roots.
 
         """
         super().__init__(
@@ -153,49 +160,97 @@ class FileSystemTierManager(SecondaryTierManager):
         # count their keys; stores count the blocks actually written (set by
         # the pool worker, same ordering as _load_progress).
         self._job_block_counts: dict[JobId, int] = {}
+        # Per load job: whether each key loaded successfully before a failure.
+        self._load_success: dict[JobId, list[bool]] = {}
+        # Protect multi-threaded updates to job progress/counts
+        self._counts_lock = threading.Lock()
 
         self._block_size: int = self.block_size_bytes
 
-        # Opt in; FileMapper enables it only for a parallelism-invariant block.
-        self.file_mapper = FileMapper.from_offloading_spec(
-            root_dir=root_dir,
-            offloading_spec=offloading_spec,
-            blocks_per_file=offloading_spec.blocks_per_chunk,
-            parallel_agnostic=True,
-        )
+        if path_sharding not in (None, "by_block_hash"):
+            raise ValueError(
+                "path_sharding must be omitted or set to 'by_block_hash', got "
+                f"{path_sharding!r}"
+            )
+        if "," in root_dir and path_sharding != "by_block_hash":
+            raise ValueError(
+                "multiple root_dir paths require path_sharding='by_block_hash'"
+            )
 
-        config_path = self.file_mapper.get_config_file_path()
+        if path_sharding == "by_block_hash" or "," in root_dir:
+            self.file_mapper: FileMapper = ShardedFileMapper.from_offloading_spec(
+                root_dir=root_dir,
+                offloading_spec=offloading_spec,
+                blocks_per_file=offloading_spec.blocks_per_chunk,
+                parallel_agnostic=True,
+                path_sharding="by_block_hash",
+            )
+        else:
+            self.file_mapper = FileMapper.from_offloading_spec(
+                root_dir=root_dir,
+                offloading_spec=offloading_spec,
+                blocks_per_file=offloading_spec.blocks_per_chunk,
+                parallel_agnostic=True,
+            )
 
-        # Write config file. A read-only tier must not write anything, and may
+        # Write config file(s). A read-only tier must not write anything, and may
         # be backed by a read-only mount (where even mkdir fails), so only a
         # writable tier touches the directory or creates the file.
+        config_paths = self.file_mapper.get_config_file_paths()
         if self.access_mode.can_write:
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-            if not os.path.exists(config_path):
-                with open(config_path, "w") as f:
-                    json.dump(
-                        self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
-                    )
+            for config_path in config_paths:
+                os.makedirs(os.path.dirname(config_path), exist_ok=True)
+                if not os.path.exists(config_path):
+                    with open(config_path, "w") as f:
+                        json.dump(
+                            self.file_mapper.get_run_config(),
+                            f,
+                            indent=2,
+                            sort_keys=True,
+                        )
 
         # Prefer O_DIRECT to bypass the page cache, but fall back to buffered
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
-        # rather than failing every block.
+        # or when block size is not aligned to the system page size.
         # This can result in a write as part of the probe even if we are in
         # read only mode.
-        self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
+        o_direct_supported = all(
+            probe_o_direct(os.path.dirname(cp)) for cp in config_paths
+        )
+        is_aligned = self._block_size % mmap.PAGESIZE == 0
+        self._use_o_direct = o_direct_supported and is_aligned
         if not self._use_o_direct:
-            logger.warning(
-                "O_DIRECT is not supported at '%s'; falling back to buffered "
-                "I/O for the '%s' KV offload tier.",
-                root_dir,
-                tier_type,
-            )
+            if not o_direct_supported:
+                logger.warning(
+                    "O_DIRECT is not supported at '%s'; falling back to buffered "
+                    "I/O for the '%s' KV offload tier.",
+                    root_dir,
+                    tier_type,
+                )
+            elif not is_aligned:
+                logger.warning(
+                    "KV block size (%d bytes) is not aligned to system page size "
+                    "(%d bytes) for '%s'; falling back to buffered I/O.",
+                    self._block_size,
+                    mmap.PAGESIZE,
+                    root_dir,
+                )
 
         self._pool = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
         )
+
+        self._shard_pool: concurrent.futures.ThreadPoolExecutor | None = None
+        if (
+            isinstance(self.file_mapper, ShardedFileMapper)
+            and self.file_mapper.num_shards > 1
+        ):
+            self._shard_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(self.file_mapper.num_shards, n_read_threads),
+                thread_name_prefix=f"fs-tier-shard-read-{tier_type}",
+            )
 
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
         # Set while drain_jobs() / shutdown waits on the pool
@@ -213,19 +268,29 @@ class FileSystemTierManager(SecondaryTierManager):
         job_id = job_metadata.job_id
         keys = list(job_metadata.keys)
         self._store_jobs[job_id] = job_metadata
-        paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        self._job_block_counts[job_id] = 0
+        shards = self.file_mapper.group_by_shard(
+            keys, job_metadata.chunk_ids, self._block_size
+        )
+        tasks = []
+        for paths, offsets, _ in shards:
 
-        def store_task() -> None:
-            self._job_block_counts[job_id] = batch_store_block(
-                paths,
-                self._primary_kv_view,
-                offsets,
-                self._block_size,
-                self._use_o_direct,
-            )
+            def store_task(paths=paths, offsets=offsets) -> None:
+                written = batch_store_block(
+                    paths,
+                    self._primary_kv_view,
+                    offsets,
+                    self._block_size,
+                    self._use_o_direct,
+                )
+                if written is None:
+                    written = len(paths)
+                with self._counts_lock:
+                    self._job_block_counts[job_id] += written
 
-        self._pool.enqueue_store(job_id, 1, [store_task])
+            tasks.append(store_task)
+
+        self._pool.enqueue_store(job_id, len(tasks), tasks)
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -249,37 +314,82 @@ class FileSystemTierManager(SecondaryTierManager):
             keys = list(job_metadata.keys)
             self._job_block_counts[job_id] = len(keys)
             self._load_job_keys[job_id] = list(keys)
-            # TODO (varun): Path generation is expensive. Consider doing in
-            # Scheduler thread.
-            paths = [self.file_mapper.get_file_name(k) for k in keys]
-            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
-            assert len(paths) == len(offsets)
+            self._load_success[job_id] = [False] * len(keys)
 
-            try:
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
-                )
-            except OSError as exc:
-                # Runs on the pool worker thread. Record how many blocks loaded
-                # before the failure so get_finished_jobs can keep them; this
-                # write precedes task_done, so the scheduler reads it safely
-                # under the GIL once the finished queue hands back this job.
-                num_succeeded = getattr(exc, "num_succeeded", 0)
-                self._load_progress[job_id] = num_succeeded
-                # Surfaces errno (e.g. EMFILE "Too many open files") for both
-                # the C and Python load paths.
-                logger.debug(
-                    "Load of %d blocks for job %s failed at block %d: %s",
-                    len(paths),
-                    job_id,
-                    num_succeeded,
-                    exc,
-                )
-                raise
+            shards = self.file_mapper.group_by_shard(
+                keys, job_metadata.chunk_ids, self._block_size
+            )
+
+            if self._shard_pool is not None and len(shards) > 1:
+
+                def run_shard(
+                    paths: list[str], offsets: list[int], indices: list[int]
+                ) -> OSError | None:
+                    try:
+                        batch_load_block(
+                            paths,
+                            self._primary_kv_view,
+                            offsets,
+                            self._block_size,
+                            self._use_o_direct,
+                        )
+                    except OSError as exc:
+                        num_succeeded = getattr(exc, "num_succeeded", 0)
+                        for idx in indices[:num_succeeded]:
+                            self._load_success[job_id][idx] = True
+                        logger.debug(
+                            "Load of %d blocks for job %s failed at block %d: %s",
+                            len(paths),
+                            job_id,
+                            num_succeeded,
+                            exc,
+                        )
+                        return exc
+                    else:
+                        for idx in indices:
+                            self._load_success[job_id][idx] = True
+                        return None
+
+                futures = [
+                    self._shard_pool.submit(run_shard, paths, offsets, indices)
+                    for paths, offsets, indices in shards
+                ]
+                first_exc = None
+                for fut in futures:
+                    exc = fut.result()
+                    if exc is not None and first_exc is None:
+                        first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
+            else:
+                first_exc = None
+                for paths, offsets, indices in shards:
+                    try:
+                        batch_load_block(
+                            paths,
+                            self._primary_kv_view,
+                            offsets,
+                            self._block_size,
+                            self._use_o_direct,
+                        )
+                    except OSError as exc:
+                        num_succeeded = getattr(exc, "num_succeeded", 0)
+                        for idx in indices[:num_succeeded]:
+                            self._load_success[job_id][idx] = True
+                        logger.debug(
+                            "Load of %d blocks for job %s failed at block %d: %s",
+                            len(paths),
+                            job_id,
+                            num_succeeded,
+                            exc,
+                        )
+                        if first_exc is None:
+                            first_exc = exc
+                    else:
+                        for idx in indices:
+                            self._load_success[job_id][idx] = True
+                if first_exc is not None:
+                    raise first_exc
 
         self._pool.enqueue_load(job_id, 1, [load_task])
 
@@ -316,14 +426,21 @@ class FileSystemTierManager(SecondaryTierManager):
                         )
                     )
             load_keys = self._load_job_keys.pop(job_id, None)
-            num_succeeded = self._load_progress.pop(job_id, 0)
+            load_success = self._load_success.pop(job_id, None)
             if load_keys is not None and not success:
-                # A batched load stops at the first bad block and reports how
-                # many loaded before it. Those earlier blocks are kept in the
-                # primary tier (reported via successful_keys); only this block
-                # and the ones after it are marked a miss and recomputed.
-                successful = load_keys[:num_succeeded]
-                failed = load_keys[num_succeeded:]
+                if load_success is not None:
+                    successful = [
+                        key for key, loaded in zip(load_keys, load_success) if loaded
+                    ]
+                    failed = [
+                        key
+                        for key, loaded in zip(load_keys, load_success)
+                        if not loaded
+                    ]
+                else:
+                    num_succeeded = self._load_progress.pop(job_id, 0)
+                    successful = load_keys[:num_succeeded]
+                    failed = load_keys[num_succeeded:]
                 self._lookup_manager.mark_miss(failed)
                 results.append(
                     JobResult(
@@ -399,3 +516,5 @@ class FileSystemTierManager(SecondaryTierManager):
         self._lookup_manager.shutdown()
         with self._drain_scope():
             self._pool.shutdown(wait=True)
+        if self._shard_pool is not None:
+            self._shard_pool.shutdown(wait=True)
