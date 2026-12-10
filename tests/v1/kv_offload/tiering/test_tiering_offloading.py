@@ -1155,6 +1155,18 @@ class TestTieringOffloadingManager:
         assert len(walked) == 5
         assert all(r is LookupResult.HIT for r in walked)
 
+    def test_repeated_walk_keeps_the_promotable_prefix(self, manager_setup):
+        """A key the budget rejected does not count against a rescan of the
+        same keys in the same step."""
+        keys = to_keys(range(6))
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+
+        self._start_request()
+        for _ in range(2):
+            results = [self.manager.lookup(key, _CTX) for key in keys]
+            assert results == [LookupResult.HIT_PENDING] * 5 + [LookupResult.MISS]
+
     @pytest.mark.parametrize(
         "source",
         [CacheHitSource.EXTERNAL_UNSPECIFIED, CacheHitSource.DISK, CacheHitSource.P2P],

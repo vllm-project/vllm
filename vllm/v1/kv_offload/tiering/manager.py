@@ -119,9 +119,9 @@ class RequestState:
     # None until the request's first promotion check of the step.
     _promotion_budget: int | None = None
     _evictable_primary_hits: set[OffloadKey] = field(default_factory=set)
-    # Keys this step's lookups found only on a secondary tier, including ones
-    # the budget could not cover. A promotion's charge removes a key; the
-    # per-step budget reset clears the rest.
+    # Keys this step's lookups found only on a secondary tier that the budget
+    # covers. A promotion's charge removes a key; the per-step budget reset
+    # clears the rest.
     _promotion_candidates: set[OffloadKey] = field(default_factory=set)
 
     def on_evictable_primary_hit(self, key: OffloadKey):
@@ -144,8 +144,14 @@ class RequestState:
     ) -> bool:
         """Record a key found only on a secondary tier; return true if the
         budget covers promoting it along with the other candidates."""
+        if key in self._promotion_candidates:
+            return True
+        if not self.has_promotion_budget(
+            primary_tier, len(self._promotion_candidates) + 1
+        ):
+            return False
         self._promotion_candidates.add(key)
-        return self.has_promotion_budget(primary_tier, len(self._promotion_candidates))
+        return True
 
     def on_initiate_promotions(self, keys: Collection[OffloadKey]) -> None:
         """Charge the budget for promotions of `keys`."""
@@ -1890,6 +1896,7 @@ class TieringOffloadingManager(OffloadingManager):
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()
+            state.reset_promotion_budget()
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 
