@@ -45,6 +45,7 @@ pub struct SteadyStateMetrics {
 }
 
 use crate::backends::RequestFuncOutput;
+use crate::metrics::calculator::output_len;
 
 /// Detect the steady-state window over `outputs` under the given target concurrency.
 ///
@@ -223,16 +224,12 @@ pub fn compute(
 
         // Per-token emission attribution (same approach as calculator.rs:98-113).
         // Reconstruct: first token at start_time + ttft, then cumulative itl.
-        if o.output_tokens == 0 && o.itl.is_empty() {
+        if is_pooling {
             continue;
         }
         // A chunk can carry several tokens (speculative decoding,
         // --stream-interval), so spread the request's tokens over its chunks.
-        let tokens_per_chunk = if o.output_tokens > 0 {
-            o.output_tokens as f64 / (1 + o.itl.len()) as f64
-        } else {
-            1.0
-        };
+        let tokens_per_chunk = output_len(o) as f64 / (1 + o.itl.len()) as f64;
         let first_token_t = o.start_time + o.ttft;
         if first_token_t >= start_abs && first_token_t < end_abs {
             output_tokens_in_window += tokens_per_chunk;
@@ -529,6 +526,20 @@ mod tests {
         assert_eq!(m.p99_tpot_ms, 0.0);
         // Throughput fields still populated.
         assert!(m.input_throughput > 0.0);
+    }
+
+    #[test]
+    fn compute_counts_single_chunk_without_usage() {
+        // No usage and one chunk per request: the full run counts one token
+        // per request, so the window must too. Pooling has no output tokens.
+        let outputs = vec![mk_full(0.0, 10.0, 2.0, Vec::new(), 0); 3];
+        let w = detect_window(&outputs, Some(3), 1.0, 0.1, 10.0).unwrap();
+
+        let m = compute(&outputs, &w, &[99.0], false);
+        assert!((m.output_throughput - 0.3).abs() < 1e-9);
+
+        let m = compute(&outputs, &w, &[99.0], /* is_pooling */ true);
+        assert_eq!(m.output_throughput, 0.0);
     }
 
     #[test]

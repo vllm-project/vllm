@@ -49,6 +49,9 @@ pub struct BenchmarkMetrics {
     pub median_e2el_ms: f64,
     pub std_e2el_ms: f64,
     pub percentiles_e2el_ms: Vec<(f64, f64)>,
+    /// Output tokens in the busiest one-second bucket of the run. Each streamed
+    /// chunk carries an equal share of its request's tokens. With whole-second
+    /// buckets this can be below the average throughput, mostly in short runs.
     pub max_output_tokens_per_s: f64,
     pub max_concurrent_requests: usize,
     #[serde(default)]

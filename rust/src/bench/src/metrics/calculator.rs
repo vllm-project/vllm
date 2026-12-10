@@ -22,6 +22,19 @@ fn log_failed_requests(outputs: &[RequestFuncOutput]) {
     }
 }
 
+/// Output tokens of a successful generation request.
+pub(crate) fn output_len(output: &RequestFuncOutput) -> usize {
+    if output.output_tokens > 0 {
+        output.output_tokens
+    } else {
+        // Fallback: first token + ITL entries.
+        // Python re-encodes generated_text when tokenizer is available,
+        // but with vLLM's stream_options.include_usage=true,
+        // output_tokens is always set so this path is rarely hit.
+        1 + output.itl.len()
+    }
+}
+
 /// Calculate benchmark metrics from request outputs.
 ///
 /// Mirrors Python's `calculate_metrics()` from serve.py:392-599.
@@ -44,15 +57,7 @@ pub fn calculate_metrics(
 
     for output in outputs.iter() {
         if output.success {
-            let output_len = if output.output_tokens > 0 {
-                output.output_tokens
-            } else {
-                // Fallback: first token + ITL entries.
-                // Python re-encodes generated_text when tokenizer is available,
-                // but with vLLM's stream_options.include_usage=true,
-                // output_tokens is always set so this path is rarely hit.
-                1 + output.itl.len()
-            };
+            let output_len = output_len(output);
 
             actual_output_lens.push(output_len);
             total_input += output.prompt_len;
@@ -552,7 +557,8 @@ mod tests {
     #[test]
     fn test_peak_output_throughput_counts_tokens_not_chunks() {
         // 32 tokens streamed in 4 chunks within the first second, as with
-        // --stream-interval 8. Counting chunks would report a peak of 4.
+        // --stream-interval 8. Counting chunks would report a peak of 4. The
+        // run lasts 0.5s, so the average (64 tok/s) is above the per-second peak.
         let outputs = vec![RequestFuncOutput {
             success: true,
             start_time: 0.0,
