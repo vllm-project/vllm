@@ -217,29 +217,9 @@ Unconverted checkpoint-quantized layers require native support for their
 checkpoint format. NVFP4-to-MXFP4 conversion can reduce accuracy; validate it
 per model or consider MXFP8 for dense and attention linears.
 
-MXFP4 MoE checkpoints can be re-quantized to block FP8 in the same way, for
-example to run DeepSeek-V4.1-Flash on AITER's block-FP8 MoE kernels on ROCm
-gfx942:
-
-```bash
-VLLM_ROCM_USE_AITER=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-  --tensor-parallel-size 8 --moe-backend aiter \
-  --quantization-config '{"targets":{"*ffn.experts*":"fp8_per_block"}}'
-```
-
-From an MXFP4 source, `fp8_per_block` keeps power-of-two block scales. The
-conversion is then exact when the E8M0 scales within each 128×128 block of a
-tensor-parallel shard span a factor of at most 2^14, which holds for every
-routed expert of DeepSeek-V4.1-Flash-1017 with a tensor parallel size of 1, 2,
-4 or 8. In other blocks the smallest values are rounded, and vLLM logs a
-warning with their number. The expert weights take twice the memory (8 instead
-of 4 bits per value).
-
-DeepSeek-V4.1 clamps its SwiGLU (`swiglu_limit`). AITER's block-FP8 MoE
-kernels apply such a clamp from AITER v0.1.30; with an older AITER the experts
-run on another backend, as described in
-[Fused MoE Kernel Features](../../design/moe_kernel_features.md). Exact
-expert-weight conversion alone does not ensure identical model outputs.
+From an MXFP4 source, `fp8_per_block` uses power-of-two block scales, so the
+conversion is exact when the E8M0 scales within each 128×128 block span at most
+2^14. Otherwise vLLM logs a warning with the number of rounded values.
 
 The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
 symmetric int4 with one scale per 32 input channels and BF16 activations. It
