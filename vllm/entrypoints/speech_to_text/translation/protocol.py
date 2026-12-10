@@ -4,7 +4,7 @@
 import json
 import time
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Literal, TypeAlias
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
 
 from fastapi import HTTPException, UploadFile
 from pydantic import (
@@ -16,7 +16,6 @@ from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.sampling_params import (
     BeamSearchParams,
     RequestOutputKind,
@@ -30,8 +29,6 @@ if TYPE_CHECKING:
     import numpy as np
 
     from vllm.config import ModelConfig, SpeechToTextConfig
-
-logger = init_logger(__name__)
 
 
 class TranslationResponseStreamChoice(OpenAIBaseModel):
@@ -110,7 +107,7 @@ class TranslationRequest(OpenAIBaseModel):
     smallest possible set whose cumulative probability exceeds `p`.
     """
 
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_LONG_INFO.max)
     """Limits sampling to the `k` most probable tokens at each step."""
 
     min_p: float | None = None
@@ -173,7 +170,7 @@ class TranslationRequest(OpenAIBaseModel):
     # --8<-- [end:translation-extra-params]
 
     # Default sampling parameters for translation requests.
-    _DEFAULT_SAMPLING_PARAMS: dict = {
+    _DEFAULT_SAMPLING_PARAMS: ClassVar[dict] = {
         "repetition_penalty": 1.0,
         "temperature": 0,
         "top_p": 1.0,
