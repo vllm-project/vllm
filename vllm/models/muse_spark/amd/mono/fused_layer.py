@@ -609,6 +609,7 @@ class _L1:
         assert full.ws.mo.shape == (ROWS * TOPK, PH)
         self.inter = full.ws.p1.view(-1)[: ROWS * TOPK * ni].view(ROWS * TOPK, ni)
         self.mo = full.ws.mo
+        self.bnd: Any = None  # the boundary P2P launches (fused_bnd_p2p)
 
     def routes(self, positions, x) -> _St:
         """Layer 0 as its forward runs it, up to the experts' per-route rows."""
@@ -630,9 +631,14 @@ class _L1:
             out_dtype=ly.default_dtype,
         )
         moe = ly.feed_forward
-        logits = moe._router_logits(ffn_in)
-        h = moe._pool(ffn_in)
-        tw, ids = moe.moe_router.select_experts(hidden_states=h, router_logits=logits)
+        if self.bnd is not None:
+            h, tw, ids = self.bnd.run_pool_route(ly, ffn_in)
+        else:
+            logits = moe._router_logits(ffn_in)
+            h = moe._pool(ffn_in)
+            tw, ids = moe.moe_router.select_experts(
+                hidden_states=h, router_logits=logits
+            )
         self.K.routes.launch_gluon_bf16_moe_routes_decode_gfx950(
             h,
             ex.w13_weight,
@@ -866,10 +872,77 @@ class MuseSparkFusedLayers:
             s, y = self.full(L, positions, s, y, ctx)
             if L + 1 in aux:
                 aux_hidden_states.append(s)
+        if self.l1.bnd is not None:
+            return self._layer61_bnd(model, s, y, 62 in aux, aux_hidden_states)
         out = ly[61].after_attention(s, y)
         if 62 in aux:
             aux_hidden_states.append(norm_then_gated_residual(out))
         return out
+
+    def _layer61_bnd(self, model, s, y, tap62, aux_hidden_states):
+        """Layer 61 with the boundary P2P launches (pool + route; unpool +
+        gated residual + final norm); the BF16 experts on the route kernels."""
+        from vllm.distributed import tensor_model_parallel_all_reduce
+        from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+            fused_post_expert_finalize,
+        )
+        from vllm.models.muse_spark.common.layers import MuseSparkResidualStream
+
+        from ..model import norm_residual_then_norm
+        from ..ops.fused_bnd_p2p import PrecomputedFinalOut
+
+        ly, bnd, l1 = self.layers[61], self.l1.bnd, self.l1
+        ffn_in, s61 = norm_residual_then_norm(
+            MuseSparkResidualStream(
+                stream=s, branch=y, post_norm=ly.post_attn_norm, connection=ly.add_attn
+            ),
+            ly.pre_ffn_norm,
+            out_dtype=ly.default_dtype,
+        )
+        h, tw, ids = bnd.run_pool_route(ly, ffn_in, is_l61=True)
+        ex = _experts(ly)
+        self.K.routes.launch_gluon_bf16_moe_routes_decode_gfx950(
+            h, ex.w13_weight, ex.w2_weight, ids, 0, l1.mo, inter=l1.inter, stock_round=1
+        )
+        rows = tensor_model_parallel_all_reduce(
+            l1.mo.view(ROWS, TOPK, PH).to(self.reduce_dtype)
+        )
+        norm = ly.feed_forward.post_expert_norm
+        fused_post_expert_finalize(
+            rows, norm.weight if norm.has_weight else None, tw,
+            norm.variance_epsilon, norm.fused_gain_center,
+            norm.applies_weight_before_norm, bnd.l61_fin,
+        )  # fmt: skip
+        s62, final_out = bnd.run_l61_unpool_norm(ly, model.norm, bnd.l61_fin, s61)
+        if tap62:
+            aux_hidden_states.append(s62)
+        return PrecomputedFinalOut(final_out)
+
+    def attach_tail(self, lm):
+        """The fused decode tail (verify, glue, HIP Markov) and the boundary
+        P2P launches of layers 0 and 61; every check is rank-invariant."""
+        from ..ops import fused_bnd_p2p as fb
+        from ..ops import fused_decode_tail
+
+        fused_decode_tail.enable(self.dev.index, self.pws.ptrs, self.pws.rank)
+        ly, ex = self.layers, _experts(self.layers[61])
+        why = [fb.check_bnd_layer_ok(ly[0])]
+        why.append(
+            fb.check_bnd_layer_ok(ly[61], need_epilogue=True, final_norm=lm.model.norm)
+        )
+        if not (
+            ex is not None
+            and ex.w13_weight.dtype == ex.w2_weight.dtype == torch.bfloat16
+            and tuple(ex.w2_weight.shape[:2]) == (NE, PH)
+            and ex.w2_weight.shape[2] == self.l1.inter.shape[1]
+        ):
+            why.append("layer 61 experts")
+        if any(why):
+            logger.info("Muse Spark decode tail: boundary P2P not used (%s)", why)
+            return
+        self.l1.bnd = fb.FusedBndP2P(self.group, self.rank, self.dev)
+        self.l1.bnd.set_fail(self.pws.ptrs)
+        logger.info("Muse Spark decode tail: boundary P2P layers 0 and 61 attached")
 
     def _health_sources(self):
         a = self.full.ws.am
@@ -920,6 +993,8 @@ class MuseSparkFusedLayers:
         }
 
     def close(self):
+        if self.l1.bnd is not None:
+            self.l1.bnd.close()
         self.pws.close()
 
 
@@ -1079,6 +1154,7 @@ def attach(lm) -> None:
     fl.repack_weights()
     _attach_boundary_moe(lm, K)
     chk.compile_and_check(lm, fl)
+    fl.attach_tail(lm)
     torch.accelerator.empty_cache()
     lm.model.mono = fl
     logger.info(

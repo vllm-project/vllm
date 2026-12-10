@@ -22,6 +22,8 @@ class SamplerOutput:
     num_sampled: torch.Tensor
     num_rejected: torch.Tensor
     sampling_mask_tensors: SamplingMaskTensors | None = None
+    # Drafted and verified draft tokens per request, when the sampler counts them.
+    num_drafted_and_verified: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @triton.jit

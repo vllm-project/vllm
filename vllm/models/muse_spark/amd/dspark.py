@@ -398,6 +398,11 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         if use_fused_markov_sampling(vllm_config):
             fused = MuseSparkFusedMarkov(self)
             self.sample_sequential = fused.sample  # type: ignore[assignment]
+        if vllm_config.kernel_config.monokernel and hasattr(self, "sample_sequential"):
+            # The TP8 fused layers' HIP Markov launch where it applies.
+            from vllm.models.muse_spark.amd.ops import fused_markov_hip
+
+            self.sample_sequential = fused_markov_hip.wrap(self.sample_sequential)
 
     def forward(  # type: ignore[override]
         self,

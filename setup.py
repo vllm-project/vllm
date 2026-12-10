@@ -1653,6 +1653,7 @@ package_data = {
         "kernels/helion/configs/*/*.json",
         # Expert placement plans (EPLB initial_placement)
         "distributed/eplb/plans/*.npz",
+        "models/muse_spark/amd/ops/hip/*",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
