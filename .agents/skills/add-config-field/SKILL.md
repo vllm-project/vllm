@@ -13,6 +13,8 @@ foo_bar: int = Field(default=8, ge=0)
 """What it does and the default behaviour. This is the `--help` text."""
 ```
 
+- Only use `Field` when you need something it provides, such as bounds or
+  `default_factory`. Otherwise assign immutable defaults directly: `foo: int = 8`.
 - Put bounds on the field (`ge`, `gt`, `min_length`). Use a validator or
   `__post_init__` only for rules that span fields.
 - Mutable defaults use `Field(default_factory=...)`.
