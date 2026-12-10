@@ -232,12 +232,12 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         num_tokens = logical_topk_indices.shape[0]
         req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
         if num_tokens > cache.runtime.max_swap_rows or (
-            cache.all_context_pages_resident
+            cache.all_context_pages_on_device
             and cache.num_decode_tokens < cache.num_actual_tokens
         ):
             # Prefill-sized batches do not fit the decode residency workspace.
-            # Non-resident prefills are staged before reaching this path.
-            assert cache.all_context_pages_resident
+            # Prefills that read from host are staged before reaching this path.
+            assert cache.all_context_pages_on_device
             leader = self.cache(0)
             assert leader.view is not None and leader.block_table is not None
             return self._convert_once(
@@ -250,11 +250,11 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 return_valid_counts=return_valid_counts,
                 idx_mapping=leader.runtime.request_state_indices,
             )
-        source_block_table = cache.source_block_table
-        assert source_block_table is not None
-        return cache.swap_in(
+        host_block_table = cache.host_block_table
+        assert host_block_table is not None
+        return cache.resolve_residency(
             req_id_per_token,
-            block_table=source_block_table,
+            block_table=host_block_table,
             logical_topk_indices=logical_topk_indices,
             block_size=attn_metadata.block_size,
             return_valid_counts=return_valid_counts,
