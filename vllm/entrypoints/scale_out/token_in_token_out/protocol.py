@@ -342,35 +342,23 @@ class GenerateRequest(BaseModel):
                 "or kv_transfer_params with do_remote_prefill=true"
             )
         sampling = self.sampling_params
-        if (
-            sampling.prompt_logprobs is not None
-            or sampling.prompt_logprob_token_ids is not None
-            or sampling.skip_reading_prefix_cache
-        ):
-            raise ValueError(
-                "Metadata-only remote prefill requires reading transferred KV. "
-                "Prompt scoring and skip_reading_prefix_cache require media "
-                "inputs or an EC consumer."
-            )
-        # Decode recomputes at least the last token. Connectors may report
-        # a shorter prefix when the prefiller stops at a state checkpoint.
-        covered_tokens = len(self.token_ids) - 1
-        remote_tokens = kv_params.get("remote_num_tokens")
-        if type(remote_tokens) is int and remote_tokens >= 0:
-            covered_tokens = min(covered_tokens, remote_tokens)
-        for modality, indices in metadata_only.items():
-            for index in indices:
-                span = features.mm_placeholders[modality][index]
-                start = max(0, covered_tokens - span.offset)
-                if start < span.length and (
-                    span.is_embed is None or any(span.is_embed[start:])
-                ):
-                    raise ValueError(
-                        "Metadata-only remote prefill cannot end on a media "
-                        "embedding token or leave other media embedding tokens "
-                        "outside transferred KV coverage. Decode needs media "
-                        "inputs or an EC consumer to recompute those tokens."
-                    )
+        # The same check the chat reuse path runs (lazy import breaks the
+        # protocol <-> mm_features import cycle).
+        from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
+            validate_metadata_only_coverage,
+        )
+
+        validate_metadata_only_coverage(
+            self.token_ids,
+            features,
+            metadata_only,
+            kv_params,
+            prompt_scoring=(
+                sampling.prompt_logprobs is not None
+                or sampling.prompt_logprob_token_ids is not None
+                or bool(sampling.skip_reading_prefix_cache)
+            ),
+        )
         return self
 
     sampling_params: SamplingParams
@@ -541,14 +529,13 @@ class GenerateRequest(BaseModel):
     def _validate_multimodal_feature_bounds(self) -> "GenerateRequest":
         if self.features is None:
             return self
+        # The same check the reuse path runs (lazy import breaks the
+        # protocol <-> mm_features import cycle).
+        from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
+            validate_feature_bounds,
+        )
 
-        prompt_len = len(self.token_ids)
-        for ranges in self.features.mm_placeholders.values():
-            for placeholder in ranges:
-                if placeholder.offset + placeholder.length > prompt_len:
-                    raise ValueError(
-                        "mm_placeholders must remain within the token_ids sequence"
-                    )
+        validate_feature_bounds(self.token_ids, self.features)
         return self
 
     def is_sampling_param_provided(self, name: str) -> bool:

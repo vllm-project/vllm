@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -19,17 +19,26 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     MultiModalFeatures,
     PlaceholderRangeInfo,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EngineInput,
     MultiModalHashes,
     MultiModalInput,
     MultiModalPlaceholders,
+    mm_input,
 )
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
+    MultiModalKwargsItems,
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
+
+if TYPE_CHECKING:
+    from vllm.config.ec_transfer import ECTransferConfig
+    from vllm.config.kv_transfer import KVTransferConfig
+    from vllm.config.multimodal import MultiModalConfig
+    from vllm.renderers.base import BaseRenderer
 
 
 def merge_mm_kwargs_items(
@@ -99,6 +108,23 @@ def _encode_mm_metadata(
     return metadata_by_modality
 
 
+def _decode_mm_item(item: str) -> MultiModalKwargsItem:
+    """Decode one serialized item, mapping any decode failure to ValueError.
+
+    A payload that is valid base64 and valid MessagePack can still fail
+    `MultiModalKwargsItem` reconstruction (e.g. a tensor field carrying a
+    non-tensor value raises `KeyError`), and `pybase64` raises
+    `binascii.Error` on bad base64. Both callers convert `ValueError` to
+    HTTP 400; without this wrapper such payloads would surface as 500s.
+    """
+    try:
+        return decode_mm_kwargs_item(item)
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError(f"malformed multimodal item payload: {error}") from error
+
+
 def mm_kwargs_from_features(
     features: MultiModalFeatures,
     *,
@@ -123,7 +149,7 @@ def mm_kwargs_from_features(
             strict=True,
         ):
             if item is not None:
-                kwargs_items.append(decode_mm_kwargs_item(item))
+                kwargs_items.append(_decode_mm_item(item))
             elif ref is not None:
                 if reference_loader is None:
                     raise ValueError("kwargs_refs require a reference loader")
@@ -131,7 +157,7 @@ def mm_kwargs_from_features(
             else:
                 kwargs_items.append(None)
         metadata_items = [
-            decode_mm_kwargs_item(item) if item is not None else None
+            _decode_mm_item(item) if item is not None else None
             for item in mm_metadata.get(modality, [None] * n)
         ]
         # A referenced item was validated against the model as loaded, so
@@ -179,6 +205,253 @@ def rebuild_mm_placeholders(
         ]
         for modality, ranges in mm_placeholders.items()
     }
+
+
+def validate_feature_bounds(
+    token_ids: Sequence[int], features: MultiModalFeatures
+) -> None:
+    """Check placeholder ranges stay within the token-id sequence.
+
+    Shared by the `GenerateRequest` parse-time validator and
+    `prepare_forwarded_mm_items` so the two paths cannot drift.
+    """
+    prompt_len = len(token_ids)
+    for ranges in features.mm_placeholders.values():
+        for placeholder in ranges:
+            if placeholder.offset + placeholder.length > prompt_len:
+                raise ValueError(
+                    "mm_placeholders must remain within the token_ids sequence"
+                )
+
+
+def require_metadata_only_consumer(
+    features: MultiModalFeatures,
+    *,
+    ec_transfer_params: dict[str, Any] | None,
+    remote_prefill: bool,
+    ec_transfer_config: ECTransferConfig | None,
+    kv_transfer_config: KVTransferConfig | None,
+    mm_config: MultiModalConfig | None,
+) -> dict[str, set[int]]:
+    """Return the metadata-only item indices, or raise if they are unusable.
+
+    A metadata-only item carries layout metadata but no tensors, so the
+    engine must get its embeddings elsewhere: from an EC consumer when
+    `ec_transfer_params` is set, otherwise from a multimodal KV consumer
+    through the remote-prefill handoff. Either way the server needs
+    `--allow-missing-mm-embeddings`. This check reads only request fields
+    and server config, so callers run it before rendering or downloading
+    anything.
+    """
+    metadata_only = features.metadata_only_indices()
+    if not metadata_only:
+        return metadata_only
+    if ec_transfer_params:
+        is_consumer = (
+            ec_transfer_config is not None and ec_transfer_config.is_ec_consumer
+        )
+        error = "Metadata-only features with EC parameters require an EC consumer."
+    else:
+        if not remote_prefill:
+            raise VLLMValidationError(
+                "metadata-only multimodal items require ec_transfer_params "
+                "or kv_transfer_params with do_remote_prefill=true"
+            )
+        is_consumer = (
+            kv_transfer_config is not None and kv_transfer_config.is_kv_consumer
+        )
+        error = "Metadata-only remote prefill requires a multimodal KV consumer."
+    if (
+        not is_consumer
+        or mm_config is None
+        or not mm_config.allow_missing_mm_embeddings
+    ):
+        raise VLLMValidationError(error)
+    return metadata_only
+
+
+def validate_metadata_only_coverage(
+    token_ids: Sequence[int],
+    features: MultiModalFeatures,
+    metadata_only: Mapping[str, Collection[int]],
+    kv_transfer_params: Mapping[str, Any] | None,
+    *,
+    prompt_scoring: bool,
+) -> None:
+    """Check metadata-only items are covered by the transferred KV.
+
+    With the remote-prefill handoff the decode side never sees these items'
+    tensors, so every media embedding token must sit inside the transferred
+    KV, and the request must read that KV: prompt scoring (prompt logprobs)
+    and skip_reading_prefix_cache recompute the prompt. Decode recomputes at
+    least the last token, and connectors may report a shorter prefix when
+    the prefiller stops at a state checkpoint (`remote_num_tokens`).
+    Raises `ValueError`.
+    """
+    if prompt_scoring:
+        raise ValueError(
+            "Metadata-only remote prefill requires reading transferred KV. "
+            "Prompt scoring and skip_reading_prefix_cache require media "
+            "inputs or an EC consumer."
+        )
+    covered_tokens = len(token_ids) - 1
+    remote_tokens = (kv_transfer_params or {}).get("remote_num_tokens")
+    if type(remote_tokens) is int and remote_tokens >= 0:
+        covered_tokens = min(covered_tokens, remote_tokens)
+    for modality, indices in metadata_only.items():
+        for index in indices:
+            span = features.mm_placeholders[modality][index]
+            start = max(0, covered_tokens - span.offset)
+            if start < span.length and (
+                span.is_embed is None or any(span.is_embed[start:])
+            ):
+                raise ValueError(
+                    "Metadata-only remote prefill cannot end on a media "
+                    "embedding token or leave other media embedding tokens "
+                    "outside transferred KV coverage. Decode needs media "
+                    "inputs or an EC consumer to recompute those tokens."
+                )
+
+
+def prepare_forwarded_mm_items(
+    token_ids: Sequence[int],
+    features: MultiModalFeatures,
+    *,
+    renderer: BaseRenderer,
+    metadata_only: Mapping[str, Collection[int]],
+    mm_kwargs: dict[str, list[MultiModalKwargsItem | None]] | None = None,
+) -> tuple[
+    dict[str, list[MultiModalKwargsItem | None]],
+    dict[str, list[PlaceholderRange]],
+    dict[str, list[str]],
+]:
+    """Validate forwarded features and return `(mm_kwargs, placeholders, hashes)`.
+
+    Shared by the generate endpoint and the chat reuse path:
+
+    - placeholder ranges must stay within `token_ids`;
+    - SHM cache handles must match what this process published (they are
+      untrusted client input);
+    - every item with tensors is marked `skip_mm_cache`, because the
+      receiver's processor cache replaces its entry for a hash whenever
+      data arrives, and a rebuilt item under a caller-chosen hash must not
+      evict or overwrite another image's entry; metadata-only items keep
+      the cache path;
+    - each item passes the multimodal processor's preprocessed-input check.
+
+    `mm_kwargs` lets a caller that decodes items itself (the generate
+    endpoint's tensor-refs path) pass them in; otherwise they are decoded
+    from `kwargs_data` here. The returned dicts are fresh, so callers may
+    extend them. Raises `VLLMValidationError` for malformed input and
+    `ValueError` for a forged cache handle.
+    """
+    from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
+
+    try:
+        validate_feature_bounds(token_ids, features)
+    except ValueError as exc:
+        raise VLLMValidationError(str(exc), parameter="features") from exc
+    if mm_kwargs is None:
+        try:
+            mm_kwargs = mm_kwargs_from_features(features)
+        except ValueError as exc:
+            raise VLLMValidationError(str(exc), parameter="features") from exc
+
+    cache = renderer.mm_processor_cache
+    if cache is not None:
+        for modality, items in mm_kwargs.items():
+            for mm_hash, item in zip(features.mm_hashes[modality], items, strict=True):
+                if item is not None:
+                    cache.validate_input_item(item, mm_hash)
+
+    mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
+    processor = renderer.mm_processor
+    if processor is None and any(mm_kwargs.values()):
+        raise VLLMValidationError(
+            "This server does not accept preprocessed multimodal features",
+            parameter="features",
+        )
+    allow_shm_handles = isinstance(cache, ShmObjectStoreSenderCache)
+    for modality, items in mm_kwargs.items():
+        metadata_only_indices = metadata_only.get(modality, ())
+        for i, (item, placeholder) in enumerate(
+            zip(items, mm_placeholders[modality], strict=True)
+        ):
+            if item is None:
+                continue
+            is_metadata_only = i in metadata_only_indices
+            if not is_metadata_only:
+                for elem in item.values():
+                    elem.skip_mm_cache = True
+            if processor is not None and not (allow_shm_handles and "address" in item):
+                try:
+                    processor.validate_preprocessed_item(
+                        modality,
+                        item,
+                        placeholder_length=placeholder.length,
+                        metadata_only=is_metadata_only,
+                        allow_metadata_only=is_metadata_only,
+                    )
+                except ValueError as exc:
+                    raise VLLMValidationError(str(exc), parameter="features") from exc
+
+    mm_hashes = {m: list(h) for m, h in features.mm_hashes.items()}
+    return mm_kwargs, mm_placeholders, mm_hashes
+
+
+def engine_input_from_features(
+    token_ids: Sequence[int],
+    features: MultiModalFeatures,
+    *,
+    renderer: BaseRenderer,
+    mm_config: MultiModalConfig | None,
+    ec_transfer_params: dict[str, Any] | None = None,
+    kv_transfer_params: Mapping[str, Any] | None = None,
+    prompt_scoring: bool = False,
+    cache_salt: str | None = None,
+) -> MultiModalInput:
+    """Build a multimodal engine input from forwarded render features.
+
+    Runs the same checks as the generate endpoint and its request
+    validator: `require_metadata_only_consumer`,
+    `validate_metadata_only_coverage` for the remote-prefill handoff, then
+    `prepare_forwarded_mm_items`.
+    """
+    metadata_only: dict[str, set[int]] = {}
+    if features.metadata_only_indices():
+        config = renderer.config
+        metadata_only = require_metadata_only_consumer(
+            features,
+            ec_transfer_params=ec_transfer_params,
+            remote_prefill=(kv_transfer_params or {}).get("do_remote_prefill") is True,
+            ec_transfer_config=config.ec_transfer_config,
+            kv_transfer_config=config.kv_transfer_config,
+            mm_config=mm_config,
+        )
+    if metadata_only and not ec_transfer_params:
+        try:
+            validate_metadata_only_coverage(
+                token_ids,
+                features,
+                metadata_only,
+                kv_transfer_params,
+                prompt_scoring=prompt_scoring,
+            )
+        except ValueError as exc:
+            raise VLLMValidationError(str(exc)) from exc
+    mm_kwargs, mm_placeholders, mm_hashes = prepare_forwarded_mm_items(
+        token_ids, features, renderer=renderer, metadata_only=metadata_only
+    )
+    engine_input = mm_input(
+        prompt_token_ids=list(token_ids),
+        mm_kwargs=MultiModalKwargsItems(mm_kwargs),
+        mm_hashes=mm_hashes,
+        mm_placeholders=mm_placeholders,
+        cache_salt=cache_salt,
+    )
+    if metadata_only:
+        engine_input["mm_metadata_only"] = {m: set(i) for m, i in metadata_only.items()}
+    return engine_input
 
 
 def placeholder_ranges_from_engine_input(
