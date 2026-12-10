@@ -1089,7 +1089,7 @@ class TieringOffloadingManager(OffloadingManager):
         return state
 
     def _record_req_context(self, req_context: ReqContext) -> RequestState | None:
-        """Like `_get_req_state`, for calls that may name an unknown request."""
+        """Store this call's context on the request's state, if it is tracked."""
         state = self._req_state.get(req_context.req_id)
         if state is not None:
             state.req_context = req_context

@@ -461,7 +461,7 @@ def _parse_tier_filter(raw: Any) -> TierFilter:
     return TierFilter(matchers=tuple(matchers))
 
 
-def _parse_load_tier_filter(params: dict[str, Any] | None) -> TierFilter:
+def parse_load_tier_filter(params: dict[str, Any] | None) -> TierFilter:
     if params:
         raw = params.get(KV_LOAD_TIERS_KEY)
         if raw is not None:
@@ -529,7 +529,7 @@ class RequestOffloadState:
             for group in self.config.kv_group_configs
         )
         params = self.req.kv_transfer_params
-        self.load_tier_filter = _parse_load_tier_filter(params)
+        self.load_tier_filter = parse_load_tier_filter(params)
 
         # NOTE: This field is experimental and subject to change in the future.
         raw = params.get("max_load_tokens") if params else None
@@ -555,7 +555,7 @@ class RequestOffloadState:
                 self.max_offload_tokens,
             )
 
-    def freeze_tokens(self) -> None:
+    def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
     def make_req_context(self) -> ReqContext:

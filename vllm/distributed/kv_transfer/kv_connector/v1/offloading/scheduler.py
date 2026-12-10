@@ -31,7 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
-    _parse_load_tier_filter,
+    parse_load_tier_filter,
     resolve_mamba_align_size,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
@@ -93,7 +93,7 @@ def _create_req_context(req: Request) -> ReqContext:
         kv_transfer_params=params,
         kv_hints=req.kv_hints,
         session_id=req.session_id,
-        load_tier_filter=_parse_load_tier_filter(params),
+        load_tier_filter=parse_load_tier_filter(params),
         num_computed_tokens=req.num_computed_tokens,
         num_in_flight_tokens=req.num_in_flight_tokens,
         num_prompt_tokens=req.num_prompt_tokens,
@@ -1811,8 +1811,6 @@ class OffloadingConnectorScheduler:
             self._connector_stats.aggregate(transfer_stats)
 
         transfers: list[CompletedTransfer] = []
-        # Removed only after on_step_end(): an unfrozen ReqContext reads its
-        # counters from _req_status.
         done_req_ids: list[ReqId] = []
         for job_id, count in meta.completed_jobs.items():
             assert count > 0
@@ -1959,7 +1957,7 @@ class OffloadingConnectorScheduler:
             return False, None
 
         # Freeze at logical completion, independent of deferred tier callbacks.
-        req_status.freeze_tokens()
+        req_status.freeze_context()
 
         self._maybe_observe_lookup_async_delay(req_status)
 
