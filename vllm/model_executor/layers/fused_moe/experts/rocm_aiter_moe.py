@@ -515,6 +515,11 @@ def _relu2_routes_block_m(num_routes: int) -> int:
     return 16 if num_routes < 2048 else 32 if num_routes < 8192 else 64
 
 
+@lru_cache(maxsize=None)
+def _ones(numel: int, device: torch.device) -> torch.Tensor:
+    return torch.ones(numel, dtype=torch.float32, device=device)
+
+
 def rocm_aiter_relu2_mxfp4_routes(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -523,6 +528,7 @@ def rocm_aiter_relu2_mxfp4_routes(
     w2_scale: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_mask: torch.Tensor | None,
+    ones: torch.Tensor,
 ) -> torch.Tensor:
     """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
     gate-only ReLU² MXFP4 experts with bf16 activations.
@@ -545,13 +551,10 @@ def rocm_aiter_relu2_mxfp4_routes(
     num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
     block_m = _relu2_routes_block_m(num_tokens * top_k)
     topk_ids = topk_ids.to(torch.int32)
-    ones = torch.ones(
-        num_tokens, top_k, dtype=torch.float32, device=hidden_states.device
-    )
 
     sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
         topk_ids,
-        ones,
+        ones.view(num_tokens, top_k),
         num_experts,
         hidden_size,
         hidden_states.dtype,
@@ -584,7 +587,7 @@ def rocm_aiter_relu2_mxfp4_routes(
     # The second sort zeroes `routes`, which stage 2 accumulates into.
     sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = moe_sorting(
         topk_ids.view(-1, 1),
-        ones.view(-1, 1),
+        ones,
         num_experts,
         hidden_size,
         hidden_states.dtype,
@@ -782,6 +785,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
                 w2_scale,
                 topk_ids,
                 expert_map,
+                self._unit_route_weights(num_tokens * top_k, topk_ids.device),
             )
             self._finalize_routes(routes, topk_weights, topk_ids, expert_map, output)
             return
@@ -792,8 +796,8 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             # per route, in route-major order, for the hook to reduce.
             route_states = hidden_states.repeat_interleave(top_k, dim=0)
             route_ids = topk_ids.reshape(-1, 1)
-            route_weights = torch.ones(
-                route_ids.shape, dtype=torch.float32, device=route_ids.device
+            route_weights = self._unit_route_weights(
+                route_ids.shape[0], route_ids.device
             )
             if num_local_tokens is not None:
                 num_local_tokens = num_local_tokens * top_k
@@ -826,6 +830,15 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             _write_moe_output(output, result)
             return
         self._finalize_routes(result, topk_weights, topk_ids, expert_map, output)
+
+    def _unit_route_weights(
+        self, num_routes: int, device: torch.device
+    ) -> torch.Tensor:
+        """`[num_routes, 1]` weights of 1.0, from a buffer shared by all layers."""
+        moe = self.moe_config
+        max_routes = moe.max_num_tokens * moe.dp_size * moe.experts_per_token
+        assert num_routes <= max_routes
+        return _ones(max_routes, device)[:num_routes].view(-1, 1)
 
     def _splits_relu2_routes(
         self,
