@@ -52,16 +52,20 @@ class XtmlTokenizer(StubTokenizer):
         thinking = kwargs.get("thinking", True)
         # The tokenizer defaults thinking_effort to "max".
         text = "<effort>" if kwargs.get("thinking_effort", "max") else ""
+        tool_calls = None
         for message in conversation:
+            role = message["role"]
+            if role == "tool" and "tool" not in message and not tool_calls:
+                raise ValueError("Kimi K3 tool messages need a resolvable tool name")
             body = "".join(part["text"] for part in message["content"])
-            if message["role"] == "assistant":
+            if role == "assistant":
+                tool_calls = message.get("tool_calls")
                 reasoning = message.get("reasoning_content") or ""
                 body = f"<|open|>response<|sep|>{body}<|close|>response<|sep|>"
                 if thinking:
                     body = f"<|open|>think<|sep|>{reasoning}<|close|>think<|sep|>{body}"
-                if message.get("tool_calls"):
+                if tool_calls:
                     body += "<|open|>tools<|sep|><|close|>tools<|sep|>"
-            role = message["role"]
             text += f'<|open|>message role="{role}"<|sep|>{body}'
             text += "<|close|>message<|sep|><|end_of_msg|>"
         if kwargs.get("tool_choice"):
@@ -413,32 +417,39 @@ def test_continue_final_message_leaves_the_final_message_open(content, tail):
     assert prompt == {"prompt_token_ids": [ord(ch) for ch in expected]}
 
 
-@pytest.mark.parametrize(
-    "final_message",
-    [
-        {"role": "user", "content": "hi"},
+_TOOL_CALL_MESSAGE = {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
         {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "id": "call_0",
-                    "type": "function",
-                    "function": {"name": "lookup", "arguments": "{}"},
-                }
-            ],
-        },
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"},
+        }
     ],
-    ids=["user", "tool_calls"],
+}
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": "hi"}],
+        [_TOOL_CALL_MESSAGE],
+        # The encoder names this tool message from the call before it, so it
+        # cannot render the message alone.
+        [
+            _TOOL_CALL_MESSAGE,
+            {"role": "tool", "tool_call_id": "unknown", "content": "result"},
+        ],
+    ],
+    ids=["user", "tool_calls", "tool"],
 )
-def test_continue_final_message_rejects_a_message_it_cannot_continue(
-    final_message,
-):
+def test_continue_final_message_rejects_a_message_it_cannot_continue(messages):
     renderer = _make_renderer(XtmlTokenizer())
     params = ChatParams(chat_template_kwargs={"continue_final_message": True})
 
     with pytest.raises(VLLMValidationError) as exc_info:
-        renderer.render_messages([final_message], params)
+        renderer.render_messages(messages, params)
 
     assert exc_info.value.parameter == "continue_final_message"
 
