@@ -522,10 +522,11 @@ def use_rocm_custom_paged_attention(
 
 def _rocm_attn_uses_hip_kernel(
     attn_selector_config: "AttentionSelectorConfig",
+    vllm_config: "VllmConfig | None",
 ) -> bool:
     """Whether ROCM_ATTN would run its CDNA HIP paged-attention kernel, as far
     as the selector can tell. Where it would not, ROCM_ATTN runs its Triton
-    fallbacks, which are slower than the unified attention backends.
+    fallbacks, which are slower than ROCM_AITER_UNIFIED_ATTN.
 
     This is the static part of use_rocm_custom_paged_attention() on CDNA, plus
     the run-wide reasons chunked_prefill_paged_decode() skips the kernel:
@@ -535,17 +536,31 @@ def _rocm_attn_uses_hip_kernel(
       are stride-padded (has_native_kv_cache_layout() is False)
     - a sliding window in any layer: the kernel rejects it, and every layer
       shares one KV cache layout
+    The run-wide inputs are read from the config; the selector keeps them in
+    its cache key.
     """
+    from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
     cfg = attn_selector_config
-    return (
-        not cfg.use_spec_decode
-        and not cfg.is_hybrid
-        and not cfg.has_padded_kv_blocks
-        and not cfg.has_sliding_window
-        and not cfg.model_has_sliding_window
+    layer_ok = (
+        not cfg.has_sliding_window
         and cfg.dtype in (torch.float16, torch.bfloat16)
         and cfg.head_size in (64, 128)
         and cfg.block_size in (None, 16, 32)
+    )
+    if not layer_ok:
+        return False
+    model_config = getattr(vllm_config, "model_config", None)
+    cache_config = getattr(vllm_config, "cache_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    has_padded_kv_blocks = bool(
+        getattr(cache_config, "kv_cache_dtype_skip_layers", None)
+    ) and is_quantized_kv_cache(str(getattr(cache_config, "cache_dtype", "auto")))
+    return (
+        getattr(vllm_config, "speculative_config", None) is None
+        and not getattr(model_config, "is_hybrid", False)
+        and getattr(hf_text_config, "sliding_window", None) is None
+        and not has_padded_kv_blocks
     )
 
 
@@ -553,8 +568,8 @@ class _RocmAttnRank(enum.Enum):
     """Where ROCM_ATTN goes in the priority list."""
 
     FIRST = enum.auto()
-    # Right after TRITON_ATTN, below the AITER backends too.
-    LAST = enum.auto()
+    # Right after ROCM_AITER_UNIFIED_ATTN, which takes the top.
+    AFTER_AITER_UNIFIED = enum.auto()
     # TRITON_ATTN takes ROCM_ATTN's place at the top and ROCM_ATTN takes
     # TRITON_ATTN's, so every other backend keeps its position.
     SWAP_WITH_TRITON = enum.auto()
@@ -562,11 +577,21 @@ class _RocmAttnRank(enum.Enum):
 
 def _get_rocm_attn_rank(
     attn_selector_config: "AttentionSelectorConfig",
+    vllm_config: "VllmConfig | None",
 ) -> _RocmAttnRank:
+    from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
+
     if on_cdna():
-        if _rocm_attn_uses_hip_kernel(attn_selector_config):
-            return _RocmAttnRank.FIRST
-        return _RocmAttnRank.LAST
+        # Only yield to ROCM_AITER_UNIFIED_ATTN. Without aiter (e.g. gfx90a)
+        # the next backend would be TRITON_ATTN, and with AITER MHA enabled
+        # ROCM_AITER_FA; both keep main's order.
+        if (
+            is_aiter_found_and_supported()
+            and not rocm_aiter_ops.is_mha_enabled()
+            and not _rocm_attn_uses_hip_kernel(attn_selector_config, vllm_config)
+        ):
+            return _RocmAttnRank.AFTER_AITER_UNIFIED
+        return _RocmAttnRank.FIRST
     # gfx1201 and gfx1100 prefer TRITON_ATTN. An fp8_e5m2 KV cache keeps
     # ROCM_ATTN: Attention rejects fp8_e5m2 for backends that take an fp8
     # query, as TRITON_ATTN does on gfx1201.
@@ -614,15 +639,17 @@ def _get_backend_priorities(
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
     if is_aiter_found_and_supported():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
+        if use_rocm_attn and rocm_attn_rank == _RocmAttnRank.AFTER_AITER_UNIFIED:
+            backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_rdna_aiter_enabled():
         if on_rdna4():
             backends.insert(0, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
         else:
             backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
-    if not swap:
-        backends.append(AttentionBackendEnum.TRITON_ATTN)
-    if use_rocm_attn and rocm_attn_rank != _RocmAttnRank.FIRST:
+    if swap:
         backends.append(AttentionBackendEnum.ROCM_ATTN)
+    else:
+        backends.append(AttentionBackendEnum.TRITON_ATTN)
     backends.append(AttentionBackendEnum.TURBOQUANT)
     backends.append(AttentionBackendEnum.ROCM_OCTAVE)
     backends.append(AttentionBackendEnum.ULTRAQUANT)
@@ -823,7 +850,7 @@ class RocmPlatform(Platform):
             attn_selector_config.use_mla,
             attn_selector_config.use_sparse,
             attn_selector_config.use_kv_connector,
-            rocm_attn_rank=_get_rocm_attn_rank(attn_selector_config),
+            rocm_attn_rank=_get_rocm_attn_rank(attn_selector_config, vllm_config),
             use_rocm_attn=not is_encoder_decoder,
         )
         is_turboquant_run = _uses_turboquant(vllm_config)
