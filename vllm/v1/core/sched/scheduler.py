@@ -2573,7 +2573,11 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
-        cudagraph_stats = model_runner_output.cudagraph_stats
+        cudagraph_stats = (
+            model_runner_output.cudagraph_stats
+            if self.observability_config.cudagraph_metrics
+            else None
+        )
         if self.aux_output_connector is not None:
             self.aux_output_connector.objects_dropped(
                 model_runner_output.aux_dropped_objects
