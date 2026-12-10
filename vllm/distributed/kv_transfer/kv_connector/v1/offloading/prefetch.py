@@ -153,8 +153,7 @@ def truncate_plan(plan: PrefetchPlan, num_chunks: int) -> PrefetchPlan | None:
     return PrefetchPlan(
         block_hashes=plan.block_hashes[: num_chunks * stride],
         keys_by_group={
-            group_id: keys[:num_chunks]
-            for group_id, keys in plan.keys_by_group.items()
+            group_id: keys[:num_chunks] for group_id, keys in plan.keys_by_group.items()
         },
         num_chunks=num_chunks,
     )

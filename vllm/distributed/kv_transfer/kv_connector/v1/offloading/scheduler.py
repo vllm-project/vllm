@@ -2135,9 +2135,7 @@ class OffloadingConnectorScheduler:
             num_chunks += 1
         return truncate_plan(plan, num_chunks)
 
-    def _finish_prefetch_job(
-        self, job_id: int, job_status: TransferJobStatus
-    ) -> None:
+    def _finish_prefetch_job(self, job_id: int, job_status: TransferJobStatus) -> None:
         """Settle a finished prefetch: publish what landed, free the rest."""
         job = self._prefetch_jobs.pop(job_id, None)
         del self._job_statuses[job_id]

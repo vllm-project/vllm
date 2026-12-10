@@ -12,7 +12,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (  # noqa: F40
     GPUBlock,
     MockLoadStoreSpec,
     generate_store_output,
-    request_runner,
 )
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
 from vllm import SamplingParams

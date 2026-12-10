@@ -42,6 +42,7 @@ Example:
     python benchmarks/kv_offload/prefetch_ttft.py --arm C \\
         --model /models/Qwen3-8B --num-requests 5 --prefix-tokens 16384 \\
         --output /tmp/prefetch_c.json
+
 """
 
 from __future__ import annotations
@@ -89,6 +90,7 @@ def engine_group(arm: str) -> str:
 
     Returns:
         The name of the engine configuration the arm must run on.
+
     """
     return "plain" if arm == "A" else "offload"
 
@@ -101,6 +103,7 @@ def group_arms_by_engine(arms: list[str]) -> list[list[str]]:
 
     Returns:
         A list of arm lists, one per engine configuration, in order.
+
     """
     groups: dict[str, list[str]] = {}
     for arm in arms:
@@ -113,6 +116,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     Returns:
         The argument parser, ready for `parse_args`.
+
     """
     parser = argparse.ArgumentParser(
         description="Measure first-token latency of the kv.prefetch hint.",
@@ -237,6 +241,7 @@ def resolve_arms(parser: argparse.ArgumentParser, args: Any) -> list[str]:
 
     Returns:
         The arms to measure, in order, without duplicates.
+
     """
     if args.arm and args.arms:
         parser.error("--arm and --arms are mutually exclusive")
@@ -265,6 +270,7 @@ def find_repo_root(start: str) -> str | None:
 
     Returns:
         The checkout root, or None when there is none above `start`.
+
     """
     path = os.path.abspath(start)
     while True:
@@ -284,6 +290,7 @@ def repo_state(args: Any) -> dict[str, Any]:
 
     Returns:
         A dict with `head`, `tree_dirty` and `repo_root`.
+
     """
     root = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
     if args.head:
@@ -321,6 +328,7 @@ def build_plan(args: Any, arms: list[str], repo: dict[str, Any]) -> dict[str, An
 
     Returns:
         The plan, as a JSON-serializable dict.
+
     """
     return {
         "dry_run": True,
@@ -365,6 +373,7 @@ def make_prompt_ids(args: Any, vocab_size: int) -> list[int]:
 
     Returns:
         A list of `prefix_tokens` token ids.
+
     """
     rng = random.Random(args.seed)
     return [rng.randrange(vocab_size) for _ in range(args.prefix_tokens)]
@@ -382,6 +391,7 @@ def build_prefetch_envelope(
 
     Returns:
         A `KvHintsEnvelope` carrying one `KvHintAction`.
+
     """
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
@@ -404,6 +414,7 @@ def verify_hint_contract() -> dict[str, Any]:
 
     Returns:
         A dict naming the production constants and whether they match.
+
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
         PREFETCH_ACTION_TYPE,
@@ -423,8 +434,8 @@ def verify_hint_contract() -> dict[str, Any]:
 def _device_name() -> str:
     """Name of the accelerator the engine runs on.
 
-    vLLM runs on CUDA, ROCm and Ascend NPU; ``torch.cuda`` is absent on a
-    CPU-only torch build even when ``torch_npu`` drives the real device.
+    vLLM runs on CUDA, ROCm and Ascend NPU; `torch.cuda` is absent on a
+    CPU-only torch build even when `torch_npu` drives the real device.
     """
     import torch  # deferred: this module imports without torch installed
 
@@ -452,6 +463,7 @@ class PrefetchRunner:
         Args:
             args: Parsed arguments.
             offload: Whether the engine gets the offloading connector.
+
         """
         self.args = args
         self.offload = offload
@@ -487,6 +499,7 @@ class PrefetchRunner:
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
         import torch
+
         import vllm
         from vllm import LLM
         from vllm.config import KVTransferConfig
@@ -595,6 +608,7 @@ class PrefetchRunner:
             rid: Request id.
             token_ids: Prompt token ids.
             hints: Optional `KvHintsEnvelope` to attach to the request.
+
         """
         from vllm import SamplingParams
 
@@ -616,6 +630,7 @@ class PrefetchRunner:
 
         Raises:
             RuntimeError: If a tracked request never finished.
+
         """
         steps = 0
         while self.live and steps < max_steps:
@@ -679,8 +694,7 @@ class PrefetchRunner:
         for _ in range(self.args.settle_rounds):
             self._probe()
             if all(
-                self.cs.manager.lookup(key, context) is LookupResult.HIT
-                for key in keys
+                self.cs.manager.lookup(key, context) is LookupResult.HIT for key in keys
             ):
                 return
 
@@ -707,6 +721,7 @@ class PrefetchRunner:
 
         Raises:
             RuntimeError: If the scheduler reported no block hashes.
+
         """
         rid = "warm"
         self.submit(rid, token_ids)
@@ -738,6 +753,7 @@ class PrefetchRunner:
 
         Returns:
             One record per measured request, in order.
+
         """
         records: list[dict[str, Any]] = []
         carrier_ids = [min(9707, self.vocab_size - 1)] * self.args.carrier_tokens
@@ -815,6 +831,7 @@ def build_record(
 
     Returns:
         The arm record, as a JSON-serializable dict.
+
     """
     latencies = [record["ttft_seconds"] for record in per_request]
     hinted = arm in ("C", "De")
@@ -863,6 +880,7 @@ def run_group(args: Any, arms: list[str], repo: dict[str, Any]) -> list[dict[str
 
     Raises:
         RuntimeError: If the arms do not share an engine configuration.
+
     """
     if len({engine_group(arm) for arm in arms}) != 1:
         raise RuntimeError("arms of one run must share an engine configuration")
@@ -871,8 +889,9 @@ def run_group(args: Any, arms: list[str], repo: dict[str, Any]) -> list[dict[str
     token_ids = make_prompt_ids(args, runner.vocab_size)
     block_hashes = runner.warm(token_ids)
     records = [
-        build_record(args, arm, repo, runner.measure(arm, token_ids, block_hashes),
-                     runner)
+        build_record(
+            args, arm, repo, runner.measure(arm, token_ids, block_hashes), runner
+        )
         for arm in arms
     ]
     runner.shutdown()
@@ -894,6 +913,7 @@ def run_group_child(
 
     Raises:
         SystemExit: If the child failed or wrote nothing.
+
     """
     with tempfile.TemporaryDirectory() as tmp:
         spec = os.path.join(tmp, "job.json")
@@ -923,6 +943,7 @@ def run_child(args: Any) -> int:
 
     Returns:
         The process exit code.
+
     """
     with open(args.job_spec, encoding="utf-8") as handle:
         payload = json.load(handle)
@@ -941,6 +962,7 @@ def emit(records: list[dict[str, Any]], output: str | None) -> None:
     Args:
         records: One record per arm.
         output: Path of the JSON file, or None to only print.
+
     """
     for record in records:
         print(json.dumps(record))
@@ -956,6 +978,7 @@ def main() -> int:
 
     Returns:
         The process exit code.
+
     """
     parser = build_parser()
     args = parser.parse_args()

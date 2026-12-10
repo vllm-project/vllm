@@ -18,7 +18,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (  # noqa: F40
     GPUBlock,
     MockLoadStoreSpec,
     generate_store_output,
-    request_runner,
 )
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
@@ -26,10 +25,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
     PREFETCH_ACTION_VERSION,
     PREFETCH_REQ_ID,
 )
-from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
 )
+from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     LookupResult,
     ReqContext,
@@ -242,9 +241,7 @@ def test_without_a_hint_the_request_loads_the_tier_itself(request_runner):
 def resident(runner, hashes):
     """Which hinted hashes the GPU prefix cache serves right now."""
     pool = runner.scheduler.kv_cache_manager.block_pool
-    return [
-        pool.get_cached_block(block_hash, [0]) is not None for block_hash in hashes
-    ]
+    return [pool.get_cached_block(block_hash, [0]) is not None for block_hash in hashes]
 
 
 def evict_tail(runner, hashes):
@@ -312,8 +309,8 @@ def test_a_reservation_flushes_the_store_that_still_owns_the_block(request_runne
     keeps the prefetched KV under the finished request's hashes, with no error.
     """
     runner = make_runner(request_runner)
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, req_context, trigger: generate_store_output(keys)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger: (
+        generate_store_output(keys)
     )
     hashes = [bytes([0xC0 + i]) * 32 for i in range(LATE_BLOCKS)]
     tier_with(runner, hashes)

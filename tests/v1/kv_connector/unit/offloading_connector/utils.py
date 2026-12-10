@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -45,6 +45,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,

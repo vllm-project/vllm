@@ -807,6 +807,7 @@ class BlockPool:
         keyed per chunk and lands block for block, so it needs one block per
         hash either way. The extra copy costs bandwidth only; a hit takes
         whichever copy is listed first.
+
         """
         if self.enable_kv_cache_events:
             # A reservation cannot be described on the event stream: BlockStored
@@ -858,9 +859,7 @@ class BlockPool:
                 continue
             if block.block_hash is not None:
                 # Handed out of the cached tail: the stale entries go first.
-                self._emit_block_removed_events(
-                    self._remove_cached_block_hashes(block)
-                )
+                self._emit_block_removed_events(self._remove_cached_block_hashes(block))
             self._insert_block_hash(
                 make_block_hash_with_group_id(block_hash, pinned.kv_cache_group_id),
                 block,
