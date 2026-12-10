@@ -64,13 +64,12 @@ def _temporary_replayssm_autotune_state(
     *,
     prepare_dummy_block_tables: bool = True,
 ) -> Generator[None]:
-    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
 
     reset_tensors: list[torch.Tensor] = []
     for module in runner.get_model().modules():
-        if not isinstance(module, MambaMixer2) or not module.use_replayssm:
+        if not isinstance(module, MambaBase) or not module.use_replayssm:
             continue
-        assert module.replayssm_buffer_len is not None
         # The ring trackers are the last page state: cleared with the other states.
         for tensor in module.kv_cache:
             if tensor.numel():
@@ -161,9 +160,19 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
             torch.ones(1, dtype=torch.int32, device=device) if prefix_caching else None
         )
         if prefix_caching:
+            assert live_cols is not None
+            src_cols = torch.full_like(live_cols, -1)
+            if context.materializer is not None:
+                if num_slots < 2:
+                    return
+                # Column one is the live checkpoint's ring block.
+                live_cols.zero_()
+                context.materializer.fold_before_copy(
+                    context, idx_mapping, src_cols, live_cols, 1
+                )
             context.reset_new_slots(
                 idx_mapping=idx_mapping,
-                src_cols=torch.full((1,), -1, dtype=torch.int32, device=device),
+                src_cols=src_cols,
                 dst_cols=live_cols,
                 num_reqs=1,
             )
