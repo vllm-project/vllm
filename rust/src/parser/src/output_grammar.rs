@@ -164,9 +164,13 @@ pub enum OutputGrammarError {
 /// `reasoning = false`, so the result describes only what follows the reasoning
 /// phase. It backs the default `ToolParser::build_visible_format` and the
 /// native unified parsers that have not yet grown their own builder.
+///
+/// `token_markers` binds the builder's declared marker strings to their
+/// dedicated tokens, for parsers that recognize those markers by token ID.
 pub(crate) fn visible_format_from_builder(
     builder: Option<&dyn StructuralTagBuilder>,
     ctx: &OutputGrammarContext<'_>,
+    token_markers: bool,
 ) -> Result<Option<Format>> {
     let Some(builder) = builder else {
         return Ok(None);
@@ -175,7 +179,9 @@ pub(crate) fn visible_format_from_builder(
     format_from_builder(
         builder,
         ctx,
-        StructuralTagOptions::default().with_reasoning(false),
+        StructuralTagOptions::default()
+            .with_reasoning(false)
+            .with_token_markers(token_markers),
     )
 }
 
@@ -252,6 +258,25 @@ pub(crate) fn normalize_tool_choice(
     Ok(Some(normalized))
 }
 
+/// Refuse a request whose answer constraint must be composed with tool calls,
+/// for a parser that builds no tool grammar: the answer alone would make every
+/// call impossible.
+pub(crate) fn refuse_answer_without_tool_grammar(ctx: &OutputGrammarContext<'_>) -> Result<()> {
+    // An `allowed_tools` choice that lists no tool allows no call.
+    let allows_calls = match ctx.tool_choice {
+        ToolChoice::AllowedTools(choice) => !choice.allowed_tools.tools.is_empty(),
+        _ => true,
+    };
+    if ctx.answer.is_some() && allows_calls && tool_grammar_applies(ctx) {
+        return Err(OutputGrammarError::UnsupportedRequest(
+            "the tool parser builds no tool-call grammar, so `response_format` or \
+             `structured_outputs` cannot be combined with tool calls; set `tool_choice` \
+             to \"none\" or drop the constraint",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the request asks for a tool grammar at all.
 pub(crate) fn tool_grammar_applies(ctx: &OutputGrammarContext<'_>) -> bool {
     if ctx.tools.is_empty() {
@@ -309,6 +334,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
             },
+            false,
         )
         .unwrap()
     }
@@ -336,6 +362,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
             },
+            false,
         )
         .unwrap()
         .unwrap()
@@ -360,6 +387,7 @@ mod tests {
                     parallel_tool_calls,
                     answer: None,
                 },
+                false,
             )
             .unwrap()
         };
