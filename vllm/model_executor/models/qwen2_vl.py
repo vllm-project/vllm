@@ -1149,10 +1149,11 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
 
         return ImageSize(width=unit * width_factor, height=unit * height_factor)
 
-    def _get_video_size_with_most_features(self) -> ImageSize:
+    def _get_video_size_with_most_features(self, use_hints: bool = True) -> ImageSize:
         video_options = self.ctx.get_mm_config().limit_per_prompt.get("video")
         if not self._get_video_do_resize() or (
-            video_options
+            use_hints
+            and video_options
             and (video_options.width or video_options.height)
             and dict(self._get_video_default_size())
             == dict(self.get_image_processor().size)
@@ -1392,7 +1393,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             self.ctx.get_mm_config().is_multimodal_pruning_enabled()
             and dict(self._get_video_default_size())
             == dict(self.get_image_processor().size)
-            and self._get_video_size_with_most_features()
+            and self._get_video_size_with_most_features(use_hints=False)
             == self.get_image_size_with_most_features()
         )
 

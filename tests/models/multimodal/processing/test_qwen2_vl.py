@@ -993,6 +993,29 @@ def test_size_hints_keep_scoped_budget() -> None:
     assert _count_video_tokens(video) <= encoder_cache_size
 
 
+def test_size_hint_keeps_pruned_video_budget() -> None:
+    def video_budget(video_limit: int | dict[str, int]) -> int:
+        ctx = build_model_context(
+            "Qwen/Qwen2.5-VL-3B-Instruct",
+            mm_processor_kwargs={
+                "videos_kwargs": {
+                    "size": {"shortest_edge": 3136, "longest_edge": 32768 * 28 * 28}
+                }
+            },
+            model_config_kwargs={"max_model_len": 1500, "video_pruning_rate": 0.5},
+            limit_mm_per_prompt={"image": 0, "video": video_limit},
+        )
+        processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+        tokens = processor.info.get_mm_max_tokens_per_item(
+            seq_len=1500, mm_counts={"video": 1}
+        )
+        assert tokens is not None
+        return tokens["video"]
+
+    assert video_budget({"count": 1, "width": 896, "height": 672}) == 1500
+    assert video_budget(1) == 1500
+
+
 @pytest.mark.parametrize(
     ("model_id", "max_model_len", "mm_processor_kwargs", "video_shape", "dummy_tokens"),
     [

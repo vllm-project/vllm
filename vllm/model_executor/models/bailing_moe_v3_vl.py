@@ -184,7 +184,7 @@ class BailingMoeV3VLProcessingInfo(Qwen2VLProcessingInfo):
             "video": self.get_max_video_tokens(seq_len, mm_counts),
         }
 
-    def _get_video_size_with_most_features(self) -> ImageSize:
+    def _get_video_size_with_most_features(self, use_hints: bool = True) -> ImageSize:
         return self.get_image_size_with_most_features()
 
     def _get_video_default_size(self) -> Mapping[str, int]:
