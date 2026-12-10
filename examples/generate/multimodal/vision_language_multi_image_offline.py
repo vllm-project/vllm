@@ -776,18 +776,15 @@ def load_phi3v(question: str, image_urls: list[str]) -> ModelRequestData:
     # transform can be found below.
     #
     # https://huggingface.co/microsoft/Phi-3.5-vision-instruct#loading-the-model-locally
-    # https://huggingface.co/microsoft/Phi-3.5-vision-instruct/blob/main/processing_phi3_v.py#L194
+    # https://github.com/huggingface/transformers/blob/main/src/transformers/models/phi3_v/image_processing_phi3_v.py
     engine_args = EngineArgs(
         model="microsoft/Phi-3.5-vision-instruct",
-        trust_remote_code=True,
         max_model_len=4096,
         max_num_seqs=2,
         limit_mm_per_prompt={"image": len(image_urls)},
         mm_processor_kwargs={"num_crops": 4},
     )
-    placeholders = "\n".join(
-        f"<|image_{i}|>" for i, _ in enumerate(image_urls, start=1)
-    )
+    placeholders = "\n".join("<|image|>" for _ in image_urls)
     prompt = f"<|user|>\n{placeholders}\n{question}<|end|>\n<|assistant|>\n"
 
     return ModelRequestData(

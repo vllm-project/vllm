@@ -17,6 +17,7 @@ from .utils import (
 )
 
 PHI3V_MODEL_ID = "microsoft/Phi-3.5-vision-instruct"
+LLAVA_MODEL_ID = "llava-hf/llava-1.5-7b-hf"
 
 
 @pytest.fixture(scope="function")
@@ -24,7 +25,6 @@ def phi3v_model_config():
     return ModelConfig(
         PHI3V_MODEL_ID,
         runner="generate",
-        trust_remote_code=True,
         limit_mm_per_prompt={
             "image": 2,
         },
@@ -36,7 +36,6 @@ def phi3v_model_config_mm_interleaved():
     return ModelConfig(
         PHI3V_MODEL_ID,
         runner="generate",
-        trust_remote_code=True,
         interleave_mm_strings=True,
         limit_mm_per_prompt={
             "image": 2,
@@ -45,11 +44,10 @@ def phi3v_model_config_mm_interleaved():
 
 
 @pytest.fixture(scope="function")
-def phi3v_model_config_image_embeds():
+def llava_model_config_image_embeds():
     return ModelConfig(
-        PHI3V_MODEL_ID,
+        LLAVA_MODEL_ID,
         runner="generate",
-        trust_remote_code=True,
         limit_mm_per_prompt={
             "image": 2,
         },
@@ -76,7 +74,7 @@ def test_parse_chat_messages_single_image(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in the image?"}
+        {"role": "user", "content": "<|image|>\nWhat's in the image?"}
     ]
     assert_mm_data_is_image_input(mm_data, 1)
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[None])
@@ -108,7 +106,7 @@ def test_parse_chat_messages_single_image_with_uuid(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in the image?"}
+        {"role": "user", "content": "<|image|>\nWhat's in the image?"}
     ]
     assert_mm_data_is_image_input(mm_data, 1)
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[image_uuid])
@@ -138,7 +136,7 @@ def test_parse_chat_messages_single_empty_image_with_uuid(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in the image?"}
+        {"role": "user", "content": "<|image|>\nWhat's in the image?"}
     ]
     assert_mm_data_is_image_input(mm_data, 1, skipped_image_indices=[0])
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[image_uuid])
@@ -171,7 +169,7 @@ def test_parse_chat_messages_single_image_with_bad_uuid_format(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in the image?"}
+        {"role": "user", "content": "<|image|>\nWhat's in the image?"}
     ]
     assert_mm_data_is_image_input(mm_data, 1)
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[None])
@@ -214,7 +212,7 @@ def test_parse_chat_messages_multiple_images_with_uuids(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in the image?",
+            "content": "<|image|>\n<|image|>\nWhat's in the image?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2)
@@ -254,7 +252,7 @@ def test_parse_chat_messages_multiple_empty_images_with_uuids(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in the image?",
+            "content": "<|image|>\n<|image|>\nWhat's in the image?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2, skipped_image_indices=[0, 1])
@@ -296,7 +294,7 @@ def test_parse_chat_messages_mixed_empty_images_with_uuids(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in the image?",
+            "content": "<|image|>\n<|image|>\nWhat's in the image?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2, skipped_image_indices=[1])
@@ -328,7 +326,7 @@ async def test_parse_chat_messages_single_image_with_uuid_async(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in the image?"}
+        {"role": "user", "content": "<|image|>\nWhat's in the image?"}
     ]
     assert_mm_data_is_image_input(mm_data, 1)
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[image_uuid])
@@ -359,7 +357,7 @@ async def test_parse_chat_messages_empty_image_with_uuid_async(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in the image?"}
+        {"role": "user", "content": "<|image|>\nWhat's in the image?"}
     ]
     assert_mm_data_is_image_input(mm_data, 1, skipped_image_indices=[0])
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[image_uuid])
@@ -399,7 +397,7 @@ async def test_parse_chat_messages_multiple_images_with_uuids_async(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in these images?",
+            "content": "<|image|>\n<|image|>\nWhat's in these images?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2)
@@ -440,7 +438,7 @@ async def test_parse_chat_messages_multiple_empty_images_with_uuids_async(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in these images?",
+            "content": "<|image|>\n<|image|>\nWhat's in these images?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2, skipped_image_indices=[0, 1])
@@ -479,7 +477,7 @@ async def test_parse_chat_messages_multiple_images_with_partial_uuids_async(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in these images?",
+            "content": "<|image|>\n<|image|>\nWhat's in these images?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2)
@@ -506,7 +504,7 @@ async def test_parse_chat_messages_single_image_async(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in the image?"}
+        {"role": "user", "content": "<|image|>\nWhat's in the image?"}
     ]
     assert_mm_data_is_image_input(mm_data, 1)
     assert_mm_uuids(mm_uuids, 1, expected_uuids=[None])
@@ -537,7 +535,7 @@ def test_parse_chat_messages_multiple_images(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in these images?",
+            "content": "<|image|>\n<|image|>\nWhat's in these images?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2)
@@ -565,7 +563,7 @@ def test_parse_chat_messages_empty_pil_image_with_uuid(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\nWhat's in this image?",
+            "content": "<|image|>\nWhat's in this image?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 1, skipped_image_indices=[0])
@@ -573,7 +571,7 @@ def test_parse_chat_messages_empty_pil_image_with_uuid(
 
 
 def test_parse_chat_messages_empty_image_embeds_with_uuid(
-    phi3v_model_config_image_embeds,
+    llava_model_config_image_embeds,
 ):
     uuid = "abcd"
     conversation, mm_data, mm_uuids = parse_chat_messages(
@@ -586,14 +584,14 @@ def test_parse_chat_messages_empty_image_embeds_with_uuid(
                 ],
             }
         ],
-        phi3v_model_config_image_embeds,
+        llava_model_config_image_embeds,
         content_format="string",
     )
 
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\nWhat's in this image?",
+            "content": "<image>\nWhat's in this image?",
         }
     ]
 
@@ -607,7 +605,7 @@ def test_parse_chat_messages_empty_image_embeds_with_uuid(
 
 
 def test_parse_chat_messages_multiple_image_embeds(
-    phi3v_model_config_image_embeds,
+    llava_model_config_image_embeds,
 ):
     """Test that multiple image_embeds in a single message are now supported.
 
@@ -616,7 +614,7 @@ def test_parse_chat_messages_multiple_image_embeds(
     can be provided in a single request, similar to regular images.
     """
     # Create two sample image embedding tensors
-    hidden_size = phi3v_model_config_image_embeds.get_inputs_embeds_size()
+    hidden_size = llava_model_config_image_embeds.get_inputs_embeds_size()
     image_embedding_1 = torch.randn(256, hidden_size)
     image_embedding_2 = torch.randn(128, hidden_size)
 
@@ -641,7 +639,7 @@ def test_parse_chat_messages_multiple_image_embeds(
                 ],
             }
         ],
-        phi3v_model_config_image_embeds,
+        llava_model_config_image_embeds,
         content_format="string",
     )
 
@@ -649,7 +647,7 @@ def test_parse_chat_messages_multiple_image_embeds(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nDescribe these two images.",
+            "content": "<image>\n<image>\nDescribe these two images.",
         }
     ]
 
@@ -670,7 +668,7 @@ def test_parse_chat_messages_multiple_image_embeds(
 
 
 def test_parse_chat_messages_multiple_image_embeds_with_uuids(
-    phi3v_model_config_image_embeds,
+    llava_model_config_image_embeds,
 ):
     """Test multiple image_embeds with UUIDs.
 
@@ -698,7 +696,7 @@ def test_parse_chat_messages_multiple_image_embeds_with_uuids(
                 ],
             }
         ],
-        phi3v_model_config_image_embeds,
+        llava_model_config_image_embeds,
         content_format="string",
     )
 
@@ -706,7 +704,7 @@ def test_parse_chat_messages_multiple_image_embeds_with_uuids(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nCompare these images.",
+            "content": "<image>\n<image>\nCompare these images.",
         }
     ]
 
@@ -724,14 +722,14 @@ def test_parse_chat_messages_multiple_image_embeds_with_uuids(
 
 @pytest.mark.asyncio
 async def test_parse_chat_messages_multiple_image_embeds_async(
-    phi3v_model_config_image_embeds,
+    llava_model_config_image_embeds,
 ):
     """Test multiple image_embeds with async parsing.
 
     This validates the AsyncMultiModalItemTracker also supports multiple embeddings.
     """
     # Create two sample image embedding tensors
-    hidden_size = phi3v_model_config_image_embeds.get_inputs_embeds_size()
+    hidden_size = llava_model_config_image_embeds.get_inputs_embeds_size()
     image_embedding_1 = torch.randn(200, hidden_size)
     image_embedding_2 = torch.randn(150, hidden_size)
 
@@ -756,7 +754,7 @@ async def test_parse_chat_messages_multiple_image_embeds_async(
                 ],
             }
         ],
-        phi3v_model_config_image_embeds,
+        llava_model_config_image_embeds,
         content_format="string",
     )
 
@@ -764,7 +762,7 @@ async def test_parse_chat_messages_multiple_image_embeds_async(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat do these images show?",
+            "content": "<image>\n<image>\nWhat do these images show?",
         }
     ]
 
@@ -786,7 +784,7 @@ async def test_parse_chat_messages_multiple_image_embeds_async(
 
 @pytest.mark.asyncio
 async def test_parse_chat_messages_empty_image_embeds_with_uuid_async(
-    phi3v_model_config_image_embeds,
+    llava_model_config_image_embeds,
 ):
     uuid = "abcd"
     conversation, mm_data, mm_uuids = await parse_chat_messages_async(
@@ -799,14 +797,14 @@ async def test_parse_chat_messages_empty_image_embeds_with_uuid_async(
                 ],
             }
         ],
-        phi3v_model_config_image_embeds,
+        llava_model_config_image_embeds,
         content_format="string",
     )
 
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\nWhat's in this image?",
+            "content": "<image>\nWhat's in this image?",
         }
     ]
     assert mm_data is not None
@@ -819,7 +817,7 @@ async def test_parse_chat_messages_empty_image_embeds_with_uuid_async(
 
 
 def test_parse_chat_messages_empty_dict_image_embeds(
-    phi3v_model_config_image_embeds,
+    llava_model_config_image_embeds,
 ):
     """Test that empty dictionary for image_embeds is handled without errors."""
     conversation, mm_data, mm_uuids = parse_chat_messages(
@@ -832,7 +830,7 @@ def test_parse_chat_messages_empty_dict_image_embeds(
                 ],
             }
         ],
-        phi3v_model_config_image_embeds,
+        llava_model_config_image_embeds,
         content_format="string",
     )
 
@@ -840,7 +838,7 @@ def test_parse_chat_messages_empty_dict_image_embeds(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\nWhat's in this image?",
+            "content": "<image>\nWhat's in this image?",
         }
     ]
 
@@ -880,7 +878,7 @@ async def test_parse_chat_messages_multiple_images_async(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in these images?",
+            "content": "<|image|>\n<|image|>\nWhat's in these images?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2)
@@ -900,7 +898,7 @@ def test_parse_chat_messages_placeholder_already_in_prompt(
                     {"type": "image_url", "image_url": {"url": image_url}},
                     {
                         "type": "text",
-                        "text": "What's in <|image_1|> and how does it compare to <|image_2|>?",  # noqa: E501
+                        "text": "What's in <|image|> and how does it compare to <|image|>?",  # noqa: E501
                     },
                 ],
             }
@@ -911,7 +909,7 @@ def test_parse_chat_messages_placeholder_already_in_prompt(
     assert conversation == [
         {
             "role": "user",
-            "content": "What's in <|image_1|> and how does it compare to <|image_2|>?",
+            "content": "What's in <|image|> and how does it compare to <|image|>?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2)
@@ -931,7 +929,7 @@ def test_parse_chat_messages_placeholder_one_already_in_prompt(
                     {"type": "image_url", "image_url": {"url": image_url}},
                     {
                         "type": "text",
-                        "text": "What's in <|image_1|> and how does it compare to "
+                        "text": "What's in <|image|> and how does it compare to "
                         "the other one?",
                     },
                 ],
@@ -944,7 +942,7 @@ def test_parse_chat_messages_placeholder_one_already_in_prompt(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_2|>\nWhat's in <|image_1|> and how does it compare to "
+            "content": "<|image|>\nWhat's in <|image|> and how does it compare to "
             "the other one?",
         }
     ]
@@ -979,9 +977,9 @@ def test_parse_chat_messages_multiple_images_across_messages(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in this image?"},
+        {"role": "user", "content": "<|image|>\nWhat's in this image?"},
         {"role": "assistant", "content": "Some stuff."},
-        {"role": "user", "content": "<|image_2|>\nWhat about this one?"},
+        {"role": "user", "content": "<|image|>\nWhat about this one?"},
     ]
     assert_mm_data_is_image_input(mm_data, 2)
     assert_mm_uuids(mm_uuids, 2, expected_uuids=[None, None])
@@ -1023,9 +1021,9 @@ def test_parse_chat_messages_multiple_images_with_uuids_across_messages(
     )
 
     assert conversation == [
-        {"role": "user", "content": "<|image_1|>\nWhat's in this image?"},
+        {"role": "user", "content": "<|image|>\nWhat's in this image?"},
         {"role": "assistant", "content": "Some stuff."},
-        {"role": "user", "content": "<|image_2|>\nWhat about this one?"},
+        {"role": "user", "content": "<|image|>\nWhat about this one?"},
     ]
     assert_mm_data_is_image_input(mm_data, 2)
     assert_mm_uuids(mm_uuids, 2, expected_uuids=[image_uuid, image_uuid])
@@ -1198,7 +1196,7 @@ def test_parse_chat_messages_multiple_images_uncommon_input(
     assert conversation == [
         {
             "role": "user",
-            "content": "<|image_1|>\n<|image_2|>\nWhat's in these images?",
+            "content": "<|image|>\n<|image|>\nWhat's in these images?",
         }
     ]
     assert_mm_data_is_image_input(mm_data, 2)
@@ -1232,7 +1230,7 @@ def test_parse_chat_messages_multiple_images_interleave(
     assert conversation == [
         {
             "role": "user",
-            "content": "I need you to compare this image\n<|image_1|>\nand this one\n<|image_2|>\n"  # noqa: E501
+            "content": "I need you to compare this image\n<|image|>\nand this one\n<|image|>\n"  # noqa: E501
             "Do they have differences?",
         }
     ]
@@ -1292,7 +1290,7 @@ async def test_parse_chat_messages_multiple_images_interleave_async(
     assert conversation == [
         {
             "role": "user",
-            "content": "I need you to compare this image\n<|image_1|>\nand this one\n<|image_2|>\n"  # noqa: E501
+            "content": "I need you to compare this image\n<|image|>\nand this one\n<|image|>\n"  # noqa: E501
             "Do they have differences?",
         }
     ]
@@ -1337,7 +1335,7 @@ async def test_parse_chat_messages_multiple_images_with_uuids_interleave_async(
     assert conversation == [
         {
             "role": "user",
-            "content": "I need you to compare this image\n<|image_1|>\nand this one\n<|image_2|>\n"  # noqa: E501
+            "content": "I need you to compare this image\n<|image|>\nand this one\n<|image|>\n"  # noqa: E501
             "Do they have differences?",
         }
     ]
@@ -1375,10 +1373,10 @@ def test_parse_chat_messages_multiple_images_multiple_messages_interleave(
     assert conversation == [
         {
             "role": "user",
-            "content": "What's on this image?\n<|image_1|>\nBe accurate.",
+            "content": "What's on this image?\n<|image|>\nBe accurate.",
         },
         {"role": "assistant", "content": "Some stuff."},
-        {"role": "user", "content": "What's on this image?\n<|image_2|>"},
+        {"role": "user", "content": "What's on this image?\n<|image|>"},
     ]
     assert_mm_data_is_image_input(mm_data, 2)
     assert_mm_uuids(mm_uuids, 2, expected_uuids=[None, None])
@@ -1423,10 +1421,10 @@ def test_parse_chat_messages_multiple_images_with_uuids_multiple_messages_interl
     assert conversation == [
         {
             "role": "user",
-            "content": "What's on this image?\n<|image_1|>\nBe accurate.",
+            "content": "What's on this image?\n<|image|>\nBe accurate.",
         },
         {"role": "assistant", "content": "Some stuff."},
-        {"role": "user", "content": "What's on this image?\n<|image_2|>"},
+        {"role": "user", "content": "What's on this image?\n<|image|>"},
     ]
     assert_mm_data_is_image_input(mm_data, 2)
     assert_mm_uuids(mm_uuids, 2, expected_uuids=[image_uuid, image_uuid])
@@ -1438,7 +1436,7 @@ def test_parse_chat_messages_multiple_images_interleave_with_placeholders(
 ):
     with pytest.raises(
         VLLMValidationError,
-        match=r"Found more '<|image_1|>' placeholders in input prompt "
+        match=r"Found more '<|image|>' placeholders in input prompt "
         "than actual multimodal data items.",
     ):
         parse_chat_messages(
@@ -1450,7 +1448,7 @@ def test_parse_chat_messages_multiple_images_interleave_with_placeholders(
                         {"type": "image_url", "image_url": {"url": image_url}},
                         {
                             "type": "text",
-                            "text": "I need you to compare this image\n<|image_1|>\nand this one\n<|image_2|>\n"  # noqa: E501
+                            "text": "I need you to compare this image\n<|image|>\nand this one\n<|image|>\n"  # noqa: E501
                             "Do they have differences?",
                         },
                     ],

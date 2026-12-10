@@ -77,7 +77,6 @@ def server():
         "--max-num-seqs",
         "5",
         "--enforce-eager",
-        "--trust-remote-code",
         "--limit-mm-per-prompt",
         json.dumps({"image": MAXIMUM_IMAGES}),
         "--chat-template",
@@ -230,18 +229,16 @@ def test_chat_image_with_media_io_kwargs(server: RemoteOpenAIServer, model_name:
 
 
 def get_hf_prompt_tokens(model_name, content, image_url):
-    processor = AutoProcessor.from_pretrained(
-        model_name, trust_remote_code=True, num_crops=4
-    )
+    processor = AutoProcessor.from_pretrained(model_name, num_crops=4)
 
-    placeholder = "<|image_1|> "
+    placeholder = "<|image|> "
     prompt = f"{placeholder}{content}"
     image = fetch_image(image_url)
     # Unwrap MediaWithBytes if present
     if isinstance(image, MediaWithBytes):
         image = image.media
     images = [image]
-    inputs = processor(prompt, images, return_tensors="pt")
+    inputs = processor(text=prompt, images=images, return_tensors="pt")
     return inputs.input_ids.shape[1]
 
 

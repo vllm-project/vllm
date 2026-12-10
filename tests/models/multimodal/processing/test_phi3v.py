@@ -30,10 +30,7 @@ def test_processor_override(
     num_imgs: int,
     kwargs_on_init: bool,
 ):
-    """Ensure Phi3VMultiModalProcessor handles num_crops properly."""
-    # Avoid initializing CUDA early
-    from vllm.model_executor.models.phi3v import _IMAGE_TOKEN_ID
-
+    """Ensure the Phi-3-V processor handles num_crops properly."""
     ctx = build_model_context(
         model_id,
         mm_processor_kwargs=mm_processor_kwargs if kwargs_on_init else None,
@@ -42,8 +39,7 @@ def test_processor_override(
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     hf_processor_mm_kwargs = {} if kwargs_on_init else mm_processor_kwargs
 
-    # Build the image str / prompt based on the number of images we pass
-    img_str = "".join([f"<|image_{idx}|>\n" for idx in range(1, num_imgs + 1)])
+    img_str = "<|image|>\n" * num_imgs
     prompt = f"<|user|>\n{img_str}<|end|>\n<|assistant|>\n"
     mm_data = {"image": [image_assets[0].pil_image] * num_imgs}
 
@@ -54,27 +50,6 @@ def test_processor_override(
     )
 
     # Ensure we have the right number of placeholders per num_crops size
-    img_tok_count = processed_inputs["prompt_token_ids"].count(_IMAGE_TOKEN_ID)
+    image_token_id = ctx.get_hf_config().image_token_id
+    img_tok_count = processed_inputs["prompt_token_ids"].count(image_token_id)
     assert img_tok_count == expected_toks_per_img * num_imgs
-
-
-@pytest.mark.parametrize("model_id", ["microsoft/Phi-3.5-vision-instruct"])
-def test_out_of_order_image_tags(model_id: str):
-    """`<|image_N|>` binds to the N-th image regardless of its prompt position."""
-    from PIL import Image
-
-    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 2})
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-
-    # 757 and 457 placeholder tokens with the default num_crops=4
-    images = [Image.new("RGB", (336, 336)), Image.new("RGB", (1344, 672))]
-    prompt = "<|user|>\n<|image_2|>\n<|image_1|>\n<|end|>\n<|assistant|>\n"
-    processed_inputs = processor(
-        prompt,
-        mm_items=processor.info.parse_mm_data({"image": images}),
-        hf_processor_mm_kwargs={},
-    )
-
-    image_1, image_2 = processed_inputs["mm_placeholders"]["image"]
-    assert image_2.offset < image_1.offset
-    assert [image_1.length, image_2.length] == [757, 457]

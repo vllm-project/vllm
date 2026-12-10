@@ -161,7 +161,6 @@ def server():
         "--max-num-seqs",
         "5",
         "--enforce-eager",
-        "--trust-remote-code",
         "--limit-mm-per-prompt",
         json.dumps({"image": MAXIMUM_IMAGES}),
         "--media-io-kwargs",
@@ -281,11 +280,9 @@ async def complete_and_check(
 
 
 def get_hf_prompt_tokens(model_name, content, image_url):
-    processor = AutoProcessor.from_pretrained(
-        model_name, trust_remote_code=True, num_crops=4
-    )
+    processor = AutoProcessor.from_pretrained(model_name, num_crops=4)
 
-    placeholder = "<|image_1|>\n"
+    placeholder = "<|image|>\n"
     messages = [
         {
             "role": "user",
@@ -301,7 +298,7 @@ def get_hf_prompt_tokens(model_name, content, image_url):
     prompt = processor.tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
-    inputs = processor(prompt, images, return_tensors="pt")
+    inputs = processor(text=prompt, images=images, return_tensors="pt")
 
     return inputs.input_ids.shape[1]
 

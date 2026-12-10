@@ -179,6 +179,21 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
             cache_config.cache_dtype = "auto"
 
 
+class Phi3VForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # With `--trust-remote-code`, the checkpoints' `auto_map` loads remote code
+        if type(model_config.hf_config).__module__.startswith("transformers_modules"):
+            import transformers
+
+            raise ValueError(
+                "vLLM runs Phi-3-V with Transformers' own implementation "
+                f"(transformers>=5.28.0, found {transformers.__version__}), not with "
+                "the checkpoint's remote code. Upgrade Transformers if needed and "
+                "remove `--trust-remote-code`."
+            )
+
+
 class PixtralForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2155,6 +2170,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "NemotronLabsDiffusionModel": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NomicBertModel": NomicBertModelConfig,
     "OmniEVIEBackbone": OmniEVIEConfig,
+    "Phi3VForCausalLM": Phi3VForCausalLMConfig,
     "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
