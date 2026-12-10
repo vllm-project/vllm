@@ -26,7 +26,6 @@ def vqa_ppl_test(
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
     answer_as_string=False,
-    image_placeholder=None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -37,7 +36,7 @@ def vqa_ppl_test(
 
     processor = (
         AutoProcessor.from_pretrained(model_info.name)
-        if image_placeholder is None
+        if model_info.image_placeholder is None
         else AutoTokenizer.from_pretrained(
             model_info.name, trust_remote_code=model_info.trust_remote_code
         )
@@ -63,13 +62,13 @@ def vqa_ppl_test(
                     },
                     {"type": "text", "text": question},
                 ]
-                if image_placeholder is None
-                else f"{image_placeholder}\n{question}",
+                if model_info.image_placeholder is None
+                else f"{model_info.image_placeholder}\n{question}",
             },
             {
                 "role": "assistant",
                 "content": answer
-                if answer_as_string or image_placeholder is not None
+                if answer_as_string or model_info.image_placeholder is not None
                 else [{"type": "text", "text": answer}],
             },
         ]
