@@ -193,6 +193,22 @@ def test_parse_image_normalizes_tensor_to_rgb(tensor):
     assert tuple(parsed.shape) == (H, W, 3)
 
 
+@pytest.mark.parametrize("channels", [1, 2, 4])
+@pytest.mark.skip_global_cleanup
+def test_parse_image_narrow_hwc_tensor_matches_array(channels):
+    """Short HWC tensors use the same layout and RGB normalization as arrays."""
+    image = torch.arange(2 * 16 * channels, dtype=torch.uint8).reshape(2, 16, channels)
+    parser = MultiModalDataParser()
+    tensor_items = parser.parse_mm_data({"image": image})["image"]
+    array_items = parser.parse_mm_data({"image": image.numpy()})["image"]
+
+    assert isinstance(tensor_items, ImageProcessorItems)
+    parsed_tensor = tensor_items.get(0)
+    assert tuple(parsed_tensor.shape) == (2, 16, 3)
+    np.testing.assert_array_equal(parsed_tensor.numpy(), array_items.get(0))
+    assert tensor_items.get_image_size(0) == (16, 2)
+
+
 @pytest.mark.skip_global_cleanup
 def test_parse_image_preserves_rgb_tensor():
     """Three-channel uint8 tensors stay zero-copy."""
