@@ -297,9 +297,9 @@ class DeepseekV41ForCausalLM(
 
     @staticmethod
     def get_model_state_cls():
-        from ..nvidia.model_state import DeepseekV41ModelState
+        from .model_state import DeepseekV41RocmModelState
 
-        return DeepseekV41ModelState
+        return DeepseekV41RocmModelState
 
     @property
     def token_lookback_depth(self) -> int:

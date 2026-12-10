@@ -144,14 +144,50 @@ def mxfp4_oracle_config():
 
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
 @pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="Requires supported AITER")
-def test_w4a4_dispatches_to_aiter(mxfp4_oracle_config, enable_rocm_aiter):
-    """With AITER enabled + GFX950, W4A4 selects AITER_MXFP4_MXFP4."""
-    config = _make_w4a4_moe_config()
-    backend, experts_cls = select_mxfp4_moe_backend(
-        config, activation_key=kMxfp4Dynamic
+@pytest.mark.parametrize("requested_backend", ["auto", "aiter"])
+@pytest.mark.parametrize(
+    ("case", "expected_backend"),
+    [
+        ("w4a4", "AITER_MXFP4_MXFP4"),
+        ("fixed-mxfp8", "AITER_MXFP4_MXFP8"),
+        ("online-gpt-oss", "AITER_MXFP4_BF16"),
+        ("situv2", "AITER_MXFP4_BF16"),
+        ("separated-a4w4", "AITER_MXFP4_BF16"),
+    ],
+)
+def test_mxfp4_dispatches_to_aiter(
+    default_vllm_config,
+    enable_rocm_aiter,
+    tmp_path,
+    requested_backend,
+    case,
+    expected_backend,
+):
+    """Online MXFP4 selects the AITER variant for the activation and layout."""
+    from transformers import GptOssConfig
+
+    from vllm.config import ModelConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.quantization.online.mxfp4 import (
+        Mxfp4OnlineMoEMethod,
     )
-    assert backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP4
-    assert experts_cls is not None
+
+    config = _make_w4a4_moe_config(moe_backend=requested_backend)
+    if case == "online-gpt-oss":
+        GptOssConfig(architectures=["GptOssForCausalLM"]).save_pretrained(tmp_path)
+        default_vllm_config.model_config = ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True
+        )
+        config.activation = MoEActivation.SWIGLUOAI
+    elif case == "situv2":
+        config.activation = MoEActivation.SITU
+    elif case == "separated-a4w4":
+        config.use_mxfp4_w4a4_dsv4 = True
+
+    activation_key = kMxfp4Dynamic if case == "w4a4" else None
+    method = Mxfp4OnlineMoEMethod(moe=config, activation_quant_key=activation_key)
+    assert method.mxfp4_backend == Mxfp4MoeBackend[expected_backend]
+    assert method.experts_cls is not None
 
 
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")

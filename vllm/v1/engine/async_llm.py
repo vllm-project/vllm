@@ -6,6 +6,7 @@ import socket
 import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import copy
+from functools import partial
 from typing import Any
 
 import vllm.envs as envs
@@ -58,6 +59,7 @@ from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
     EngineHealthState,
+    KVCacheGroupMetadata,
     PauseMode,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -216,14 +218,18 @@ class AsyncLLM(EngineClient):
 
         # Loggers.
         self.logger_manager: StatLoggerManager | None = None
+        # Kept so elastic EP scale-up rebuilds loggers with the same settings.
+        self._new_logger_manager = partial(
+            StatLoggerManager,
+            vllm_config=vllm_config,
+            custom_stat_loggers=custom_stat_loggers,
+            enable_default_loggers=log_stats,
+            client_count=client_count,
+            aggregate_engine_logging=aggregate_engine_logging,
+        )
         if self.log_stats:
-            self.logger_manager = StatLoggerManager(
-                vllm_config=vllm_config,
-                engine_idxs=self.engine_core.engine_ranks_managed,
-                custom_stat_loggers=custom_stat_loggers,
-                enable_default_loggers=log_stats,
-                client_count=client_count,
-                aggregate_engine_logging=aggregate_engine_logging,
+            self.logger_manager = self._new_logger_manager(
+                engine_idxs=self.engine_core.engine_ranks_managed
             )
             self.logger_manager.log_engine_initialized()
 
@@ -420,6 +426,9 @@ class AsyncLLM(EngineClient):
             self._supported_tasks = await self.engine_core.get_supported_tasks_async()
 
         return self._supported_tasks
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self.engine_core.get_kv_cache_group_metadata()
 
     async def add_request(
         self,
@@ -934,6 +943,8 @@ class AsyncLLM(EngineClient):
                             outputs.timestamp,
                             iteration_stats,
                             weight_version=outputs.weight_version,
+                            packed_logprobs=outputs.packed_logprobs,
+                            first_output_idx=start,
                         )
                         # NOTE: RequestOutputs are pushed to their queues.
                         assert not processed_outputs.request_outputs
@@ -1026,8 +1037,9 @@ class AsyncLLM(EngineClient):
     ) -> None:
         """Pause generation to allow model weight updates.
 
-        All mode handling (abort / wait / keep) and cache clearing is done
-        in the engine. In `abort` and `wait` mode, new requests are rejected
+        Mode handling (abort / wait / keep) and cache clearing are done in
+        the engine, apart from the frontend multimodal processor cache. In
+        `abort` and `wait` mode, new requests are rejected
         with `RetryableRequestError` from when the pause starts until
         `resume_generation`; `keep` accepts and queues them.
 
@@ -1040,9 +1052,14 @@ class AsyncLLM(EngineClient):
                   `resume_generation`.
             clear_cache: Whether to clear KV cache and prefix cache after
                 draining. Set to `False` to preserve cache for faster resume.
+                With `mode="keep"`, `clear_cache=True` preempts the running
+                requests, which are recomputed on resume, and
+                `clear_cache=False` leaves them in place. Either way the
+                multimodal processor cache is kept for the requests still
+                queued.
 
         """
-        if clear_cache:
+        if clear_cache and mode != "keep":
             await self.renderer.clear_mm_cache_async()
         await self.engine_core.pause_generation_async(
             mode=mode, clear_cache=clear_cache
@@ -1441,10 +1458,8 @@ class AsyncLLM(EngineClient):
             # This resets all the prometheus metrics since we
             # unregister during initialization. Need to understand
             # the intended behavior here better.
-            self.logger_manager = StatLoggerManager(
-                vllm_config=self.vllm_config,
-                engine_idxs=list(range(new_data_parallel_size)),
-                custom_stat_loggers=None,
+            self.logger_manager = self._new_logger_manager(
+                engine_idxs=list(range(new_data_parallel_size))
             )
             # Update the mutable ref so output_handler picks up the
             # new logger without creating a circular reference via self.
