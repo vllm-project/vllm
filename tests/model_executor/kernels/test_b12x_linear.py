@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
+from tests.quantization.utils import quant_spec
 from vllm.model_executor.kernels.linear import (
     _LINEAR_BACKEND_KERNEL_MAP,
     _POSSIBLE_FP8_BLOCK_KERNELS,
@@ -25,6 +26,7 @@ from vllm.model_executor.kernels.linear import (
     B12xTensorFp8LinearKernel,
     Fp8LinearLayerConfig,
     Mxfp8LinearLayerConfig,
+    NvFp4LinearLayerConfig,
     init_fp8_linear_kernel,
     init_mxfp4_linear_kernel,
     init_mxfp8_linear_kernel,
@@ -924,17 +926,30 @@ def test_b12x_nvfp4_apply_calls_native_blockscaled_gemm(monkeypatch) -> None:
     assert kwargs == {"out_dtype": torch.bfloat16}
 
 
-def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(
-    monkeypatch, default_vllm_config
+def _nvfp4_config(cutoff: int | None) -> NvFp4LinearLayerConfig:
+    """A layer config with an NVFP4 prefill phase above `cutoff` rows."""
+    if cutoff is None:
+        return NvFp4LinearLayerConfig()
+    phase = {"prefill": "nvfp4_per_tensor_dynamic", "max_decode_tokens": cutoff}
+    return NvFp4LinearLayerConfig(phase=quant_spec(phase=phase).phase)
+
+
+@pytest.mark.parametrize(("k", "cutoff"), [(128, None), (128, 4), (96, 4)])
+def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_phase_dispatch(
+    monkeypatch, default_vllm_config, caplog_vllm, disable_log_dedup, k, cutoff
 ):
+    """With a phase, a layer whose K is a multiple of 128 is planned with NVFP4
+    regimes above the cutoff and passes the per-call activation scale; other
+    layers run A16 as without a phase."""
     import vllm.model_executor.kernels.linear.nvfp4.b12x as b12x_mod
 
     default_vllm_config.compilation_config.cudagraph_capture_sizes = []
+    quantized = cutoff is not None and k % 128 == 0
     calls = []
     plans: list[types.SimpleNamespace] = []
     packed_weight = types.SimpleNamespace(
-        in_features=128,
-        padded_in_features=128,
+        in_features=k,
+        padded_in_features=k,
         out_features=48,
         global_scale_kind="multiplier",
     )
@@ -946,17 +961,20 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(
         assert global_scale is layer.weight_global_scale
         return packed_weight
 
-    def plan_regimes(query, *, exact_m):
+    def plan_regimes(query, *, exact_m, **kwargs):
+        assert query.activation_mode == ("quantized" if quantized else "a16")
+        assert query.activation_scale_available is quantized
+        assert kwargs == ({"a16_max_tokens": cutoff} if quantized else {})
         plans.append(types.SimpleNamespace(handle=len(plans), token_counts=exact_m))
         return plans[-1]
 
-    def mm(source, weight, *, plan, required_mode):
+    def mm(source, weight, *, plan, required_mode, **kwargs):
         assert weight is packed_weight
         assert plan is plans[-1]
-        assert required_mode == "a16"
+        assert required_mode == ("any" if quantized else "a16")
         assert source.dtype == torch.bfloat16
         assert source.is_contiguous()
-        calls.append(source)
+        calls.append((source, kwargs))
         return torch.full((source.shape[0], 48), 3.0, dtype=source.dtype)
 
     def reject_activation_quantization(*args, **kwargs):
@@ -980,27 +998,39 @@ def test_b12x_nvfp4_w4a16_uses_weight_only_scale_and_a16_dispatch(
     )
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(
-        torch.empty((48, 64), dtype=torch.uint8), requires_grad=False
+        torch.empty((48, k // 2), dtype=torch.uint8), requires_grad=False
     )
     layer.weight_scale = torch.nn.Parameter(
-        torch.empty((48, 8), dtype=torch.float8_e4m3fn), requires_grad=False
+        torch.empty((48, k // 16), dtype=torch.float8_e4m3fn), requires_grad=False
     )
     layer.weight_global_scale = torch.tensor([0.125])
     kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
+    kernel.config = _nvfp4_config(cutoff)
     kernel.process_weights_after_loading(layer)
     assert layer.b12x_warmup_provider is kernel
     # A reload with unchanged shapes keeps the prepared plan.
     kernel.process_weights_after_loading(layer)
     assert len(plans) == 1
     kernel.get_b12x_warmup_unit(layer, (1, 8), torch.bfloat16).compile()
-    assert [source.shape[0] for source in calls] == [1, 8]
+    assert [source.shape[0] for source, _ in calls] == [1, 8]
 
-    x = torch.randn((2, 3, 256), dtype=torch.bfloat16)[..., ::2]
+    x = torch.randn((2, 3, 2 * k), dtype=torch.bfloat16)[..., ::2]
     output = kernel.apply_weights(layer, x, torch.ones(48, dtype=torch.bfloat16))
-    torch.testing.assert_close(calls[-1], x.reshape(6, 128))
+    source, kwargs = calls[-1]
+    torch.testing.assert_close(source, x.reshape(6, k))
+    if quantized:  # 6 rows, above the cutoff
+        scale = 6.0 * 448.0 / x.abs().max().float()
+        torch.testing.assert_close(kwargs.pop("activation_global_scale"), scale)
+    assert not kwargs
     torch.testing.assert_close(output, torch.full((2, 3, 48), 4.0, dtype=x.dtype))
     with pytest.raises(ValueError, match="requires BF16 input"):
         kernel.apply_weights(layer, x.float())
+    fallback = cutoff is not None and not quantized
+    assert ("(not a multiple of 128)" in caplog_vllm.text) is fallback
+    if fallback:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+        with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME=1 forbids"):
+            kernel.process_weights_after_loading(layer)
 
 
 @pytest.mark.parametrize("unbacked", [False, True])
@@ -1020,7 +1050,9 @@ def test_b12x_nvfp4_w4a16_compiles_with_dynamic_token_count(monkeypatch, unbacke
     layer.b12x_nvfp4_packed_weight = weight
     layer.b12x_nvfp4_plan = object()
     layer.b12x_nvfp4_plan_query = types.SimpleNamespace(num_tokens=64)
+    layer.b12x_nvfp4_a16_max_tokens = None
     kernel = object.__new__(B12xNvFp4W4A16LinearKernel)
+    kernel.config = None
 
     # Same torch.compile call and dynamic-dim marking as vLLM's compiled models.
     compiled = torch.compile(
@@ -1063,15 +1095,31 @@ def _nvfp4_w4a16_layer(n, k):
     return layer, decoded
 
 
+def _nvfp4_activation_reference(x, decoded):
+    """Reference output for NVFP4 activations scaled by amax(x), times `decoded`."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+        ref_nvfp4_quant,
+    )
+
+    global_scale = 6.0 * 448.0 / x.abs().max().float()
+    codes, block_scale = ref_nvfp4_quant(x, global_scale, 16)
+    dequant = (
+        codes.view(*block_scale.shape, 16) * (block_scale / global_scale)[..., None]
+    )
+    return (dequant.view_as(x).double() @ decoded.double().T).bfloat16()
+
+
+@pytest.mark.parametrize("max_decode_tokens", [None, 8])
 @torch.inference_mode()
-def test_b12x_nvfp4_w4a16_does_not_prepare_after_first_call(
-    monkeypatch, default_vllm_config
+def test_b12x_nvfp4_w4a16_does_not_prepare_after_warmup(
+    monkeypatch, default_vllm_config, max_decode_tokens
 ) -> None:
     """Every serving token count is planned at load time.
 
-    Only the first (profile run) call may prepare. On GB10, NVFP4 W4A16
-    Nemotron-3.5-Bolt crashed after CUDA graph capture when a call prepared
-    a new row count.
+    Only the warmup may prepare. On GB10, NVFP4 W4A16 Nemotron-3.5-Bolt
+    crashed after CUDA graph capture when a call prepared a new row count.
+    With a phase, calls above `max_decode_tokens` match the NVFP4-activation
+    reference.
     """
     supported, reason = B12xNvFp4W4A16LinearKernel.is_supported()
     if not supported:
@@ -1081,14 +1129,13 @@ def test_b12x_nvfp4_w4a16_does_not_prepare_after_first_call(
     default_vllm_config.compilation_config.cudagraph_capture_sizes = [1, 2, 4, 8]
     k = 256
     layer, decoded = _nvfp4_w4a16_layer(256, k)
-    kernel = B12xNvFp4W4A16LinearKernel(None)
+    kernel = B12xNvFp4W4A16LinearKernel(_nvfp4_config(max_decode_tokens))
     kernel.process_weights_after_loading(layer)
     scheduler = default_vllm_config.scheduler_config
     capacity = max(
         scheduler.max_num_batched_tokens, scheduler.max_num_scheduled_tokens or 0, 8
     )
-    source = torch.zeros(capacity, k, device="cuda", dtype=torch.bfloat16)
-    kernel.apply_weights(layer, source)
+    kernel.get_b12x_warmup_unit(layer, (1, capacity), torch.bfloat16).compile()
 
     prepared = []
     prepare_default = session.prepare_default
@@ -1098,10 +1145,21 @@ def test_b12x_nvfp4_w4a16_does_not_prepare_after_first_call(
         return prepare_default(request)
 
     monkeypatch.setattr(session, "prepare_default", record_prepare)
-    for m in (8, 4, 2, 1, 3, 40, capacity):
+    # One dynamic-shape graph serves calls on both sides of the cutoff.
+    compiled = torch.compile(
+        lambda x: kernel.apply_weights(layer, x), fullgraph=True, dynamic=True
+    )
+    for m in (1, 8, 4, 2, 3, 9, 40, capacity):
         x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-        expected = (x.double() @ decoded.double().T).bfloat16()
-        actual = kernel.apply_weights(layer, x)
+        if max_decode_tokens is not None and m > max_decode_tokens:
+            expected = _nvfp4_activation_reference(x, decoded)
+        else:
+            expected = (x.double() @ decoded.double().T).bfloat16()
+        if m == 1:
+            actual = kernel.apply_weights(layer, x)
+        else:
+            with torch._dynamo.config.patch(error_on_recompile=m != 8):
+                actual = compiled(x)
         torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.01)
     # A call above the planned capacity fails instead of preparing a new plan.
     with pytest.raises(ValueError, match="capacity"):

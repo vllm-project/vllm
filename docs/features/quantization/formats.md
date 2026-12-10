@@ -71,7 +71,9 @@ layers and to MoE expert layers; `–` leaves that kind of layer unquantized.
 ## Scheme names
 
 These names are accepted by the `weight` and `activation` fields of
-`--quantization-config`:
+`--quantization-config`, except `nvfp4_per_tensor_dynamic`, which only
+[`linear.phase.prefill`](online.md#unquantized-decode-quantized-prefill)
+accepts:
 
 ```bash
 vllm serve <model> --quantization online \
@@ -91,9 +93,10 @@ vllm serve <model> --quantization online \
   scales are how activations are quantized without calibration data.
 - **Online weight for** lists the kinds of layer that online quantization can
   quantize to this scheme. `lm_head` marks a scheme that applies only to the
-  lm_head, selected with `targets`. Every name parses on both fields, but a
-  name with `–` here is rejected or ignored as an online weight, and only some
-  methods accept an `activation` override. See [Online Quantization](online.md).
+  lm_head, selected with `targets`. Every name except
+  `nvfp4_per_tensor_dynamic` parses on both fields, but a name with `–` here is
+  rejected or ignored as an online weight, and only some methods accept an
+  `activation` override. See [Online Quantization](online.md).
 
 The table shows each scheme as vLLM's `QuantKey` describes it. Formats that are
 not a data format plus scales are approximated: `lut_b` stores 3-bit indices

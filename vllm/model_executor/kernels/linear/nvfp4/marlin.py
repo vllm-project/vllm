@@ -35,6 +35,11 @@ class MarlinNvFp4LinearKernel(NvFp4LinearKernel):
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
+        # Same rule as NvFp4LinearKernel.__init__, for callers that pick Marlin
+        # directly instead of through selection.
+        phase = config.phase if config is not None else None
+        if phase is not None and phase.prefill not in cls.phase_activation_keys():
+            return False, f"cannot serve quantization_config.linear.phase ({phase})"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

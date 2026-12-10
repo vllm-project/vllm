@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -20,6 +21,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 from ..base import LinearKernel
 
+if TYPE_CHECKING:
+    from vllm.config.quantization import PhaseSpec
+
 
 @dataclass(slots=True)
 class NvFp4LinearLayerConfig:
@@ -28,10 +32,12 @@ class NvFp4LinearLayerConfig:
     All NVFP4 layers share the same structure: packed uint8 weights (2 FP4 values per
     byte), FP8-E4M3 per-block weight scales (group size 16), and scalar global
     scales for both weights and activations. `act_dtype` is the activation
-    dtype of weight-only layers, when the caller knows it.
+    dtype of weight-only layers, when the caller knows it. `phase` is
+    `quantization_config.linear.phase` when it applies to the layer.
     """
 
     act_dtype: torch.dtype | None = None
+    phase: "PhaseSpec | None" = None
 
 
 class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
@@ -42,6 +48,17 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
     priority order,calling `is_supported` and `can_implement` to find the best
     match for the current hardware.
     """
+
+    def __init__(self, config: NvFp4LinearLayerConfig) -> None:
+        # Selection skips such kernels; this also covers kernels built outside
+        # it, before can_implement is asserted.
+        phase = config.phase if config is not None else None
+        if phase is not None and phase.prefill not in self.phase_activation_keys():
+            raise ValueError(
+                f"{type(self).__name__} cannot serve "
+                f"quantization_config.linear.phase ({phase})"
+            )
+        super().__init__(config)
 
     def prepare_input(
         self,
