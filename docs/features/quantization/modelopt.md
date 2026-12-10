@@ -66,11 +66,18 @@ if present, must name it.
 The seeds are stored as their little-endian bytes (safetensors `U8`): a layer
 with N outputs and K inputs stores `[N, K/8]` (PRQ1), `[N, K/4]` (PRQ2) or
 `[N, 3K/8]` (PRQ3) bytes, which B12X takes as they are, and `[N, K/G]`
-E4M3 scales. When K is not a multiple of G, the rows are padded to
-Kp = ceil(K/G)·G (the shapes above with Kp in place of K); vLLM loads them as
-stored and passes the logical K to B12X. Routed experts pad only the down
-projection (K = intermediate size; the hidden size must be a multiple of 128),
-and a tensor-parallel split of a padded K fails at load. Checkpoints that store the seeds as uint16 or
+E4M3 scales. Dense PRQ layers need a K divisible by 64 and N divisible by 8,
+and routed experts a hidden size divisible by 128.
+
+When K is not a multiple of G, ModelOpt pads the rows to Kp = ceil(K/G)·G (the
+shapes above with Kp in place of K; Kp must then be divisible by 64). Padded
+rows are not supported yet: they need a FlashInfer change beyond
+flashinfer-ai/flashinfer#10683 (B12X `pack_weight(in_features=...)` and padded
+routed down projections), and vLLM refuses a padded layer at load until a
+FlashInfer with that change is installed. A tensor-parallel split of a padded
+K also fails at load.
+
+Checkpoints that store the seeds as uint16 or
 int32 fail at load. Re-pack them into a new folder; only the safetensors
 headers change, and the tool checks that every seed byte is unchanged:
 

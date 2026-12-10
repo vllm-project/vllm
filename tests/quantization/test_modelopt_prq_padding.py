@@ -60,8 +60,8 @@ def _scales(shape):
     return torch.ones(shape).to(torch.float8_e4m3fn)
 
 
-def _dense(codec, k=K, input_size=K, n=64, parallel="row"):
-    method = prq.ModelOptPrqLinearMethod(prq.PrqRecipe(codec, 128, 128), SHARED)
+def _dense(codec, k=K, input_size=K, n=64, parallel="row", prefix=SHARED):
+    method = prq.ModelOptPrqLinearMethod(prq.PrqRecipe(codec, 128, 128), prefix)
     layer = torch.nn.Module()
     method.create_weights(
         layer,
@@ -139,6 +139,31 @@ def test_padding_needs_a_flashinfer_with_the_logical_size(b12x_stub, monkeypatch
         _moe_layer(method, hidden=256, inter=K)
 
 
+def test_dense_k_rule_checks_the_stored_width(b12x_stub, monkeypatch):
+    """B12X needs the stored width Kp divisible by 64, not the logical K: K 96
+    is stored 128 wide at G128 and loads; at G32 it is stored 96 wide and
+    fails."""
+    monkeypatch.setattr(prq, "get_b12x_blockscaled", lambda: _pack_api(True))
+    _tp(monkeypatch, 0, 1)
+    method, layer = _dense(prq.PRQ2, k=96, input_size=96)
+    assert layer.weight.shape == (64, prq.PRQ2.seed_bytes(128))
+    method = prq.ModelOptPrqLinearMethod(prq.PrqRecipe(prq.PRQ2, 32, 32), SHARED)
+    with pytest.raises(ValueError, match="stored K divisible by 64"):
+        method.create_weights(
+            torch.nn.Module(), 96, [64], 96, 64, torch.bfloat16, weight_loader=None
+        )
+
+
+def test_dense_prefix_is_unique_in_the_forward_context(b12x_stub, monkeypatch):
+    """A second PRQ layer under a prefix that the forward context already maps
+    to another layer fails instead of replacing it."""
+    monkeypatch.setattr(prq, "get_b12x_blockscaled", lambda: _pack_api(True))
+    _tp(monkeypatch, 0, 1)
+    _dense(prq.PRQ2, k=512, input_size=512)
+    with pytest.raises(ValueError, match="Duplicate layer name"):
+        _dense(prq.PRQ2, k=512, input_size=512)
+
+
 @pytest.mark.parametrize("tp_rank", [0, 1])
 def test_dense_tp_split_of_padded_k(b12x_stub, monkeypatch, tp_rank):
     """Column parallel (K not split): every rank stores the full padded row.
@@ -158,8 +183,8 @@ def test_dense_tp_split_of_padded_k(b12x_stub, monkeypatch, tp_rank):
         assert torch.equal(param.view(torch.uint8), expected.view(torch.uint8))
     with pytest.raises(ValueError, match="whole scale groups of 128"):
         _dense(codec, k=K, input_size=2 * K)
-    # An unpadded split on group boundaries still loads.
-    _dense(codec, k=256, input_size=512)
+    # An unpadded split on group boundaries still loads (another layer).
+    _dense(codec, k=256, input_size=512, prefix=SHARED + "_b")
 
 
 def test_routed_padded_fc2_rows_load_as_stored(b12x_stub, monkeypatch):
