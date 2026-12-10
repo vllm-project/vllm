@@ -42,28 +42,6 @@
                             __m512 y = _mm512_mul_ps(vec.reg, vec_exp_log2ef); \
                             return vec_op::FP32Vec16(fast_exp2_vec(y));        \
                           };
-
-    // Reduced-precision degree-3 minimax 2^y on [-120, y_max] (max rel err
-    // ~1.0e-4, intended for FP8-quantized outputs where 2^-120 underflows to
-    // 0).
-    #define DEFINE_FAST_EXP2_DEG3                                              \
-      const __m512 vec_exp2_deg3_c3 = _mm512_set1_ps(5.5008091582e-02f);       \
-      const __m512 vec_exp2_deg3_c2 = _mm512_set1_ps(2.4220916826e-01f);       \
-      const __m512 vec_exp2_deg3_c1 = _mm512_set1_ps(6.9328282089e-01f);       \
-      const __m512 vec_exp2_deg3_one = _mm512_set1_ps(1.f);                    \
-      const __m512 vec_exp2_deg3_min = _mm512_set1_ps(-120.f);                 \
-      auto fast_exp2_deg3_vec = [&](const __m512 y_in, const __m512 y_max)     \
-                                    __attribute__((always_inline)) -> __m512 { \
-        __m512 y =                                                             \
-            _mm512_max_ps(_mm512_min_ps(y_in, y_max), vec_exp2_deg3_min);      \
-        __m512 n = _mm512_roundscale_ps(                                       \
-            y, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);                 \
-        __m512 f = _mm512_sub_ps(y, n);                                        \
-        __m512 p = _mm512_fmadd_ps(f, vec_exp2_deg3_c3, vec_exp2_deg3_c2);     \
-        p = _mm512_fmadd_ps(f, p, vec_exp2_deg3_c1);                           \
-        p = _mm512_fmadd_ps(f, p, vec_exp2_deg3_one);                          \
-        return _mm512_scalef_ps(p, n);                                         \
-      };
   #endif
 
 #endif

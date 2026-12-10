@@ -1455,6 +1455,13 @@ class AttentionMainLoop {
       using softmax_prob_buffer_t =
           std::conditional_t<prequantize_probabilities, uint8_t, prob_buffer_t>;
       static_assert(sizeof(prob_buffer_t) <= sizeof(logits_buffer_t));
+      static_assert(!prequantize_probabilities || has_custom_softmax_exp_row,
+                    "prequantize_probabilities requires "
+                    "softmax_exp_and_store_row");
+      static_assert(
+          !has_custom_softmax_exp_row || probability_token_stride == 1,
+          "custom softmax_exp_and_store_row requires "
+          "TokenStride == 1");
 
       logits_buffer_t* __restrict__ curr_logits_buffer = logits_buffer;
       softmax_prob_buffer_t* __restrict__ curr_prob_buffer =
@@ -1495,20 +1502,6 @@ class AttentionMainLoop {
         }
         float raw_max =
             max_vec0.max(max_vec1).max(max_vec2.max(max_vec3)).reduce_max();
-        if (raw_max == neg_inf_val) {
-          std::memset(curr_prob_buffer, 0,
-                      kv_tile_token_num * sizeof(softmax_prob_buffer_t) *
-                          probability_token_stride);
-          curr_logits_buffer += logits_buffer_stride;
-          if constexpr (prequantize_probabilities) {
-            curr_prob_buffer += kv_tile_token_num;
-          } else {
-            curr_prob_buffer =
-                reinterpret_cast<softmax_prob_buffer_t*>(curr_logits_buffer);
-          }
-          curr_partial_q_buffer += head_dim;
-          continue;
-        }
         float scaled_max =
             (logit_scale == 1.0f) ? raw_max : (raw_max * logit_scale);
         float new_max_val = std::max(init_max_val, scaled_max);
@@ -1529,9 +1522,6 @@ class AttentionMainLoop {
 
         // sub max, compute exp and sum
         float new_sum_val = 0.0f;
-        static_assert(!prequantize_probabilities || has_custom_softmax_exp_row,
-                      "prequantize_probabilities requires "
-                      "softmax_exp_and_store_row");
         if constexpr (has_custom_softmax_exp_row) {
           new_sum_val = tile_gemm_t::softmax_exp_and_store_row(
               curr_logits_buffer, curr_prob_buffer, kv_tile_token_num,
