@@ -367,6 +367,198 @@ def test_ep_weight_loader_keeps_only_local_experts(monkeypatch):
     assert (param.data[1] == 7).all() and (param.data[0] == 0).all()
 
 
+@pytest.fixture
+def sm100_stub(monkeypatch):
+    """SM100 load-time tests: no FlashInfer kernels or engine config."""
+    monkeypatch.setattr(cd, "cutedsl_moe_supported", lambda prq=False: True)
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(expert_placement_strategy="linear")
+    )
+    monkeypatch.setattr(prq, "get_current_vllm_config", lambda: config)
+    for name, value in (
+        ("_check_parallel", None),
+        ("_check_cutedsl_engine", None),
+        ("_graph_sizes", ()),
+        ("_decode_capacity", 8),
+        ("_decode_query", 1),
+        ("_decode_bound", 8),
+        ("_enable_device_split", None),
+    ):
+        monkeypatch.setattr(prq, name, lambda *a, _v=value, **k: _v)
+    return config
+
+
+def _sm100_layer(method, experts=2, hidden=256, inter=256):
+    """A routed-experts layer with the PRQ parameters of `method`, loaded
+    through RoutedExperts.load_weights (checkpoint names `E.up_proj.*`)."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    layer = torch.nn.Module()
+    layer.apply_router_weight_on_input = False
+    layer.layer_name = EXPERTS
+    layer.is_fused_checkpoint_transposed = False
+    layer.shared_expert_online_loader = None
+    layer._orient_fused_weight = RoutedExperts._orient_fused_weight
+    layer.get_expert_mapping = lambda **kwargs: (
+        RoutedExperts.build_expert_params_mapping(
+            "up_proj",
+            "down_proj",
+            None,
+            num_experts=method.moe.num_experts,
+            routed_experts_prefix="",
+            **kwargs,
+        )
+    )
+    method.create_weights(layer, experts, hidden, inter, torch.bfloat16)
+
+    def load(name, tensor):
+        return list(RoutedExperts.load_weights(layer, [(name, tensor)]))
+
+    return layer, load
+
+
+@pytest.mark.parametrize(
+    "codec,width",
+    [(prq.PRQ1, 8), (prq.PRQ2, 4)],
+    ids=["PRQ1", "PRQ2"],
+)
+def test_sm100_moe_loads_modelopt_uint8_seed_bytes(sm100_stub, codec, width):
+    """ModelOpt seeds: uint8 [N, K/8] (PRQ1), [N, K/4] (PRQ2); the loader
+    keeps the bytes as they are, and refuses uint16/int32 seed words."""
+    recipe = prq.PrqRecipe(codec, 128, 128, "dual32" if codec is prq.PRQ1 else None)
+    method = prq.ModelOptPrqMoEMethod(_moe_config(), recipe, EXPERTS)
+    method.moe = _moe_config()
+    layer, load = _sm100_layer(method, hidden=256, inter=384)
+    assert layer.w13_weight.dtype == layer.w2_weight.dtype == torch.uint8
+    assert layer.w13_weight.shape == (2, 384, 256 // width)
+    assert layer.w2_weight.shape == (2, 256, 384 // width)
+    seeds = torch.randint(0, 256, (384, 256 // width), dtype=torch.uint8)
+    assert load("1.up_proj.weight", seeds) == ["w13_weight"]
+    assert torch.equal(layer.w13_weight.data[1], seeds)
+    words = seeds.view(codec.seed_dtype)
+    with pytest.raises(ValueError, match="prq_repack"):
+        load("1.up_proj.weight", words)
+
+
+def test_kernel_tensors_pass_seed_bytes_without_a_copy():
+    seeds = torch.randint(0, 256, (2, 128, 64), dtype=torch.uint8)
+    scales = torch.ones(2, 128, 2).to(torch.float8_e4m3fn)
+    words, sf = cd.kernel_tensors(seeds, scales)
+    assert words is seeds
+    assert sf.dtype == torch.uint8 and sf.data_ptr() == scales.data_ptr()
+    with pytest.raises(ValueError, match="uint8 bytes"):
+        cd.kernel_tensors(seeds.view(torch.uint16), scales)
+
+
+@pytest.mark.parametrize("use_ep", [False, True])
+def test_sm100_weight_scale_2_per_expert_projection(sm100_stub, use_ep):
+    """weight_scale_2 loads per expert and projection (w13, w2); under EP
+    the global expert IDs map to this rank's experts."""
+    config = _moe_config(use_ep=use_ep, ep_rank=1 if use_ep else 0)
+    method = prq.ModelOptPrqMoEMethod(config, G128, EXPERTS)
+    method.moe = config
+    layer, load = _sm100_layer(method, experts=4 if use_ep else 8)
+    local = range(4, 8) if use_ep else range(8)
+    for e in range(8):
+        for proj, value in (("up", 0.5 + e), ("down", 0.25 * (e + 1))):
+            load(f"{e}.{proj}_proj.weight_scale_2", torch.tensor(value))
+    s13, s2 = method._weight_scales_2(layer)
+    assert s13.tolist() == [0.5 + e for e in local]
+    assert s2.tolist() == [0.25 * (e + 1) for e in local]
+    assert not hasattr(layer, "w13_weight_scale_2")
+
+
+def test_sm100_weight_scale_2_absent_or_one_keeps_unit_alphas(sm100_stub):
+    method = prq.ModelOptPrqMoEMethod(_moe_config(), G128, EXPERTS)
+    method.moe = _moe_config()
+    layer, _ = _sm100_layer(method)
+    assert method._weight_scales_2(layer) is None
+    layer, load = _sm100_layer(method)
+    for e in range(2):
+        for proj in ("up", "down"):
+            load(f"{e}.{proj}_proj.weight_scale_2", torch.tensor(1.0))
+    assert method._weight_scales_2(layer) is None
+    # FC1 without FC2 values (or the reverse) is refused.
+    layer, load = _sm100_layer(method)
+    for e in range(2):
+        load(f"{e}.up_proj.weight_scale_2", torch.tensor(2.0))
+    with pytest.raises(ValueError, match="FC1 or FC2 only"):
+        method._weight_scales_2(layer)
+
+
+def test_weight_scale_2_of_one_gemm_must_match():
+    """The projections of one FC1 GEMM (gate and up) share one value."""
+    param = torch.full((2,), float("nan"))
+    param.w2s_loaded = set()
+    name = f"{EXPERTS}.w13_weight_scale_2"
+    prq._store_prefill_global(param, torch.tensor(2.0), "w1", 0, name)
+    prq._store_prefill_global(param, torch.tensor(2.0), "w3", 0, name)
+    with pytest.raises(ValueError, match="different weight_scale_2 values"):
+        prq._store_prefill_global(param, torch.tensor(4.0), "w3", 0, name)
+    with pytest.raises(ValueError, match="finite and positive"):
+        prq._store_prefill_global(param, torch.tensor(0.0), "w1", 1, name)
+
+
+def test_b12x_refuses_weight_scale_2_other_than_one(monkeypatch):
+    method = prq.ModelOptPrqMoEMethod.__new__(prq.ModelOptPrqMoEMethod)
+    method.cutedsl, method.prefix = False, EXPERTS
+    monkeypatch.setattr(method, "_check_coverage", lambda layer: None, raising=False)
+    monkeypatch.setattr(prq, "_check_scales", lambda *a: None)
+    monkeypatch.setattr(
+        method, "_weight_scales_2", lambda layer: (torch.ones(1), torch.ones(1))
+    )
+    with pytest.raises(ValueError, match="not supported on B12X"):
+        method.process_weights_after_loading(
+            SimpleNamespace(
+                w13_weight_scale=torch.ones(1), w2_weight_scale=torch.ones(1)
+            )
+        )
+
+
+def test_uniform_top_level_prq_config(monkeypatch):
+    """A uniform ModelOpt export (top-level quant_algo PRQn + group_size,
+    exclude_modules, no quantized_layers) gives every layer not excluded the
+    one recipe."""
+    from unittest.mock import MagicMock
+
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import (
+        LinearBase,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+    )
+
+    monkeypatch.setattr(cd, "cutedsl_moe_supported", lambda prq=False: True)
+    shared = "model.layers.0.mixer.shared_experts.up_proj"
+    for algo in ("PRQ2", "nrv2"):
+        cfg = {
+            "quant_method": "modelopt",
+            "quant_algo": algo,
+            "group_size": 128,
+            "ignore": [shared, "lm_head"],
+        }
+        assert (
+            ModelOptMixedPrecisionConfig.override_quantization_method(cfg, None)
+            == "modelopt_mixed"
+        )
+        config = ModelOptMixedPrecisionConfig.from_config(cfg)
+        assert config.uniform_recipe == {"quant_algo": "PRQ2", "group_size": 128}
+        experts = MagicMock(spec=RoutedExperts)
+        experts.moe_config = _moe_config()
+        method = config.get_quant_method(experts, EXPERTS)
+        assert isinstance(method, prq.ModelOptPrqMoEMethod)
+        assert method.recipe == G128
+        linear = config.get_quant_method(MagicMock(spec=LinearBase), shared)
+        assert isinstance(linear, UnquantizedLinearMethod)
+    legacy = {"quantization": {"quant_algo": "PRQ1", "group_size": 32}}
+    config = ModelOptMixedPrecisionConfig.from_config(legacy)
+    assert config.uniform_recipe == {"quant_algo": "PRQ1", "group_size": 32}
+    with pytest.raises(ValueError, match="unsupported PRQ2 recipe"):
+        ModelOptMixedPrecisionConfig.from_config({"quant_algo": "PRQ2"})
+
+
 def test_dp_ep_parallel_check_on_sm100(monkeypatch):
     def config(dp, backend):
         return SimpleNamespace(
@@ -538,6 +730,46 @@ def test_cutedsl_graph_replay_matches_eager(monkeypatch, rows):
     if rows <= bound:
         a16 = runtime.run_a16(x, weights, ids)
         torch.testing.assert_close(eager[rows], a16, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not cd.cutedsl_moe_supported(prq=True), reason="needs SM100 and FlashInfer PRQ"
+)
+def test_cutedsl_weight_scale_2_sets_the_expert_alphas():
+    """Real kernels: weight_scale_2 scales each expert's GEMM output. FC2 x s
+    scales the MoE output by s (A16 and A4: the FC2 input is unchanged), and
+    FC1 x s scales it by s^2 (ReLU2) up to the BF16/FP4 rounding of the
+    intermediate."""
+    torch.manual_seed(0)
+    experts, hidden, inter, top_k, rows = 8, 256, 256, 2, 16
+    w13 = torch.randint(0, 256, (experts, inter, hidden // 4), device="cuda")
+    w2 = torch.randint(0, 256, (experts, hidden, inter // 4), device="cuda")
+    scale = lambda n, k: (torch.rand(experts, n, k // 128, device="cuda") * 0.02).to(
+        torch.float8_e4m3fn
+    )
+    tensors = (w13.to(torch.uint8), scale(inter, hidden))
+    tensors += (w2.to(torch.uint8), scale(hidden, inter))
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randn(rows, experts, device="cuda").topk(top_k).indices.int()
+    weights = torch.softmax(torch.randn(rows, top_k, device="cuda"), -1)
+    ones, twos = torch.ones(experts), torch.full((experts,), 2.0)
+
+    def run(scales):
+        runtime = cd.PrqCuteDslMoE(
+            *tensors, recipe=G128, split=_split(), top_k=top_k, weight_scales_2=scales
+        )
+        return (
+            runtime.run_a16(x, weights, ids).float(),
+            runtime.run_a4(x, weights.clone(), ids.clone()).float(),
+        )
+
+    base = run(None)
+    for out, ref in zip(run((ones, ones)), base):
+        torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    for out, ref in zip(run((ones, twos)), base):
+        torch.testing.assert_close(out, 2 * ref, atol=1e-2, rtol=1e-2)
+    a16, _ = run((twos, ones))
+    torch.testing.assert_close(a16, 4 * base[0], atol=5e-2, rtol=5e-2)
 
 
 def test_nvfp4_a16_reason(monkeypatch):
