@@ -229,7 +229,7 @@ def _max_rows() -> int:
     return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
 
 
-def _capture_plain_experts(experts, share: bool) -> None:
+def _capture_plain_experts(experts, share: bool = False) -> None:
     """gfx942: vLLM converts the routed experts to its Triton kernels' format
     when the weights are loaded and frees the plain scales. Wrap that step so
     the gfx942 copies (`weights942.moe_copies`) are made from the
