@@ -3,6 +3,7 @@
 
 import functools
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -1068,6 +1069,58 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # wrong split/reduce metadata for the gfx950 fp8 nhead=32 fold path.
         self._mla_q_dtype = q_dtype
         self._mla_kv_dtype = kv_dtype
+        # Opt-in rollout: use the installed AITER planner/dispatch contract,
+        # rather than assuming that a head count absent from the old vLLM list
+        # requires padding. Keep metadata sizing and runtime head count paired.
+        if (
+            self._asm_dcp_verify
+            and self._decode_num_heads == 96
+            and kv_cache_dtype_str == "fp8"
+            and self._mtp_decode_qlen in (3, 4)
+            and os.getenv("VLLM_K31_CPRR_NATIVE96", "0") == "1"
+        ):
+            if os.getenv("VLLM_K31_CPRR_SPLIT96", "0") == "1":
+                raise ValueError("Choose native96 or split96 CPRR, not both")
+            try:
+                from aiter.ops.attention import get_mla_decode_shape_support
+            except ImportError:
+                logger.warning(
+                    "AITER native96 capability API unavailable; keep padded CPRR"
+                )
+            else:
+                support = get_mla_decode_shape_support(
+                    96,
+                    self._mtp_decode_qlen,
+                    q_dtype,
+                    kv_dtype,
+                    num_heads_k=1,
+                    v_head_dim=self.mla_dims.kv_lora_rank,
+                    return_lse=True,
+                    causal=True,
+                    persistent=True,
+                    cp_world_size=self.dcp_world_size,
+                    cp_round_robin=True,
+                    page_size=1,
+                    fast_mode=True,
+                    intra_batch_mode=False,
+                )
+                if (
+                    support.supported is True
+                    and support.native
+                    and support.kernel_num_heads == 96
+                    and support.reduce_supported
+                ):
+                    self._asm_dcp_verify_heads = 96
+                    self._num_attention_heads = 96
+                    logger.info(
+                        "AITER native96 CPRR enabled: qlen=%s kernel=%s",
+                        self._mtp_decode_qlen,
+                        support.asm_kernel,
+                    )
+                else:
+                    logger.warning(
+                        "AITER native96 CPRR unavailable; keep padded: %s", support
+                    )
         (
             (work_meta_data_size, work_meta_data_type),
             (work_indptr_size, work_indptr_type),

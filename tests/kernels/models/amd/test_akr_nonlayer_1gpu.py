@@ -93,7 +93,12 @@ def _model(w1, w2, base, draft: str = "preview"):
 
 
 def _speculator(
-    temp: float, seed: int, row_mapped: bool, n_spec: int, draft: str = "preview"
+    temp: float,
+    seed: int,
+    row_mapped: bool,
+    n_spec: int,
+    draft: str = "preview",
+    max_reqs: int = MAX_REQS,
 ):
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -103,13 +108,13 @@ def _speculator(
     g = torch.Generator(device=dev).manual_seed(seed)
     w1 = (torch.randn(VOCAB, RANK, generator=g, device=dev) * 0.5).to(bf16)
     w2 = (torch.randn(VOCAB, RANK, generator=g, device=dev) * 0.05).to(bf16)
-    base = torch.randn(MAX_REQS * n_spec, VOCAB, generator=g, device=dev) * 3
+    base = torch.randn(max_reqs * n_spec, VOCAB, generator=g, device=dev) * 3
     s = DSparkSpeculator.__new__(DSparkSpeculator)
     s.device = dev
     s.vocab_size = VOCAB
     s.model = _model(w1, w2, base.to(bf16), draft)
     s.num_speculative_steps = n_spec
-    s.max_num_reqs = MAX_REQS
+    s.max_num_reqs = max_reqs
     s._draft_topk = None
     s.use_confidence_head = False
     s.acceptance_estimator = None
@@ -118,22 +123,26 @@ def _speculator(
     s._draft_scatter_buf = None
     s.use_fp64_gumbel = False
     s.draft_logits = DraftLogitsCache(
-        MAX_REQS, n_spec, VOCAB, dtype=bf16, fill=0.0, device=dev
+        max_reqs, n_spec, VOCAB, dtype=bf16, fill=0.0, device=dev
     )
-    if row_mapped:
+    if row_mapped and max_reqs == 8:
         s.draft_logits.row_mapping = torch.tensor(
             [3, -1, 0, -1, 2, -1, 1, -1], dtype=torch.int32, device=dev
         )
-    s.temperature = torch.full((MAX_REQS,), temp, dtype=torch.float32, device=dev)
-    s.seeds = torch.randint(0, 2**62, (MAX_REQS,), generator=g, device=dev)
+    elif row_mapped:  # every other slot on another rank, the rest permuted
+        rows = torch.randperm(max_reqs, generator=g, device=dev).to(torch.int32)
+        rows[1::2] = -1
+        s.draft_logits.row_mapping = rows
+    s.temperature = torch.full((max_reqs,), temp, dtype=torch.float32, device=dev)
+    s.seeds = torch.randint(0, 2**62, (max_reqs,), generator=g, device=dev)
     s._step_cols = torch.arange(n_spec, dtype=torch.int32, device=dev)
-    s.sample_indices = torch.arange(MAX_REQS * n_spec, dtype=torch.int64, device=dev)
-    slots = torch.randperm(MAX_REQS, generator=g, device=dev).to(torch.int32)
-    if MAX_REQS == 8:
+    s.sample_indices = torch.arange(max_reqs * n_spec, dtype=torch.int64, device=dev)
+    slots = torch.randperm(max_reqs, generator=g, device=dev).to(torch.int32)
+    if max_reqs == 8:
         slots = torch.tensor([2, 0, 3, 1, 6, 5, 4, 7], dtype=torch.int32, device=dev)
     s.sample_idx_mapping = slots.repeat_interleave(n_spec).to(torch.int64)
-    ctx = torch.randint(5, 800000, (MAX_REQS,), generator=g, device=dev)
-    if MAX_REQS == 8:
+    ctx = torch.randint(5, 800000, (max_reqs,), generator=g, device=dev)
+    if max_reqs == 8:
         ctx = torch.tensor(
             [360000, 40000, 7, 99999, 131072, 5, 777777, 12],
             dtype=torch.int64,
@@ -143,11 +152,11 @@ def _speculator(
     s.sample_pos = (ctx[:, None] + 1 + steps[None, :]).flatten()
     s.input_buffers = SimpleNamespace(
         input_ids=torch.randint(
-            0, VOCAB, (MAX_REQS * n_spec,), generator=g, device=dev, dtype=torch.int32
+            0, VOCAB, (max_reqs * n_spec,), generator=g, device=dev, dtype=torch.int32
         )
     )
-    s._anchor_idx = torch.arange(MAX_REQS, dtype=torch.int64, device=dev) * n_spec
-    s.draft_tokens = torch.zeros(MAX_REQS, n_spec, dtype=torch.int64, device=dev)
+    s._anchor_idx = torch.arange(max_reqs, dtype=torch.int64, device=dev) * n_spec
+    s.draft_tokens = torch.zeros(max_reqs, n_spec, dtype=torch.int64, device=dev)
     s._akr_markov = None  # type: ignore[attr-defined]
     return s
 
@@ -157,7 +166,7 @@ def _run(s, num_reqs):
 
     s.draft_tokens.zero_()
     s.draft_logits.values.zero_()
-    hidden = torch.zeros(MAX_REQS * s.num_speculative_steps, 8, device="cuda")
+    hidden = torch.zeros(s.max_num_reqs * s.num_speculative_steps, 8, device="cuda")
     DSparkSpeculator._sample_sequential(s, num_reqs, hidden)
     torch.accelerator.synchronize()
     return s.draft_tokens.clone(), s.draft_logits.values.clone()
@@ -181,6 +190,26 @@ def _run(s, num_reqs):
     ],
 )
 def test_markov_chain_matches_vllm_loop(draft, num_reqs, temp, row_mapped, n_spec):
+    _check_chain(draft, num_reqs, temp, row_mapped, n_spec)
+
+
+@pytest.mark.parametrize(
+    "n_spec,row_mapped,temp,num_reqs",
+    [(4, rm, t, r) for rm in (False, True) for t in (0.0, 1.0) for r in (49, 100, 128)]
+    + [(3, False, 0.6, 97)],
+)
+def test_markov_chunked_matches_vllm_loop(n_spec, row_mapped, temp, num_reqs):
+    """More requests than one launch takes (48): launches of at most 48 requests
+    (`row_chunks`), checked like one launch against vLLM's loop."""
+    from vllm.models.kimi_k3.amd import akr_nonlayer
+
+    launches = _check_chain("preview", num_reqs, temp, row_mapped, n_spec, 128)
+    assert launches == [e - s for s, e in akr_nonlayer.row_chunks(num_reqs, 48)]
+
+
+def _check_chain(draft, num_reqs, temp, row_mapped, n_spec, max_reqs=MAX_REQS):
+    """The fused chain's tokens and cache against vLLM's loop; returns the request
+    counts of its launches."""
     _need_akr()
     from vllm.models.kimi_k3.amd import akr_sampling
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -191,10 +220,19 @@ def test_markov_chain_matches_vllm_loop(draft, num_reqs, temp, row_mapped, n_spe
         row_mapped=row_mapped,
         n_spec=n_spec,
         draft=draft,
+        max_reqs=max_reqs,
     )
     ref_tok, ref_cache = _run(s, num_reqs)
     akr_sampling.setup_speculator(s)
     assert s._akr_markov is not None
+    launches: list[int] = []
+    fused = s._akr_markov[0]
+
+    def spy(base, *a):
+        launches.append(base.shape[0])
+        return fused(base, *a)
+
+    s._akr_markov = (spy, *s._akr_markov[1:])
     got_tok, got_cache = _run(s, num_reqs)
 
     slots = s.sample_idx_mapping[: num_reqs * n_spec : n_spec].long()
@@ -239,6 +277,7 @@ def test_markov_chain_matches_vllm_loop(draft, num_reqs, temp, row_mapped, n_spe
             drawn,
             got_tok,
         )
+    return launches
 
 
 def test_markov_gates():
@@ -262,34 +301,40 @@ def test_markov_gates():
     assert s._akr_markov is None
 
 
-def test_markov_over_48_rows_falls_back():
+def test_markov_over_max_num_reqs_falls_back():
+    """More requests than the speculator's `max_num_reqs` (what set-up sized the
+    chain for): stock, nothing done."""
     _need_akr()
     from vllm.models.kimi_k3.amd import akr_sampling
 
     s = _speculator(1.0, 5, False, 3)
     akr_sampling.setup_speculator(s)
     hidden = torch.zeros(49 * 3, 8, device="cuda")
+    assert akr_sampling.markov_sequential(s, MAX_REQS + 1, hidden) is False
     assert akr_sampling.markov_sequential(s, 49, hidden) is False
 
 
-def test_markov_graph_replay():
-    """The draft step captured in a graph and replayed with new base logits."""
+@pytest.mark.parametrize("max_reqs,num_reqs", [(MAX_REQS, 5), (128, 128)])
+def test_markov_graph_replay(max_reqs, num_reqs):
+    """The draft step captured in a graph and replayed with new base logits (128
+    requests: three launches in the graph)."""
     _need_akr()
     from vllm.models.kimi_k3.amd import akr_sampling
 
-    s = _speculator(1.0, 7, False, 3)
+    s = _speculator(1.0, 7, False, 3, max_reqs=max_reqs)
     akr_sampling.setup_speculator(s)
-    hidden = torch.zeros(MAX_REQS * 3, 8, device="cuda")
+    hidden = torch.zeros(max_reqs * 3, 8, device="cuda")
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(2):
-            assert akr_sampling.markov_sequential(s, 5, hidden)
+            assert akr_sampling.markov_sequential(s, num_reqs, hidden)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        akr_sampling.markov_sequential(s, 5, hidden)
+        akr_sampling.markov_sequential(s, num_reqs, hidden)
     gen = torch.Generator(device="cuda").manual_seed(1)
+    n = num_reqs
     for _ in range(20):
         s.model.base.copy_(
             (torch.randn(s.model.base.shape, generator=gen, device="cuda") * 3).to(
@@ -298,10 +343,10 @@ def test_markov_graph_replay():
         )
         graph.replay()
         got = s.draft_tokens.clone()
-        assert akr_sampling.markov_sequential(s, 5, hidden)
+        assert akr_sampling.markov_sequential(s, num_reqs, hidden)
         torch.accelerator.synchronize()
-        assert torch.equal(got[:5], s.draft_tokens[:5])
-        assert bool(((got[:5] >= 0) & (got[:5] < VOCAB)).all())
+        assert torch.equal(got[:n], s.draft_tokens[:n])
+        assert bool(((got[:n] >= 0) & (got[:n] < VOCAB)).all())
 
 
 # ---------------------------------------------------------------- top-p

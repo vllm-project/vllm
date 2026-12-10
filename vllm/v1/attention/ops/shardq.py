@@ -269,6 +269,53 @@ class PushRowsKernel(VllmTritonJitKernel["PushRowsKernel.CompileKey"]):
 PUSH_ROWS_KERNEL = PushRowsKernel()
 
 
+@triton.jit
+def _peer_shard_q_kernel(
+    q,
+    stride,
+    token_ids,
+    owners,
+    positions,
+    peers,
+    dst_stride,
+    dst_col,
+    width,
+    num_rows,
+    row_offset,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) + row_offset
+    row = tl.where(row < num_rows, row, row - num_rows)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    token = tl.load(token_ids + row).to(tl.int64)
+    owner = tl.load(owners + row)
+    pos = tl.load(positions + row).to(tl.int64)
+    dst = tl.load(peers + owner).to(tl.pointer_type(q.dtype.element_ty))
+    values = tl.load(q + token * stride + col, col < width, other=0)
+    tl.store(dst + pos * dst_stride + dst_col + col, values, col < width)
+
+
+@triton.jit(do_not_specialize=["leading"])
+def _peer_unshard_out_kernel(
+    out,
+    stride,
+    token_ids,
+    peers,
+    leading,
+    world,
+    width,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    token = (row // world).to(tl.int64)
+    peer = row % world
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    dst_token = tl.load(token_ids + token).to(tl.int64) + leading
+    dst = tl.load(peers + peer).to(tl.pointer_type(out.dtype.element_ty))
+    values = tl.load(out + token * stride + peer * width + col, col < width, other=0)
+    tl.store(dst + dst_token * width + col, values, col < width)
+
+
 @dataclass
 class _SymmBuffer:
     storage: torch.Tensor
@@ -330,7 +377,8 @@ def _push_rows(
 ) -> None:
     # Peers may still read the previous exchange from their buffers.
     handle.barrier()
-    PUSH_ROWS_KERNEL(src, src_offsets, dst_addresses, width)
+    if src_offsets.numel():
+        PUSH_ROWS_KERNEL(src, src_offsets, dst_addresses, width)
     handle.barrier()
 
 
@@ -352,6 +400,7 @@ def shard_q(
     group: dist.ProcessGroup | None = None,
     use_sm: bool | None = None,
     padded_heads: int | None = None,
+    peer_buffer: _SymmBuffer | None = None,
 ) -> torch.Tensor:
     """[T, H_local, D] head shards -> [T_rank, world * H_local, D] token shard,
     zero-padded to ``padded_heads`` heads when given.
@@ -370,7 +419,7 @@ def shard_q(
         if q_heads != all_heads:
             out = torch.nn.functional.pad(out, (0, 0, 0, q_heads - all_heads))
         return out
-    buf = _symm_buffer(
+    buf = peer_buffer or _symm_buffer(
         group,
         _q_role(all_heads, q_heads),
         max(split.counts) * q_heads * dim,
@@ -378,6 +427,36 @@ def shard_q(
         q.device,
     )
     key = ("q", q.stride(0), heads, dim, q_heads, buf.storage.data_ptr())
+    if peer_buffer is not None:
+        assert buf.storage.dtype == q.dtype
+        assert buf.storage.numel() >= max(split.counts) * q_heads * dim
+        # Compute destination addresses inside the push, as in the B300
+        # specialized exchange. Keep the existing packed token order so
+        # empty/ragged rank slices do not require padded launch slots.
+        buf.handle.barrier()
+        if q.shape[0]:
+            # Transport FP8 as raw bytes: no numerical conversion, including
+            # masked lanes (Triton cannot cast integer other=0 to E4M3FN).
+            wire_q = q.view(torch.uint8) if q.element_size() == 1 else q
+            _peer_shard_q_kernel[(q.shape[0], triton.cdiv(heads * dim, 1024))](
+                wire_q,
+                q.stride(0),
+                split.rank_order,
+                split.row_peer,
+                split.row_pos,
+                buf.peer_ptrs,
+                q_heads * dim,
+                split.rank * heads * dim,
+                heads * dim,
+                q.shape[0],
+                sum(split.counts[:split.rank]),
+                BLOCK=1024,
+                num_warps=1,
+            )
+        buf.handle.barrier()
+        return buf.storage[: split.num_local * q_heads * dim].view(
+            split.num_local, q_heads, dim
+        )
     rows = split.sm_rows.get(key)
     if rows is None:
         # Row t goes to its owner, at its position there and this rank's heads.
@@ -421,6 +500,7 @@ def unshard_out(
     group: dist.ProcessGroup | None = None,
     use_sm: bool | None = None,
     num_leading_rows: int = 0,
+    peer_buffer: _SymmBuffer | None = None,
 ) -> torch.Tensor:
     """[T_rank, world * H_local, D] token shard -> [T, H_local, D] head shards.
 
@@ -431,7 +511,7 @@ def unshard_out(
     """
     _, all_heads, dim = out.shape
     heads = all_heads // split.world
-    assert out.stride(2) == 1 and out.stride(1) == dim
+    assert not out.numel() or (out.stride(2) == 1 and out.stride(1) == dim)
     if use_sm is None:
         use_sm = _use_sm(group)
     group = group or get_tp_group().device_group
@@ -454,8 +534,29 @@ def unshard_out(
         restored[num_leading_rows + split.rank_order] = recv
         return restored
     num_rows = num_leading_rows + num_tokens
-    buf = _symm_buffer(group, "out", num_rows * heads * dim, out.dtype, out.device)
+    buf = peer_buffer or _symm_buffer(
+        group, "out", num_rows * heads * dim, out.dtype, out.device
+    )
     key = ("out", out.stride(0), heads, dim, num_leading_rows, buf.storage.data_ptr())
+    if peer_buffer is not None:
+        assert buf.storage.dtype == out.dtype
+        assert buf.storage.numel() >= num_rows * heads * dim
+        buf.handle.barrier()
+        if split.num_local:
+            _peer_unshard_out_kernel[
+                (split.num_local * split.world, triton.cdiv(heads * dim, 1024))
+            ](
+                out,
+                out.stride(0),
+                split.local_idx,
+                buf.peer_ptrs,
+                num_leading_rows,
+                split.world,
+                heads * dim,
+                BLOCK=1024,
+            )
+        buf.handle.barrier()
+        return buf.storage[: num_rows * heads * dim].view(num_rows, heads, dim)
     rows = split.sm_rows.get(key)
     if rows is None:
         # Local token p's head block j goes to rank j, at the token's row.

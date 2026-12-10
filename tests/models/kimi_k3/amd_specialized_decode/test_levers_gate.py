@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The levers' gate (``specialized_decode.levers``): every lever flag defaults
-to 1 but reads as off until ``decode_backend=latency_specialized`` activates
+"""The levers' gate (``specialized_decode.levers``): each lever flag reads as
+off until ``decode_backend=latency_specialized`` activates
 the gate (``SpecializedDecodeMixin.init_specialized_decode``); the stock decode
 neither turns it on nor installs the v1 patches, and turns it back off. The
 measured conc 1 deployment's switch defaults (``levers.CONC1_SWITCHES``)."""
 
 import pytest
 
+from vllm import envs
 from vllm.models.kimi_k3.amd.specialized_decode import levers
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
 from vllm.models.kimi_k3.amd.specialized_decode.runtime import DecodeConfig
@@ -17,6 +18,8 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime import DecodeConfig
 def gate(monkeypatch):
     """The gate off and nothing installed, restored after the test."""
     monkeypatch.setattr(levers, "_active", False)
+    monkeypatch.setattr(levers, "_preparation_active", False)
+
     monkeypatch.setattr(levers, "_conc1", False)
     monkeypatch.setattr(levers, "_installed", False)
     for name in (*levers.LEVERS, *levers.CONC1_SWITCHES):
@@ -32,11 +35,15 @@ def test_levers_off_without_the_gate(gate):
     assert not any(levers.lever_on(name) for name in levers.LEVERS)
 
 
-def test_levers_default_on_under_the_gate(gate):
+def test_levers_follow_flags_under_the_gate(gate):
     levers.activate(install_patches=False)
     assert levers.is_active() and not levers.installed()
-    assert all(levers.lever_on(name) for name in levers.LEVERS)
+    assert all(
+        levers.lever_on(name) == bool(getattr(envs, name)) for name in levers.LEVERS
+    )
     for name in levers.LEVERS:
+        gate.setenv(name, "1")
+        assert levers.lever_on(name), name
         gate.setenv(name, "0")
         assert not levers.lever_on(name), name
         gate.delenv(name)
@@ -241,3 +248,18 @@ def test_nothing_patched_without_the_gate():
 
     env = {k: v for k, v in os.environ.items() if k not in levers.LEVERS}
     subprocess.run([sys.executable, "-c", _UNPATCHED], env=env, check=True)
+
+
+def test_pd_preparation_does_not_enable_specialized_algorithms(gate):
+    levers.activate_preparation(install_patches=False)
+    assert not levers.is_active()
+    assert not any(levers.lever_on(name) for name in levers.LEVERS)
+    for name in levers.LEVERS:
+        assert levers.preparation_on(name) == (
+            name in (levers.EAGERPREP, levers.DRAFTMETA)
+        )
+    gate.setenv(levers.EAGERPREP, "0")
+    assert not levers.preparation_on(levers.EAGERPREP)
+    assert levers.preparation_on(levers.DRAFTMETA)
+    levers.deactivate()
+    assert not any(levers.preparation_on(name) for name in levers.LEVERS)

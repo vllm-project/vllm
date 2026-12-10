@@ -121,16 +121,19 @@ def test_markov_refusals():
     from vllm.models.kimi_k3.amd.ops import markov_sample
 
     s = _spec("release", d2t=torch.zeros(VOCAB, dtype=torch.long))
-    assert "reduced draft vocabulary" in markov_sample.why_not(s, 1)
+    reason = markov_sample.why_not(s, 1)
+    assert reason is not None and "reduced draft vocabulary" in reason
     s = _spec("release")
     s.model = torch.nn.Module()  # another DSpark draft
-    assert "not a Kimi-K3.1 DSpark draft" in markov_sample.why_not(s, 1)
+    reason = markov_sample.why_not(s, 1)
+    assert reason is not None and "not a Kimi-K3.1 DSpark draft" in reason
     s = _spec("release")
     s.acceptance_estimator = object()
     assert markov_sample.why_not(s, 1) is not None
     s = _spec("release", greedy=False)
     s.draft_logits.values = s.draft_logits.values.float()
-    assert "draft logits cache" in markov_sample.why_not(s, 1)
+    reason = markov_sample.why_not(s, 1)
+    assert reason is not None and "draft logits cache" in reason
 
 
 def _stock(s, num_reqs, hidden):

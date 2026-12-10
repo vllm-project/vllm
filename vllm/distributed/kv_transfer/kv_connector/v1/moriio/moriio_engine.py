@@ -3,6 +3,7 @@
 import threading
 import time
 from collections import OrderedDict, defaultdict
+from contextlib import AbstractContextManager
 from math import ceil
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any
@@ -12,6 +13,7 @@ import msgpack
 import torch
 import zmq
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.utils.network_utils import (
     make_zmq_path,
@@ -23,6 +25,8 @@ if TYPE_CHECKING:
 
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
+    WRITE_DCP_BROADCAST_KEY,
+    WRITE_DCP_KEY,
     HandshakeError,
     LayerTransferPlan,
     MoRIIOAgentMetadata,
@@ -33,12 +37,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     TransferBatchState,
     TransferError,
     TransferId,
+    WriteCancelTask,
     WriteTask,
     fold_local_rank,
     get_port_offset,
     get_role,
     pod_index,
+    resolve_moriio_dcp_fanout,
     zmq_ctx,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_layout import (
+    pair_write_dcp_fanout_blocks,
 )
 
 if TYPE_CHECKING:
@@ -83,6 +92,88 @@ def _get_write_geometry_key(kv_cache: torch.Tensor) -> WriteGeometryKey:
     return (tuple(kv_cache.shape), tuple(kv_cache.stride()), kv_cache.dtype)
 
 
+def _parse_skip_blocks(
+    skip_blocks: Any, block_ids: list, transfer_id: TransferId
+) -> list[int] | None:
+    """Check the decoder's per-group skip counts from a remote_blocks message.
+
+    A missing or bad value gives None, so P writes every block as before.
+    """
+    if skip_blocks is None:
+        return None
+    if (
+        isinstance(skip_blocks, list)
+        and len(skip_blocks) == len(block_ids)
+        and all(
+            isinstance(n, int) and 0 <= n < max(len(blocks), 1)
+            for n, blocks in zip(skip_blocks, block_ids)
+        )
+    ):
+        return skip_blocks
+    logger.warning(
+        "MoRIIO: ignoring bad skip_blocks %r for transfer %s; writing every block",
+        skip_blocks,
+        transfer_id,
+    )
+    return None
+
+
+def _num_skip_blocks(
+    request_info: RemoteAllocInfo, group: int, blocks: list[int]
+) -> int:
+    """Leading blocks of this group that P does not write.
+
+    ``blocks`` is the table the count applies to: P's own table when both
+    tables hold the same tokens per block, D's table under DCP fan-out. At
+    least one block is kept. If the table is too short, P writes every block,
+    as before.
+    """
+    if request_info.skip_blocks is None:
+        return 0
+    num_skip = request_info.skip_blocks[group]
+    return num_skip if num_skip < len(blocks) else 0
+
+
+def _parse_consumer_dcp(value: Any, transfer_id: TransferId) -> tuple[int, int] | None:
+    """The decode's (DCP size, interleave) from a remote_blocks message.
+
+    None if the decode did not send it. A bad value gives (0, 0), which the
+    writer refuses: it must not guess the decode's layout.
+    """
+    if value is None:
+        return None
+    if (
+        isinstance(value, list)
+        and len(value) == 2
+        and all(isinstance(n, int) and n >= 1 for n in value)
+    ):
+        return value[0], value[1]
+    logger.warning("MoRIIO: bad dcp layout %r for transfer %s", value, transfer_id)
+    return 0, 0
+
+
+def _parse_consumer_broadcast(
+    value: Any, block_ids: list, transfer_id: TransferId
+) -> tuple[int, list[bool]] | None:
+    """(prefill DCP size, per group flags) of a decode that broadcasts the
+    DCP-sharded blocks it did not receive. A bad value gives (0, []), which
+    the writer refuses."""
+    if value is None:
+        return None
+    if (
+        isinstance(value, list)
+        and len(value) == 2
+        and isinstance(value[0], int)
+        and value[0] >= 1
+        and isinstance(value[1], list)
+        and len(value[1]) == len(block_ids)
+        and all(isinstance(flag, bool) for flag in value[1])
+    ):
+        return value[0], list(value[1])
+    logger.warning("MoRIIO: bad dcp_broadcast %r for transfer %s", value, transfer_id)
+    return 0, []
+
+
 class MoRIIOWriter:
     """Handles write operations for KV cache transfers.
 
@@ -101,11 +192,13 @@ class MoRIIOWriter:
 
         """
         self._worker_ref: weakref_ref[MoRIIOConnectorWorker] = weakref_ref(worker)
-        self._write_task_q: Queue[WriteTask] = Queue()
+        self._write_task_q: Queue[WriteTask | WriteCancelTask] = Queue()
         self._write_worker_started = False
         self._write_worker_lock = threading.Lock()
         self._write_state_lock = threading.Lock()
+        self._write_error: Exception | None = None
         self._deferred_tasks: list[WriteTask] = []
+        self._cancel_requested: set[TransferId] = set()
         self._scheduled_writes: dict[TransferId, int] = defaultdict(int)
         self._scheduled_layers: dict[TransferId, set[str]] = defaultdict(set)
         self._sealed_writes: dict[TransferId, int] = {}
@@ -129,6 +222,7 @@ class MoRIIOWriter:
 
     def ensure_worker_started(self) -> None:
         """Ensure the background write worker is running."""
+        self.check_health()
         if self._write_worker_started:
             return
         self._write_worker_started = True
@@ -138,6 +232,21 @@ class MoRIIOWriter:
             )
             thread.start()
             logger.info("Started MoRIIO write worker thread")
+
+    def check_health(self) -> None:
+        """Surface background failures without acknowledging unfenced writes."""
+        with self._write_state_lock:
+            error = self._write_error
+        if error is not None:
+            raise MoRIIOError(
+                "MoRIIO WRITE worker failed; transfers remain held"
+            ) from error
+
+    def _record_write_error(self, error: Exception) -> None:
+        with self._write_state_lock:
+            if self._write_error is None:
+                self._write_error = error
+        logger.exception("MoRIIO WRITE worker failed; retaining transfer ownership")
 
     def schedule_write(self, task: WriteTask) -> bool:
         """Schedule a write task.
@@ -153,12 +262,67 @@ class MoRIIOWriter:
         with self._write_state_lock:
             if self._is_transfer_terminal(task.transfer_id):
                 return False
+            if task.transfer_id in self._cancel_requested:
+                return False
             if task.layer_name in self._scheduled_layers[task.transfer_id]:
                 return False
             self._scheduled_layers[task.transfer_id].add(task.layer_name)
             self._scheduled_writes[task.transfer_id] += 1
         self._write_task_q.put(task)
         return True
+
+    def schedule_cancel(self, task: WriteCancelTask) -> None:
+        self.ensure_worker_started()
+        with self._write_state_lock:
+            if self._is_transfer_terminal(task.transfer_id):
+                return
+            info = self.worker.moriio_wrapper.done_remote_allocate_req_dict.get(
+                task.transfer_id
+            )
+            if info is not None and info.completion_notified:
+                # A normal finalizer already owns the fence and notifications.
+                return
+            if task.transfer_id in self._cancel_requested:
+                return
+            self._cancel_requested.add(task.transfer_id)
+        self._write_task_q.put(task)
+
+    def _is_cancel_requested(self, transfer_id: TransferId) -> bool:
+        with self._write_state_lock:
+            return transfer_id in self._cancel_requested
+
+    def _execute_cancel(self, task: WriteCancelTask) -> None:
+        # The shared writer thread records all posted statuses before this fence;
+        # cancellation suppresses queued and deferred writes.
+        if self._is_transfer_terminal(task.transfer_id):
+            # Terminal cleanup may have removed the status table.
+            return
+        wrapper = self.worker.moriio_wrapper
+        with self._write_state_lock:
+            info = wrapper.done_remote_allocate_req_dict.get(task.transfer_id)
+            statuses = list(info.transfer_statuses) if info is not None else []
+        # A failed fence must retain both sides' blocks.
+        wrapper.waiting_for_transfer_complete(statuses)
+        with wrapper.lock:
+            wrapper._mark_transfer_terminal_locked(task.transfer_id)
+            wrapper.done_remote_allocate_req_dict.pop(task.transfer_id, None)
+        for dp_rank in range(max(task.remote_dp_size, 1)):
+            for (ip, port), writers in self._resolve_notify_endpoints(
+                task, dp_rank
+            ).items():
+                wrapper.send_notify(
+                    task.transfer_id,
+                    ip,
+                    port,
+                    message_type="write_cancelled",
+                    message_fields={
+                        "num_writers": writers,
+                        "writer_rank": self.worker.tp_rank,
+                    },
+                )
+        with wrapper.lock:
+            wrapper.done_req_ids.append(MoRIIOTransferAck(task.transfer_id))
+        self._clear_transfer_state(task.transfer_id)
 
     def is_scheduled(self, transfer_id: TransferId, layer_name: str) -> bool:
         with self._write_state_lock:
@@ -172,6 +336,7 @@ class MoRIIOWriter:
         cache tensors than the number of hooks that fire in a forward, so WRITE
         completion must be based on the tasks actually queued for the transfer.
         """
+        self.check_health()
         pending: list[tuple[TransferId, RemoteAllocInfo]] = []
         with self._write_state_lock:
             for transfer_id, write_count in self._scheduled_writes.items():
@@ -194,7 +359,11 @@ class MoRIIOWriter:
         """Main loop for the write worker thread."""
         while True:
             # Process deferred tasks first
-            self._process_deferred_tasks()
+            try:
+                self._process_deferred_tasks()
+            except Exception as error:
+                self._record_write_error(error)
+                return
 
             # Get new task
             try:
@@ -202,7 +371,16 @@ class MoRIIOWriter:
             except Empty:
                 continue
 
-            if self._is_transfer_terminal(task.transfer_id):
+            if isinstance(task, WriteCancelTask):
+                try:
+                    self._execute_cancel(task)
+                except Exception as error:
+                    self._record_write_error(error)
+                    return
+                continue
+            if self._is_transfer_terminal(
+                task.transfer_id
+            ) or self._is_cancel_requested(task.transfer_id):
                 continue
 
             # Check if remote blocks are ready
@@ -218,12 +396,9 @@ class MoRIIOWriter:
             # Execute the task
             try:
                 self._execute_write_task(task)
-            except Exception:
-                logger.exception(
-                    "Write task failed for request %s, marking done",
-                    task.request_id,
-                )
-                self._mark_request_done(task.transfer_id)
+            except Exception as error:
+                self._record_write_error(error)
+                return
 
     def _process_deferred_tasks(self) -> None:
         """Process tasks that were previously deferred."""
@@ -235,17 +410,12 @@ class MoRIIOWriter:
         still_deferred: list[WriteTask] = []
 
         for task in self._deferred_tasks:
-            if self._is_transfer_terminal(task.transfer_id):
+            if self._is_transfer_terminal(
+                task.transfer_id
+            ) or self._is_cancel_requested(task.transfer_id):
                 continue
             if self._is_remote_ready(task):
-                try:
-                    self._execute_write_task(task)
-                except Exception:
-                    logger.exception(
-                        "Deferred write task failed for request %s, marking done",
-                        task.request_id,
-                    )
-                    self._mark_request_done(task.transfer_id)
+                self._execute_write_task(task)
             elif (
                 now - task.enqueue_time > defer_timeout
                 and self.worker.moriio_wrapper.fail_unallocated_write(task.transfer_id)
@@ -286,6 +456,7 @@ class MoRIIOWriter:
 
     def _clear_transfer_state(self, transfer_id: TransferId) -> None:
         with self._write_state_lock:
+            self._cancel_requested.discard(transfer_id)
             self._scheduled_writes.pop(transfer_id, None)
             self._scheduled_layers.pop(transfer_id, None)
             self._sealed_writes.pop(transfer_id, None)
@@ -294,15 +465,6 @@ class MoRIIOWriter:
         wrapper = self.worker.moriio_wrapper
         with wrapper.lock:
             return wrapper._is_transfer_terminal_locked(transfer_id)
-
-    def _mark_request_done(self, transfer_id: str) -> None:
-        """Mark a request done so its blocks are freed, even on transfer failure."""
-        wrapper = self.worker.moriio_wrapper
-        with wrapper.lock:
-            wrapper.done_req_ids.append(MoRIIOTransferAck(transfer_id))
-            wrapper.done_remote_allocate_req_dict.pop(transfer_id, None)
-            wrapper._mark_transfer_terminal_locked(transfer_id)
-        self._clear_transfer_state(transfer_id)
 
     def _is_remote_ready(self, task: WriteTask) -> bool:
         """Check if remote blocks are allocated for this task.
@@ -381,18 +543,40 @@ class MoRIIOWriter:
         task.event.synchronize()
 
         is_mamba = self.worker._is_mamba_layer(task.layer_name)
+        targets = [
+            target
+            for target in self._write_targets(task)
+            # Another producer rank writes this attention copy.
+            if target is None or is_mamba or target.num_heads
+        ]
+        # Check every target's layout before anything is posted.
+        resolved = []
+        try:
+            for target in targets:
+                target_engine_id = self._target_engine_id(
+                    task, request_info.decode_dp_rank, target
+                )
+                # Get or create sessions
+                sessions, remote_moriio_meta = self.worker._get_built_session(
+                    target_engine_id
+                )
+                self._check_consumer_dcp(task, request_info, remote_moriio_meta)
+                resolved.append(
+                    (target, target_engine_id, sessions, remote_moriio_meta)
+                )
+        except MoRIIOError as error:
+            self._refuse_transfer(task, request_info, error)
+            return
         transfer_statuses: list[Any] = []
-        for target in self._write_targets(task):
-            if target is not None and not is_mamba and not target.num_heads:
-                # Another producer rank writes this attention copy.
+        for target, target_engine_id, sessions, remote_moriio_meta in resolved:
+            if (
+                target is not None
+                and target.dcp_only
+                and not self._writes_dcp_fanout(task, request_info, is_mamba)
+            ):
+                # Direct DCP fan-out target: only DCP-sharded groups, only
+                # for a DCP1 decode. It still gets this rank's write_done.
                 continue
-            target_engine_id = self._target_engine_id(
-                task, request_info.decode_dp_rank, target
-            )
-            # Get or create sessions
-            sessions, remote_moriio_meta = self.worker._get_built_session(
-                target_engine_id
-            )
             if is_mamba:
                 plans = self._prepare_mamba_transfer_plans(
                     task, request_info, target, remote_moriio_meta, target_engine_id
@@ -409,11 +593,219 @@ class MoRIIOWriter:
                 ]
             for plan in plans:
                 transfer_statuses.extend(self._do_layer_write(plan, sessions))
+                if envs.VLLM_MORIIO_LOG_WRITE_BYTES and self.worker.tp_rank == 0:
+                    self._tally_write_bytes(request_info, plan)
         with self._write_state_lock:
             request_info.transfer_statuses.extend(transfer_statuses)
 
         # Finalize if all layers complete
         self._mark_write_done(task.transfer_id, request_info)
+
+    def _writes_dcp_fanout(
+        self, task: WriteTask, request_info: RemoteAllocInfo, is_mamba: bool
+    ) -> bool:
+        """This layer is a DCP-sharded group fanned out to a DCP1 decode."""
+        return (
+            not is_mamba
+            and (request_info.dcp_fanout or 1) > 1
+            and self.worker.layer_to_group[task.layer_name]
+            in self.worker.dcp_sharded_transfer_groups()
+        )
+
+    def _check_consumer_dcp(
+        self,
+        task: WriteTask,
+        request_info: RemoteAllocInfo,
+        remote_moriio_meta: MoRIIOAgentMetadata,
+    ) -> None:
+        """Decide once per transfer how the DCP-sharded groups are written
+        (request_info.dcp_fanout), and check the target's handshake agrees.
+
+        The decode's notify decides; the handshake can only refuse. A decode
+        that sends no layout gets the old TP-rank-to-TP-rank write. Raises
+        MoRIIOError for a pair that cannot be written.
+        """
+        worker = self.worker
+        dcp_size = getattr(worker, "dcp_size", 1)
+        interleave = getattr(worker, "dcp_interleave", 1)
+        peer = (
+            getattr(remote_moriio_meta, "dcp_size", 1),
+            getattr(remote_moriio_meta, "cp_kv_cache_interleave_size", 1),
+        )
+        consumer = request_info.consumer_dcp
+        if consumer is None:
+            # An old decode. The handshake fields default to (1, 1), so only a
+            # decode that reports another DCP layout there is refused.
+            if peer[0] > 1 and (peer[0] != dcp_size or peer[1] != interleave):
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: the decode handshake reports DCP{peer[0]} "
+                    f"interleave {peer[1]}, this prefill runs DCP{dcp_size} "
+                    f"interleave {interleave}, and the decode notify has no "
+                    "DCP layout"
+                )
+            request_info.dcp_fanout = 1
+            return
+        if consumer != peer:
+            raise MoRIIOError(
+                f"MoRIIO WRITE: the decode notify reports DCP{consumer[0]} "
+                f"interleave {consumer[1]}, its handshake DCP{peer[0]} "
+                f"interleave {peer[1]}"
+            )
+        if request_info.dcp_fanout is not None:
+            return
+        sharded = worker.dcp_sharded_transfer_groups() if dcp_size > 1 else set()
+        fanout = resolve_moriio_dcp_fanout(
+            mode="WRITE",
+            producer_tp_size=worker.world_size,
+            producer_dcp_size=dcp_size,
+            producer_interleave=interleave,
+            consumer_tp_size=task.remote_tp_size or worker.world_size,
+            consumer_dcp_size=consumer[0],
+            consumer_interleave=consumer[1],
+            dcp_block_sizes=[
+                worker.layer_to_spec[name].block_size
+                for name, group in worker.layer_to_group.items()
+                if group in sharded
+            ],
+            supports_fanout=getattr(worker, "_grouped_hybrid_read", False),
+        )
+        broadcast = request_info.consumer_broadcast
+        if fanout == 1:
+            if broadcast is not None:
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: the decode expects a DCP{broadcast[0]} "
+                    f"prefill to broadcast for, this prefill runs DCP{dcp_size}"
+                )
+        else:
+            assert request_info.block_ids is not None
+            expected = [g in sharded for g in range(len(request_info.block_ids))]
+            direct = task.tp_mapping is not None and task.tp_mapping.dcp_direct
+            if broadcast is None and not direct:
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: DCP{dcp_size} prefill -> DCP1 decode needs "
+                    "either the decode to broadcast the blocks of the "
+                    "DCP-sharded groups (kv_connector_extra_config "
+                    f'"write_prefill_dcp_size": {dcp_size} on the decode) or '
+                    "VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT=1 on the prefill"
+                )
+            # A decode that broadcasts under a direct write only copies bytes
+            # it already has; it must still describe this prefill.
+            if broadcast is not None and broadcast != (fanout, expected):
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: the decode broadcasts groups {broadcast[1]} "
+                    f"for a DCP{broadcast[0]} prefill; this prefill runs "
+                    f"DCP{fanout} with DCP-sharded groups {expected}"
+                )
+            if any(
+                not worker._is_replicated_attention_layer(name)
+                for name, group in worker.layer_to_group.items()
+                if group in sharded
+            ):
+                raise MoRIIOError(
+                    "MoRIIO WRITE: DCP fan-out copies whole blocks between TP "
+                    "ranks, so every DCP-sharded layer must be replicated over "
+                    "TP (MLA)"
+                )
+            self._check_fanout_spans(task, request_info, sharded, fanout)
+            if worker.tp_rank == 0:
+                logger.info(
+                    "MoRIIO WRITE: request %s (transfer %s) writes DCP-sharded "
+                    "groups %s with DCP%d fan-out to a DCP1 decode, %s",
+                    task.request_id,
+                    task.transfer_id,
+                    sorted(sharded),
+                    fanout,
+                    "to every decode rank"
+                    if direct
+                    else "to the peer rank (the decode broadcasts)",
+                )
+        request_info.dcp_fanout = fanout
+
+    @staticmethod
+    def _check_fanout_spans(
+        task: WriteTask,
+        request_info: RemoteAllocInfo,
+        sharded: set[int],
+        dcp_size: int,
+    ) -> None:
+        """Each DCP-sharded group's decode table must cover what the prefill
+        ranks hold, and no more than one extra block (the decode's tail block
+        for the token it recomputes)."""
+        assert request_info.block_ids is not None
+        for group in sorted(sharded):
+            num_local = len(task.local_block_ids[group])
+            num_remote = len(request_info.block_ids[group])
+            if num_local and not (
+                dcp_size * (num_local - 1) < num_remote <= dcp_size * num_local + 1
+            ):
+                raise MoRIIOError(
+                    f"MoRIIO WRITE: DCP{dcp_size} fan-out span mismatch in "
+                    f"group {group}: {num_local} prefill blocks per rank, "
+                    f"{num_remote} decode blocks"
+                )
+
+    def _refuse_transfer(
+        self, task: WriteTask, request_info: RemoteAllocInfo, error: Exception
+    ) -> None:
+        """Fail one transfer through the WRITE cancel path: every decode rank
+        this rank writes gets write_cancelled and fails the request; this
+        rank's blocks are released. Nothing has been written."""
+        logger.error(
+            "MoRIIO WRITE: failing request %s (transfer %s): %s",
+            task.request_id,
+            task.transfer_id,
+            error,
+        )
+        self.schedule_cancel(
+            WriteCancelTask(
+                request_id=task.request_id,
+                transfer_id=task.transfer_id,
+                remote_notify_port=task.remote_notify_port,
+                remote_ip=task.remote_ip,
+                multi_pod_hosts=list(task.multi_pod_hosts),
+                remote_dp_size_local=task.remote_dp_size_local,
+                remote_dp_size=task.remote_dp_size,
+                tp_mapping=task.tp_mapping,
+            )
+        )
+
+    def _tally_write_bytes(
+        self, request_info: RemoteAllocInfo, plan: LayerTransferPlan
+    ) -> None:
+        if request_info.write_bytes is None:
+            request_info.write_bytes = {}
+        entry = request_info.write_bytes.setdefault(plan.layer_name, [0, 0])
+        entry[0] += len(plan.transfer_sizes)
+        entry[1] += sum(plan.transfer_sizes)
+
+    def _log_write_bytes(
+        self, request_id: str, transfer_id: TransferId, request_info: RemoteAllocInfo
+    ) -> None:
+        """One line per transfer: ranges and bytes posted per KV cache group."""
+        groups: dict[int, list[int]] = {}
+        for layer_name, (ranges, nbytes) in (request_info.write_bytes or {}).items():
+            entry = groups.setdefault(
+                self.worker.layer_to_group.get(layer_name, -1), [0, 0, 0]
+            )
+            entry[0] += 1
+            entry[1] += ranges
+            entry[2] += nbytes
+        total = sum(entry[2] for entry in groups.values())
+        logger.info(
+            "MoRIIO WRITE req=%s transfer=%s tp%d dcp_fanout=%s skip_blocks=%s "
+            "write_bytes=%d (%.1f MB): %s",
+            request_id,
+            transfer_id,
+            self.worker.tp_rank,
+            request_info.dcp_fanout,
+            request_info.skip_blocks,
+            total,
+            total / 1e6,
+            "; ".join(
+                f"g{gid} x{layers}: {ranges} ranges {nbytes / 1e6:.1f} MB"
+                for gid, (layers, ranges, nbytes) in sorted(groups.items())
+            ),
+        )
 
     def _prepare_transfer_plan(
         self,
@@ -449,9 +841,28 @@ class MoRIIOWriter:
             assert request_info.block_ids is not None
             local_blocks = task.local_block_ids[group]
             remote_blocks = request_info.block_ids[group]
-            if self.worker._has_mamba:
-                # D can reserve a tail block for the token recomputed locally.
-                remote_blocks = remote_blocks[: len(local_blocks)]
+            dcp_fanout = request_info.dcp_fanout or 1
+            if dcp_fanout > 1 and group in self.worker.dcp_sharded_transfer_groups():
+                # This rank holds every dcp_fanout-th decode block; the skip
+                # count is in decode blocks.
+                local_blocks, remote_blocks = pair_write_dcp_fanout_blocks(
+                    local_blocks,
+                    remote_blocks,
+                    dcp_fanout,
+                    self.worker.tp_rank % dcp_fanout,
+                    _num_skip_blocks(request_info, group, remote_blocks),
+                )
+            else:
+                if num_skip := _num_skip_blocks(request_info, group, local_blocks):
+                    # The decoder has these leading blocks from its prefix
+                    # cache. Both tables start at the same token, so drop the
+                    # same count.
+                    local_blocks = local_blocks[num_skip:]
+                    remote_blocks = remote_blocks[num_skip:]
+                if self.worker._has_mamba:
+                    # D can reserve a tail block for the token recomputed
+                    # locally.
+                    remote_blocks = remote_blocks[: len(local_blocks)]
             if (
                 target is None
                 or task.tp_mapping is None
@@ -610,6 +1021,8 @@ class MoRIIOWriter:
     ) -> None:
         """Finalize transfer if all scheduled writes are complete."""
         with self._write_state_lock:
+            if transfer_id in self._cancel_requested:
+                return
             expected = request_info.writes_expected
             if expected is None or request_info.writes_done < expected:
                 return
@@ -628,15 +1041,19 @@ class MoRIIOWriter:
                     return
                 notify_targets = {(remote_ip, remote_port): 1}
             transfer_statuses = list(request_info.transfer_statuses)
-            request_info.transfer_statuses.clear()
             request_info.completion_notified = True
 
         # Wait for this request's transfers to complete.
         self.worker.moriio_wrapper.waiting_for_transfer_complete(transfer_statuses)
+        with self._write_state_lock:
+            request_info.transfer_statuses.clear()
 
         # Consider using RDMA immediate data in decode side
         # to eliminate the need for this notification.
         # Consider including the first gen token from prefill in the notification
+
+        if request_info.write_bytes is not None:
+            self._log_write_bytes(request_id, transfer_id, request_info)
 
         # Send completion notification
         for (remote_ip, remote_port), num_writers in notify_targets.items():
@@ -647,7 +1064,7 @@ class MoRIIOWriter:
                 message_type="write_done",
                 # The consumer rank has its KV once every writer reported.
                 message_fields=(
-                    {"num_writers": num_writers} if num_writers != 1 else None
+                    {"num_writers": num_writers, "writer_rank": self.worker.tp_rank}
                 ),
             )
         # mark request as done, then we can free the blocks
@@ -669,7 +1086,7 @@ class MoRIIOWriter:
 
     def _resolve_notify_endpoint(
         self,
-        task: WriteTask,
+        task: WriteTask | WriteCancelTask,
         decode_dp_rank: int,
         tp_rank: int | None = None,
     ) -> tuple[str, int]:
@@ -694,7 +1111,7 @@ class MoRIIOWriter:
         return remote_ip, remote_port
 
     def _resolve_notify_endpoints(
-        self, task: WriteTask, decode_dp_rank: int
+        self, task: WriteTask | WriteCancelTask, decode_dp_rank: int
     ) -> dict[tuple[str, int], int]:
         """Notify endpoint of every target -> producer ranks writing into it."""
         if task.tp_mapping is None:
@@ -748,10 +1165,19 @@ class MoRIIOWrapper:
         tp_rank: int = 0,
         dp_rank: int = 0,
         transfer_timeout: float = MoRIIOConstants.DEFAULT_TRANSFER_TIMEOUT,
+        use_dmabuf_kv: bool = False,
     ):
         self.tp_rank = tp_rank
         self.dp_rank = dp_rank
         self.moriio_engine = moriio_engine
+        self._dmabuf_pool = None
+        self._dmabuf_device: int | None = None
+        self._registered_tensors: list[torch.Tensor] = []
+        if use_dmabuf_kv:
+            from mori.io import make_hip_gem_mem_pool
+
+            self._dmabuf_device = torch.accelerator.current_device_index()
+            self._dmabuf_pool = make_hip_gem_mem_pool(self._dmabuf_device)
         self.remote_memory_metadata = None
         self.local_memory_registered = False
         self.local_memory_metadata = None
@@ -765,6 +1191,9 @@ class MoRIIOWrapper:
         self.failed_write_cache_req_ids: list[str] = []
         # write_done messages received per transfer whose writers are not all in.
         self._write_done_counts: dict[TransferId, int] = {}
+        self._write_terminal_contributors: dict[str, dict[int, bool]] = {}
+        self._write_terminal_expected: dict[str, int] = {}
+        self._completed_write_terminals: OrderedDict[str, None] = OrderedDict()
         self._terminal_transfer_ids: OrderedDict[TransferId, None] = OrderedDict()
         self._transfer_timeout = transfer_timeout
         self.notify_thread: threading.Thread | None = None
@@ -827,6 +1256,16 @@ class MoRIIOWrapper:
     def register_local_tensor(self, tensor: torch.Tensor):
         assert self.moriio_engine is not None, "MoRIIO engine must be set first"
         try:
+            if self._dmabuf_pool is not None:
+                from mori.io import hip_gem_lookup
+
+                allocation = hip_gem_lookup(tensor.data_ptr())
+                if allocation is None:
+                    raise ValueError("KV tensor was not allocated by MoRI HIP GEM")
+                base, size, device = allocation
+                end = tensor.data_ptr() + tensor.numel() * tensor.element_size()
+                if device != self._dmabuf_device or end > base + size:
+                    raise ValueError("KV tensor exceeds its MoRI HIP GEM allocation")
             self.local_memory_metadata = self.moriio_engine.register_torch_tensor(
                 tensor
             )
@@ -834,10 +1273,17 @@ class MoRIIOWrapper:
                 "register_torch_tensor returned None"
             )
             local_memory_metadata_packed = self.local_memory_metadata.pack()
+            # The native registration contains pointers, not tensor references.
+            self._registered_tensors.append(tensor)
         except Exception as e:
             raise MoRIIOError(f"Failed to register local memory: {e}") from e
         self.local_memory_registered = True
         return local_memory_metadata_packed
+
+    def get_mem_pool_context(self) -> AbstractContextManager | None:
+        if self._dmabuf_pool is None:
+            return None
+        return torch.cuda.use_mem_pool(self._dmabuf_pool, device=self._dmabuf_device)
 
     def get_unpack_memory_metadata(self, packed_memory_metadata):
         return MemoryDesc.unpack(packed_memory_metadata)
@@ -1057,6 +1503,8 @@ class MoRIIOWrapper:
             self._handle_remote_blocks_message(data)
         elif message_type == "write_done":
             self._handle_write_done_message(data)
+        elif message_type == "write_cancelled":
+            self._handle_write_terminal_message(data, cancelled=True)
         elif message_type == "write_failed":
             self._handle_write_failed_message(data)
         elif message_type == "release":
@@ -1081,16 +1529,59 @@ class MoRIIOWrapper:
                     transfer_id,
                 )
                 return
+            block_ids = (
+                [block_notify_list]
+                if isinstance(block_notify_list[0], int)
+                else block_notify_list
+            )
             self.done_remote_allocate_req_dict[transfer_id] = RemoteAllocInfo(
-                block_ids=(
-                    [block_notify_list]
-                    if isinstance(block_notify_list[0], int)
-                    else block_notify_list
+                block_ids=block_ids,
+                skip_blocks=_parse_skip_blocks(
+                    data.get("skip_blocks"), block_ids, transfer_id
+                ),
+                consumer_dcp=_parse_consumer_dcp(data.get(WRITE_DCP_KEY), transfer_id),
+                consumer_broadcast=_parse_consumer_broadcast(
+                    data.get(WRITE_DCP_BROADCAST_KEY), block_ids, transfer_id
                 ),
                 decode_dp_rank=decode_dp_rank,
             )
 
+    def _handle_write_terminal_message(self, data: dict, cancelled: bool) -> None:
+        assert get_role() != ROLE.PRODUCER
+        transfer_id = data["transfer_id"]
+        expected = int(data["num_writers"])
+        rank = int(data["writer_rank"])
+        if expected < 1 or rank < 0:
+            raise MoRIIOError("Invalid WRITE terminal contributor")
+        with self.lock:
+            if transfer_id in self._completed_write_terminals:
+                return
+            previous = self._write_terminal_expected.setdefault(transfer_id, expected)
+            if previous != expected:
+                raise MoRIIOError("Inconsistent WRITE terminal contributor count")
+            contributors = self._write_terminal_contributors.setdefault(transfer_id, {})
+            if rank in contributors and contributors[rank] != cancelled:
+                raise MoRIIOError("Conflicting WRITE terminal contributor state")
+            contributors[rank] = cancelled
+            if len(contributors) < expected:
+                return
+            if len(contributors) != expected:
+                raise MoRIIOError("Too many WRITE terminal contributors")
+            (
+                self.failed_write_cache_req_ids
+                if any(contributors.values())
+                else self.done_write_cache_req_ids
+            ).append(transfer_id)
+            del self._write_terminal_contributors[transfer_id]
+            del self._write_terminal_expected[transfer_id]
+            self._completed_write_terminals[transfer_id] = None
+            while len(self._completed_write_terminals) > _MAX_TERMINAL_TRANSFER_IDS:
+                self._completed_write_terminals.popitem(last=False)
+
     def _handle_write_done_message(self, data: dict):
+        if "writer_rank" in data:
+            self._handle_write_terminal_message(data, cancelled=False)
+            return
         assert get_role() != ROLE.PRODUCER, (
             "Only decode can get WRITE completion messages"
         )
@@ -1117,12 +1608,16 @@ class MoRIIOWrapper:
         )
         transfer_id = data["transfer_id"]
         consumer_tp_size = int(data.get("consumer_tp_size", 1))
-        if consumer_tp_size <= 0:
+        readers = int(data.get("readers", 0))
+        if consumer_tp_size <= 0 or readers < 0:
             raise MoRIIOError(
-                f"Invalid consumer_tp_size in release message: {consumer_tp_size}"
+                f"Invalid consumer_tp_size {consumer_tp_size} / readers "
+                f"{readers} in release message"
             )
         with self.lock:
-            self.done_req_ids.append(MoRIIOTransferAck(transfer_id, consumer_tp_size))
+            self.done_req_ids.append(
+                MoRIIOTransferAck(transfer_id, consumer_tp_size, readers)
+            )
             self.done_remote_allocate_req_dict.pop(transfer_id, None)
             self._mark_transfer_terminal_locked(transfer_id)
 

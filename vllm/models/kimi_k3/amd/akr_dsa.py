@@ -63,6 +63,16 @@ FLYDSL_SPARSE_ROWS = ((43, 85), (129, 215))
 
 def on(name: str) -> bool:
     """Whether kernel `name` runs: its route is on and its env switch is not 0."""
+    from vllm import envs
+
+    # These entries hardcode 656B KV or BF16 Q. The standard path handles
+    # 576B cache insertion and FP8 query preparation for ShardQ, including decode.
+    if (envs.VLLM_ROCM_MLA_FP8_KV or envs.VLLM_ROCM_DCP_SHARDQ) and name in (
+        "PROLOGUE",
+        "QGATHER",
+        "SPARSE_MLA",
+    ):
+        return False
     if os.environ.get(f"VLLM_KIMI_AKR_{name}", "1").strip().lower() in (
         "0",
         "false",
@@ -519,6 +529,8 @@ def prologue_static_ok(w) -> bool:
 def qgather_static_ok(w) -> bool:
     if not on("QGATHER"):
         return False
+    if getattr(w, "dcp_q_replicate", False):
+        return not _fallback("QGATHER", "DCP query projection is replicated")
     why = _eligible_deployment()
     if why is None:
         if qgather_comm() is None:

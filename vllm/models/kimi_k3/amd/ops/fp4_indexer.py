@@ -250,6 +250,8 @@ def quantize_queries(
     """Quantize [rows, heads, 128] without folding scales into head weights."""
     payload, scales = _query_buffers(q)
     rows, heads, _ = q.shape
+    # Four programs cover all 64 scale slots, including padded heads.
+    heads_per_program = 16
     if rows:
         _quantize_query[(rows, 64 // heads_per_program)](
             q, payload, scales, q.stride(0), q.stride(1), heads, heads_per_program
@@ -311,7 +313,7 @@ def store_keys_and_reset(
     if out.ndim != 2 or out.dtype != torch.int32 or out.stride(1) != 1:
         raise ValueError("Top-k output requires contiguous int32 rows")
     norm = norm_weight is not None
-    if norm and (
+    if norm_weight is not None and (
         norm_bias is None
         or norm_weight.shape != (128,)
         or norm_bias.shape != (128,)

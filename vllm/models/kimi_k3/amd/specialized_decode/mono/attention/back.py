@@ -296,7 +296,7 @@ def stage_reduce(c, task):
 def stage_treduce(c, t, mi, per):
     """``stage_reduce`` of a token-major slicing CTA (``layer.OPT_AR_TOK``,
     ``kda.tok_stages``): token t's columns 128 mi per .. 128 (mi + 1) per ->
-    bf16 delta in LDS [slice][column]; then timeline point 1."""
+    bf16 delta in LDS ``[slice][column]``; then timeline point 1."""
     s, tid = c["S"], c["tid"]
     n = per * (COLS // 2)
     for i in range_constexpr((n + THREADS - 1) // THREADS):

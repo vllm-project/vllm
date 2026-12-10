@@ -83,7 +83,7 @@ def _unit_loads(lane, wave, j, xr, ldx, m, wr, ldw, nrows, nb, n, per):
 
 
 def tile_acc(lane, wave, x, ldx, m, w, ldw, nrows, nb, k):
-    """This wave's K share of the task: a [m_tiles][nb] grid of 16x16 f32
+    """This wave's K share of the task: a ``[m_tiles][nb]`` grid of 16x16 f32
     accumulators (lane l, element e: weight row 4 (l / 16) + e, token l % 16).
     ``w`` points at the task's first weight row, ``nrows`` rows are valid."""
     u, per, n = _units(k)

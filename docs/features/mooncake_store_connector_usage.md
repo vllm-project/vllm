@@ -495,6 +495,15 @@ restart recovery or forced teardown during transfers.
 
 ## Notes
 
+### Load Failure Recovery
+
+With `kv_load_failure_policy="recompute"`, a reported load failure disables
+further external lookup for that request until it finishes, including after
+preemption. GPU prefix-cache reuse and stores remain available; other requests
+and shared store metadata are unaffected. The `"fail"` policy still terminates
+affected requests. A worker error that terminates the engine instead of reporting
+a load failure cannot be recovered by this policy.
+
 ### Reproducible Block Hashes Across Processes
 
 The `MooncakeStoreConnector` relies on consistent block hashes across all vLLM processes sharing the distributed store. Block hashes chain from `NONE_HASH`, which is derived from a fixed default seed, so identical prompts produce identical block hashes across processes by default — enabling cross-process prefix cache hits without extra configuration.

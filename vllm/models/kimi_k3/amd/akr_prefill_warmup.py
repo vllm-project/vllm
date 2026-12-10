@@ -3,10 +3,11 @@
 """Start-up warm-up of the prefill routes (compile every variant before serving:
 `compile_watch` arms afterwards).
 
-`run(vllm_config)` is called once per worker after the model is loaded and its CUDA
-graphs are captured (gpu_worker.py); it touches only scratch buffers it allocates (the
-KDA state / conv rows it writes are its own dummy rows), then arms
-`amd_kernels.compile_watch`, which logs any later amd_kernels compile. Failures are
+`run(vllm_config)` is called once per worker after model loading, before KV allocation
+and CUDA graph capture (gpu_worker.py); it touches only scratch buffers it allocates
+(the KDA state / conv rows it writes are its own dummy rows). The
+`amd_kernels.compile_watch` monitor is armed separately after graph capture.
+Failures are
 logged, never raised: an unwarmed variant compiles on its first real use (as without
 this call). Nothing happens with every route off.
 """
@@ -147,6 +148,7 @@ def warm_kda(layer) -> None:
     torch.accelerator.synchronize()
 
 
+@torch.inference_mode()
 def run(vllm_config) -> None:
     if not akr_config.routes():
         return
@@ -166,6 +168,12 @@ def run(vllm_config) -> None:
         logger.info("amd_kernels prefill routes warmed up")
     except Exception:  # noqa: BLE001
         logger.warning("amd_kernels prefill warm-up failed", exc_info=True)
+
+
+def arm_compile_watch() -> None:
+    """Report unexpected runtime compiles after all startup profiling/capture."""
+    if not akr_config.routes():
+        return
     try:
         # every route's variants are compiled by now: log any later compile
         from amd_kernels import compile_watch

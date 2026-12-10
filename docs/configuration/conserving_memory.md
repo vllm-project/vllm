@@ -25,6 +25,44 @@ llm = LLM(model="ibm-granite/granite-3.1-8b-instruct", tensor_parallel_size=2)
 
     You can convert the model checkpoint to a sharded checkpoint using [examples/features/sharded_state/load_sharded_state_offline.py](../../examples/features/sharded_state/load_sharded_state_offline.py). The conversion process might take some time, but later you can load the sharded checkpoint much faster. The model loading time should remain constant regardless of the size of tensor parallelism.
 
+### ROCm communication buffers
+
+The Torch distributed backend and PyNccl can allocate separate RCCL buffers for
+the same parallel group. Two opt-in settings reuse the existing PyNccl
+communicator for operations that otherwise use the Torch backend:
+
+```bash
+export VLLM_ROCM_ALL_GATHER_USE_PYNCCL=1
+export VLLM_DCP_A2A_USE_PYNCCL=1
+```
+
+Both default to disabled. The first covers ROCm all-gather, including nonzero
+dimensions, with a Torch fallback for unsupported dtypes or unavailable PyNccl.
+The second covers packed DCP all-to-all using grouped send/recv and falls back
+when PyNccl is unavailable. Neither removes the parallel groups or changes their
+membership. Other operations can still initialize the Torch backend.
+
+Validate latency and bandwidth for your message sizes before enabling these
+settings. `NCCL_BUFFSIZE` can independently reduce RCCL buffer sizes, but smaller
+buffers may hurt communication performance; vLLM does not override its default.
+On 8x MI355X, `NCCL_BUFFSIZE=1048576` cut one 8-rank RCCL communicator from
+1.90 GiB to 0.87 GiB, and all-gather / all-to-all / all-reduce at 128 MiB to
+1 GiB ran 2% / 2% / 8% slower. Lowering `NCCL_MAX_NCHANNELS` saves more memory
+but made the same collectives 2x to 5x slower.
+
+Two more opt-in settings cap large transient buffers of DCP prefill on ROCm:
+
+```bash
+# DCP all-to-all combine in fixed chunks of rows (eager only).
+export VLLM_ROCM_DCP_A2A_CHUNK_ROWS=2048
+# Sparse-MLA DCP prefill KV gather, a few requests at a time.
+export VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES=536870912
+```
+
+Both default to off and change only how the work is split. The chunked combine
+gives bitwise the same output. The grouped KV gather differs by at most one bf16
+ULP, which is the attention kernel's own variation with the number of rows.
+
 ## Quantization
 
 Quantized models take less memory at the cost of lower precision.

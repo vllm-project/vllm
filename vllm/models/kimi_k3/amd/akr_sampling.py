@@ -11,11 +11,16 @@
 * `markov_gumbel_fused` for `DSparkSpeculator._sample_sequential` (switch `MARKOV`):
   all k steps of the Markov bias GEMV + add + Gumbel argmax in one persistent launch of
   co-resident workgroups (nothing else may hold CUs of the device while it runs: the
-  draft graph is single-stream), up to `markov_max_rows` requests, one zeroed scratch
-  buffer per device (allocated in `setup_speculator`, never inside a capture). It
-  writes `draft_tokens` and the draft logits cache (honouring
-  `DraftLogitsCache.row_mapping`) exactly where vLLM's loop does, so both the
-  `synthetic` and the `block` rejection samplers read the same cache.
+  draft graph is single-stream), up to `markov_max_rows` (48) requests a launch, one
+  zeroed scratch buffer per device (allocated in `setup_speculator`, never inside a
+  capture). A step of more requests (up to `max_num_reqs`) runs as launches of at
+  most 48 requests (`row_chunks`), in order on the one stream with the one scratch:
+  a request's k steps, its state (temperature, seed, cache row: through its
+  `idx_mapping`) and its draws (keyed by its seed and position) stay in one launch,
+  so the draws are those of one launch over all requests. It writes `draft_tokens`
+  and the draft logits cache (honouring `DraftLogitsCache.row_mapping`) exactly where
+  vLLM's loop does, so both the `synthetic` and the `block` rejection samplers read
+  the same cache.
 """
 
 import torch
@@ -87,20 +92,24 @@ def _markov_reason(spec) -> str | None:
     return None
 
 
-def _markov_args(spec, base: torch.Tensor, n: int, scratch: torch.Tensor) -> tuple:
+def _markov_args(
+    spec, base: torch.Tensor, n: int, scratch: torch.Tensor, start: int = 0
+) -> tuple:
     """`markov_gumbel_fused`'s arguments of an `n`-request step over `base`
-    [n, k, V]."""
+    [n, k, V], or of the requests `start` .. `start + n` of a step (one launch of
+    `markov_sequential`'s, `base` its rows)."""
     head = spec.model.model.markov_head
-    num_sample = n * spec.num_speculative_steps
+    k = spec.num_speculative_steps
+    first, end = start * k, (start + n) * k
     return (
         base,
         head.markov_w1.weight,
         head.markov_w2.weight,
         spec.input_buffers.input_ids,
-        spec._anchor_idx,
-        spec.draft_tokens,
-        spec.sample_idx_mapping[:num_sample].view(n, -1),
-        spec.sample_pos[:num_sample].view(n, -1),
+        spec._anchor_idx[start:],
+        spec.draft_tokens[start:],
+        spec.sample_idx_mapping[first:end].view(n, -1),
+        spec.sample_pos[first:end].view(n, -1),
         spec.temperature,
         spec.seeds,
         spec.draft_logits.values,
@@ -181,8 +190,15 @@ def setup_speculator(spec) -> None:
         markov_gumbel_fused_unsupported_reason,
         scratch,
         max_rows,
+        spec.max_num_reqs,
     )
-    logger.info("amd_kernels sampling: fused Markov chain (k=%d, n<=%d)", k, max_rows)
+    logger.info(
+        "amd_kernels sampling: fused Markov chain (k=%d, n<=%d a launch, up to %d "
+        "requests)",
+        k,
+        max_rows,
+        spec.max_num_reqs,
+    )
 
 
 def markov_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
@@ -191,19 +207,27 @@ def markov_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
     state = getattr(spec, "_akr_markov", None)
     if state is None:
         return False
-    fused, reason_of, scratch, max_rows = state
-    if not 1 <= num_reqs <= max_rows:
+    fused, reason_of, scratch, max_rows, max_reqs = state
+    if not 1 <= num_reqs <= max_reqs:
         return False
     k = spec.num_speculative_steps
     num_sample = num_reqs * k
     sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
     base = spec.model.compute_draft_logits(sample_hidden)
-    args = None
+    calls = None
     if base.dim() == 2 and base.shape[0] == num_sample and base.is_contiguous():
-        args = _markov_args(spec, base.view(num_reqs, k, -1), num_reqs, scratch)
-    if args is None or akr_config.call_unsupported("sampling", reason_of(*args)):
+        base3 = base.view(num_reqs, k, -1)
+        # launches of at most max_rows requests; every one checked before the first
+        calls = [
+            _markov_args(spec, base3[s:e], e - s, scratch, s)
+            for s, e in akr_nonlayer.row_chunks(num_reqs, max_rows)
+        ]
+    if calls is None or any(
+        akr_config.call_unsupported("sampling", reason_of(*args)) for args in calls
+    ):
         return _stock_tail(spec, num_reqs, sample_hidden, base)
-    fused(*args)
+    for args in calls:
+        fused(*args)
     return True
 
 

@@ -5,6 +5,8 @@ chain (kimi_k3_kda_fb_proj -> AITER kda_fused_recurrent_spec_decode) on real K3 
 shapes, random weights."""
 
 import types
+from functools import partial
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -112,3 +114,103 @@ def test_warm_up_runs(t):
 
     layer, _ = _layer(torch.device("cuda"))
     akr_kda.warm_up(layer, t)  # compiles both variants, launches on a padding sequence
+
+
+def test_recoverssm_consumer_graph_and_commit(monkeypatch):
+    """Drive the real post-projection caller and sampling commit on a ragged K4 step."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.forward_context import override_forward_context
+    from vllm.models.kimi_k3.amd import akr_kda, kda
+    from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
+        KDARecoverSSMCommitContext,
+        KDARecoverSSMRecords,
+    )
+
+    if not hasattr(akr_kda._lib(), "kda_verify_rmsnorm"):
+        pytest.skip("needs amd-kernels compact verification")
+    if not akr_kda._lib().available():
+        pytest.skip("needs gfx950 and FlyDSL")
+    batch, window, rows = 6, 5, 30
+    device = torch.device("cuda")
+    layer, rng = _layer(device)
+    layer.prefix = "kda"
+    layer.num_spec = window - 1
+    layer.use_recoverssm = True
+    layer.local_projection_size = LP
+    layer.use_aiter_decode = False
+    layer.decode_conv1d_weight = layer.decode_norm_weight = None
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=rng, device=device).mul_(0.25)
+
+    layer.conv1d = types.SimpleNamespace(weight=rand(3 * LP, 1, 4), bias=None)
+    cfg = VllmConfig()
+    cfg.compilation_config.custom_ops = ["none", "+fused_rms_norm_gated"]
+    with set_current_vllm_config(cfg):
+        layer.o_norm = kda.FusedRMSNormGated(D, activation="sigmoid", device=device)
+    layer.o_norm.weight.data.fill_(1)
+    projected = rand(rows, 6288).bfloat16()
+    qkv = projected[:, : 3 * LP]
+    out_gate = projected[:, 3 * LP : 4 * LP].view(rows, NH, D)
+    beta = projected[:, 4 * LP + D : 4 * LP + D + NH].unsqueeze(0)
+    gate = rand(1, rows, NH, D).bfloat16()
+    slots = torch.arange(batch, 0, -1, device=device, dtype=torch.int32)
+    cu = torch.arange(0, rows + 1, window, device=device, dtype=torch.int32)
+    meta = kda.GDNAttentionMetadata(
+        0,
+        0,
+        0,
+        0,
+        batch,
+        rows,
+        rows,
+        spec_sequence_masks=torch.ones_like(slots, dtype=torch.bool),
+        spec_query_start_loc=cu,
+        spec_state_indices_tensor=slots[:, None],
+        num_accepted_tokens=torch.ones_like(slots),
+    )
+    conv = rand(batch + 1, 3 * LP, window + 2).bfloat16()
+    if not kda.is_conv_state_dim_first():
+        conv = conv.transpose(-1, -2).contiguous()
+    state = rand(batch + 1, NH, D, D)
+    results = []
+    launch = Mock(wraps=akr_kda._lib().kda_verify_rmsnorm)
+    monkeypatch.setattr(akr_kda._lib(), "kda_verify_rmsnorm", launch)
+    for enabled in (False, True):
+        cu.copy_(torch.arange(0, rows + 1, window, device=device, dtype=torch.int32))
+        layer._akr_recoverssm = enabled
+        layer.kv_cache = (conv.clone(), state.clone())
+        layer.recoverssm_records = KDARecoverSSMRecords.allocate(
+            batch + 1, NH, window, D, torch.bfloat16, device
+        )
+        out = torch.empty_like(gate)
+        with override_forward_context(
+            types.SimpleNamespace(attn_metadata={"kda": meta})
+        ):
+            forward = partial(
+                kda.KimiK3DeltaAttention._forward, layer, qkv, gate, out_gate, beta, out
+            )
+            if not enabled:
+                forward()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                forward()
+        layer.kv_cache[0].copy_(conv)
+        layer.recoverssm_records.correction.fill_(-17)
+        layer.recoverssm_records.key_gate.fill_(-17)
+        # Graph shape stays fixed as the live token count drops to 20.
+        cu.copy_(torch.tensor([0, 1, 3, 6, 10, 15, 20], dtype=torch.int32))
+        graph.replay()
+        assert launch.called == enabled
+        assert torch.equal(layer.kv_cache[1], state)
+        commit = KDARecoverSSMCommitContext.create(
+            [layer], spec_query_len=window, max_num_reqs=batch, backend="triton"
+        )
+        commit.commit(torch.arange(batch, device=device, dtype=torch.int32), slots, cu)
+        results.append((out[:, :20], layer.recoverssm_records, layer.kv_cache))
+    (a, ra, ca), (b, rb, cb) = results
+    torch.testing.assert_close(a, b, atol=0.025, rtol=0.016)
+    torch.testing.assert_close(ra.correction, rb.correction, atol=3e-5, rtol=2e-4)
+    assert torch.equal(ra.key_gate, rb.key_gate)
+    assert torch.equal(ca[0], cb[0])
+    torch.testing.assert_close(ca[1], cb[1], atol=3e-5, rtol=2e-4)

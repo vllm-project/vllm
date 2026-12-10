@@ -5,7 +5,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -59,6 +59,9 @@ def _positive_finite_timeout(name: str, value: Any) -> float:
 class MoRIIOTransferAck(NamedTuple):
     transfer_id: TransferId
     consumer_tp_size: int = 1
+    # Releases the producer rank gets for this transfer; 0 derives the count
+    # from the two TP sizes.
+    readers: int = 0
 
 
 @dataclass
@@ -84,6 +87,18 @@ class WriteTask:
 
 
 @dataclass
+class WriteCancelTask:
+    request_id: ReqId
+    transfer_id: TransferId
+    remote_notify_port: int
+    remote_ip: str
+    multi_pod_hosts: list[str]
+    remote_dp_size_local: int
+    remote_dp_size: int
+    tp_mapping: "MoRIIOWriteTPMapping | None" = None
+
+
+@dataclass
 class LayerTransferPlan:
     """Plan for transferring a single layer."""
 
@@ -102,6 +117,20 @@ class RemoteAllocInfo:
     """Information about remote block allocation."""
 
     block_ids: BlockIds | None
+    # Per group: leading blocks of block_ids that the decoder already has
+    # from its prefix cache. None means write every block.
+    skip_blocks: list[int] | None = None
+    # The decode's (DCP size, interleave) from the notify; None from a decode
+    # that does not send it. (0, 0) marks a value that did not parse.
+    consumer_dcp: tuple[int, int] | None = None
+    # The prefill DCP size the decode broadcasts for, and per group whether
+    # it broadcasts that group (WRITE_DCP_BROADCAST_KEY); None: no broadcast.
+    consumer_broadcast: tuple[int, list[bool]] | None = None
+    # The DCP size the producer fans the DCP-sharded groups out over (1: TP
+    # rank to TP rank); None until the first write of the transfer decides.
+    dcp_fanout: int | None = None
+    # VLLM_MORIIO_LOG_WRITE_BYTES: layer -> [blocks, bytes] posted.
+    write_bytes: dict[str, list[int]] | None = None
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
@@ -146,6 +175,9 @@ class MoRIIOAgentMetadata(
     # Tokens per block of each attention layer. Hybrid models size attention
     # blocks to the recurrent-state page, which depends on the TP size.
     attention_block_sizes: dict[str, int] = {}
+    # How DCP-sharded layers spread tokens over this engine's DCP ranks.
+    dcp_size: int = 1
+    cp_kv_cache_interleave_size: int = 1
 
 
 class RoleManager:
@@ -310,6 +342,7 @@ class MoRIIOConfig:
     post_batch_size: int = -1
     num_workers: int = 1
     backend: str = "rdma"
+    use_dmabuf_kv: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> "MoRIIOConfig":
@@ -362,6 +395,14 @@ class MoRIIOConfig:
                 "must be one of 'rdma' or 'xgmi'."
             )
 
+        use_dmabuf_kv = extra_config.get("use_dmabuf_kv", False)
+        if not isinstance(use_dmabuf_kv, bool):
+            raise ValueError(
+                "kv_connector_extra_config.use_dmabuf_kv must be a boolean"
+            )
+        if use_dmabuf_kv and backend != "rdma":
+            raise ValueError("use_dmabuf_kv requires the RDMA backend")
+
         transfer_timeout = _positive_finite_timeout(
             "kv_connector_extra_config.transfer_timeout",
             extra_config.get(
@@ -408,6 +449,7 @@ class MoRIIOConfig:
             post_batch_size=int(extra_config.get("post_batch_size", -1)),
             num_workers=int(extra_config.get("num_workers", 1)),
             backend=backend,
+            use_dmabuf_kv=use_dmabuf_kv,
             transfer_timeout=transfer_timeout,
             defer_timeout=defer_timeout,
             recv_abort_timeout=recv_abort_timeout,
@@ -508,6 +550,79 @@ def get_peer_zmq_from_request_id(request_id: str, is_producer: bool) -> str | No
     return m.group(1)
 
 
+# kv_transfer_params key a READ consumer adds to its own snapshot (see
+# ReqMeta.read_tokens).
+READ_TOKENS_KEY = "_moriio_read_tokens"
+# kv_transfer_params keys of a READ consumer that fans its DCP-sharded groups
+# out over the producer's DCP ranks (see ReqMeta.remote_dcp_size).
+REMOTE_DCP_KEY = "_moriio_remote_dcp_size"
+READ_SOURCES_KEY = "_moriio_read_sources"
+
+
+def resolve_moriio_dcp_fanout(
+    *,
+    mode: str,
+    producer_tp_size: int,
+    producer_dcp_size: int,
+    producer_interleave: int,
+    consumer_tp_size: int,
+    consumer_dcp_size: int,
+    consumer_interleave: int,
+    dcp_block_sizes: Collection[int],
+    supports_fanout: bool,
+) -> int:
+    """The producer DCP size the DCP-sharded groups fan out over, or 1 to move
+    every group TP rank to TP rank.
+
+    Fan-out pairs a DCP1 consumer with a producer whose DCP group is its whole
+    TP group and whose interleave is the block size: every producer block then
+    holds whole consumer blocks. Raises MoRIIOError for any other pair whose
+    DCP layouts differ. ``mode`` ("READ" or "WRITE") only names the transfer
+    in the error.
+    """
+    pair = (
+        f"prefill TP{producer_tp_size} DCP{producer_dcp_size} interleave "
+        f"{producer_interleave} -> decode TP{consumer_tp_size} "
+        f"DCP{consumer_dcp_size} interleave {consumer_interleave}"
+    )
+    if producer_dcp_size == consumer_dcp_size:
+        if consumer_dcp_size > 1 and producer_interleave != consumer_interleave:
+            raise MoRIIOError(f"MoRIIO {mode}: DCP interleave differs ({pair})")
+        return 1
+    if consumer_dcp_size != 1 or producer_dcp_size < 1:
+        raise MoRIIOError(
+            f"MoRIIO {mode}: unsupported DCP pair ({pair}); a DCP-sharded "
+            "prefill needs an equal-DCP or a DCP1 decode"
+        )
+    if not supports_fanout:
+        raise MoRIIOError(
+            f"MoRIIO {mode}: DCP fan-out ({pair}) is only implemented for hybrid "
+            "models with several attention groups"
+        )
+    if producer_tp_size != consumer_tp_size or producer_dcp_size != producer_tp_size:
+        raise MoRIIOError(
+            f"MoRIIO {mode}: DCP fan-out ({pair}) needs equal TP sizes and a "
+            "prefill DCP group spanning its TP group"
+        )
+    if not dcp_block_sizes or any(b != producer_interleave for b in dcp_block_sizes):
+        raise MoRIIOError(
+            f"MoRIIO {mode}: DCP fan-out ({pair}) needs the prefill interleave "
+            "to equal the block size of every DCP-sharded group "
+            f"({sorted(set(dcp_block_sizes))})"
+        )
+    return producer_dcp_size
+
+
+# Optional keys of the WRITE consumer's remote_blocks notify. An old producer
+# ignores them.
+# [DCP size, cp_kv_cache_interleave_size] of the decode.
+WRITE_DCP_KEY = "dcp"
+# [prefill DCP size, per transfer group: whether the decode broadcasts it]:
+# the decode gets only the peer prefill rank's blocks of the DCP-sharded
+# groups, and its TP group broadcasts the rest before the first forward.
+WRITE_DCP_BROADCAST_KEY = "dcp_broadcast"
+
+
 @dataclass
 class ReqMeta:
     """Metadata for a single request."""
@@ -530,13 +645,27 @@ class ReqMeta:
     multi_pod_hosts: list[str] = field(default_factory=list)
     # Per-pod DP size; 0 means fallback to remote_dp_size.
     remote_dp_size_local: int = 0
+    # READ consumer, VLLM_MORIIO_LOG_READ_BYTES only: (prompt, local hit,
+    # external) tokens of the scheduler step that planned the read.
+    read_tokens: tuple[int, int, int] | None = None
+    # READ consumer at DCP1 under a DCP-sharded producer: the producer's DCP
+    # size; 1 reads every group from the peer TP rank.
+    remote_dcp_size: int = 1
+    # Per payload group, the producer TP rank each block is read from; an
+    # empty list reads the group from the peer TP rank.
+    read_sources: list[list[int]] | None = None
 
 
 class MoRIIOConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
         self.reqs_to_save: dict[ReqId, ReqMeta] = {}
+        self.reqs_to_cancel: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
+        # WRITE consumer under a DCP-sharded producer: per request, (transfer
+        # group, decode blocks, TP rank that received each) to broadcast over
+        # the TP group before the request's first forward.
+        self.reqs_to_broadcast: dict[ReqId, list[tuple[int, list[int], list[int]]]] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
     def __repr__(self):
@@ -650,6 +779,9 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
             remote_dp_rank=kv_transfer_params.get("remote_dp_rank", 0),
             multi_pod_hosts=_pod_hosts,
             remote_dp_size_local=_remote_dp_size_local,
+            read_tokens=kv_transfer_params.get(READ_TOKENS_KEY),
+            remote_dcp_size=int(kv_transfer_params.get(REMOTE_DCP_KEY) or 1),
+            read_sources=kv_transfer_params.get(READ_SOURCES_KEY),
         )
         if write_mode:
             self.reqs_to_save[request_id] = _req

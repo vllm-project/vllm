@@ -445,6 +445,7 @@ def test_secondary_hash_block_stored_metadata() -> None:
         gpu_block_ids,
         [cpu_block.block_id],
         block_meta,
+        store_hashes=sched._snapshot_store_hashes(gpu_block_ids),
     )
 
     primary_event_hash = maybe_convert_block_hash(get_block_hash(primary_hash))
@@ -622,6 +623,7 @@ def test_mamba_block_size_not_scaled() -> None:
     sched._process_store_completion(
         gpu_block_ids=[gpu_blk.block_id],
         cpu_block_ids=[cpu_blk.block_id],
+        store_hashes=sched._snapshot_store_hashes([gpu_blk.block_id]),
     )
 
     events = list(sched.take_events())
@@ -667,6 +669,7 @@ def test_multi_group_fa_block_stored_group_idx() -> None:
         sched._process_store_completion(
             gpu_block_ids=[gpu_blk.block_id],
             cpu_block_ids=[cpu_blk.block_id],
+            store_hashes=sched._snapshot_store_hashes([gpu_blk.block_id]),
         )
 
     events = list(sched.take_events())

@@ -137,6 +137,14 @@ if TYPE_CHECKING:
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
+    VLLM_ROCM_ALL_GATHER_USE_PYNCCL: bool = False
+    VLLM_DCP_A2A_USE_PYNCCL: bool = False
+    VLLM_ROCM_DCP_A2A_CHUNK_ROWS: int = 0
+    VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES: int = 0
+    VLLM_ROCM_DCP_FORCE_KVGATHER: bool = False
+    VLLM_ROCM_DCP_SHARDQ: bool = False
+    VLLM_ROCM_MLA_FP8_KV: bool = False
+    VLLM_ROCM_DCP_SHARDQ_FP8_Q: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_DCP_AITER_ALLGATHER: bool = False
@@ -146,6 +154,7 @@ if TYPE_CHECKING:
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS: bool = True
     VLLM_SWA_FINE_GRAINED_PREFIX_HITS_LOG: bool = False
     VLLM_PREFILL_CADENCE_NO_ESCAPE: bool = False
+    VLLM_PREFILL_ADMISSION_SHARE: float = 0.0
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -233,6 +242,13 @@ if TYPE_CHECKING:
     VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_ROCM_K31_MEGA_MOE_MTPR: int = 0
+    VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR: int = 0
+    VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS: int = 1024
+    VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS: int = 256
+    VLLM_ROCM_K31_LATENT_UP_PROJ_DP: bool = False
+    VLLM_ROCM_K31_SHARED_EXPERT_DP: bool = False
+    VLLM_ROCM_K31_SHARED_EXPERT_MXFP4: bool = False
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K3_INDEXER_LOGITS: bool = True
@@ -327,6 +343,12 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
+    VLLM_MORIIO_READ_SKIP_LOCAL_HIT: bool = True
+    VLLM_MORIIO_LOG_READ_BYTES: bool = False
+    VLLM_MORIIO_DCP_FANOUT_DIRECT: bool = False
+    VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT: bool = True
+    VLLM_MORIIO_LOG_WRITE_BYTES: bool = False
+    VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT: bool = False
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
@@ -1343,6 +1365,42 @@ environment_variables: dict[str, Callable[[], Any]] = {
         .lower()
         in ("1", "true")
     ),
+    # Opt in to reusing PyNccl for ROCm all-gather on any dimension. Falls back
+    # to the Torch backend if PyNccl is unavailable or the dtype is unsupported.
+    "VLLM_ROCM_ALL_GATHER_USE_PYNCCL": lambda: (
+        os.getenv("VLLM_ROCM_ALL_GATHER_USE_PYNCCL", "0").lower() in ("1", "true")
+    ),
+    # Opt in to grouped PyNccl send/recv for DCP packed all-to-all, reusing
+    # the DCP communicator instead of initializing the Torch NCCL/RCCL backend.
+    "VLLM_DCP_A2A_USE_PYNCCL": lambda: (
+        os.getenv("VLLM_DCP_A2A_USE_PYNCCL", "0").lower() in ("1", "true")
+    ),
+    # Eager DCP all-to-all combine in chunks of this many rows (0 = one shot).
+    # Keeps the two packed buffers at a fixed size instead of ~1 GiB per large
+    # prefill step, which fragments the caching allocator.
+    "VLLM_ROCM_DCP_A2A_CHUNK_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_DCP_A2A_CHUNK_ROWS", "0")
+    ),
+    # ROCm sparse-MLA DCP prefill KV gather: gather a few requests at a time so
+    # the gathered buffer stays near this many bytes (0 = all requests at once).
+    "VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES": lambda: int(
+        os.getenv("VLLM_ROCM_DCP_KVGATHER_CHUNK_BYTES", "0")
+    ),
+    # Diagnostic override for sparse-MLA DCP prefill. Keep the 4-GiB safety
+    # bound, but select KV gather even when its byte-cost heuristic loses to
+    # query gather + output/LSE combine. This isolates the latter's peak
+    # memory and is not a production performance default.
+    "VLLM_ROCM_DCP_FORCE_KVGATHER": lambda: bool(
+        int(os.getenv("VLLM_ROCM_DCP_FORCE_KVGATHER", "0"))
+    ),
+    "VLLM_ROCM_DCP_SHARDQ": lambda: bool(int(os.getenv("VLLM_ROCM_DCP_SHARDQ", "0"))),
+    # Standard per-tensor E4M3 Q/KV, independently selectable from ShardQ.
+    "VLLM_ROCM_MLA_FP8_KV": lambda: bool(int(os.getenv("VLLM_ROCM_MLA_FP8_KV", "0"))),
+    # Static per-tensor E4M3 Q for the 576B ShardQ MLA path, including decode.
+    # Must be enabled with ShardQ; OFF retains its existing precision.
+    "VLLM_ROCM_DCP_SHARDQ_FP8_Q": lambda: bool(
+        int(os.getenv("VLLM_ROCM_DCP_SHARDQ_FP8_Q", "1"))
+    ),
     # Use AITER's CustomAllreduce as the custom-allreduce backend inside vLLM's
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
     "VLLM_ROCM_USE_AITER_CUSTOM_AR": lambda: (
@@ -1398,6 +1456,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # never drains, so without this the interval is not applied.
     "VLLM_PREFILL_CADENCE_NO_ESCAPE": lambda: (
         os.getenv("VLLM_PREFILL_CADENCE_NO_ESCAPE", "0").lower() in ("true", "1")
+    ),
+    # shortest_prefill_first with cache-aware admission: when no waiting
+    # request yields an admission reserve, keep this share of a step's token
+    # budget for the waiting queue instead of the running prefills.
+    # 0 disables it (default).
+    "VLLM_PREFILL_ADMISSION_SHARE": lambda: float(
+        os.getenv("VLLM_PREFILL_ADMISSION_SHARE", "0")
     ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops
@@ -1843,6 +1908,50 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
     ),
+    # Kimi-K3 routed experts on AITER MegaMoEV2 (--moe-backend aiter_mega_moe,
+    # vllm/models/kimi_k3/amd/mega_moe.py). Capacity in rows per rank: 1024,
+    # 1280 (both need an aiter that supports them) or a power of two; 0 picks
+    # max(2048, the next power of two of a full batch's share).
+    "VLLM_ROCM_K31_MEGA_MOE_MTPR": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_MTPR", "0")
+    ),
+    # Separate main-path workspace from the full large-input capacity.
+    # 0 keeps the existing shared capacity; smaller values require large-M.
+    "VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_MAIN_MTPR", "0")
+    ),
+    # Calls of at least this many rows per rank take aiter's large-input path
+    # when it was built (AITER_MEGA_LARGE_M=1); never under graph capture.
+    "VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_LARGE_M_MIN_ROWS", "1024")
+    ),
+    # Calls of at most this many rows per rank take aiter's small-input path
+    # when it was built (AITER_MEGA_SMALL_M=1). 0 turns it off.
+    "VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_ROCM_K31_MEGA_MOE_SMALL_M_MAX_ROWS", "256")
+    ),
+    # Sequence-parallel prefill with MegaMoE (VLLM_K3_SP_PREFILL=1 and
+    # --moe-backend aiter_mega_moe): MegaMoE returns whole latent rows for each
+    # rank's own tokens, so the routed latent RMSNorm and up_proj run on those
+    # rows with a full up_proj copy per rank (+~4.7 GB). This drops the latent
+    # column reduce-scatter. Has no effect without MegaMoE.
+    "VLLM_ROCM_K31_LATENT_UP_PROJ_DP": lambda: bool(
+        int(os.getenv("VLLM_ROCM_K31_LATENT_UP_PROJ_DP", "0"))
+    ),
+    # Needs VLLM_ROCM_K31_LATENT_UP_PROJ_DP=1. The shared experts also run on
+    # own rows, from a full copy of their weights per rank (bf16 by default,
+    # +~24 GB; see VLLM_ROCM_K31_SHARED_EXPERT_MXFP4). This drops the shared
+    # input all-gather and the output reduce-scatter, so the MoE block has no
+    # collective except MegaMoE's own dispatch / combine.
+    "VLLM_ROCM_K31_SHARED_EXPERT_DP": lambda: bool(
+        int(os.getenv("VLLM_ROCM_K31_SHARED_EXPERT_DP", "0"))
+    ),
+    # With VLLM_ROCM_K31_SHARED_EXPERT_DP=1 on ROCm: the replicated shared expert
+    # stays bf16 by default (no online quantization, ~24 GB more per rank).
+    # Set to 1 to quantize it online to MXFP4 instead (a4w4 GEMM, ~6.5 GB).
+    "VLLM_ROCM_K31_SHARED_EXPERT_MXFP4": lambda: bool(
+        int(os.getenv("VLLM_ROCM_K31_SHARED_EXPERT_MXFP4", "0"))
+    ),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight
     # scaling and tile start clamp into the query quantize launch.
@@ -1919,7 +2028,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spec-decode staging, the sparse-MLA indptr, the num_accepted gather each
     # as one launch, and a slice for the logits rows when logits_indices is
     # the identity (a pure verify batch). Under
-    # decode_backend=latency_specialized only.
+    # decode_backend=latency_specialized or opt-in k31_pd_preparation.
     "VLLM_K31_BEAT_EAGERPREP": lambda: bool(
         int(os.getenv("VLLM_K31_BEAT_EAGERPREP", "1"))
     ),
@@ -2194,6 +2303,47 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the Mooncake bootstrap server.
     "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": lambda: float(
         os.getenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "30.0")
+    ),
+    # MoRIIO READ with Mamba + several attention groups: skip the
+    # full-attention blocks the decode's local prefix cache already holds.
+    # Set to 0 to read every prompt block from the prefill again.
+    "VLLM_MORIIO_READ_SKIP_LOCAL_HIT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_READ_SKIP_LOCAL_HIT", "1"))
+    ),
+    # MoRIIO READ consumer: log one line per request (TP rank 0) with the
+    # blocks and bytes read per KV cache group and the scheduler's local-hit /
+    # external token counts.
+    "VLLM_MORIIO_LOG_READ_BYTES": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_LOG_READ_BYTES", "0"))
+    ),
+    # MoRIIO READ, DCP1 decode under a DCP-sharded prefill: 1 = every decode
+    # rank reads each DCP-sharded block from the prefill rank holding it
+    # (needs RDMA between every pair of NICs). 0 = each decode rank reads the
+    # blocks of its peer prefill rank and the TP group broadcasts them.
+    "VLLM_MORIIO_DCP_FANOUT_DIRECT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_DCP_FANOUT_DIRECT", "0"))
+    ),
+    # MoRIIO WRITE with Mamba + several attention groups: the decode tells
+    # the prefill which full-attention blocks its local prefix cache already
+    # holds, and the prefill does not write them. Set to 0 to write every
+    # prompt block again.
+    "VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_WRITE_SKIP_LOCAL_HIT", "1"))
+    ),
+    # MoRIIO WRITE producer: log one line per transfer (TP rank 0) with the
+    # blocks and bytes written per KV cache group.
+    "VLLM_MORIIO_LOG_WRITE_BYTES": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_LOG_WRITE_BYTES", "0"))
+    ),
+    # MoRIIO WRITE, DCP-sharded prefill (set on the prefill): 1 = every
+    # prefill rank writes its DCP-sharded blocks into every decode rank of a
+    # DCP1 decode (needs RDMA between every pair of NICs), and every prefill
+    # rank sends write_done to every decode rank. 0 = each prefill rank writes
+    # its peer decode rank only and the decode's TP group broadcasts the
+    # blocks (kv_connector_extra_config "write_prefill_dcp_size" on the
+    # decode). Same choice as VLLM_MORIIO_DCP_FANOUT_DIRECT for READ.
+    "VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT": lambda: bool(
+        int(os.getenv("VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT", "0"))
     ),
     # Port used for Mooncake handshake between remote agents.
     "VLLM_MOONCAKE_BOOTSTRAP_PORT": lambda: int(

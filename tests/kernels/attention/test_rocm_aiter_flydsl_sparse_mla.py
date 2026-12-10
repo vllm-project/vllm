@@ -4,6 +4,8 @@
 on the in-tree FlyDSL sparse MLA must match the Triton kernel on the Kimi-K3.1
 fp8_ds_mla call shapes, and fall back to it whenever FlyDSL cannot take a call."""
 
+import math
+
 import pytest
 import torch
 
@@ -163,7 +165,7 @@ def test_flydsl_cache_past_4gib(flydsl_ops) -> None:
     ops, launches = flydsl_ops
     span = 5 * 2**30
     num_slots = span // ROW_BYTES
-    free, _ = torch.cuda.mem_get_info()
+    free, _ = torch.accelerator.get_memory_info()
     if free < span + 2**30:
         pytest.skip("needs 6 GiB of free device memory")
     gen = torch.Generator().manual_seed(3)
@@ -428,8 +430,8 @@ def _assert_matches(out, lse, ref_out, ref_lse):
 
 
 @pytest.mark.parametrize("return_lse", [False, True])
-# 176-256 rows take the one-workgroup-per-row config, the rest the split one.
-@pytest.mark.parametrize("num_tokens", [1, 37, 148, 200, 300])
+# Cover both split configurations and the one-workgroup-per-row configuration.
+@pytest.mark.parametrize("num_tokens", [1, 37, 96, 148, 200, 300])
 @torch.inference_mode()
 def test_flydsl_96h_matches_triton(flydsl_ops, return_lse: bool, num_tokens: int):
     ops, launches = flydsl_ops
@@ -461,7 +463,7 @@ def test_flydsl_96h_cache_past_4gib(flydsl_ops) -> None:
     ops, launches = flydsl_ops
     span = 5 * 2**30
     num_slots = span // ROW_BYTES
-    free, _ = torch.cuda.mem_get_info()
+    free, _ = torch.accelerator.get_memory_info()
     if free < span + 2**30:
         pytest.skip("needs 6 GiB of free device memory")
     gen = torch.Generator().manual_seed(4)
@@ -654,6 +656,61 @@ def test_flydsl_first_call_failure_keeps_triton(flydsl_ops, monkeypatch) -> None
         ops, q, cache.unsqueeze(1), indptr, indices, False, True, 0.04
     )
     assert torch.equal(out, ref_out) and torch.equal(lse, ref_lse)
+
+
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_per_tensor_warmup_covers_row_boundaries(strided: bool) -> None:
+    """576B serving must not compile a new launcher after its weight warmup."""
+    from vllm.models.kimi_k3.amd.ops import flydsl_sparse_mla as module
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("FlyDSL sparse MLA is gfx950-only")
+    module._get_mh_launcher.cache_clear()
+    module.warmup_per_tensor_mla.cache_clear()
+    module.warmup_shardq_strided_mla.cache_clear()
+    device = torch.accelerator.current_device_index()
+    keys = 64
+    if strided:
+        assert module.warmup_shardq_strided_mla(
+            96, keys, device, q_fp8=True, kv_per_tensor=True
+        )
+    else:
+        module.warmup_per_tensor_mla(96, device)
+    misses = module._get_mh_launcher.cache_info().misses
+    kv = torch.ones(keys, 576, device="cuda").to(torch.float8_e4m3fn)
+    for rows in (85, 86, 128, 129, 200):
+        q = torch.zeros(rows, 96, 576, device="cuda").to(torch.float8_e4m3fn)
+        indices = torch.arange(keys, device="cuda", dtype=torch.int32).repeat(rows)
+        counts = (
+            torch.full((rows,), keys, device="cuda", dtype=torch.int32)
+            if strided
+            else torch.arange(rows + 1, device="cuda", dtype=torch.int32) * keys
+        )
+
+        def forward(q=q, counts=counts, indices=indices):
+            return module.flydsl_sparse_mla_fp8ds_fwd(
+                q,
+                kv.view(torch.uint8),
+                counts,
+                indices,
+                576**-0.5,
+                kv_per_tensor=True,
+                kv_row_stride=keys if strided else 0,
+                return_lse=not strided,
+            )
+
+        out, lse = forward()
+        assert module._get_mh_launcher.cache_info().misses == misses
+        torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
+        if lse is not None:
+            torch.testing.assert_close(lse, torch.full_like(lse, math.log(keys)))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured, _ = forward()
+        graph.replay()
+        torch.testing.assert_close(captured, out, rtol=0, atol=0)
 
 
 def test_flydsl_warmup_off_gfx950_builds_nothing(monkeypatch) -> None:

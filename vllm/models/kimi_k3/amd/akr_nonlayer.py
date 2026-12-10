@@ -71,6 +71,40 @@ def tp_is_eight() -> bool:
     return tp_group().world_size == 8
 
 
+def row_chunks(rows: int, limit: int) -> list[tuple[int, int]]:
+    """The [start, end) row ranges of the kernel calls for `rows` rows: at most
+    `limit` rows each, in order, starting at multiples of `limit`. They depend only
+    on `rows`, so each captured graph size records its own fixed calls."""
+    return [(s, min(s + limit, rows)) for s in range(0, rows, limit)]
+
+
 def blocked(name: str, reason: str | None) -> bool:
     """True (warned once) when `reason` keeps the piece `name` on the stock path."""
     return akr_config.unsupported_reason(name.lower(), reason)
+
+
+# the pieces on in this process: name -> modules (layers, norm pairs) they replaced
+_installed: dict[str, int] = {}
+
+
+def installed(name: str, count: int = 1) -> None:
+    """Record that the piece `name` passed its start-up checks and is on."""
+    _installed[name] = count
+    publish()
+
+
+def publish() -> None:
+    """Key the compile caches with the routes and the pieces on so far: the pieces
+    replace modules after the config is fixed, so a graph traced with another set
+    must not be loaded (a stock MLP graph run on `AkrDenseMlp` fails on
+    `gate_up_proj`). Each set-up calls it first, so a process with no piece on is
+    keyed too. Both come from the config, env and weights: the same on every rank."""
+    from vllm.compilation.caching import set_load_time_factor
+
+    set_load_time_factor(
+        "amd_kernels",
+        {
+            "routes": sorted(akr_config.routes()),
+            "pieces": dict(sorted(_installed.items())),
+        },
+    )

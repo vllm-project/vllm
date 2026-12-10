@@ -74,6 +74,13 @@ logger = init_logger(__name__)
 TABLE_PAGES_ALIGN = 16
 
 
+def dcp_shardq_platform_supported() -> bool:
+    """Whether this build has a gathered-context implementation."""
+    return current_platform.is_device_capability_family(100) or (
+        current_platform.is_rocm() and envs.VLLM_ROCM_DCP_SHARDQ
+    )
+
+
 @dataclass(frozen=True)
 class ContextLayout:
     """Per-token bytes of a DSA layer's MLA and indexer caches."""
@@ -81,6 +88,9 @@ class ContextLayout:
     mla_row_bytes: int
     index_row_bytes: int
     index_scale_bytes: int
+    tiled_fp4: bool = False
+    peer_bytes: tuple[int, int] = (0, 0)
+    peer_q_dtype: torch.dtype = torch.bfloat16
 
     @classmethod
     def from_layer(cls, spec: KVCacheSpec, indexer: object) -> "ContextLayout | None":
@@ -102,7 +112,8 @@ class ContextLayout:
             or not quant_block
         ):
             return None
-        if getattr(indexer, "use_fp4_cache", False):
+        tiled_fp4 = getattr(indexer, "rocm_tiled_fp4", False)
+        if tiled_fp4 or getattr(indexer, "use_fp4_cache", False):
             # MXFP4 keys: head_dim / 2 B of E2M1 values and one UE8M0 scale per
             # 32 values (17 / 32 B per dim), pages of the values then the scales
             # (as the fp8 layout).
@@ -111,7 +122,12 @@ class ContextLayout:
             # fp8 keys with one 4-byte scale per quant_block values.
             index_row = k_cache.head_dim * quant_block // (quant_block + 4)
         return cls(
-            spec.state_content_size_bytes, index_row, k_cache.head_dim - index_row
+            spec.state_content_size_bytes,
+            index_row,
+            k_cache.head_dim - index_row,
+            tiled_fp4,
+            getattr(indexer, "shardq_peer_bytes", (0, 0)),
+            getattr(indexer, "shardq_q_dtype", torch.bfloat16),
         )
 
     @property
@@ -157,10 +173,11 @@ def scheduler_context_pages(vllm_config: "VllmConfig") -> int | None:
     if (
         not vllm_config.attention_config.sparse_mla_shard_q
         or dcp <= 1
+        or (current_platform.is_rocm() and dcp != 8)
         or dcp != parallel_config.tensor_parallel_size
         or parallel_config.cp_kv_cache_interleave_size != 1
         or parallel_config.use_ubatching
-        or not current_platform.is_device_capability_family(100)
+        or not dcp_shardq_platform_supported()
         or parallel_config.prefill_context_parallel_size != 1
         or (
             kv_transfer_config is not None
@@ -192,9 +209,62 @@ def dcp_fallback_max_tokens(vllm_config: "VllmConfig", decode_query_len: int) ->
     )
 
 
-def _workspace(layout: ContextLayout, pages: int, device) -> _SymmBuffer:
+@dataclass
+class _RocmWorkspace:
+    storage: torch.Tensor
+    comm: Any
+    query: _SymmBuffer
+    output: _SymmBuffer
+
+
+_rocm_workspaces: dict[tuple, _RocmWorkspace] = {}
+
+
+def _workspace(
+    layout: ContextLayout, pages: int, device
+) -> _SymmBuffer | _RocmWorkspace:
     # Sizes come from the configuration, so every rank rendezvouses together.
     nbytes = pages * (layout.mla_page_bytes + layout.index_page_bytes)
+    if current_platform.is_rocm():
+        from amd_kernels.attention.dcp8_context_gather_mla_idx import (
+            DcpContextGather,
+        )
+
+        tp = get_tp_group()
+        world = tp.world_size
+        key = (torch.device(device), layout, pages, world)
+        workspace = _rocm_workspaces.get(key)
+        if workspace is None:
+            # Index scoring has finished when Q arrives. MLA stays live
+            # through attention. Output can then reuse the entire workspace.
+            mla_bytes = pages * layout.mla_page_bytes
+            qbytes, obytes = layout.peer_bytes
+            nbytes = max(nbytes, mla_bytes + qbytes, obytes)
+            comm = DcpContextGather(
+                nbytes, tp.cpu_group, tp.rank_in_group, torch.device(device)
+            )
+            if tp.rank_in_group == 0:
+                logger.info(
+                    "ROCm ShardQ IPC heap: %d bytes, MLA extent %d, "
+                    "max Q %d, max output %d",
+                    nbytes,
+                    mla_bytes,
+                    qbytes,
+                    obytes,
+                )
+            workspace = _rocm_workspaces[key] = _RocmWorkspace(
+                storage=comm.data,
+                comm=comm,
+                query=_SymmBuffer(
+                    comm.data[mla_bytes:].view(layout.peer_q_dtype),
+                    comm,
+                    comm.data_ptrs + mla_bytes,
+                ),
+                output=_SymmBuffer(
+                    comm.data.view(torch.bfloat16), comm, comm.data_ptrs
+                ),
+            )
+        return workspace
     return _symm_buffer(
         get_tp_group().device_group, "dcp_shardq_context", nbytes, torch.uint8, device
     )
@@ -206,6 +276,63 @@ def reserve_workspace(
     """Allocate the workspace in the memory profile; symmetric memory lives
     outside the torch caching allocator, so it counts as non-torch memory."""
     _workspace(layout, capacity_pages(max_tokens, max_reqs), device)
+
+
+def validate_rocm_gather_caches(attn_groups, layers, device) -> None:
+    """Check each layer's bound pool once, including reinitialization/rebinding."""
+    for group in attn_groups:
+        planner = getattr(group.get_metadata_builder(), "dcp_shardq", None)
+        if planner is None:
+            continue
+        layout = planner.layout
+        for name in group.layer_names:
+            layer = layers[name]
+            for cache, row_bytes, index in (
+                (layer.kv_cache, layout.mla_row_bytes, False),
+                (
+                    layer.indexer.k_cache.kv_cache,
+                    layout.index_row_bytes + layout.index_scale_bytes,
+                    True,
+                ),
+            ):
+                shape, stride = cache.shape, cache.stride()
+                if (
+                    cache.device != device
+                    or len(shape) != 3
+                    or stride[2] != 1
+                    or stride[1] != shape[2]
+                    or stride[0] < shape[1] * shape[2]
+                    or shape[2] * cache.element_size() != row_bytes
+                    or shape[1] <= 0
+                    or shape[1] % PAGE_TOKENS
+                    or (index and shape[1] != PAGE_TOKENS)
+                ):
+                    raise ValueError(f"Invalid ROCm ShardQ cache layout: {name}")
+
+
+def validate_rocm_gather_metadata(common, block_size: int, device) -> None:
+    """Validate a group's batch metadata, before it is shared by its layers."""
+    table = common.block_table_tensor
+    n = common.num_reqs
+    if (
+        table.device != device
+        or table.dtype != torch.int32
+        or table.ndim != 2
+        or table.stride(1) != 1
+        or table.shape[0] < n
+        or table.shape[1] * block_size * 8 < common.max_seq_len
+    ):
+        raise ValueError("Invalid ROCm ShardQ source block table or capacity")
+    for vector in (common.seq_lens, common.query_start_loc):
+        if (
+            vector.device != device
+            or vector.dtype != torch.int32
+            or vector.ndim != 1
+            or not vector.is_contiguous()
+        ):
+            raise ValueError("ROCm ShardQ lengths/offsets must be contiguous int32")
+    if common.seq_lens.numel() < n or common.query_start_loc.numel() < n + 1:
+        raise ValueError("ROCm ShardQ metadata does not cover the batch")
 
 
 # The (group, step shape) keys warm_up_dcp_fallback ran.
@@ -326,6 +453,8 @@ class DcpShardQContext:
     slot_mapping: torch.Tensor
     # Indexer prefill chunks over the workspace, in the non-DCP form.
     indexer_chunks: list[DeepseekV32IndexerPrefillChunkMetadata]
+    # ROCm builds chunks after query sharding, as in the B300 DCP path.
+    indexer_rows_compact: bool = False
 
     # The workspace's pages of 64 tokens address its views and block table.
     block_size = PAGE_TOKENS
@@ -333,17 +462,23 @@ class DcpShardQContext:
     def _view(self, dtype: torch.dtype, offset: int, row_bytes: int, device):
         """The workspace pages at ``offset`` as a [pages, 64, row] cache."""
         storage = _workspace(self.layout, self.pages, device).storage
+        typed = storage.view(dtype)
         return torch.as_strided(
-            storage.view(dtype),
+            typed,
             (self.pages, PAGE_TOKENS, row_bytes),
             (PAGE_TOKENS * row_bytes, row_bytes, 1),
-            offset,
+            typed.storage_offset() + offset,
         )
 
     def mla_view(self, mla_cache: torch.Tensor) -> torch.Tensor:
         """The workspace's MLA pages, typed as ``mla_cache``."""
         layout = self.layout
         return self._view(mla_cache.dtype, 0, layout.mla_row_bytes, mla_cache.device)
+
+    def peer_exchange_buffers(self, device):
+        workspace = _workspace(self.layout, self.pages, device)
+        assert isinstance(workspace, _RocmWorkspace)
+        return workspace.query, workspace.output
 
     def index_view(self, index_cache: torch.Tensor) -> torch.Tensor:
         """The workspace's indexer pages, typed as ``index_cache``."""
@@ -366,6 +501,8 @@ class DcpShardQContext:
         """Copy this rank's rows of the prefill requests of one layer's
         DCP-local paged caches (with the step's kernel block tables) into the
         workspaces at ``dst_addrs``."""
+        if current_platform.is_rocm():
+            raise RuntimeError("ROCm DCP ShardQ gathers through gather(), not push()")
         if self.max_local_pages:
             # gather imports cutlass, so import it only on the SM100 path.
             from vllm.v1.attention.ops.dcp_shardq.gather import (
@@ -398,8 +535,28 @@ class DcpShardQContext:
         """Push this rank's rows of one layer into every rank's workspace (see
         ``push``) and return the workspace as the indexer's cache view, once
         every rank's rows have landed in it."""
-        index_view = self.index_view(index_cache)
         buffer = _workspace(self.layout, self.pages, index_cache.device)
+        index_view = self.index_view(index_cache)
+        if isinstance(buffer, _RocmWorkspace):
+            first = self.num_decodes
+            buffer.comm.gather(
+                mla_cache=mla_cache,
+                mla_block_table=mla_block_table[first:],
+                index_cache=index_cache,
+                index_block_table=index_block_table[first:],
+                seq_lens=self.seq_lens,
+                query_start_loc=self.query_start_loc,
+                dst_block_table=self.block_table[first:],
+                max_local_pages=self.max_local_pages,
+                dst_index_offset=self.pages * self.layout.mla_page_bytes,
+                index_row_bytes=self.layout.index_row_bytes,
+                tiled_fp4=self.layout.tiled_fp4,
+                # Pools are checked after binding; builders validate each batch.
+                # The destination table/split are constructed below from bounded
+                # CPU lengths. Do not repeat these checks for every layer.
+                validate=False,
+            )
+            return index_view
         # Peers may still read the previous layer from their workspaces.
         buffer.handle.barrier()
         self.push(
@@ -419,6 +576,7 @@ def build_dcp_shardq_context(
     rank: int,
     device: torch.device,
     num_decodes: int = 0,
+    split: ShardQSplit | None = None,
 ) -> DcpShardQContext | None:
     """The context plan of a step's prefill rows (its requests from
     ``num_decodes`` on) on DCP rank ``rank`` of ``world``, or None when they
@@ -461,18 +619,34 @@ def build_dcp_shardq_context(
 
     block_table_gpu = to_device(block_table, torch.int32)
     seq_lens_gpu = common_attn_metadata.seq_lens[:num_reqs]
+    indexer_qsl_cpu = query_start_loc_cpu
+    indexer_qsl_gpu = common_attn_metadata.query_start_loc
+    positions_gpu = None
+    if split is not None:
+        all_qsl = query_start_loc_cpu.numpy().astype(np.int64)
+        rows = np.concatenate(
+            (np.arange(num_decode_tokens), split.local_idx_cpu + num_decode_tokens)
+        )
+        compact_qsl = np.searchsorted(rows, all_qsl)
+        req_ids = np.searchsorted(all_qsl[1:], rows, side="right")
+        positions = rows + seq_lens_cpu.numpy()[req_ids] - all_qsl[req_ids + 1]
+        indexer_qsl_cpu = torch.from_numpy(compact_qsl).to(torch.int32)
+        indexer_qsl_gpu = to_device(compact_qsl, torch.int32)
+        positions_gpu = to_device(positions, torch.int32)
+        query_lens = np.diff(compact_qsl[num_decodes:])
     chunk_specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
         seq_lens_cpu[num_decodes:],
         torch.from_numpy(query_lens),
         max_indexer_keys,
         max_logits_bytes,
     )
-    indexer_chunks = [
-        build_prefill_chunk_metadata(
+    indexer_chunks = []
+    for req_slice, query_slice in chunk_specs:
+        chunk = build_prefill_chunk_metadata(
             num_decodes + req_slice.start,
             num_decodes + req_slice.stop,
-            common_attn_metadata.query_start_loc,
-            query_start_loc_cpu,
+            indexer_qsl_gpu,
+            indexer_qsl_cpu,
             seq_lens_gpu,
             seq_lens_gpu,
             seq_lens_cpu,
@@ -481,8 +655,18 @@ def build_dcp_shardq_context(
             query_slice=query_slice,
             skip_kv_gather=query_slice.start > 0,
         )
-        for req_slice, query_slice in chunk_specs
-    ]
+        if chunk is None:
+            continue
+        if positions_gpu is not None:
+            # Compaction changes row numbering, not a token's causal position.
+            # The shared builder assumes consecutive queries at the tail;
+            # restore the original position for both halves of each zigzag.
+            chunk.cu_seqlen_ke = (
+                chunk.cu_seqlen_ks
+                + positions_gpu[chunk.token_start : chunk.token_end]
+                + 1
+            )
+        indexer_chunks.append(chunk)
     return DcpShardQContext(
         layout=layout,
         world=world,
@@ -497,7 +681,8 @@ def build_dcp_shardq_context(
         max_local_pages=max_local_pages,
         block_table=block_table_gpu,
         slot_mapping=to_device(slot_mapping, torch.int64),
-        indexer_chunks=[chunk for chunk in indexer_chunks if chunk is not None],
+        indexer_chunks=indexer_chunks,
+        indexer_rows_compact=split is not None,
     )
 
 
@@ -539,15 +724,17 @@ def register_warmup(layout: ContextLayout, world: int, num_topk_tokens: int) -> 
     workspace. (The prefill chunk metadata kernel warms its non-DCP form when
     ``sparse_mla_shard_q`` is set under DCP; ShardQ's exchange kernel warms
     with every ShardQ layer.)"""
-    # gather imports cutlass, so import it only on the SM100 path.
-    from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
+    if not current_platform.is_rocm():
+        # The SM100 push uses CUTLASS. ROCm compiles its FlyDSL peer push on
+        # first use and reserves the IPC workspace in reserve_workspace().
+        from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
 
-    DCP_CONTEXT_PUSH_KERNEL.register_warmup(
-        world=world,
-        mla_row_bytes=layout.mla_row_bytes,
-        index_row_bytes=layout.index_row_bytes,
-        index_scale_bytes=layout.index_scale_bytes,
-    )
+        DCP_CONTEXT_PUSH_KERNEL.register_warmup(
+            world=world,
+            mla_row_bytes=layout.mla_row_bytes,
+            index_row_bytes=layout.index_row_bytes,
+            index_scale_bytes=layout.index_scale_bytes,
+        )
     _GATHERED_CONTEXT_INDEX_REMAP.register_warmup(num_topk_tokens=num_topk_tokens)
 
 
@@ -672,6 +859,7 @@ class DcpShardQPlanner:
         num_decodes = int(is_prefill.argmax())
         num_prefill_tokens = num_tokens - int(qsl[num_decodes])
         context = None
+        split = None
         if qsl[-1] != num_tokens or query_lens.min() == 0:
             path = PADDED
         elif use_dense_mha:
@@ -679,6 +867,13 @@ class DcpShardQPlanner:
         elif num_prefill_tokens < self.min_tokens:
             path = FEW_TOKENS
         else:
+            if current_platform.is_rocm():
+                split = make_shardq_split(
+                    qsl[num_decodes:] - qsl[num_decodes],
+                    self.world,
+                    self.rank,
+                    self.device,
+                )
             context = build_dcp_shardq_context(
                 common_attn_metadata,
                 self.layout,
@@ -689,6 +884,7 @@ class DcpShardQPlanner:
                 self.rank,
                 self.device,
                 num_decodes,
+                split=split,
             )
             path = SHARDQ if context is not None else WORKSPACE
         self.stats.record(path, num_prefill_tokens)
@@ -703,7 +899,8 @@ class DcpShardQPlanner:
                     self.max_fallback_tokens,
                 )
             return None
-        split = make_shardq_split(
-            qsl[num_decodes:] - qsl[num_decodes], self.world, self.rank, self.device
-        )
+        if split is None:
+            split = make_shardq_split(
+                qsl[num_decodes:] - qsl[num_decodes], self.world, self.rank, self.device
+            )
         return split, context

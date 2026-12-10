@@ -1163,3 +1163,36 @@ def test_shutdown_scheduler_role_is_noop():
     # Scheduler role holds no store handle, so shutdown must be a safe no-op.
     assert connector.connector_worker is None
     connector.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_reset_running_requests_resumes_in_reporting_step():
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.request import Request
+
+    from .utils import create_scheduler
+
+    with patch.object(scheduler, "LookupKeyClient") as lookup:
+        lookup.return_value.lookup.return_value = MooncakeLookupResult(0)
+        engine_scheduler = create_scheduler(_make_vllm_config(), num_blocks=64)
+    init_none_hash(sha256)
+    engine_scheduler.add_request(
+        Request(
+            "req-0",
+            list(range(32)),
+            SamplingParams(max_tokens=8),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256, 1),
+        )
+    )
+    engine_scheduler.schedule()
+    # The in-flight save fails the reset, but only after the preemption.
+    with pytest.raises(RuntimeError):
+        engine_scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    resumed = engine_scheduler.schedule()
+    assert resumed.preempted_req_ids == {"req-0"}
+    (meta,) = resumed.kv_connector_metadata.requests
+    assert meta.can_save

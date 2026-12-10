@@ -14,6 +14,7 @@ Sub-switch: VLLM_KIMI_AKR_KDA_DECODE=0 turns it off.
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd import akr_config, akr_switch
 
@@ -28,6 +29,8 @@ def _lib():
 
 def layer_unsupported_reason(layer) -> str | None:
     """None when this KDA layer can run the kernel (static properties), else why not."""
+    if getattr(layer, "use_recoverssm", False):
+        return "RecoverSSM needs verify records and an explicit state commit"
     lib = _lib()
     if not lib.available():
         return "needs gfx950 with FlyDSL"
@@ -108,6 +111,60 @@ def run(
     if akr_config.call_unsupported("kda", reason):
         return False
     lib.kda_decode_fb_gate_spec(*args, uniform=uniform)
+    return True
+
+
+def setup_recoverssm() -> bool:
+    if envs.VLLM_BATCH_INVARIANT or not akr_config.on("kda"):
+        return False
+    lib = _lib()
+    return all(
+        callable(getattr(lib, name, None))
+        for name in ("kda_verify_rmsnorm", "kda_verify_rmsnorm_unsupported_reason")
+    )
+
+
+def try_recoverssm_verify(
+    qkv,
+    gate,
+    beta,
+    out_gate,
+    a_log,
+    bias,
+    state,
+    offsets,
+    slots,
+    weight,
+    records,
+    out,
+    lower_bound,
+    eps,
+) -> bool:
+    """Write the normalized output and the records consumed by sampling commit."""
+    lib = _lib()
+    args = (
+        qkv,
+        gate,
+        beta,
+        out_gate,
+        a_log,
+        bias,
+        state,
+        offsets,
+        slots,
+        weight,
+        records.correction,
+        records.key_gate,
+        out,
+        lower_bound,
+        eps,
+    )
+    if akr_config.call_unsupported(
+        "kda", lib.kda_verify_rmsnorm_unsupported_reason(*args)
+    ):
+        return False
+    lib.kda_verify_rmsnorm(*args)
+    logger.info_once("amd_kernels kda: RecoverSSM verify and gated RMSNorm enabled")
     return True
 
 

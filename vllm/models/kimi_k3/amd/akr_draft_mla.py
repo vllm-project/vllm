@@ -152,6 +152,7 @@ def setup(spec, model) -> None:
         )
         _state["installed"] = True
     _state["on"] = True
+    akr_nonlayer.installed("DMLA")
     logger.info(
         "amd_kernels drafter: dense MLA decode kernel (qlen %d)", spec.num_query_per_req
     )

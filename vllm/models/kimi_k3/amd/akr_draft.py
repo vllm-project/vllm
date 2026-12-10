@@ -9,11 +9,13 @@ sliding-window draft (`Qwen3DSparkForCausalLM`, a `DFlashQwen3Model` backbone).
   7168, 514 MB replicated GEMM) + its RMSNorm as a sharded GEMM (this rank's columns,
   64 MB at TP8) + gather over the TP ranks + RMSNorm in two launches. The target aux
   hidden states are packed into the kernel's tile layout (`linear_gather_pack_aux`)
-  instead of `torch.cat`. Every context row: calls of <= 256 rows (the whole
-  decode graph's context in one; prefill chunks in 256-row calls, `combine_rows`), so
-  the replicated weight is released (-514 MB). Extra memory: the packed shard
-  64 MB + slabs 29 MB per rank; the stock FULL-graph staging `_aux_staging` (the
-  graph's context rows x 35840 bf16) is emptied, its readers bypassed. The preview's
+  instead of `torch.cat`. Every context row runs on the kernel, in calls of at most
+  `CTX_MAX_ROWS` (256) rows (`row_chunks`): the decode graph's context and the
+  prefill rows alike, at any `max_num_seqs`. So the replicated weight is released
+  (-514 MB). Extra memory: the packed shard 64 MB + slabs 29 MB per rank + the graph
+  staging (one 256-row packed slot per 256 graph context rows, 18 MB each); the
+  stock FULL-graph staging `_aux_staging` (the graph's context rows x 35840 bf16) is
+  emptied, its readers bypassed. The preview's
   `context_proj` + `context_norm` (its
   `combine_hidden_states` norms); the release's `fc` + `hidden_norm`, whose stock
   norm runs in `precompute_and_store_context_kv` (`_normalize_context_states`): the
@@ -25,8 +27,10 @@ sliding-window draft (`Qwen3DSparkForCausalLM`, a `DFlashQwen3Model` backbone).
   torch.compile); the weights are replaced in place by their packed layout (no extra
   memory; one workspace and one activation staging for all layers, which run one after
   another on one stream). An MLP whose down projection all-reduces (the release's
-  `Qwen2MLP`) keeps that all-reduce after the op. Needs `max_num_seqs` x the query rows
-  a request (k) <= 256 (checked at set-up; the stock weights are gone).
+  `Qwen2MLP`) keeps that all-reduce after the op. A call of more than `MLP_MAX_ROWS`
+  (256) rows runs as kernel calls of at most 256 rows (`row_chunks`; the rows are
+  independent), so any `max_num_seqs` takes it. This matters: the stock weights are
+  gone, so there is no stock path to fall back to.
 * `DAR`      the all-reduce + residual add + RMSNorm pairs. The preview: AITER's fused
   op (`fused_allreduce_rms_norm`). The release (uncompiled under breakable CUDA graphs,
   so vLLM's fusion pass never sees it): `norm/attnres_rmsnorm_common`
@@ -61,8 +65,9 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
-CTX_MAX_ROWS = 256  # rows of the staging buffers (the decode graph's context)
-MLP_MAX_ROWS = 256
+# The largest kernel call. Larger row counts run as several calls (`row_chunks`).
+CTX_MAX_ROWS = 256  # rows of one call of the context projection
+MLP_MAX_ROWS = 256  # rows of one call of the dense MLP
 AR_MAX_ROWS = 152  # all-reduce + norm: a draft step loses 0.5 us at 156 rows, 2 at 160
 
 
@@ -96,6 +101,9 @@ def _setup_lmhead(model, vllm_config) -> bool:
 
         model.compute_draft_logits = compute_draft_logits
     return ok
+
+
+row_chunks = akr_nonlayer.row_chunks
 
 
 def _gemm():
@@ -136,7 +144,7 @@ def _ctx_dims(model) -> tuple[int, int, int]:
 class ContextProj:
     def __init__(self, model, device: torch.device, graph_rows: int = CTX_MAX_ROWS):
         """Collective on the TP group (the communicator). `graph_rows`: the context rows
-        of the largest FULL graph (its staging holds no more)."""
+        of the largest FULL graph (its staging holds no more; any count)."""
         lib = _gemm()
         self.lib = lib
         r, n_shard, k = _ctx_dims(model)
@@ -159,14 +167,21 @@ class ContextProj:
             else _identity
         )
         self._model = model.model
-        # zero once: rows past a call's rows keep their (finite) previous content,
-        # as the stock staging does
-        rows = min(graph_rows, CTX_MAX_ROWS)
+        # The graph staging holds one packed slot per kernel call of the largest
+        # graph: slot c holds rows [256 c, 256 (c + 1)). All slots are packed before
+        # the replay and read in it, so one slot cannot serve every call. A slot is
+        # `_slot` long; the last slot is only as long as its call needs.
+        # Zero once: rows past a call's rows keep their (finite) previous content,
+        # as the stock staging does.
+        self._slot = self._max_numel(CTX_MAX_ROWS)
+        calls = row_chunks(max(graph_rows, 1), CTX_MAX_ROWS)
+        last = calls[-1][1] - calls[-1][0]
         self.graph_stage = torch.zeros(
-            max(self._numel(r) for r in range(1, rows + 1)),
+            (len(calls) - 1) * self._slot + self._max_numel(last),
             dtype=torch.bfloat16,
             device=device,
         )
+        # the eager calls run one after another on one stream: one slot for all
         self.tmp_stage = torch.zeros(
             self._numel(CTX_MAX_ROWS), dtype=torch.bfloat16, device=device
         )
@@ -175,21 +190,30 @@ class ContextProj:
         tiles = self.lib.linear_gather_packed_tiles(rows, w_packed=self.w_packed)
         return tiles * (self.k // 32) * 512
 
-    def _view(self, stage: torch.Tensor, rows: int) -> torch.Tensor:
-        return stage[: self._numel(rows)]
+    def _max_numel(self, rows: int) -> int:
+        """The packed size of the largest call of 1 .. `rows` rows."""
+        return max(self._numel(r) for r in range(1, rows + 1))
 
-    def _x(self, stage: torch.Tensor, rows: int) -> torch.Tensor:
-        return self._view(stage, rows).view(-1, self.k // 32, 64, 8)
+    def _view(self, stage: torch.Tensor, rows: int, slot: int = 0) -> torch.Tensor:
+        start = slot * self._slot
+        return stage[start : start + self._numel(rows)]
 
-    def _pack(self, aux: list[torch.Tensor], stage: torch.Tensor, rows: int) -> None:
+    def _x(self, stage: torch.Tensor, rows: int, slot: int = 0) -> torch.Tensor:
+        return self._view(stage, rows, slot).view(-1, self.k // 32, 64, 8)
+
+    def _pack(
+        self, aux: list[torch.Tensor], stage: torch.Tensor, rows: int, slot: int = 0
+    ) -> None:
         self.lib.linear_gather_pack_aux(
-            aux, self._view(stage, rows), rows, w_packed=self.w_packed
+            aux, self._view(stage, rows, slot), rows, w_packed=self.w_packed
         )
 
-    def _gather(self, stage: torch.Tensor, rows: int, out: torch.Tensor) -> None:
+    def _gather(
+        self, stage: torch.Tensor, rows: int, out: torch.Tensor, slot: int = 0
+    ) -> None:
         self.lib.bf16_linear_gather(
             self.comm,
-            self._x(stage, rows),
+            self._x(stage, rows, slot),
             self.w_packed,
             self.norm_weight,
             rows,
@@ -198,12 +222,17 @@ class ContextProj:
         )
 
     def pack_graph(self, aux: list[torch.Tensor], rows: int) -> None:
-        """Eager, before the graph replay: the graph's first `rows` context rows."""
-        self._pack([h[:rows] for h in aux], self.graph_stage, rows)
+        """Eager, before the graph replay: the graph's first `rows` context rows, each
+        256-row call's rows in its own slot."""
+        for slot, (s, e) in enumerate(row_chunks(rows, CTX_MAX_ROWS)):
+            self._pack([h[s:e] for h in aux], self.graph_stage, e - s, slot)
 
     def combine_graph(self, rows: int, out: torch.Tensor) -> None:
-        """Inside the FULL graph: out = context_norm(context_proj(staged rows))."""
-        self._gather(self.graph_stage, rows, out)
+        """Inside the FULL graph: out = context_norm(context_proj(staged rows)), in
+        calls of at most 256 rows (fixed by `rows`, so each captured size records its
+        own calls)."""
+        for slot, (s, e) in enumerate(row_chunks(rows, CTX_MAX_ROWS)):
+            self._gather(self.graph_stage, e - s, out[s:e], slot)
 
     def combine_eager(
         self, aux: list[torch.Tensor], start: int, end: int, out: torch.Tensor
@@ -261,9 +290,8 @@ def combine_rows(
 ) -> None:
     """The normed context projection of rows [start, end) of `aux` into `out`, any
     row count: calls of at most CTX_MAX_ROWS rows on the packed shard."""
-    for s in range(start, end, CTX_MAX_ROWS):
-        e = min(s + CTX_MAX_ROWS, end)
-        ctx.combine_eager(aux, s, e, out[s - start : e - start])
+    for s, e in row_chunks(end - start, CTX_MAX_ROWS):
+        ctx.combine_eager(aux, start + s, start + e, out[s:e])
 
 
 def _ctx_reason(spec, model) -> str | None:
@@ -294,9 +322,7 @@ def _ctx_reason(spec, model) -> str | None:
             or m._hidden_norm_weight.data_ptr() != norm.weight.data_ptr()
         ):
             return "the precompute's context norm is not hidden_norm"
-    rows = spec._num_graph_context_tokens(spec.max_num_reqs)
-    if rows > CTX_MAX_ROWS:
-        return f"{rows} graph context rows (max {CTX_MAX_ROWS})"
+    # no row limit: the graph and the prefill call the kernel in 256-row calls
     return None
 
 
@@ -364,25 +390,30 @@ class _Mlp:
         self.x_stage = x_stage
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        """Any row count: calls of at most MLP_MAX_ROWS rows. Each call packs its rows
+        into `x_stage` and the kernel reads them before the next call packs (one
+        stream), so the 256-row staging serves every call. The calls are fixed by the
+        row count: a captured graph records its own calls."""
         from vllm.models.kimi_k3.amd.akr_draft_ops import pack_tiles
 
         rows = x.shape[0]
-        assert (
-            x.ndim == 2
-            and 1 <= rows <= MLP_MAX_ROWS
-            and x.is_contiguous()
-            and x.dtype == torch.bfloat16
-        )
-        pack_tiles(
-            x, self.x_stage, self.lib.dense_mlp_packed_tiles(rows, down=self.down)
-        )
-        return self.lib.bf16_dense_mlp(
-            self.ws,
-            _x_view(self.x_stage, self.down, rows),
-            self.gate_up,
-            self.down,
-            rows,
-        )
+        assert x.ndim == 2 and rows >= 1
+        assert x.is_contiguous() and x.dtype == torch.bfloat16
+        out = x.new_empty(rows, self.down.shape[0])
+        for s, e in row_chunks(rows, MLP_MAX_ROWS):
+            n = e - s
+            pack_tiles(
+                x[s:e], self.x_stage, self.lib.dense_mlp_packed_tiles(n, down=self.down)
+            )
+            self.lib.bf16_dense_mlp(
+                self.ws,
+                _x_view(self.x_stage, self.down, n),
+                self.gate_up,
+                self.down,
+                n,
+                out=out[s:e],
+            )
+        return out
 
 
 def _x_numel(down: torch.Tensor, rows: int) -> int:
@@ -437,11 +468,7 @@ class AkrDenseMlp(nn.Module):
 
 
 def _mlp_reason(spec, model) -> str | None:
-    # query rows a step (k, or 1 + k for a fill-in block without sample_from_anchor)
-    q = getattr(spec, "num_query_per_req", spec.num_speculative_steps)
-    rows = spec.max_num_reqs * q
-    if rows > MLP_MAX_ROWS:
-        return f"up to {rows} draft rows (max {MLP_MAX_ROWS})"
+    # no row limit: `_Mlp` calls the kernel in 256-row calls
     lib = _dense()
     if not lib.available():
         return "needs gfx950 with FlyDSL"
@@ -689,6 +716,7 @@ def _dar(spec, model) -> None:
         return
     n = _install_ar(spec, model)
     if n:
+        akr_nonlayer.installed("DAR", n)
         logger.info(
             "amd_kernels drafter: all-reduce + RMSNorm fused on %d pairs "
             "(allreduce_attnres_rmsnorm)",
@@ -716,7 +744,9 @@ def setup(spec, target_model) -> None:
     from vllm.config import set_current_vllm_config
 
     with set_current_vllm_config(spec.vllm_config):
-        _setup_lmhead(model, spec.vllm_config)
+        akr_nonlayer.publish()
+        if _setup_lmhead(model, spec.vllm_config):
+            akr_nonlayer.installed("LMHEAD:draft")
         if akr_nonlayer.switch("CTXPROJ"):
             ctx = _context_proj(spec, model)
             if ctx is not None:
@@ -725,10 +755,13 @@ def setup(spec, target_model) -> None:
                 spec._akr_ctx = ctx
                 _drop_stock_staging(spec)
                 freed = _free_stock_weight(model)
+                akr_nonlayer.installed("CTXPROJ")
                 logger.info(
                     "amd_kernels drafter: sharded context projection (+%.0f MB a "
-                    "rank, the replicated %.0f MB weight released)",
+                    "rank + %.0f MB graph staging, the replicated %.0f MB weight "
+                    "released)",
                     ctx.w_packed.numel() * 2 / 2**20,
+                    ctx.graph_stage.numel() * 2 / 2**20,
                     freed / 2**20,
                 )
         if akr_nonlayer.switch("DMLP") and not akr_nonlayer.blocked(
@@ -736,6 +769,7 @@ def setup(spec, target_model) -> None:
         ):
             n = _install_mlp(spec, model)
             if n:
+                akr_nonlayer.installed("DMLP", n)
                 logger.info("amd_kernels drafter: dense MLP kernels on %d layers", n)
         _dar(spec, model)
         akr_sampling.setup_speculator(spec)

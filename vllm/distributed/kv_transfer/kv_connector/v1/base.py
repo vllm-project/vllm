@@ -211,6 +211,16 @@ class KVConnectorBase_V1(ABC):
         """Whether the connector can follow the KV cache remap of sleep mode."""
         return True
 
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether every KV block it loads is a whole block that vLLM's own
+        cache writer produced for an identical KV cache layout.
+
+        Attention backends may then keep fast paths that assume no foreign
+        bytes (e.g. NaNs in unwritten slots) ever reach the KV cache.
+        """
+        return False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -547,6 +557,26 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def get_known_num_matched_tokens(self, request: "Request") -> int | None:
+        """Prompt tokens the external cache is already known to hold for
+        `request`, as a prefix length, or None if not known.
+
+        A hint for admission ordering, which may call it on many waiting
+        requests every step: it must not start a lookup or change any state.
+        """
+        return None
+
+    def estimate_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        """Estimate an external suffix from local metadata, or return unknown.
+
+        Unlike the passive known-hit getter, this may scan local cache metadata.
+        It must not perform network I/O, pin blocks, change LRU state or initiate
+        a load. Admission must repeat the authoritative lookup before reuse.
+        """
+        return None
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",
@@ -617,6 +647,35 @@ class KVConnectorBase_V1(ABC):
         bookkeeping. The default implementation is a no-op.
         """
         return
+
+    def has_pending_send(self, request_id: str) -> bool:
+        """Whether request_finished retained this request for a send ACK.
+
+        Scheduler-side, queried after request_finished. This is distinct from
+        a consumer delaying free until a receive completes. Implementations
+        that can overlap asynchronous receives and sends must report sends
+        here so cancellation drains both directions before freeing blocks.
+        """
+        return False
+
+    def on_load_failure(self, request_ids: set[str]) -> None:
+        """Notify the connector before failed external KV loads are looked up again.
+
+        Connectors may use this callback to make a failed external cache hit a
+        request-local miss, including after a subsequent preemption. The default is a
+        no-op because not every connector needs special handling before the
+        affected tokens are recomputed.
+        """
+        return
+
+    def take_failed_requests(self) -> set[str]:
+        """Requests the connector refused before any KV moved.
+
+        Scheduler-side. The scheduler finishes them with an error; the
+        connector skips them in ``get_num_new_matched_tokens`` (returns None)
+        until then. Called once per step.
+        """
+        return set()
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.

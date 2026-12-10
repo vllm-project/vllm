@@ -65,6 +65,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MixtureOfExperts,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -86,6 +87,11 @@ from vllm.models.kimi_k3.amd import (
 from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
 from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
+from vllm.models.kimi_k3.amd.mega_moe import (
+    K3MegaMoERoutedExperts,
+    use_k3_mega_moe,
+    validate_k3_mega_moe,
+)
 from vllm.models.kimi_k3.amd.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
@@ -379,6 +385,17 @@ class KimiMoE(nn.Module):
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
+        additional = get_current_vllm_config().additional_config
+        requested = (
+            additional.get("k31_moe_front_pair", False)
+            if isinstance(additional, dict)
+            else False
+        )
+        if type(requested) is not bool:
+            raise ValueError("k31_moe_front_pair must be a boolean")
+        self._front_pair_requested = requested
+        self._front_pair_enabled = False
+        self.register_buffer("_front_pair_weight", None, persistent=False)
         self.padded_moe_intermediate_size = moe_intermediate_size
         min_moe_intermediate_per_partition = getattr(
             config, "min_moe_intermediate_per_partition", 256
@@ -497,6 +514,12 @@ class KimiMoE(nn.Module):
             # and shared gate_up weights as one tensor
             lay_out_front(get_current_vllm_config(), self)
 
+        # --moe-backend aiter_mega_moe (P/D prefill node): EP over the TP
+        # group through AITER MegaMoEV2 for the routed experts only.
+        routed_experts_cls = None
+        if self.use_latent_moe and use_k3_mega_moe():
+            validate_k3_mega_moe(get_current_vllm_config())
+            routed_experts_cls = K3MegaMoERoutedExperts
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             num_experts=num_experts,
@@ -518,6 +541,7 @@ class KimiMoE(nn.Module):
             routed_input_transform=self.routed_expert_down_proj,
             routed_output_transform=self.routed_output_transform,
             runner_cls=ROCmLatentMoERunner if self.use_latent_moe else None,
+            routed_experts_cls=routed_experts_cls,
         )
         # amd_kernels moe/gemm routes (akr_moe): the decode chain of this layer
         self._akr_moe = self.use_latent_moe and akr_moe.setup(self, config)
@@ -546,15 +570,38 @@ class KimiMoE(nn.Module):
                 moe_intermediate_size // self.tp_size
             )
 
+    def prepare_front_pair(self) -> None:
+        self._front_pair_enabled = False
+        if not self._front_pair_requested:
+            return
+        from vllm.models.kimi_k3.amd.ops.moe_front import prepare_front_pair
+
+        self._front_pair_enabled = prepare_front_pair(self)
+        logger.info_once("K3 MoE front pair enabled=%s", self._front_pair_enabled)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
-        if self._akr_state is not None and akr_moe.eligible(self, hidden_states):
+        if (
+            not self._front_pair_enabled
+            and self._akr_state is not None
+            and akr_moe.eligible(self, hidden_states)
+        ):
             return akr_moe.forward(self, hidden_states).view(num_tokens, hidden_size)
-        router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
-        )
+        if self._front_pair_enabled:
+            router_logits, routed_input = torch.ops.vllm.k3_moe_front_pair(
+                hidden_states, self._front_pair_weight, self.gate.output_size
+            )
+            final_hidden_states = self.experts(
+                hidden_states=routed_input,
+                router_logits=router_logits,
+                shared_experts_input=hidden_states,
+            )
+        else:
+            router_logits, _ = self.gate(hidden_states)
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
         return final_hidden_states.view(num_tokens, hidden_size)
 
 
@@ -1443,6 +1490,7 @@ class KimiLinearForCausalLM(
     MixtureOfExperts,
     IsHybrid,
     SpecializedDecodeMixin,
+    SupportsReplaySSM,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # raises for an unsupported deployment before any weight is allocated
@@ -1537,6 +1585,13 @@ class KimiLinearForCausalLM(
         for module in self.modules():
             if isinstance(module, KimiK3MultiHeadLatentAttentionWrapper):
                 module.process_weights_after_loading()
+            elif isinstance(module, KimiMoE):
+                module.prepare_front_pair()
+                # No-op unless VLLM_ROCM_K31_LATENT_UP_PROJ_DP or
+                # VLLM_ROCM_K31_SHARED_EXPERT_DP is set on a MegaMoE prefill
+                # node. Collective: every rank runs the modules in the same
+                # order.
+                sequence_parallel.prepare_mega_local(module)
         # amd_kernels: kdamoe layer routes, then the non-layer routes (both are TP
         # collectives: same order on every rank)
         self._akr_setup()

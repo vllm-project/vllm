@@ -195,8 +195,9 @@ def test_context_layout_and_reasons(_env):
     spec = _spec(rel, _env, False)
     spec.max_num_reqs = 48  # c48, 4 speculative tokens: 240 graph context rows
     assert akr_draft._ctx_reason(spec, rel) is None
-    spec.max_num_reqs = 52
-    assert "260 graph context rows" in (akr_draft._ctx_reason(spec, rel) or "")
+    # past 256 rows the graph calls the kernel in 256-row calls: no limit
+    for spec.max_num_reqs in (52, 128):
+        assert akr_draft._ctx_reason(spec, rel) is None
     spec._aux_staging = None
     assert "FULL" in (akr_draft._ctx_reason(spec, rel) or "")
     # the precompute norms with the q_norm eps: it must be hidden_norm's
@@ -326,13 +327,11 @@ def test_release_mlp_reason_takes_a_reducing_mlp(_env, monkeypatch):
     assert akr_draft._mlp_reason(spec, model) is None
     spec.max_num_reqs = 48  # 192 draft rows at c48
     assert akr_draft._mlp_reason(spec, model) is None
-    spec.max_num_reqs = 65
-    assert "260" in (akr_draft._mlp_reason(spec, model) or "")
-    # the rows are the query rows: 1 + k a request for a fill-in block
-    spec.max_num_reqs, spec.num_query_per_req = 48, 5
+    # past 256 draft rows `_Mlp` calls the kernel in 256-row calls: no limit
+    for spec.max_num_reqs in (65, 128):
+        assert akr_draft._mlp_reason(spec, model) is None
+    spec.max_num_reqs, spec.num_query_per_req = 128, 5
     assert akr_draft._mlp_reason(spec, model) is None
-    spec.max_num_reqs = 52
-    assert "260" in (akr_draft._mlp_reason(spec, model) or "")
 
 
 def test_release_ar_reason(_env):

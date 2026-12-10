@@ -203,19 +203,31 @@ steps:
   depends_on:
   - image-build-amd
   source_file_dependencies:
+  - vllm/v1/core/sched/scheduler.py
+  - tests/v1/core/test_prefill_admission_share.py
   - vllm/distributed/kv_transfer/kv_connector/v1/moriio/
   - vllm/v1/kv_cache_interface.py
   - tests/v1/kv_connector/unit/test_moriio_hma_scheduler.py
   - tests/v1/kv_connector/unit/test_moriio_transfer_completion.py
   - tests/v1/kv_connector/unit/test_moriio_tp_ack.py
+  - tests/v1/kv_connector/unit/test_moriio_kv_layout.py
+  - tests/v1/kv_connector/unit/test_moriio_write_done_routing.py
+  - tests/v1/kv_connector/unit/test_moriio_unmap.py
+  - tests/v1/kv_connector/unit/test_moriio_deferred_alloc.py
+  - tests/v1/kv_connector/unit/utils.py
   commands:
   - python -c 'import mori.io'
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s v1/core/test_prefill_admission_share.py
   - >-
     pytest -v -s
     v1/kv_connector/unit/test_moriio_hma_scheduler.py
     v1/kv_connector/unit/test_moriio_transfer_completion.py
     v1/kv_connector/unit/test_moriio_tp_ack.py
+    v1/kv_connector/unit/test_moriio_kv_layout.py
+    v1/kv_connector/unit/test_moriio_write_done_routing.py
+    v1/kv_connector/unit/test_moriio_unmap.py
+    v1/kv_connector/unit/test_moriio_deferred_alloc.py
 
 # UMBP is built on mori, so its tests skip on CUDA. Run them on MI355 whenever
 # the connector or its tests change.
@@ -231,12 +243,107 @@ steps:
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
   - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/
+  - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+  - vllm/v1/core/sched/scheduler.py
   - vllm/v1/kv_cache_interface.py
   - tests/v1/kv_connector/unit/test_umbp_
+  - tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py
+  - tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py
+  - tests/v1/kv_connector/unit/test_mooncake_store_connector.py
+  - tests/v1/kv_connector/unit/test_mooncake_store_worker.py
+  - tests/v1/kv_connector/unit/test_error_propagation.py
+  - tests/v1/kv_connector/unit/test_multi_connector.py
   - tests/v1/kv_connector/umbp_test_utils.py
+  - tests/v1/kv_connector/unit/utils.py
+  - tests/v1/kv_connector/conftest.py
+  - docker/Dockerfile.rocm_base
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - >-
+    pytest -v -s
+    v1/kv_connector/unit/test_kv_load_failure_recovery.py
+    v1/kv_connector/unit/test_mooncake_store_scheduler.py
+    v1/kv_connector/unit/test_error_propagation.py
+  - >-
+    pytest -v -s
+    v1/kv_connector/unit/test_multi_connector.py
+    -k 'load_failure_notifies or overrides_all_base_methods'
+  - >-
+    pytest -v -s
+    v1/kv_connector/unit/test_mooncake_store_connector.py
+    v1/kv_connector/unit/test_mooncake_store_worker.py
+    -k 'preempt or reset_running_requests_resumes'
   - pytest -v -s -rs v1/kv_connector/unit/test_umbp_*.py
+  - VLLM_SWA_FINE_GRAINED_PREFIX_HITS=1 pytest -v -s v1/kv_connector/unit/test_umbp_hybrid.py -k store_mask_keeps_coordinator_replay_window
+
+- label: ":amd: (MI355) MoRIIO READ/WRITE RDMA Contracts"
+  key: amd-moriio-write-rdma-contracts
+  dind: false
+  device: mi355_2
+  num_devices: 2
+  timeout_in_minutes: 25
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/moriio/
+  - tests/v1/kv_connector/moriio_integration/
+  - examples/disaggregated/disaggregated_serving/moriio_toy_proxy_server.py
+  commands:
+  - python -c 'import mori.io'
+  - ls /dev/infiniband/uverbs* >/dev/null
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - export MORIIO_DUMMY_E2E_BACKEND=rdma MORI_DISABLE_AUTO_XGMI=1
+  - >-
+    pytest -v -s
+    'v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_write_matches_direct_serve[kimi_linear-ROCM_AITER_MLA-P_FULL_AND_PIECEWISE-D_FULL_AND_PIECEWISE]'
+    'v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_corrupted_prefill_state_is_detected[kimi_linear]'
+    v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_write_submission_failure_stops_producer
+    v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_receiver_abort_holds_blocks_until_sender_terminal
+    'v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_read_matches_direct_serve[kimi_linear-ROCM_AITER_MLA-P_FULL_AND_PIECEWISE-D_FULL_AND_PIECEWISE-READ]'
+    'v1/kv_connector/moriio_integration/test_write_dummy_e2e_rocm.py::test_corrupted_prefill_state_is_detected_read[kimi_linear]'
+
+- label: ":amd: (MI355 DPX) UMBP Connector Integration"
+  key: amd-umbp-connector-integration-mi355
+  dind: false
+  device: mi355_dpx
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
+  - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+  - tests/v1/kv_connector/umbp_integration/
+  - tests/v1/kv_connector/umbp_test_utils.py
+  - tests/v1/kv_connector/conftest.py
+  - tests/v1/kv_connector/rocm_pd_accuracy_utils.py
+  - docker/Dockerfile.rocm_base
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s -rs v1/kv_connector/umbp_integration
+
+- label: ":amd: (MI355) UMBP Standalone Integration"
+  key: amd-umbp-standalone-integration-mi355
+  dind: false
+  device: mi355_2
+  num_devices: 2
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/umbp/
+  - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+  - tests/v1/kv_connector/umbp_integration/test_mori_standalone_gpu.py
+  - tests/v1/kv_connector/umbp_test_utils.py
+  - tests/v1/kv_connector/conftest.py
+  - docker/Dockerfile.rocm_base
+  commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s -rs v1/kv_connector/umbp_integration/test_mori_standalone_gpu.py
 
 # Single-node MoRIIO P/D on dummy weights, WRITE and READ mode: prefill and
 # decode on separate GPUs over xGMI, compared exactly against a direct serve.
@@ -800,6 +907,7 @@ steps:
   - tests/test_cmake_utils.py
   - tests/test_connections.py
   - tests/test_embedded_commit.py
+  - tests/test_env_override_rocm.py
   - tests/test_envs.py
   - tests/test_force_first_config.py
   - tests/test_fxgraphcache_pickle_patch.py
@@ -840,6 +948,7 @@ steps:
   commands:
   - pytest -v -s -m 'cpu_test' multimodal
   - pytest -v -s config
+  - pytest -v -s test_env_override_rocm.py
   - pytest -v -s tools/test_check_test_tethering.py
   - pytest -v -s tools/test_check_agent_files.py
   - pytest -v -s tools/test_check_trust_remote_code.py

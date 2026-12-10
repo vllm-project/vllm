@@ -19,14 +19,14 @@ from dataclasses import dataclass, field, fields, replace
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
 from vllm.models.kimi_k3.amd import akr_kda_prefill
 from vllm.models.kimi_k3.amd.ops.kda_replayssm import KDAReplaySSMCommitContext
-from vllm.models.kimi_k3.amd.specialized_decode.levers import EAGERPREP, lever_on
+from vllm.models.kimi_k3.amd.specialized_decode.levers import EAGERPREP, preparation_on
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
@@ -227,10 +227,8 @@ def kda_replayssm_mode(vllm_config: VllmConfig) -> str | None:
     (``use_kda_recoverssm``), None without it. "ring": the ReplaySSM ring and
     its fold commit (``ops/kda_replayssm.py``); the specialized decode's
     kernels serve only it, so ``decode_backend=latency_specialized`` picks it.
-    "recoverssm": K3's shared RecoverSSM records; this tree has no AMD builder
-    for them (mum #19), so the mode keeps the ordinary speculative path and the
-    specialized decode refuses it. ``VLLM_ROCM_KDA_REPLAYSSM`` overrides the
-    choice."""
+    "recoverssm": K3's shared RecoverSSM records (``kda_recoverssm.py``).
+    ``VLLM_ROCM_KDA_REPLAYSSM`` overrides the choice."""
     if not vllm_config.cache_config.use_kda_recoverssm:
         return None
     import vllm.envs as envs
@@ -404,7 +402,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
     ) -> GDNAttentionMetadata:
-        if lever_on(EAGERPREP):
+        if preparation_on(EAGERPREP):
             fused = self._build_spec_decode_fused(
                 common_attn_metadata, num_accepted_tokens, num_decode_draft_tokens_cpu
             )
@@ -695,7 +693,12 @@ class KimiK3ROCmKDABackend(GDNAttentionBackend):
         return "KIMI_K3_KDA_ROCM"
 
     @staticmethod
-    def get_builder_cls() -> type[KimiK3ROCmKDAMetadataBuilder]:
+    def get_builder_cls() -> type[GDNAttentionMetadataBuilder]:
+        config = get_current_vllm_config_or_none()
+        if config is not None and kda_replayssm_mode(config) == "recoverssm":
+            from .kda_recoverssm import KimiK3ROCmRecoverSSMMetadataBuilder
+
+            return KimiK3ROCmRecoverSSMMetadataBuilder
         return KimiK3ROCmKDAMetadataBuilder
 
     @classmethod

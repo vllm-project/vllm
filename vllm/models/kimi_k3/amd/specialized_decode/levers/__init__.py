@@ -108,6 +108,7 @@ CONC1_SWITCHES = {
 }
 
 _active = False
+_preparation_active = False
 _conc1 = False
 _installed = False
 # Set on the functions ``wrap`` installs.
@@ -121,6 +122,22 @@ def is_active() -> bool:
 def lever_on(name: str) -> bool:
     """The lever's flag, under an active gate only."""
     return _active and bool(getattr(envs, name))
+
+
+def preparation_on(name: str) -> bool:
+    """Ordinary Kimi PD may reuse preparation without enabling C1 levers."""
+    return lever_on(name) or (
+        _preparation_active
+        and name in (EAGERPREP, DRAFTMETA)
+        and bool(getattr(envs, name))
+    )
+
+
+def activate_preparation(install_patches: bool = True) -> None:
+    global _preparation_active
+    if install_patches:
+        install()
+    _preparation_active = True
 
 
 def conc1_deployment(max_num_seqs: int, rows: int, wide=()) -> bool:
@@ -157,9 +174,10 @@ def activate(install_patches: bool = True, conc1: bool = False) -> None:
     call the levers directly. ``conc1``: the deployment is the measured conc 1
     one (``conc1_deployment``), whose unset ``CONC1_SWITCHES`` take the
     measured stack's values."""
-    global _active, _conc1
+    global _active, _conc1, _preparation_active
     if install_patches:
         install()
+    _preparation_active = False
     _active = True
     _conc1 = conc1
 
@@ -167,8 +185,9 @@ def activate(install_patches: bool = True, conc1: bool = False) -> None:
 def deactivate() -> None:
     """The gate off: a stock model's build. Installed patches stay; off, they
     run stock."""
-    global _active, _conc1
+    global _active, _conc1, _preparation_active
     _active = False
+    _preparation_active = False
     _conc1 = False
 
 
@@ -182,10 +201,10 @@ def install() -> None:
         ctxkv,
         draftio,
         dspark,
-        sidectx,
-        sideprep,
         mla,
         runner,
+        sidectx,
+        sideprep,
         tpgather,
     )
 

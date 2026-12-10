@@ -272,7 +272,7 @@ def _build_impl(num_heads: int, dcp: int, cp_rank: int):
     return impl
 
 
-def _make_vllm_config(heads_per_rank: int):
+def _make_vllm_config(heads_per_rank: int, qlen: int = QLEN):
     """A DCP8 MLA config with no weights and no distributed init.
 
     DeepSeek-R1's config supplies the MLA dims (kv_lora_rank 512, rope 64,
@@ -299,7 +299,7 @@ def _make_vllm_config(heads_per_rank: int):
     # never reached. _init_reorder_batch_threshold reads exactly these two
     # fields, so a stand-in is enough and avoids pulling in a draft model.
     vllm_config.speculative_config = SimpleNamespace(
-        num_speculative_tokens=QLEN - 1, parallel_drafting=False
+        num_speculative_tokens=qlen - 1, parallel_drafting=False
     )
     vllm_config.cache_config.cache_dtype = "fp8"
     vllm_config.parallel_config.decode_context_parallel_size = DCP
@@ -364,6 +364,7 @@ def _run_shard(
     )
 
     _install_fake_groups(dcp, kern_rank)
+    vllm_config.compilation_config.static_forward_context[layer_name].kv_cache = kv_flat
     builder = AiterMLAMetadataBuilder(spec, [layer_name], vllm_config, device)
     md = builder.build(0, common)
 
@@ -374,7 +375,12 @@ def _run_shard(
 
 
 def _numerics(
-    monkeypatch: pytest.MonkeyPatch, heads_per_rank: int, sabotage: bool = False
+    monkeypatch: pytest.MonkeyPatch,
+    heads_per_rank: int,
+    sabotage: bool = False,
+    *,
+    qlen: int = QLEN,
+    native96: bool = False,
 ):
     """Run every DCP shard and return (per-shard max rel err, merged rel err)."""
     import aiter
@@ -387,7 +393,9 @@ def _numerics(
     _ensure_workspace_manager(device)
 
     _install_fake_groups(DCP, 0)
-    vllm_config = _make_vllm_config(heads_per_rank)
+    monkeypatch.setenv("VLLM_K31_CPRR_NATIVE96", "1" if native96 else "0")
+    monkeypatch.setenv("VLLM_K31_CPRR_SPLIT96", "0")
+    vllm_config = _make_vllm_config(heads_per_rank, qlen)
 
     with set_current_vllm_config(vllm_config):
         from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -406,7 +414,7 @@ def _numerics(
             non_causal_multi_token_decode=False,
         )
 
-        nr, ctx, qlen = NUM_REQS, CTX, QLEN
+        nr, ctx = NUM_REQS, CTX
         L = ctx + qlen
         gathered_heads = heads_per_rank * DCP
         kv_dtype = aiter.dtypes.fp8
@@ -458,6 +466,11 @@ def _numerics(
             # fall-out to Triton/segmented would otherwise pass quietly.
             assert md.decode.dcp_route is rocm_aiter_mla._DCPDecodeRoute.CPRR
             assert md.decode.asm_decode_num_heads, "cprr asm route was not taken"
+            if native96:
+                assert md.decode.asm_decode_num_heads == 96, (
+                    "native96 validation requires an AITER build with native support; "
+                    "padded fallback does not exercise the candidate"
+                )
 
             o = o.float().view(nr, qlen, gathered_heads, KV_LORA_RANK)
             shard_lse.append(lse.float().view(nr, qlen, gathered_heads))
@@ -501,6 +514,16 @@ def test_cprr_shards_match_reference_and_merge_to_full_context(
     alone would hide that, so both are asserted.
     """
     shard_rel, merge_rel = _numerics(monkeypatch, heads_per_rank)
+    assert shard_rel < SHARD_RTOL, f"per-shard rel err {shard_rel:.3e}"
+    assert merge_rel < MERGE_RTOL, f"merged rel err {merge_rel:.3e}"
+
+
+@requires_cprr
+@pytest.mark.parametrize("qlen", [3, 4])
+@torch.inference_mode()
+def test_native96_shards_and_merge_match_reference(monkeypatch, qlen):
+    """Exercise both native96 planner shapes, including the K3/Q4 path."""
+    shard_rel, merge_rel = _numerics(monkeypatch, 12, qlen=qlen, native96=True)
     assert shard_rel < SHARD_RTOL, f"per-shard rel err {shard_rel:.3e}"
     assert merge_rel < MERGE_RTOL, f"merged rel err {merge_rel:.3e}"
 
@@ -636,6 +659,9 @@ def test_adaptive_varlen_shards_match_reference(monkeypatch, asm, expected):
         kv_flat = torch.randn(
             nr * max_len, 1, HEAD_SIZE, dtype=torch.float32, device=device
         ).to(aiter.dtypes.fp8)
+        vllm_config.compilation_config.static_forward_context[
+            layer_name
+        ].kv_cache = kv_flat
         q_flat = (
             torch.randn(
                 num_tokens + PAD_TOKENS,

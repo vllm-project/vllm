@@ -24,12 +24,17 @@ def setup(model) -> None:
     if get_pp_group().world_size != 1:
         return
     with set_current_vllm_config(model.vllm_config):
-        akr_embed.install(model.model.embed_tokens)
+        akr_nonlayer.publish()
+        if akr_embed.install(model.model.embed_tokens):
+            akr_nonlayer.installed("EMBED")
         model._akr_lmhead = akr_lmhead.setup(
             "target", model.lm_head, model.logits_processor, model.vllm_config
         )
+        if model._akr_lmhead:
+            akr_nonlayer.installed("LMHEAD:target")
         akr_sampling.install_top_p(model.lm_head.org_vocab_size)
-        akr_final.setup(model.model)
+        if akr_final.setup(model.model):
+            akr_nonlayer.installed("FINALNORM")
 
 
 def compute_logits(model, normed: torch.Tensor) -> torch.Tensor | None:

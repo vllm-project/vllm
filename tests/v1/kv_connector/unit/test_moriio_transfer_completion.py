@@ -38,6 +38,31 @@ TransferBatchState = moriio_common.TransferBatchState
 TransferError = moriio_common.TransferError
 
 
+def test_gem_pool_rejects_normal_kv_and_preserves_tensor_values():
+    """The opt-in allocation hook must not silently register a normal HIP buffer."""
+    import torch
+    from mori.io import IOEngine, IOEngineConfig, hip_gem_lookup
+
+    engine = IOEngine(
+        key="vllm-gem-pool-test", config=IOEngineConfig(host="127.0.0.1", port=0)
+    )
+    wrapper = MoRIIOWrapper(engine, use_dmabuf_kv=True)
+    with wrapper.get_mem_pool_context():
+        tensor = torch.arange(256, dtype=torch.int32, device="cuda")
+    allocation = hip_gem_lookup(tensor.data_ptr())
+    assert allocation is not None
+    assert allocation[2] == tensor.device.index
+    torch.testing.assert_close(
+        tensor.cpu(), torch.arange(256, dtype=torch.int32), rtol=0, atol=0
+    )
+    plain = torch.empty_like(tensor)
+    assert hip_gem_lookup(plain.data_ptr()) is None
+    with pytest.raises(
+        moriio_common.MoRIIOError, match="not allocated by MoRI HIP GEM"
+    ):
+        wrapper.register_local_tensor(plain)
+
+
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
 def test_timeout_must_be_positive_and_finite(value):
     with pytest.raises(ValueError, match="must be finite and greater than zero"):

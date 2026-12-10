@@ -3,8 +3,6 @@
 """MoRIIO WRITE heterogeneous-TP mapping and head/state slicing."""
 
 import itertools
-import threading
-from collections import OrderedDict
 
 import pytest
 import torch
@@ -341,13 +339,7 @@ def test_mamba_state_rejects_mismatched_shards():
 
 
 def _consumer_wrapper() -> MoRIIOWrapper:
-    wrapper = MoRIIOWrapper.__new__(MoRIIOWrapper)
-    wrapper.lock = threading.Lock()
-    wrapper.done_write_cache_req_ids = []
-    wrapper.failed_write_cache_req_ids = []
-    wrapper._write_done_counts = {}
-    wrapper._terminal_transfer_ids = OrderedDict()
-    return wrapper
+    return MoRIIOWrapper()
 
 
 def test_consumer_completes_after_every_writer_reported(monkeypatch):

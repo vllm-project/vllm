@@ -6577,6 +6577,7 @@ def test_scheduler_kv_connector_stats():
             scheduler_stats if worker_stats is None else None
         )
         scheduler.connector.take_events.return_value = []
+        scheduler.connector.take_failed_requests.return_value = set()
 
         def update_connector_output(
             kv_connector_output: KVConnectorOutput,
@@ -8206,6 +8207,176 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
     assert new_req.num_computed_tokens == expected_num_computed
 
 
+def _create_dcp_hybrid_draft_connector_scheduler(
+    dcp_world_size: int,
+    block_size: int = 4,
+    sliding_window: int = 8,
+    num_blocks: int = 200,
+) -> Scheduler:
+    """Decode-side layout of a Mamba-hybrid target with a draft under DCP:
+    DCP-sharded full attention, a replicated sliding-window draft group and
+    replicated Mamba ("align"), hashed at the per-rank block size."""
+    model_config = ModelConfig(
+        model="facebook/opt-125m",
+        trust_remote_code=True,
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+    )
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=8192,
+            max_model_len=8192,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+            watermark=0.0,
+        ),
+        model_config=model_config,
+        cache_config=CacheConfig(
+            block_size=block_size,
+            enable_prefix_caching=True,
+            mamba_cache_mode="align",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MockKVConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "matched_tokens": 0,
+                "is_async": False,
+                "supports_divergent_local_hybrid_hits": True,
+            },
+        ),
+    )
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_world_size
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["fa"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["draft"],
+                SlidingWindowSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=sliding_window,
+                    dcp_sharded=False,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    mamba_cache_mode="align",
+                ),
+            ),
+        ],
+    )
+    register_all_kvcache_specs(vllm_config)
+    return Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=block_size * dcp_world_size,
+        hash_block_size=block_size,
+        log_stats=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "dcp_world_size,evicted_draft_blocks,expected_local",
+    [
+        # Draft intact: the 48-token hit ends inside the 32-token DCP block and
+        # the remote hit is longer, so the local hit trims to 32.
+        (8, 0, 32),
+        # Draft evicted from block 6 (draft hit 24 < 32) or entirely: trimming
+        # to 32 would leave the draft short; reconcile to the common hit (0).
+        (8, 6, 0),
+        (8, 12, 0),
+        # DCP1 has no sub-block tail to trim: the full-attention hit is kept.
+        (1, 12, 48),
+    ],
+)
+def test_dcp_partial_tail_trim_reconciles_lagging_draft_attention(
+    dcp_world_size: int, evicted_draft_blocks: int, expected_local: int
+):
+    """A divergent per-group hit can report full attention deeper than a
+    sliding-window draft group. Under DCP the full-attention block spans
+    several hash units, so the hit ends inside a block and a longer remote hit
+    trims it to the block boundary; the draft must not be left short of that
+    boundary (``truncate_computed_blocks`` asserted)."""
+    block_size = 4
+    scheduler = _create_dcp_hybrid_draft_connector_scheduler(dcp_world_size)
+    manager = scheduler.kv_cache_manager
+    assert manager.coordinator.enable_partial_hash_hits == (dcp_world_size > 1)
+
+    [fill] = create_requests(
+        num_requests=1,
+        num_tokens=50,
+        max_tokens=1,
+        same_prompt=True,
+        block_size=block_size,
+        req_ids=["fill"],
+    )
+    assert manager.allocate_slots(fill, fill.num_tokens) is not None
+    fill.num_computed_tokens = fill.num_tokens
+    manager.free(fill)
+    manager.new_step_starts()
+    num_draft_blocks = fill.num_tokens // block_size
+    draft_blocks = [
+        manager.block_pool.get_cached_block(fill.block_hashes[i], [1])
+        for i in range(num_draft_blocks)
+    ]
+    assert all(draft_blocks)
+    manager.block_pool.evict_blocks(
+        {
+            blocks[0].block_id
+            for blocks in draft_blocks[num_draft_blocks - evicted_draft_blocks :]
+        }
+    )
+
+    [replay] = create_requests(
+        num_requests=1,
+        num_tokens=80,
+        max_tokens=1,
+        same_prompt=True,
+        block_size=block_size,
+        req_ids=["replay"],
+    )
+    _, per_group_hits = manager.coordinator.find_longest_cache_hit_per_group(
+        replay.block_hashes, replay.num_tokens - 1
+    )
+    assert per_group_hits[0] == 48
+    assert per_group_hits[1] == 48 - evicted_draft_blocks * block_size
+
+    # MoRIIO READ: the remote prefill holds the whole prompt but its last token.
+    asked = []
+
+    def remote_prompt_hit(request, num_computed_tokens):
+        asked.append(num_computed_tokens)
+        return request.num_prompt_tokens - num_computed_tokens - 1, False
+
+    scheduler.connector.get_num_new_matched_tokens = remote_prompt_hit
+    scheduler.add_request(replay)
+    [new_req] = scheduler.schedule().scheduled_new_reqs
+
+    assert asked == [expected_local]
+    assert new_req.num_computed_tokens == replay.num_tokens - 1
+
+
 def _make_encoder_instance_request(scheduler, text_prefix=8, image_tokens=16):
     """One request whose image sits after some text, as an EPD proxy sends it.
 
@@ -8838,3 +9009,34 @@ def test_dcp_shardq_context_imports_without_cutedsl():
         "assert 'cutlass' not in sys.modules"
     )
     subprocess.check_call([sys.executable, "-c", code])
+
+
+def test_upstream_spf_orders_running_prefills():
+    """The upstream policy reorders running chunks without reserving budget."""
+    results = {}
+    for policy in ("fcfs", "shortest_prefill_first"):
+        scheduler = create_scheduler(
+            max_num_batched_tokens=40,
+            long_prefill_token_threshold=32,
+            scheduling_policy=policy,
+        )
+        long_req = create_requests(num_requests=1, num_tokens=200, req_ids=["long"])[0]
+        short_req = create_requests(num_requests=1, num_tokens=40, req_ids=["short"])[0]
+        scheduler.add_request(long_req)
+        scheduler.add_request(short_req)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"long": 32, "short": 8}
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=["long", "short"],
+                req_id_to_index={"long": 0, "short": 1},
+                sampled_token_ids=[[], []],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        results[policy] = scheduler.schedule().num_scheduled_tokens
+    assert results["fcfs"] == {"long": 32, "short": 8}
+    assert results["shortest_prefill_first"] == {"short": 32, "long": 8}

@@ -55,6 +55,7 @@ EOS_TOKEN_ID = 50256
 
 def create_mock_connector() -> Mock:
     connector = Mock()
+    connector.take_failed_requests.return_value = set()
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )
@@ -681,6 +682,8 @@ def make_moriio_writer(fake_worker: Any) -> Any:
     writer._worker_ref = lambda: fake_worker
     writer._write_task_q = Queue()
     writer._write_state_lock = threading.Lock()
+    writer._write_error = None
+    writer._cancel_requested = set()
     writer._scheduled_writes = defaultdict(int)
     writer._scheduled_layers = defaultdict(set)
     writer._sealed_writes = {}

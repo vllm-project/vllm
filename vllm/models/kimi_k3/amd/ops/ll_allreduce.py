@@ -19,7 +19,7 @@ butterflies), ``rsqrt(ss / H + eps)``, ``x * s * w`` rounded once.
 One program a row; its 32-bit epoch is the row's own call count (a private
 device word the program reads and bumps, no atomics): every rank runs the
 same calls, so the ranks' row epochs agree. Peer memory: two parity halves
-(the epoch's low bit) of [tp][MAX_ROWS * H / 2] words a rank. A rank writes a
+(the epoch's low bit) of ``[tp][MAX_ROWS * H / 2]`` words a rank. A rank writes a
 word of epoch e over the word of epoch e - 2; every reader of e - 2 has
 finished: it read it before writing its own e - 1 words, which this rank
 waited for in call e - 1.
