@@ -151,11 +151,11 @@ class _CudaCopyEngines:
             raise RuntimeError(f"GPU {device} lacks 64-bit stream memory ops")
 
     @staticmethod
-    def wait_flag(stream: torch.cuda.Stream, addr: int, at_least: int) -> None:
+    def wait_flag(stream: torch.Stream, addr: int, at_least: int) -> None:
         from cuda.bindings import driver as cu
 
         result = cu.cuStreamWaitValue64(
-            cu.CUstream(stream.cuda_stream),
+            cu.CUstream(stream.native_handle),
             cu.CUdeviceptr(addr),
             cu.cuuint64_t(at_least),
             int(cu.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ),
@@ -163,13 +163,13 @@ class _CudaCopyEngines:
         _check(result)
 
     @staticmethod
-    def write_flag(stream: torch.cuda.Stream, addr: int, value: int) -> None:
+    def write_flag(stream: torch.Stream, addr: int, value: int) -> None:
         from cuda.bindings import driver as cu
 
         # Default flags: a system-scope fence orders the stream's earlier writes
         # (the peer copies) before this one.
         result = cu.cuStreamWriteValue64(
-            cu.CUstream(stream.cuda_stream),
+            cu.CUstream(stream.native_handle),
             cu.CUdeviceptr(addr),
             cu.cuuint64_t(value),
             0,
@@ -178,7 +178,7 @@ class _CudaCopyEngines:
 
     @classmethod
     def write_remote_flag(
-        cls, stream: torch.cuda.Stream, addr: int, value: int, staging: int
+        cls, stream: torch.Stream, addr: int, value: int, staging: int
     ) -> None:
         """As `write_flag`, for `addr` on another node, which stream memory ops
         cannot write: through `staging` (local) and a peer copy."""
@@ -186,7 +186,7 @@ class _CudaCopyEngines:
 
         cls.write_flag(stream, staging, value)
         kind = cudart.cudaMemcpyKind.cudaMemcpyDefault
-        _check(cudart.cudaMemcpyAsync(addr, staging, 8, kind, stream.cuda_stream))
+        _check(cudart.cudaMemcpyAsync(addr, staging, 8, kind, stream.native_handle))
 
     def __init__(
         self,
@@ -205,9 +205,7 @@ class _CudaCopyEngines:
         self.peer_full = peer_full
         self.staging = words if cross_node else None
 
-    def copy(
-        self, stream: torch.cuda.Stream, layout: dict, rows: dict, seq: int
-    ) -> None:
+    def copy(self, stream: torch.Stream, layout: dict, rows: dict, seq: int) -> None:
         """Queue on `stream` the copy of each key's first `rows` rows into the
         peer's receive region, then the write of `full = seq`."""
         from cuda.bindings import runtime as cudart
@@ -220,7 +218,7 @@ class _CudaCopyEngines:
                     self.send_buf + r.offset,
                     n * r.row_bytes,
                     cudart.cudaMemcpyKind.cudaMemcpyDefault,
-                    stream.cuda_stream,
+                    stream.native_handle,
                 )
                 _check(result)
         if self.staging is None:

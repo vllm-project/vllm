@@ -971,7 +971,7 @@ class RdmaTransport:
             x,
             y,
             z,
-            current_stream().cuda_stream,
+            current_stream().native_handle,
             compiled.function,
             compiled.packed_metadata,
             None,
