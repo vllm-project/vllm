@@ -494,13 +494,25 @@ def mb_issue(specs, oks=None, cm=CM_DEV):
 
 
 def mb_poll(
-    tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV, pre=None, sleep=1
+    tag,
+    health,
+    specs,
+    region_id=0,
+    batch=16,
+    oks=None,
+    cm=CM_DEV,
+    pre=None,
+    sleep=1,
+    expect=False,
 ):
     """[(base, pair index, npairs in {1, 2})] -> value words, all re-loaded
     together until every tag matches (one round trip after the last lands).
     `oks` (optional, one traced bool a spec): a false spec is not loaded (an
     out-of-range buffer offset, no memory access), returns zeros, and is not
-    waited for. `pre`: the words of an earlier mb_issue of the same specs."""
+    waited for. `pre`: the words of an earlier mb_issue of the same specs.
+    `expect` (with `oks`): the out-of-range index and the expected
+    tag (`tag`, or 0 for a false spec, whose load returns 0) are selected once
+    before the spin, so no per-spec predicate stays live across it."""
     if len(specs) == 0:
         return []
     if len(specs) > batch:
@@ -508,23 +520,55 @@ def mb_poll(
         o1 = None if oks is None else oks[:batch]
         o2 = None if oks is None else oks[batch:]
         return mb_poll(
-            tag, health, specs[:batch], region_id, batch, o1, cm, sleep=sleep
-        ) + mb_poll(tag, health, specs[batch:], region_id, batch, o2, cm, sleep=sleep)
+            tag,
+            health,
+            specs[:batch],
+            region_id,
+            batch,
+            o1,
+            cm,
+            sleep=sleep,
+            expect=expect,
+        ) + mb_poll(
+            tag,
+            health,
+            specs[batch:],
+            region_id,
+            batch,
+            o2,
+            cm,
+            sleep=sleep,
+            expect=expect,
+        )
+
+    exps, load_oks = None, oks
+    if expect:
+        assert oks is not None and pre is None
+        assert len(oks) == len(specs)
+        specs = [
+            (b, fresh(ok.select(fx.Int32(i), fx.Int32(OOB_DW // 2))), n)
+            for (b, i, n), ok in zip(specs, oks)
+        ]
+        exps = [fresh(ok.select(tag, fx.Int32(0))) for ok in oks]
+        load_oks = None
 
     def pending(v):
         bad = None
         e = 0
         for si, (_, _, n) in enumerate(specs):
             for q in range(n):
-                b1 = v[e + 2 * q + 1] != tag
-                if oks is not None:
-                    b1 = b1 & oks[si]
+                if exps is not None:
+                    b1 = v[e + 2 * q + 1] != exps[si]
+                else:
+                    b1 = v[e + 2 * q + 1] != tag
+                    if oks is not None:
+                        b1 = b1 & oks[si]
                 bad = b1 if bad is None else (bad | b1)
             e += 2 * n
         return bad
 
     v = _spin_bounded(
-        lambda: _mb_load(specs, oks, cm),
+        lambda: _mb_load(specs, load_oks, cm),
         pending,
         health,
         region_id,

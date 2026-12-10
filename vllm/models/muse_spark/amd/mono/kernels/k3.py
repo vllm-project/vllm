@@ -42,7 +42,10 @@ threads, everything between two attention cores:
     C, D   gate_up / down of the local experts: MXFP4 weights in vLLM's shuffled layouts,
            decoded in registers, bf16 MFMA
     E      per-pick post-expert norm and weighted sum -> the EP partial, reduce-scattered to
-           the block owner, summed in rank order, all-gathered
+           the block owner, summed in rank order, all-gathered (part_out: the partial).
+           16 rows with EP ring1 (in-stream combine): the down tasks push their z rows and
+           ss partials to every rank as they finish; every rank combines whole rows
+           locally (part_out: the combined row)
     F      post_expert_proj (this rank's 1024 rows, K in 4 parts) -> every rank
     G      post-FFN norm, gated residual, the next layer's input norm -> stream (fp32) and
            the next attention input (bf16)
@@ -54,6 +57,7 @@ epoch bumped in lockstep by every rank once per forward.
 """
 
 from dataclasses import dataclass
+from functools import partial
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -92,6 +96,7 @@ from .dev import (
     ld_vec_if,
     mb_poll,
     mb_put,
+    mb_put_if,
     mb_put_sys,
     mfma_bf16,
     o_apply,
@@ -426,7 +431,21 @@ def task_ring(load, compute, q, task, it, end, unr, *args):
     return q, task, it
 
 
-REGION_IDS.update({"orr": 24, "mrr": 25, "ssa4p": 26, "rtab": 27})
+@traced
+def task_ring_pf(load, compute, q, task, it, end, *args):
+    """task_ring (no unrolled ring) with the next loads issued inside compute, after
+    its MFMAs and before its epilogue's stores: compute(ops, task, it, pf, *args)
+    calls pf() once and returns the ops. With no store counter, a weight wait
+    retires every store issued before those weights, so the stores go after them."""
+    while task < end:
+        nxt = compute(q[0], task, it, partial(load, task + len(q)), *args)
+        q = q[1:] + [nxt]
+        task = task + 1
+        it = it + 1
+    return q, task, it
+
+
+REGION_IDS.update({"orr": 24, "mrr": 25, "ssa4p": 26, "rtab": 27, "zx": 28})
 REGION_IDS.update({"op": 13, "xf": 16, "xnf": 17, "qx": 18, "ssg4": 21})
 
 
@@ -505,6 +524,10 @@ def peer_layout(S, world=W):
             ("mrr", 2 * S * (DM // 2) * 8),
             # the AB owners' norm partials [par][t][CTA][4] tagged (all-gather)
             ("ssa4p", 2 * 4 * S * BLOCKS * 8),
+            # in-stream combine: every pick's z rows [par][pick][pair] and its CTAs' ss partials
+            # [par][pick][slot], pushed by the rank that runs the pick's expert during its down loop
+            ("zx", 2 * S * TOPK * (DM // 2) * 8 if S == 16 else 0),
+            ("ssx", 2 * S * TOPK * 256 * 8 if S == 16 else 0),
         ]
     )
 
@@ -541,6 +564,12 @@ def build(key: Build):
     assert ER_CTA + ER_NR <= BLOCKS
     ER_SLEEP = 127  # s_sleep between h_raw flag re-polls while the routers work
     PF_DN = 2  # down tasks in flight
+    # 16 rows: the down loops push every pick's z rows and ss partials to every rank, and each
+    # rank combines whole rows locally (no reduce-scatter / all-gather round after the experts).
+    # The per-expert CTA counts the combine needs come from the expert placement plan (EP ring1's,
+    # or the plain one: every expert on its owner).
+    INSTREAM = S == 16
+    PLAN = bool(key.ring1) or INSTREAM  # the placement plan runs (emap, enc)
     # gate_up: the two 16-row halves of a task in separate MFMA passes
     GUSPLIT = S == 16
     W13_BYTES = EL * 2 * INTER * (DM // 2)
@@ -586,7 +615,7 @@ def build(key: Build):
         tok: fx.Array[fx.Float32, WAVES * S + 8, 16]
         rs: fx.Array[fx.Float32, 2 * S + 32, 16]
 
-    if RING1:
+    if PLAN:
         # emap (global expert -> exec slot) and the 2 EL uslot carved out of the
         # unused words (the tuned LDS offsets stay)
         @fx.struct
@@ -604,7 +633,10 @@ def build(key: Build):
             uslot: fx.Array[fx.Int32, EL, 16]
             uslot2: fx.Array[fx.Int32, 2 * EL, 16]
             emap: fx.Array[fx.Int32, E, 16]
-            unused: fx.Array[fx.Int32, 3 * E - 2 * EL - E, 16]
+            enc: fx.Array[
+                fx.Int32, E, 16
+            ]  # CTAs that ran expert e's down tasks (in-stream combine)
+            unused: fx.Array[fx.Int32, 3 * E - 2 * EL - 2 * E, 16]
             ssacc: fx.Array[fx.Float32, 2 * S, 16]
             upk: fx.Array[fx.Int32, 2 * S, 16]
             upn: fx.Array[fx.Int32, 4, 16]
@@ -625,6 +657,12 @@ def build(key: Build):
     class StageD:
         a: fx.Array[fx.Int32, S * AROW // 2, 16]
         red: fx.Array[fx.Float32, 2 * WAVES * 64 * 4, 16]
+        zst: fx.Array[
+            fx.Int32, 2 * S * 8, 16
+        ]  # in-stream combine: staged z pairs [parity][n][rp]
+        ptab: fx.Array[
+            fx.Int32, 2 * W, 16
+        ]  # wave w's peer (rank + w) % W, as two halves
 
     @fx.struct
     class StageE:
@@ -992,7 +1030,7 @@ def build(key: Build):
     ):
         """Every token's routing (wave w: tokens w, w + 8, ...), then the local union.
         ER: the routers' table instead (a router keeps its own tokens' entries)."""
-        if const_expr(RING1):  # noqa: SIM102 (trace-time branch)
+        if const_expr(PLAN):  # noqa: SIM102 (trace-time branch)
             if tid < E:
                 fx.ptr_store(fx.Int32(0), rt["emap"] + tid)
         if const_expr(ER):
@@ -1035,11 +1073,11 @@ def build(key: Build):
                 fx.ptr_store(fx.Int32(-1), rt["kof"] + ix)
         if tid < XEL:
             fx.ptr_store(fx.Int32(0), rt["sel"] + tid)
-        if const_expr(RING1):  # noqa: SIM102 (trace-time branch)
+        if const_expr(PLAN):  # noqa: SIM102 (trace-time branch)
             if tid < P:
                 fx.ptr_store(fx.Int32(1), rt["emap"] + fx.ptr_load(rt["rid"] + tid))
         gpu.barrier()
-        if const_expr(RING1):
+        if const_expr(PLAN):
             ring1_plan(rt, rank, lane, wave)
             gpu.barrier()
         for ii in range_constexpr((P + THREADS - 1) // THREADS):
@@ -1121,7 +1159,8 @@ def build(key: Build):
         plan (rank r runs y_r of rank r + 1's used experts, the highest-indexed ones:
         the smallest max load, then the smallest y_7; none: y = 0) and this rank's
         exec map emap[e] = e - EL r (own, kept), EL + e - EL (r + 1) (a copy it
-        runs) or -1. A function of rid only: identical on every CTA and rank."""
+        runs) or -1. A function of rid only: identical on every CTA and rank. Without
+        ring1 every y is 0 (the plain placement; the in-stream combine's counts)."""
         if wave == 0:
             f = [fx.ptr_load(rt["emap"] + (4 * lane + k)) for k in range(4)]
             incl = wave_incl_scan(f[0] + f[1] + f[2] + f[3], lane)
@@ -1142,6 +1181,8 @@ def build(key: Build):
                 yv = fx.max(n[r + 1] + yv - m_, 0)
                 ok = ok & (yv <= n[r + 1])
             ok = ok & ((n[0] - t_ + yv) <= m_)
+            if const_expr(not RING1):
+                ok = t_ < 0
             won = ballot(ok)
             has = won != fx.Int64(0)
             win = popcount(won ^ (won - fx.Int64(1))) - 1
@@ -1153,6 +1194,14 @@ def build(key: Build):
             mv = fx.Int32(0)
             for r in range_constexpr(W):
                 mv = (o == r).select(ys[(r - 1) % W], mv)
+            if const_expr(INSTREAM):
+                # n and y of this lane's rank o and of o - 1 (the rank that runs o's moved experts)
+                no_, yo, nm1, ym2 = n[0], ys[0], n[0], ys[0]
+                for r in range_constexpr(W):
+                    no_ = (o == r).select(n[r], no_)
+                    yo = (o == r).select(ys[r], yo)
+                    nm1 = (o == r).select(n[(r - 1) % W], nm1)
+                    ym2 = (o == r).select(ys[(r - 2) % W], ym2)
             own = o == rank
             rgt = o == ((rank + 1) & (W - 1))
             hi_ = after
@@ -1165,6 +1214,16 @@ def build(key: Build):
                     e - EL * rank, taken.select(EL + e - EL * o, fx.Int32(-1))
                 )
                 fx.ptr_store(v, rt["emap"] + e)
+                if const_expr(INSTREAM):
+                    # e's exec slot u and the slot count nu on the rank that runs it -> the CTAs
+                    # cf .. cf + nc - 1 that cover it there (the down loop's task split)
+                    pos = no_ - 1 - hi_
+                    kp = hi_ >= mv
+                    u_ = kp.select(pos, (nm1 - ym2) + pos - (no_ - mv))
+                    nu_ = kp.select(no_ - mv + yo, nm1 - ym2 + mv)
+                    nu_ = fx.max(nu_, 1)
+                    cf_ = (u_ * 256) // nu_
+                    fx.ptr_store((u_ * 256 + 255) // nu_ - cf_ + 1, rt["enc"] + e)
                 hi_ = hi_ + f[k]
 
     def gu_loads(w13, w13s, rt, task, lane, wave, ok, rep: tuple = ()):
@@ -1410,11 +1469,12 @@ def build(key: Build):
 
     @traced
     def dn_compute_c(
-        ops, task, it, ubase, scratch, tag, rt, tid, lane, wave, al, red, span
+        ops, task, it, pf, ubase, scratch, tag, rt, tid, lane, wave, al, red, span
     ):
         """Compact-A down task: B column n = pick n of the task's expert. span =
-        (tsplit, t0, t1, bid): this CTA's task range [t0, t1), the first task of its
-        second expert, and its block id."""
+        (tsplit, t0, t1, bid[, ptab, zst]): this CTA's task range [t0, t1), the first
+        task of its second expert, its block id (and, in-stream, the LDS peer table and
+        z staging). pf (in-stream): issues the next task's loads; returned."""
         u = task >> 8
         j = task & 255
         h = (u - ubase) & 1
@@ -1430,7 +1490,15 @@ def build(key: Build):
             )
         par = (it & 1) * (WAVES * 64 * 4)
         fx.ptr_store(acc, red + (par + (wave * 64 + lane) * 4))
+        nxt = pf() if pf is not None else None
         gpu.barrier()
+        if const_expr(INSTREAM):
+            _tsp, ta_, tb_, _bid, ptab, zst = span
+            pdw = wave_peer(ptab, wave)
+            # waves 1..7: the previous task's staged z pairs to peer (rank + wave) % W
+            push_staged(
+                tag, rt, task, it, ubase, n0, n1, ta_, tb_, pdw, zst, lane, wave
+            )
         if tid < 8 * S:
             rp = tid % 8
             n = tid // 8
@@ -1450,29 +1518,156 @@ def build(key: Build):
                 zv.append(bf16_round(wp * bf16_round(ys)))
             ss = zv[0] * zv[0] + zv[1] * zv[1]
             ss = butterfly(ss, (1, 2, 4))
-            if n < nv:
-                pick = tt * TOPK + k
-                mb_put(
+            if const_expr(INSTREAM):
+                zw = bf16_pair(zv[0], zv[1])
+                fx.ptr_store(zw, zst + ((it & 1) * (S * 8) + n * 8 + rp))
+                pk_ = tt * TOPK + k
+                # this rank's own copy (table entry 0; waves 0 and 1 run this epilogue)
+                mb_put_if(
+                    n < nv,
                     tag,
-                    scratch + fx.Int64(lay["z"][0]),
-                    pick * (DM // 2) + j * 8 + rp,
-                    bf16_pair(zv[0], zv[1]),
+                    wave_peer(ptab, 0) + fx.Int64(play["zx"][0]),
+                    (tag_par(tag) * P + pk_) * (DM // 2) + j * 8 + rp,
+                    zw,
+                    CM_SYS,
                 )
-                if rp == 0:
+                if (n < nv) & (rp == 0):
                     sa_ = rt["ssacc"] + (h * S + tt)
-                    ssn = fx.ptr_load(sa_) + ss
-                    fx.ptr_store(ssn, sa_)
-                    # the pick's partial goes out at the expert's last task in this
-                    # CTA, not after the CTA's other expert
-                    tsp, ta, tb, bid_ = span
-                    if (task + 1 == tsp) | (task + 1 == tb):
-                        cf = (u * 256) // (tb - ta)
-                        mb_put(
-                            tag,
-                            scratch + fx.Int64(lay["ss2"][0]),
-                            pick * 256 + (bid_ - cf),
-                            ssn,
-                        )
+                    fx.ptr_store(fx.ptr_load(sa_) + ss, sa_)
+            else:
+                if n < nv:
+                    pick = tt * TOPK + k
+                    mb_put(
+                        tag,
+                        scratch + fx.Int64(lay["z"][0]),
+                        pick * (DM // 2) + j * 8 + rp,
+                        bf16_pair(zv[0], zv[1]),
+                    )
+                    if rp == 0:
+                        sa_ = rt["ssacc"] + (h * S + tt)
+                        ssn = fx.ptr_load(sa_) + ss
+                        fx.ptr_store(ssn, sa_)
+                        # the pick's partial goes out at the expert's last task in this
+                        # CTA, not after the CTA's other expert
+                        tsp, ta, tb, bid_ = span
+                        if (task + 1 == tsp) | (task + 1 == tb):
+                            cf = (u * 256) // (tb - ta)
+                            mb_put(
+                                tag,
+                                scratch + fx.Int64(lay["ss2"][0]),
+                                pick * 256 + (bid_ - cf),
+                                ssn,
+                            )
+
+        return nxt
+
+    def wave_peer(ptab, wave):
+        """This wave's peer base (rank + wave) % W from the LDS table, as two
+        readfirstlane halves."""
+        return (fx.Int64(uniform(fx.ptr_load(ptab + (2 * wave + 1)))) << 32) | (
+            fx.Int64(uniform(fx.ptr_load(ptab + 2 * wave))) & fx.Int64(0xFFFFFFFF)
+        )
+
+    @traced
+    def push_staged(tag, rt, task, it, ubase, n0, n1, ta, tb, pdw, zst, lane, wave):
+        """Waves 1..7: task - 1's staged z pairs (parity of it - 1) to this wave's
+        peer; nothing for the CTA's first task. Every store issues (out of range when
+        not taken), so the waitcnt pass counts each one on every path."""
+        tp = task - 1
+        hp = ((tp >> 8) - ubase) & 1
+        nvp = (hp == 0).select(n0, n1)
+        pv = (wave >= 1) & (task > ta) & (tp < tb)
+        for nh in range_constexpr(S // 8):
+            np_ = lane // 8 + 8 * nh
+            rpp = lane % 8
+            pkp = fx.ptr_load(rt["upk"] + (hp * S + np_))
+            pickp = (pkp >> 3) * TOPK + (pkp & 7)
+            zw = fx.ptr_load(zst + ((1 - (it & 1)) * (S * 8) + np_ * 8 + rpp))
+            mb_put_if(
+                pv & (np_ < nvp),
+                tag,
+                pdw + fx.Int64(play["zx"][0]),
+                (tag_par(tag) * P + pickp) * (DM // 2) + (tp & 255) * 8 + rpp,
+                zw,
+                CM_SYS,
+            )
+
+    @traced
+    def push_ss(tag, rt, h, u, t0, t1, bid, pdw, lane):
+        """Every wave: the CTA's ss partial of each pick of expert slot u (upk half h)
+        to its peer's ssx, slot bid - cf (the CTAs cf .. of u's 256 tasks)."""
+        nv = fx.ptr_load(rt["upn"] + h)
+        cf = (u * 256) // fx.max(t1 - t0, 1)
+        pk = fx.ptr_load(rt["upk"] + (h * S + fx.min(lane, S - 1)))
+        ssn = fx.ptr_load(rt["ssacc"] + (h * S + (pk >> 3)))
+        mb_put_if(
+            (lane < nv) & (t1 > t0),
+            tag,
+            pdw + fx.Int64(play["ssx"][0]),
+            (tag_par(tag) * P + pk) * 256 + (bid - cf),
+            ssn,
+            CM_SYS,
+        )
+
+    FPARTS = BLOCKS // S  # in-stream fin: column parts a token (one CTA each)
+    FCOLS = DM // FPARTS
+    FPP = FCOLS // 2 // 64  # z pairs a lane
+    # one peer a wave (ptab), wave = pick slot, whole lane pairs, the sums fit StageE.z
+    assert WAVES == W and TOPK == WAVES, (WAVES, W, TOPK)
+    assert FCOLS // 2 % 64 == 0 and TOPK * FCOLS <= P * 16, (FCOLS, P)
+
+    @traced
+    def stage_fin(own_peer, part_out, tag, health, rt, tid, bid, lane, wave, fl):
+        """In-stream combine. CTA b = (token t, column part); wave k = pick slot k of
+        t: the pick's z pairs and ss partials (local peer buffer, pushed by the down
+        loops of the rank that ran its expert), rstd, bf16(z rstd) rw into LDS; the
+        token sum over the 8 slots in order (fp32, one bf16 rounding) -> part_out (the
+        full row) and the local mrr (tagged), which stage F polls."""
+        par = tag_par(tag)
+        t = bid // FPARTS
+        prt = bid % FPARTS
+        pick = t * TOPK + wave
+        nc = fx.ptr_load(rt["enc"] + fx.ptr_load(rt["rid"] + pick))
+        rwk = fx.ptr_load(rt["rw"] + pick)
+        c0 = prt * (FCOLS // 2) + lane * FPP
+        zb = own_peer + fx.Int64(play["zx"][0])
+        sb = own_peer + fx.Int64(play["ssx"][0])
+        specs = [(zb, (par * P + pick) * (DM // 2) + c0, FPP)]
+        oks = [fx.Boolean(True)]
+        for i in range_constexpr(4):  # up to 256 partials: a lane's q = lane + 64 i
+            q = lane + 64 * i
+            specs.append((sb, (par * P + pick) * 256 + q, 1))
+            oks.append(q < nc)
+        got = mb_poll(
+            tag, health, specs, REGION_IDS["zx"], oks=oks, cm=CM_SYS, expect=True
+        )
+        s_ = fx.Float32(0.0)
+        for i in range_constexpr(4):
+            s_ = s_ + got[1 + i][0].bitcast(fx.Float32)
+        s_ = butterfly(s_, (1, 2, 4, 8, 16, 32))
+        rs = hw_rsq(s_ * fx.Float32(1.0 / DM) + fx.Float32(POST_EPS))
+        for q in range_constexpr(FPP):
+            zw = got[0][q]
+            cc = 2 * (lane * FPP + q)
+            fx.ptr_store(bf16_round(bf_lo(zw) * rs) * rwk, fl + (wave * FCOLS + cc))
+            fx.ptr_store(bf16_round(bf_hi(zw) * rs) * rwk, fl + (wave * FCOLS + cc + 1))
+        gpu.barrier()
+        if tid < FCOLS // 2:
+            lo = fx.ptr_load(fl + 2 * tid)
+            hi = fx.ptr_load(fl + (2 * tid + 1))
+            for k in range_constexpr(1, TOPK):
+                lo = lo + fx.ptr_load(fl + (k * FCOLS + 2 * tid))
+                hi = hi + fx.ptr_load(fl + (k * FCOLS + 2 * tid + 1))
+            w = bf16_pair(lo, hi)
+            col = prt * FCOLS + 2 * tid
+            bo.buffer_store(w, rsrc(part_out), (t * DM + col) // 2)
+            mb_put_sys(
+                tag,
+                own_peer + fx.Int64(play["mrr"][0]),
+                (par * S + t) * (DM // 2) + col // 2,
+                w,
+            )
+        gpu.barrier()
 
     @traced
     def stage_final(scratch, out, tag, health, rt, tid, bid, lane, zl):
@@ -2660,9 +2855,11 @@ def build(key: Build):
         if const_expr(F8):
             WS.update(pre=wsc[0], pp=wsc[1], qkvg=wsc[2])
         rep13 = rep2 = ()
+        if const_expr(PLAN):
+            rt["emap"] = rl.emap.ptr
+            rt["enc"] = rl.enc.ptr
         if const_expr(RING1):
             rt["uslot"] = rl.uslot2.ptr
-            rt["emap"] = rl.emap.ptr
             rep13 = (w13r, w13sr)
             rep2 = (w2r, w2sr)
         if const_expr(O_EARLY):  # non-split CTAs: o_proj tiles issued at the merge
@@ -2805,10 +3002,18 @@ def build(key: Build):
             fx.ptr_store(fx.Float32(0.0), rt["ssacc"] + tid)
         gpu.barrier()
         tsplit = fx.min(t1, (u0 + 1) << 8)
-        dn_c = lambda ops, t, i: dn_compute_c(
+        span = (tsplit, t0, t1, bid)
+        if const_expr(INSTREAM):
+            if tid < W:  # wave w's peer (rank + w) % W, as two halves
+                pq_ = sel_peer(pl, (rank + tid) & (W - 1))
+                fx.ptr_store(fx.Int32(pq_ & 0xFFFFFFFF), sd.ptab.ptr + 2 * tid)
+                fx.ptr_store(fx.Int32(pq_ >> 32), sd.ptab.ptr + (2 * tid + 1))
+            span = (*span, sd.ptab.ptr, sd.zst.ptr)
+        dn_cpf = lambda ops, t, i, pf: dn_compute_c(
             ops,
             t,
             i,
+            pf,
             u0,
             scratch,
             tag,
@@ -2818,19 +3023,44 @@ def build(key: Build):
             wave,
             sd.a.ptr,
             sd.red.ptr,
-            (tsplit, t0, t1, bid),
+            span,
         )
-        dq, task, it = task_ring(dn_ld, dn_c, dq, t0, fx.Int32(0), tsplit, UNR)
-        dn_switch(scratch, tag, health, rt, tsplit, u0, u1, sd.a.ptr, tid)
-        task_ring(dn_ld, dn_c, dq, task, it, t1, UNR)
-        gpu.barrier()
-        # post_expert_proj weights in flight before the all-reduce wait (pp_early: before
-        # the final stage's polls too)
-        ppo = pp_loads(w_pp, bid, lane, wave)
-        gpu.barrier()
-        stage_final(scratch, part_out, tag, health, rt, tid, bid, lane, se.z.ptr)
-        final_push(scratch, part_out, pl, tag, rt, tid, bid, lane, se.z.ptr, rank)
-        ar_reduce(scratch, own_peer, tag, health, tid, bid, pl, rank)
+        if const_expr(INSTREAM):
+            dq, task, it = task_ring_pf(dn_ld, dn_cpf, dq, t0, fx.Int32(0), tsplit)
+            if u1 != u0:  # u0's ss partials are complete: out before the second expert
+                gpu.barrier()
+                push_ss(tag, rt, 0, u0, t0, t1, bid, wave_peer(sd.ptab.ptr, wave), lane)
+            dn_switch(scratch, tag, health, rt, tsplit, u0, u1, sd.a.ptr, tid)
+            dq, task, it = task_ring_pf(dn_ld, dn_cpf, dq, task, it, t1)
+            gpu.barrier()
+            # the last task's staged rows and the last expert's ss partials ahead of the
+            # post_expert_proj weights, then the fin
+            n0_ = uniform(fx.ptr_load(rt["upn"] + 0))
+            n1_ = uniform(fx.ptr_load(rt["upn"] + 1))
+            pdw_ = wave_peer(sd.ptab.ptr, wave)
+            push_staged(
+                tag, rt, t1, it, u0, n0_, n1_, t0, t1, pdw_, sd.zst.ptr, lane, wave
+            )
+            hl = (u1 != u0).select(fx.Int32(1), fx.Int32(0))
+            push_ss(tag, rt, hl, u0 + hl, t0, t1, bid, pdw_, lane)
+            ppo = pp_loads(w_pp, bid, lane, wave)
+            gpu.barrier()
+            stage_fin(
+                own_peer, part_out, tag, health, rt, tid, bid, lane, wave, se.z.ptr
+            )
+        else:
+            dn_c = lambda ops, t, i: dn_cpf(ops, t, i, None)
+            dq, task, it = task_ring(dn_ld, dn_c, dq, t0, fx.Int32(0), tsplit, UNR)
+            dn_switch(scratch, tag, health, rt, tsplit, u0, u1, sd.a.ptr, tid)
+            task_ring(dn_ld, dn_c, dq, task, it, t1, UNR)
+            gpu.barrier()
+            # post_expert_proj weights in flight before the all-reduce wait (pp_early: before
+            # the final stage's polls too)
+            ppo = pp_loads(w_pp, bid, lane, wave)
+            gpu.barrier()
+            stage_final(scratch, part_out, tag, health, rt, tid, bid, lane, se.z.ptr)
+            final_push(scratch, part_out, pl, tag, rt, tid, bid, lane, se.z.ptr, rank)
+            ar_reduce(scratch, own_peer, tag, health, tid, bid, pl, rank)
         post_proj(
             ppo,
             scratch,
