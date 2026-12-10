@@ -1198,8 +1198,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int4_n6.cu"
     "csrc/rocm/skinny_gemms_int4_n7.cu"
     "csrc/rocm/skinny_gemms_int4_n8.cu")
-  # Both families are built into _rocm_C_skinny below. Their op registrations
-  # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
   set(VLLM_SKINNY_INT8_SRC
     "csrc/rocm/skinny_gemms_int8_api.cu"
     "csrc/rocm/skinny_gemms_int8_n1.cu"
@@ -1207,7 +1205,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int8_n3.cu"
     "csrc/rocm/skinny_gemms_int8_n4.cu"
     "csrc/rocm/skinny_gemms_int8_n5.cu")
-  # All families are built into _rocm_C_skinny below.
+  # All families are built into _rocm_C_skinny below. Their op registrations
+  # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
   # The paged attention instantiations are split over one generated translation

@@ -28,6 +28,11 @@ torch::stable::Tensor wvSplitK_int4_g(
     const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount,
     const int64_t group_size);
 
+torch::stable::Tensor wvSplitK_int8(
+    const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
+    const torch::stable::Tensor& in_scale,
+    const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
+
 torch::stable::Tensor wvSplitKrc(
     const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
     const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
