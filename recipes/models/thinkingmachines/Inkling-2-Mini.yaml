@@ -97,6 +97,8 @@ strategy_overrides:
           - "4096"
           - "--kv-cache-memory-bytes"
           - "8000000000"
+          - "--max-num-seqs"
+          - "16"
 
 guide: |
   ## Overview
@@ -155,8 +157,11 @@ guide: |
   - **Image inputs** work. The vision encoder runs eagerly on XPU: the encoder CUDA graphs are
     CUDA-only.
   - **DSpark** runs with 7 draft tokens and the default draft sampling (the recipe drops
-    `draft_sample_method` on XPU). It is validated with text prompts; DSpark together with
-    image inputs has not been run on XPU yet. The draft uses a BF16 KV cache.
+    `draft_sample_method` on XPU). Its accuracy and acceptance are validated with text prompts;
+    with image inputs it serves text and image requests. The draft uses a BF16 KV cache.
+  - **At most 16 concurrent requests** (`--max-num-seqs 16`). On XPU, DSpark verification with
+    top-p/top-k sorts the full vocabulary for every running request, and with the vision encoder
+    loaded a larger batch does not fit next to the weights and the KV cache on one card.
   - **Not supported on XPU:** FP8 KV cache (serve with the default `--kv-cache-dtype auto`),
     LoRA, pipeline parallelism and FP16 weights (`--dtype float16`).
   - **First requests are slower.** The Triton kernels autotune each new shape class on first
