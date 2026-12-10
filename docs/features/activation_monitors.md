@@ -33,9 +33,27 @@ complete script.
 
 ## Request scores
 
-Scores are opt-in per request, like logprobs, and the probe only runs on steps
-where at least one request asked for them. Set `return_activation_scores` on
-OpenAI-compatible completion and chat requests:
+Scores are opt-in per request. The probe runs on steps where at least one request
+asks for scores. Each row aligns with one generated token ID, and the columns
+follow the probe's `outputs` in order.
+
+A row scores the position that predicted its token. The first generated token's
+score comes from the last prompt position. Rows contain raw probe outputs, such
+as logits.
+
+### Offline API
+
+Set `SamplingParams.return_activation_scores=True`. Each `CompletionOutput`
+carries `activation_scores` as a NumPy array of shape `[num_tokens, num_outputs]`.
+Read the column names and score types from
+`llm.llm_engine.vllm_config.activation_monitor_config.outputs`.
+
+### Python OpenAI-compatible server
+
+Set `return_activation_scores` and `return_token_ids` to `true` on `/v1/completions`
+or `/v1/chat/completions`. Choices include `activation_scores` as JSON rows only
+when scores are requested and token IDs are returned. Each streamed choice
+carries the rows for its own token IDs.
 
 ```bash
 curl http://localhost:8000/v1/completions \
@@ -44,30 +62,10 @@ curl http://localhost:8000/v1/completions \
          "return_token_ids": true, "return_activation_scores": true}'
 ```
 
-Each choice then carries one row per generated token, with one column per probe
-output:
-
-```json
-{"token_ids": [123, 456], "activation_scores": [[0.25], [0.75]]}
-```
-
-Responses without scores, and servers without a monitor, omit these fields, so
-existing clients see the same response shape as before.
-
-The columns follow the `outputs` of the monitor config, in order; responses do
-not repeat their names. In Python they are available as
-`llm.llm_engine.vllm_config.activation_monitor_config.outputs`.
-
-Streaming responses carry the rows for the tokens in each chunk. Scores are
-hidden under the same rules as `token_ids`, so each row scores a token the
-response also returns. When a reasoning parser is configured and
-a chat request hides reasoning (`include_reasoning: false`), the response
-carries no `token_ids`, logprobs or scores, including for the visible answer. A
-tool parser alone hides nothing, so scores are returned.
-
-Row `i` scores the position that predicted token `i`, so the first row comes
-from the last prompt position. Scores are the probe's raw outputs; logits are
-not converted to probabilities.
+Score requests return HTTP 400 with beam search, prompt-only completions
+(`echo=true, max_tokens=0`), or batch chat completions. The Responses API,
+Anthropic Messages, Cohere Chat, and token-in/token-out generation also reject
+score requests.
 
 ## Probe format
 
@@ -138,11 +136,8 @@ Startup fails for:
 - models without the EAGLE-3 aux hidden state interface
 - platforms other than CUDA and ROCm
 
-Requests fail for `return_activation_scores` when the server has no
-activation monitor, with beam search, for prompt-only completions
-(`echo=true, max_tokens=0`), and on APIs that cannot return scores yet: the
-token-in/token-out generate API, the Responses API, Anthropic Messages, and
-Cohere Chat.
+Requests fail for `return_activation_scores` when the engine has no
+activation monitor.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are

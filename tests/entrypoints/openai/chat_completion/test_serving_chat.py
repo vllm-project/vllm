@@ -2261,29 +2261,31 @@ async def test_beam_search_preserves_data_parallel_rank(header, expected_rank):
     assert ranks == [expected_rank] * 3
 
 
+def test_chat_activation_scores_require_token_ids() -> None:
+    with pytest.raises(VLLMValidationError, match="return_token_ids"):
+        ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "Hello"}],
+            return_activation_scores=True,
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize(
-    ("parser_kwargs", "hidden"),
-    [
-        ({"tool_parser": "hermes", "enable_auto_tools": True}, False),
-        ({"reasoning_parser": "qwen3"}, True),
-    ],
-    ids=["tool_parser_only", "reasoning_parser"],
-)
-async def test_hidden_reasoning_hides_metadata_only_with_reasoning_parser(
-    stream, parser_kwargs, hidden
-):
-    """`include_reasoning=False` drops token IDs and activation scores only
-    when the parser can hide reasoning, not with a tool parser alone."""
-    serving_chat = _build_serving_chat(_build_mock_engine(), **parser_kwargs)
+@pytest.mark.parametrize("include_reasoning", [False, True])
+async def test_chat_activation_scores_follow_token_ids(
+    stream: bool, include_reasoning: bool
+) -> None:
+    """Scores pair with emitted token IDs and follow their visibility policy."""
+    engine = _build_mock_engine()
+    serving_chat = _build_serving_chat(engine, reasoning_parser="qwen3")
     tokenizer = get_tokenizer("Qwen/Qwen3-0.6B")
     token_ids = tokenizer.encode("The answer is 2.")
     scores = np.arange(len(token_ids), dtype=np.float32).reshape(-1, 1)
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "what is 1+1?"}],
-        include_reasoning=False,
+        include_reasoning=include_reasoning,
         return_token_ids=True,
         return_activation_scores=True,
         stream=stream,
@@ -2328,8 +2330,6 @@ async def test_hidden_reasoning_hides_metadata_only_with_reasoning_parser(
             if line.strip() != "data: [DONE]"
         ]
         choices = [choice for chunk in chunks for choice in chunk["choices"]]
-        ids = [i for choice in choices for i in choice.get("token_ids") or []]
-        rows = [r for choice in choices for r in choice.get("activation_scores", [])]
     else:
         response = await serving_chat.chat_completion_full_generator(
             request,
@@ -2342,11 +2342,19 @@ async def test_hidden_reasoning_hides_metadata_only_with_reasoning_parser(
             parser=serving_chat.parser_cls(tokenizer, request.tools),
         )
         assert isinstance(response, ChatCompletionResponse)
-        ids = response.choices[0].token_ids or []
-        rows = response.choices[0].activation_scores or []
+        choices = response.model_dump(mode="json")["choices"]
 
-    assert ids == ([] if hidden else token_ids)
-    assert rows == ([] if hidden else scores.tolist())
+    assert choices[-1]["finish_reason"] == "stop"
+    emitted_ids = []
+    emitted_rows = []
+    for choice in choices:
+        ids = choice.get("token_ids") or []
+        rows = choice.get("activation_scores") or []
+        assert len(ids) == len(rows)
+        emitted_ids.extend(ids)
+        emitted_rows.extend(rows)
+    assert emitted_ids == (token_ids if include_reasoning else [])
+    assert emitted_rows == (scores.tolist() if include_reasoning else [])
 
 
 async def _render_chat_prompt_token_ids(

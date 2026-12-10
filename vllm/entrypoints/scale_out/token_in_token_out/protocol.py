@@ -334,10 +334,9 @@ class GenerateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _reject_activation_scores(self) -> "GenerateRequest":
-        # TODO: return activation scores on the generate API.
         if self.sampling_params.return_activation_scores:
             raise VLLMValidationError(
-                "`return_activation_scores` is not supported on the generate API.",
+                "The generate API does not support `return_activation_scores`.",
                 parameter="sampling_params",
             )
         return self

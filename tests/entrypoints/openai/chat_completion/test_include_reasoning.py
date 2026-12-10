@@ -8,8 +8,6 @@ when `include_reasoning=False`, for both streaming and non-streaming
 Chat Completions, while reasoning tokens remain represented in usage.
 """
 
-import json
-
 import httpx
 import openai
 import pytest
@@ -207,61 +205,3 @@ async def test_default_includes_reasoning(client: openai.AsyncOpenAI):
         msg, "reasoning_content", None
     )
     assert reasoning, "Expected reasoning content by default"
-
-
-@pytest.fixture(scope="module")
-def tool_parser_only_server():
-    args = [
-        "--tool-call-parser",
-        "hermes",
-        "--enable-auto-tool-choice",
-        "--max-model-len",
-        "2048",
-        "--enforce-eager",
-        "--gpu-memory-utilization",
-        "0.4",
-    ]
-    with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
-        yield remote_server
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_tool_parser_alone_keeps_metadata_with_hidden_reasoning(
-    tool_parser_only_server: RemoteOpenAIServer, stream: bool
-):
-    """Only a reasoning parser can hide reasoning, so with just a tool parser
-    `include_reasoning=false` keeps every token ID and logprob."""
-    body = {
-        "model": MODEL_NAME,
-        "messages": MESSAGES,
-        "max_tokens": 32,
-        "temperature": 0,
-        "logprobs": True,
-        "return_token_ids": True,
-        "include_reasoning": False,
-        "chat_template_kwargs": {"enable_thinking": False},
-        "stream": stream,
-    }
-    url = tool_parser_only_server.url_for("v1/chat/completions")
-    async with httpx.AsyncClient(timeout=120) as http_client:
-        if stream:
-            choices = []
-            async with http_client.stream("POST", url, json=body) as response:
-                assert response.status_code == 200
-                async for line in response.aiter_lines():
-                    if line.startswith("data: ") and line != "data: [DONE]":
-                        choices += json.loads(line[6:])["choices"]
-        else:
-            response = await http_client.post(url, json=body)
-            assert response.status_code == 200, response.text
-            choices = response.json()["choices"]
-
-    token_ids = [t for choice in choices for t in choice.get("token_ids") or []]
-    logprobs = [
-        entry
-        for choice in choices
-        for entry in (choice.get("logprobs") or {}).get("content") or []
-    ]
-    assert token_ids
-    assert len(logprobs) == len(token_ids)

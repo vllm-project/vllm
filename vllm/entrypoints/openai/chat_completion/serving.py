@@ -756,26 +756,20 @@ class OpenAIServingChat(GenerateBaseServing):
                                 )
                             )
 
-                    # if the message delta is None (e.g. because it was a
-                    # "control token" for tool calls or the parser otherwise
-                    # wasn't ready to send a token, then
-                    #   get the next token without streaming a chunk
                     hide_stream_metadata = processor.hide_metadata
-                    activation_scores = activation_scores_as_list(
-                        None if hide_stream_metadata else output.activation_scores
+                    show_token_ids = (
+                        request.return_token_ids and not hide_stream_metadata
                     )
                     if hide_stream_metadata:
                         logprobs = None
 
                     if delta_message is None:
-                        # NOTE: If return_token_ids or logprobs are enabled, we
-                        # still need to send a chunk even if delta_message is None
-                        # to ensure all tokens are included in the response
+                        # The parser can consume a token without emitting text.
+                        # Still report metadata when requested.
                         if (
                             output.finish_reason is None
                             and logprobs is None
-                            and activation_scores is None
-                            and (not request.return_token_ids or hide_stream_metadata)
+                            and not show_token_ids
                         ):
                             continue
                         delta_message = DeltaMessage()
@@ -808,34 +802,27 @@ class OpenAIServingChat(GenerateBaseServing):
                                 delta=True,
                             )
 
-                    include_token_ids = (
-                        request.return_token_ids and not hide_stream_metadata
-                    )
-
+                    ids = as_list(output.token_ids) if show_token_ids else None
                     if output.finish_reason is None:
                         # Send token-by-token response for each request.n
-                        choice_data = ChatCompletionResponseStreamChoice(
+                        choice = ChatCompletionResponseStreamChoice(
                             index=i,
                             delta=delta_message,
                             logprobs=logprobs,
                             finish_reason=None,
-                            token_ids=(
-                                as_list(output.token_ids) if include_token_ids else None
-                            ),
+                            token_ids=ids,
                         )
 
                     # if the model is finished generating
                     else:
                         # Send the finish response for each request.n only once
-                        choice_data = ChatCompletionResponseStreamChoice(
+                        choice = ChatCompletionResponseStreamChoice(
                             index=i,
                             delta=delta_message,
                             logprobs=logprobs,
                             finish_reason=finish_reason,
                             stop_reason=output.stop_reason,
-                            token_ids=(
-                                as_list(output.token_ids) if include_token_ids else None
-                            ),
+                            token_ids=ids,
                             weight_versions=(
                                 output.weight_versions
                                 if request.return_weight_versions
@@ -845,16 +832,16 @@ class OpenAIServingChat(GenerateBaseServing):
 
                         finish_reason_sent[i] = True
 
-                    if activation_scores is not None:
-                        # Set only when present: chunks are serialized with
-                        # `exclude_unset`, so other streams keep their shape.
-                        choice_data.activation_scores = activation_scores
+                    if show_token_ids:
+                        choice.activation_scores = activation_scores_as_list(
+                            output.activation_scores
+                        )
 
                     chunk = ChatCompletionStreamResponse(
                         id=request_id,
                         object=chunk_object_type,
                         created=created_time,
-                        choices=[choice_data],
+                        choices=[choice],
                         model=model_name,
                         kv_transfer_params=(
                             res.kv_transfer_params if finish_reason_sent[i] else None
@@ -1058,9 +1045,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     enable_auto_tools=self.enable_auto_tools,
                     model_output_token_ids=token_ids,
                 )
-                suppress_metadata = (
-                    not request.include_reasoning and parser.separates_reasoning
-                )
+                suppress_metadata = not request.include_reasoning
                 total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
                 if suppress_metadata:
                     logprobs = None
@@ -1097,6 +1082,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 if output.routed_experts is not None
                 else None
             )
+            show_token_ids = request.return_token_ids and not suppress_metadata
 
             choice_data = ChatCompletionResponseChoice(
                 index=output.index,
@@ -1107,13 +1093,9 @@ class OpenAIServingChat(GenerateBaseServing):
                 ),
                 stop_reason=output.stop_reason,
                 activation_scores=activation_scores_as_list(
-                    None if suppress_metadata else output.activation_scores
+                    output.activation_scores if show_token_ids else None
                 ),
-                token_ids=(
-                    as_list(output.token_ids)
-                    if request.return_token_ids and not suppress_metadata
-                    else None
-                ),
+                token_ids=as_list(output.token_ids) if show_token_ids else None,
                 routed_experts=routed_experts_b64,
                 weight_versions=(
                     output.weight_versions if request.return_weight_versions else None

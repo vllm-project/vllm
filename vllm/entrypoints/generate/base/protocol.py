@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Field,
+    TypeAdapter,
     model_serializer,
 )
 
@@ -22,6 +23,7 @@ from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.sampling_params import StructuredOutputsParams
 
 logger = init_logger(__name__)
+_ACTIVATION_SCORE_FLAG = TypeAdapter(bool | None)
 
 StopParam: TypeAlias = (
     str | Annotated[list[str], Field(max_length=envs.VLLM_MAX_STOP_STRINGS)] | None
@@ -83,9 +85,10 @@ def resolve_return_mm_kwargs_alias(data: Any) -> Any:
 
 
 def reject_activation_scores(data: Any, api: str) -> Any:
-    """Reject `return_activation_scores` on an API that cannot return the
-    scores, rather than silently answering without them."""
-    if isinstance(data, dict) and data.get("return_activation_scores"):
+    """Reject score requests on APIs that cannot return activation scores."""
+    if isinstance(data, dict) and _ACTIVATION_SCORE_FLAG.validate_python(
+        data.get("return_activation_scores")
+    ):
         raise VLLMValidationError(
             f"`return_activation_scores` is not supported on the {api} API.",
             parameter="return_activation_scores",
@@ -246,7 +249,7 @@ def validate_structural_tag_response_format(
     Engine-side validation reports malformed structural tags as generation
     failures. OpenAI request parsing should classify them as bad requests.
     """
-    from pydantic import TypeAdapter, ValidationError
+    from pydantic import ValidationError
 
     if isinstance(response_format, dict):
         try:

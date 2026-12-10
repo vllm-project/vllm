@@ -564,11 +564,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                 delta=True,
                             )
 
-                    if (
-                        delta_template is not None
-                        and finish_reason is None
-                        and output.activation_scores is None
-                    ):
+                    if delta_template is not None and finish_reason is None:
                         prefix, infix, suffix = delta_template
                         yield (
                             f"{prefix}{i}{infix}"
@@ -589,18 +585,17 @@ class OpenAIServingCompletion(GenerateBaseServing):
                             if request.return_token_ids
                             else None
                         ),
+                        activation_scores=(
+                            activation_scores_as_list(output.activation_scores)
+                            if request.return_token_ids
+                            else None
+                        ),
                         weight_versions=(
                             output.weight_versions
                             if request.return_weight_versions
                             else None
                         ),
                     )
-                    if output.activation_scores is not None:
-                        # Set only when present: chunks are serialized with
-                        # `exclude_unset`, so other streams keep their shape.
-                        choice.activation_scores = activation_scores_as_list(
-                            output.activation_scores
-                        )
                     chunk = CompletionStreamResponse(
                         id=request_id,
                         object="text_completion",
@@ -801,8 +796,10 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     logprobs=logprobs,
                     finish_reason=output.finish_reason,
                     stop_reason=output.stop_reason,
-                    activation_scores=activation_scores_as_list(
-                        output.activation_scores
+                    activation_scores=(
+                        activation_scores_as_list(output.activation_scores)
+                        if request.return_token_ids
+                        else None
                     ),
                     prompt_logprobs=final_res.prompt_logprobs,
                     prompt_token_ids=(

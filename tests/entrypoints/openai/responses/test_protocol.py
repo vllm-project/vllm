@@ -610,9 +610,9 @@ def test_loaded_tools_never_shadow_declared_names() -> None:
 
 
 def test_activation_scores_rejected() -> None:
-    """The Responses API cannot return activation scores yet, so asking for
-    them fails instead of silently returning none."""
+    """The Responses API rejects requests for activation scores."""
     body = {"model": "m", "input": "hi"}
-    ResponsesRequest.model_validate({**body, "return_activation_scores": False})
-    with pytest.raises(VLLMValidationError, match="return_activation_scores"):
-        ResponsesRequest.model_validate({**body, "return_activation_scores": True})
+    flag = "return_activation_scores"
+    ResponsesRequest.model_validate(body | {flag: False})
+    with pytest.raises(VLLMValidationError, match=flag):
+        ResponsesRequest.model_validate(body | {flag: True})

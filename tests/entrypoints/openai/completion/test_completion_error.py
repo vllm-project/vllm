@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from starlette.requests import Request
 
@@ -897,6 +898,10 @@ async def test_completion_logs_outputs_when_enabled(stream: bool):
         pytest.param({"echo": True}, id="echo"),
         pytest.param({"logprobs": 1}, id="logprobs"),
         pytest.param({"return_token_ids": True}, id="token-ids"),
+        pytest.param(
+            {"return_token_ids": True, "return_activation_scores": True},
+            id="activation-scores",
+        ),
         pytest.param({"return_weight_versions": True}, id="weight-versions"),
         pytest.param({"request_id": "987654321"}, id="ambiguous-template"),
     ],
@@ -948,6 +953,11 @@ async def test_completion_stream_matches_model_serialization(
                             logprobs=logprobs,
                             finish_reason=finish_reason,
                             stop_reason=" end" if finish_reason else None,
+                            activation_scores=(
+                                np.array([[token_id - 100]], dtype=np.float32)
+                                if request.return_activation_scores
+                                else None
+                            ),
                             weight_versions=[WeightVersionSpan("v1", 0, 3)]
                             if finish_reason
                             else None,
@@ -1017,6 +1027,10 @@ async def test_completion_stream_matches_model_serialization(
         assert all(choice["prompt_token_ids"] == [1, 2, 3] for choice in choices[:4])
         assert [choice["token_ids"] for choice in choices] == [
             [token_id] for token_id in (100, 101, 102) for _ in range(4)
+        ]
+    if request.return_activation_scores:
+        assert [choice["activation_scores"] for choice in choices] == [
+            [[score]] for score in (0.0, 1.0, 2.0) for _ in range(4)
         ]
     if request.return_weight_versions:
         assert all(
@@ -1480,13 +1494,69 @@ def test_non_integer_logprobs_rejected(field_name, value):
         )
 
 
-def test_activation_scores_rejected_for_prompt_only_echo():
-    """A prompt-only request samples one token that is never returned, so it
-    has no score row to return."""
-    request = dict(model="m", prompt="hi", echo=True, return_activation_scores=True)
+@pytest.mark.parametrize("max_tokens", [0, "0"])
+def test_activation_scores_reject_prompt_only(max_tokens: int | str) -> None:
+    """A prompt-only request has no generated token to pair with a score."""
     with pytest.raises(VLLMValidationError, match="max_tokens=0"):
-        CompletionRequest(**request, max_tokens=0)
-    CompletionRequest(**request, max_tokens=1)
+        CompletionRequest.model_validate(
+            {
+                "model": "m",
+                "prompt": "hi",
+                "echo": True,
+                "max_tokens": max_tokens,
+                "return_activation_scores": True,
+                "return_token_ids": True,
+            }
+        )
+
+
+@pytest.mark.parametrize("return_token_ids", [False, "false"])
+def test_completion_activation_scores_require_token_ids(
+    return_token_ids: bool | str,
+) -> None:
+    with pytest.raises(VLLMValidationError, match="return_token_ids"):
+        CompletionRequest.model_validate(
+            {
+                "model": "m",
+                "prompt": "hi",
+                "return_activation_scores": True,
+                "return_token_ids": return_token_ids,
+            }
+        )
+
+
+def test_prompt_only_echo_accepts_activation_scores_opt_out() -> None:
+    request = CompletionRequest.model_validate(
+        {
+            "model": "m",
+            "prompt": "hi",
+            "echo": True,
+            "max_tokens": "0",
+            "return_activation_scores": "false",
+        }
+    )
+    assert request.max_tokens == 0
+    assert request.return_activation_scores is False
+
+
+def test_completion_pairs_scores_with_generated_ids_when_echoing() -> None:
+    serving = _build_minimal_metrics_serving_completion(
+        enable_per_request_metrics=False
+    )
+    request = CompletionRequest(
+        model=MODEL_NAME,
+        prompt="Test prompt",
+        echo=True,
+        return_token_ids=True,
+        return_activation_scores=True,
+    )
+    output = _make_metrics_request_output()
+    scores = np.array([[0.25], [0.5]], dtype=np.float32)
+    output.outputs[0].activation_scores = scores
+    choice = _completion_response(serving, request, output).choices[0]
+    assert choice.prompt_token_ids == [1, 2, 3]
+    assert choice.token_ids == [100, 101]
+    assert choice.activation_scores == [[0.25], [0.5]]
 
 
 @pytest.mark.parametrize(

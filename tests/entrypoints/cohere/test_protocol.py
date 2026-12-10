@@ -272,9 +272,9 @@ class TestStreamingEventTypeField:
 
 
 def test_activation_scores_rejected():
-    """Cohere Chat cannot return activation scores, so asking for them fails
-    instead of silently returning none."""
+    """Cohere Chat rejects requests for activation scores."""
     body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
-    CohereChatV2Request.model_validate({**body, "return_activation_scores": False})
-    with pytest.raises(VLLMValidationError, match="return_activation_scores"):
-        CohereChatV2Request.model_validate({**body, "return_activation_scores": True})
+    flag = "return_activation_scores"
+    CohereChatV2Request.model_validate(body | {flag: False})
+    with pytest.raises(VLLMValidationError, match=flag):
+        CohereChatV2Request.model_validate(body | {flag: True})

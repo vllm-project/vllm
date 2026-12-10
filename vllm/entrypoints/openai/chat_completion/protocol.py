@@ -36,6 +36,7 @@ from vllm.entrypoints.generate.base.protocol import (
     StreamOptions,
     ToolCall,
     TopLogprobsParam,
+    reject_activation_scores,
     resolve_return_mm_kwargs_alias,
     structured_outputs_from_response_format,
     validate_cache_salt,
@@ -571,8 +572,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
     return_activation_scores: bool = Field(
         default=False,
         description=(
-            "If true, return activation monitor scores for each generated token. "
-            "Requires the server to be started with --activation-monitor-config."
+            "Return activation monitor scores for each generated token. "
+            "Requires `return_token_ids=true` and a server started with "
+            "`--activation-monitor-config`."
         ),
     )
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
@@ -925,11 +927,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 "`logprob_token_ids` is not supported with beam search.",
                 parameter="logprob_token_ids",
             )
-        if data.get("return_activation_scores") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`return_activation_scores` is not supported with beam search.",
-                parameter="return_activation_scores",
-            )
 
         if data.get("logprob_token_ids") and not data.get("logprobs"):
             raise VLLMValidationError(
@@ -977,6 +974,23 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 )
 
         return data
+
+    @model_validator(mode="after")
+    def _validate_activation_scores(self) -> "ChatCompletionRequest":
+        """Validate the requirements for returning activation scores."""
+        if not self.return_activation_scores:
+            return self
+        if self.use_beam_search:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported with beam search.",
+                parameter="return_activation_scores",
+            )
+        if not self.return_token_ids:
+            raise VLLMValidationError(
+                "`return_activation_scores` requires `return_token_ids=true`.",
+                parameter="return_activation_scores",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -1304,7 +1318,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 parameter="n",
                 value=n,
             )
-        return data
+        return reject_activation_scores(data, "Batch Chat Completions")
 
     def to_chat_completion_request(
         self, messages: list[ChatCompletionMessageParam]

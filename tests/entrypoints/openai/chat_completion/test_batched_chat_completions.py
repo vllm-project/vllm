@@ -172,6 +172,27 @@ async def test_batched_chat_completions_rejects_too_many_conversations(
 
 
 @pytest.mark.asyncio
+async def test_batch_http_rejects_activation_scores(
+    server: RemoteOpenAIServer,
+) -> None:
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            server.url_for("v1/chat/completions/batch"),
+            json={
+                "model": MODEL_NAME,
+                "messages": [[{"role": "user", "content": "Hello"}]],
+                "return_token_ids": True,
+                "return_activation_scores": True,
+            },
+            timeout=60,
+        )
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["param"] == "return_activation_scores"
+    assert "Batch Chat Completions" in error["message"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
@@ -577,6 +598,33 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
         }
         for request_id, text in zip(input_ids, texts)
     ]
+
+
+@pytest.mark.skip_global_cleanup
+def test_batch_rejects_activation_scores() -> None:
+    with pytest.raises(VLLMValidationError, match="return_activation_scores"):
+        BatchChatCompletionRequest.model_validate(
+            {
+                "model": "test-model",
+                "messages": [[{"role": "user", "content": "Hello"}]],
+                "return_token_ids": True,
+                "return_activation_scores": True,
+            }
+        )
+
+
+@pytest.mark.skip_global_cleanup
+def test_batch_activation_scores_allow_explicit_opt_out() -> None:
+    messages = [{"role": "user", "content": "Hello"}]
+    batch = BatchChatCompletionRequest.model_validate(
+        {
+            "model": "test-model",
+            "messages": [messages],
+            "return_activation_scores": "false",
+        }
+    )
+    request = batch.to_chat_completion_request(messages)
+    assert request.return_activation_scores is False
 
 
 @pytest.mark.skip_global_cleanup

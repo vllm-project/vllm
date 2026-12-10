@@ -267,8 +267,9 @@ class CompletionRequest(OpenAIBaseModel):
     return_activation_scores: bool = Field(
         default=False,
         description=(
-            "If true, return activation monitor scores for each generated token. "
-            "Requires the server to be started with --activation-monitor-config."
+            "Return activation monitor scores for each generated token. "
+            "Requires `return_token_ids=true` and a server started with "
+            "`--activation-monitor-config`."
         ),
     )
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
@@ -544,11 +545,6 @@ class CompletionRequest(OpenAIBaseModel):
                 "`logprob_token_ids` is not supported with beam search.",
                 parameter="logprob_token_ids",
             )
-        if data.get("return_activation_scores") and data.get("use_beam_search"):
-            raise VLLMValidationError(
-                "`return_activation_scores` is not supported with beam search.",
-                parameter="return_activation_scores",
-            )
 
         if (
             data.get("use_beam_search")
@@ -570,19 +566,6 @@ class CompletionRequest(OpenAIBaseModel):
                 "`logprob_token_ids` is not supported when `echo=True` and "
                 "`max_tokens=0` because no output tokens are generated.",
                 parameter="logprob_token_ids",
-            )
-
-        if (
-            data.get("return_activation_scores")
-            and data.get("echo")
-            and data.get("max_tokens") == 0
-        ):
-            # The engine samples one token to finish a prompt-only request; its
-            # score would describe a token that is never returned.
-            raise VLLMValidationError(
-                "`return_activation_scores` is not supported when `echo=True` "
-                "and `max_tokens=0` because no output tokens are generated.",
-                parameter="return_activation_scores",
             )
 
         if data.get("logprob_token_ids") and data.get("logprobs") is None:
@@ -633,6 +616,30 @@ class CompletionRequest(OpenAIBaseModel):
             )
 
         return data
+
+    @model_validator(mode="after")
+    def _validate_activation_scores(self) -> "CompletionRequest":
+        """Validate the requirements for returning activation scores."""
+        if not self.return_activation_scores:
+            return self
+        if self.use_beam_search:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported with beam search.",
+                parameter="return_activation_scores",
+            )
+        if self.echo and self.max_tokens == 0:
+            # A prompt-only request samples one token that is never returned.
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported when `echo=True` "
+                "and `max_tokens=0` because no output tokens are generated.",
+                parameter="return_activation_scores",
+            )
+        if not self.return_token_ids:
+            raise VLLMValidationError(
+                "`return_activation_scores` requires `return_token_ids=true`.",
+                parameter="return_activation_scores",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod

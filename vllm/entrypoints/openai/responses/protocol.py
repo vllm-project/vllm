@@ -940,7 +940,6 @@ class ResponsesRequest(OpenAIBaseModel):
     @model_validator(mode="before")
     @classmethod
     def _reject_activation_scores(cls, data: Any) -> Any:
-        # TODO: return activation scores on the Responses API.
         return reject_activation_scores(data, "Responses")
 
     @model_validator(mode="before")
