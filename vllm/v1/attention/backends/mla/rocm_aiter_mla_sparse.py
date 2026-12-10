@@ -655,6 +655,50 @@ def compact_topk_to_ragged(
 
 
 # Packed latent KV dtypes: name -> (row_bytes(latent), store(kv_c, slots, cache)).
+# Slot -> expanded-row map shared by every layer (they run one at a time); one
+# extra entry absorbs out-of-range slots.
+_OCTAVE3_SLOT_MAPS: dict[tuple[torch.device, int], torch.Tensor] = {}
+# Expand a prefill step's requests to BF16 once from one prefill token per this
+# many context tokens: each query reads topk rows for every head.
+_OCTAVE3_EXPAND_ROWS_PER_TOKEN = 256
+
+
+def _octave3_prefill_rows(
+    kv: torch.Tensor,
+    md: "ROCMAiterMLASparseMetadata",
+    latent_dim: int,
+    block_stride_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """BF16 rows of the step's prefill requests and the ragged indices remapped
+    to them: ([rows, 1, latent], indices). Only the prefill tokens' entries of
+    the returned indices are meaningful."""
+    from vllm.v1.attention.ops.octave_mla.read import expand_octave3_rows
+
+    num_slots = kv.shape[0]
+    bs = md.block_size
+    # Every position below the step's longest sequence, per prefill request:
+    # flat row block * block_stride_rows + offset (flat_kv_row_view).
+    pos = torch.arange(md.max_seq_len, device=kv.device)
+    table = md.block_table[md.num_decodes : md.num_decodes + md.num_prefills]
+    page = (pos // bs).clamp(max=table.shape[1] - 1)
+    slots = (table.long()[:, page] * block_stride_rows + pos % bs).reshape(-1)
+    rows = expand_octave3_rows(kv.view(num_slots, -1), slots, latent_dim)
+    key = (kv.device, num_slots)
+    slot_map = _OCTAVE3_SLOT_MAPS.get(key)
+    if slot_map is None:
+        slot_map = _OCTAVE3_SLOT_MAPS[key] = torch.empty(
+            num_slots + 1, dtype=torch.int32, device=kv.device
+        )
+    # A slot listed twice gets either row: both hold its latent.
+    in_range = (slots >= 0) & (slots < num_slots)
+    slot_map[torch.where(in_range, slots, num_slots)] = torch.arange(
+        slots.shape[0], dtype=torch.int32, device=kv.device
+    )
+    idx = md.paged_kv_indices
+    remapped = torch.where(idx >= 0, slot_map[idx.clamp(0, num_slots - 1)], -1)
+    return rows.view(-1, 1, latent_dim), remapped
+
+
 _PACKED_LATENT_DTYPES = {
     "mxfp4_mla": (mxfp4_row_bytes, store_mxfp4_mla),
     "octave3_mla": (octave3_row_bytes, store_octave3_mla),
@@ -1688,21 +1732,49 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     kv_cache_dtype=self.kv_cache_dtype,
                 )
             else:
-                rocm_sparse_attn_prefill(
-                    q=q,
-                    kv=kv,
-                    indices=None,
-                    topk_length=None,
-                    scale=self.scale,
-                    head_dim=q.shape[-1],
-                    nope_head_dim=self.kv_lora_rank,
-                    rope_head_dim=q.shape[-1] - self.kv_lora_rank,
-                    attn_sink=triton_sinks,
-                    output=output,
-                    ragged_indices=kv_indices,
-                    ragged_indptr=kv_indptr,
-                    kv_cache_dtype=self.kv_cache_dtype,
+                nd = attn_metadata.num_decode_tokens
+                expand = (
+                    self.kv_cache_dtype == "octave3_mla"
+                    and attn_metadata.num_prefills > 0
+                    and (num_tokens - nd) * _OCTAVE3_EXPAND_ROWS_PER_TOKEN
+                    >= attn_metadata.num_prefills * attn_metadata.max_seq_len
+                    and not torch.cuda.is_current_stream_capturing()
+                    and kv_indices is attn_metadata.paged_kv_indices
                 )
+                # With `expand`, the prefill tokens read their requests' rows
+                # expanded to BF16 once instead of unpacking them per query.
+                parts = [
+                    (
+                        0,
+                        nd if expand else num_tokens,
+                        kv,
+                        self.kv_cache_dtype,
+                        kv_indices,
+                    )
+                ]
+                if expand:
+                    rows, remapped = _octave3_prefill_rows(
+                        kv, attn_metadata, self.kv_lora_rank, self._block_stride_rows
+                    )
+                    parts.append((nd, num_tokens, rows, "auto", remapped))
+                for lo, hi, part_kv, part_dtype, part_indices in parts:
+                    if lo == hi:
+                        continue
+                    rocm_sparse_attn_prefill(
+                        q=q[lo:hi],
+                        kv=part_kv,
+                        indices=None,
+                        topk_length=None,
+                        scale=self.scale,
+                        head_dim=q.shape[-1],
+                        nope_head_dim=self.kv_lora_rank,
+                        rope_head_dim=q.shape[-1] - self.kv_lora_rank,
+                        attn_sink=triton_sinks,
+                        output=output[lo:hi],
+                        ragged_indices=part_indices,
+                        ragged_indptr=kv_indptr[lo : hi + 1],
+                        kv_cache_dtype=part_dtype,
+                    )
             if rot is not None:
                 output = output @ rot.T
             output = AiterMLAHelper.get_mla_unpadded_o(self.num_heads, output)
@@ -1935,6 +2007,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         kv_c_and_k_pe_cache, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
+        self._block_stride_rows = block_stride_rows
         if fp8_attention and not fp8_ds_mla_cache:
             kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.view(current_platform.fp8_dtype())
             if q.dtype != current_platform.fp8_dtype():
