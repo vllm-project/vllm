@@ -153,15 +153,14 @@ LOG2E = 1.4426950408889634
 COUNTER_BYTES = 64
 SW128_ROW = 128
 HALF_BYTES = TILE * SW128_ROW  # 64 BF16 dims of a tile
-MAX_TILES = 128  # SMEM block-table cache per CTA (direct loads above)
 # KV pages hold exactly one 128-key tile (serving's page size for the FP8
 # global layers): tile t is block-table entry t, loaded as one TMA box. Other
 # page sizes only need unsupported() relaxed and the TMA side changed (tensor
-# map box, _cache_block_table, _tma_loop); dequant and MMA are unaffected.
+# map box, _tma_loop); dequant and MMA are unaffected.
 #   - page = n * TILE: tile t starts at row block_table[t // n] * page + (t % n) * TILE.
 #   - page = TILE / n: load each tile as n boxes of `page` rows (a multiple of
 #     8 for SW128) into consecutive ring rows, all on the stage's mbarrier;
-#     cache one row per box; clamp boxes past seq_len to the last valid page.
+#     clamp boxes past seq_len to the last valid page.
 
 
 def lse_merge_f32(lses, chunks) -> tuple:
@@ -287,9 +286,6 @@ class ErgoGlobalAttnKernel:
 
         alloc = cutlass.memory.SmemAllocator()
         data_ptr = alloc.allocate(self.smem_bytes, byte_alignment=1024)
-        s_tile_rows = alloc.allocate_tensor(
-            Uint32, cute.make_layout(MAX_TILES), byte_alignment=4
-        )
         s_tmem_base = alloc.allocate_tensor(
             Int32, cute.make_layout(1), byte_alignment=8
         )
@@ -335,10 +331,6 @@ class ErgoGlobalAttnKernel:
         if warp == Int32(CTRL_WARP0):  # idle warp
             with cute.arch.elect_one():
                 nvvm.prefetch(kv_tmap.get_ptr().ir_value(), tensormap=True)
-        if warp == Int32(TMA_K_WARP):
-            self._cache_block_table(
-                block_table, s_tile_rows, lane, num_tiles, first_tile
-            )
         if warp == Int32(TMA_V_WARP):
             with cute.arch.elect_one():
                 s_merge_meta[0] = active_clusters
@@ -378,7 +370,6 @@ class ErgoGlobalAttnKernel:
             data_ptr,
             kv_tmap.get_ptr(),
             block_table,
-            s_tile_rows,
             num_tiles,
             first_tile,
         )
@@ -554,25 +545,11 @@ class ErgoGlobalAttnKernel:
     # --- TMA warps (one for K, one for V) -------------------------------------
 
     @cute.jit
-    def _cache_block_table(
-        self, block_table, s_tile_rows, lane, num_tiles, first_tile
-    ) -> None:
-        """KV cache row of each tile's first key, shared by both TMA warps."""
-        if num_tiles <= Int32(MAX_TILES):
-            # Rolled: unrolled, this prologue (which every warp waits on)
-            # measured slower.
-            for base in cutlass.range(0, num_tiles, 32, unroll=1):
-                idx = base + lane
-                if idx < num_tiles:
-                    s_tile_rows[idx] = Uint32(block_table[0, first_tile + idx] * TILE)
-
-    @cute.jit
     def _tma_loop(
         self,
         data_ptr,
         tmap_ptr,
         block_table,
-        s_tile_rows,
         num_tiles,
         first_tile,
         new_from,
@@ -592,12 +569,7 @@ class ErgoGlobalAttnKernel:
             bar = b_full + s
             if i >= FP8_STAGES:
                 cute.arch.mbarrier_wait(b_empty + s, ((i // FP8_STAGES) - 1) & 1)
-            row = Int32(0)
-            # A dynamic branch, not a ternary: only one of the two loads runs.
-            if num_tiles <= Int32(MAX_TILES):  # noqa: SIM108
-                row = Int32(s_tile_rows[i])
-            else:
-                row = block_table[0, tile] * TILE
+            row = block_table[0, tile] * TILE
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(bar, TILE * self.head_dim)
                 tma_load_2d(

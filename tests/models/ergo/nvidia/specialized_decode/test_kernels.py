@@ -289,8 +289,8 @@ def test_global_attention_fp16_range():
     assert ref.abs().amin() > torch.finfo(torch.float16).max
 
 
-def test_global_attention_uncached_block_table():
-    # 129 tiles per CTA on one cluster: past the SMEM block-table cache.
+def test_global_attention_many_tiles_per_cta():
+    # 129 tiles per CTA on one cluster: many wraps of the ring and its phases.
     q, kv, bt, kv_seq = _global_case(9, 131073, 0)
     _write_kv(kv, bt, kv_seq)
     _run_global(q, kv, bt, kv_seq, 131073, num_clusters=1)
