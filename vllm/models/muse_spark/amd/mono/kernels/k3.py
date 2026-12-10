@@ -1082,6 +1082,17 @@ def build(key: Build):
             return fx.ptr_load(rt["emap"] + e)
         return slot_of(e, e0)
 
+    def h_need(rt, t0, t1, lane):
+        """Bit t (t < S): token t picks expert slot t0 >> 8 or (t1 - 1) >> 8, the only
+        slots of this CTA's gate_up tasks, so only its h row feeds a stored column.
+        One uniform word (a per-wave ballot); 0 when this rank has no local picks."""
+        u0 = t0 >> 8
+        u1 = fx.max((t1 - 1) >> 8, u0)
+        tt = fx.min(lane, S - 1)
+        k0 = fx.ptr_load(rt["kof"] + (u0 * S + tt))
+        k1 = fx.ptr_load(rt["kof"] + (u1 * S + tt))
+        return uniform(fx.Int32(ballot((lane < S) & ((k0 >= 0) | (k1 >= 0)))))
+
     @traced
     def ring1_plan(rt, rank, lane, wave):
         """Emap holds the routed experts' 0 / 1 flags (lane l: experts 4 l .. 4 l + 3,
@@ -1168,46 +1179,70 @@ def build(key: Build):
         return ops
 
     @traced
-    def load_h_norm(hv, wv, tid, lane, wave, hl, tok):
-        """Rstd per token from the full h_raw, h = bf16(h_raw rstd w) -> LDS."""
+    def load_h_norm(hv, wv, tid, lane, wave, hl, tok, need=None):
+        """Rstd per token from the full h_raw, h = bf16(h_raw rstd w) -> LDS. `need`
+        (h_need): only the token pairs with a needed token are normalized and stored;
+        the other rows feed only gate_up columns that are never stored."""
         kk = (tid % (DM // 8)) * 8
-        sss = []
-        for t in range_constexpr(S):
+
+        def tok_ss(h):
             ss = fx.Float32(0.0)
             for d in range_constexpr(4):
-                lo = bf_lo(hv[t][d])
-                hi = bf_hi(hv[t][d])
+                lo = bf_lo(h[d])
+                hi = bf_hi(h[d])
                 ss = ss + lo * lo + hi * hi
-            sss.append(ss)
-        tok_sums(sss, tok, lane, wave)
-        gpu.barrier()
-        tots = []
-        for t in range_constexpr(S):
-            if const_expr(NO_LSV):
-                # the wave partials of 4 tokens as one 16-byte read a wave (same
-                # summation order per token)
-                if const_expr(t % 4 == 0):
-                    tots = [fx.Float32(0.0) for _ in range(4)]
-                    for w in range_constexpr(WAVES):
-                        v4 = fx.ptr_load(
-                            tok + (w * S + t), fx.Vector.make_type(4, fx.Float32)
-                        )
-                        for j in range_constexpr(4):
-                            tots[j] = tots[j] + v4[j]
-                tot = tots[t % 4]
-            else:
-                tot = fx.Float32(0.0)
-                for w in range_constexpr(WAVES):
-                    tot = tot + fx.ptr_load(tok + (w * S + t))
+            return ss
+
+        def row_store(h, tot, t):
             rs = hw_rsq(tot * fx.Float32(1.0 / DM) + fx.Float32(PRE_EPS))
             outw = []
             for d in range_constexpr(4):
-                a0 = bf_lo(hv[t][d]) * rs * bf_lo(wv[d])
-                a1 = bf_hi(hv[t][d]) * rs * bf_hi(wv[d])
+                a0 = bf_lo(h[d]) * rs * bf_lo(wv[d])
+                a1 = bf_hi(h[d]) * rs * bf_hi(wv[d])
                 outw.append(bf16_pair(a0, a1))
             fx.ptr_store(
                 fx.Vector.from_elements(outw, fx.Int32), hl + (t * HROW + kk) // 2
             )
+
+        def pair_needed(need, t):
+            return (need & fx.Int32(3 << t)) != fx.Int32(0)
+
+        # one branch per token pair, so the two tokens' math stays in one block (packed
+        # FP32)
+        sss = []
+        for t in range_constexpr(0, S, 2):
+            ss0 = fx.Float32(0.0)
+            ss1 = fx.Float32(0.0)
+            if const_expr(need is None):  # noqa: SIM114 (trace-time branch)
+                ss0 = tok_ss(hv[t])
+                ss1 = tok_ss(hv[t + 1])
+            elif pair_needed(need, t):
+                ss0 = tok_ss(hv[t])
+                ss1 = tok_ss(hv[t + 1])
+            sss += [ss0, ss1]
+        tok_sums(sss, tok, lane, wave)
+        gpu.barrier()
+        if const_expr(need is not None):
+            # re-derived so that no per-pair condition stays live across the barrier
+            need = uniform(fresh(need))
+        tots = []
+        for t in range_constexpr(0, S, 2):
+            # the wave partials of 4 tokens as one 16-byte read a wave (same
+            # summation order per token)
+            if const_expr(t % 4 == 0):
+                tots = [fx.Float32(0.0) for _ in range(4)]
+                for w in range_constexpr(WAVES):
+                    v4 = fx.ptr_load(
+                        tok + (w * S + t), fx.Vector.make_type(4, fx.Float32)
+                    )
+                    for j in range_constexpr(4):
+                        tots[j] = tots[j] + v4[j]
+            if const_expr(need is None):  # noqa: SIM114 (trace-time branch)
+                row_store(hv[t], tots[t % 4], t)
+                row_store(hv[t + 1], tots[t % 4 + 1], t + 1)
+            elif pair_needed(need, t):
+                row_store(hv[t], tots[t % 4], t)
+                row_store(hv[t + 1], tots[t % 4 + 1], t + 1)
         gpu.barrier()
 
     @traced
@@ -2482,7 +2517,7 @@ def build(key: Build):
         """front2 at 16 rows with the routing on ER_NR CTAs: router ri routes tokens
         8 ri .. 8 ri + 7 (one a wave) and publishes their rid / rw; every CTA then waits for
         the h_raw flags and issues its h_raw loads before it polls the table. The first
-        gate_up loads go out after the h norm (the caller)."""
+        gate_up loads go out before the h norm (the caller)."""
         isr = (bid >= ER_CTA) & (bid < ER_CTA + ER_NR)
         lgs_r = route_poll(own_peer, tag, health, lane, wave, ok=isr)
         if isr:
@@ -2723,10 +2758,14 @@ def build(key: Build):
                 bid,
                 rep13,
             )
-        load_h_norm(hv, wv, tid, lane, wave, sc_.h.ptr, tok)
         gu_ld = lambda t: gu_loads(w13, w13s, rt, t, lane, wave, t < t1, rep13)
+        need = None
         if const_expr(ER):
+            # 16 rows: the h norm skips the tokens this CTA's tasks do not use, with
+            # the first gate_up tile already in flight
+            need = h_need(rt, t0, t1, lane)
             q = [gu_ld(t0 + d) for d in range(PF_GU)]
+        load_h_norm(hv, wv, tid, lane, wave, sc_.h.ptr, tok, need)
         gu_c = lambda ops, t, i: gu_compute(
             ops, t, i, scratch, tag, rt, tid, lane, wave, sc_.h.ptr, sc_.red.ptr
         )

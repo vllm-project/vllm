@@ -41,8 +41,10 @@ from vllm.models.muse_spark.amd.mono.kernels.k3 import (  # noqa: E402
     EL,
     HID,
     INTER,
+    PRE_EPS,
     QKVG_ROWS,
     QROWS,
+    TOPK,
     E,
     W,
 )
@@ -413,3 +415,76 @@ def test_fp8_dense_k3_ep_ring1_runs_the_copies(S) -> None:
     change = [_rel(moved[n], fp8[n]) for n in ("stream", "q", "g")]
     change.append(_rel(r.pushes(moved, own), r.pushes(fp8, own)))
     assert max(change) > 1e-2, change
+
+
+def _mxfp4_dequant(data: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """[rows, k / 2] E2M1 bytes in shuffle_weight((16, 16)) order (16-byte pieces,
+    16 rows a piece) and their E8M0 scales -> [rows, k] fp32. The harness's scales
+    are uniform, so their shuffle does not matter here."""
+    assert scales.unique().numel() == 1
+    n, kb = data.shape
+    data = data.view(n // 16, kb // 16, 16, 16).permute(0, 2, 1, 3).reshape(n, kb)
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=data.device)
+    lut = torch.cat([lut, -lut])
+    codes = torch.stack([data & 0xF, data >> 4], dim=-1).flatten(-2).long()
+    return lut[codes] * torch.pow(2.0, scales.flatten()[0].float() - 127.0)
+
+
+def _scratch_pairs(r: Rank, name: str, n: int, width: int) -> torch.Tensor:
+    """A tagged scratch region's values (tags dropped) as [n, width] bf16."""
+    off = r.slay[name][0] // 4
+    words = r.scratch[off : off + n * width].view(n, width // 2, 2)[..., 0]
+    return words.contiguous().view(torch.bfloat16).view(n, width)
+
+
+@pytest.mark.parametrize("S", K3_ROWS)
+def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
+    """Every local pick's gate_up output a = silu(g) u and down output
+    z = w_post (a w2^T) match a torch reference built from the launch's own h_raw
+    and routing (the experts are MXFP4). The h norm only runs for the tokens a
+    CTA's gate_up tasks use, so the routing must leave some CTAs with unused
+    tokens for this to cover that selection."""
+    r = Rank("k3", S, 3 * S // 8 % W, True)
+    own = r.own_slots(r.launch(False))
+    res = r.launch(False, own)
+    assert res["timed_out"] == 0
+    P = S * TOPK
+
+    rid = r.scratch[r.slay["route"][0] // 4 :][:P].long()
+    local = (rid // EL) == r.rank
+    assert local.any()
+    # the gate_up task range of each CTA (256 of them, nu tasks each) covers the
+    # exec slots u0 = t0 >> 8 and (t1 - 1) >> 8 of the rank's sorted used experts
+    used = sorted({int(e) for e in rid[local].tolist()})
+    nu = len(used)
+    picks_of = {e: {p // TOPK for p in range(P) if int(rid[p]) == e} for e in used}
+    unused_pair = False
+    for bid in range(256):
+        t0 = bid * nu
+        toks = picks_of[used[t0 >> 8]] | picks_of[used[(t0 + nu - 1) >> 8]]
+        unused_pair |= any(t not in toks and t + 1 not in toks for t in range(0, S, 2))
+    if S > 8:
+        assert unused_pair
+
+    par = (TAG & 1) * S * DM * 2
+    off = r.play["hraw"][0] + par
+    hraw = res["peer"][r.rank].view(torch.uint8)[off : off + S * DM * 2]
+    hraw = hraw.view(torch.bfloat16).view(S, DM).float()
+    rstd = torch.rsqrt(hraw.square().mean(dim=1, keepdim=True) + PRE_EPS)
+    h = (hraw * rstd * r.w_pren.float()).bfloat16().float()
+
+    a_got = _scratch_pairs(r, "a", P, INTER)
+    z_got = _scratch_pairs(r, "z", P, DM)
+    w13, w13s, w2, w2s = r.experts
+    for e in used:
+        el = e - r.rank * EL
+        ps = [p for p in range(P) if int(rid[p]) == e]
+        x = h[[p // TOPK for p in ps]]
+        w = _mxfp4_dequant(w13[el], w13s[el])
+        g = (x @ w[:INTER].T).bfloat16().float()
+        u = (x @ w[INTER:].T).bfloat16().float()
+        a = (torch.nn.functional.silu(g).bfloat16().float() * u).bfloat16()
+        y = (a.float() @ _mxfp4_dequant(w2[el], w2s[el]).T).bfloat16().float()
+        z = (y * r.w_post.float()).bfloat16()
+        assert _rel(a_got[ps], a) < 1e-2, e
+        assert _rel(z_got[ps], z) < 1e-2, e
