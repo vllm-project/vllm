@@ -107,6 +107,8 @@ class MockVllmConfig:
     model_config: MockModelConfig
     parallel_config: MockParallelConfig
     scheduler_config: MockSchedulerConfig = field(default_factory=MockSchedulerConfig)
+    # build_engine_input reads this for the metadata-only gate.
+    kv_transfer_config: object = None
 
 
 def _stream(response: object) -> AsyncGenerator[str, None]:

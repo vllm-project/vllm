@@ -121,12 +121,15 @@ class PlaceholderRangeInfo(BaseModel):
     """Number of placeholder tokens."""
 
     is_embed: list[bool] | None = None
-    """Positions in the span that receive embeddings; `None` means all."""
+    """Which positions in the range receive embeddings, for models whose
+    placeholders interleave text/structural tokens (e.g. Gemma 3, Qwen-VL).
+    `None` means every position in the range is an embedding position.
+    Must match `length` when set."""
 
     @model_validator(mode="after")
-    def _check_is_embed_length(self) -> "PlaceholderRangeInfo":
+    def _validate_is_embed_length(self) -> "PlaceholderRangeInfo":
         if self.is_embed is not None and len(self.is_embed) != self.length:
-            raise ValueError("is_embed must have `length` entries")
+            raise ValueError("is_embed must match the placeholder length when set")
         return self
 
 
@@ -483,14 +486,14 @@ class GenerateRequest(BaseModel):
     def _validate_multimodal_feature_bounds(self) -> "GenerateRequest":
         if self.features is None:
             return self
+        # Delegates to the shared check in mm_features (lazy import breaks
+        # the protocol ↔ mm_features import cycle) so the parse-time gate
+        # and engine_input_from_features cannot drift.
+        from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
+            validate_feature_bounds,
+        )
 
-        prompt_len = len(self.token_ids)
-        for ranges in self.features.mm_placeholders.values():
-            for placeholder in ranges:
-                if placeholder.offset + placeholder.length > prompt_len:
-                    raise ValueError(
-                        "mm_placeholders must remain within the token_ids sequence"
-                    )
+        validate_feature_bounds(self.token_ids, self.features)
         return self
 
     def is_sampling_param_provided(self, name: str) -> bool:

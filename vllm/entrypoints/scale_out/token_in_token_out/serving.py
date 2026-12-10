@@ -55,14 +55,11 @@ from vllm.exceptions import (
     VLLMClientError,
     VLLMValidationError,
 )
-from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
+from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.multimodal.azure_transport import AzureBlobMMReader
-from vllm.multimodal.inputs import (
-    MultiModalKwargsItem,
-    MultiModalKwargsItems,
-)
+from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
@@ -89,10 +86,10 @@ from vllm.utils.serial_utils import numpy2base64
 
 from .logprobs_render import render_json_with_fragments, render_tokens_logprobs
 from .mm_features import (
+    engine_input_from_features,
     mm_hashes_from_engine_input,
     mm_kwargs_from_features,
     placeholder_ranges_from_engine_input,
-    rebuild_mm_placeholders,
 )
 from .protocol import (
     GenerateDerenderChoice,
@@ -277,20 +274,6 @@ class ServingTokens(GenerateBaseServing):
                 f"one {modality} item; got {counts}"
             )
         return items[0]
-
-    def _validate_mm_cache_handles(
-        self,
-        mm_kwargs: dict[str, list[MultiModalKwargsItem | None]],
-        mm_hashes: dict[str, list[str]],
-    ) -> None:
-        cache = self.online_renderer.renderer.mm_processor_cache
-        if cache is None:
-            return
-
-        for modality, items in mm_kwargs.items():
-            for mm_hash, item in zip(mm_hashes[modality], items, strict=True):
-                if item is not None:
-                    cache.validate_input_item(item, mm_hash)
 
     async def serve_tokens(
         self,
@@ -551,26 +534,9 @@ class ServingTokens(GenerateBaseServing):
         mm_reservations: list[MMTensorReservation] | None = None,
     ) -> EngineInput:
         engine_input: EngineInput
+        rendered_parts: EngineInput | None = None
         features = request.features
         reservations = mm_reservations if mm_reservations is not None else []
-
-        kv_only_items = (
-            features.metadata_only_indices()
-            if features and not request.ec_transfer_params
-            else {}
-        )
-        if kv_only_items:
-            kv_config = self.engine_client.vllm_config.kv_transfer_config
-            mm_config = self.model_config.multimodal_config
-            if (
-                kv_config is None
-                or not kv_config.is_kv_consumer
-                or mm_config is None
-                or not mm_config.allow_missing_mm_embeddings
-            ):
-                raise VLLMValidationError(
-                    "Metadata-only remote prefill requires a multimodal KV consumer."
-                )
 
         if request.content_parts:
             # Items in features are already expanded; render every token
@@ -600,9 +566,9 @@ class ServingTokens(GenerateBaseServing):
             if mm_uuids:
                 prompt["multi_modal_uuids"] = mm_uuids
             try:
-                (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
-                    [prompt]
-                )
+                (
+                    rendered_parts,
+                ) = await self.online_renderer.renderer.render_cmpl_async([prompt])
             except PromptUpdateMismatchError as e:
                 if not features:
                     raise
@@ -611,16 +577,18 @@ class ServingTokens(GenerateBaseServing):
                     f"features range, which ends at offset {start}"
                 ) from e
         if features:
-            mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
-
-            # Deserialize full tensor data and optional metadata-only data.
-            # `null` entries fall back to `kwargs_data` or the cache.
+            # The tensor-refs path decodes items itself (read slots,
+            # reservations); everything else is shared with the chat
+            # reuse path in engine_input_from_features, so the two
+            # paths cannot drift: metadata-only gating, skip_mm_cache
+            # marking, SHM handle authentication and the input build.
             references = [
                 ref
                 for refs in (features.kwargs_refs or {}).values()
                 for ref in refs
                 if ref is not None
             ]
+            decoded_kwargs = None
             if references:
                 tensor_refs = self._mm_tensor_refs
                 if tensor_refs is None:
@@ -639,7 +607,7 @@ class ServingTokens(GenerateBaseServing):
 
                 reservations.append(reservation)
                 try:
-                    mm_kwargs = await run_in_read_slot(
+                    decoded_kwargs = await run_in_read_slot(
                         tensor_refs.read_slots,
                         partial(
                             mm_kwargs_from_features,
@@ -655,46 +623,46 @@ class ServingTokens(GenerateBaseServing):
                     ValueError,
                 ) as e:
                     raise e
-            else:
-                mm_kwargs = mm_kwargs_from_features(features)
 
-            kwargs_data = features.kwargs_data or {}
-            kwargs_refs = features.kwargs_refs or {}
-            for modality, items in mm_kwargs.items():
-                full_tensor_items = kwargs_data.get(modality, [None] * len(items))
-                tensor_references = kwargs_refs.get(modality, [None] * len(items))
-                for item, full_tensor_data, tensor_reference in zip(
-                    items, full_tensor_items, tensor_references, strict=True
-                ):
-                    if full_tensor_data is None and tensor_reference is None:
-                        continue
-                    if item is not None:
-                        for elem in item.values():
-                            elem.skip_mm_cache = True
-            self._validate_mm_cache_handles(mm_kwargs, features.mm_hashes)
+            kv_config = self.engine_client.vllm_config.kv_transfer_config
+            mm_config = self.model_config.multimodal_config
+            engine_input = engine_input_from_features(
+                request.token_ids,
+                features,
+                cache_salt=request.cache_salt,
+                mm_cache=self.online_renderer.renderer.mm_processor_cache,
+                ec_transfer_params=request.ec_transfer_params,
+                remote_prefill=(request.kv_transfer_params or {}).get(
+                    "do_remote_prefill"
+                )
+                is True,
+                kv_consumer=kv_config is not None and kv_config.is_kv_consumer,
+                allow_missing_mm_embeddings=(
+                    mm_config is not None and mm_config.allow_missing_mm_embeddings
+                ),
+                mm_kwargs=decoded_kwargs,
+            )
 
-            token_ids = request.token_ids
-            mm_hashes = {m: list(h) for m, h in features.mm_hashes.items()}
-            if request.content_parts:
-                rendered = cast(MultiModalInput, engine_input)
-                token_ids = token_ids[:start] + rendered["prompt_token_ids"]
+            if rendered_parts is not None:
+                # Merge the rendered content parts into the builder's
+                # output; `rendered_parts` is a distinct object, so the
+                # extension never touches the iterated lists.
+                rendered = cast(MultiModalInput, rendered_parts)
+                token_ids = request.token_ids[:start] + rendered["prompt_token_ids"]
+                engine_input["prompt_token_ids"] = token_ids
                 for m, ps in rendered.get("mm_placeholders", {}).items():
-                    mm_placeholders.setdefault(m, []).extend(
+                    engine_input["mm_placeholders"].setdefault(m, []).extend(
                         replace(p, offset=p.offset + start) for p in ps
                     )
-                    mm_kwargs.setdefault(m, []).extend(rendered["mm_kwargs"][m])
-                    mm_hashes.setdefault(m, []).extend(rendered["mm_hashes"][m])
-
-            engine_input = mm_input(
-                prompt_token_ids=token_ids,
-                mm_kwargs=MultiModalKwargsItems(mm_kwargs),
-                mm_hashes=mm_hashes,
-                mm_placeholders=mm_placeholders,
-                cache_salt=request.cache_salt,
-            )
-            if kv_only_items:
-                engine_input["mm_metadata_only"] = kv_only_items
-        elif not request.content_parts:
+                    engine_input["mm_kwargs"].setdefault(m, []).extend(
+                        rendered["mm_kwargs"][m]
+                    )
+                    engine_input["mm_hashes"].setdefault(m, []).extend(
+                        rendered["mm_hashes"][m]
+                    )
+        elif rendered_parts is not None:
+            engine_input = rendered_parts
+        else:
             (engine_input,) = await self.online_renderer.preprocess_completion(
                 request,
                 prompt_input=request.token_ids,

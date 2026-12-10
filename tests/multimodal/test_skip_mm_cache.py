@@ -97,8 +97,7 @@ def _make_serving_for_build_input() -> tuple[
 ]:
     serving = cast(Any, ServingTokens.__new__(ServingTokens))
     serving.model_config = MagicMock()
-    validate_cache_handles = MagicMock(return_value=None)
-    serving._validate_mm_cache_handles = validate_cache_handles
+    serving.engine_client = MagicMock()
 
     tracker = MagicMock()
     parser = MagicMock()
@@ -107,6 +106,10 @@ def _make_serving_for_build_input() -> tuple[
     serving._tracker = tracker
 
     renderer = MagicMock()
+    # The shared builder authenticates SHM handles through the renderer's
+    # processor cache (engine_input_from_features); hook it here.
+    validate_cache_handles = renderer.mm_processor_cache.validate_input_item
+    validate_cache_handles.return_value = None
     renderer.render_cmpl_async = AsyncMock(
         return_value=[
             {
@@ -128,6 +131,8 @@ def _make_serving_for_build_input() -> tuple[
 # =====================================================================
 
 SERVING_MOD = "vllm.entrypoints.scale_out.token_in_token_out.serving"
+# The features branch of build_engine_input lives in the shared builder.
+MM_FEATURES_MOD = "vllm.entrypoints.scale_out.token_in_token_out.mm_features"
 
 
 class TestBuildEngineInputSkipMmCache:
@@ -148,19 +153,19 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
-                f"{SERVING_MOD}.mm_kwargs_from_features",
+                f"{MM_FEATURES_MOD}.mm_kwargs_from_features",
                 return_value=fake_mm_kwargs,
             ),
             patch(
-                f"{SERVING_MOD}.MultiModalKwargsItems",
+                f"{MM_FEATURES_MOD}.MultiModalKwargsItems",
                 side_effect=lambda x: x,
             ),
             patch(
-                f"{SERVING_MOD}.mm_input",
+                f"{MM_FEATURES_MOD}.mm_input",
                 side_effect=lambda **kwargs: kwargs,
             ),
         ):
@@ -199,11 +204,11 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
-                f"{SERVING_MOD}.mm_kwargs_from_features",
+                f"{MM_FEATURES_MOD}.mm_kwargs_from_features",
                 return_value=fake_mm_kwargs,
             ),
             patch(
@@ -215,11 +220,11 @@ class TestBuildEngineInputSkipMmCache:
                 new=AsyncMock(return_value=fake_mm_kwargs),
             ),
             patch(
-                f"{SERVING_MOD}.MultiModalKwargsItems",
+                f"{MM_FEATURES_MOD}.MultiModalKwargsItems",
                 side_effect=lambda x: x,
             ),
             patch(
-                f"{SERVING_MOD}.mm_input",
+                f"{MM_FEATURES_MOD}.mm_input",
                 side_effect=lambda **kwargs: kwargs,
             ),
         ):
@@ -258,11 +263,11 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
-                f"{SERVING_MOD}.mm_kwargs_from_features",
+                f"{MM_FEATURES_MOD}.mm_kwargs_from_features",
                 return_value={"image": [{"pixel_values": _FakeElem(data="tensor")}]},
             ),
             pytest.raises(ValueError, match="bad cache handle"),
@@ -288,19 +293,19 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
-                f"{SERVING_MOD}.mm_kwargs_from_features",
+                f"{MM_FEATURES_MOD}.mm_kwargs_from_features",
                 return_value=fake_mm_kwargs,
             ),
             patch(
-                f"{SERVING_MOD}.MultiModalKwargsItems",
+                f"{MM_FEATURES_MOD}.MultiModalKwargsItems",
                 side_effect=lambda x: x,
             ),
             patch(
-                f"{SERVING_MOD}.mm_input",
+                f"{MM_FEATURES_MOD}.mm_input",
                 side_effect=lambda **kwargs: kwargs,
             ),
         ):
@@ -346,19 +351,19 @@ class TestBuildEngineInputSkipMmCache:
                 return_value=tracker,
             ),
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 return_value=fake_placeholders,
             ),
             patch(
-                f"{SERVING_MOD}.mm_kwargs_from_features",
+                f"{MM_FEATURES_MOD}.mm_kwargs_from_features",
                 return_value=fake_mm_kwargs,
             ),
             patch(
-                f"{SERVING_MOD}.MultiModalKwargsItems",
+                f"{MM_FEATURES_MOD}.MultiModalKwargsItems",
                 side_effect=lambda x: x,
             ),
             patch(
-                f"{SERVING_MOD}.mm_input",
+                f"{MM_FEATURES_MOD}.mm_input",
                 side_effect=lambda **kwargs: kwargs,
             ),
         ):
