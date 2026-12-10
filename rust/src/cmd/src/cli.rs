@@ -653,15 +653,16 @@ pub struct SharedRuntimeArgs {
     pub return_tokens_as_token_ids: bool,
 
     /// Log a summary line for each completed request, including prompt/output
-    /// token counts and finish reason.
+    /// token counts and finish reason. Also log JSON request bodies on the
+    /// Chat Completions, Completions, Responses, and native Generate routes
+    /// at `VLLM_REQUEST_BODY_LOG_LEVEL` (DEBUG by default).
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub enable_log_requests: bool,
 
-    /// Level at which Python logs each request's JSON body under
-    /// `--enable-log-requests` (default `DEBUG`). Like Python, it is set only
-    /// through `VLLM_REQUEST_BODY_LOG_LEVEL`, and read only when a body is
-    /// logged, so a name that is no logging level is not an error.
+    /// Level for logging JSON bodies under `--enable-log-requests` (default
+    /// `DEBUG`). `VLLM_REQUEST_BODY_LOG_LEVEL` supplies the name. An unknown
+    /// level disables body logging.
     #[arg(long, hide = true, env = "VLLM_REQUEST_BODY_LOG_LEVEL")]
     #[serde(default)]
     pub request_body_log_level: Option<String>,
@@ -688,7 +689,8 @@ pub struct SharedRuntimeArgs {
     /// Max number of prompt characters or prompt ID numbers being printed in
     /// log. The default of None means unlimited.
     ///
-    /// Also bounds logged output characters and output token IDs.
+    /// Also bounds logged request JSON characters, output characters, and
+    /// output token IDs.
     #[arg(long)]
     #[serde(default)]
     pub max_log_len: Option<usize>,
