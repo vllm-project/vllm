@@ -111,32 +111,33 @@ def get_hisparse_kv_cache_groups(
     return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
 
 
-def get_state_group_layers(vllm_config: VllmConfig, num_sparse_layers: int) -> int:
-    """Target layers per state group: the number of sparse sources, as the default
-    hybrid grouping does, unless the model asks for another size with
-    `get_hisparse_state_group_layers(vllm_config, num_sparse_layers)`."""
+def _get_model_class(vllm_config: VllmConfig):
     model_config = vllm_config.model_config
     model_cls, _ = model_config.registry.resolve_model_cls(
         model_config.architectures, model_config
     )
-    hook = getattr(model_cls, "get_hisparse_state_group_layers", None)
-    if hook is None:
-        return num_sparse_layers
-    return hook(vllm_config, num_sparse_layers)
+    return model_cls
 
 
-def get_hisparse_kv_cache_layout(vllm_config: VllmConfig) -> str:
-    """The KV cache layout HiSparse asks for: block-outermost, `BLHNC` for a model
-    with one KV head (MLA) and `BLNHC` otherwise, unless the model names its own
-    with `get_hisparse_kv_cache_layout(vllm_config)`."""
-    model_config = vllm_config.model_config
-    model_cls, _ = model_config.registry.resolve_model_cls(
-        model_config.architectures, model_config
+def get_state_group_layers(
+    vllm_config: VllmConfig, num_sparse_layers: int
+) -> int | None:
+    """Target layers per state group, or None to keep the default grouping.
+
+    A model opts in with `get_hisparse_state_group_layers(vllm_config,
+    num_sparse_layers)`. Other hybrid models keep the state layers in the groups
+    the default grouping gives them."""
+    hook = getattr(
+        _get_model_class(vllm_config), "get_hisparse_state_group_layers", None
     )
-    hook = getattr(model_cls, "get_hisparse_kv_cache_layout", None)
-    if hook is not None:
-        return hook(vllm_config)
-    return "BLHNC" if model_config.use_mla else "BLNHC"
+    return None if hook is None else hook(vllm_config, num_sparse_layers)
+
+
+def packs_hybrid_block(vllm_config: VllmConfig) -> bool:
+    """Whether the model packs every layer's page into one block row and sizes the
+    block itself (`get_packed_hybrid_block_size`). Only such a model keeps its
+    hybrid manager block for the HiSparse pages."""
+    return hasattr(_get_model_class(vllm_config), "get_packed_hybrid_block_size")
 
 
 def plan_state_groups(target_layers: int, num_state_layers: int) -> tuple[int, ...]:
@@ -170,8 +171,9 @@ def _split_regular_groups(
     vllm_config: VllmConfig,
     num_sparse_layers: int,
 ) -> list[KVCacheGroup]:
-    """Split the state layers into the groups `plan_state_groups` plans. Layers are
-    dealt out round robin, as the default grouping does."""
+    """Split the state layers into the groups `plan_state_groups` plans, for a model
+    that opted in (see `get_state_group_layers`). Layers are dealt out round robin,
+    as the default grouping does."""
     # Only a hybrid model has state layers; others never ask the model for a size.
     if not any(
         isinstance(spec, MambaSpec)
@@ -180,6 +182,8 @@ def _split_regular_groups(
     ):
         return regular_groups
     target_layers = get_state_group_layers(vllm_config, num_sparse_layers)
+    if target_layers is None:
+        return regular_groups
     split: list[KVCacheGroup] = []
     for group in regular_groups:
         layers = group.layer_names

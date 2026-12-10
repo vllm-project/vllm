@@ -16,7 +16,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (  # noqa: E402
     packed_sdsa_block_size,
 )
 from vllm.v1.hisparse.layout import (  # noqa: E402
-    get_hisparse_kv_cache_layout,
     get_state_group_layers,
     plan_state_groups,
 )
@@ -119,12 +118,11 @@ class _ModelWithHook:
         return 3
 
 
-@pytest.mark.parametrize(
-    ("model_cls", "expected"), [(object, NUM_SDSA), (_ModelWithHook, 3)]
-)
-def test_layout_asks_the_model_for_the_state_group_size(model_cls, expected):
-    # HiSparse's layout knows no K/V dtype: the model sets the target, which
-    # defaults to the number of sparse layers.
+@pytest.mark.parametrize("model_cls", [object, _ModelWithHook])
+def test_layout_asks_the_model_for_the_state_group_size(model_cls):
+    # HiSparse's layout knows no K/V dtype: a model opts in by setting the target,
+    # and other models keep the default grouping (None).
+    expected = None if model_cls is object else 3
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architectures=["Arch"],
@@ -146,34 +144,3 @@ def test_block_holds_a_state_group_that_is_not_split():
     block = packed_sdsa_block_size(config, FP8_TOKEN, MAMBA_PAGE, ALIGNMENT)
     assert block == 1088
     assert 10 * block * FP8_TOKEN >= 14 * MAMBA_PAGE
-
-
-class _ModelWithLayout:
-    @classmethod
-    def get_hisparse_kv_cache_layout(cls, vllm_config):
-        return "BLHNC"
-
-
-@pytest.mark.parametrize(
-    ("model_cls", "use_mla", "expected"),
-    [
-        (object, True, "BLHNC"),
-        (object, False, "BLNHC"),
-        # A one-head model that is not MLA names its layout.
-        (_ModelWithLayout, False, "BLHNC"),
-    ],
-)
-def test_hisparse_kv_cache_layout(model_cls, use_mla, expected):
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architectures=["Arch"],
-            use_mla=use_mla,
-            registry=SimpleNamespace(
-                resolve_model_cls=lambda architectures, model_config: (
-                    model_cls,
-                    architectures[0],
-                )
-            ),
-        )
-    )
-    assert get_hisparse_kv_cache_layout(config) == expected

@@ -70,20 +70,11 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
     legacy.bind_gpu_block_pool.assert_called_once_with(manager.block_pool)
 
 
-@pytest.mark.parametrize(
-    ("use_mla", "model_layout", "expected"),
-    [(True, None, "BLHNC"), (False, None, "BLNHC"), (False, "BLHNC", "BLHNC")],
-)
-def test_hisparse_layout_follows_the_model(use_mla, model_layout, expected):
-    class Model:
-        pass
-
-    if model_layout is not None:
-        Model.get_hisparse_kv_cache_layout = classmethod(lambda cls, cfg: model_layout)
+@pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "BLNHC")])
+def test_hisparse_requires_block_outermost_device_layout(use_mla, layout):
     config = MagicMock()
     config.model_config.use_mla = use_mla
-    config.model_config.registry.resolve_model_cls.return_value = (Model, "Arch")
-    assert HiSparseConnector.get_required_kvcache_layout(config) == expected
+    assert HiSparseConnector.get_required_kvcache_layout(config) == layout
 
 
 def test_scheduler_stats_report_host_pool_usage():

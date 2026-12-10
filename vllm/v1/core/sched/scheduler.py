@@ -632,8 +632,8 @@ class Scheduler(SchedulerInterface):
             request.num_tokens,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             # The stop must land where the cache block and the checkpoint block
-            # both end; they differ when a group's block spans several cache
-            # blocks (HiSparse's indexer block).
+            # both end. They differ when a group's block spans several cache
+            # blocks.
             alignment_tokens=lcm(block_size, ckpt_block_size),
         )
 

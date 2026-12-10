@@ -869,11 +869,6 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
     ) -> int:
         return hisparse_state_group_layers(vllm_config, num_sparse_layers)
 
-    @classmethod
-    def get_hisparse_kv_cache_layout(cls, vllm_config: VllmConfig) -> str:
-        # One KV head but not MLA: the SDSA backends accept only block-outer BLHNC.
-        return "BLHNC"
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(
             self,

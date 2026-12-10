@@ -94,7 +94,7 @@ DCP_GATHER_PAGE_BYTES = PAGE * 2 * SDSA_CORE_HEAD_SIZE * torch.bfloat16.itemsize
 # (`packed_sdsa_block_size`). The SDSA kernels address 64-key pages through
 # block tables with any page stride, and the caches are written at slots of
 # those pages (`SelfAddressed`), so vLLM splits a packed block into them.
-SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC,)
+SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC, KVCacheLayout.BLNHC)
 
 
 class SdsaIndexerBackend(AttentionBackend):

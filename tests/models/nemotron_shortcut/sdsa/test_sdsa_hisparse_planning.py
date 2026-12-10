@@ -4,6 +4,7 @@
 how HiSparse groups the SDSA layers with the indexer caches and GDP state."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -71,7 +72,11 @@ def test_hisparse_core_backend_takes_any_layout_and_nvfp4():
     block-outermost layout matters. NVFP4 K and V are one 288-byte row per token
     (nvfp4_rows.py), so it is supported."""
     assert not SdsaAttentionBackend.supports_hisparse()
-    assert SdsaAttentionBackend.supported_kv_cache_layouts() == (KVCacheLayout.BLHNC,)
+    # BLHNC first: the default layout is unchanged.
+    assert SdsaAttentionBackend.supported_kv_cache_layouts() == (
+        KVCacheLayout.BLHNC,
+        KVCacheLayout.BLNHC,
+    )
     assert "nvfp4" in SdsaAttentionBackend.supported_kv_cache_dtypes
 
     assert SdsaHiSparseAttentionBackend.supports_hisparse()
@@ -82,16 +87,19 @@ def test_hisparse_core_backend_takes_any_layout_and_nvfp4():
 
 
 def test_hisparse_connector_layout_is_supported_by_the_sdsa_backends():
-    """HiSparse's connector asks for BLHNC, the layout every SDSA backend declares,
-    so the resolver accepts it with the plain core and with the HiSparse core."""
+    """The connector asks for BLNHC for a non-MLA model. The SDSA caches have one KV
+    head, so BLNHC and BLHNC are the same memory order, and every SDSA backend
+    declares both, BLHNC first."""
     plain = get_supported_kv_cache_layouts([SdsaAttentionBackend, SdsaIndexerBackend])
     hisparse = get_supported_kv_cache_layouts(
         [SdsaHiSparseAttentionBackend, SdsaIndexerBackend]
     )
-    assert KVCacheLayout.BLHNC in plain
-    assert KVCacheLayout.BLHNC in hisparse
-    assert KVCacheLayout.BLNHC not in hisparse
+    for layouts in (plain, hisparse):
+        assert KVCacheLayout.BLHNC in layouts
+        assert KVCacheLayout.BLNHC in layouts
+    assert plain[0] is KVCacheLayout.BLHNC
     assert KVCacheLayout.BLHNC.is_block_outermost
+    assert KVCacheLayout.BLNHC.is_block_outermost
 
 
 @pytest.mark.parametrize("fp8", [True, False])
@@ -245,6 +253,12 @@ def _super_like_layers(num_sdsa: int, num_gdp: int, block_size: int, gdp_page: i
     return layers
 
 
+class _OptInModel:
+    @classmethod
+    def get_hisparse_state_group_layers(cls, vllm_config, num_sparse_layers):
+        return num_sparse_layers
+
+
 def _plan(layers, block_size):
     from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
 
@@ -253,7 +267,9 @@ def _plan(layers, block_size):
     config.model_config.hf_text_config.index_topk = TOP_K
     config.cache_config.block_size = block_size
     config.cache_config.kv_cache_layout = "BLNHC"
-    groups = get_hisparse_kv_cache_groups(config, layers)
+    # The model opts in to the state group split, as Nemotron Shortcut does.
+    with patch("vllm.v1.hisparse.layout._get_model_class", lambda _: _OptInModel):
+        groups = get_hisparse_kv_cache_groups(config, layers)
     assert groups is not None
     return groups, _pool_bytes_per_block(config, groups)
 

@@ -190,6 +190,40 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
     assert scheduler_block_size == hash_block_size == gpu_block_size
 
 
+def _hisparse_planning_config():
+    return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+        # QSA has no MLA-only index_topk field.
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(),
+            max_model_len=128,
+            get_total_num_kv_heads=lambda: 2,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            world_size=2,
+            distributed_executor_backend="mp",
+        ),
+        cache_config=SimpleNamespace(
+            prefix_cache_retention_interval=None,
+            enable_prefix_caching=False,
+            kv_cache_layout=KVCacheLayout.BLNHC.name,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
+        ),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=None,
+        max_in_flight_tokens=128,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 1 / 1024},
+        ),
+    )
+
+
 def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch):
     from vllm.v1.hisparse.binding import resolve_hisparse_specs
 
@@ -230,37 +264,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
                 cache_role=SparseCacheRole.INDEXER,
             )
         )
-    config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
-        # QSA has no MLA-only index_topk field.
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(),
-            max_model_len=128,
-            get_total_num_kv_heads=lambda: 2,
-        ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=2,
-            pipeline_parallel_size=1,
-            prefill_context_parallel_size=1,
-            decode_context_parallel_size=1,
-            world_size=2,
-            distributed_executor_backend="mp",
-        ),
-        cache_config=SimpleNamespace(
-            prefix_cache_retention_interval=None,
-            enable_prefix_caching=False,
-            kv_cache_layout=KVCacheLayout.BLNHC.name,
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
-        ),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        speculative_config=None,
-        max_in_flight_tokens=128,
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="HiSparseConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={"host_pool_gib": 1 / 1024},
-        ),
-    )
+    config = _hisparse_planning_config()
     backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda _: [16])
     layers = {
         name: SimpleNamespace(get_attn_backend=lambda: backend)
@@ -2731,3 +2735,109 @@ def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
     assert config.num_blocks == 10
     assert config.kv_cache_tensors[0] == host_tensor
     assert config.kv_cache_tensors[1].size == 2 * spec.page_size_bytes * 10
+
+
+def _hybrid_hisparse_layers():
+    """A GLM-5.3-Flash-shaped hybrid: 2 sparse MLA layers and their indexers on
+    64-token kernel pages, 6 recurrent-state layers, one 576-token manager block."""
+    layer_configs: dict[str, KVCacheLayerConfig] = {}
+    for layer in range(2):
+        name = f"model.layers.{layer}.self_attn"
+        layer_configs[name] = full_layer(
+            MLAAttentionSpec(
+                block_size=576,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
+                is_index_group_leader=True,
+            )
+        )
+        layer_configs[f"{name}.indexer"] = full_layer(
+            MLAAttentionSpec(
+                block_size=576,
+                num_kv_heads=1,
+                head_size=16,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.INDEXER,
+            )
+        )
+    for layer in range(2, 8):
+        layer_configs[f"model.layers.{layer}.mixer"] = full_layer(
+            MambaSpec(block_size=576, shapes=((1 << 16,),), dtypes=(torch.float32,))
+        )
+    sparse_backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda _: [64])
+    indexer_backend = SimpleNamespace(
+        get_supported_kernel_block_sizes=lambda _: [64, 128, 256, 768]
+    )
+    layers = {}
+    for name in layer_configs:
+        if "self_attn" in name:
+            backend = indexer_backend if name.endswith(".indexer") else sparse_backend
+            layers[name] = SimpleNamespace(get_attn_backend=lambda b=backend: b)
+    return layer_configs, layers
+
+
+class _PackedHybridModel:
+    """A model that opts in: it packs its block rows and sizes the state groups."""
+
+    @classmethod
+    def get_packed_hybrid_block_size(cls, *args):
+        return 576
+
+    @classmethod
+    def get_hisparse_state_group_layers(cls, vllm_config, num_sparse_layers):
+        return num_sparse_layers
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "block", "indexer_block", "state_groups"),
+    [
+        # Without the model's opt-in a hybrid model is laid out as on main: the
+        # kernel page for the sparse caches, the largest indexer page that
+        # multiplies it, and the state layers in one group.
+        (object, 64, 768, [6]),
+        # The opt-in keeps the manager block, and the 6 state layers split into
+        # groups of the 2 sparse layers' size.
+        (_PackedHybridModel, 576, 64, [2, 2, 2]),
+    ],
+)
+def test_hisparse_hybrid_layout_changes_only_for_models_that_opt_in(
+    monkeypatch, model_cls, block, indexer_block, state_groups
+):
+    from vllm.v1.hisparse import layout as hisparse_layout
+    from vllm.v1.hisparse.binding import resolve_hisparse_specs
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    monkeypatch.setattr(hisparse_layout, "_get_model_class", lambda _: model_cls)
+    config = _hisparse_planning_config()
+    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.world_size = 1
+    config.model_config.hf_text_config.index_topk = 128
+    layer_configs, layers = _hybrid_hisparse_layers()
+    resolved = resolve_hisparse_specs(config, layer_configs, layers)
+
+    sparse = {
+        n: lc.spec
+        for n, lc in resolved.items()
+        if getattr(lc.spec, "cache_role", None) is SparseCacheRole.SPARSE
+    }
+    indexers = {
+        n: lc.spec
+        for n, lc in resolved.items()
+        if getattr(lc.spec, "cache_role", None) is SparseCacheRole.INDEXER
+    }
+    assert {spec.block_size for spec in sparse.values()} == {block}
+    assert {spec.block_size for spec in indexers.values()} == {indexer_block}
+
+    groups = get_kv_cache_groups(config, resolved)
+    state_layers = [
+        sorted(g.layer_names)
+        for g in groups
+        if any(".mixer" in n for n in g.layer_names)
+    ]
+    assert sorted(len(layer_names) for layer_names in state_layers) == state_groups
