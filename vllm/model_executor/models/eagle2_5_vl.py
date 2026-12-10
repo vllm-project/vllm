@@ -18,11 +18,10 @@ from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.internvl import (
-    IMAGENET_MEAN,
-    IMAGENET_STD,
     InternVLChatImageProcessor,
     InternVLChatProcessor,
 )
+from vllm.transformers_utils.processors.nemotron_vl import SIGLIP_MEAN, SIGLIP_STD
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -84,6 +83,8 @@ class Eagle2_5_VLProcessingInfo(BaseInternVLProcessingInfo):
         kwargs.setdefault("max_dynamic_patch", config.max_dynamic_patch)
         kwargs.setdefault("dynamic_image_size", config.dynamic_image_size)
         kwargs.setdefault("use_thumbnail", config.use_thumbnail)
+        kwargs.setdefault("image_mean", SIGLIP_MEAN)
+        kwargs.setdefault("image_std", SIGLIP_STD)
 
         return InternVLChatImageProcessor(**kwargs)
 
@@ -224,8 +225,8 @@ class Eagle2_5_VLForConditionalGeneration(
             prefix=prefix,
             input_norm=(
                 FusedMMInputNorm(
-                    image_mean=list(IMAGENET_MEAN),
-                    image_std=list(IMAGENET_STD),
+                    image_mean=list(SIGLIP_MEAN),
+                    image_std=list(SIGLIP_STD),
                     rescale_factor=1 / 255,
                     layout="bchw",
                 )

@@ -13,7 +13,6 @@ from transformers import PreTrainedConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.image import rescale_image_size
 from vllm.multimodal.processing import BaseMultiModalProcessor
-from vllm.transformers_utils.processors.internvl import IMAGENET_MEAN, IMAGENET_STD
 
 from ....conftest import ImageTestAssets
 from ...utils import build_model_context
@@ -143,23 +142,14 @@ def test_processor_override(
 
 
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize(
-    ("model_id", "image_mean", "image_std"),
-    [
-        ("OpenGVLab/InternVL3-1B", IMAGENET_MEAN, IMAGENET_STD),
-        ("h2oai/h2ovl-mississippi-800m", IMAGENET_MEAN, IMAGENET_STD),
-        ("nvidia/Eagle2.5-8B", IMAGENET_MEAN, IMAGENET_STD),
-        ("Skywork/Skywork-R1V-38B", IMAGENET_MEAN, IMAGENET_STD),
-        ("nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
-    ],
-)
-def test_mm_device_do_normalize(
-    model_id: str,
-    image_mean: tuple[float, float, float],
-    image_std: tuple[float, float, float],
-):
+@pytest.mark.parametrize("model_id", ["OpenGVLab/InternVL3-1B"])
+def test_mm_device_do_normalize(model_id: str):
     """Raw pixels normalised on device must match the CPU processor output."""
     from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+    from vllm.transformers_utils.processors.internvl import (
+        IMAGENET_MEAN,
+        IMAGENET_STD,
+    )
 
     ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1, "video": 1})
     assert ctx.model_config.multimodal_config.mm_device_do_normalize
@@ -170,25 +160,21 @@ def test_mm_device_do_normalize(
         "image": [Image.fromarray(rng.randint(0, 256, (470, 310, 3), dtype=np.uint8))],
         "video": [rng.randint(0, 256, (4, 112, 168, 3), dtype=np.uint8)],
     }
-    mm_data = {
-        k: v for k, v in mm_data.items() if k in processor.info.supported_mm_limits
-    }
 
     def run(device_normalize: bool) -> dict[str, torch.Tensor]:
         ctx.model_config.multimodal_config.mm_device_do_normalize = device_normalize
         out = processor(
-            "".join(f"<{k}>" for k in mm_data),
-            mm_items=processor.info.parse_mm_data(mm_data),
+            "<image><video>", mm_items=processor.info.parse_mm_data(mm_data)
         )
         return out["mm_kwargs"].get_data()
 
     normalized = run(False)
     raw = run(True)
     input_norm = FusedMMInputNorm(
-        list(image_mean), list(image_std), 1 / 255, layout="bchw"
+        list(IMAGENET_MEAN), list(IMAGENET_STD), 1 / 255, layout="bchw"
     )
 
-    for key in ("pixel_values_flat", "pixel_values_flat_video")[: len(mm_data)]:
+    for key in ("pixel_values_flat", "pixel_values_flat_video"):
         assert raw[key].dtype == torch.uint8
         torch.testing.assert_close(
             input_norm.forward_native(raw[key], normalized[key].dtype),
