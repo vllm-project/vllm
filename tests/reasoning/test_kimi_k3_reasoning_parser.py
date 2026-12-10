@@ -634,22 +634,34 @@ def _structural_ids(*pieces: str) -> list[int]:
     return [i for piece in pieces for i in StructuralTokenizer().encode(piece)]
 
 
-# continue_final_message ends the prompt inside the final message's response
-# channel; a closed message ends it after the response closer.
-CONTINUED_PROMPT = _structural_ids(
-    THINK_OPEN, THINK_CLOSE, RESPONSE_OPEN, "Conclusion: "
+# A closed message ends the prompt after its response closer.
+# continue_final_message ends it inside the final message's response channel:
+# straight after the message header, or after that message's think channel.
+CLOSED_PROMPT = _structural_ids(
+    THINK_OPEN, THINK_CLOSE, RESPONSE_OPEN, "Hi.", RESPONSE_CLOSE, MESSAGE_CLOSE
 )
-CLOSED_PROMPT = [*CONTINUED_PROMPT, *_structural_ids(RESPONSE_CLOSE, MESSAGE_CLOSE)]
+CONTINUED_PROMPTS = {
+    "reply": [*CLOSED_PROMPT, *_structural_ids(RESPONSE_OPEN, "Conclusion: ")],
+    "reasoning_and_reply": _structural_ids(
+        THINK_OPEN, "step", THINK_CLOSE, RESPONSE_OPEN, "Conclusion: "
+    ),
+}
+continued_prompts = pytest.mark.parametrize(
+    "prompt", CONTINUED_PROMPTS.values(), ids=CONTINUED_PROMPTS
+)
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full", "streaming"])
 @pytest.mark.parametrize(
     "tail", [[], [RESPONSE_CLOSE, MESSAGE_CLOSE]], ids=["truncated", "closed"]
 )
-def test_prompt_ending_in_the_response_channel_continues_the_reply(tail, streaming):
+@continued_prompts
+def test_prompt_ending_in_the_response_channel_continues_the_reply(
+    prompt, tail, streaming
+):
     pieces = ["it lets ", "clients upgrade.", *tail]
 
-    assert _parse_pieces(pieces, streaming=streaming, prompt=CONTINUED_PROMPT) == (
+    assert _parse_pieces(pieces, streaming=streaming, prompt=prompt) == (
         "",
         "it lets clients upgrade.",
     )
@@ -665,13 +677,14 @@ def test_prompt_ending_in_a_closed_message_keeps_the_think_channel():
     )
 
 
-def test_end_detection_and_token_count_follow_the_prompt_channel():
+@continued_prompts
+def test_end_detection_and_token_count_follow_the_prompt_channel(prompt):
     parser = ReasoningOnlyParser(cast(TokenizerLike, StructuralTokenizer()))
     reply = _ids("it lets clients upgrade.")
 
     # The structured-output gate also starts a continued reply in content.
-    assert parser.is_reasoning_end(CONTINUED_PROMPT) is True
-    parser.set_prompt_token_ids(CONTINUED_PROMPT)
+    assert parser.is_reasoning_end(prompt) is True
+    parser.set_prompt_token_ids(prompt)
     assert parser.count_reasoning_tokens(reply) == 0
     parser.set_prompt_token_ids(OPEN_IDS)
     assert parser.count_reasoning_tokens(reply) == len(reply)
