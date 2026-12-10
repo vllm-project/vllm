@@ -35,7 +35,8 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     """SM120 FlashInfer sparse-MLA implementation."""
 
     is_sparse = True
-    supports_dense_mha_prefill = False
+    # Opt in only when the model's sparse indices enforce the window.
+    supports_indexed_sliding_window = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
@@ -57,7 +58,13 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         indexer: "Indexer | None" = None,
         **mla_args,
     ) -> None:
-        if any([alibi_slopes, sliding_window, logits_soft_cap]):
+        if any(
+            [
+                alibi_slopes,
+                sliding_window and not self.supports_indexed_sliding_window,
+                logits_soft_cap,
+            ]
+        ):
             raise NotImplementedError(
                 "FLASHINFER_MLA_SPARSE_SM120 does not support alibi_slopes / "
                 "sliding_window / logits_soft_cap"
@@ -89,6 +96,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             topk_indices_buffer=topk_indices_buffer,
             **mla_args,
         )
+        self.supports_dense_mha_prefill = self.qk_rope_head_dim > 0
         vllm_config = get_current_vllm_config()
         model_type = None
         if vllm_config.model_config is not None:
@@ -129,7 +137,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             physical_kv_cache = index_group.physical_kv_cache(self.index_group_index)
             if (
                 num_decode_tokens == num_actual_toks
-                or index_group.cache(self.index_group_index).all_context_pages_resident
+                or index_group.cache(self.index_group_index).all_context_pages_on_device
             ):
                 topk_indices_physical = cast(
                     torch.Tensor,
