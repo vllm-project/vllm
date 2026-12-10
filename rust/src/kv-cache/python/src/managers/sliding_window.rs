@@ -13,11 +13,12 @@ use rustc_hash::FxHashMap;
 use crate::block_pool::BlockPool;
 use crate::block_table::{BlockTable, ReqId};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, SingleTypeManager,
-    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
-    cache_full_blocks_in_table, capped_required_blocks, estimate_table_cached_tokens,
-    lookup_groups_at, record_table_blocks_for_zeroing, remove_blocks_in_range_early_stop,
-    scan_groups_forward, standard_blocks_to_allocate,
+    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
+    SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
+    allocate_external_blocks_in_table, apply_consumer_cow, cache_full_blocks_in_table,
+    capped_required_blocks, estimate_table_cached_tokens, lookup_groups_at,
+    record_table_blocks_for_zeroing, remove_blocks_in_range_early_stop, scan_groups_forward,
+    standard_blocks_to_allocate,
 };
 
 pub(crate) struct SlidingWindowManager {
@@ -118,12 +119,153 @@ impl SingleTypeManager for SlidingWindowManager {
         self.block_size
     }
 
-    fn is_prefix_cacheable(&self) -> bool {
-        self.prefix_cacheable
+    fn get_num_blocks_to_allocate(
+        &self,
+        pool: &BlockPool,
+        _coord: &CoordConfig,
+        p: &AllocCheckContext<'_>,
+    ) -> PyResult<usize> {
+        let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
+        let table_len = req_opt.map_or(0, |r| r.table.total_len());
+        let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
+        let num_skipped = self.skipped_tokens(p.total_computed_tokens) / self.block_size;
+        standard_blocks_to_allocate(
+            pool,
+            self.block_size,
+            self.max_admission_blocks,
+            table_len,
+            is_cached_tracked,
+            p.num_tokens,
+            0,
+            num_skipped,
+            true,
+            p,
+        )
     }
 
-    fn needs_remove_skipped(&self) -> bool {
-        true
+    fn add_local_computed_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        computed: &BlockTable,
+        num_local_computed_tokens: usize,
+        num_external_computed_tokens: usize,
+    ) -> PyResult<()> {
+        let total = num_local_computed_tokens + num_external_computed_tokens;
+        let num_skipped = self.skipped_tokens(total) / self.block_size;
+        let state = self.requests.entry(req_id).or_default();
+        let (cached_blocks, partial_hit) = adopt_local_blocks(
+            pool,
+            coord.enable_caching,
+            self.block_size,
+            computed,
+            num_skipped,
+            num_local_computed_tokens,
+            &mut state.table,
+        )?;
+        state.cached_blocks = cached_blocks;
+        state.has_cached_entry = true;
+        if let Some(hit) = partial_hit {
+            self.partial_hits.insert(req_id, hit);
+        }
+        Ok(())
+    }
+
+    fn allocate_external_computed_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        num_local_computed_tokens: usize,
+        num_external_computed_tokens: usize,
+        _num_tokens_main_model: usize,
+        skip_zeroing: bool,
+    ) -> PyResult<()> {
+        let total = num_local_computed_tokens + num_external_computed_tokens;
+        let skipped = self.skipped_tokens(total);
+        let state = self.requests.entry(req_id).or_default();
+        allocate_external_blocks_in_table(
+            pool,
+            outputs,
+            &mut state.table,
+            self.block_size,
+            skipped,
+            0,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            coord.needs_kv_cache_zeroing && !skip_zeroing,
+        )
+    }
+
+    fn allocate_new_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        _request_id: &str,
+        num_tokens: usize,
+        _num_tokens_main_model: usize,
+        _num_encoder_tokens: usize,
+    ) -> PyResult<Option<BlockTable>> {
+        self.allocate_new_blocks_with_unbacked(pool, outputs, coord, req_id, num_tokens, 0)
+    }
+
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+        self.partial_hits.remove(&req_id);
+        if let Some(state) = self.requests.remove(&req_id) {
+            pool.release(state.table.live_slice().iter().copied().rev())?;
+        }
+        Ok(())
+    }
+
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
+        self.partial_hits.remove(&req_id);
+        if let Some(state) = self.requests.remove(&req_id) {
+            out.extend_from_slice(state.table.live_slice());
+        }
+    }
+
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
+        self.requests.get(&req_id).map_or(&[], |r| r.table.blocks.as_slice())
+    }
+
+    fn record_blocks_for_zeroing(
+        &self,
+        req_id: ReqId,
+        start_token: usize,
+        outputs: &mut StepOutputs,
+    ) -> PyResult<()> {
+        if let Some(state) = self.requests.get(&req_id) {
+            record_table_blocks_for_zeroing(
+                &state.table,
+                self.group_id,
+                self.block_size,
+                start_token,
+                outputs,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
+        Some(self)
+    }
+
+    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
+        Some(self)
+    }
+
+    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
+        Some(self)
+    }
+}
+
+impl PrefixCacheManager for SlidingWindowManager {
+    fn is_prefix_cache_enabled(&self) -> bool {
+        self.prefix_cacheable
     }
 
     fn lookup_key(&self) -> Option<LookupKey> {
@@ -131,6 +273,10 @@ impl SingleTypeManager for SlidingWindowManager {
             block_size: self.block_size,
             window_size: self.window_size,
         })
+    }
+
+    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
+        false
     }
 
     fn find_longest_cache_hit_groups(
@@ -208,120 +354,8 @@ impl SingleTypeManager for SlidingWindowManager {
         Ok((tables, hit_tokens))
     }
 
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
-        let skipped = self.skipped_tokens(processed_tokens);
-        if skipped == 0 {
-            return Ok(());
-        }
-        let Some(state) = self.requests.get_mut(&req_id) else {
-            return Ok(());
-        };
-        remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped / self.block_size)
-    }
-
-    fn get_num_blocks_to_allocate(
-        &self,
-        pool: &BlockPool,
-        _coord: &CoordConfig,
-        p: &AllocCheckContext<'_>,
-    ) -> PyResult<usize> {
-        let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
-        let table_len = req_opt.map_or(0, |r| r.table.total_len());
-        let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
-        let num_skipped = self.skipped_tokens(p.total_computed_tokens) / self.block_size;
-        standard_blocks_to_allocate(
-            pool,
-            self.block_size,
-            self.max_admission_blocks,
-            table_len,
-            is_cached_tracked,
-            p.num_tokens,
-            0,
-            num_skipped,
-            true,
-            p,
-        )
-    }
-
     fn has_cached_entry(&self, req_id: ReqId) -> bool {
         self.requests.get(&req_id).is_some_and(|r| r.has_cached_entry)
-    }
-
-    fn add_local_computed_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        computed: &BlockTable,
-        num_local_computed_tokens: usize,
-        num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
-        let total = num_local_computed_tokens + num_external_computed_tokens;
-        let num_skipped = self.skipped_tokens(total) / self.block_size;
-        let state = self.requests.entry(req_id).or_default();
-        let (cached_blocks, partial_hit) = adopt_local_blocks(
-            pool,
-            coord.enable_caching,
-            self.block_size,
-            computed,
-            num_skipped,
-            num_local_computed_tokens,
-            &mut state.table,
-        )?;
-        state.cached_blocks = cached_blocks;
-        state.has_cached_entry = true;
-        if let Some(hit) = partial_hit {
-            self.partial_hits.insert(req_id, hit);
-        }
-        Ok(())
-    }
-
-    fn allocate_external_computed_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        num_local_computed_tokens: usize,
-        num_external_computed_tokens: usize,
-        _num_tokens_main_model: usize,
-        skip_zeroing: bool,
-    ) -> PyResult<()> {
-        let total = num_local_computed_tokens + num_external_computed_tokens;
-        let skipped = self.skipped_tokens(total);
-        let state = self.requests.entry(req_id).or_default();
-        allocate_external_blocks_in_table(
-            pool,
-            outputs,
-            &mut state.table,
-            self.block_size,
-            skipped,
-            0,
-            num_local_computed_tokens,
-            num_external_computed_tokens,
-            coord.needs_kv_cache_zeroing && !skip_zeroing,
-        )
-    }
-
-    fn allocate_new_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        _request_id: &str,
-        num_tokens: usize,
-        _num_tokens_main_model: usize,
-        _num_encoder_tokens: usize,
-    ) -> PyResult<Option<BlockTable>> {
-        self.allocate_new_blocks_with_unbacked(pool, outputs, coord, req_id, num_tokens, 0)
     }
 
     fn needs_caching(
@@ -399,25 +433,6 @@ impl SingleTypeManager for SlidingWindowManager {
         Ok(())
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
-        self.partial_hits.remove(&req_id);
-        if let Some(state) = self.requests.remove(&req_id) {
-            pool.release(state.table.live_slice().iter().copied().rev())?;
-        }
-        Ok(())
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        self.partial_hits.remove(&req_id);
-        if let Some(state) = self.requests.remove(&req_id) {
-            out.extend_from_slice(state.table.live_slice());
-        }
-    }
-
-    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
-        self.requests.get(&req_id).map_or(&[], |r| r.table.blocks.as_slice())
-    }
-
     fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
         self.requests
             .get(&req_id)
@@ -436,23 +451,25 @@ impl SingleTypeManager for SlidingWindowManager {
                 .map_or(0, |r| estimate_table_cached_tokens(pool, &r.table))
         })
     }
+}
 
-    fn record_blocks_for_zeroing(
-        &self,
+impl SkipEvictionManager for SlidingWindowManager {
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
         req_id: ReqId,
-        start_token: usize,
-        outputs: &mut StepOutputs,
+        processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
     ) -> PyResult<()> {
-        if let Some(state) = self.requests.get(&req_id) {
-            record_table_blocks_for_zeroing(
-                &state.table,
-                self.group_id,
-                self.block_size,
-                start_token,
-                outputs,
-            )?;
+        let skipped = self.skipped_tokens(processed_tokens);
+        if skipped == 0 {
+            return Ok(());
         }
-        Ok(())
+        let Some(state) = self.requests.get_mut(&req_id) else {
+            return Ok(());
+        };
+        remove_blocks_in_range_early_stop(pool, &mut state.table, 0, skipped / self.block_size)
     }
 }
 
@@ -499,92 +516,6 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         self.inner.block_size
     }
 
-    fn is_prefix_cacheable(&self) -> bool {
-        self.inner.prefix_cacheable
-    }
-
-    fn needs_remove_skipped(&self) -> bool {
-        true
-    }
-
-    fn lookup_key(&self) -> Option<LookupKey> {
-        self.inner.prefix_cacheable.then_some(LookupKey::DFlashSlidingWindow {
-            block_size: self.inner.block_size,
-            window_size: self.inner.window_size,
-            extra_retained_tokens: self.inner.extra_retained_tokens,
-        })
-    }
-
-    fn find_longest_cache_hit_groups(
-        &self,
-        pool: &BlockPool,
-        coord: &CoordConfig,
-        group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
-        max_length: usize,
-        num_request_tokens: Option<usize>,
-        num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
-        let block_size = self.inner.block_size;
-        let alignment_tokens = coord.cache_hit_alignment_tokens;
-        let req_len = num_request_tokens.unwrap_or(max_length);
-        let max_num_blocks = max_length / block_size;
-        let loop_end = max_num_blocks.min(num_hashes * coord.hash_block_size / block_size);
-        let num_retained =
-            self.inner.window_size.saturating_sub(1) + self.inner.extra_retained_tokens;
-        let start = (req_len.saturating_sub(num_retained) / block_size).min(max_num_blocks);
-
-        let matched = scan_groups_forward(
-            pool,
-            coord.hash_block_size,
-            block_size,
-            block_hashes,
-            group_ids,
-            start,
-            loop_end,
-        )?;
-        let num_blocks = start + matched[0].len();
-
-        let aligned_blocks =
-            (num_blocks * block_size / alignment_tokens) * (alignment_tokens / block_size);
-        let tables = matched
-            .into_iter()
-            .map(|tail| {
-                let mut tbl = BlockTable::from_tail(start, tail);
-                tbl.truncate(aligned_blocks);
-                tbl
-            })
-            .collect();
-        Ok((tables, aligned_blocks * block_size))
-    }
-
-    fn remove_skipped_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        req_id: ReqId,
-        processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
-        let skipped = self.inner.skipped_tokens(processed_tokens);
-        if skipped == 0 {
-            return Ok(());
-        }
-        let Some(state) = self.inner.requests.get_mut(&req_id) else {
-            return Ok(());
-        };
-        let last_block = (skipped / self.inner.block_size).min(state.table.total_len());
-        let cursor = self.released_prefix_blocks.entry(req_id).or_insert(0);
-        let start = *cursor;
-        let mut released = Vec::new();
-        state.table.clear_range_rev(start, last_block, false, None, &mut released);
-        *cursor = start.max(last_block);
-        if !released.is_empty() {
-            pool.release(released.into_iter())?;
-        }
-        Ok(())
-    }
-
     fn get_num_blocks_to_allocate(
         &self,
         pool: &BlockPool,
@@ -623,10 +554,6 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
             true,
             p,
         )
-    }
-
-    fn has_cached_entry(&self, req_id: ReqId) -> bool {
-        self.inner.has_cached_entry(req_id)
     }
 
     fn add_local_computed_blocks(
@@ -690,6 +617,106 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         let unbacked = self.unbacked_leading_blocks(num_tokens_main_model);
         self.inner
             .allocate_new_blocks_with_unbacked(pool, outputs, coord, req_id, num_tokens, unbacked)
+    }
+
+    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
+        self.released_prefix_blocks.remove(&req_id);
+        self.inner.free(pool, req_id)
+    }
+
+    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
+        self.released_prefix_blocks.remove(&req_id);
+        self.inner.pop_blocks_for_free(req_id, out);
+    }
+
+    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
+        self.inner.request_block_slice(req_id)
+    }
+
+    fn record_blocks_for_zeroing(
+        &self,
+        req_id: ReqId,
+        start_token: usize,
+        outputs: &mut StepOutputs,
+    ) -> PyResult<()> {
+        self.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
+    }
+
+    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
+        Some(self)
+    }
+
+    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
+        Some(self)
+    }
+
+    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
+        Some(self)
+    }
+}
+
+impl PrefixCacheManager for DFlashSlidingWindowManager {
+    fn is_prefix_cache_enabled(&self) -> bool {
+        self.inner.prefix_cacheable
+    }
+
+    fn lookup_key(&self) -> Option<LookupKey> {
+        self.inner.prefix_cacheable.then_some(LookupKey::DFlashSlidingWindow {
+            block_size: self.inner.block_size,
+            window_size: self.inner.window_size,
+            extra_retained_tokens: self.inner.extra_retained_tokens,
+        })
+    }
+
+    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
+        false
+    }
+
+    fn find_longest_cache_hit_groups(
+        &self,
+        pool: &BlockPool,
+        coord: &CoordConfig,
+        group_ids: &[usize],
+        block_hashes: &Bound<'_, PyAny>,
+        max_length: usize,
+        num_request_tokens: Option<usize>,
+        num_hashes: usize,
+    ) -> PyResult<(Vec<BlockTable>, usize)> {
+        let block_size = self.inner.block_size;
+        let alignment_tokens = coord.cache_hit_alignment_tokens;
+        let req_len = num_request_tokens.unwrap_or(max_length);
+        let max_num_blocks = max_length / block_size;
+        let loop_end = max_num_blocks.min(num_hashes * coord.hash_block_size / block_size);
+        let num_retained =
+            self.inner.window_size.saturating_sub(1) + self.inner.extra_retained_tokens;
+        let start = (req_len.saturating_sub(num_retained) / block_size).min(max_num_blocks);
+
+        let matched = scan_groups_forward(
+            pool,
+            coord.hash_block_size,
+            block_size,
+            block_hashes,
+            group_ids,
+            start,
+            loop_end,
+        )?;
+        let num_blocks = start + matched[0].len();
+
+        let aligned_blocks =
+            (num_blocks * block_size / alignment_tokens) * (alignment_tokens / block_size);
+        let tables = matched
+            .into_iter()
+            .map(|tail| {
+                let mut tbl = BlockTable::from_tail(start, tail);
+                tbl.truncate(aligned_blocks);
+                tbl
+            })
+            .collect();
+        Ok((tables, aligned_blocks * block_size))
+    }
+
+    fn has_cached_entry(&self, req_id: ReqId) -> bool {
+        self.inner.has_cached_entry(req_id)
     }
 
     fn needs_caching(
@@ -759,20 +786,6 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         Ok(())
     }
 
-    fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> PyResult<()> {
-        self.released_prefix_blocks.remove(&req_id);
-        self.inner.free(pool, req_id)
-    }
-
-    fn pop_blocks_for_free(&mut self, req_id: ReqId, out: &mut Vec<u32>) {
-        self.released_prefix_blocks.remove(&req_id);
-        self.inner.pop_blocks_for_free(req_id, out);
-    }
-
-    fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
-        self.inner.request_block_slice(req_id)
-    }
-
     fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize> {
         self.inner.get_num_cached_blocks(req_id)
     }
@@ -784,13 +797,33 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
         self.inner.estimate_cached_tokens(pool, req_id)
     }
+}
 
-    fn record_blocks_for_zeroing(
-        &self,
+impl SkipEvictionManager for DFlashSlidingWindowManager {
+    fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _coord: &CoordConfig,
         req_id: ReqId,
-        start_token: usize,
-        outputs: &mut StepOutputs,
+        processed_tokens: usize,
+        _num_prompt_tokens: Option<usize>,
     ) -> PyResult<()> {
-        self.inner.record_blocks_for_zeroing(req_id, start_token, outputs)
+        let skipped = self.inner.skipped_tokens(processed_tokens);
+        if skipped == 0 {
+            return Ok(());
+        }
+        let Some(state) = self.inner.requests.get_mut(&req_id) else {
+            return Ok(());
+        };
+        let last_block = (skipped / self.inner.block_size).min(state.table.total_len());
+        let cursor = self.released_prefix_blocks.entry(req_id).or_insert(0);
+        let start = *cursor;
+        let mut released = Vec::new();
+        state.table.clear_range_rev(start, last_block, false, None, &mut released);
+        *cursor = start.max(last_block);
+        if !released.is_empty() {
+            pool.release(released.into_iter())?;
+        }
+        Ok(())
     }
 }

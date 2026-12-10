@@ -16,9 +16,10 @@ use crate::block_table::{
     BlockTable, NativeBlockView, ReqId, ReqIdInterner, pack_slices_to_pybytes,
     reusable_prefix_length, with_hash_slice,
 };
+use crate::managers::mamba::{MambaManager, PendingCheckpointGroup};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
-    PendingCheckpointGroup, SingleTypeManager, StepOutputs, create_manager,
+    PrefixCacheManager, SingleTypeManager, StepOutputs, create_manager, truncate_computed_table,
 };
 
 struct LookupGroup {
@@ -84,7 +85,7 @@ impl KVCacheCoordinator {
         for (group_id, cfg) in manager_configs.into_iter().enumerate() {
             let mgr = create_manager(group_id, cfg)?;
             if enable_caching
-                && mgr.is_prefix_cacheable()
+                && mgr.as_prefix_cache().is_some_and(PrefixCacheManager::is_prefix_cache_enabled)
                 && !mgr.block_size().is_multiple_of(hash_block_size)
             {
                 return Err(PyValueError::new_err(format!(
@@ -105,7 +106,7 @@ impl KVCacheCoordinator {
 
         let mut lookup_groups: Vec<LookupGroup> = Vec::new();
         for (gid, mgr) in managers.iter().enumerate() {
-            let Some(key) = mgr.lookup_key() else {
+            let Some(key) = mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key) else {
                 continue;
             };
             if let Some(group) = lookup_groups.iter_mut().find(|g| g.key == key) {
@@ -114,7 +115,7 @@ impl KVCacheCoordinator {
                 lookup_groups.push(LookupGroup {
                     key,
                     representative_gid: gid,
-                    is_full_attention_family: mgr.is_full_attention_family(),
+                    is_full_attention_family: matches!(key, LookupKey::FullAttention(_)),
                     block_size: mgr.block_size(),
                     group_ids: vec![gid],
                 });
@@ -133,19 +134,23 @@ impl KVCacheCoordinator {
             .iter()
             .enumerate()
             .filter_map(|(gid, mgr)| {
-                (mgr.is_full_attention_family()
-                    && mgr.is_prefix_cacheable()
-                    && mgr.block_size() == hash_block_size)
-                    .then_some(gid)
+                matches!(
+                    mgr.as_prefix_cache().and_then(PrefixCacheManager::lookup_key),
+                    Some(LookupKey::FullAttention(bs)) if bs == hash_block_size
+                )
+                .then_some(gid)
             })
             .collect();
 
-        let has_remove_skipped = managers.iter().any(|m| m.needs_remove_skipped());
-        let has_mamba_prefix_cached = managers.iter().any(|m| m.is_mamba_prefix_cached());
+        let has_remove_skipped = managers.iter_mut().any(|m| m.as_skip_eviction_mut().is_some());
+        let has_mamba_prefix_cached = managers
+            .iter()
+            .any(|m| m.as_mamba().is_some_and(MambaManager::is_prefix_cached));
         let needs_prompt_metadata = retention_interval.is_some()
-            || managers
-                .iter()
-                .any(|m| m.needs_prompt_metadata(enable_caching, hash_block_size));
+            || managers.iter().any(|m| {
+                m.as_prefix_cache()
+                    .is_some_and(|pc| pc.needs_prompt_metadata(enable_caching, hash_block_size))
+            });
 
         let pool = BlockPool::new(num_blocks, group_count, enable_caching, track_metrics)?;
         let empty_groups = (0..group_count).map(|_| BlockTable::default()).collect();
@@ -236,6 +241,8 @@ impl KVCacheCoordinator {
                 req_len
             };
             let (tables, hit_len) = self.managers[lg.representative_gid]
+                .as_prefix_cache()
+                .expect("lookup group representative is prefix-cacheable")
                 .find_longest_cache_hit_groups(
                     &self.pool,
                     &self.config,
@@ -266,6 +273,8 @@ impl KVCacheCoordinator {
                     continue;
                 }
                 let (tables, new_hit_len) = self.managers[lg.representative_gid]
+                    .as_prefix_cache()
+                    .expect("lookup group representative is prefix-cacheable")
                     .find_longest_cache_hit_groups(
                         &self.pool,
                         &self.config,
@@ -327,6 +336,8 @@ impl KVCacheCoordinator {
 
         for lg in &self.lookup_groups {
             let (tables, group_hit) = self.managers[lg.representative_gid]
+                .as_prefix_cache()
+                .expect("lookup group representative is prefix-cacheable")
                 .find_longest_cache_hit_groups(
                     &self.pool,
                     &self.config,
@@ -382,7 +393,17 @@ impl KVCacheCoordinator {
         }
         let mut truncated = Vec::with_capacity(view.groups.len());
         for (mgr, group) in self.managers.iter().zip(&view.groups) {
-            truncated.push(mgr.truncate_computed(group, num_computed_tokens)?);
+            let tbl = match mgr.as_prefix_cache() {
+                Some(pc) => pc.truncate_computed(group, num_computed_tokens)?,
+                None => truncate_computed_table(
+                    group,
+                    mgr.block_size(),
+                    false,
+                    false,
+                    num_computed_tokens,
+                )?,
+            };
+            truncated.push(tbl);
         }
         Ok(NativeBlockView::new(truncated))
     }
@@ -430,8 +451,8 @@ impl KVCacheCoordinator {
             return Ok(());
         }
         for mgr in &mut self.managers {
-            if mgr.needs_remove_skipped() {
-                mgr.remove_skipped_blocks(
+            if let Some(evictor) = mgr.as_skip_eviction_mut() {
+                evictor.remove_skipped_blocks(
                     &mut self.pool,
                     &self.config,
                     req_id,
@@ -478,7 +499,10 @@ impl KVCacheCoordinator {
             self.validate_group_count(groups.len())?;
         }
         if let Some(req_id) = req_id
-            && self.managers.iter().any(|m| m.has_cached_entry(req_id))
+            && self
+                .managers
+                .iter()
+                .any(|m| m.as_prefix_cache().is_some_and(|pc| pc.has_cached_entry(req_id)))
         {
             if computed_groups.is_some_and(|groups| groups.iter().any(|g| !g.is_empty())) {
                 return Err(PyAssertionError::new_err(
@@ -568,18 +592,20 @@ impl KVCacheCoordinator {
         num_prompt_tokens: Option<usize>,
     ) -> PyResult<()> {
         for mgr in &mut self.managers {
-            mgr.prepare_prefill_checkpoints(
-                &mut self.pool,
-                outputs,
-                &self.config,
-                req_id,
-                request_id,
-                block_hashes,
-                total_computed_tokens,
-                num_tokens_main_model,
-                prefill_end,
-                num_prompt_tokens,
-            )?;
+            if let Some(mamba) = mgr.as_mamba_mut() {
+                mamba.prepare_prefill_checkpoints(
+                    &mut self.pool,
+                    outputs,
+                    &self.config,
+                    req_id,
+                    request_id,
+                    block_hashes,
+                    total_computed_tokens,
+                    num_tokens_main_model,
+                    prefill_end,
+                    num_prompt_tokens,
+                )?;
+            }
         }
         Ok(())
     }
@@ -597,14 +623,16 @@ impl KVCacheCoordinator {
         let num_groups = self.managers.len();
         let max_cacheable = self.config.get_num_cacheable_tokens(num_groups, num_tokens_main_model);
         self.managers.iter().any(|mgr| {
-            mgr.needs_caching(
-                &self.config,
-                num_groups,
-                req_id,
-                max_cacheable,
-                processed_computed_tokens,
-                num_prompt_tokens,
-            )
+            mgr.as_prefix_cache().is_some_and(|pc| {
+                pc.needs_caching(
+                    &self.config,
+                    num_groups,
+                    req_id,
+                    max_cacheable,
+                    processed_computed_tokens,
+                    num_prompt_tokens,
+                )
+            })
         })
     }
 
@@ -645,8 +673,10 @@ impl KVCacheCoordinator {
             reachable_boundaries: &boundaries_buf[..boundaries_len],
         };
         for mgr in &mut self.managers {
-            if mgr.is_prefix_cacheable() {
-                mgr.cache_blocks(&mut self.pool, outputs, &self.config, &ctx)?;
+            if let Some(pc) = mgr.as_prefix_cache_mut()
+                && pc.is_prefix_cache_enabled()
+            {
+                pc.cache_blocks(&mut self.pool, outputs, &self.config, &ctx)?;
             }
         }
         Ok(())
@@ -711,7 +741,9 @@ impl KVCacheCoordinator {
                 is_finished_normally,
             };
             for mgr in &mut self.managers {
-                mgr.on_free_before_release(&mut self.pool, &self.config, &ctx)?;
+                if let Some(mamba) = mgr.as_mamba_mut() {
+                    mamba.on_free_before_release(&mut self.pool, &self.config, &ctx)?;
+                }
             }
             if !outputs.pending_boundary_state_offloads.is_empty() {
                 outputs.pending_boundary_state_offloads.retain(|entry| entry.0 != request_id);
@@ -817,11 +849,14 @@ impl KVCacheCoordinator {
 
     pub(crate) fn get_num_cached_blocks(&self, request_id: &str, group_id: usize) -> Option<usize> {
         let req_id = self.req_ids.get(request_id)?;
-        self.managers.get(group_id)?.get_num_cached_blocks(req_id)
+        self.managers.get(group_id)?.as_prefix_cache()?.get_num_cached_blocks(req_id)
     }
 
     pub(crate) fn num_cached_entries(&self, group_id: usize) -> usize {
-        self.managers.get(group_id).map_or(0, |m| m.num_cached_entries())
+        self.managers
+            .get(group_id)
+            .and_then(|m| m.as_prefix_cache())
+            .map_or(0, PrefixCacheManager::num_cached_entries)
     }
 
     pub(crate) fn estimate_cached_tokens(&self, request_id: &str) -> usize {
@@ -830,7 +865,10 @@ impl KVCacheCoordinator {
         };
         let mut result: Option<usize> = None;
         for mgr in &self.managers {
-            let Some(group_cached) = mgr.estimate_cached_tokens(&self.pool, req_id) else {
+            let Some(group_cached) = mgr
+                .as_prefix_cache()
+                .and_then(|pc| pc.estimate_cached_tokens(&self.pool, req_id))
+            else {
                 continue;
             };
             result = Some(match result {
@@ -864,7 +902,9 @@ impl KVCacheCoordinator {
         let reset = self.pool.reset_prefix_cache();
         if reset {
             for mgr in &mut self.managers {
-                mgr.on_prefix_cache_reset();
+                if let Some(mamba) = mgr.as_mamba_mut() {
+                    mamba.on_prefix_cache_reset();
+                }
             }
         }
         reset
@@ -872,7 +912,9 @@ impl KVCacheCoordinator {
 
     pub(crate) fn new_step_starts(&mut self) -> PyResult<()> {
         for mgr in &mut self.managers {
-            mgr.new_step_starts(&mut self.pool)?;
+            if let Some(mamba) = mgr.as_mamba_mut() {
+                mamba.new_step_starts(&mut self.pool)?;
+            }
         }
         Ok(())
     }
@@ -880,7 +922,7 @@ impl KVCacheCoordinator {
     pub(crate) fn take_pending_prefill_checkpoints(&mut self) -> Vec<PendingCheckpointGroup> {
         self.managers
             .iter_mut()
-            .filter_map(|m| m.take_pending_prefill_checkpoints())
+            .filter_map(|m| m.as_mamba_mut()?.take_pending_prefill_checkpoints())
             .collect()
     }
 
@@ -899,7 +941,11 @@ impl KVCacheCoordinator {
         self.managers
             .iter_mut()
             .filter_map(|mgr| {
-                mgr.finalize_partial_tail_offload(req_id, num_computed_tokens, num_in_flight_tokens)
+                mgr.as_mamba_mut()?.finalize_partial_tail_offload(
+                    req_id,
+                    num_computed_tokens,
+                    num_in_flight_tokens,
+                )
             })
             .collect()
     }

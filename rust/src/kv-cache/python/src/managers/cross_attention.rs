@@ -83,6 +83,20 @@ impl SingleTypeManager for CrossAttentionManager {
         Ok(())
     }
 
+    fn allocate_external_computed_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        _coord: &CoordConfig,
+        _req_id: ReqId,
+        _num_local_computed_tokens: usize,
+        _num_external_computed_tokens: usize,
+        _num_tokens_main_model: usize,
+        _skip_zeroing: bool,
+    ) -> PyResult<()> {
+        Ok(())
+    }
+
     fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,

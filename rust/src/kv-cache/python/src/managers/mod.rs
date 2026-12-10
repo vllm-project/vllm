@@ -26,8 +26,6 @@ use crate::managers::full_attention::{FullAttentionManager, RswaManager};
 use crate::managers::mamba::MambaManager;
 use crate::managers::sliding_window::{DFlashSlidingWindowManager, SlidingWindowManager};
 
-pub(crate) type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
-
 /// Shared read-only coordinator parameters passed into per-policy managers.
 #[derive(Clone, Copy)]
 pub(crate) struct CoordConfig {
@@ -656,9 +654,14 @@ pub(crate) fn record_table_blocks_for_zeroing(
 }
 
 // ---------------------------------------------------------------------------
-// SingleTypeManager trait & factory (extensible dynamic dispatch, zero match)
+// Core SingleTypeManager trait + focused capability sub-traits & factory
 // ---------------------------------------------------------------------------
 
+/// Core per-request block lifecycle implemented by every cache manager.
+/// Shared policy capabilities (`PrefixCacheManager`, `SkipEvictionManager`)
+/// live in dedicated sub-traits, while Mamba-only hooks live directly on
+/// `MambaManager` (`as_mamba` / `as_mamba_mut`), keeping this trait free of
+/// default no-op behavioral stubs.
 pub(crate) trait SingleTypeManager: Send + Sync {
     fn block_size(&self) -> usize;
 
@@ -668,6 +671,29 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         coord: &CoordConfig,
         p: &AllocCheckContext<'_>,
     ) -> PyResult<usize>;
+
+    fn add_local_computed_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        computed: &BlockTable,
+        num_local_computed_tokens: usize,
+        num_external_computed_tokens: usize,
+    ) -> PyResult<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_external_computed_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        num_local_computed_tokens: usize,
+        num_external_computed_tokens: usize,
+        num_tokens_main_model: usize,
+        skip_zeroing: bool,
+    ) -> PyResult<()>;
 
     #[allow(clippy::too_many_arguments)]
     fn allocate_new_blocks(
@@ -688,43 +714,53 @@ pub(crate) trait SingleTypeManager: Send + Sync {
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32];
 
-    fn is_prefix_cacheable(&self) -> bool {
-        false
-    }
+    fn record_blocks_for_zeroing(
+        &self,
+        req_id: ReqId,
+        start_token: usize,
+        outputs: &mut StepOutputs,
+    ) -> PyResult<()>;
 
-    fn is_full_attention_family(&self) -> bool {
-        false
-    }
-
-    fn is_mamba_prefix_cached(&self) -> bool {
-        false
-    }
-
-    fn needs_remove_skipped(&self) -> bool {
-        false
-    }
-
-    fn needs_prompt_metadata(&self, _enable_caching: bool, _hash_block_size: usize) -> bool {
-        false
-    }
-
-    fn lookup_key(&self) -> Option<LookupKey> {
+    fn as_prefix_cache(&self) -> Option<&dyn PrefixCacheManager> {
         None
     }
+
+    fn as_prefix_cache_mut(&mut self) -> Option<&mut dyn PrefixCacheManager> {
+        None
+    }
+
+    fn as_skip_eviction_mut(&mut self) -> Option<&mut dyn SkipEvictionManager> {
+        None
+    }
+
+    fn as_mamba(&self) -> Option<&MambaManager> {
+        None
+    }
+
+    fn as_mamba_mut(&mut self) -> Option<&mut MambaManager> {
+        None
+    }
+}
+
+/// Capability trait for managers that participate in prefix caching.
+pub(crate) trait PrefixCacheManager: SingleTypeManager {
+    fn is_prefix_cache_enabled(&self) -> bool;
+
+    fn lookup_key(&self) -> Option<LookupKey>;
+
+    fn needs_prompt_metadata(&self, enable_caching: bool, hash_block_size: usize) -> bool;
 
     #[allow(clippy::too_many_arguments)]
     fn find_longest_cache_hit_groups(
         &self,
-        _pool: &BlockPool,
-        _coord: &CoordConfig,
+        pool: &BlockPool,
+        coord: &CoordConfig,
         group_ids: &[usize],
-        _block_hashes: &Bound<'_, PyAny>,
-        _max_length: usize,
-        _num_request_tokens: Option<usize>,
-        _num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
-        Ok((group_ids.iter().map(|_| BlockTable::default()).collect(), 0))
-    }
+        block_hashes: &Bound<'_, PyAny>,
+        max_length: usize,
+        num_request_tokens: Option<usize>,
+        num_hashes: usize,
+    ) -> PyResult<(Vec<BlockTable>, usize)>;
 
     fn truncate_computed(
         &self,
@@ -734,141 +770,50 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         truncate_computed_table(
             group,
             self.block_size(),
-            self.is_prefix_cacheable(),
+            self.is_prefix_cache_enabled(),
             false,
             num_computed_tokens,
         )
     }
 
-    fn remove_skipped_blocks(
-        &mut self,
-        _pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        _req_id: ReqId,
-        _processed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
-        Ok(())
-    }
-
-    fn has_cached_entry(&self, _req_id: ReqId) -> bool {
-        false
-    }
-
-    fn add_local_computed_blocks(
-        &mut self,
-        _pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        _req_id: ReqId,
-        _computed: &BlockTable,
-        _num_local_computed_tokens: usize,
-        _num_external_computed_tokens: usize,
-    ) -> PyResult<()> {
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn allocate_external_computed_blocks(
-        &mut self,
-        _pool: &mut BlockPool,
-        _outputs: &mut StepOutputs,
-        _coord: &CoordConfig,
-        _req_id: ReqId,
-        _num_local_computed_tokens: usize,
-        _num_external_computed_tokens: usize,
-        _num_tokens_main_model: usize,
-        _skip_zeroing: bool,
-    ) -> PyResult<()> {
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_prefill_checkpoints(
-        &mut self,
-        _pool: &mut BlockPool,
-        _outputs: &mut StepOutputs,
-        _coord: &CoordConfig,
-        _req_id: ReqId,
-        _request_id: &str,
-        _block_hashes: Option<&Bound<'_, PyAny>>,
-        _total_computed_tokens: usize,
-        _num_tokens_main_model: usize,
-        _prefill_end: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
-        Ok(())
-    }
+    fn has_cached_entry(&self, req_id: ReqId) -> bool;
 
     fn needs_caching(
         &self,
-        _coord: &CoordConfig,
-        _num_groups: usize,
-        _req_id: ReqId,
-        _max_cacheable: usize,
-        _processed_computed_tokens: usize,
-        _num_prompt_tokens: Option<usize>,
-    ) -> bool {
-        false
-    }
+        coord: &CoordConfig,
+        num_groups: usize,
+        req_id: ReqId,
+        max_cacheable: usize,
+        processed_computed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> bool;
 
     fn cache_blocks(
         &mut self,
-        _pool: &mut BlockPool,
-        _outputs: &mut StepOutputs,
-        _coord: &CoordConfig,
-        _ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
-        Ok(())
-    }
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        ctx: &CacheContext<'_>,
+    ) -> PyResult<()>;
 
-    fn on_free_before_release(
+    fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize>;
+
+    fn num_cached_entries(&self) -> usize;
+
+    fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize>;
+}
+
+/// Capability trait for managers that evict skipped prefix blocks during decoding
+/// (sliding window, chunked local, RSWA, Mamba).
+pub(crate) trait SkipEvictionManager {
+    fn remove_skipped_blocks(
         &mut self,
-        _pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        _ctx: &FreeContext<'_>,
-    ) -> PyResult<()> {
-        Ok(())
-    }
-
-    fn get_num_cached_blocks(&self, _req_id: ReqId) -> Option<usize> {
-        None
-    }
-
-    fn num_cached_entries(&self) -> usize {
-        0
-    }
-
-    fn estimate_cached_tokens(&self, _pool: &BlockPool, _req_id: ReqId) -> Option<usize> {
-        None
-    }
-
-    fn record_blocks_for_zeroing(
-        &self,
-        _req_id: ReqId,
-        _start_token: usize,
-        _outputs: &mut StepOutputs,
-    ) -> PyResult<()> {
-        Ok(())
-    }
-
-    fn new_step_starts(&mut self, _pool: &mut BlockPool) -> PyResult<()> {
-        Ok(())
-    }
-
-    fn on_prefix_cache_reset(&mut self) {}
-
-    fn take_pending_prefill_checkpoints(&mut self) -> Option<PendingCheckpointGroup> {
-        None
-    }
-
-    fn finalize_partial_tail_offload(
-        &mut self,
-        _req_id: ReqId,
-        _num_computed_tokens: usize,
-        _num_in_flight_tokens: usize,
-    ) -> Option<(usize, u32, usize)> {
-        None
-    }
+        pool: &mut BlockPool,
+        coord: &CoordConfig,
+        req_id: ReqId,
+        processed_tokens: usize,
+        num_prompt_tokens: Option<usize>,
+    ) -> PyResult<()>;
 }
 
 pub(crate) fn create_manager(

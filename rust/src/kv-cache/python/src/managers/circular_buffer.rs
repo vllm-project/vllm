@@ -7,7 +7,7 @@
 
 use std::collections::hash_map::Entry;
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyAssertionError, PyValueError};
 use pyo3::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -48,6 +48,23 @@ impl SingleTypeManager for CircularBufferManager {
         Ok(usize::from(
             !p.req_id.is_some_and(|id| self.req_to_block.contains_key(&id)),
         ))
+    }
+
+    fn add_local_computed_blocks(
+        &mut self,
+        _pool: &mut BlockPool,
+        _coord: &CoordConfig,
+        _req_id: ReqId,
+        computed: &BlockTable,
+        _num_local_computed_tokens: usize,
+        _num_external_computed_tokens: usize,
+    ) -> PyResult<()> {
+        if !computed.is_empty() {
+            return Err(PyAssertionError::new_err(
+                "CircularBufferManager cannot receive computed blocks",
+            ));
+        }
+        Ok(())
     }
 
     fn allocate_external_computed_blocks(
@@ -102,5 +119,14 @@ impl SingleTypeManager for CircularBufferManager {
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32] {
         self.req_to_block.get(&req_id).map_or(&[], std::slice::from_ref)
+    }
+
+    fn record_blocks_for_zeroing(
+        &self,
+        _req_id: ReqId,
+        _start_token: usize,
+        _outputs: &mut StepOutputs,
+    ) -> PyResult<()> {
+        Ok(())
     }
 }

@@ -14,7 +14,8 @@ use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
 
 use crate::block_table::{BlockTable, NativeBlockView};
 use crate::coordinator::{CoordAllocCheck, KVCacheCoordinator};
-use crate::managers::{ManagerConfig, PendingCheckpointGroup, StepOutputs};
+use crate::managers::mamba::PendingCheckpointGroup;
+use crate::managers::{ManagerConfig, StepOutputs};
 
 type BlockMetadata = (u32, Option<(usize, Py<PyBytes>)>, usize);
 
