@@ -2675,7 +2675,7 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
     """Store, finish and reload a hash-ready Mamba partial checkpoint."""
     scheduler = _make_partial_tail_scheduler()
     stored: set = set()
-    _as_mock(scheduler.manager.lookup).side_effect = lambda key, req_context: (
+    _as_mock(scheduler.manager.lookup).side_effect = lambda key, req_context, **_: (
         LookupResult.HIT if key in stored else LookupResult.MISS
     )
     _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -4442,13 +4442,8 @@ def test_unsupported_store_triggers_raise(request_runner, extra_config):
 
 
 @pytest.mark.parametrize("case", ["uniform", "mixed_precision", "mamba"])
-def test_lazy_needs_no_zeroing(case: str):
-    """The lazy mode runs only when the runner does not zero new blocks before
-    the store flush. Zeroing also covers the CoW copies: a partial-hit CoW
-    needs a hit inside an attention block, which needs a Mamba `align` group,
-    and a Mamba group sets needs_kv_cache_zeroing (see
-    OnOverwriteStoreHandler.check_support).
-    """
+def test_lazy_accepts_a_kv_cache_that_needs_zeroing(case: str):
+    """Zeroing a new block does not gate the lazy mode."""
     vllm_config = _make_vllm_config(extra_config=_LAZY_EXTRA_CONFIG)
     if case == "uniform":
         kv_cache_config = KVCacheConfig(
@@ -4472,25 +4467,17 @@ def test_lazy_needs_no_zeroing(case: str):
     else:
         kv_cache_config = _make_mamba_hybrid_kv_cache_config()
 
-    if case == "uniform":
-        assert not kv_cache_config.needs_kv_cache_zeroing
-    else:
-        assert kv_cache_config.needs_kv_cache_zeroing
-
+    assert kv_cache_config.needs_kv_cache_zeroing is (case != "uniform")
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-    if case == "uniform":
-        scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
-        assert _on_overwrite(scheduler)
-    else:
-        with pytest.raises(ValueError, match="ON_OVERWRITE stores are not supported"):
-            OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    assert _on_overwrite(scheduler)
 
 
-def test_lazy_rejects_a_partial_hash_hit():
-    """The CoW gate refuses even when the cache does not ask for zeroing.
+def test_lazy_accepts_a_partial_hash_hit():
+    """A sub-block hit copies a Mamba block, which ON_HANDOFF stores.
 
-    A hit that ends inside a block makes the runner copy the block before it
-    flushes the store, so the store would read the copied data.
+    The copy runs in `update_requests`, after the flush that submits the store
+    copies, so the device order covers it.
     """
     vllm_config = _make_vllm_config(extra_config=_LAZY_EXTRA_CONFIG)
     kv_cache_config = KVCacheConfig(
@@ -4509,13 +4496,50 @@ def test_lazy_rejects_a_partial_hash_hit():
             ),
         ],
     )
-    # A real Mamba config needs zeroing. Force it off so that only the CoW
-    # gate can refuse this case.
-    kv_cache_config.needs_kv_cache_zeroing = False
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    assert _on_overwrite(scheduler)
+    assert _on_handoff(scheduler)
 
-    with pytest.raises(ValueError, match="ON_OVERWRITE stores are not supported"):
-        OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+
+def test_lazy_stores_the_attention_group_of_a_mamba_hybrid(request_runner):
+    """The two groups leave HBM on different schedules.
+
+    A partial hit can land inside a Mamba block, so that group is a CoW source:
+    ON_HANDOFF stores it, and the lazy handler skips it. The attention group
+    still stores its chunks when a block is reused.
+    """
+    attention = dict(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    runner, offers, _ = _make_lazy_runner_with_groups(
+        request_runner,
+        False,
+        num_gpu_blocks=8,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], AttentionSpec(**attention)),
+            make_kv_cache_group(
+                ["mamba"],
+                mamba_layer(
+                    block_size=16,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    handler = _on_overwrite(runner.connector_scheduler)
+    runner.new_request(token_ids=list(range(20)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+    recorded = _recorded_keys(handler)
+    assert {get_offload_group_idx(key) for key in recorded} == {0}
+
+    offers.clear()
+    runner.new_request(token_ids=list(range(100, 120)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    offered = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert offered
+    assert {get_offload_group_idx(key) for key in offered} == {0}
 
 
 def test_stores_pass_the_trigger_to_prepare_and_complete(request_runner):
@@ -5140,7 +5164,7 @@ def test_lazy_load_target_is_flushed_before_load(
     handler.submit_load = record_submit_load
     # All the free blocks belong to the first request.
     offers.clear()
-    runner.connector_scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
     runner.new_request(token_ids=list(range(100, 112)))
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
 
@@ -5164,7 +5188,7 @@ def test_lazy_offers_loaded_chunks_at_overwrite(request_runner, async_scheduling
 
     runner.manager.prepare_load = record_prepare_load
     scheduler = runner.connector_scheduler
-    scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
     runner.new_request(token_ids=list(range(12)))
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
     assert len(loaded_keys) == 2
@@ -5196,7 +5220,7 @@ def test_a_failed_load_is_not_offered_at_overwrite(
     runner.manager.prepare_load = record_prepare_load
     runner.offloading_spec.handler.fail_loads = True
     scheduler = runner.connector_scheduler
-    scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
     runner.new_request(token_ids=list(range(12)))
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
     assert loaded_keys
@@ -5231,7 +5255,7 @@ def test_a_load_completing_after_its_blocks_were_reused_records_nothing(
         return prepare_load(keys, req_context)
 
     runner.manager.prepare_load = record_prepare_load
-    scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
     runner.new_request(token_ids=list(range(12)))
     # The load stays in flight, and holds the request in WAITING_FOR_REMOTE_KVS.
     runner._run(decoded_tokens=[], complete_transfers=False)
@@ -5280,7 +5304,7 @@ def _offers_per_trigger(
 
     runner.manager.prepare_store.side_effect = prepare_store
     scheduler = runner.connector_scheduler
-    scheduler._maximal_prefix_lookup = lambda keys, ctx, *_: 2
+    scheduler._maximal_prefix_lookup = _stub_prefix_hits(2)
     runner.new_request(token_ids=list(range(12)))
     runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
     del scheduler._maximal_prefix_lookup
@@ -5674,7 +5698,7 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
         stored_keys.update(keys)
         return generate_store_output(keys)
 
-    runner.manager.lookup.side_effect = lambda key, req_context: (
+    runner.manager.lookup.side_effect = lambda key, req_context, **_: (
         LookupResult.HIT if key in stored_keys else LookupResult.MISS
     )
 
@@ -8079,7 +8103,7 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retain
     # Verify that loads still work correctly for the stored SWA blocks.
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[0] * num_tokens + [1])
-    runner.manager.lookup.side_effect = lambda key, ctx: (
+    runner.manager.lookup.side_effect = lambda key, ctx, **_: (
         LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
     )
     runner.run(
@@ -9629,7 +9653,7 @@ class TestMambaHybridOffloadServing:
     def _roundtrip_served_tokens(self, scheduler) -> int:
         """Request A: prompt-only store, finish; request A2: served tokens."""
         stored: set = set()
-        _as_mock(scheduler.manager.lookup).side_effect = lambda key, ctx: (
+        _as_mock(scheduler.manager.lookup).side_effect = lambda key, ctx, **_: (
             LookupResult.HIT if key in stored else LookupResult.MISS
         )
         _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -9712,7 +9736,7 @@ class TestMambaHybridOffloadServing:
         """The lazy mode needs no Mamba refusal: the layout adds the handoff
         handler for a mamba-align group, and that handler stores the group."""
         scheduler = self._make_scheduler(
-            store_mode="lazy", self_describing_kv_events=False
+            store_when=["on_overwrite"], self_describing_kv_events=False
         )
         assert list(scheduler._store_handlers) == [
             StoreTrigger.ON_HANDOFF,
@@ -9738,7 +9762,6 @@ class TestMambaHybridOffloadServing:
         scheduler.on_new_request(request)
         req_status = scheduler._req_status["A"]
         req_status.num_locally_computed_tokens = 0
-        req_status.update_offload_keys()
         req_status.group_states[0].block_ids[:] = list(
             range(1, self.PROMPT_TOKENS // self.BLOCK + 1)
         )
@@ -9767,15 +9790,14 @@ class TestMambaHybridOffloadServing:
         assert all(
             get_offload_group_idx(key) == 1 for keys, _ in offers for key in keys
         )
-||||||| parent of 9602fa3eb4 ([KV Offload] Keep the null placeholders in ON_OVERWRITE stores)
 
-
-    def test_lazy_mode_is_refused_for_a_mamba_layout(self):
-        """A mamba layout needs zeroing, which runs before the store reads."""
-        with pytest.raises(ValueError, match="ON_OVERWRITE stores are not supported"):
-            self._make_scheduler(
-                store_when=["on_overwrite"], self_describing_kv_events=False
-            )
+    def test_lazy_mode_accepts_a_mamba_layout(self):
+        """A Mamba layout needs zeroing, which the flush orders before the copy."""
+        scheduler = self._make_scheduler(
+            store_when=["on_overwrite"], self_describing_kv_events=False
+        )
+        assert _on_overwrite(scheduler)
+        assert _on_handoff(scheduler)
 
 
 def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):

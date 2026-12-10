@@ -236,13 +236,34 @@ MODELS = [
         # questions carry about +/-0.035 of noise, so confirm the value on the
         # CI device.
         accuracy_threshold=0.45,
-        # A pure-attention model: the lazy store is refused for a KV cache that
-        # needs zeroing (Mamba layers or a mixed-precision cache).
+        # TP=2, like the eager configs, so the lazy store runs on more than
+        # one rank.
+        extra_server_args=[
+            "--tensor-parallel-size",
+            "2",
+        ],
         store_when=["on_overwrite"],
         cpu_offload_gib=1,
         # Lazy stores happen only when a block is reused, so a second run that
         # skipped its reload must fail here.
         assert_reload=True,
+    ),
+    OffloadingModelConfig(
+        id="offloading-lazy-nemotron-h-8b",
+        model="nvidia/Nemotron-H-8B-Base-8K",
+        connector="OffloadingConnector",
+        # The Mamba `align` layout zeroes a new block. 12 shots fill a 1088
+        # block; scores 0.715-0.755 on H200, as in the eager config.
+        num_shots=12,
+        accuracy_threshold=0.68,
+        extra_server_args=[
+            "--tensor-parallel-size",
+            "2",
+        ],
+        store_when=["on_overwrite"],
+        cpu_offload_gib=1,
+        assert_reload=True,
+        startup_timeout=1200,
     ),
     # ── SimpleCPUOffloadConnector ────────────────────────────────────
     OffloadingModelConfig(
