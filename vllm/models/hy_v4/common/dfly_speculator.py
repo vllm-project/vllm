@@ -24,9 +24,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.accessors import get_lm_head
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
-    get_target_lm_head,
     maybe_share_target_embed,
     share_target_lm_head,
 )
@@ -197,15 +197,10 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         )
         if not isinstance(draft, self.draft_model_cls):
             raise TypeError("DFly speculator requires HYV4DFlyForCausalLM")
-        language_model = (
-            target_model.get_language_model()
-            if hasattr(target_model, "get_language_model")
-            else target_model
-        )
-        maybe_share_target_embed(draft, draft.model, language_model.model)
+        maybe_share_target_embed(draft, draft.model, target_model)
         head = share_target_lm_head(
             draft,
-            get_target_lm_head(target_model, language_model),
+            get_lm_head(target_model),
             quantization=None,
         )
         if head is None or draft.model.embed_tokens is None:
