@@ -568,12 +568,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if pynccl_comm is None or pynccl_comm.disabled:
             # Fall back when pynccl is unavailable, e.g. an old NCCL version.
             return super().reduce_scatter(input_, dim)
-        if (
-            envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_cuda()
-            and input_.is_floating_point()
-        ):
-            return self.reduce_scatterv(input_, dim)
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
@@ -588,14 +582,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if (
             envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_rocm()
+            and current_platform.is_cuda_alike()
             and input_.is_floating_point()
         ):
             from vllm.model_executor.determinism.batch_invariant import (
                 reduce_scatter_batch_invariant,
             )
 
-            output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
+            output = reduce_scatter_batch_invariant(
+                input_tensor,
+                self.device_group,
+                pynccl_comm=pynccl_comm if current_platform.is_cuda() else None,
+            )
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
         else:
