@@ -93,6 +93,7 @@ steps:
     pytest -v -s
     tests/model_executor/model_loader/test_ep_weight_filter_eplb.py
     tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_loader.py::test_runai_ep_weight_filter
+    tests/model_executor/model_loader/runai_streamer_loader/test_runai_model_streamer_loader.py::test_runai_ep_filter_only_drains_started_stream
   mirror:
     amd:
       label: ":amd: (MI355) EP Weight Filter"

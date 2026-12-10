@@ -4,7 +4,7 @@ import json
 import os
 import posixpath
 import tempfile
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -121,11 +121,11 @@ def _filter_remote_weights(
     return kept or files
 
 
-def _nonlocal_expert_weights(model: nn.Module) -> set[str]:
-    """Find checkpoint keys proved non-local by the instantiated expert maps."""
+def _get_ep_weight_filter(model: nn.Module) -> Callable[[str], bool] | None:
+    """Build a filter only for a model that declares its checkpoint mapping."""
     config = get_current_vllm_config_or_none()
     if config is None:
-        return set()
+        return None
     parallel = config.parallel_config
     if (
         not parallel.enable_ep_weight_filter
@@ -133,35 +133,41 @@ def _nonlocal_expert_weights(model: nn.Module) -> set[str]:
         or parallel.enable_eplb
         or parallel.enable_elastic_ep
     ):
-        return set()
+        return None
+
+    # A subclass can override load_weights and interpret raw names differently.
+    get_mapper = type(model).__dict__.get("get_runai_ep_weight_mapper")
+    if get_mapper is None:
+        return None
+    mapper = get_mapper(model)
+    if mapper is None or mapper.weights_transforms:
+        return None
 
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-    from vllm.model_executor.models.utils import WeightsMapper
 
     try:
         ep_group = get_ep_group()
     except AssertionError:
-        return set()
+        return None
     ep_size, ep_rank = ep_group.world_size, ep_group.rank_in_group
     if ep_size <= 1:
-        return set()
-
-    mapper = getattr(model, "hf_to_vllm_mapper", None)
-    if mapper is not None and (
-        not isinstance(mapper, WeightsMapper) or mapper.weights_transforms
-    ):
-        return set()
+        return None
 
     nonlocal_weights: set[str] = set()
     for name, layer in model.named_modules():
         if type(layer) is not RoutedExperts:
             continue
-        prefix = layer.layer_name
-        # Require an exact checkpoint path to the standard routed-expert loader.
+        # The module path is relative to this model. The runtime layer name
+        # can also include a namespace such as "draft_model".
+        prefix = name.removesuffix(".routed_experts")
         if (
-            name != f"{prefix}.routed_experts"
+            prefix == name
             or not prefix.endswith(".experts")
             or f"{prefix}.".count("experts.") != 1
+            or (
+                layer.layer_name != prefix
+                and not layer.layer_name.endswith(f".{prefix}")
+            )
         ):
             continue
         moe = layer.moe_config
@@ -191,16 +197,49 @@ def _nonlocal_expert_weights(model: nn.Module) -> set[str]:
         }:
             continue
         parent = prefix.removesuffix("experts")
-        for _, checkpoint_prefix, expert_id, _ in layer.get_expert_mapping(
-            include_fused=True
-        ):
-            # The fused (non-numbered) checkpoint prefixes do not end in a dot.
-            if expert_id not in local_ids and checkpoint_prefix.endswith("."):
+        for _, checkpoint_prefix, expert_id, _ in layer.get_expert_mapping():
+            if expert_id not in local_ids:
                 for suffix in ("weight", "weight_packed"):
-                    key = f"{parent}{checkpoint_prefix}{suffix}"
-                    if mapper is None or mapper.map_name(key) == key:
-                        nonlocal_weights.add(key)
-    return nonlocal_weights
+                    nonlocal_weights.add(f"{parent}{checkpoint_prefix}{suffix}")
+    if not nonlocal_weights:
+        return None
+
+    def should_skip(name: str) -> bool:
+        return (
+            name.endswith((".weight", ".weight_packed"))
+            and ".experts." in name
+            and mapper.map_name(name) in nonlocal_weights
+        )
+
+    return should_skip
+
+
+def _load_filtered_weights(
+    model: nn.Module,
+    weights: Iterator[tuple[str, torch.Tensor]],
+    should_skip: Callable[[str], bool],
+) -> None:
+    started = False
+    skipped = 0
+
+    def local_weights() -> Generator[tuple[str, torch.Tensor], None, None]:
+        nonlocal started, skipped
+        started = True
+        for name, tensor in weights:
+            if should_skip(name):
+                skipped += 1
+            else:
+                yield name, tensor
+
+    model.load_weights(local_weights())
+    if started:
+        # Finish an active stream even if the model stopped consuming it.
+        # A model that ignores the iterator must not start a RunAI stream.
+        for _ in weights:
+            pass
+        logger.info(
+            "RunAI EP weight filter: skipped %d non-local expert weights", skipped
+        )
 
 
 class RunaiModelStreamerLoader(BaseModelLoader):
@@ -365,26 +404,7 @@ class RunaiModelStreamerLoader(BaseModelLoader):
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Load weights into a model."""
         weights = self.get_all_weights(model_config, model)
-        nonlocal_weights = _nonlocal_expert_weights(model)
-        if not nonlocal_weights:
+        if (should_skip := _get_ep_weight_filter(model)) is None:
             model.load_weights(weights)
-            return
-
-        skipped = 0
-
-        def local_weights() -> Generator[tuple[str, torch.Tensor], None, None]:
-            nonlocal skipped
-            for name, tensor in weights:
-                if name in nonlocal_weights:
-                    skipped += 1
-                else:
-                    yield name, tensor
-
-        filtered = local_weights()
-        model.load_weights(filtered)
-        # Complete the original stream even if the model returns early.
-        for _ in filtered:
-            pass
-        logger.info(
-            "RunAI EP weight filter: skipped %d non-local expert weights", skipped
-        )
+        else:
+            _load_filtered_weights(model, weights, should_skip)
