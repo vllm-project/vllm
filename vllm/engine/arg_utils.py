@@ -810,9 +810,7 @@ class EngineArgs:
     enable_cumem_allocator: bool = ModelConfig.enable_cumem_allocator
     enable_nccl_comm_suspend: bool = ModelConfig.enable_nccl_comm_suspend
     checkpoint_prepare_on_startup: bool = ModelConfig.checkpoint_prepare_on_startup
-    checkpoint_release_weights: Literal["offload", "discard"] | None = (
-        ModelConfig.checkpoint_release_weights
-    )
+    checkpoint_release_weights: bool = ModelConfig.checkpoint_release_weights
     override_generation_config: dict[str, Any] = get_field(
         ModelConfig, "override_generation_config"
     )

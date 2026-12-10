@@ -42,8 +42,9 @@ The `vllm snapshot create/restore` CLI currently requires:
   TLS, middleware, Unix sockets, and speculative decoding are unsupported.
 - A local executor (`mp`, `uni`, or the default). Ray, external launchers and
   custom executors are unsupported.
-- The CLI rejects `--kv-transfer-config` and `--checkpoint-prepare-on-startup`;
-  `vllm snapshot create` owns checkpoint preparation and weight release.
+- The CLI rejects `--kv-transfer-config`, `--checkpoint-prepare-on-startup` and
+  `--checkpoint-release-weights`; `vllm snapshot create` owns checkpoint
+  preparation and weight release.
 - Because snapshot mode requires an unauthenticated plaintext HTTP server, use
   a trusted host or network boundary, or external controls. See the vLLM
   [Security guide](../usage/security.md).
@@ -200,8 +201,8 @@ engine checkpoint lifecycle, but differ in what they release and allow:
 
 - `vllm snapshot create` releases both model weights and KV cache (sleep level
   2), refuses capture while a weight update is incomplete, and rejects
-  `--kv-transfer-config`, `--checkpoint-prepare-on-startup`, and non-local
-  executors up front. A failed prepare or restore terminates the engine without
+  `--kv-transfer-config`, `--checkpoint-prepare-on-startup`,
+  `--checkpoint-release-weights`, and non-local executors up front. A failed prepare or restore terminates the engine without
   opening HTTP.
 - The `/checkpoint/*` endpoints keep model weights resident, release and
   restore only the KV cache, and support compatible KV connectors.

@@ -49,6 +49,9 @@ def _validate_nccl_checkpoint(worker, suspended):
 class CUDACheckpointExecutor(MultiprocExecutor):
     """Use dedicated workers even at TP=1 so failed restoration is terminable."""
 
+    # Its sleep checkpoints the workers and supports level 1 only.
+    supports_checkpoint_release_weights = False
+
     def __init__(self, vllm_config, monitor_workers=True):
         self._checkpoint_lock = threading.RLock()
         self._checkpoint = None

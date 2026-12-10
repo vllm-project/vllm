@@ -2621,18 +2621,20 @@ class EngineCoreProc(EngineCore):
         self.reject_new_requests = False
 
     def checkpoint_prepare(
-        self, mode: PauseMode = "wait", release_weights: bool = False
+        self, mode: PauseMode = "wait", release_weights: bool | None = None
     ) -> str | None:
         """Drain with `mode`, then release the KV cache (and model weights
         when `release_weights` is True) and what a process checkpoint must not
-        contain, such as communicator state. The state becomes PREPARED once
-        the drain completes. Repeating with the same `release_weights` is a
-        no-op.
+        contain, such as communicator state. `release_weights` defaults to
+        `--checkpoint-release-weights`. The state becomes PREPARED once the
+        drain completes. Repeating with the same `release_weights` is a no-op.
 
         Returns:
             Why the engine cannot prepare, with nothing changed, or None.
 
         """
+        if release_weights is None:
+            release_weights = self.vllm_config.model_config.checkpoint_release_weights
         state = self._checkpoint_state
         if state in (CheckpointState.PREPARING, CheckpointState.PREPARED):
             if release_weights != self._checkpoint_release_weights:
@@ -2655,6 +2657,14 @@ class EngineCoreProc(EngineCore):
             return (
                 f"{type(kv_connector).__name__} does not support process "
                 "checkpoints with this configuration"
+            )
+        if (
+            release_weights
+            and not self.model_executor.supports_checkpoint_release_weights
+        ):
+            return (
+                f"{type(self.model_executor).__name__} does not support "
+                "releasing weights for a process checkpoint"
             )
         if release_weights and any(self.collective_rpc("has_incomplete_weight_update")):
             return "Preparing for a checkpoint requires completed weight updates"

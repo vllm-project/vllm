@@ -1359,7 +1359,7 @@ class AsyncLLM(EngineClient):
         return fully_awake
 
     async def checkpoint_prepare(
-        self, mode: PauseMode = "wait", release_weights: bool = False
+        self, mode: PauseMode = "wait", release_weights: bool | None = None
     ) -> str | None:
         refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
