@@ -34,8 +34,6 @@ FP8_MIN_SCALE = tl.constexpr(1.0 / (448.0 * 512.0))
 # per_token_group_quant_fp8's default eps (floor of the group absmax).
 FP8_GROUP_EPS = tl.constexpr(1e-10)
 FP8_GROUP_SIZE = 128
-INT8_MAX = tl.constexpr(127.0)
-INT8_MIN = tl.constexpr(-128.0)
 
 # Consumer input quant key -> the kernel's QUANT epilogue.
 _QUANT = {
@@ -95,7 +93,8 @@ def _gemma_add_rms_norm_quant_kernel(
     num_rows,
     H: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
-    # "none" (plain norm) | "fp8" | "fp8_token" | "fp8_group128" | "int8_token" | "nvfp4"
+    # "none" (plain norm) | "fp8" | "fp8_token" | "fp8_group128"
+    # | "int8_token" | "nvfp4"
     QUANT: tl.constexpr,
     WRITE_Y: tl.constexpr,
     launch_pdl: tl.constexpr,
@@ -197,10 +196,10 @@ def _gemma_add_rms_norm_quant_kernel(
         # Masked columns are 0, so amax is exact.
         y32 = y.to(tl.float32)
         amax = tl.max(tl.abs(y32))
-        token_scale = tl.math.div_rn(amax, INT8_MAX)
-        inv_scale = tl.where(amax == 0.0, 0.0, tl.math.div_rn(INT8_MAX, amax))
+        token_scale = tl.math.div_rn(amax, 127.0)
+        inv_scale = tl.where(amax == 0.0, 0.0, tl.math.div_rn(127.0, amax))
         q = tl.clamp(
-            tl.extra.cuda.libdevice.rint(y32 * inv_scale), INT8_MIN, INT8_MAX
+            tl.extra.cuda.libdevice.rint(y32 * inv_scale), -128.0, 127.0
         ).to(tl.int8)
         tl.store(q_ptr + row * H + cols, q, mask=mask)
         tl.store(sf_ptr + row, token_scale)

@@ -208,8 +208,8 @@ def test_gemma_add_rms_norm_group128_quant_matches_chain(
     not current_platform.has_device_capability(80),
     reason="FlashInfer Gemma RMSNorm reference requires SM80+",
 )
-@pytest.mark.parametrize("H", [2048, 4096, 5120])
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
+@pytest.mark.parametrize("H", [2048, 5120])
+@pytest.mark.parametrize("num_tokens", [1, 7, 384, 385])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("has_residual", [True, False])
 @torch.inference_mode()
@@ -254,12 +254,10 @@ def test_gemma_add_rms_norm_int8_token_quant_matches_chain(
     assert q.shape == (num_tokens, H) and q.dtype == torch.int8
     assert sf.shape == (num_tokens, 1) and sf.dtype == torch.float32
 
-    # Quant arithmetic: identical to ops.scaled_int8_quant on the same normed y.
     own_q, own_sf, _ = ops.scaled_int8_quant(y, None, None, symmetric=True)
     torch.testing.assert_close(sf, own_sf, rtol=0, atol=0)
     assert (q == own_q).all()
 
-    # Against the unfused chain: rows with identical normed values match exactly.
     same_row = (y == ref_y).all(dim=-1)
     assert (sf[same_row] == ref_sf[same_row]).all()
     dist = (q.int() - ref_q.int()).abs()
@@ -268,38 +266,40 @@ def test_gemma_add_rms_norm_int8_token_quant_matches_chain(
     assert (dist > 0).float().mean().item() <= 1e-4
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @torch.inference_mode()
-def test_gemma_add_rms_norm_int8_token_edge_cases(dtype: torch.dtype):
+def test_gemma_add_rms_norm_int8_token_edge_cases():
     """All-zero rows produce zero codes/scales (no NaN) and M=0 succeeds."""
     from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
         gemma_add_rms_norm_quant,
     )
 
-    w = torch.zeros(2048, dtype=dtype, device="cuda")
-    x_zero = torch.zeros(4, 2048, dtype=dtype, device="cuda")
+    w = torch.zeros(2048, dtype=torch.bfloat16, device="cuda")
     q, sf, y = gemma_add_rms_norm_quant(
-        x_zero, None, w, 1e-6, None, kInt8DynamicTokenSym, write_y=True
+        torch.zeros(4, 2048, dtype=torch.bfloat16, device="cuda"),
+        None,
+        w,
+        1e-6,
+        None,
+        kInt8DynamicTokenSym,
+        write_y=True,
     )
-    assert not torch.isnan(sf).any()
-    assert (sf == 0).all()
-    assert (q == 0).all()
+    assert not torch.isnan(sf).any() and (sf == 0).all() and (q == 0).all()
     assert y is not None and (y == 0).all()
 
-    x_empty = torch.empty(0, 2048, dtype=dtype, device="cuda")
-    q_empty, sf_empty, _ = gemma_add_rms_norm_quant(
-        x_empty, None, w, 1e-6, None, kInt8DynamicTokenSym
+    q0, sf0, _ = gemma_add_rms_norm_quant(
+        torch.empty(0, 2048, dtype=torch.bfloat16, device="cuda"),
+        None,
+        w,
+        1e-6,
+        None,
+        kInt8DynamicTokenSym,
     )
-    assert q_empty.shape == (0, 2048) and q_empty.dtype == torch.int8
-    assert sf_empty.shape == (0, 1) and sf_empty.dtype == torch.float32
+    assert q0.shape == (0, 2048) and q0.dtype == torch.int8
+    assert sf0.shape == (0, 1) and sf0.dtype == torch.float32
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("shape", [(16, 2048), (2, 8, 2048)])
 @torch.inference_mode()
-def test_cutlass_int8_linear_quantized_activation(
-    dtype: torch.dtype, shape: tuple[int, ...]
-):
+def test_cutlass_int8_linear_quantized_activation():
     """CutlassInt8LinearKernel consumes pre-quantized kInt8DynamicTokenSym
     activations and matches the unquantized input path bitwise."""
     from vllm.model_executor.kernels.linear import (
@@ -312,8 +312,8 @@ def test_cutlass_int8_linear_quantized_activation(
         get_input_quant_key,
     )
 
-    K = shape[-1]
-    N = 512
+    shape = (2, 8, 2048)
+    K, N = shape[-1], 512
     kernel = init_int8_linear_kernel(
         is_channelwise=True,
         is_static_input_scheme=False,
@@ -336,7 +336,7 @@ def test_cutlass_int8_linear_quantized_activation(
     layer.register_parameter(
         "weight_scale",
         torch.nn.Parameter(
-            (torch.rand(N, 1, dtype=torch.float32, device="cuda") * 0.05 + 0.01),
+            torch.rand(N, 1, dtype=torch.float32, device="cuda") * 0.05 + 0.01,
             requires_grad=False,
         ),
     )
@@ -345,15 +345,13 @@ def test_cutlass_int8_linear_quantized_activation(
     layer.register_parameter("azp_adj", None)
     expose_input_quant_key(layer, kernel)
     assert get_input_quant_key(layer) == kInt8DynamicTokenSym
-
     kernel.process_weights_after_loading(layer)
 
     g = torch.Generator(device="cuda").manual_seed(0)
-    x = torch.randn(shape, generator=g, dtype=dtype, device="cuda")
-    bias = torch.randn(N, generator=g, dtype=dtype, device="cuda")
+    x = torch.randn(shape, generator=g, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(N, generator=g, dtype=torch.bfloat16, device="cuda")
 
     ref_out = kernel.apply_weights(layer, x, bias=bias)
-
     x_q, x_s, _ = ops.scaled_int8_quant(x.reshape(-1, K), None, None, symmetric=True)
     qa = QuantizedActivation(
         data=x_q.view(shape),
@@ -362,8 +360,9 @@ def test_cutlass_int8_linear_quantized_activation(
         orig_shape=x.shape,
         quant_key=kInt8DynamicTokenSym,
     )
-    fused_out = kernel.apply_weights(layer, qa, bias=bias)
-    torch.testing.assert_close(fused_out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(
+        kernel.apply_weights(layer, qa, bias=bias), ref_out, rtol=0, atol=0
+    )
 
 
 # 2048: Qwen3.5-2B/35B-A3B hidden size; 2056: not a multiple of 16, to

@@ -56,27 +56,22 @@ class CutlassInt8LinearKernel(Int8LinearKernel):
         w_q, w_s, i_s, i_zp, azp_adj = self._get_layer_params(layer)
 
         qa = as_quantized_activation(x, self.input_quant_key())
-        if qa is not None:
+        if qa is None:
+            assert isinstance(x, torch.Tensor)
+            # ops.scaled_int8_quant supports both dynamic and static quant:
+            # * dynamic, i_s is None and x_s computed from x.
+            # * static, i_s is scalar and x_s is i_s.
+            symmetric = azp_adj is None
+            x_q, x_s, x_zp = ops.scaled_int8_quant(
+                x.contiguous(), i_s, i_zp, symmetric=symmetric
+            )
+            out_dtype = x.dtype
+            orig_shape = x.shape
+        else:
             orig_shape = qa.orig_shape
             flat_qa = qa.flatten()
-            out = ops.cutlass_scaled_mm(
-                flat_qa.data,
-                w_q,
-                scale_a=flat_qa.scale,
-                scale_b=w_s,
-                out_dtype=qa.orig_dtype,
-                bias=bias,
-            )
-            return out.view(*orig_shape[:-1], out.shape[-1])
-
-        assert isinstance(x, torch.Tensor)
-        # ops.scaled_int8_quant supports both dynamic and static quant:
-        # * dynamic, i_s is None and x_s computed from x.
-        # * static, i_s is scalar and x_s is i_s.
-        symmetric = azp_adj is None
-        x_q, x_s, x_zp = ops.scaled_int8_quant(
-            x.contiguous(), i_s, i_zp, symmetric=symmetric
-        )
+            x_q, x_s, x_zp = flat_qa.data, flat_qa.scale, None
+            out_dtype = qa.orig_dtype
 
         if x_zp is not None:
             # Currently, static is always per-tensor and dynamic is per-token
@@ -87,11 +82,12 @@ class CutlassInt8LinearKernel(Int8LinearKernel):
                 w_q,
                 scale_a=x_s,
                 scale_b=w_s,
-                out_dtype=x.dtype,
+                out_dtype=out_dtype,
                 azp_adj=azp_adj,
                 azp=azp,
                 bias=bias,
             )
-        return ops.cutlass_scaled_mm(
-            x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=x.dtype, bias=bias
+        out = ops.cutlass_scaled_mm(
+            x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=out_dtype, bias=bias
         )
+        return out.view(*orig_shape[:-1], out.shape[-1])
