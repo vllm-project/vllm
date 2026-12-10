@@ -15,6 +15,13 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelL
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 
+def soft_clamp(x: torch.Tensor, clamp: float | None) -> torch.Tensor:
+    """`clamp * tanh(x / clamp)` in FP32, rounded to `x`'s dtype."""
+    if clamp is None:
+        return x
+    return (clamp * torch.tanh(x.float() / clamp)).to(x.dtype)
+
+
 class NemotronShortcutClampedActivation(nn.Module):
     """Soft-clamps the pre-activation to `activation_clamp_value` before relu2."""
 
@@ -24,11 +31,7 @@ class NemotronShortcutClampedActivation(nn.Module):
         self.act_fn = get_act_fn(config.mlp_hidden_act)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.clamp_value is not None:
-            x = (self.clamp_value * torch.tanh(x.float() / self.clamp_value)).to(
-                x.dtype
-            )
-        return self.act_fn(x)
+        return self.act_fn(soft_clamp(x, self.clamp_value))
 
 
 class NemotronShortcutMLP(nn.Module):

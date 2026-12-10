@@ -57,6 +57,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.models.nemotron_shortcut.nvidia.moe.clamped_experts import (
+    NemotronShortcutMarlinExperts,
+)
 from vllm.models.nemotron_shortcut.nvidia.moe.config import (
     NemotronShortcutMoEConfig,
     activation_clamp,
@@ -530,7 +533,8 @@ class NemotronShortcutModelOptMxfp8MoEMethod(FusedMoEMethodBase):
 
 
 class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
-    """ModelOpt NVFP4 experts on FlashInfer's CuTe-DSL fused MoE.
+    """ModelOpt NVFP4 experts on FlashInfer's CuTe-DSL fused MoE, or on
+    Marlin (weight-only) with `--moe-backend marlin`.
 
     The routing weight is applied before the down projection, as in training.
     RoutedExperts.weight_loader picks the ModelOpt loading rules by the quant
@@ -557,16 +561,26 @@ class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
             raise NotImplementedError(
                 "Nemotron Shortcut NVFP4 experts do not support activation overrides"
             )
-        if moe.moe_backend not in ("auto", "flashinfer_cutedsl"):
+        experts = {
+            "flashinfer_cutedsl": (
+                NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+                NemotronShortcutCuteDslNvFp4Experts,
+            ),
+            "marlin": (NvFp4MoeBackend.MARLIN, NemotronShortcutMarlinExperts),
+        }
+        name = "flashinfer_cutedsl" if moe.moe_backend == "auto" else moe.moe_backend
+        if name not in experts:
             raise NotImplementedError(
-                "Nemotron Shortcut NVFP4 experts require moe_backend=flashinfer_cutedsl"
+                "Nemotron Shortcut NVFP4 experts require moe_backend="
+                "flashinfer_cutedsl or marlin"
             )
-        super().__init__(quant_config, replace(moe, moe_backend="flashinfer_cutedsl"))
-        if self.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+        backend, experts_cls = experts[name]
+        super().__init__(quant_config, replace(moe, moe_backend=name))
+        if self.nvfp4_backend != backend:
             raise NotImplementedError(
                 f"Nemotron Shortcut NVFP4 experts got the {self.nvfp4_backend} backend"
             )
-        self.experts_cls = NemotronShortcutCuteDslNvFp4Experts
+        self.experts_cls = experts_cls
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         # Check every exported value before the shared-scale reduction can
