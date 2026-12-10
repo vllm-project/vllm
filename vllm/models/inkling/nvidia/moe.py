@@ -574,6 +574,7 @@ class InklingMoE(nn.Module):
         param = getattr(experts, key)
         slots = self._local_expert_slots()
         pairs = sorted(slots.items())
+        # Translate permuted global IDs back to checkpoint IDs (keep sink IDs).
         n2o = self._init_disperse_new_to_old
         if n2o is not None:
             pairs = [
