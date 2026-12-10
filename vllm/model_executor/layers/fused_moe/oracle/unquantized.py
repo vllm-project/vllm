@@ -390,21 +390,13 @@ def select_unquantized_moe_backend(
             if UnquantizedMoeBackend.AITER in AVAILABLE_BACKENDS:
                 AVAILABLE_BACKENDS.remove(UnquantizedMoeBackend.AITER)
 
-    rejected_reasons: list[str] = []
-    for backend in AVAILABLE_BACKENDS:
-        kernel_cls, rejected = oracle.try_backend(backend)
-        if kernel_cls is not None:
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
-            return backend, kernel_cls
-        rejected_reasons.extend(
-            f"backend: {backend.value}, reason: {reason}"
-            for _, reason in rejected
-            if reason
-        )
+    selected, unsupported = oracle.select_first(AVAILABLE_BACKENDS)
+    if selected is not None:
+        return selected
 
     raise NotImplementedError(
         "No Unquantized MoE backend supports the deployment configuration. "
-        f"Unsupported reasons: {'; '.join(rejected_reasons)}"
+        f"Unsupported reasons: {unsupported}"
     )
 
 

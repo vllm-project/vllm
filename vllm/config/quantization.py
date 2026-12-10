@@ -430,12 +430,7 @@ _layer_target_spec: ContextVar[QuantSpec | None] = ContextVar(
 
 @contextmanager
 def layer_target_spec_scope(spec: QuantSpec | None) -> Generator[None]:
-    """Apply a layer's `targets` spec to `user_activation_override`.
-
-    An empty `QuantSpec()` also carries "this layer is not subject to the online
-    configuration": no field is set, so no activation is requested, and a key the
-    layer's checkpoint declares is kept as is.
-    """
+    """Apply a layer's `targets` spec to `user_activation_override`."""
     token = _layer_target_spec.set(spec)
     try:
         yield

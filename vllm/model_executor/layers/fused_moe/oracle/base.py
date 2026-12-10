@@ -469,6 +469,23 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             rejected.append((kernel_cls, reason))
         return None, rejected
 
+    def select_first(
+        self, backends: list[BackendT]
+    ) -> tuple[tuple[BackendT, type[mk.FusedMoEExperts]] | None, str]:
+        """Select the first supported backend, or report why none matched."""
+        reasons = []
+        for backend in backends:
+            kernel_cls, rejected = self.try_backend(backend)
+            if kernel_cls is not None:
+                logger.debug_once(self.make_log_backend(backend, backends))
+                return (backend, kernel_cls), ""
+            reasons.extend(
+                f"backend: {backend.value}, reason: {reason}"
+                for _, reason in rejected
+                if reason
+            )
+        return None, "; ".join(reasons)
+
     def return_or_raise(
         self,
         backend: BackendT,

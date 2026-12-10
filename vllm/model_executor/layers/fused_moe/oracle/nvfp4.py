@@ -331,22 +331,13 @@ def select_nvfp4_moe_backend(
             )
         return oracle.return_or_raise(requested_backend, AVAILABLE_BACKENDS)
 
-    # Select kernels in order of backend.
-    rejected_reasons: list[str] = []
-    for backend in AVAILABLE_BACKENDS:
-        kernel_cls, rejected = oracle.try_backend(backend)
-        if kernel_cls is not None:
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
-            return backend, kernel_cls
-        rejected_reasons.extend(
-            f"backend: {backend.value}, reason: {reason}"
-            for _, reason in rejected
-            if reason
-        )
+    selected, unsupported = oracle.select_first(AVAILABLE_BACKENDS)
+    if selected is not None:
+        return selected
 
     raise NotImplementedError(
         "No NvFp4 MoE backend supports the deployment configuration. "
-        f"Unsupported reasons: {'; '.join(rejected_reasons)}"
+        f"Unsupported reasons: {unsupported}"
     )
 
 

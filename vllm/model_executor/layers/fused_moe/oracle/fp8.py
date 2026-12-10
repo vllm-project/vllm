@@ -547,25 +547,16 @@ def select_fp8_moe_backend(
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.VLLM_CUTLASS)
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.BATCHED_VLLM_CUTLASS)
 
-    # Select kernels in order of backend.
-    rejected_reasons: list[str] = []
-    for backend in AVAILABLE_BACKENDS:
-        kernel_cls, rejected = oracle.try_backend(backend)
-        if kernel_cls is not None:
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
-            return backend, kernel_cls
-        rejected_reasons.extend(
-            f"backend: {backend.value}, reason: {reason}"
-            for _, reason in rejected
-            if reason
-        )
+    selected, unsupported = oracle.select_first(AVAILABLE_BACKENDS)
+    if selected is not None:
+        return selected
 
     # Out-of-tree platforms without a supported backend (see
     # `Platform.get_moe_backends`) still get `NONE`.
     if current_platform.is_cuda() or current_platform.is_rocm():
         raise NotImplementedError(
             "No FP8 MoE backend supports the deployment configuration. "
-            f"Unsupported reasons: {'; '.join(rejected_reasons)}"
+            f"Unsupported reasons: {unsupported}"
         )
 
     return Fp8MoeBackend.NONE, None
