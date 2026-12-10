@@ -917,9 +917,10 @@ class TieringOffloadingManager(OffloadingManager):
 
         Returns:
             HIT       — chunk is ready in the primary tier.
-            HIT_PENDING — chunk found but not yet readable (write
-                        in-flight on the primary tier).
-            RETRY     — promotion started or a secondary tier is busy.
+            HIT_PENDING — chunk found but not yet readable: a write in
+                        flight on the primary tier, or a promotion
+                        queued or started.
+            RETRY     — a secondary tier has not converged.
             MISS      — chunk not found in any tier, primary is full
                         and cannot accept a promotion, or promotions are
                         held after a cache reset (see reset_cache()).
@@ -1318,6 +1319,7 @@ class TieringOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare chunks to be stored from GPU to primary tier.
 
@@ -1332,6 +1334,7 @@ class TieringOffloadingManager(OffloadingManager):
             keys: Chunks to prepare for storing.
             req_context: Per-request context.
             trigger: Why the connector asks for the store.
+            drain: Whether the store continues a finished request's tail.
 
         Returns:
             PrepareStoreOutput describing where to store chunks and what was
@@ -1360,7 +1363,7 @@ class TieringOffloadingManager(OffloadingManager):
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
         primary_result = self.primary_tier.prepare_store(
-            keys, req_context, trigger=trigger
+            keys, req_context, trigger=trigger, drain=drain
         )
 
         if primary_result is None:
