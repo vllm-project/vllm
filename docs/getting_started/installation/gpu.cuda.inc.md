@@ -473,6 +473,11 @@ not publish cu135 torchvision or torchaudio yet, so they use the cu134
 nightlies of the same date. Set `CUDA_VERSION` to the final image's CUDA
 version (13.5): the runtime stage installs the matching CUDA packages.
 
+The commands below use `torch_cuda_arch_list=10.7` to build for Rubin alone.
+vLLM reuses compatible SM100-family kernels and builds Rubin-specific kernels
+for SM107. To build for additional GPUs, include their compute capabilities in
+the same build argument.
+
 ??? console "ARM64/AArch64 build command"
 
     ```bash
@@ -486,6 +491,7 @@ version (13.5): the runtime stage installs the matching CUDA packages.
       --build-arg RUN_WHEEL_CHECK=false \
       --build-arg INSTALL_RUBIN_PRERELEASE=true \
       --build-arg CUDA_VERSION=13.5 \
+      --build-arg torch_cuda_arch_list=10.7 \
       --build-arg BUILD_BASE_IMAGE="pytorch/manylinuxaarch64-builder:cuda13.5" \
       --build-arg FINAL_BASE_IMAGE="nvidia/cuda:13.5.0-base-ubuntu24.04" \
       --build-arg NCCL_VERSION=2.32.3 \
@@ -505,6 +511,7 @@ version (13.5): the runtime stage installs the matching CUDA packages.
       --build-arg RUN_WHEEL_CHECK=false \
       --build-arg INSTALL_RUBIN_PRERELEASE=true \
       --build-arg CUDA_VERSION=13.5 \
+      --build-arg torch_cuda_arch_list=10.7 \
       --build-arg BUILD_BASE_IMAGE="pytorch/manylinux2_28-builder:cuda13.5" \
       --build-arg FINAL_BASE_IMAGE="nvidia/cuda:13.5.0-base-ubuntu24.04" \
       --build-arg NCCL_VERSION=2.32.3 \
@@ -512,10 +519,6 @@ version (13.5): the runtime stage installs the matching CUDA packages.
     ```
 
 !!! note
-    Keep the default explicit `torch_cuda_arch_list`. GPU-less BuildKit builds
-    cannot inspect the host GPU. R100 and VR200 report compute capability 10.7,
-    for which the generic `10.0` target provides family-compatible kernels.
-
     `RUN_WHEEL_CHECK=false` disables only the PyPI publication-size guard for
     this private staging image.
 
