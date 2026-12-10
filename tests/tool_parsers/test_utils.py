@@ -5,7 +5,12 @@ import ast
 import json
 
 import pytest
+from openai.types.responses import FunctionTool
 
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionToolsParam,
+    FunctionDefinition,
+)
 from vllm.tool_parsers.utils import (
     UnexpectedAstError,
     coerce_to_schema_type,
@@ -13,6 +18,7 @@ from vllm.tool_parsers.utils import (
     escape_ctrl_chars_in_strings,
     escape_nested_quotes_in_strings,
     extract_types_from_schema,
+    find_tool_properties,
     get_parameter_value,
     handle_single_tool,
     make_valid_python,
@@ -773,3 +779,39 @@ class TestRenameReservedKwargs:
             "path": "x",
             "from": 1,
         }
+
+
+class TestFindToolProperties:
+    def test_returns_dict_properties(self):
+        expected = {"city": {"type": "string"}}
+        chat_tool = ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="get_weather",
+                parameters={"type": "object", "properties": expected},
+            )
+        )
+        responses_tool = FunctionTool(
+            type="function",
+            name="get_weather",
+            parameters={"type": "object", "properties": expected},
+            strict=False,
+        )
+        assert find_tool_properties([chat_tool], "get_weather") == expected
+        assert find_tool_properties([responses_tool], "get_weather") == expected
+
+    @pytest.mark.parametrize("properties", [[1], "x", None, 42])
+    def test_non_dict_properties_returns_empty_dict(self, properties):
+        chat_tool = ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="get_weather",
+                parameters={"type": "object", "properties": properties},
+            )
+        )
+        responses_tool = FunctionTool(
+            type="function",
+            name="get_weather",
+            parameters={"type": "object", "properties": properties},
+            strict=False,
+        )
+        assert find_tool_properties([chat_tool], "get_weather") == {}
+        assert find_tool_properties([responses_tool], "get_weather") == {}
