@@ -122,6 +122,42 @@ def _gemm_tuning_bucket_context(m: int):
     return fi_autotune(False, tuning_buckets=buckets, round_up=True)
 
 
+def flashinfer_moe_bucket_context(tune_max_num_tokens: int):
+    """FlashInfer TRT-LLM MoE's own M buckets, as an autotune() context.
+
+    The MoE's tuning config lists get_hybrid_num_tokens_buckets(T) and maps M
+    with make_hybrid_bucket_mapper(T), T = the call's tune_max_num_tokens;
+    with round_up=True that list maps every M exactly like the mapper. The
+    warmup tunes all ops under its own list (hybrid buckets of the dummy-run
+    size), and FlashInfer keys tuned tactics by the active list
+    (flashinfer-ai/flashinfer#10475): with max_num_batched_tokens=6144 and
+    T=8192 the MoE was keyed by 6144 while serving maps M=6000 to 8192. Entered
+    around the MoE call whenever tuning or a bucket list is active, the MoE is
+    tuned and looked up with its own buckets; otherwise its mapper already
+    applies. Like the GEMM contexts, tune_mode=False keeps the enclosing tuning
+    state and the enclosing settings are restored on exit.
+    """
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.autotuner import autotune as fi_autotune
+    from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+
+    tuner = AutoTuner.get()
+    if not tuner.is_tuning_mode and tuner._override_tuning_buckets is None:
+        return contextlib.nullcontext()
+    return fi_autotune(
+        False,
+        tuning_buckets=tuple(get_hybrid_num_tokens_buckets(tune_max_num_tokens)),
+        round_up=True,
+    )
+
+
+def flashinfer_moe_call(fn, /, *args, tune_max_num_tokens: int = 8192, **kwargs):
+    """Call a FlashInfer TRT-LLM MoE function (whose tune_max_num_tokens default
+    is 8192) under its own M buckets; see flashinfer_moe_bucket_context."""
+    with flashinfer_moe_bucket_context(tune_max_num_tokens):
+        return fn(*args, tune_max_num_tokens=tune_max_num_tokens, **kwargs)
+
+
 def flashinfer_bf16_mm(
     a: torch.Tensor,
     b: torch.Tensor,

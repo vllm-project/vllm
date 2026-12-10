@@ -467,3 +467,205 @@ def test_fp4_buckets_keep_bf16_and_moe_isolated(tuner, monkeypatch):
     assert tuner.bf16(20) == _best(24)
     assert at._override_tuning_buckets is None and not at.is_tuning_mode
     assert sum(len(v) for v in tuner.profiled.values()) == calls
+
+
+# --- TRT-LLM MoE: tune_max_num_tokens = fi_moe_largest_bucket(...) ---------
+
+
+def _moe_config_like_flashinfer(tune_max: int) -> TuningConfig:
+    """The M spec of FlashInfer's TRT-LLM MoE tuning config
+    (flashinfer.fused_moe.shared.tuning.make_moe_tuning_config)."""
+    return TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                (0,),
+                (0,),
+                get_hybrid_num_tokens_buckets(tune_max, 1),
+                make_hybrid_bucket_mapper(tune_max),
+            ),
+        )
+    )
+
+
+def test_moe_test_config_matches_flashinfer():
+    import inspect
+
+    from flashinfer.fused_moe.shared import tuning
+
+    src = inspect.getsource(tuning.make_moe_tuning_config)
+    assert "get_hybrid_num_tokens_buckets(tune_max_num_tokens, 1)" in src
+    assert "make_hybrid_bucket_mapper(tune_max_num_tokens)" in src
+
+
+def _fake_moe(t):
+    """A FlashInfer TRT-LLM MoE function: selects with its own config for the
+    given tune_max_num_tokens (FlashInfer's default 8192)."""
+
+    def moe(hidden_states, tune_max_num_tokens: int = 8192, **kwargs):
+        return t.choose(
+            "trtllm_moe",
+            hidden_states.shape[0],
+            _moe_config_like_flashinfer(tune_max_num_tokens),
+        )
+
+    return moe
+
+
+def _moe_warmup(t, monkeypatch, max_tokens, dp, fixed, bf16_pass=True):
+    """VLLM's warmup order: the dummy-run passes under the hybrid buckets of
+    the largest M, then the CuTe-DSL BF16 pass. Each forward calls the MoE with
+    the gathered tokens of all DP ranks and tune_max from
+    fi_moe_largest_bucket(); `fixed` routes it through flashinfer_moe_call."""
+    from types import SimpleNamespace as NS
+
+    from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
+
+    # Set at UnquantizedLinearMethod init, before the warmup.
+    fi_utils.set_flashinfer_cutedsl_bf16_buckets(BF16_BUCKETS)
+    moe_config = NS(max_num_tokens=max_tokens, dp_size=dp, elastic_ep_max_dp_size=None)
+    tune_max = fi_moe_largest_bucket(moe_config)
+    moe = _fake_moe(t)
+
+    def call_moe(m):
+        x = torch.empty(m * dp, K)
+        if fixed:
+            return fi_utils.flashinfer_moe_call(moe, x, tune_max_num_tokens=tune_max)
+        return moe(x, tune_max_num_tokens=tune_max)
+
+    def dummy_run(num_tokens, **kwargs):
+        t.bf16(min(num_tokens, 32))
+        call_moe(num_tokens)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.deepseek_v41.attention",
+        NS(autotune_indexer_wq_b=lambda model, n: None),
+    )
+    monkeypatch.setattr(
+        fi_utils, "is_flashinfer_cutedsl_bf16_gemm_supported", lambda: True
+    )
+    runner = NS(
+        scheduler_config=NS(max_num_batched_tokens=max_tokens),
+        speculator=None,
+        max_num_reqs=1024,
+        max_num_tokens=max_tokens,
+        get_model=lambda: NS(modules=lambda: []),
+        vllm_config=NS(
+            kernel_config=NS(linear_backend="auto"),
+            compilation_config=NS(cudagraph_capture_sizes=CAPTURE_SIZES),
+        ),
+        _dummy_run=dummy_run,
+    )
+    warmup._run_flashinfer_autotune_dummy_runs(runner)
+    if bf16_pass:  # SM100 with linear_backend auto or flashinfer_cutedsl
+        warmup._run_flashinfer_cutedsl_bf16_autotune(runner)
+    return tune_max, call_moe
+
+
+@pytest.mark.parametrize(
+    "max_tokens,dp,m",
+    [(6144, 1, 6000), (8192, 1, 6000), (21504, 1, 20000), (6144, 2, 5000)],
+)
+@pytest.mark.parametrize("bf16_pass", [False, True], ids=["no-bf16-pass", "bf16-pass"])
+@pytest.mark.parametrize("fixed", [False, True], ids=["original", "fixed"])
+def test_moe_serving_finds_the_winner_of_its_bucket(
+    tuner, monkeypatch, max_tokens, dp, m, fixed, bf16_pass
+):
+    """The MoE maps M with make_hybrid_bucket_mapper(tune_max), tune_max =
+    fi_moe_largest_bucket() >= 8192 (x DP). Tuned under the warmup's hybrid
+    buckets of the dummy-run size, its winners were keyed by those (6144); with
+    its own buckets they are keyed as serving maps M (8192, 12288 with DP=2).
+    Without the fix the CuTe-DSL BF16 pass (when it runs) hides the miss: it
+    tunes with no bucket list, so the MoE called there profiles all its own
+    buckets up to tune_max."""
+    tune_max, call_moe = _moe_warmup(
+        tuner, monkeypatch, max_tokens, dp, fixed, bf16_pass
+    )
+    calls = sum(len(v) for v in tuner.profiled.values())
+    own_key = make_hybrid_bucket_mapper(tune_max)(m * dp)
+    tactic = call_moe(m)  # serving: no context, tuning off
+    consistent = (
+        get_hybrid_num_tokens_buckets(max_tokens)[-1] == tune_max or fixed or bf16_pass
+    )
+    if consistent:
+        assert tactic == _best(own_key), (tune_max, own_key)
+    else:
+        assert tactic == -1, (tune_max, own_key)  # the reported miss
+    assert sum(len(v) for v in tuner.profiled.values()) == calls  # no profiling
+    at = AutoTuner.get()
+    assert not at.is_tuning_mode and at._override_tuning_buckets is None
+    # BF16 keeps its CUDA graph sizes.
+    assert fi_utils.get_flashinfer_cutedsl_bf16_buckets() == BF16_BUCKETS
+    assert sorted(set(tuner.profiled["bf16_gemm"])) == list(BF16_BUCKETS)
+    if fixed:  # the MoE is profiled at its own buckets only
+        assert set(tuner.profiled["trtllm_moe"]) <= set(
+            get_hybrid_num_tokens_buckets(tune_max, 1)
+        )
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_moe_winner_after_saving_and_loading(tuner, monkeypatch, tmp_path, version):
+    from flashinfer.autotune_cache import autotune_v2
+
+    for target in (
+        "flashinfer.autotuner._collect_metadata",
+        "flashinfer.autotuner.autotuner._collect_metadata",
+    ):
+        monkeypatch.setattr(target, lambda: {"test": "moe-buckets"})
+    if version == "v1":
+        tune_max, call_moe = _moe_warmup(tuner, monkeypatch, 6144, 1, True, False)
+        AutoTuner.get().save_configs(str(tmp_path / "v1.json"))
+    else:
+        with autotune_v2(cache_root=tmp_path / "v2"):
+            tune_max, call_moe = _moe_warmup(tuner, monkeypatch, 6144, 1, True, False)
+    calls = sum(len(v) for v in tuner.profiled.values())
+    tuner.new_process()
+    if version == "v1":
+        assert AutoTuner.get().load_configs(str(tmp_path / "v1.json"))
+    else:
+        with autotune_v2(mode="replay", cache_root=tmp_path / "v2"):
+            pass
+    assert tune_max == 8192
+    assert call_moe(6000) == _best(8192)
+    assert call_moe(3000) == _best(3072)
+    assert sum(len(v) for v in tuner.profiled.values()) == calls
+
+
+def test_moe_context_matches_its_own_mapper():
+    """get_hybrid_num_tokens_buckets(T) with round_up maps every M exactly like
+    make_hybrid_bucket_mapper(T), so the context changes no lookup key."""
+    from flashinfer.autotuner import make_bucket_mapper
+
+    for tune_max in (8192, 12288, 21504, 6000):
+        listed = make_bucket_mapper(
+            tuple(get_hybrid_num_tokens_buckets(tune_max, 1)), round_map=True
+        )
+        own = make_hybrid_bucket_mapper(tune_max)
+        for m in range(1, 2 * tune_max, 7):
+            assert listed(m) == own(m), (tune_max, m)
+
+
+def test_every_trtllm_moe_call_uses_its_own_buckets():
+    """Every FlashInfer TRT-LLM MoE call of vLLM's TRT-LLM experts goes through
+    flashinfer_moe_call."""
+    import ast
+    import pathlib
+
+    import vllm.model_executor.layers.fused_moe.experts as experts
+
+    root = pathlib.Path(experts.__file__).parent
+    for name in (
+        "trtllm_nvfp4_moe",
+        "trtllm_fp8_moe",
+        "trtllm_bf16_moe",
+        "trtllm_lora_moe",
+    ):
+        tree = ast.parse((root / f"{name}.py").read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            fname = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+            assert not (fname.startswith("trtllm_") and fname.endswith("_moe")), (
+                f"{name}.py:{node.lineno} calls {fname} directly"
+            )

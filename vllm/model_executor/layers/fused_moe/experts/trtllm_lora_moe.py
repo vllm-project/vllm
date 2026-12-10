@@ -51,7 +51,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    flashinfer_moe_call,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 
 @triton.jit
@@ -550,7 +553,8 @@ class TrtLlmBf16LoRAExperts(_TrtLlmLoRAExpertsBase):
         # Without a delta (base path), run do_finalize=True and hand flashinfer
         # the caller's buffer via output= so it finalizes in place -- no copy.
         do_finalize = gemm1_lora_delta is None
-        ret = flashinfer.fused_moe.trtllm_bf16_routed_moe(
+        ret = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_bf16_routed_moe,
             topk_ids=topk_ids_and_weights,
             hidden_states=hidden_states,
             gemm1_weights=view_as_block_major_k(w1),
@@ -698,7 +702,8 @@ class TrtLlmMxfp4LoRAExperts(_TrtLlmLoRAExpertsBase, TrtLlmMxfp4ExpertsBase):
         topk_ids, topk_weights = topk_ids_and_weights
         # See TrtLlmBf16LoRAExperts.invoke_routed_moe for the return contract.
         do_finalize = gemm1_lora_delta is None
-        ret = trtllm_fp4_block_scale_routed_moe(
+        ret = flashinfer_moe_call(
+            trtllm_fp4_block_scale_routed_moe,
             topk_ids=(topk_ids.to(torch.int32), topk_weights),
             routing_bias=None,
             hidden_states=hidden_states,
