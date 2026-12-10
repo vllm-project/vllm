@@ -1543,6 +1543,7 @@ class _TestReplaySSMMixer(MambaMixer2):
         self.use_replayssm = True
         self.use_flashinfer_replayssm = backend == MambaBackendEnum.FLASHINFER
         self.use_replayssm_trackers = self.use_flashinfer_replayssm
+        self.ssm_state_quantized = False
         self.mamba_config = MambaConfig(backend=backend)
         self.cache_config = SimpleNamespace(enable_prefix_caching=True)
 

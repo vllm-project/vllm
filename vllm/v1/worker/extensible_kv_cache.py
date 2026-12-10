@@ -611,7 +611,10 @@ def extend_kv_cache(
         kv_cache.committed_memory(allocated.memory),
     )
     runner.kv_connector = get_kv_connector(
-        runner.vllm_config, runner.kv_caches_by_layer
+        runner.vllm_config,
+        runner.kv_cache_config,
+        runner.kv_caches_by_layer,
+        runner.output_copy_stream,
     )
 
 

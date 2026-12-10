@@ -171,7 +171,7 @@ def active_cpu_offload_connector(dist_init):
     worker = connector.worker_handler
     assert worker is not None
     try:
-        active = ActiveKVConnector(config, kv_caches)
+        active = ActiveKVConnector(config, cache_config, kv_caches, torch.cuda.Stream())
         assert worker.cpu_kv_caches is not None
         (cpu,) = worker.cpu_kv_caches.values()
         yield active, connector, gpu, cpu
