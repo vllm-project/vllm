@@ -565,6 +565,7 @@ def test_snapshot_create_cli_accepts_only_pinned_compact_mode(
         ("spec_model", "draft-model", "does not support speculative decoding"),
         ("spec_tokens", 3, "does not support speculative decoding"),
         ("checkpoint_prepare_on_startup", True, "checkpoint-prepare-on-startup"),
+        ("checkpoint_release_weights", True, "checkpoint-release-weights"),
         ("kv_transfer_config", {}, "kv-transfer-config"),
         (
             "distributed_executor_backend",
