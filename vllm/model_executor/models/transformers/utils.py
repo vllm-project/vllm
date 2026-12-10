@@ -36,6 +36,7 @@ from typing import (
 import torch
 from torch import nn
 from transformers import AutoModel
+from transformers.models.auto import modeling_auto
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.conv import Conv2dLayer, Conv3dLayer
@@ -50,6 +51,8 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.transformers_utils.config import iter_rope_parameters
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedConfig
+
     from vllm.compilation.decorators import DynamicArgDims
     from vllm.config import ModelConfig, VllmConfig
     from vllm.config.pooler import SequencePoolingType
@@ -57,6 +60,21 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def map_extended_config(config: "PreTrainedConfig") -> None:
+    """Map a remote config that only extends a Transformers config to that config's
+    model, in every Auto class the remote code has no model of its own for."""
+    config_cls = type(config)
+    auto_map = getattr(config, "auto_map", None) or {}
+    auto_classes = [v for v in vars(modeling_auto).values() if isinstance(v, type)]
+    for auto_cls in auto_classes:
+        mapping = getattr(auto_cls, "_model_mapping", None)
+        if mapping is None or auto_cls.__name__ in auto_map:
+            continue
+        parent = next((cls for cls in config_cls.__mro__ if cls in mapping), None)
+        if parent not in (None, config_cls):
+            mapping.register(config_cls, mapping[parent], exist_ok=True)
 
 
 # Copied from `accelerate`

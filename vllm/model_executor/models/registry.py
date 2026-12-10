@@ -229,7 +229,6 @@ _EMBEDDING_MODELS = {
     "Gemma3TextModel": ("gemma3", "Gemma3Model"),
     "GteNewModel": ("bert_with_rope", "GteNewModel"),
     "Lfm2BidirectionalModel": ("lfm2", "Lfm2BidirectionalModel"),
-    "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
     "NomicBertModel": ("bert_with_rope", "NomicBertModel"),
     "RobertaForMaskedLM": ("roberta", "RobertaEmbeddingModel"),
@@ -315,10 +314,6 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
     "GteNewForSequenceClassification": (
         "bert_with_rope",
         "GteNewForSequenceClassification",
-    ),
-    "LlamaBidirectionalForSequenceClassification": (
-        "llama",
-        "LlamaBidirectionalForSequenceClassification",
     ),
     "ModernBertForSequenceClassification": (
         "modernbert",
@@ -847,8 +842,14 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "GteModel": ("transformers", "TransformersEmbeddingModel"),
     "JinaEmbeddingsV3Model": ("transformers", "TransformersEmbeddingModel"),
     "LlamaModel": ("transformers", "TransformersEmbeddingModel"),
+    "LlamaBidirectionalModel": ("transformers", "TransformersEmbeddingModel"),
     "MistralModel": ("transformers", "TransformersEmbeddingModel"),
     "Qwen2Model": ("transformers", "TransformersEmbeddingModel"),
+    # Sequence classification models
+    "LlamaBidirectionalForSequenceClassification": (
+        "transformers",
+        "TransformersForSequenceClassification",
+    ),
     # Multimodal models
     "AriaForConditionalGeneration": (
         "transformers",
