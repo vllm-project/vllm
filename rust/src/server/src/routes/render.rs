@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
@@ -16,7 +17,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_text::TextRequest;
+use vllm_metrics::RenderRequestType;
+use vllm_text::{PreparedTextRequest, TextRequest};
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
@@ -106,9 +108,20 @@ async fn list_models(State(state): State<Arc<RenderState>>) -> Json<ListModelsRe
     })
 }
 
-fn lower_render_request(
+/// Tokenize and lower one rendered request, which also checks the prompt
+/// against the context window.
+fn prepare_render_request(
     state: &impl RenderContext,
     text_request: TextRequest,
+) -> Result<PreparedTextRequest, ApiError> {
+    state
+        .text_processor()
+        .prepare(text_request)
+        .map_err(|error| text_request_error("failed to prepare render request", error))
+}
+
+fn lower_render_request(
+    prepared: PreparedTextRequest,
     model: String,
     n: Option<u32>,
     stream: bool,
@@ -116,10 +129,6 @@ fn lower_render_request(
     return_token_ids: Option<bool>,
     mm_payload: MmPayload,
 ) -> Result<GenerateRequest, ApiError> {
-    let prepared = state
-        .text_processor()
-        .prepare(text_request)
-        .map_err(|error| text_request_error("failed to prepare render request", error))?;
     let token_ids = prepared.generate_request.prompt_token_ids;
     let features = (prepared.generate_request.mm_features)
         .filter(|features| !features.is_empty())
@@ -243,6 +252,7 @@ pub(crate) async fn render_chat<S: RenderContext>(
         chat_request,
         model,
     } = lower_chat_render_request(state.as_ref(), body, &headers).await?;
+    let render_start = Instant::now();
     let text_request = state
         .chat_processor()
         // The parallel samples of `n` are the generate request's to fan out;
@@ -251,9 +261,10 @@ pub(crate) async fn render_chat<S: RenderContext>(
         .await
         .map_err(|error| chat_request_error("failed to prepare render chat request", error))?
         .text_request;
+    let prepared = prepare_render_request(state.as_ref(), text_request)?;
+    state.observe_render_duration(RenderRequestType::Chat, render_start);
     Ok(Json(lower_render_request(
-        state.as_ref(),
-        text_request,
+        prepared,
         model,
         n,
         stream,
@@ -308,15 +319,18 @@ pub(crate) async fn render_messages<S: RenderContext>(
         state.text_processor().max_model_len(),
     )?;
     let stream = chat_request.intermediate;
+    let render_start = Instant::now();
     let text_request = state
         .chat_processor()
         .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
         .await
         .map_err(|error| chat_request_error("failed to prepare render Messages request", error))?
         .text_request;
+    let prepared = prepare_render_request(state.as_ref(), text_request)?;
+    // Python renders the chat request the Messages conversion produces.
+    state.observe_render_duration(RenderRequestType::Chat, render_start);
     Ok(Json(lower_render_request(
-        state.as_ref(),
-        text_request,
+        prepared,
         model,
         None,
         stream,
@@ -374,6 +388,7 @@ pub(crate) async fn render_responses<S: RenderContext>(
         state.text_processor().max_model_len(),
     )?;
     let stream = chat_request.intermediate;
+    // Like Python's `render_responses`, this records no render duration.
     let text_request = state
         .chat_processor()
         .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
@@ -381,8 +396,7 @@ pub(crate) async fn render_responses<S: RenderContext>(
         .map_err(|error| chat_request_error("failed to prepare render Responses request", error))?
         .text_request;
     Ok(Json(lower_render_request(
-        state.as_ref(),
-        text_request,
+        prepare_render_request(state.as_ref(), text_request)?,
         model,
         None,
         stream,
@@ -408,6 +422,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
     let stream_options = body.stream_options.clone();
     let return_token_ids = body.return_token_ids;
     let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
+    let render_start = Instant::now();
     let text_requests =
         lower_completion_request(body, &lora_resolution, request_context, state.as_ref())?;
     for text_request in &text_requests {
@@ -422,8 +437,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
         .into_iter()
         .map(|text_request| {
             lower_render_request(
-                state.as_ref(),
-                text_request,
+                prepare_render_request(state.as_ref(), text_request)?,
                 model.clone(),
                 n,
                 stream,
@@ -433,5 +447,7 @@ pub(crate) async fn render_completion<S: RenderContext>(
             )
         })
         .collect::<Result<_, _>>()?;
+    // Like Python, one render per request, however many prompts it has.
+    state.observe_render_duration(RenderRequestType::Completion, render_start);
     Ok(Json(generate_requests))
 }
