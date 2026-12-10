@@ -268,8 +268,8 @@ class DecodeBenchConnectorScheduler:
             _get_startup_fill_group_ids(kv_cache_config) if self.startup_fill else set()
         )
         # Groups that opted out of external KV transfer (e.g. the HiSparse
-        # hot/resident tiers) are ephemeral per-request replicas rebuilt from
-        # their transferable source group after a connector load; there is
+        # hot/device tiers) are ephemeral per-request replicas rebuilt from
+        # their transferable host group after a connector load; there is
         # nothing for this connector to fill in them.
         self._non_transfer_group_ids = {
             group_idx
