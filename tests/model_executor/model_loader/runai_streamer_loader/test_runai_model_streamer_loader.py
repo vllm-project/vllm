@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import logging
 import os
 import types
 from datetime import timedelta
@@ -12,7 +13,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from tests.utils import create_new_process_for_each_test
+from tests.utils import create_new_process_for_each_test, multi_gpu_test
 from vllm import SamplingParams
 from vllm.config.load import LoadConfig
 from vllm.model_executor.model_loader import get_model_loader
@@ -84,6 +85,75 @@ def test_runai_model_loader_download_files(vllm_runner):
     with vllm_runner(test_model, load_format=load_format) as llm:
         deserialized_outputs = llm.generate(prompts, sampling_params)
         assert deserialized_outputs
+
+
+def _snapshot_runai_experts(model):
+    return {
+        name: param.detach().cpu()
+        for name, param in model.named_parameters()
+        if ".routed_experts." in name
+    }
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("distributed", [False, True], ids=["independent", "broadcast"])
+def test_runai_ep_weight_filter(
+    vllm_runner, tmp_path, caplog_mp_spawn, enable_pickle, monkeypatch, distributed
+):
+    """Dispatch only local expert weights while preserving EP parameters."""
+    from transformers import MixtralConfig, MixtralForCausalLM
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        MixtralForCausalLM(
+            MixtralConfig(
+                num_hidden_layers=1,
+                num_local_experts=4,
+                num_experts_per_tok=2,
+                hidden_size=128,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                vocab_size=32,
+            )
+        ).to(torch.bfloat16).save_pretrained(tmp_path / "checkpoint")
+
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "0")
+    monkeypatch.setenv("VLLM_ALLREDUCE_USE_FLASHINFER", "0")
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    sampling = SamplingParams(temperature=0, max_tokens=4, detokenize=False)
+    expert_weights = []
+    outputs = []
+    for enabled in (False, True):
+        with (
+            caplog_mp_spawn(logging.INFO) as logs,
+            vllm_runner(
+                str(tmp_path / "checkpoint"),
+                load_format="runai_streamer",
+                model_loader_extra_config={"distributed": distributed},
+                tensor_parallel_size=2,
+                enable_expert_parallel=True,
+                enable_ep_weight_filter=enabled,
+                skip_tokenizer_init=True,
+                dtype="bfloat16",
+                moe_backend="triton",
+                enforce_eager=True,
+                max_model_len=32,
+                max_num_seqs=4,
+                kv_cache_memory_bytes=32 << 20,
+            ) as runner,
+        ):
+            parameters = runner.apply_model(_snapshot_runai_experts)
+            assert len(parameters) == 2 and all(parameters)
+            expert_weights.append(parameters)
+            outputs.append(runner.generate([[1, 7, 8, 9]], sampling))
+        assert logs.text.count("RunAI EP weight filter: skipped 6 ") == (
+            2 if enabled else 0
+        )
+
+    torch.testing.assert_close(*expert_weights, rtol=0, atol=0)
+    assert outputs[0] == outputs[1]
 
 
 # In-process MTP compilation must not retain GPU resources in the pytest worker.
