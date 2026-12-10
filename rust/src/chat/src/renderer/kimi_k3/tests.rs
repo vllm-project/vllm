@@ -20,7 +20,10 @@ use crate::renderer::kimi_k3::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, O
 use crate::renderer::test_utils::{
     FixtureRequestOptions, fixture_chat_request, tool_declaration_request, tool_search_request,
 };
-use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode, OperatorRole};
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatTool, ChatToolChoice, GenerationPromptMode, OperatorRole,
+    ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 const OPEN_ID: u32 = 256;
@@ -115,6 +118,200 @@ fn render_request(request: &crate::request::ChatRequest) -> String {
     let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
     let token_ids = render_token_ids(request, tokenizer.clone());
     tokenizer.decode(&token_ids, false).unwrap()
+}
+
+fn continuation_request(prefix: &str, thinking: bool) -> crate::ChatRequest {
+    let mut request = crate::ChatRequest::for_test();
+    request.messages.push(ChatMessage::assistant_text(prefix));
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+    if !thinking {
+        request.chat_options.template_kwargs.insert("thinking".into(), json!(false));
+    }
+    request
+}
+
+#[test]
+fn continue_final_assistant_preserves_prefix_and_leaves_response_open() {
+    for thinking in [true, false] {
+        for prefix in ["BEGIN:", " Answer: ", " "] {
+            let request = continuation_request(prefix, thinking);
+            let mut history = request.clone();
+            history.messages.pop();
+            history.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
+            assert_eq!(
+                render_request(&request),
+                format!(
+                    "{}<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>{prefix}",
+                    render_request(&history)
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn continue_final_assistant_preserves_non_empty_reasoning() {
+    for thinking in [false, true] {
+        for reasoning in [" reason ", " \n\t", ""] {
+            let mut request = continuation_request("unused", thinking);
+            *request.messages.last_mut().unwrap() = ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: reasoning.into(),
+                },
+                AssistantContentBlock::Text {
+                    text: "BEGIN:".into(),
+                    phase: None,
+                },
+                AssistantContentBlock::Text {
+                    text: " ".into(),
+                    phase: None,
+                },
+            ]);
+            let think = if thinking && !reasoning.is_empty() {
+                format!("<|open|>think<|sep|>{reasoning}<|close|>think<|sep|>")
+            } else {
+                String::new()
+            };
+            let tokenizer = Arc::new(test_tokenizer());
+            for variant in [KimiK3Variant::K3, KimiK3Variant::K31] {
+                let rendered =
+                    KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), variant)
+                        .render(&request)
+                        .unwrap();
+                let prompt =
+                    tokenizer.decode(&rendered.prompt.into_token_ids().unwrap(), false).unwrap();
+                assert!(prompt.ends_with(&format!(
+                    "<|open|>message role=\"assistant\"<|sep|>{think}<|open|>response<|sep|>BEGIN: "
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn continue_final_assistant_reasoning_only_or_empty_leaves_channel_open() {
+    let tokenizer = Arc::new(test_tokenizer());
+    for thinking in [true, false] {
+        for reasoning in [" Step 1. ", "", " \n\t"] {
+            let mut request = continuation_request("", thinking);
+            *request.messages.last_mut().unwrap() = ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: reasoning.into(),
+                },
+                AssistantContentBlock::Text {
+                    text: String::new(),
+                    phase: None,
+                },
+            ]);
+            let channel = if thinking { "think" } else { "response" };
+            let text = if thinking && !reasoning.is_empty() {
+                reasoning
+            } else {
+                ""
+            };
+            for variant in [KimiK3Variant::K3, KimiK3Variant::K31] {
+                let rendered =
+                    KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), variant)
+                        .render(&request)
+                        .unwrap();
+                assert!(rendered.media_order.as_ref().unwrap().is_empty());
+                let prompt =
+                    tokenizer.decode(&rendered.prompt.into_token_ids().unwrap(), false).unwrap();
+                assert!(prompt.ends_with(&format!(
+                    "<|open|>message role=\"assistant\"<|sep|><|open|>{channel}<|sep|>{text}"
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn continue_final_assistant_follows_tool_choice_and_response_format() {
+    for choice in [ChatToolChoice::Required, ChatToolChoice::None] {
+        for reasoning_only in [false, true] {
+            let mut request = continuation_request("BEGIN:", true);
+            if reasoning_only {
+                *request.messages.last_mut().unwrap() =
+                    ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                        text: "Step 1. ".into(),
+                    }]);
+            }
+            request.chat_options.response_format = Some(json!({"type": "json_object"}));
+            let tools = vec![ChatTool {
+                name: "lookup".into(),
+                description: None,
+                parameters: json!({"type": "object"}),
+                strict: None,
+                defer_loading: None,
+            }];
+            request.tool_context =
+                ResolvedToolContext::new(&request.messages, tools, Some(choice.clone()), true)
+                    .unwrap();
+            let prompt = render_request(&request);
+            let assistant = prompt.rfind("<|open|>message role=\"assistant\"").unwrap();
+            assert!(prompt.find("type=\"tool-choice\"").unwrap() < assistant);
+            assert!(prompt.find("type=\"response-format\"").unwrap() < assistant);
+            assert!(prompt.ends_with(if reasoning_only {
+                "<|open|>think<|sep|>Step 1. "
+            } else {
+                "<|open|>response<|sep|>BEGIN:"
+            }));
+        }
+    }
+}
+
+#[test]
+fn continue_final_assistant_rejects_tool_calls_and_non_assistant() {
+    let renderer = KimiK3ChatRenderer::new(
+        Arc::new(test_tokenizer()),
+        Default::default(),
+        KimiK3Variant::K3,
+    );
+    let call = AssistantContentBlock::ToolCall(AssistantToolCall {
+        id: "call".into(),
+        name: "lookup".into(),
+        arguments: "{}".into(),
+    });
+    for content in [
+        vec![call.clone()],
+        vec![
+            call.clone(),
+            AssistantContentBlock::Text {
+                text: "BEGIN:".into(),
+                phase: None,
+            },
+        ],
+        vec![
+            call,
+            AssistantContentBlock::Reasoning {
+                text: "reason".into(),
+            },
+        ],
+    ] {
+        let mut request = continuation_request("unused", true);
+        *request.messages.last_mut().unwrap() = ChatMessage::assistant_blocks(content);
+        let error = renderer.render(&request).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::Error::InvalidContinueFinalMessage { .. }
+        ));
+        assert_eq!(
+            error.kind(),
+            crate::error::ErrorKind::invalid_param("continue_final_message")
+        );
+    }
+    for message in [
+        ChatMessage::user("hi"),
+        ChatMessage::tool_response("{}", "call"),
+    ] {
+        let mut request = continuation_request("unused", true);
+        *request.messages.last_mut().unwrap() = message;
+        let error = renderer.render(&request).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::error::ErrorKind::invalid_param("continue_final_message")
+        );
+    }
 }
 
 /// A tool result that matches no tool call, and replayed tool-call arguments
@@ -470,6 +667,12 @@ fn media_order_follows_reordered_tool_results() {
 
     let rendered = renderer.render(&request).unwrap();
     let media_order = rendered.media_order.unwrap();
+    request.messages.push(ChatMessage::assistant_text("BEGIN:"));
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
+    assert_eq!(
+        renderer.render(&request).unwrap().media_order.unwrap(),
+        media_order
+    );
     let Prompt::TokenIds(token_ids) = rendered.prompt else {
         panic!("kimi k3 renderer should return token IDs")
     };
