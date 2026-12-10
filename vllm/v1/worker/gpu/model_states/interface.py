@@ -260,6 +260,27 @@ class ModelState(ABC):
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    def full_graph_returns_outputs(self) -> bool:
+        """Whether a FULL CUDA graph of the model returns its own output
+        tensors, rather than copying them into buffers shared by all graphs."""
+        return False
+
+    def update_draft_decode_metadata(
+        self, attn_groups: list[list[AttentionGroup]], attn_metadata: dict[str, Any]
+    ) -> bool:
+        """Refresh the draft's decode attention metadata of all `attn_groups`
+        in place. False, with nothing done, to leave it to the groups' own
+        `update_draft_decode_metadata`."""
+        return False
+
+    def prepare_draft_inputs(
+        self, shared: dict[str, Any], groups: list[dict[str, Any]]
+    ) -> bool:
+        """Run `prepare_dflash_inputs(**shared, **group)` for every group of
+        the DFlash draft's KV cache. False, with nothing done, to leave it to
+        the speculator."""
+        return False
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.
 

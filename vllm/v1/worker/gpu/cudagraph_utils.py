@@ -658,6 +658,11 @@ class ModelCudaGraphManager(CudaGraphManager):
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
+        # Outputs of the FULL graphs that return their own tensors (see
+        # ModelState.full_graph_returns_outputs).
+        self.graph_outputs: dict[
+            BatchExecutionDescriptor, tuple[torch.Tensor, list[torch.Tensor]]
+        ] = {}
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
         # Rows of each non-last-stage output per captured graph; a
@@ -683,6 +688,7 @@ class ModelCudaGraphManager(CudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
+        own_outputs = model_state.full_graph_returns_outputs()
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
 
@@ -726,6 +732,11 @@ class ModelCudaGraphManager(CudaGraphManager):
                     ), "The model returned no aux hidden states."
                     hidden_states = model_output
                     aux_hidden_states = []
+                if own_outputs and torch.cuda.is_current_stream_capturing():
+                    # Keep the graph's own output tensors: stable across
+                    # replays, and no copy into the shared buffers is recorded.
+                    self.graph_outputs[desc] = (hidden_states, list(aux_hidden_states))
+                    return
                 if self.hidden_states is None:
                     self.hidden_states = persistent_like(hidden_states)
                 self.hidden_states[:num_tokens] = hidden_states
@@ -892,6 +903,13 @@ class ModelCudaGraphManager(CudaGraphManager):
             return IntermediateTensors(
                 {k: v[: rows[k]] for k, v in self.intermediate_tensors.tensors.items()}
             )
+
+        if desc in self.graph_outputs:
+            hidden_states, aux_hidden_states = self.graph_outputs[desc]
+            hidden_states = hidden_states[: desc.num_tokens]
+            if not self.use_aux_hidden_state_outputs:
+                return hidden_states
+            return hidden_states, [x[: desc.num_tokens] for x in aux_hidden_states]
 
         assert self.hidden_states is not None
         hidden_states = self.hidden_states[: desc.num_tokens]
