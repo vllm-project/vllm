@@ -104,7 +104,11 @@ class TestPauseResume:
             assert is_paused(server_url)
 
             if mode in ("abort", "wait"):
-                assert inflight.done.is_set()
+                # The engine finishes the request before it answers the pause,
+                # but its last frames travel on the stream's own connection and
+                # are read by another thread, so they can arrive after the
+                # pause response.
+                assert inflight.done.wait(timeout=30)
             else:
                 chunks_after_pause = len(inflight.chunks)
                 assert not inflight.done.wait(timeout=5)

@@ -59,6 +59,7 @@ from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
     EngineHealthState,
+    KVCacheGroupMetadata,
     PauseMode,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -425,6 +426,9 @@ class AsyncLLM(EngineClient):
             self._supported_tasks = await self.engine_core.get_supported_tasks_async()
 
         return self._supported_tasks
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self.engine_core.get_kv_cache_group_metadata()
 
     async def add_request(
         self,
@@ -939,6 +943,8 @@ class AsyncLLM(EngineClient):
                             outputs.timestamp,
                             iteration_stats,
                             weight_version=outputs.weight_version,
+                            packed_logprobs=outputs.packed_logprobs,
+                            first_output_idx=start,
                         )
                         # NOTE: RequestOutputs are pushed to their queues.
                         assert not processed_outputs.request_outputs
@@ -965,6 +971,11 @@ class AsyncLLM(EngineClient):
                             iteration_stats=iteration_stats,
                             mm_cache_stats=renderer.stat_mm_cache(),
                         )
+            except asyncio.CancelledError:
+                # Shutdown can cancel this task before it reads the client's
+                # EngineDeadError; fail in-flight requests so they don't hang.
+                output_processor.propagate_error(EngineDeadError())
+                raise
             except Exception as e:
                 if not isinstance(e, EngineDeadError):
                     logger.exception("AsyncLLM output_handler failed.")
@@ -1347,8 +1358,10 @@ class AsyncLLM(EngineClient):
 
         return fully_awake
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        refusal = await self.engine_core.checkpoint_prepare_async(mode)
+    async def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.
             await self.renderer.clear_mm_cache_async()

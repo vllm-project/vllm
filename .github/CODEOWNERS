@@ -15,6 +15,7 @@
 /vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py @tdoublep @ZJY0516 @vadiklyutiy
 /vllm/model_executor/determinism/ @yewentao256
 /vllm/model_executor/custom_op.py @shen-shanshan
+/vllm/model_executor/warmup @LopezCastroRoberto
 /vllm/ir @ProExpertProg
 /vllm/kernels/ @ProExpertProg @tjtanaa
 /vllm/kernels/helion @ProExpertProg @zou3519
@@ -218,7 +219,7 @@ mkdocs.yaml @hmellor
 
 # DeepseekV4-specific files
 /vllm/models/deepseek_v4 @zyongye
-/vllm/model_executor/layers/sparse_attn_indexer.py @zyongye
+/vllm/model_executor/layers/sparse_attn_indexer.py @zyongye @LopezCastroRoberto
 
 # Kimi-K3-specific files
 /vllm/models/kimi_k3/nvidia/kda.py @gau-nernst
@@ -240,28 +241,31 @@ mkdocs.yaml @hmellor
 /vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm90.py @gau-nernst
 /vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py @gau-nernst
 /vllm/cute_utils @gau-nernst
+/vllm/model_executor/kernels/linear/cute_dsl @LopezCastroRoberto
+/csrc/quantization @LopezCastroRoberto
+/csrc/attention/dsa @LopezCastroRoberto
 
 # ROCm related: specify owner with write access to notify AMD folks for careful code review
-/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan
-/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas
-/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas
-/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd
-/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd
-/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang
-/requirements/*rocm* @tjtanaa @AndreasKaratzas
-/tests/**/*rocm* @tjtanaa @AndreasKaratzas
-/docs/**/*rocm* @tjtanaa @hongxiayang
-/vllm/**/*quark* @tjtanaa
-/tests/**/*quark* @tjtanaa @AndreasKaratzas
-/docs/**/*quark* @tjtanaa @hongxiayang
-/vllm/**/*aiter* @tjtanaa @AndreasKaratzas
-/tests/**/*aiter* @tjtanaa @AndreasKaratzas
+/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan @Fangzhou-Ai
+/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/requirements/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*rocm* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*quark* @tjtanaa @Fangzhou-Ai
+/tests/**/*quark* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*quark* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
 
 # AMD per-model amd/ subtrees
-/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang
-/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye
+/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye @Fangzhou-Ai
 
 # TPU
 /vllm/v1/worker/tpu* @NickLucche
