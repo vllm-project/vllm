@@ -4356,46 +4356,90 @@ def test_nested_hf_overrides():
     assert model_config.hf_config.vision_config.hidden_size == 512
 
 
-_TOP_LEVEL_ROPE_WARNING = "hf_overrides sets 'rope_parameters' on the top-level"
+_TOP_LEVEL_OVERRIDE_WARNING = "hf_overrides sets "
 _ROPE = {"rope_type": "default", "rope_theta": 2_000_000.0}
 
 
-@pytest.mark.parametrize(
-    ("overrides", "warns"),
-    [
-        # The LM of a composite config reads rope_parameters from text_config.
-        ({"rope_parameters": _ROPE}, True),
-        ({"text_config": {"rope_parameters": _ROPE}}, False),
-        # Other top-level keys may be read there (e.g. quantization config),
-        # so they never warn.
-        ({"hidden_act": "gelu"}, False),
-    ],
-)
+@pytest.fixture
+def fresh_warning_once():
+    """warning_once caches by message, so an identical warning from an earlier
+    test would be swallowed, or this test's would leak into a later one."""
+    from vllm.logger import _print_warning_once
+
+    _print_warning_once.cache_clear()
+    yield
+    _print_warning_once.cache_clear()
+
+
+def _apply_overrides(caplog_vllm, hf_config, overrides) -> str:
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        ModelConfig._apply_dict_overrides(hf_config, copy.deepcopy(overrides))
+    return caplog_vllm.text
+
+
 def test_top_level_rope_override_on_composite_config_warns(
-    caplog_vllm, overrides, warns
+    caplog_vllm, fresh_warning_once
 ):
     from transformers import Qwen2VLConfig
 
+    from vllm.transformers_utils.config import uses_mrope
+
     hf_config = Qwen2VLConfig()
-    text_rope = hf_config.text_config.rope_parameters
-    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
-        ModelConfig._apply_dict_overrides(hf_config, copy.deepcopy(overrides))
-    assert (_TOP_LEVEL_ROPE_WARNING in caplog_vllm.text) == warns
-    if "rope_parameters" in overrides:
-        # The override lands on the top level, not where the LM reads it.
-        assert hf_config.rope_parameters == _ROPE
-        assert hf_config.text_config.rope_parameters == text_rope
-    elif "text_config" in overrides:
-        assert hf_config.text_config.rope_parameters == _ROPE
+    # A text config without M-RoPE sections, so the top-level value decides.
+    hf_config.text_config.rope_parameters = dict(_ROPE)
+    assert not uses_mrope(hf_config)
+
+    log = _apply_overrides(
+        caplog_vllm,
+        hf_config,
+        {"rope_parameters": {**_ROPE, "mrope_section": [16, 24, 24]}},
+    )
+
+    assert "hf_overrides sets 'rope_parameters' on the top-level" in log
+    # The text config the language model reads is unchanged, while vLLM's
+    # M-RoPE detection, which checks the top level first, now sees it.
+    assert hf_config.text_config.rope_parameters == _ROPE
+    assert uses_mrope(hf_config)
 
 
-def test_top_level_rope_override_on_plain_config_does_not_warn(caplog_vllm):
+def test_text_config_rope_override_does_not_warn(caplog_vllm, fresh_warning_once):
+    from transformers import Qwen2VLConfig
+
+    hf_config = Qwen2VLConfig()
+    log = _apply_overrides(
+        caplog_vllm, hf_config, {"text_config": {"rope_parameters": _ROPE}}
+    )
+
+    assert _TOP_LEVEL_OVERRIDE_WARNING not in log
+    assert hf_config.text_config.rope_parameters == _ROPE
+
+
+def test_top_level_quantization_override_does_not_warn(caplog_vllm, fresh_warning_once):
+    """A top-level quantization_config over a nested GPTQ one is valid (vLLM
+    reads the top level first), so it must not warn."""
+    from transformers import Qwen2VLConfig
+
+    gptq = {"quant_method": "gptq", "bits": 4, "group_size": 128}
+    awq = {"quant_method": "awq", "bits": 4, "group_size": 128}
+    hf_config = Qwen2VLConfig()
+    hf_config.text_config.quantization_config = dict(gptq)
+
+    log = _apply_overrides(caplog_vllm, hf_config, {"quantization_config": awq})
+
+    assert _TOP_LEVEL_OVERRIDE_WARNING not in log
+    assert hf_config.quantization_config == awq
+    assert hf_config.text_config.quantization_config == gptq
+
+
+def test_top_level_rope_override_on_plain_config_does_not_warn(
+    caplog_vllm, fresh_warning_once
+):
     from transformers import Qwen3Config
 
     hf_config = Qwen3Config()
-    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
-        ModelConfig._apply_dict_overrides(hf_config, {"rope_parameters": _ROPE})
-    assert _TOP_LEVEL_ROPE_WARNING not in caplog_vllm.text
+    log = _apply_overrides(caplog_vllm, hf_config, {"rope_parameters": _ROPE})
+
+    assert _TOP_LEVEL_OVERRIDE_WARNING not in log
     assert hf_config.rope_parameters == _ROPE
 
 

@@ -167,8 +167,8 @@ AttnTypeStr = Literal[
 ]
 
 
-# Fields the language model of a composite config reads only from its
-# text_config, so setting them on the top-level config has no effect.
+# Fields the language model of a composite config reads from its text_config,
+# so a top-level override does not change the language model's value.
 _TEXT_CONFIG_ONLY_OVERRIDES = ("rope_parameters",)
 
 
@@ -629,12 +629,13 @@ class ModelConfig:
                     and hasattr(text_config, key)
                 ):
                     logger.warning_once(
-                        "hf_overrides sets %r on the top-level %s, but its "
-                        "language model reads it from text_config, so this "
-                        "override does not reach it. Use hf_overrides="
-                        "{'text_config': {%r: ...}} instead.",
+                        "hf_overrides sets %r on the top-level %s. This does "
+                        "not update text_config.%s, which the language model "
+                        "reads. To change the text config, use hf_overrides="
+                        "{'text_config': {%r: ...}}.",
                         key,
                         type(config).__name__,
+                        key,
                         key,
                     )
                 setattr(config, key, value)
