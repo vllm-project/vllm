@@ -110,6 +110,48 @@ async fn post(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn load_endpoint_tracks_decision_requests() {
+    for (path, body) in [
+        (
+            "/v1/decisions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "x",
+                "questions": [{"type": "predicate", "instructions": "Is it valid?"}],
+            }),
+        ),
+        (
+            "/v1/systemone",
+            json!({
+                "state": "x",
+                "questions": {"valid": {"type": "noul", "instructions": "Is it valid?"}},
+            }),
+        ),
+    ] {
+        let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+            default_ready_response(),
+            chatml_backend(true),
+            with_probed_decisions,
+            generative_scoring_script(vec![vec![-0.1, -2.5]], Arc::default()),
+        )
+        .await;
+        let mut app = build_router(state);
+        let request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build request");
+
+        let response = app.call(request).await.expect("call app");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(server_load(&app).await, 1, "{path}");
+        drop(response);
+        assert_eq!(server_load(&app).await, 0, "{path}");
+        engine_task.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn decisions_read_each_question_from_its_label_logprobs() {
     let requests = Arc::default();
     let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
