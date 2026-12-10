@@ -20,6 +20,7 @@
 // attention output is rotated back in the reduce kernel.
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
