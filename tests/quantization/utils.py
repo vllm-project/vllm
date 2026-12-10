@@ -22,12 +22,6 @@ from vllm.config.quantization import (
 )
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-from vllm.model_executor.model_loader.reload.layerwise import (
-    _get_original_loader,
-    get_layerwise_info,
-)
-from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
 
 
@@ -191,19 +185,3 @@ def _test_online_quant_peak_mem_impl(
     assert peak_memory_gib < expected_peak_memory_gib, (
         f"{peak_memory_gib=} higher than {expected_peak_memory_gib}"
     )
-
-
-def materialize_requantization_source(layer: torch.nn.Module) -> None:
-    """Materialize the serialized (meta) weights of an online MoE layer and drop its
-    layerwise tracking, as the layerwise loader does once a layer is fully loaded,
-    for tests that load or process the layer by hand."""
-    for name, parameter in list(layer.named_parameters(recurse=False)):
-        if parameter.is_meta:
-            setattr(layer, name, materialize_meta_tensor(parameter))
-            # Parameters created without a loader were wrapped around the default.
-            original_loader = _get_original_loader(parameter)
-            if original_loader is default_weight_loader:
-                del layer._parameters[name].weight_loader
-            else:
-                layer._parameters[name].weight_loader = original_loader
-    get_layerwise_info(layer).reset()

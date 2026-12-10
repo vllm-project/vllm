@@ -258,56 +258,29 @@ def dequantize_mxfp4_e8m0(
 ) -> torch.Tensor:
     """Dequantize MXFP4 weights `[..., K // 2]` (two E2M1 values per byte, the
     even element in the low nibble) with E8M0 scales `[..., K // 32]` to
-    `[..., K]`. Values are scaled in fp32, then cast to `out_dtype`."""
+    `[..., K]`. Values are scaled in fp32, then cast to `out_dtype`.
+
+    Raises `ValueError` on a NaN (0xFF) scale or a value that overflows
+    `out_dtype`. In fp16 the smallest values underflow to zero without an error."""
+    exponent = scale.view(torch.uint8)
+    max_exponent = int(exponent.max())
+    if max_exponent == 0xFF:
+        raise ValueError("MXFP4 weights have NaN (0xFF) E8M0 scales.")
     raw = weight.view(torch.uint8)
     lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=raw.device)
     values = torch.stack((lut[(raw & 0xF).int()], lut[(raw >> 4).int()]), dim=-1).view(
         *scale.shape, _MXFP4_BLOCK_SIZE
     )
     values *= scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
-    return values.view(*raw.shape[:-1], -1).to(out_dtype)
-
-
-def dequantize_mxfp4_weight(
-    weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
-) -> torch.Tensor:
-    """Dequantize OCP MXFP4 weights exactly.
-
-    Args:
-        weight: `[..., N, K // 2]` packed E2M1 values, low nibble first.
-        scale: `[..., N, K // 32]` E8M0 scales.
-        out_dtype: The dequantized dtype. bf16 and fp32 hold every value within
-            their range exactly; in fp16 the smallest values underflow to zero
-            without an error.
-
-    Returns:
-        `[..., N, K]` values, with negative zero mapped to positive zero.
-
-    Raises:
-        ValueError: If a scale is NaN or a value overflows `out_dtype`.
-
-    """
-    exponent = scale.view(torch.uint8)
-    if (exponent == 255).any():
-        raise ValueError("MXFP4 weights have NaN (0xFF) E8M0 scales.")
-    compute_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
-    lut = torch.tensor(_E2M1_VALUES, dtype=compute_dtype, device=weight.device)
-    lut[8] = 0.0
-    raw = weight.view(torch.uint8)
-    codes = torch.stack((raw & 0xF, raw >> 4), dim=-1).flatten(-2)
-    values = lut[codes.long()].unflatten(-1, (-1, _MXFP4_BLOCK_SIZE))
-    factor = torch.ldexp(
-        torch.ones_like(values[..., :1]), exponent.int().unsqueeze(-1) - 127
-    )
-    result = (values * factor).flatten(-2).to(out_dtype)
+    out = values.view(*raw.shape[:-1], -1).to(out_dtype)
     # Only the largest scales can take a value (at most 6) past `out_dtype`.
-    may_overflow = factor > torch.finfo(out_dtype).max / 6
-    if may_overflow.any() and not result.isfinite().all():
+    may_overflow = 6 * 2.0 ** (max_exponent - 127) > torch.finfo(out_dtype).max
+    if may_overflow and not out.isfinite().all():
         raise ValueError(
             f"MXFP4 weights overflow {out_dtype}: E8M0 scales reach "
-            f"2**{int(exponent.max()) - 127}."
+            f"2**{max_exponent - 127}."
         )
-    return result
+    return out
 
 
 def dequantize_mxfp4_moe_weights(
@@ -332,16 +305,16 @@ def dequantize_mxfp4_moe_weights(
 
     """
     num_experts = w13_weight.shape[0]
-    # int64 codes, fp32 values and the `out_dtype` result per unpacked value.
+    # The fp32 nibble lookups and their stacked copy, plus the `out_dtype` result.
     expert_values = 2 * (w13_weight[0].numel() + w2_weight[0].numel())
-    expert_bytes = expert_values * (8 + 4 + out_dtype.itemsize)
+    expert_bytes = expert_values * (4 + 4 + out_dtype.itemsize)
     experts_per_chunk = max(1, _DEQUANT_CHUNK_BYTES // expert_bytes)
     for start in range(0, num_experts, experts_per_chunk):
         experts = slice(start, min(start + experts_per_chunk, num_experts))
         yield (
             experts,
-            dequantize_mxfp4_weight(w13_weight[experts], w13_scale[experts], out_dtype),
-            dequantize_mxfp4_weight(w2_weight[experts], w2_scale[experts], out_dtype),
+            dequantize_mxfp4_e8m0(w13_weight[experts], w13_scale[experts], out_dtype),
+            dequantize_mxfp4_e8m0(w2_weight[experts], w2_scale[experts], out_dtype),
         )
 
 

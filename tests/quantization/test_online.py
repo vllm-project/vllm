@@ -19,7 +19,6 @@ from tests.quantization.utils import (
     _test_online_quant_peak_mem_impl,
     is_quant_method_supported,
     load_model_without_vllm_runner,
-    materialize_requantization_source,
     quant_config_args,
 )
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
@@ -106,6 +105,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
     ModelOptNvFp4FusedMoE,
 )
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
 )
@@ -120,6 +120,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     _fp8_quant_per_channel,
     _fp8_scale,
     _is_tp_sharded,
+    _per_block_cast_to_fp8_pow2,
 )
 from vllm.model_executor.layers.quantization.online.int4 import (
     Int4PerGroup32OnlineMoEMethod,
@@ -196,12 +197,14 @@ from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.base_loader import log_online_quantization
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload.layerwise import (
+    _get_original_loader,
     finalize_layerwise_processing,
     finalize_layerwise_reload,
     get_layerwise_info,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
+from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.granitemoe import (
     GraniteMoeModel,
@@ -1121,7 +1124,7 @@ def test_online_block_fp8_requantization_removes_source_scales(
         )
         # The serialized weights start on the meta device: without materializing
         # them, the fills below are no-ops and kernels (deep_gemm) see meta tensors.
-        materialize_requantization_source(layer)
+        _materialize_requantization_source(layer)
         with torch.no_grad():
             layer.weight.fill_(1)
             layer.weight_scale.fill_(127)  # E8M0 encoding of scale 1.
@@ -1226,6 +1229,22 @@ def _serialize_nvfp4_experts(
         torch.stack(block_scales),
         torch.stack(reconstructed_weights),
     )
+
+
+def _materialize_requantization_source(layer: torch.nn.Module) -> None:
+    """Materialize the serialized (meta) weights of an online MoE layer and drop its
+    layerwise tracking, as the layerwise loader does once a layer is fully loaded,
+    for tests that load or process the layer by hand."""
+    for name, parameter in list(layer.named_parameters(recurse=False)):
+        if parameter.is_meta:
+            setattr(layer, name, materialize_meta_tensor(parameter))
+            # Parameters created without a loader were wrapped around the default.
+            original_loader = _get_original_loader(parameter)
+            if original_loader is default_weight_loader:
+                del layer._parameters[name].weight_loader
+            else:
+                layer._parameters[name].weight_loader = original_loader
+    get_layerwise_info(layer).reset()
 
 
 def _make_nvfp4_moe_source(source_format: str, moe, monkeypatch):
@@ -1374,7 +1393,7 @@ def test_weight_loading_requantization(
         layer = RowParallelLinear(output_size=64, **kwargs)
     else:
         layer = ColumnParallelLinear(output_size=64, **kwargs)
-    materialize_requantization_source(layer)
+    _materialize_requantization_source(layer)
     target = layer.quant_method
     # Online processing must remain assigned to the requested target.
     assert isinstance(target, Fp8PtpcOnlineLinearMethod)
@@ -1501,7 +1520,7 @@ def test_weight_loading_requantization_moe(
         )
 
     layer = make_layer()
-    materialize_requantization_source(layer)
+    _materialize_requantization_source(layer)
     target = layer.quant_method
     # Construction must select the override, not execute the checkpoint method.
     assert isinstance(target, Fp8PerTensorOnlineMoEMethod)
@@ -1778,7 +1797,7 @@ def test_online_requantized_moe_reload(
             params_dtype=torch.bfloat16,
             weight_loader=default_weight_loader,
         )
-        materialize_requantization_source(layer)
+        _materialize_requantization_source(layer)
         record_metadata_for_reloading(layer)
         return layer, method
 
@@ -3941,7 +3960,7 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
         # The block size the FP8 source sets on the layer describes the serialized
         # weights: the target must not inherit it in its kernel selection.
         assert source_layer.weight_block_size != block
-        materialize_requantization_source(source_layer)
+        _materialize_requantization_source(source_layer)
         assert source_layer.w13_weight.dtype == torch.float8_e4m3fn
 
         w13_fp8 = (
@@ -4180,9 +4199,9 @@ def test_mxfp4_dequant_matches_reference(reference) -> None:
     weight = torch.randint(
         0, 256, (4, 256, 512), dtype=torch.uint8, device=device, generator=gen
     )
-    # Every finite E8M0 scale; 255 is NaN.
+    # Every E8M0 scale whose values fit bf16: 255 is NaN, 253 and 254 overflow.
     scale = torch.randint(
-        0, 255, (4, 256, 32), dtype=torch.uint8, device=device, generator=gen
+        0, 253, (4, 256, 32), dtype=torch.uint8, device=device, generator=gen
     )
 
     out = dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16)
@@ -4197,6 +4216,119 @@ def test_mxfp4_dequant_matches_reference(reference) -> None:
     else:
         ref = _ocp_mxfp4_to_bf16(weight, scale)
     assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+def test_mxfp4_dequant_rejects_nan_scale_and_overflow(out_dtype) -> None:
+    # 0.5 everywhere at the largest finite E8M0 scale still fits.
+    weight = torch.full((1, 16), 0x11, dtype=torch.uint8)
+    scale = torch.full((1, 1), 254, dtype=torch.uint8)
+    out = dequantize_mxfp4_e8m0(weight, scale, out_dtype)
+    assert torch.equal(out.bfloat16(), _ocp_mxfp4_to_bf16(weight, scale))
+
+    weight[0, 0] = 0x77  # 6 * 2**127
+    with pytest.raises(ValueError, match="overflow"):
+        dequantize_mxfp4_e8m0(weight, scale, out_dtype)
+    scale[0, 0] = 255
+    with pytest.raises(ValueError, match="NaN"):
+        dequantize_mxfp4_e8m0(weight, scale, out_dtype)
+
+
+@pytest.mark.parametrize(
+    ("fp8_dtype", "fp8_max"),
+    [(torch.float8_e4m3fn, 448.0), (torch.float8_e4m3fnuz, 224.0)],
+)
+def test_block_fp8_pow2_cast_keeps_mxfp4_exact(fp8_dtype, fp8_max) -> None:
+    """Power-of-two block scales keep MXFP4 values exact when the E8M0 scales in
+    a 128x128 block span at most 2**14."""
+    gen = torch.Generator().manual_seed(0)
+    weight = torch.randint(0, 256, (288, 128), dtype=torch.uint8, generator=gen)
+    scale = torch.randint(113, 128, (288, 8), dtype=torch.uint8, generator=gen)
+    weight[0, 0], scale[0, 0] = 0x77, 127  # 6, the block maximum
+    weight[1, 0], scale[1, 0] = 0x01, 113  # 0.5 * 2**-14, the smallest value
+    # A TP shard of 288 channels, zero-padded to 384.
+    values = torch.zeros(384, 256, dtype=torch.bfloat16)
+    values[:288] = dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16)
+
+    quantized, block_scale, rounded = _per_block_cast_to_fp8_pow2(
+        values, [128, 128], fp8_dtype=fp8_dtype, fp8_max=fp8_max
+    )
+
+    assert quantized.dtype == fp8_dtype and block_scale.shape == (3, 2)
+    assert rounded == 0
+    assert torch.all(torch.frexp(block_scale).mantissa == 0.5)
+    restored = quantized.float().view(3, 128, 2, 128) * block_scale[:, None, :, None]
+    assert torch.equal(restored.view(384, 256), values.float())
+
+
+# 192 is not a multiple of the 128 block: the shard is zero-padded to 256.
+@pytest.mark.parametrize("intermediate_size", [256, 192])
+@pytest.mark.parametrize("min_e8m0", [113, 100])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
+    min_e8m0, intermediate_size, default_vllm_config, caplog_vllm, disable_log_dedup
+) -> None:
+    """MXFP4 experts targeted by `fp8_per_block` keep every value when the E8M0
+    scales of a 128x128 block span at most 2**14 (113 to 127). A wider span
+    rounds values, and the conversion warns with their number."""
+    # Triton keeps the natural weight layout, so values compare directly.
+    default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
+    quant_config = Mxfp4Config()
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        quant_config_args(moe="fp8_per_block")
+    )
+    num_experts, hidden_size = 3, 256
+    torch.manual_seed(0)
+    with torch.device(DEVICE):
+        layer = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=2,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="model.layers.0.mlp.experts",
+        ).routed_experts
+        method = layer.quant_method
+        assert isinstance(method, Fp8PerBlockOnlineMoEMethod)
+        assert isinstance(method.requantization_source, Mxfp4MoEMethod)
+        _materialize_requantization_source(layer)
+
+        source = {}
+        for name in ("w13", "w2"):
+            weight = getattr(layer, f"{name}_weight")
+            scale = getattr(layer, f"{name}_weight_scale")
+            weight.data.copy_(torch.randint(0, 256, weight.shape, dtype=torch.uint8))
+            scale.data.copy_(
+                torch.randint(min_e8m0, 128, scale.shape, dtype=torch.uint8)
+            )
+            source[name] = (weight.data.cpu(), scale.data.cpu())
+        method.process_weights_after_loading(layer)
+
+    # The source parameters are released once requantized.
+    assert not hasattr(layer, "w13_weight_scale")
+    assert not hasattr(layer, "w2_weight_scale")
+    rounded = 0
+    for name in ("w13", "w2"):
+        weight = getattr(layer, f"{name}_weight")
+        assert weight.dtype == current_platform.fp8_dtype()
+        scale = getattr(layer, f"{name}_weight_scale_inv").double().cpu()
+        scale = scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+        restored = weight.double().cpu() * scale
+        if name == "w13":
+            restored = restored.unflatten(1, (2, -1))
+        assert not restored[:, :, intermediate_size:].any()
+        reference = _ocp_mxfp4_to_bf16(*source[name]).double()
+        restored = restored[:, :, :intermediate_size].reshape(reference.shape)
+        rounded += int((restored != reference).sum())
+    warnings = [m for m in caplog_vllm.messages if "requantization rounded" in m]
+    if min_e8m0 == 113:
+        assert rounded == 0 and not warnings
+    else:
+        # The total counts the routed weights without the shard's zero padding.
+        total = 3 * num_experts * hidden_size * intermediate_size
+        assert rounded > 0 and f"rounded {rounded} of {total} routed" in warnings[0]
 
 
 @requires_aiter_gfx942
