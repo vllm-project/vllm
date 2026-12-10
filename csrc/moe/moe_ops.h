@@ -41,6 +41,17 @@ void topk_softplus_sqrt(
     const std::optional<torch::stable::Tensor>& bias_vl,
     int64_t image_sentinel_lo);
 
+#ifdef USE_CUDA
+void moe_fused_mul_sum_bf16_k8(
+    const torch::stable::Tensor& inputs,
+    const torch::stable::Tensor& topk_weights,
+    torch::stable::Tensor& outputs,
+    const std::optional<torch::stable::Tensor>& topk_ids,
+    const std::optional<torch::stable::Tensor>& expert_map,
+    const std::optional<torch::stable::Tensor>& num_valid_tokens,
+    bool use_pdl);
+#endif
+
 void moe_sum(torch::stable::Tensor& input, torch::stable::Tensor& output,
              std::optional<torch::stable::Tensor> topk_ids,
              std::optional<torch::stable::Tensor> expert_map);

@@ -5,8 +5,64 @@ import functools
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+
+@functools.cache
+def _has_moe_fused_mul_sum_cuda_op() -> bool:
+    return current_platform.has_device_capability(80) and hasattr(
+        torch.ops._moe_C, "moe_fused_mul_sum_bf16_k8"
+    )
+
+
+def _can_use_moe_fused_mul_sum_cuda(
+    inputs: torch.Tensor,
+    topk_weights: torch.Tensor,
+    outputs: torch.Tensor,
+    topk_ids: torch.Tensor | None,
+    expert_map: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
+    top_k: int,
+    hidden_size: int,
+) -> bool:
+    if not (envs.VLLM_MOE_FUSED_MUL_SUM_CUDA and _has_moe_fused_mul_sum_cuda_op()):
+        return False
+    if top_k != 8 or hidden_size <= 0 or hidden_size % 8 != 0:
+        return False
+    if (
+        not inputs.is_cuda
+        or inputs.dtype != torch.bfloat16
+        or outputs.dtype != torch.bfloat16
+        or not inputs.is_contiguous()
+        or not outputs.is_contiguous()
+        or not topk_weights.is_contiguous()
+        or topk_weights.ndim != 2
+        or topk_weights.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+    ):
+        return False
+    if topk_ids is not None and (
+        not topk_ids.is_contiguous() or topk_ids.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    if expert_map is not None and (
+        topk_ids is None
+        or not expert_map.is_contiguous()
+        or expert_map.dtype != torch.int32
+    ):
+        return False
+    if num_valid_tokens is not None and (
+        not num_valid_tokens.is_contiguous()
+        or num_valid_tokens.dtype != torch.int32
+        or num_valid_tokens.numel() != 1
+    ):
+        return False
+    return (
+        (inputs.data_ptr() & 15) == 0
+        and (outputs.data_ptr() & 15) == 0
+        and (topk_weights.data_ptr() & 15) == 0
+    )
 
 
 @triton.jit
@@ -157,6 +213,27 @@ def moe_fused_mul_sum(
         assert topk_ids.dtype in (torch.int32, torch.int64)
 
     if not isinstance(inputs, FakeTensor):
+        if _can_use_moe_fused_mul_sum_cuda(
+            inputs,
+            topk_weights,
+            outputs,
+            topk_ids,
+            expert_map,
+            num_valid_tokens,
+            top_k,
+            hidden_size,
+        ):
+            torch.ops._moe_C.moe_fused_mul_sum_bf16_k8(
+                inputs,
+                topk_weights,
+                outputs,
+                topk_ids,
+                expert_map,
+                num_valid_tokens,
+                current_platform.is_arch_support_pdl(),
+            )
+            return outputs
+
         BLOCK_K, num_warps, num_stages = _heuristic_config(
             hidden_size,
             inputs.element_size(),

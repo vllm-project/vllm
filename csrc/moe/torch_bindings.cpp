@@ -39,6 +39,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "moe_sum(Tensor input, Tensor! output, Tensor? topk_ids=None, "
       "Tensor? expert_map=None) -> ()");
 
+#ifdef USE_CUDA
+  m.def(
+      "moe_fused_mul_sum_bf16_k8("
+      "Tensor inputs, Tensor topk_weights, Tensor! outputs, "
+      "Tensor? topk_ids=None, Tensor? expert_map=None, "
+      "Tensor? num_valid_tokens=None, bool use_pdl=False) -> ()");
+#endif
+
   // Aligning the number of tokens to be processed by each expert such
   // that it is divisible by the block size.
   m.def(
@@ -172,6 +180,9 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
 #endif
   m.impl("topk_softplus_sqrt", TORCH_BOX(&topk_softplus_sqrt));
   m.impl("moe_sum", TORCH_BOX(&moe_sum));
+#ifdef USE_CUDA
+  m.impl("moe_fused_mul_sum_bf16_k8", TORCH_BOX(&moe_fused_mul_sum_bf16_k8));
+#endif
   m.impl("moe_align_block_size", TORCH_BOX(&moe_align_block_size));
 #ifdef USE_CUDA
   m.impl("fused_globalize_align_block_size",
