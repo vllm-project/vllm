@@ -67,6 +67,7 @@ pub async fn decisions(
         // Like Python, a decision runs at the default priority.
         priority: 0,
         cache_salt: request.cache_salt.clone(),
+        data_parallel_rank: ctx.data_parallel_rank,
     };
     let reads = (reads.read(&state.chat, &questions, None, &request.input.0, options))
         .instrument(span)
@@ -121,6 +122,7 @@ pub async fn systemone(
         lora_request: lora_resolution.lora_request.clone(),
         priority: request.priority,
         cache_salt: request.cache_salt.clone(),
+        data_parallel_rank: ctx.data_parallel_rank,
     };
     let state_text = request.state_text();
     let instructions = request.instructions.as_deref();
