@@ -95,13 +95,19 @@ def _bind_replayssm_rand_seeds(
 def get_replayssm_block_copy_tensors(
     forward_context: Mapping[str, Any],
 ) -> list[torch.Tensor]:
-    """Include shared trackers in scheduler block copies alongside packed pages."""
+    """Include shared trackers in scheduler block copies alongside packed pages:
+    ReplaySSM's, and those of a model's state hooks (GDP replay's)."""
     tensors: list[torch.Tensor] = []
+    hooks: dict[int, Any] = {}
     for layer in forward_context.values():
         if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
             tensors.extend(
                 (layer._replayssm_ring_start, layer._replayssm_prev_num_accepted)
             )
+        if isinstance(layer, MambaBase) and layer.state_hook is not None:
+            hooks[id(layer.state_hook)] = layer.state_hook
+    for hook in hooks.values():
+        tensors.extend(hook.block_copy_tensors())
     return tensors
 
 

@@ -12,6 +12,7 @@ checked against the layer's RMSNormGated. Needs FlashInfer with
 `gdp_conv_replay_decode` and `cake_gdp`.
 """
 
+import math
 import sys
 from types import SimpleNamespace
 
@@ -35,7 +36,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
-from .utils import make_config
+from .utils import make_config, make_kv_cache_config
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
@@ -913,6 +914,20 @@ def test_a_rebind_to_the_committed_prefix_compiles_nothing(forward_context):
 # Prefix caching: the publish after sampling.
 
 
+def _six_layers_in_three_groups():
+    """Layers 0 to 5, two per GDP group, after an attention group."""
+    return make_kv_cache_config(
+        ["attn"], ["layer0", "layer1"], ["layer2", "layer3"], ["layer4", "layer5"]
+    )
+
+
+def _with_an_attention_table(tables: list[torch.Tensor]) -> list[torch.Tensor]:
+    """The step's tables of every group: the attention group's, of another
+    width, then the GDP groups'."""
+    attention = torch.zeros_like(tables[0][:, :3])
+    return [attention, *tables]
+
+
 def _publish_case(seed: int, device: str):
     """A planned step of 300 decode rows (three 128-row chunks of the one
     program), the last 20 past the plan and some uncommitted, six GDP layers
@@ -948,6 +963,7 @@ def _publish_case(seed: int, device: str):
     for layer in range(6):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(num_blocks, conv_rows, 1, device=device))
+    trackers.initialize_kv_cache(_six_layers_in_three_groups())
     trackers.trackers.copy_(
         torch.stack(
             [
@@ -979,8 +995,7 @@ def _publish_case(seed: int, device: str):
         idx_mapping=idx_mapping.to(device),
         num_computed_tokens=computed.to(device),
         live_cols=live_cols.to(device),
-        block_tables=[ids[g].to(device) for g in range(3)],
-        layer_groups=torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.int32).to(device),
+        block_tables=_with_an_attention_table([ids[g].to(device) for g in range(3)]),
         block_size=block_size,
     )
     return trackers, publish, accepted.to(torch.int32).to(device), batch
@@ -1041,6 +1056,7 @@ def test_a_published_block_continues_like_the_live_request(forward_context):
     assert trackers is not None
     trackers.commit_after_sampling = True
     trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
+    trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
     checkpoint = (torch.randn(HEADS, 64, 128, device="cuda") * 0.05).half()
     taps = torch.randn(3, mixer.conv_dim, device="cuda").to(torch.bfloat16)
     for block in range(1, 7):
@@ -1109,7 +1125,6 @@ def test_a_published_block_continues_like_the_live_request(forward_context):
             ),
             live_cols=torch.tensor(live_cols, dtype=torch.int32, device="cuda"),
             block_tables=[torch.tensor(tables, dtype=torch.int32, device="cuda")],
-            layer_groups=torch.zeros(1, dtype=torch.int32, device="cuda"),
             block_size=16,
         )
         trackers.commit_sampled(
@@ -1130,3 +1145,194 @@ def test_a_published_block_continues_like_the_live_request(forward_context):
     torch.cuda.synchronize()
     # Every step after the first replayed the captured materialize launch.
     assert trackers._materialize_graph, "materialize was not captured"
+
+
+# ---------------------------------------------------------------------------
+# Prefix caching: the migration before the forward.
+
+_PAGE_BYTES = 640
+# A replay page's five states, of the op's dtypes and odd natural sizes,
+# packed 8-byte aligned into a block stride longer than they need, as the
+# cache packs a layer's states.
+_PAGE_LAYOUT = [
+    ((5, 7), torch.bfloat16),
+    ((2, 3, 4), torch.float32),
+    ((2, 4, 3, 2), torch.bfloat16),
+    ((2, 4, 3, 1), torch.bfloat16),
+    ((2, 4), torch.float32),
+]
+
+
+def _packed_page(num_blocks: int, generator: torch.Generator, device: str):
+    """A layer's packed page of random bytes, finite values in its states,
+    and the states as views into it."""
+    starts, offset = [], 0
+    for shape, dtype in _PAGE_LAYOUT:
+        starts.append(offset // dtype.itemsize)
+        offset = -(-(offset + math.prod(shape) * dtype.itemsize) // 8) * 8
+
+    def states(raw: torch.Tensor) -> list[torch.Tensor]:
+        return [
+            torch.as_strided(
+                raw.view(-1).view(dtype),
+                (num_blocks, *shape),
+                (_PAGE_BYTES // dtype.itemsize, *torch.empty(shape).stride()),
+                start,
+            )
+            for (shape, dtype), start in zip(_PAGE_LAYOUT, starts)
+        ]
+
+    raw = torch.randint(
+        0, 256, (num_blocks, _PAGE_BYTES), dtype=torch.uint8, generator=generator
+    )
+    for state in states(raw):
+        state.copy_(torch.randn(state.shape, generator=generator))
+    raw = raw.to(device)
+    return raw, states(raw)
+
+
+def _migrate_case(seed: int, device: str):
+    """A step of 300 batch rows (three 128-row chunks of the select kernel's
+    one program), the last 12 padding, over 8 columns of six GDP layers in
+    three KV-cache groups after an attention group. A request moves a column
+    forward or back, stays, or is new; some blocks are not allocated; a tenth
+    of the requests come from a prefix-cache hit, one block per group that
+    they share. Trackers and pages are random. Also returns how many rows
+    carry a page."""
+    generator = torch.Generator().manual_seed(seed)
+
+    def ints(low, high, size):
+        return torch.randint(low, high, size, generator=generator)
+
+    batch, padding, cols, groups = 300, 12, 8, 3
+    owned = groups * batch * cols
+    num_blocks = 1 + owned + groups
+    ids = 1 + torch.randperm(owned, generator=generator).view(groups, batch, cols)
+    unallocated = torch.rand(groups, batch, cols, generator=generator) < 0.15
+    ids = torch.where(unallocated, 0, ids).to(torch.int32)
+    src_col = ints(-1, cols, (batch,))
+    dst_col = (src_col.clamp_min(0) + ints(-1, 2, (batch,))).clamp(0, cols - 1)
+    hit = (torch.rand(batch, generator=generator) < 0.1) & (src_col >= 0)
+    rows = torch.arange(batch)
+    for group in range(groups):
+        ids[group, rows[hit], src_col[hit]] = 1 + owned + group
+    request = torch.randperm(batch, generator=generator)
+    idx_mapping = request.to(torch.int32)
+    idx_mapping[-padding:] = -1
+    src_cols = torch.zeros(batch, dtype=torch.int32)
+    dst_cols = torch.zeros(batch, dtype=torch.int32)
+    src_cols[request] = src_col.to(torch.int32)
+    dst_cols[request] = dst_col.to(torch.int32)
+
+    trackers = GdpReplayTrackers()
+    trackers.commit_after_sampling = True
+    for layer in range(6):
+        trackers.register(f"layer{layer}")
+    trackers.bind(torch.zeros(num_blocks, 12, 1, device=device))
+    trackers.initialize_kv_cache(_six_layers_in_three_groups())
+    trackers.trackers.copy_(ints(0, 50, (4, num_blocks)))
+    pages = []
+    for layer in range(6):
+        raw, states = _packed_page(num_blocks, generator, device)
+        trackers.bind_pools(layer, states)
+        pages.append(raw)
+    if device == "cuda" and seed % 2:
+        # A view one element in: the compiled kernel must not assume alignment.
+        buffer = torch.zeros(batch + 1, dtype=torch.int32)
+        buffer[1:] = idx_mapping
+        idx_mapping = buffer.to(device)[1:]
+    step = (
+        idx_mapping.to(device),
+        src_cols.to(device),
+        dst_cols.to(device),
+        _with_an_attention_table([ids[g].to(device) for g in range(groups)]),
+        batch,
+    )
+    src = torch.where(src_col >= 0, ids[0, rows, src_col.clamp_min(0)], 0)
+    dst = ids[0, rows, dst_col]
+    live = rows < batch - padding
+    carried = int((live & (src != 0) & (dst != 0) & (src != dst)).sum())
+    return trackers, pages, step, carried
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_migration_kernels_match_the_reference(seed):
+    """The migration's kernels against the CPU reference: the cursors (moved,
+    or zeroed for new requests) and every byte of every layer's packed page,
+    padding included; and the rows listed to carry a page."""
+    kernel, pages, step, carried = _migrate_case(seed, "cuda")
+    reference, reference_pages, reference_step, _ = _migrate_case(seed, "cpu")
+
+    kernel.migrate(*step)
+    reference.migrate(*reference_step)
+
+    assert int(kernel._migrate_metadata()["count"][0]) == carried
+    assert carried > 50
+    torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
+    for layer, (ours, theirs) in enumerate(zip(pages, reference_pages)):
+        assert torch.equal(ours.cpu(), theirs), f"layer {layer}"
+    for key in [("migrate", *[torch.int32] * 3), ("copy",)]:
+        assert kernel._compiled[key], f"{key[0]} took Triton's JIT launch"
+
+
+def test_a_moved_request_continues_bitwise_like_one_that_stayed(forward_context):
+    """The real op after the migration's copy. Two requests run the same
+    windows and keep the same tokens from the same post-prefill state, each
+    in its own layer and trackers with the same seeds, so their stochastic
+    rounding is the same. Every other step one moves to another block (a
+    column forward, back, or further) at whatever point of its history it
+    is, just after a flush among them; the other stays. Their outputs, and in
+    the end their pages and cursors, must match bit for bit."""
+    torch.manual_seed(7)
+    weights = _shared_weights(HEADS)
+    stayer = _replay_mixer(HEADS, "gdp_stay", weights, 4)
+    mover = _replay_mixer(HEADS, "gdp_move", weights, 4)
+    checkpoint = (torch.randn(HEADS, 64, 128, device="cuda") * 0.05).half()
+    taps = torch.randn(3, stayer.conv_dim, device="cuda").to(torch.bfloat16)
+    for mixer in (stayer, mover):
+        trackers = mixer.gdp_replay_trackers
+        assert trackers is not None
+        trackers.commit_after_sampling = True
+        trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
+        trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
+        mixer.kv_cache[1][1] = checkpoint
+        mixer.kv_cache[0][1, :3] = taps
+    stay, move = stayer.gdp_replay_trackers, mover.gdp_replay_trackers
+    assert stay is not None and move is not None
+    move.rng.copy_(stay.rng)
+    # The mover's block of each column; it starts in column 0.
+    table = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32, device="cuda")
+    path = [1, 0, 2, 3, 1, 2, 0, 3]
+    column, flushed, after_flush, mid_history = 0, False, 0, 0
+    width = _width(HEADS)
+
+    def ints(*values: int) -> torch.Tensor:
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    for step in range(STEPS):
+        if step % 2:
+            new_column = path[(step // 2) % len(path)]
+            move.migrate(ints(0), ints(column), ints(new_column), [table], 1)
+            after_flush += flushed
+            mid_history += not flushed
+            column = new_column
+        window = torch.randn(TOKENS, width, device="cuda").to(torch.bfloat16)
+        keep = ints(int(torch.randint(1, TOKENS + 1, ())))
+        bank = int(stay.ring_bank[1])
+        outputs = []
+        for mixer, block in ((stayer, 1), (mover, int(table[0, column]))):
+            blocks = torch.full((1, TOKENS), block, dtype=torch.int32, device="cuda")
+            mixer._gdn_metadata = _returning(_metadata(blocks, ints(1)))
+            out = torch.zeros(TOKENS, HEADS, 64, dtype=torch.bfloat16, device="cuda")
+            mixer._forward_replay(window.clone(), out)
+            trackers = mixer.gdp_replay_trackers
+            assert trackers is not None
+            trackers.commit_sampled(keep, 1)
+            outputs.append(out)
+        assert torch.equal(outputs[0], outputs[1]), f"step {step}"
+        flushed = int(stay.ring_bank[1]) != bank
+    final = int(table[0, column])
+    for state, (ours, theirs) in enumerate(zip(mover.kv_cache, stayer.kv_cache)):
+        assert torch.equal(ours[final], theirs[1]), f"state {state}"
+    assert move.trackers[:, final].tolist() == stay.trackers[:, 1].tolist()
+    assert after_flush and mid_history

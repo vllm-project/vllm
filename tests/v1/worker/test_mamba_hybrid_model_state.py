@@ -554,7 +554,7 @@ def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_sampled_state_hooks_commit_right_after_sampling() -> None:
+def test_state_hooks_commit_right_after_sampling() -> None:
     """Model-owned bookkeeping (GDP replay's trackers) commits each sampled
     step with every batch row; a step that sampled nothing commits nothing."""
     state = object.__new__(MambaHybridModelState)
@@ -564,7 +564,7 @@ def test_sampled_state_hooks_commit_right_after_sampling() -> None:
     state.recoverssm = None
     state._mamba_ctx = None
     hook = Mock()
-    state._sampled_hooks = [hook]
+    state._state_hooks = [hook]
     idx_mapping = torch.tensor([2, 0, 1], dtype=torch.int32, device="cuda")
     num_sampled = torch.tensor([3, 1, 0], dtype=torch.int32, device="cuda")
 
@@ -572,6 +572,50 @@ def test_sampled_state_hooks_commit_right_after_sampling() -> None:
     state.postprocess_state(idx_mapping, 0)
 
     hook.commit_sampled.assert_called_once_with(num_sampled, 3)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_state_hooks_move_their_states_after_the_align_preprocess() -> None:
+    """With prefix caching, a model's state hook moves its layers' states
+    before the forward, from the columns the align preprocess just advanced:
+    each request's last-step column and this step's, with the step's block
+    tables."""
+    state = object.__new__(MambaHybridModelState)
+    state.prefix_caching = True
+    state._mamba_ctx = Mock(block_size=16, replayssm=None)
+    state._mamba_state_idx_gpu = torch.tensor([0, -1, 2], dtype=torch.int32).cuda()
+    state._mamba_src_col_gpu = torch.full((3,), -1, dtype=torch.int32).cuda()
+    state._mamba_src_off_gpu = torch.zeros(3, dtype=torch.int32).cuda()
+    state.num_accepted_tokens_gpu = torch.tensor([3, 1, 2], dtype=torch.int32).cuda()
+    seen: dict[str, object] = {}
+
+    def migrate(idx_mapping, *, src_cols, dst_cols, block_tables, num_rows):
+        seen.update(
+            rows=idx_mapping.tolist(),
+            src=src_cols.tolist(),
+            dst=dst_cols.tolist(),
+            tables=block_tables,
+            num_rows=num_rows,
+        )
+
+    hook = Mock()
+    hook.migrate.side_effect = migrate
+    state._state_hooks = [hook]
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.tensor([2, 0], dtype=torch.int32).cuda(),
+        query_start_loc=torch.tensor([0, 8, 16], dtype=torch.int32).cuda(),
+    )
+    tables = (torch.zeros(2, 4, dtype=torch.int32).cuda(),)
+    computed = torch.tensor([14, 0, 40], dtype=torch.int32).cuda()
+
+    state.preprocess_state(batch, tables, Mock(), computed)
+
+    # Request 0's 14 + 8 tokens end in column 1; request 2's 40 + 8 stay in
+    # column 2; request 1 is not in the batch.
+    assert seen.pop("tables") is tables
+    assert seen == dict(rows=[2, 0], src=[0, -1, 2], dst=[1, -1, 2], num_rows=2)
+    state._mamba_ctx.run_fused_precopy.assert_called_once()
 
 
 def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:

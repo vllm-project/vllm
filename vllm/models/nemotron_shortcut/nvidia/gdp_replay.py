@@ -32,7 +32,7 @@ the bookkeeping stays inside a captured CUDA graph.
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -40,6 +40,10 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.mamba_utils import _memcpy_u64_tiled
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
 # The op's default flush threshold: a step with hist_len >= FLUSH_MIN folds
 # the history into the checkpoint.
@@ -61,6 +65,12 @@ _PUBLISH_BUFFERS = (
 
 # KV-cache groups one launch plans; more take a launch per chunk.
 _GROUPS_PER_LAUNCH = 8
+
+# Programs per replay state in the migration's copy, each a slice of the
+# state's bytes, so even one moving request spreads over the GPU; and the
+# 8-byte words each program copies per iteration.
+_MIGRATE_TILES = 8
+_MIGRATE_COPY_BLOCK = 1024
 
 
 @dataclass
@@ -93,11 +103,9 @@ class GdpReplayPublish:
     live_cols: torch.Tensor
     """Per request-state index: the block-table column the step ran in."""
     block_tables: Sequence[torch.Tensor]
-    """Per KV-cache group: its int32 block table, one row per batch row.
-    Every table has the same row stride."""
-    layer_groups: torch.Tensor
-    """int32, per GDP layer in model order: its group's index into
-    `block_tables`. The cursors live in the first layer's group."""
+    """The step's int32 block table of every KV-cache group, in
+    `kv_cache_config.kv_cache_groups` order, one row per batch row. The GDP
+    layers' groups share a row stride."""
     block_size: int
     """Tokens per mamba block: the state after (c + 1) * block_size tokens
     lives in column c."""
@@ -363,10 +371,9 @@ def _commit_publish_kernel(
     num_active_ptr. src_ptr / dst_ptr are [num_layers, capacity]: each layer
     takes its block ids from its group's block table (tables_ptr holds each
     group's address, layer_groups_ptr each layer's group); the cursors live
-    in the first layer's group."""
+    in the first table, the first layer's group."""
     step_batch = tl.load(step_batch_ptr)
-    first_table = tl.load(tables_ptr + tl.load(layer_groups_ptr))
-    first_table = first_table.to(tl.pointer_type(tl.int32))
+    first_table = tl.load(tables_ptr).to(tl.pointer_type(tl.int32))
     published = tl.full((), 0, tl.int32)
     for start in range(0, num_rows, BLOCK):
         rows = start + tl.arange(0, BLOCK)
@@ -437,10 +444,139 @@ def _commit_publish_kernel(
     tl.store(num_active_ptr, published)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "idx_mapping_ptr", "src_cols_ptr", "dst_cols_ptr", "tables_ptr",
+        "layer_groups_ptr", "table_stride", "trackers_ptr", "tracker_stride",
+        "src_ptr", "dst_ptr", "count_ptr", "num_rows", "num_layers", "capacity",
+    ]
+)  # fmt: skip
+def _migrate_select_kernel(
+    idx_mapping_ptr,
+    src_cols_ptr,
+    dst_cols_ptr,
+    tables_ptr,
+    layer_groups_ptr,
+    table_stride,
+    trackers_ptr,
+    tracker_stride,
+    src_ptr,
+    dst_ptr,
+    count_ptr,
+    num_rows,
+    num_layers,
+    capacity,
+    NULL_BLOCK_ID: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Prefix caching's migration, first part, with the rule of Mamba-2's
+    ReplaySSM `reset_new_slots`: a batch row whose request now runs in
+    another block (columns src_cols_ptr -> dst_cols_ptr, per request, -1 for
+    none) moves its cursors there in the first table (the first layer's
+    group), or zeroes them there if it had no block (a new request). A row
+    that moves from a block also carries its page: it is listed, in batch
+    order, in src_ptr / dst_ptr [num_layers, capacity] (each layer's block
+    ids from its group's table), with the count at count_ptr. One program,
+    as the publish."""
+    first_table = tl.load(tables_ptr).to(tl.pointer_type(tl.int32))
+    moved = tl.full((), 0, tl.int32)
+    for start in range(0, num_rows, BLOCK):
+        rows = start + tl.arange(0, BLOCK)
+        request = tl.load(idx_mapping_ptr + rows, mask=rows < num_rows, other=-1)
+        live = request >= 0
+        src_col = tl.load(src_cols_ptr + request, mask=live, other=-1)
+        dst_col = tl.load(dst_cols_ptr + request, mask=live, other=-1)
+        row_start = rows.to(tl.int64) * table_stride
+        src = tl.load(
+            first_table + row_start + src_col, mask=src_col >= 0, other=NULL_BLOCK_ID
+        )
+        dst = tl.load(
+            first_table + row_start + dst_col, mask=dst_col >= 0, other=NULL_BLOCK_ID
+        )
+        has_src = src != NULL_BLOCK_ID
+        moves = (dst != NULL_BLOCK_ID) & (~has_src | (src != dst))
+        carries = moves & has_src
+        for tracker in tl.static_range(4):
+            row = trackers_ptr + tracker * tracker_stride
+            tl.store(row + dst, tl.load(row + src, mask=carries, other=0), mask=moves)
+        flags = carries.to(tl.int32)
+        count = tl.sum(flags, 0)
+        if count > 0:
+            entry = moved + tl.cumsum(flags, 0) - flags
+            for layer in range(num_layers):
+                group = tl.load(layer_groups_ptr + layer)
+                table = tl.load(tables_ptr + group).to(tl.pointer_type(tl.int32))
+                out = layer * capacity + entry
+                tl.store(
+                    src_ptr + out,
+                    tl.load(table + row_start + src_col, mask=carries),
+                    mask=carries,
+                )
+                tl.store(
+                    dst_ptr + out,
+                    tl.load(table + row_start + dst_col, mask=carries),
+                    mask=carries,
+                )
+        moved += count
+    tl.store(count_ptr, moved)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "src_ptr", "dst_ptr", "count_ptr", "capacity", "layers_ptr", "bases_ptr",
+        "strides_ptr", "sizes_ptr",
+    ]
+)  # fmt: skip
+def _migrate_copy_kernel(
+    src_ptr,
+    dst_ptr,
+    count_ptr,
+    capacity,
+    layers_ptr,
+    bases_ptr,
+    strides_ptr,
+    sizes_ptr,
+    NULL_BLOCK_ID: tl.constexpr,
+    COPY_BLOCK: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    """The migration's second part: program (s, t) copies slice t of replay
+    state s (a layer's conv ring, checkpoint, or K / U / g ring) of every
+    listed row from its old block to its new one. A state's bytes per block
+    are its natural size, which a padded page stride can exceed."""
+    state = tl.program_id(0)
+    tile = tl.program_id(1)
+    layer = tl.load(layers_ptr + state)
+    base = tl.load(bases_ptr + state)
+    stride = tl.load(strides_ptr + state)
+    size = tl.load(sizes_ptr + state)
+    for i in range(tl.load(count_ptr)):
+        src = tl.load(src_ptr + layer * capacity + i).to(tl.int64)
+        dst = tl.load(dst_ptr + layer * capacity + i).to(tl.int64)
+        if (src != NULL_BLOCK_ID) & (dst != NULL_BLOCK_ID):
+            _memcpy_u64_tiled(
+                base + src * stride,
+                base + dst * stride,
+                size,
+                tile,
+                COPY_BLOCK_SIZE=COPY_BLOCK,
+                NUM_TILES=TILES,
+            )
+
+
 _COMMIT_CONSTANTS = dict(FLUSH_MIN=FLUSH_MIN, BLOCK=_COMMIT_BLOCK)
 _PUBLISH_CONSTANTS = dict(
     FLUSH_MIN=FLUSH_MIN, NULL_BLOCK_ID=NULL_BLOCK_ID, BLOCK=_COMMIT_BLOCK
 )
+_MIGRATE_CONSTANTS = dict(NULL_BLOCK_ID=NULL_BLOCK_ID, BLOCK=_COMMIT_BLOCK)
+_COPY_CONSTANTS = dict(
+    NULL_BLOCK_ID=NULL_BLOCK_ID, COPY_BLOCK=_MIGRATE_COPY_BLOCK, TILES=_MIGRATE_TILES
+)
+
+
+def _block_at(table: torch.Tensor, row: int, column: int) -> int:
+    """The block id at `column` of `row`; the null block for column -1."""
+    return int(table[row, column]) if column >= 0 else NULL_BLOCK_ID
 
 
 def _capture(launch: Callable[[], None]) -> torch.cuda.CUDAGraph | None:
@@ -502,11 +638,20 @@ class GdpReplayTrackers:
         dtypes; False if unavailable."""
         self.pools: dict[int, tuple[torch.Tensor, ...]] = {}
         """Each GDP layer's replay page (`gdp_replay_state_shape` order), for
-        prefix caching's publish."""
+        prefix caching's publish and migration."""
+        self.group_ids: list[int] = []
+        """The GDP layers' KV-cache groups, the first layer's first."""
+        self.layer_groups: list[int] = []
+        """Per GDP layer: its group's index into `group_ids`."""
+        self._layer_groups_device: torch.Tensor | None = None
         self._materialize_tables: tuple[torch.Tensor, ...] | None = None
         self._publish_buffers: dict[str, torch.Tensor] = {}
         """`gdp_conv_replay_materialize`'s metadata, at fixed addresses."""
-        self._block_table_ptrs: tuple[tuple[int, ...], torch.Tensor] | None = None
+        self._migrate_buffers: dict[str, torch.Tensor] = {}
+        self._pages: tuple[torch.Tensor, ...] | None = None
+        """Every replay state's layer, address, block stride and bytes per
+        block, for the migration's copy."""
+        self._block_table_ptrs: dict[tuple[int, ...], torch.Tensor] = {}
         self._materialize_graph: Any = None
         """`gdp_conv_replay_materialize`'s launch in a CUDA graph; False if it
         cannot be captured."""
@@ -561,6 +706,29 @@ class GdpReplayTrackers:
         self.pools[layer] = tuple(kv_cache)
         self._materialize_tables = None
         self._materialize_graph = None
+        self._pages = None
+
+    def initialize_kv_cache(self, kv_cache_config: "KVCacheConfig") -> None:
+        """Record each GDP layer's KV-cache group, whose block table holds
+        its blocks. The model runner calls this once the cache is laid out."""
+        group_of = {
+            name: group_id
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            for name in group.layer_names
+        }
+        missing = [name for name in self.layers if name not in group_of]
+        if missing:
+            raise ValueError(f"GDP layers {missing} are in no KV-cache group")
+        groups = [group_of[name] for name in self.layers]
+        self.group_ids = list(dict.fromkeys(groups))
+        self.layer_groups = [self.group_ids.index(group) for group in groups]
+        self._layer_groups_device = None
+
+    def block_copy_tensors(self) -> tuple[torch.Tensor, ...]:
+        """The cursors, one tensor per tracker indexed by block, for the
+        whole-block copies the scheduler asks for (a prefix-cache hit's
+        copy-on-write); the replay pages are among the cache's tensors."""
+        return tuple(self.trackers)
 
     def seed(self, layer: int) -> torch.Tensor:
         """GDP layer `layer`'s stochastic-rounding seed this step, the op's
@@ -826,49 +994,125 @@ class GdpReplayTrackers:
                 publish.idx_mapping.dtype,
                 publish.num_computed_tokens.dtype,
                 publish.live_cols.dtype,
-                publish.layer_groups.dtype,
             )
             args = (*trackers, *self._publish_args(publish), num_rows)
             args += (self.base_modulus, len(self.layers), self.base.numel())
             args += (publish.block_size,)
             # One program lists the rows to publish in batch order.
             grid = (1, 1, 1)
-        launch = self._launcher(kernel, key, args, grid, constants)
-        if launch is None:
-            kernel[grid](*args, **constants)
-        else:
-            launch[grid](*args)
+        self._launch_compiled(kernel, key, args, grid, constants)
         if publish is not None:
             self._materialize()
 
-    def _launcher(self, kernel, key: tuple, args, grid, constants) -> Any:
-        """`kernel` compiled once per `key` (kernel and argument dtypes) and
-        launched directly: about 6 us of host time per step instead of about
-        10 through Triton's JIT dispatch. None (use the JIT launch) if this
-        Triton cannot hand out its compiled kernel."""
+    def migrate(
+        self,
+        idx_mapping: torch.Tensor,
+        src_cols: torch.Tensor,
+        dst_cols: torch.Tensor,
+        block_tables: Sequence[torch.Tensor],
+        num_rows: int,
+    ) -> None:
+        """Prefix caching: before the forward, move every request whose step
+        now runs in another block there, as vLLM's align precopy does for
+        other Mamba layers (which skips GDP's). `src_cols` / `dst_cols` are,
+        per request-state index, the block-table column of its last step's
+        block (-1 for a new request) and of this step's; `block_tables` the
+        step's, every KV-cache group's, rows in batch order (`idx_mapping`
+        maps a batch row to its request; -1 for none). A request that moves
+        takes its replay page (every GDP layer's, in its group's table) and
+        its cursors along; a new one starts with zero cursors. Its block
+        changes only when it crosses a block boundary, since a step's last
+        token picks the block; a shorter step can move it back.
+
+        Only with the commit after sampling: the previous step is committed,
+        and vLLM resets a moving request's accepted count, which the commit
+        in the forward would read. On CPU (tests), a PyTorch reference."""
+        if not self.commit_after_sampling:
+            raise RuntimeError(
+                "GDP replay migrates prefix-cache states only with the commit "
+                "after sampling (VLLM_GDP_REPLAY_COMMIT=after_sampling)"
+            )
+        if self.base.numel() == 0 or num_rows == 0:
+            return
+        tables = self._group_tables(block_tables)
+        if self.base.device.type != "cuda":
+            self._migrate_cpu(idx_mapping, src_cols, dst_cols, tables, num_rows)
+            return
+        buffers = self._migrate_metadata()
+        capacity = self.base.numel()
+        args = (
+            idx_mapping,
+            src_cols,
+            dst_cols,
+            self._block_table_pointers(tables),
+            self._layer_groups_on_device(),
+            tables[0].stride(0),
+            self.trackers,
+            self.trackers.stride(0),
+            buffers["src"],
+            buffers["dst"],
+            buffers["count"],
+            num_rows,
+            len(self.layers),
+            capacity,
+        )
+        key = ("migrate", idx_mapping.dtype, src_cols.dtype, dst_cols.dtype)
+        self._launch_compiled(
+            _migrate_select_kernel, key, args, (1, 1, 1), _MIGRATE_CONSTANTS
+        )
+        pages = self._page_metadata()
+        args = (buffers["src"], buffers["dst"], buffers["count"], capacity, *pages)
+        grid = (pages[0].numel(), _MIGRATE_TILES, 1)
+        self._launch_compiled(
+            _migrate_copy_kernel, ("copy",), args, grid, _COPY_CONSTANTS
+        )
+
+    def _launch_compiled(self, kernel, key: tuple, args, grid, constants) -> None:
+        """Launch `kernel` compiled once per `key` (kernel and argument
+        dtypes), without Triton's JIT dispatch: about 6 us of host time per
+        step instead of about 10. Through the JIT if this Triton cannot hand
+        out its compiled kernel."""
         if key not in self._compiled:
             try:
                 self._compiled[key] = kernel.warmup(*args, grid=grid, **constants)
             except Exception:  # noqa: BLE001 (any Triton without warmup)
                 self._compiled[key] = False
-        return self._compiled[key] or None
+        compiled = self._compiled[key]
+        if compiled:
+            compiled[grid](*args)
+        else:
+            kernel[grid](*args, **constants)
+
+    def _group_tables(self, block_tables: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        """The block tables of the GDP layers' groups, the first layer's
+        first, out of every group's."""
+        if not self.group_ids:
+            raise RuntimeError(
+                "GDP replay's prefix caching needs the GDP layers' KV-cache "
+                "groups (initialize_kv_cache)"
+            )
+        return [block_tables[group] for group in self.group_ids]
+
+    def _layer_groups_on_device(self) -> torch.Tensor:
+        """`layer_groups`, int32 on the trackers' device."""
+        if self._layer_groups_device is None:
+            self._layer_groups_device = torch.tensor(
+                self.layer_groups, dtype=torch.int32, device=self.base.device
+            )
+        return self._layer_groups_device
 
     def _publish_args(self, publish: GdpReplayPublish) -> tuple:
         """`_commit_publish_kernel`'s publish arguments, idx_mapping through
         num_active."""
-        if publish.layer_groups.numel() != len(self.layers):
-            raise ValueError(
-                f"GDP replay's publish needs a group per GDP layer "
-                f"({len(self.layers)}); got {publish.layer_groups.numel()}"
-            )
+        tables = self._group_tables(publish.block_tables)
         buffers = self._publish_metadata()
         return (
             publish.idx_mapping,
             publish.num_computed_tokens,
             publish.live_cols,
-            self._block_table_pointers(publish.block_tables),
-            publish.layer_groups,
-            publish.block_tables[0].stride(0),
+            self._block_table_pointers(tables),
+            self._layer_groups_on_device(),
+            tables[0].stride(0),
             *(buffers[name] for name in _PUBLISH_BUFFERS),
         )
 
@@ -904,7 +1148,8 @@ class GdpReplayTrackers:
         crossed = boundary > computed - accepted
         dst_col = (boundary // publish.block_size - 1).long()
         live_col = publish.live_cols[request].long()
-        tables = [publish.block_tables[int(g)] for g in publish.layer_groups]
+        groups = self._group_tables(publish.block_tables)
+        tables = [groups[group] for group in self.layer_groups]
         dst = torch.where(
             crossed, tables[0][rows, dst_col.clamp_min(0)], NULL_BLOCK_ID
         ).to(torch.int32)
@@ -925,6 +1170,89 @@ class GdpReplayTrackers:
             buffers["src"][layer, published] = table[published, live_col[go]]
             buffers["dst"][layer, published] = table[published, dst_col[go]]
         self.trackers[:, dst[go].long()] = 0
+
+    def _migrate_cpu(
+        self,
+        idx_mapping: torch.Tensor,
+        src_cols: torch.Tensor,
+        dst_cols: torch.Tensor,
+        tables: Sequence[torch.Tensor],
+        num_rows: int,
+    ) -> None:
+        """The PyTorch reference of the migration's kernels."""
+        for row in range(num_rows):
+            request = int(idx_mapping[row])
+            if request < 0:
+                continue
+            columns = int(src_cols[request]), int(dst_cols[request])
+            src, dst = (_block_at(tables[0], row, column) for column in columns)
+            if dst == NULL_BLOCK_ID or src == dst:
+                continue
+            if src == NULL_BLOCK_ID:
+                self.trackers[:, dst] = 0
+                continue
+            self.trackers[:, dst] = self.trackers[:, src]
+            for layer, pool in self.pools.items():
+                table = tables[self.layer_groups[layer]]
+                src, dst = (_block_at(table, row, column) for column in columns)
+                if NULL_BLOCK_ID not in (src, dst):
+                    for state in pool:
+                        state[dst] = state[src]
+
+    def _migrate_metadata(self) -> dict[str, torch.Tensor]:
+        """The migration's list of moving rows, allocated once: src / dst
+        block ids [layers, blocks] and their count [1]."""
+        if not self._migrate_buffers:
+            capacity, device = self.base.numel(), self.base.device
+            shape = (len(self.layers), capacity)
+            self._migrate_buffers = {
+                "src": torch.full(
+                    shape, NULL_BLOCK_ID, dtype=torch.int32, device=device
+                ),
+                "dst": torch.full(
+                    shape, NULL_BLOCK_ID, dtype=torch.int32, device=device
+                ),
+                "count": torch.zeros(1, dtype=torch.int32, device=device),
+            }
+        return self._migrate_buffers
+
+    def _page_metadata(self) -> tuple[torch.Tensor, ...]:
+        """Every GDP layer's replay states, for the migration's copy: each
+        state's layer, address, block stride and natural bytes per block, on
+        the device; built again after a rebind of the pools."""
+        if self._pages is None:
+            layers, bases, strides, sizes = [], [], [], []
+            for layer, pool in enumerate(self._layer_pools()):
+                for state in pool:
+                    if not state[0].is_contiguous():
+                        raise ValueError(
+                            f"GDP layer {self.layers[layer]}'s replay state "
+                            f"{tuple(state.shape)} is not contiguous within a block"
+                        )
+                    width = state.element_size()
+                    layers.append(layer)
+                    bases.append(state.data_ptr())
+                    strides.append(state.stride(0) * width)
+                    sizes.append(state[0].numel() * width)
+            device = self.base.device
+            self._pages = (
+                torch.tensor(layers, dtype=torch.int32).to(device),
+                *(
+                    torch.tensor(values, dtype=torch.int64).to(device)
+                    for values in (bases, strides, sizes)
+                ),
+            )
+        return self._pages
+
+    def _layer_pools(self) -> list[tuple[torch.Tensor, ...]]:
+        """Every GDP layer's replay page, in model order."""
+        missing = [i for i in range(len(self.layers)) if i not in self.pools]
+        if missing:
+            raise RuntimeError(
+                f"GDP layers {[self.layers[i] for i in missing]} bound no "
+                "replay page, so prefix caching cannot move their states"
+            )
+        return [self.pools[i] for i in range(len(self.layers))]
 
     def _publish_metadata(self) -> dict[str, torch.Tensor]:
         """`gdp_conv_replay_materialize`'s selection, allocated once so its
@@ -948,10 +1276,11 @@ class GdpReplayTrackers:
     def _block_table_pointers(
         self, block_tables: Sequence[torch.Tensor]
     ) -> torch.Tensor:
-        """Each group's block table address, int64 on the device, built again
-        only when a table moves."""
+        """Each group's block table address, int64 on the device, built once
+        per set of addresses (the runner's tables sit at fixed ones)."""
         key = tuple(table.data_ptr() for table in block_tables)
-        if self._block_table_ptrs is None or self._block_table_ptrs[0] != key:
+        pointers = self._block_table_ptrs.get(key)
+        if pointers is None:
             first = block_tables[0]
             if any(
                 table.dtype != torch.int32
@@ -961,12 +1290,12 @@ class GdpReplayTrackers:
                 for table in block_tables
             ):
                 raise ValueError(
-                    "GDP replay's publish needs int32 block tables on the "
-                    "trackers' device with contiguous rows of one stride"
+                    "GDP replay's prefix caching needs int32 block tables on "
+                    "the trackers' device with contiguous rows of one stride"
                 )
             pointers = torch.tensor(key, dtype=torch.int64).to(self.base.device)
-            self._block_table_ptrs = (key, pointers)
-        return self._block_table_ptrs[1]
+            self._block_table_ptrs[key] = pointers
+        return pointers
 
     def _materialize(self) -> None:
         """Publish the planned rows into their blocks, every GDP layer in one
@@ -991,15 +1320,7 @@ class GdpReplayTrackers:
         )
 
         if self._materialize_tables is None:
-            missing = [i for i in range(len(self.layers)) if i not in self.pools]
-            if missing:
-                raise RuntimeError(
-                    f"GDP layers {[self.layers[i] for i in missing]} bound no "
-                    "replay page, so their states cannot be published"
-                )
-            conv, state, k_ring, u_ring, g_ring = zip(
-                *(self.pools[i] for i in range(len(self.layers)))
-            )
+            conv, state, k_ring, u_ring, g_ring = zip(*self._layer_pools())
             self._materialize_tables = tuple(
                 gdp_conv_replay_materialize_tables(state, k_ring, u_ring, g_ring, conv)
             )

@@ -4,6 +4,7 @@
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -49,6 +50,13 @@ def make_config(**overrides) -> Nemotron4TextConfig:
     )
     kwargs.update(overrides)
     return Nemotron4TextConfig(**kwargs)
+
+
+def make_kv_cache_config(*groups: list[str]) -> SimpleNamespace:
+    """A KV-cache layout: each group's layer names."""
+    return SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=names) for names in groups]
+    )
 
 
 def save_checkpoint_config(

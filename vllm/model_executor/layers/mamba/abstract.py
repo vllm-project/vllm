@@ -3,6 +3,7 @@
 from abc import abstractmethod
 from collections.abc import Iterable
 from math import lcm, prod
+from typing import Any
 
 import torch
 
@@ -30,6 +31,11 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     state_alignment: int = 1
+    # Model-owned bookkeeping of the layer's recurrent state (GDP replay's
+    # trackers), shared by the model's layers: the model runner commits each
+    # step through it right after sampling, and with prefix caching it moves
+    # the layer's states between blocks in place of the generic copies.
+    state_hook: Any = None
     _replayssm_ring_start: torch.Tensor
     _replayssm_prev_num_accepted: torch.Tensor
 

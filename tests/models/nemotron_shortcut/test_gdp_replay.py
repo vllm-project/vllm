@@ -28,7 +28,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     GdpReplayTrackers,
 )
 
-from .utils import make_config
+from .utils import make_config, make_kv_cache_config
 
 HEADS, NUM_BLOCKS = 2, 12
 
@@ -108,16 +108,19 @@ def test_padding_rows_touch_only_the_null_block():
 
 def _publishing_step():
     """Trackers after a planned step of six decode rows, in three layers (two
-    in group A, one in group B, so block ids differ per group), and what the
-    runner knows after sampling. Blocks of 16 tokens; a row's request is
-    `idx_mapping[row]`. Per row: live block, (base, hist_len, bank), tokens
-    run, tokens kept, tokens computed after the step, and the step's live
-    column."""
+    in group A, one in group B, so block ids differ per group, and an
+    attention group first), and what the runner knows after sampling. Blocks
+    of 16 tokens; a row's request is `idx_mapping[row]`. Per row: live block,
+    (base, hist_len, bank), tokens run, tokens kept, tokens computed after
+    the step, and the step's live column."""
     trackers = GdpReplayTrackers()
     trackers.commit_after_sampling = True
     for layer in range(3):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(40, 12, 4))
+    trackers.initialize_kv_cache(
+        make_kv_cache_config(["attn"], ["layer0", "layer1"], ["layer2"])
+    )
     rows = [
         # crosses 16 three tokens into the step; the live block is column 1
         (5, (7, 3, 1), 4, 3, 18, 1),
@@ -157,8 +160,7 @@ def _publishing_step():
         idx_mapping=idx_mapping,
         num_computed_tokens=computed,
         live_cols=live_cols,
-        block_tables=[group_a, group_b],
-        layer_groups=torch.tensor([0, 0, 1], dtype=torch.int32),
+        block_tables=[torch.zeros(7, 9, dtype=torch.int32), group_a, group_b],
         block_size=16,
     )
     # Every batch row kept these; row 6 is a prefill row past the plan.
@@ -202,6 +204,96 @@ def test_only_the_commit_after_sampling_can_publish():
 
     with pytest.raises(RuntimeError, match="after sampling"):
         trackers.commit_sampled(num_sampled, 7, publish)
+
+
+def _migrating_step(pools: bool = True):
+    """Trackers before a step whose requests changed blocks, in three layers
+    (two in group A, one in group B, after an attention group), with a small
+    page per layer whose bytes name their block. Group B's blocks are group
+    A's plus 20. Per batch row: group A's columns, and the request's column
+    of the last step and of this one."""
+    trackers = GdpReplayTrackers()
+    trackers.commit_after_sampling = True
+    for layer in range(3):
+        trackers.register(f"layer{layer}")
+    trackers.bind(torch.zeros(40, 12, 4))
+    trackers.initialize_kv_cache(
+        make_kv_cache_config(["attn"], ["layer0", "layer1"], ["layer2"])
+    )
+    trackers.trackers.copy_(torch.arange(4 * 40, dtype=torch.int32).view(4, 40))
+    if pools:
+        for layer in range(3):
+            trackers.bind_pools(
+                layer,
+                [
+                    torch.arange(40 * size, dtype=dtype).view(40, size) + 1000 * layer
+                    for size, dtype in [(3, torch.int32), (4, torch.float32)] * 2
+                    + [(5, torch.int64)]
+                ],
+            )
+    rows = [
+        ([4, 5, 0], 0, 1),  # moves forward
+        ([6, 7, 0], 1, 0),  # moves back: a shorter step
+        ([9, 0, 0], -1, 0),  # a new request
+        ([10, 11, 0], 1, 1),  # stays
+        ([12, 0, 0], 0, 1),  # its new block is not allocated
+        ([0, 14, 0], 0, 1),  # had no block: starts afresh
+        ([3, 2, 0], 0, 1),  # a padding row
+        ([16, 17, 0], 0, 1),  # a prefix-cache hit
+        ([16, 18, 0], 0, 1),  # another hit on the same block
+    ]
+    idx_mapping = torch.tensor([3, 0, 6, 1, 7, 2, -1, 4, 5], dtype=torch.int32)
+    group_a = torch.tensor([columns for columns, _, _ in rows], dtype=torch.int32)
+    group_b = torch.where(group_a > 0, group_a + 20, 0)
+    src_cols = torch.full((8,), 5, dtype=torch.int32)
+    dst_cols = torch.full((8,), 5, dtype=torch.int32)
+    for row, (_, src, dst) in enumerate(rows):
+        if idx_mapping[row] >= 0:
+            src_cols[idx_mapping[row]] = src
+            dst_cols[idx_mapping[row]] = dst
+    tables = [torch.zeros(9, 2, dtype=torch.int32), group_a, group_b]
+    return trackers, (idx_mapping, src_cols, dst_cols, tables, len(rows))
+
+
+def test_a_request_that_changes_blocks_takes_its_state_along():
+    trackers, step = _migrating_step()
+    before = trackers.trackers.clone()
+    pages = {layer: [s.clone() for s in pool] for layer, pool in trackers.pools.items()}
+
+    trackers.migrate(*step)
+
+    # The cursors move within group A's blocks; a request with no block
+    # before starts from zero.
+    expected = before.clone()
+    for src, dst in [(4, 5), (7, 6), (16, 17), (16, 18)]:
+        expected[:, dst] = before[:, src]
+    expected[:, [9, 14]] = 0
+    assert torch.equal(trackers.trackers, expected)
+    # Every layer's page moves in its own group's blocks; nothing else does.
+    for layer, pool in trackers.pools.items():
+        offset = 20 if layer == 2 else 0
+        for state, old in zip(pool, pages[layer]):
+            want = old.clone()
+            for src, dst in [(4, 5), (7, 6), (16, 17), (16, 18)]:
+                want[dst + offset] = old[src + offset]
+            assert torch.equal(state, want), (layer, state)
+
+
+def test_only_the_commit_after_sampling_can_migrate():
+    trackers, step = _migrating_step(pools=False)
+    trackers.commit_after_sampling = False
+
+    with pytest.raises(RuntimeError, match="after sampling"):
+        trackers.migrate(*step)
+
+
+def test_every_gdp_layer_needs_a_kv_cache_group():
+    trackers = GdpReplayTrackers()
+    for layer in ("layer0", "layer1"):
+        trackers.register(layer)
+
+    with pytest.raises(ValueError, match="layer1"):
+        trackers.initialize_kv_cache(make_kv_cache_config(["attn"], ["layer0"]))
 
 
 def test_binding_sizes_the_trackers_and_keeps_captured_addresses():

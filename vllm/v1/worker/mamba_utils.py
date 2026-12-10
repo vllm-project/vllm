@@ -715,6 +715,11 @@ def _get_mamba_gpu_state_copy_funcs(
     copy_funcs: MambaStateCopyFuncsByType,
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
+    if isinstance(layer, MambaBase) and layer.state_hook is not None:
+        # The model's hook moves and publishes this layer's states itself
+        # (GDP replay): the generic copies would shift its cursor-indexed
+        # conv ring and miss its history rings.
+        return ()
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
         if (
             spec.mamba_type != MambaAttentionBackendEnum.MAMBA2
@@ -1147,7 +1152,8 @@ class MambaSpecDecodeGPUContext:
                 None means batch order already equals request state order.
 
         """
-        if num_reqs == 0 or not self.is_initialized:
+        # No states: every Mamba layer's hook moves its own (GDP replay).
+        if num_reqs == 0 or not self.is_initialized or self.num_states == 0:
             return
         total_states = self.num_states
         grid = (num_reqs, total_states, _TEMPORAL_TILES)
@@ -1192,7 +1198,8 @@ class MambaSpecDecodeGPUContext:
         (PRECOMPUTED_NEW_COMPUTED).
         `idx_mapping` maps batch row -> req-state slot (HAS_IDX_MAPPING).
         """
-        if num_reqs == 0 or not self.is_initialized:
+        # No states: every Mamba layer's hook publishes its own (GDP replay).
+        if num_reqs == 0 or not self.is_initialized or self.num_states == 0:
             return
 
         # V2 reads non-contiguous idx_mapping positions, so snapshot the whole

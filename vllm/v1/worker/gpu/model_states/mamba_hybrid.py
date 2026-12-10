@@ -103,15 +103,16 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
-        # Model-owned recurrent-state bookkeeping that commits each step right
-        # after sampling (GDP replay's trackers): each distinct
-        # `sampled_state_hook` of the model's layers.
+        # Model-owned recurrent-state bookkeeping (GDP replay's trackers): each
+        # distinct `state_hook` of the model's layers. It commits each step
+        # right after sampling and, with prefix caching, moves its layers'
+        # states between blocks itself; the generic align copies skip them.
         hooks: dict[int, Any] = {}
         for layer in vllm_config.compilation_config.static_forward_context.values():
-            hook = getattr(layer, "sampled_state_hook", None)
+            hook = getattr(layer, "state_hook", None)
             if hook is not None:
                 hooks[id(hook)] = hook
-        self._sampled_hooks = list(hooks.values())
+        self._state_hooks = list(hooks.values())
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -144,6 +145,8 @@ class MambaHybridModelState(DefaultModelState):
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
+        for hook in getattr(self, "_state_hooks", ()):
+            hook.initialize_kv_cache(kv_cache_config)
         if self.cache_config.use_replayssm:
             initialize_replayssm_ring_trackers(
                 kv_cache_config,
@@ -191,7 +194,8 @@ class MambaHybridModelState(DefaultModelState):
         """Prepare each request's Mamba slot before the forward.
 
         Copy from the worker's previous live column to its actual new column.
-        ReplaySSM also migrates its shared trackers. Dummy runs skip this.
+        ReplaySSM also migrates its shared trackers; a model's state hooks
+        move their layers' states themselves. Dummy runs skip this.
         """
         if not self.prefix_caching:
             return
@@ -220,6 +224,14 @@ class MambaHybridModelState(DefaultModelState):
             MAMBA_BLOCK_SIZE=ctx.block_size,
         )
 
+        for hook in getattr(self, "_state_hooks", ()):
+            hook.migrate(
+                input_batch.idx_mapping,
+                src_cols=self._mamba_src_col_gpu,
+                dst_cols=self._mamba_state_idx_gpu,
+                block_tables=block_tables,
+                num_rows=num_reqs,
+            )
         if replayssm is not None:
             replayssm.reset_new_slots(
                 idx_mapping=input_batch.idx_mapping,
@@ -401,7 +413,7 @@ class MambaHybridModelState(DefaultModelState):
                 )
 
         if num_reqs and not isinstance(num_sampled, int):
-            for hook in getattr(self, "_sampled_hooks", ()):
+            for hook in getattr(self, "_state_hooks", ()):
                 hook.commit_sampled(num_sampled, num_reqs)
 
         if self.recoverssm is not None:

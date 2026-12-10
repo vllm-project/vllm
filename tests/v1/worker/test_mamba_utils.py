@@ -14,6 +14,7 @@ from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.worker.test_utils import _TestReplaySSMMixer
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaConfig
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncsByType,
@@ -48,6 +49,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import (
     ReplaySSMModelContext,
+    get_replayssm_block_copy_tensors,
     initialize_replayssm_ring_trackers,
 )
 from vllm.v1.worker.utils import (
@@ -843,6 +845,63 @@ def test_mamba_groups_support_different_state_specs():
     assert ctx.is_initialized
     assert ctx.state_group_indices.tolist() == [0, 0, 0, 0, 1]
     assert ctx.state_conv_widths.tolist() == [4, 0, 4, 0, 12]
+
+
+def test_layers_with_a_state_hook_leave_their_states_to_it():
+    """A layer whose model moves its states itself (a state hook: GDP
+    replay's) adds no states to the generic copies, which keep the other
+    layers' in their groups; its hook's trackers join the scheduler's block
+    copies, once however many layers share the hook."""
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((4, 4), (2, 4, 4)),
+        dtypes=(torch.float16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    config = MambaManager.config(enable_prefix_caching=True)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["gdn.0", "gdn.1"], spec, config),
+            new_kv_cache_group(["gdn.2", "gdn.3"], spec, config),
+        ],
+    )
+    trackers = torch.arange(16, dtype=torch.int32).view(2, 8)
+    hook = SimpleNamespace(block_copy_tensors=lambda: tuple(trackers))
+    forward_context: dict[str, Any] = {}
+    for name in ("gdn.0", "gdn.1", "gdn.2", "gdn.3"):
+        if name in ("gdn.1", "gdn.3"):
+            attention = MagicMock(
+                spec=MambaBase, use_replayssm_trackers=False, state_hook=hook
+            )
+        else:
+            attention = MagicMock(use_flashinfer_replayssm=False)
+        attention.kv_cache = (
+            torch.empty(8, 4, 4, dtype=torch.float16),
+            torch.empty(8, 2, 4, 4, dtype=torch.float32),
+        )
+        forward_context[name] = attention
+
+    ctx = _make_gpu_ctx(
+        _TestConfig(), kv_cache_config, torch.device("cpu"), forward_context
+    )
+    ctx.initialize_from_forward_context(
+        kv_cache_config,
+        forward_context,
+        _COPY_FUNCS,
+        [torch.zeros(4, 8, dtype=torch.int32)] * 2,
+    )
+
+    assert ctx.num_states == 4
+    assert ctx.state_group_indices.tolist() == [0, 0, 1, 1]
+    assert ctx.state_base_addrs.tolist() == [
+        state.data_ptr()
+        for name in ("gdn.0", "gdn.2")
+        for state in forward_context[name].kv_cache
+    ]
+    copied = get_replayssm_block_copy_tensors(forward_context)
+    assert [t.data_ptr() for t in copied] == [t.data_ptr() for t in trackers]
 
 
 def test_mamba_groups_support_mixed_specs_in_uniform_group():
