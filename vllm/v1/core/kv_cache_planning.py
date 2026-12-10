@@ -1445,10 +1445,13 @@ def get_scheduler_kv_cache_config(
             for name, layer_config in worker_layers.items()
             if layer_config.is_draft
         ),
-        # Every worker receives the scheduler's new_block_ids_to_zero.
+        # Every worker receives the scheduler's new_block_ids_to_zero, which a
+        # stage needs for Mamba state or attention caches of several precisions.
         needs_kv_cache_zeroing=any(
-            config.has_mamba_layers or config.has_mixed_precision_kv_cache
-            for config in stage_configs
+            stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
+            for stage in (
+                KVCacheConfig(num_blocks, [], groups) for groups in groups_per_stage
+            )
         ),
     )
     return scheduler_kv_cache_config, [c.kv_cache_tensors for c in stage_configs]
