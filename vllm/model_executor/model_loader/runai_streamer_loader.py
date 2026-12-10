@@ -135,11 +135,10 @@ def _get_ep_weight_filter(model: nn.Module) -> Callable[[str], bool] | None:
     ):
         return None
 
-    # A subclass can override load_weights and interpret raw names differently.
-    get_mapper = type(model).__dict__.get("get_runai_ep_weight_mapper")
-    if get_mapper is None:
+    # Subclasses can remap expert IDs, so each concrete model must opt in.
+    if "get_runai_ep_weight_mapper" not in type(model).__dict__:
         return None
-    mapper = get_mapper(model)
+    mapper = model.get_runai_ep_weight_mapper()
     if mapper is None or mapper.weights_transforms:
         return None
 
