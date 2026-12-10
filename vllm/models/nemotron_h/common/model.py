@@ -45,6 +45,9 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.fusion.rms_nvfp4_quant import (
+    maybe_rms_norm_nvfp4_dual,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -54,7 +57,12 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.model_executor.layers.mamba.mamba_mixer2 import (
+    MambaMixer2,
+    mamba2_in_proj_stacked_mapping,
+    mamba2_per_slice_in_proj_error,
+    mamba2_reject_per_slice_in_proj,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -416,11 +424,10 @@ class NemotronHMambaDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         **kwargs,
     ):
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.norm(hidden_states)
-        else:
-            hidden_states, residual = self.norm(hidden_states, residual)
+        # A dual norm hands the in_proj group that needs it both outputs.
+        hidden_states, residual = maybe_rms_norm_nvfp4_dual(
+            self.norm, hidden_states, residual, self.mixer.in_proj_linears()
+        )
 
         output = self.mixer(hidden_states)
         return output, residual
@@ -538,11 +545,9 @@ class NemotronHAttentionDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         **kwargs,
     ):
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.norm(hidden_states)
-        else:
-            hidden_states, residual = self.norm(hidden_states, residual)
+        hidden_states, residual = maybe_rms_norm_nvfp4_dual(
+            self.norm, hidden_states, residual, [self.mixer.qkv_proj]
+        )
 
         hidden_states = self.mixer(hidden_states=hidden_states)
         return hidden_states, residual
@@ -845,6 +850,33 @@ class NemotronHForCausalLM(
         self.model = NemotronHModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
+        # Checkpoints may store in_proj as one tensor per slice; load them into
+        # each layer's in_proj groups.
+        self.per_slice_in_proj_error = mamba2_per_slice_in_proj_error(
+            self.quant_config, config.n_groups, get_tensor_model_parallel_world_size()
+        )
+        if self.per_slice_in_proj_error is None:
+            groupings = {
+                name: tuple(module.in_proj_groups)
+                for name, module in self.model.named_modules()
+                if isinstance(module, MambaMixer2)
+            }
+            # When all layers group the slices alike, the generic `.mixer.` entries
+            # are enough. Otherwise each layer needs its own, as generic ones would
+            # also stack a slice that another layer keeps alone (e.g. z_proj).
+            if len(set(groupings.values())) == 1:
+                groupings = {"mixer": next(iter(groupings.values()))}
+            stacked = {
+                key: value
+                for name, groups in groupings.items()
+                for key, value in mamba2_in_proj_stacked_mapping(
+                    groups, mixer_name=name
+                ).items()
+            }
+            assert self.hf_to_vllm_mapper is not None
+            self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
+                orig_to_new_stacked=stacked
+            )
 
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
@@ -926,5 +958,9 @@ class NemotronHForCausalLM(
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.per_slice_in_proj_error is not None:
+            weights = mamba2_reject_per_slice_in_proj(
+                weights, self.per_slice_in_proj_error
+            )
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

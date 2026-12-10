@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -317,7 +317,49 @@ class MoERunner(MoERunnerInterface):
         for name in self.routed_experts.load_weights(weights):
             yield f"routed_experts.{name}"
 
+    def _shared_expert_methods(self) -> Iterator[Any]:
+        """Quant methods and linear kernels of the layers inside the shared
+        experts."""
+        if isinstance(self._shared_experts, torch.nn.Module):
+            for module in self._shared_experts.modules():
+                method = getattr(module, "quant_method", None)
+                # Compressed-tensors and Quark keep the kernel on the scheme.
+                scheme = getattr(module, "scheme", None)
+                yield method
+                yield getattr(method, "kernel", None)
+                yield getattr(scheme, "kernel", None)
+
+    def _custom_forward_entry(self) -> Callable | None:
+        # A quant method may supply its own forward entry (same signature and
+        # result as moe_forward / moe_forward_shared), for example one that
+        # writes into outputs allocated in traced code; None keeps the default.
+        moe_forward_entry = getattr(self._quant_method, "moe_forward_entry", None)
+        if moe_forward_entry is not None:
+            entry = moe_forward_entry(self._shared_experts is not None)
+            if entry is not None:
+                return entry
+        # Shared experts may hold layers that need the entry too (e.g. PRQ
+        # shared experts or NVFP4 hybrid linears next to routed experts of
+        # another kernel): their quant method or linear kernel supplies it.
+        for owner in self._shared_expert_methods():
+            entry = getattr(owner, "moe_forward_entry", None)
+            if entry is not None and (result := entry(True)) is not None:
+                return result
+        return None
+
     def _select_forward(self) -> Callable:
+        # A quant method may need the shared experts on the main stream (PRQ:
+        # its kernels and the shared experts share vLLM's workspace, which is
+        # keyed by ubatch, not by CUDA stream).
+        if self._shared_experts is not None and any(
+            getattr(method, "shared_experts_on_main_stream", False)
+            for method in (self._quant_method, *self._shared_expert_methods())
+        ):
+            self._shared_experts.on_main_stream = True
+
+        if (entry := self._custom_forward_entry()) is not None:
+            return entry
+
         if current_platform.is_tpu():
             # TODO: Once the OOM issue for the TPU backend is resolved, we
             # will switch to using the moe_forward custom op.

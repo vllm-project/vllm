@@ -12,8 +12,22 @@ steps:
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/model_loader/reload/lifecycle.py
+  - vllm/model_executor/model_loader/reload/inplace.py
+  - vllm/model_executor/layers/fused_moe/nvfp4_hybrid.py
+  - vllm/model_executor/kernels/linear/nvfp4/hybrid.py
+  - vllm/model_executor/layers/quantization/utils/phase_split.py
+  - vllm/v1/worker/gpu/model_runner.py
+  - vllm/v1/worker/gpu/input_batch.py
+  - vllm/forward_context.py
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/models/utils.py
+  # PRQ scale-buffer loader tests (test_modelopt_prq_input_scale.py).
+  - vllm/models/nemotron_h/common/mtp.py
+  - vllm/model_executor/models/mimo_v2.py
+  - vllm/model_executor/models/mimo_v2_mtp.py
+  - vllm/model_executor/models/deepseek_v2.py
+  - vllm/model_executor/model_loader/sharded_state_loader.py
   - vllm/transformers_utils/model_arch_config_convertor.py
   - vllm/models/deepseek_v41/quant_config.py
   - vllm/utils/humming.py

@@ -996,6 +996,12 @@ steps:
   - csrc/attention/dsa/fused_mqa_topk/
   - tests/kernels/attention/test_fused_mqa_topk.py
   - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+  - tests/kernels/quantization/test_act_nvfp4_quant_dual.py
+  - tests/kernels/quantization/test_rms_nvfp4_quant_dual.py
+  - tests/kernels/quantization/test_gated_rms_nvfp4_quant_dual.py
+  - vllm/model_executor/layers/fusion/
+  - vllm/models/qwen3_5/nvidia/ops/fused_norm_quant.py
+  - vllm/models/qwen3_5/common/fused_gdn_gated_norm.py
   - tests/kernels/quantization/test_block_fp8.py
   - tests/kernels/quantization/test_flashinfer_mxfp8_unaligned_n.py
   - tests/kernels/quantization/test_flashinfer_mxfp8_trtllm.py
@@ -1018,6 +1024,9 @@ steps:
     - pytest -v -s tests/kernels/test_top_k_per_row.py
     - pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+    - pytest -v -s tests/kernels/quantization/test_act_nvfp4_quant_dual.py
+    - pytest -v -s tests/kernels/quantization/test_rms_nvfp4_quant_dual.py
+    - pytest -v -s tests/kernels/quantization/test_gated_rms_nvfp4_quant_dual.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
     - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
@@ -1161,7 +1170,9 @@ steps:
         tests/kernels/test_rocm_fp32_router_gemm.py
         tests/kernels/test_gate_linear_rocm_dispatch.py
 
-# Disabled until b12x transitive dependencies are locked.
+# Disabled until b12x transitive dependencies are locked. The NVFP4 hybrid and
+# PRQ GPU tests (SM12x + b12x only) skip on the H200 quantization step and run
+# here once it is enabled.
 # - label: ":nvidia: (DGX Spark) [Nightly] b12x Linear Kernels"
 #   key: b12x-linear-kernels-dgx-spark-nightly
 #   timeout_in_minutes: 60
@@ -1193,12 +1204,37 @@ steps:
 #   - tests/kernels/quantization/test_block_fp8.py
 #   - tests/quantization/reference_mxfp4.py
 #   - tests/quantization/test_auto_round.py
+#   - vllm/model_executor/layers/quantization/modelopt_prq.py
+#   - tests/quantization/test_modelopt_prq.py
+#   - tests/quantization/test_modelopt_prq_groups.py
+#   - tests/quantization/test_modelopt_prq_w2s.py
+#   - tests/quantization/test_modelopt_prq_input_scale.py
+#   - tests/quantization/test_modelopt_prq_weight_scale_2.py
+#   - tests/quantization/test_modelopt_prq_padding.py
+#   - tests/quantization/test_modelopt_prq_llm.py
+#   - vllm/model_executor/layers/fused_moe/nvfp4_hybrid.py
+#   - vllm/model_executor/layers/quantization/utils/phase_split.py
+#   - tests/quantization/test_nvfp4_hybrid.py
+#   - tests/quantization/test_nvfp4_moe_hybrid.py
+#   - tests/quantization/test_modelopt_prq_gated.py
 #   commands:
 #   - pytest -v -s model_executor/kernels/test_b12x_linear.py
 #       model_executor/test_b12x_warmup.py
 #       kernels/quantization/test_block_fp8.py
 #       kernels/moe/test_b12x.py
 #       quantization/test_auto_round.py -k b12x
+#   - >-
+#     pytest -v -s
+#     quantization/test_nvfp4_hybrid.py
+#     quantization/test_nvfp4_moe_hybrid.py
+#     quantization/test_modelopt_prq.py
+#     quantization/test_modelopt_prq_groups.py
+#     quantization/test_modelopt_prq_w2s.py
+#     quantization/test_modelopt_prq_input_scale.py
+#     quantization/test_modelopt_prq_weight_scale_2.py
+#     quantization/test_modelopt_prq_padding.py
+#     quantization/test_modelopt_prq_llm.py
+#     quantization/test_modelopt_prq_gated.py
 
 # Disabled until helion transitive dependencies are locked.
 # - label: ":nvidia: (H100) Helion Kernels Shard %N"

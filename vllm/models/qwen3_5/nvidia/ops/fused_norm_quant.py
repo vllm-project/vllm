@@ -99,6 +99,7 @@ def _gemma_add_rms_norm_quant_kernel(
     WRITE_Y: tl.constexpr,
     launch_pdl: tl.constexpr,
     TRIGGER_EARLY: tl.constexpr,
+    GEMMA: tl.constexpr = True,  # (1 + w) in fp32; else vLLM RMSNorm's w * bf16
 ):
     # Index the row as [G, 8, 2]: G groups of 16 (one NVFP4 block each) of 8
     # (lo, hi) pairs, so block reductions and fp4 packing need no reshapes.
@@ -131,8 +132,13 @@ def _gemma_add_rms_norm_quant_kernel(
         tl.store(res_ptr + row * H + cols, h, mask=mask)
     var = tl.sum(h * h) / H
     rstd = tl.rsqrt(var + eps)
-    # Round to the activation dtype, like the unfused norm output.
-    y = (h * rstd * (1.0 + w.to(tl.float32))).to(x_ptr.dtype.element_ty)
+    if GEMMA:
+        # Round to the activation dtype, like the unfused norm output.
+        y = (h * rstd * (1.0 + w.to(tl.float32))).to(x_ptr.dtype.element_ty)
+    else:
+        # vllm.ir rms_norm: round the normed value, then the product with w.
+        y = (h * rstd).to(x_ptr.dtype.element_ty).to(tl.float32)
+        y = (y * w.to(tl.float32)).to(x_ptr.dtype.element_ty)
     if QUANT == "none" or WRITE_Y:
         tl.store(y_ptr + row * H + cols, y, mask=mask)
     if QUANT == "nvfp4":
@@ -216,8 +222,12 @@ def gemma_add_rms_norm_quant(
     scale: torch.Tensor | None,
     key: QuantKey,
     write_y: bool = False,
+    gemma: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Gemma RMSNorm of `x (+ residual)` quantized for the next linear.
+
+    With `gemma=False` the norm is vLLM's RMSNorm (`w * x / rms`, weight in
+    x's dtype) instead of Gemma's (1 + w).
 
     Args:
         x: (num_tokens, hidden) bf16/fp16 activation, contiguous. Read only.
@@ -232,6 +242,7 @@ def gemma_add_rms_norm_quant(
             hidden % 128 == 0), dynamic per-token INT8, or NVFP4 with
             swizzled 128x4 block scales.
         write_y: also return the bf16 normed activation.
+        gemma: True for Gemma's (1 + w) norm, False for vLLM's RMSNorm.
 
     Returns:
         `(q, block_scale, y)`: quantized data (fp8, int8, or packed fp4 uint8),
@@ -299,6 +310,7 @@ def gemma_add_rms_norm_quant(
         HAS_RESIDUAL=residual is not None,
         QUANT=quant,
         WRITE_Y=write_y,
+        GEMMA=gemma,
         num_warps=16 if max_m_16_warps >= M else large_m_warps,
         launch_pdl=current_platform.is_arch_support_pdl(),
         # Overlaps the consumer's weight load with this kernel. Swept on

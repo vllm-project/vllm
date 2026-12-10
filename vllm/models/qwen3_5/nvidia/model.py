@@ -52,6 +52,10 @@ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
+    needs_unquantized_rows,
+)
+from vllm.model_executor.layers.fusion.rms_nvfp4_quant import (
+    gated_rms_norm_nvfp4_dual_for,
 )
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -171,7 +175,20 @@ def _fused_gdn_gated_rms_norm_quant(
     out_proj: LinearBase,
     **kwargs,
 ) -> torch.Tensor | QuantizedActivation:
-    """GDN gated norm, quantized for out_proj when it takes static FP8."""
+    """GDN gated norm, quantized for out_proj when it takes static FP8, or
+    with the unquantized rows when out_proj needs them (PRQ)."""
+    if kwargs["activation"] in ("silu", "swish"):
+        qa = gated_rms_norm_nvfp4_dual_for(
+            x,
+            kwargs["z"],
+            kwargs["weight"],
+            kwargs["eps"],
+            kwargs["head_v_dim"],
+            out_proj,
+            norm_before_gate=kwargs["norm_before_gate"],
+        )
+        if qa is not None:
+            return qa
     if get_input_quant_key(out_proj) != kFp8StaticTensorSym:
         fused_gdn_gated_rms_norm(x=x, out=out, **kwargs)
         return out
@@ -265,18 +282,22 @@ class Qwen3_5RMSNorm(nn.Module):
             scale = linear.input_global_scale_inv
         else:
             scale = linear.input_scale
-        if allreduce:
+        # A consumer that runs some rows unquantized also gets the normed rows.
+        dual = needs_unquantized_rows(linear)
+        if allreduce and not dual:
             assert residual is not None
             out = fused_allreduce_gemma_rms_norm_quant(
                 x, residual, self.weight, self.variance_epsilon, scale, key
             )
             if out is not None:
                 return out
-            # No FlashInfer AR+norm (unavailable or above its workspace
-            # budget): explicit all-reduce, then the Triton norm-quant.
+        if allreduce:
+            # No FlashInfer AR+norm (unavailable, above its workspace budget,
+            # or the normed rows are needed too): explicit all-reduce, then
+            # the Triton norm-quant.
             x = tensor_model_parallel_all_reduce(x)
         q, block_scale, y = gemma_add_rms_norm_quant(
-            x, residual, self.weight, self.variance_epsilon, scale, key, write_y
+            x, residual, self.weight, self.variance_epsilon, scale, key, write_y or dual
         )
         qa = QuantizedActivation(
             data=q,
@@ -284,8 +305,9 @@ class Qwen3_5RMSNorm(nn.Module):
             orig_dtype=x.dtype,
             orig_shape=x.shape,
             quant_key=key,
+            unquantized=y if dual else None,
         )
-        return qa, y, x if residual is None else residual
+        return qa, y if write_y else None, x if residual is None else residual
 
 
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):

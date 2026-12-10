@@ -103,6 +103,7 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
         lora_config=None,
         is_encoder_decoder=False,
         pcp_manager=None,
+        device_split=False,  # no phase_split layer (GPU decode count)
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
         input_buffers=InputBuffers(
