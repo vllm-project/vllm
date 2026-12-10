@@ -9,6 +9,10 @@ from typing import Any, Literal
 
 import regex as re
 
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_TENANT_ID = "default"
@@ -72,9 +76,7 @@ class MooncakeStoreConfig:
             protocol=config.get("protocol", "rdma"),
             device_name=config.get("device_name", ""),
             mode=config.get("mode", "embedded"),
-            global_segment_size=_parse_size(
-                config.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE)
-            ),
+            global_segment_size=_resolve_global_segment_size(config),
             local_buffer_size=_parse_size(
                 config.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE)
             ),
@@ -91,6 +93,77 @@ class MooncakeStoreConfig:
                 "The environment variable 'MOONCAKE_CONFIG_PATH' is not set."
             )
         return MooncakeStoreConfig.from_file(config_path)
+
+
+# Optional store-config key: the segment size of the host that runs the Mooncake
+# master (often also the router and the benchmark client), in place of
+# global_segment_size there.
+MASTER_HOST_SEGMENT_KEY = "master_host_global_segment_size"
+
+
+def _local_interface_addresses() -> set[str]:
+    """IP addresses bound to this host's network interfaces.
+
+    Read from the interfaces, never by resolving the own hostname (which
+    can map to an address of another rail or to loopback only).
+    """
+    import socket
+
+    import psutil
+
+    addrs: set[str] = set()
+    for nic_addrs in psutil.net_if_addrs().values():
+        for a in nic_addrs:
+            if a.family in (socket.AF_INET, socket.AF_INET6):
+                addrs.add(a.address.split("%", 1)[0])
+    return addrs
+
+
+def _master_ips(master_server_address: str) -> set[str]:
+    """IPs of the master's host part (``host:port``; a name is resolved)."""
+    import socket
+
+    host = master_server_address.strip()
+    if host.startswith("["):  # [v6]:port
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.rsplit(":", 1)[0]
+    if not host:
+        return set()
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        logger.warning("Mooncake segment rule: cannot resolve master %r", host)
+        return set()
+    return {str(info[4][0]).split("%", 1)[0] for info in infos}
+
+
+def _resolve_global_segment_size(
+    config: dict[str, Any], local_addrs: set[str] | None = None
+) -> int:
+    """``global_segment_size``, or ``master_host_global_segment_size`` on the
+    host that runs the Mooncake master (one of its interface addresses is
+    the master's IP). Without the key the result is ``global_segment_size``
+    and no interface or DNS lookup runs.
+    """
+    size = _parse_size(config.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE))
+    master_size = config.get(MASTER_HOST_SEGMENT_KEY)
+    if master_size is None:
+        return size
+    master = str(config.get("master_server_address", ""))
+    master_ips = _master_ips(master)
+    if local_addrs is None:
+        local_addrs = _local_interface_addresses()
+    local_hit = bool(master_ips & local_addrs)
+    if local_hit:
+        size = _parse_size(master_size)
+    logger.info(
+        "Mooncake segment rule: master=%s local_hit=%s size=%d",
+        ",".join(sorted(master_ips)) or master,
+        local_hit,
+        size,
+    )
+    return size
 
 
 def _normalize_tenant_id(value: Any) -> str:
