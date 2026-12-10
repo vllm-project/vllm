@@ -73,6 +73,8 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     Mxfp4MoEKernelOracle,
+    backend_to_kernel_cls,
+    convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     select_mxfp4_moe_backend,
 )
@@ -1210,3 +1212,46 @@ def test_aiter_mxfp4_separated_swiglu_backend_selection(
     else:
         backend, _ = select_mxfp4_moe_backend(config, activation_key=kMxfp4Dynamic)
         assert backend is Mxfp4MoeBackend[expected]
+
+
+# These consume the checkpoint layout as is.
+_MXFP4_PASSTHROUGH_BACKENDS = (Mxfp4MoeBackend.XPU, Mxfp4MoeBackend.EMULATION)
+# Still converted by `convert_gpt_oss_weight_to_mxfp4_moe_kernel_format`.
+_MXFP4_GPT_OSS_CONVERTED_BACKENDS = (
+    Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP4,
+    Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
+    Mxfp4MoeBackend.AITER_MXFP4_FP8,
+)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        b
+        for b in Mxfp4MoeBackend
+        if b != Mxfp4MoeBackend.NONE and b not in _MXFP4_GPT_OSS_CONVERTED_BACKENDS
+    ],
+    ids=lambda b: b.name,
+)
+def test_mxfp4_experts_define_prepare_hook(backend):
+    """Weight conversion asserts `prepare_mxfp4_weights` at load time, which CPU
+    CI never reaches for GPU backends, so check every experts class here."""
+    for experts_cls in backend_to_kernel_cls(backend):
+        assert hasattr(experts_cls, "prepare_mxfp4_weights"), experts_cls.__name__
+
+
+@pytest.mark.parametrize("backend", _MXFP4_PASSTHROUGH_BACKENDS, ids=lambda b: b.name)
+def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
+    weights = (
+        torch.empty(2, 16, 4, dtype=torch.uint8),
+        torch.empty(2, 8, 4, dtype=torch.uint8),
+        torch.empty(2, 16, 1, dtype=torch.uint8),
+        torch.empty(2, 8, 1, dtype=torch.uint8),
+        torch.zeros(2, 16),
+        torch.zeros(2, 8),
+    )
+    for experts_cls in backend_to_kernel_cls(backend):
+        converted = convert_weight_to_mxfp4_moe_kernel_format(
+            backend, experts_cls, torch.nn.Module(), *weights
+        )
+        assert all(a is b for a, b in zip(converted, weights, strict=True))
