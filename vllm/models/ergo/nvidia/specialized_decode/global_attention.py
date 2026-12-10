@@ -360,13 +360,7 @@ class ErgoGlobalAttnKernel:
         # has arrived. slot and recv reuse the FP8 ring and BF16 K: the TMA,
         # dequant and MMA warps (their writers and readers) arrive only when
         # done.
-        tma_args = (
-            ring,
-            kv_tmap.get_ptr(),
-            block_table,
-            num_tiles,
-            first_tile,
-        )
+        tma_args = (ring, kv_tmap.get_ptr(), block_table, num_tiles, first_tile)
         if warp == Int32(TMA_K_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
             self._tma_loop(*tma_args, new_from, b_fp8_kfull, b_fp8_kempty, 0)
@@ -729,11 +723,7 @@ class ErgoGlobalAttnKernel:
         tcgen05.fence_after_thread_sync()
         for k in cutlass.range_constexpr(4, 8):
             tcgen05.mma_ts_f16(
-                tbase + self.tmem_o,
-                p_tmem + 8 * k,
-                v_desc + 128 * k,
-                idesc,
-                Int32(1),
+                tbase + self.tmem_o, p_tmem + 8 * k, v_desc + 128 * k, idesc, Int32(1)
             )
         tcgen05.commit(b_vempty + vs)
         tcgen05.commit(b_done)
@@ -879,21 +869,22 @@ class ErgoGlobalAttnKernel:
 
                 # S row and its max behind one wait_ld: SM103 reduces in the
                 # load, SM100 takes the max after the wait.
-                # 2 x 64: a 128-column load exceeds the ptxas 128-register cap.
-                vs = []
-                raw_max = Float32(NEG_INF)
-                for c in cutlass.range_constexpr(2):
-                    col = s_col + 64 * c
-                    if const_expr(self.ld_red):
-                        v, m = tmem_ld_max(tmem_lane0, col, 64)
-                        raw_max = cute.arch.fmax(raw_max, m)
-                    else:
-                        v = tcgen05.ld(tmem_lane0, col, "32x32b", 64)
-                    vs.append(v)
-                tcgen05.wait_ld()
-                if const_expr(not self.ld_red):
-                    for k in cutlass.range_constexpr(TILE):
-                        raw_max = cute.arch.fmax(raw_max, vs[k // 64][k % 64])
+                # S row as 2 x 64 columns (a 128-column load exceeds the ptxas
+                # 128-register cap) and its raw max.
+                if const_expr(self.ld_red):  # SM103: the load also reduces
+                    v0, m0 = tmem_ld_max(tmem_lane0, s_col, 64)
+                    v1, m1 = tmem_ld_max(tmem_lane0, s_col + 64, 64)
+                    tcgen05.wait_ld()
+                    raw_max = cute.arch.fmax(m0, m1)
+                else:
+                    v0 = tcgen05.ld(tmem_lane0, s_col, "32x32b", 64)
+                    v1 = tcgen05.ld(tmem_lane0, s_col + 64, "32x32b", 64)
+                    tcgen05.wait_ld()
+                    raw_max = Float32(NEG_INF)
+                    for v in (v0, v1):
+                        for k in cutlass.range_constexpr(64):
+                            raw_max = cute.arch.fmax(raw_max, v[k])
+                vs = [v0, v1]
 
                 if tile_start + TILE > new_from:
                     # Tiles holding the new keys: causal mask, then rescale.
