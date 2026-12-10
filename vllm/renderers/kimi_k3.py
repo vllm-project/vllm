@@ -120,8 +120,9 @@ def _prepare_k3_conversation(
             ]
 
     for index, (name, call_index) in tool_attrs.items():
-        conversation[index]["tool"] = name  # type: ignore[typeddict-unknown-key]
-        conversation[index]["index"] = call_index  # type: ignore[typeddict-unknown-key]
+        tool_message = cast(dict[str, Any], conversation[index])
+        tool_message["tool"] = name
+        tool_message["index"] = call_index
 
 
 def _order_k3_tool_messages(
