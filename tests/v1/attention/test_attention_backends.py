@@ -85,13 +85,19 @@ except ImportError:
     BACKENDS_TO_TEST.remove(AttentionBackendEnum.FLASHINFER)
 
 if current_platform.is_rocm():
-    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm._aiter_ops import (
+        is_aiter_found_and_supported,
+        is_aiter_found_and_supported_on_rdna,
+    )
 
     if is_aiter_found_and_supported():
         BACKENDS_TO_TEST += [
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
         ]
+    elif is_aiter_found_and_supported_on_rdna():
+        # RDNA has aiter's Triton kernels but no CK build, so no ROCM_AITER_FA.
+        BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
 
 
 def _convert_dtype_to_torch(dtype):
@@ -282,6 +288,7 @@ class MockAttentionLayer:
         self._q_scale_float = q_scale
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
+        self.use_mm_prefix = True
 
 
 def _clone_kv_cache_in_layout(
@@ -2455,7 +2462,7 @@ if current_platform.is_rocm():
         AttentionBackendEnum.TRITON_ATTN,
         "FLEX_ATTENTION_SLOW",
     ]
-    if is_aiter_found_and_supported():
+    if AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN in BACKENDS_TO_TEST:
         SLIDING_WINDOW_BACKENDS_TO_TEST.append(
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
         )
