@@ -43,6 +43,40 @@ For Qwen3-based DFlash and DSpark drafts, `quantized_layers` and exclusion lists
 use the exported checkpoint's module names. vLLM maps these names to the draft's
 module prefix and decoder layer indices before constructing quantized layers.
 
+### Layer-wise mixed-precision KV cache
+
+ModelOpt checkpoints may select full FP8 K/V or full NVFP4 K/V independently
+for each attention layer. When `kv_cache_quant_algo` is `MIXED_PRECISION`, vLLM
+reads the versioned `kv_cache_quantized_layers` mapping and dispatches each
+listed layer to its existing FP8 or NVFP4 KV-cache implementation. Layers not
+listed in the mapping keep the model dtype.
+
+KV-only recipes may omit the weight `quant_algo`; their weights remain
+unquantized. A versioned per-layer mapping also takes precedence over a uniform
+FP8 or NVFP4 KV header, so unlisted layers still keep the model dtype.
+
+Keep `kv_cache_dtype="auto"` (the default) to use the checkpoint recipe. An
+explicit `--kv-cache-dtype` overrides the recipe for every layer, and
+`--kv-cache-dtype-skip-layers` still takes precedence for selected layers.
+
+For checkpoints such as Gemma 4 with FP8 sliding-window layers and NVFP4
+full-attention layers, leave the dtype at `auto` and omit
+`--kv-cache-dtype-skip-layers`. Skipping the sliding layers would give them
+the model dtype. vLLM selects a supported packed layout when it reduces
+estimated memory per maximum-length request. The planner keeps the backend's
+page size and can pack an extra sliding layer per row. No layout or block-size
+flag is needed.
+
+For attention/Mamba hybrids with prefix caching, model-specific block sizing
+takes precedence. On a single pipeline stage, vLLM can otherwise pack native
+pages when each layer supports its block size on the recurrent checkpoint grid
+and honors the prefix-match unit. Other configurations use the existing sizing
+policy.
+
+For compressed-tensors-style configuration, an explicit
+`kv_cache_quant_algo` takes precedence over the legacy `kv_cache_scheme` when
+both keys are present.
+
 !!! note
     For NVFP4 checkpoints, vLLM selects a GEMM kernel automatically at load
     time from the backends available on the current platform (CUTLASS,

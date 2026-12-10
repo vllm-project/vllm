@@ -10,6 +10,8 @@ import torch
 from torch import nn
 
 import vllm.model_executor.model_loader.reload.inplace as reload_inplace_module
+from tests.v1.attention.utils import CheckpointingMambaLayer, create_layerwise_config
+from vllm.config import set_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.lora.layers import LoRAMappingType
 from vllm.lora.request import LoRARequest
@@ -207,8 +209,102 @@ def test_preferred_block_size_rejects_backends_with_no_common_size():
         Platform._preferred_block_size_for_backends(classes, 16, None)
 
 
+@pytest.fixture
+def hybrid_config(tmp_path, monkeypatch):
+    from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
+
+    config = create_layerwise_config(tmp_path)
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    with set_current_vllm_config(config):
+        layer = Attention(
+            2,
+            128,
+            128**-0.5,
+            cache_config=config.cache_config,
+            quant_config=config.quant_config,
+            attn_backend=CPUAttentionBackend,
+            prefix="attn",
+        )
+    # Fixed native sizes let planning tests run without a device or kernel.
+    layer.attn_backend = _mock_backend([16, 32, 64])
+    return config
+
+
+@pytest.mark.parametrize(
+    "requested,prefix_unit,largest_native,expected",
+    [(32, None, 64, 64), (128, None, 64, 128), (32, 128, 128, 128)],
+)
+def test_layerwise_recurrent_checkpoint_grid(
+    hybrid_config, requested, prefix_unit, largest_native, expected
+):
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_mamba_prefill_checkpoint_grid,
+    )
+
+    cache = hybrid_config.cache_config
+    cache.block_size, cache.prefix_match_unit = requested, prefix_unit
+    cache.kv_cache_dtype_skip_layers = ["0"]
+    layers = hybrid_config.compilation_config.static_forward_context
+    sliding = layers["attn"]
+    sliding.sliding_window = 1024
+    sliding.attn_backend = _mock_backend([16, 32, largest_native])
+    layers["mamba"] = CheckpointingMambaLayer(64, requires_grid=True)
+    Platform.update_block_size_for_backend(hybrid_config)
+    assert cache.block_size == cache.mamba_block_size == expected
+    assert get_mamba_prefill_checkpoint_grid(hybrid_config) == expected
+    assert sliding.get_kv_cache_config(hybrid_config).spec.block_size == largest_native
+    assert cache.mamba_page_size_padded is None
+
+
+@pytest.mark.parametrize(
+    "overrides,pp,packed",
+    [
+        ({"kv_cache_layout": "LBHNC"}, 1, False),
+        ({"cache_dtype": "fp8"}, 1, False),
+        ({"enable_prefix_caching": False}, 1, False),
+        ({"block_size": 48}, 1, False),
+        ({}, 2, False),  # Another pipeline stage may require LBHNC.
+        ({"kv_cache_layout": "BLHNC"}, 2, True),
+    ],
+)
+def test_layerwise_hybrid_layout(hybrid_config, overrides, pp, packed):
+    cache = hybrid_config.cache_config
+    hybrid_config.parallel_config.pipeline_parallel_size = pp
+    for key, value in overrides.items():
+        setattr(cache, key, value)
+    requested = cache.block_size
+    Platform.update_block_size_for_backend(hybrid_config)
+    assert (cache.block_size == requested) is packed
+    assert (cache.mamba_page_size_padded is None) is packed
+
+
+def test_explicit_packed_hybrid_rejects_kernel_page_subdivision(hybrid_config):
+    cache = hybrid_config.cache_config
+    cache.kv_cache_layout = "BLHNC"
+    cache.block_size = 48
+    with pytest.raises(ValueError, match=r"48.*MOCK.*attn"):
+        Platform.update_block_size_for_backend(hybrid_config)
+
+
+def test_layerwise_hybrid_preserves_model_sizing_hook(hybrid_config, monkeypatch):
+    from vllm.model_executor.models import ModelRegistry
+
+    config = hybrid_config
+    model_cls, _ = ModelRegistry.resolve_model_cls(
+        config.model_config.architecture, model_config=config.model_config
+    )
+    monkeypatch.setattr(
+        model_cls, "get_packed_hybrid_block_size", lambda *args: 256, raising=False
+    )
+    Platform.update_block_size_for_backend(config)
+    assert config.cache_config.block_size == config.cache_config.mamba_block_size == 256
+    assert config.cache_config.mamba_page_size_padded is None
+
+
 @pytest.mark.parametrize("cpu", [False, True])
-def test_alignment_rejected_by_a_sibling_backend_raises(monkeypatch, cpu):
+def test_alignment_rejected_by_a_sibling_backend_raises(
+    hybrid_config, monkeypatch, cpu
+):
     # Alignment that lands on a size an exact-size sibling rejects must fail
     # here, not later in select_common_block_size().
     backends = [_mock_backend([MultipleOf(16)]), _mock_backend([16], exact=True)]
@@ -220,12 +316,9 @@ def test_alignment_rejected_by_a_sibling_backend_raises(monkeypatch, cpu):
         vllm_config.cache_config.block_size = 32
 
     monkeypatch.setattr(Platform, "_align_hybrid_block_size", classmethod(bump))
-    cache_config = SimpleNamespace(
-        block_size=16, user_specified_block_size=True, kv_cache_dtype_skip_layers=None
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=cache_config, model_config=SimpleNamespace(is_hybrid=True)
-    )
+    vllm_config = hybrid_config
+    vllm_config.cache_config.block_size = 16
+    vllm_config.quant_config = None
     from vllm.platforms.cpu import CpuPlatform  # overrides the method; must check too
 
     platform = CpuPlatform if cpu else Platform
