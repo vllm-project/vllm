@@ -59,12 +59,15 @@ class Targets:
     def __init__(self, model: torch.nn.Module):
         self.by_storage: dict[int, Target] = {}
         self.by_name: dict[tuple[str, str], Target] = {}
+        # per storage, its checkpoint tensors' dtypes as `begin` restored them
+        self.dtypes: dict[int, set[torch.dtype]] = defaultdict(set)
         for name, t in loadable_tensors(model):
             if hasattr(t, "_ckpt"):
                 module, _, key = name.rpartition(".")
                 target = Target(module, key, t, t.storage_offset() * t.dtype.itemsize)
                 # writes into a storage are labelled with its first target
                 self.by_storage.setdefault(t.untyped_storage()._cdata, target)
+                self.dtypes[t.untyped_storage()._cdata].add(t.dtype)
                 self.by_name[(module, key)] = target
 
 
@@ -123,6 +126,9 @@ class _PlanSink:
     # reads ahead (as AutoWeightsLoader's groupby does) makes this the next
     # name; it is used only to blame a destination read that no copy_ preceded.
     current: str | None = None
+    # Names a stopped `load_weights` call handled before its stop: what it
+    # reported loading for them is lost.
+    lost: list[str] = field(default_factory=list)
     # Set when the bake ends: a trace a loader kept on the module must not be
     # used again (by a later load_weights), or its writes would go nowhere.
     closed: bool = False
@@ -326,6 +332,7 @@ def _bake(
                             f"{stop.name!r} after later names arrived (it keeps "
                             "an incoming tensor across names)"
                         ) from stop
+                    sink.lost += names[start:at]
                     start = at + 1
     finally:
         sink.closed = True
@@ -337,6 +344,8 @@ class Traced:
     copies: dict[str, list[Copy]]  # per name
     reasons: dict[str, str]  # fallback names and why
     lonely: list[str]  # fallbacks that wrote nothing
+    lost: list[str]  # names whose reported loads a bake stop lost
+    stopped: list[str]  # names that stopped their loader
 
 
 def trace_loads(
@@ -354,4 +363,4 @@ def trace_loads(
     lonely = [n for n in sink.fallback if n not in sink.wrote and n not in reasons]
     for name, reason in sink.fallback.items():
         reasons.setdefault(name, reason)
-    return Traced(sink.copies, reasons, lonely)
+    return Traced(sink.copies, reasons, lonely, sink.lost, list(sink.stops))

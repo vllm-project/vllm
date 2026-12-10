@@ -33,7 +33,13 @@ from vllm.logger import init_logger
 from vllm.model_executor.utils import storage_view
 
 from .bake import Copy, Targets, Traced, trace_loads
-from .direct import direct_reload_active, mark_loaded, reloads_directly
+from .direct import (
+    check_loads_complete,
+    direct_reload_active,
+    mark_loaded,
+    missing_params,
+    reloads_directly,
+)
 from .geometry import (
     Box,
     Fallback,
@@ -69,6 +75,29 @@ class Entry:
 class LoadPlan:
     entries: dict[str, Entry]  # per declared name, in metadata order
     dests: dict[str, Dest]  # live tensors built at plan_loads; not data
+    # parameters `load_weights` reported for the declared names when baked;
+    # None: the model does not report them
+    loads: frozenset[str] | None = None
+
+    def mark_delivered(
+        self, model: torch.nn.Module, names: Iterable[str] | None = None
+    ) -> None:
+        """Record checkpoint names this update delivered (`None`: every
+        declared name). Once all have arrived, report `loads` loaded for
+        `finish_reload`'s completeness check, which refuses an update that
+        left a declared name out."""
+        pending = model.__dict__.get("_plan_pending")
+        if pending is None:
+            pending = model._plan_pending = set(self.entries)
+        if not pending:
+            return
+        if names is None:
+            pending.clear()
+        else:
+            pending.difference_update(names)
+        if not pending:
+            for name in self.loads or ():
+                mark_loaded(model, name)
 
     def get_boxes(self, name: str) -> tuple[Box, ...] | None:
         """Parts of the checkpoint tensor this rank needs; `None`: nothing.
@@ -122,17 +151,17 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         if meta.name in metas:
             raise ValueError(f"load plan: {meta.name!r} is declared twice")
         metas[meta.name] = meta
-    # TODO(#54477 F2): refuse when a name of the required set (cold-start
-    # checkpoint names minus `is_unused_checkpoint_weight` and
-    # VLLM_DIRECT_RELOAD_EXCLUDE_REGEX) is missing from `metas`.
 
     t0 = time.perf_counter()
     targets = Targets(model)
-    # the trace loads nothing: keep it out of the update's completeness record
+    # the trace loads nothing: keep it out of the update's completeness
+    # record, and collect what `load_weights` reports for the declared names
     loaded = model.__dict__.pop("_loaded_params", None)
+    model._loaded_params = set()
     try:
         traced = trace_loads(model, metas, targets)
     finally:
+        reported = model.__dict__.pop("_loaded_params", None)
         if loaded is not None:
             model._loaded_params = loaded
     if traced.lonely:
@@ -150,7 +179,8 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         for name, e in entries.items()
         if e.writes is not None
     }
-    plan = LoadPlan(entries=entries, dests=dests)
+    loads = _check_coverage(model, reported, traced)
+    plan = LoadPlan(entries=entries, dests=dests, loads=loads)
     _report(plan, time.perf_counter() - t0)
     return plan
 
@@ -173,6 +203,7 @@ def load_planned(
     held = 0
     for name, full in weights:
         dest = plan.get_dest(name)
+        plan.mark_delivered(model, (name,))
         if dest is None:
             fallbacks.append((name, full))
             continue
@@ -181,8 +212,6 @@ def load_planned(
             batch[name, k] = (tensor, part.reshape(tensor.shape))
         if dest:
             held += full.nbytes
-        for w in plan.entries[name].writes or ():  # loaded without load_weights
-            mark_loaded(model, f"{w.module}.{w.tensor}" if w.module else w.tensor)
         # Bounds how many source tensors a streaming caller keeps alive.
         if held > _FLUSH_BYTES:
             _copy_all(batch)
@@ -211,6 +240,34 @@ def _copy_all(batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]]) -
                 raise RuntimeError(
                     f"load_planned: copying {name!r} into its destination failed: {e}"
                 ) from e
+
+
+def _check_coverage(
+    model: torch.nn.Module, reported: set[str] | None, traced: Traced
+) -> frozenset[str] | None:
+    """Raise unless the declared names load every parameter cold start
+    loaded, as `finish_reload` would; return the parameters they load."""
+    if reported is None or not model.__dict__.get("_required_params"):
+        return None if reported is None else frozenset(reported)
+    preserved = model.__dict__.get("_preserved_params", ())
+    if traced.lost:
+        # A stop lost what its call loaded: count the gap loaded once every
+        # declared name arrives instead of refusing.
+        missing = missing_params(model, reported, preserved)
+        if missing:
+            logger.warning(
+                "load plan: a bake stop hid what load_weights loaded for %d "
+                "names (e.g. %s); cannot check that they cover %d parameters "
+                "cold start loaded (e.g. %s)",
+                len(traced.lost),
+                traced.lost[:3],
+                len(missing),
+                missing[:3],
+            )
+            reported = reported | set(missing)
+    elif not traced.stopped:  # a stopped name's fallback reports at finish
+        check_loads_complete(model, reported, preserved)
+    return frozenset(reported)
 
 
 def check_plannable(model: torch.nn.Module) -> None:
@@ -282,6 +339,12 @@ def _write(
     target = targets.by_storage.get(copy.storage)
     if target is None:
         raise Fallback("copies into a tensor that is not a checkpoint tensor")
+    # A plan replays copies, not a loader's re-view of its destination.
+    if copy.dtype not in (held := targets.dtypes[copy.storage]):
+        raise Fallback(
+            f"copies into a {'/'.join(map(str, held))} checkpoint tensor through "
+            f"a {copy.dtype} view, which a plan cannot replay"
+        )
     size = (cast or dtype).itemsize
     rel = copy.byte_offset - target.byte_offset
     if rel % size or target.byte_offset % size:

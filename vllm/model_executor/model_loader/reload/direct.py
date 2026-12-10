@@ -23,7 +23,7 @@ owner's `begin`.
 """
 
 import weakref
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from fnmatch import fnmatchcase
 
 import torch
@@ -41,12 +41,14 @@ logger = init_logger(__name__)
 
 __all__ = [
     "begin_direct_reload",
+    "check_loads_complete",
     "direct_reload_active",
     "direct_reload_enabled",
     "direct_reload_refusal",
     "finish_direct_reload",
     "loadable_tensors",
     "mark_loaded",
+    "missing_params",
     "record_checkpoint_layout",
     "reloads_directly",
     "track_loaded_params",
@@ -182,19 +184,14 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
         names.add(name)
 
 
-def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
-    """Raise unless the update loaded every parameter cold start loaded, except
-    tensors owned by another model and those level 2 sleep preserves.
+def missing_params(
+    model: torch.nn.Module, loaded: Iterable[str], preserved: Iterable[str]
+) -> list[str]:
+    """Parameters cold start loaded that `loaded` does not cover, except
+    tensors owned by another model and those matching a `preserved` pattern.
     `load_weights` reports parameter names, whatever checkpoint names fed
     them (fused or per-expert); a tied parameter counts under either name."""
-    loaded = model.__dict__.pop("_loaded_params", None)
-    required = model.__dict__.get("_required_params")
-    if loaded is None or required is None:  # the model does not report loads
-        return
-    if not required:  # dummy start: the first update sets what is required
-        model._required_params = loaded
-        return
-    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
+    required = model.__dict__.get("_required_params") or ()
     params = dict(model.named_parameters(remove_duplicate=False))
     covered = {params.get(n, n) for n in loaded}
     # A drafter can adopt the target's embeddings and head after cold start.
@@ -205,18 +202,48 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
         if (ckpt := getattr(p, "_ckpt", None)) is not None
         and ckpt[0] is not model._ckpt_owner
     )
-    missing = sorted(
+    preserved = tuple(preserved)
+    return sorted(
         n
         for n in required
         if params.get(n, n) not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
+
+
+def check_loads_complete(
+    model: torch.nn.Module, loaded: Iterable[str], preserved: Iterable[str]
+) -> None:
+    """Raise unless `loaded` covers every parameter cold start loaded (see
+    `missing_params`)."""
+    missing = missing_params(model, loaded, preserved)
     if missing:
         raise RuntimeError(
             f"direct reload: the update did not load {len(missing)} parameters "
             f"cold start loaded (e.g. {missing[:8]}); every update must resend "
             "them, start a new full update"
         )
+
+
+def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
+    """Raise unless the update delivered every name its load plan declared
+    and loaded every parameter cold start loaded."""
+    loaded = model.__dict__.pop("_loaded_params", None)
+    pending = model.__dict__.pop("_plan_pending", None)
+    if pending:
+        raise RuntimeError(
+            f"load plan: the update did not deliver {len(pending)} checkpoint "
+            f"tensors the plan declared (e.g. {sorted(pending)[:8]}); every "
+            "update must resend them, start a new full update"
+        )
+    required = model.__dict__.get("_required_params")
+    if loaded is None or required is None:  # the model does not report loads
+        return
+    if not required:  # dummy start: the first update sets what is required
+        model._required_params = loaded
+        return
+    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
+    check_loads_complete(model, loaded, preserved)
 
 
 def _module_refusal(model: torch.nn.Module) -> str | None:
@@ -250,7 +277,9 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
     return None
 
 
-def record_checkpoint_layout(model: torch.nn.Module) -> None:
+def record_checkpoint_layout(
+    model: torch.nn.Module, model_config: ModelConfig | None = None
+) -> None:
     """Cold start, before post-load processing: remember each tensor's
     checkpoint layout and loader metadata, which tensors this model owns (those
     no other model recorded first), and which parameter names hold checkpoint
@@ -269,6 +298,10 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
     # what cold start loaded, every update must load again; after a dummy
     # start (nothing loaded) the first update sets it
     model._required_params = model.__dict__.pop("_loaded_params", None)
+    # for a load plan's check at planning, which gets no config
+    model._preserved_params = tuple(
+        getattr(model_config, "sleep_preserve_parameter_names", ())
+    )
     # a model owns the tensors it records first; `begin` refuses a shared one
     # (a target lm_head in a draft) whose post-load processing re-laid it out
     model._ckpt_owner = object()  # tags owned tensors (ids of freed ones recur)
@@ -360,6 +393,7 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
     # nothing above modified the model
     model._direct_reload_begun = True  # one finish per begin
     track_loaded_params(model)
+    model.__dict__.pop("_plan_pending", None)  # left by an update that failed
     for t, view in views:
         t.data = view  # no zeroing: the full sync rewrites the checkpoint region
     for _, t in loadable_tensors(model):
