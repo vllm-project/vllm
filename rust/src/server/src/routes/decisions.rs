@@ -23,7 +23,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use indexmap::IndexMap;
 pub(crate) use next_token::NextTokenReads;
-use tracing_futures::Instrument as _;
+use tracing::Instrument as _;
 
 use self::next_token::{MAX_QUESTIONS, QuestionRead, ReadOptions};
 use self::questions::{Question, QuestionOption, QuestionType, argmax};

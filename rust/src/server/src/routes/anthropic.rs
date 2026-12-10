@@ -14,7 +14,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use tracing_futures::Instrument as _;
+use tracing::Instrument as _;
 use vllm_chat::ChatTokenUsage;
 
 use self::convert::prepare_chat_request;
@@ -29,7 +29,7 @@ use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, sse_response};
+use crate::utils::{InstrumentStreamExt as _, resolve_request_context, sse_response};
 
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,
@@ -90,7 +90,7 @@ pub(super) async fn messages(
     if stream_requested {
         return Ok(sse_response(
             stream::messages_stream(event_stream, request_id, response_model, options)
-                .instrument(span),
+                .instrument_stream(span),
             options.sse_keep_alive_interval,
         ));
     }

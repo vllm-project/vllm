@@ -87,6 +87,7 @@ parking_lot = "0.12.5"
 parquet = { version = "59.2.0", default-features = false, features = ["json", "snap", "zstd", "flate2", "flate2-rust_backend", "lz4", "brotli"] }
 paste = "1.0.15"
 pcre2 = "0.2.11"
+pin-project-lite = "0.2.17"
 prometheus-client = "0.24.0"
 prometheus-client-derive-encode = "0.5.0"
 prost = "0.14.3"
@@ -155,7 +156,6 @@ tower-http = { version = "0.6.8", features = [
     "trace",
 ] }
 tracing = { version = "0.1.44", features = ["release_max_level_debug"] }
-tracing-futures = { version = "0.2.5", features = ["futures-03"] }
 tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 trait-set = "0.3.0"
