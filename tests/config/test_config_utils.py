@@ -612,7 +612,9 @@ class PerLayerHFConfig:
 @config
 class HFConfigHolder:
     size: int = RuntimeDefault()
+    """A size decided at runtime."""
     hf_config: PerLayerHFConfig = field(default_factory=PerLayerHFConfig)
+    """A foreign dataclass that must not be walked."""
 
 
 def test_assert_runtime_defaults_resolved_skips_foreign_dataclasses():
