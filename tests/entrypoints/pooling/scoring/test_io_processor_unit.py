@@ -403,9 +403,13 @@ def test_paired_scoring_preserves_request_error(processor_type, failed_index):
         message="Multi-modal processor cache miss.",
         retryable=True,
     )
+    embedding = torch.tensor([1.0, 0.0])
+    if processor_type is LateInteractionIOProcessor:
+        embedding = embedding.unsqueeze(0)
     outputs = [
-        _pooling_output("query", torch.tensor([1.0, 2.0])),
-        _pooling_output("document", torch.tensor([3.0, 4.0])),
+        _pooling_output("query", embedding),
+        _pooling_output("document", embedding),
+        _pooling_output("other", embedding),
     ]
     outputs[failed_index] = _pooling_output(
         outputs[failed_index].request_id,
@@ -413,11 +417,17 @@ def test_paired_scoring_preserves_request_error(processor_type, failed_index):
         error,
     )
 
-    (result,) = processor._post_process(outputs, n_queries=1)
+    result, other = processor._post_process(outputs, n_queries=1)
 
     assert result.request_id == "query_document"
     assert result.error is error
     assert result.outputs is outputs[failed_index].outputs
+    assert other.request_id == "query_other"
+    if failed_index == 0:
+        assert other.error is error
+    else:
+        assert other.error is None
+        assert other.outputs.item() == 1.0
 
 
 def test_jina_scoring_preserves_request_error_before_indexing_output():
