@@ -446,17 +446,23 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     size, read from the hardware once at first use, 256 MiB on MI355X;
     see envs.py for what the cap controls and how to tune it) therefore
     skip the skinny path at 1 < n <= 5 and fall through to the generic
-    GEMM.
+    GEMM. On gfx90a, measured large-weight GEMMs still favor the skinny
+    path at n=2 and n=3, so those rows bypass the automatic cap.
 
     n == 1 always keeps wvSplitK: the n=1 kernel variant shows no
     pathology on large weights, and its fall-through would be a numerics
     change with no speed win, so single-row calls stay on the stock path.
 
-    Returns True (keep wvSplitK) when n <= 1 or the weight is under the
-    cap; otherwise returns False after emitting a census WARNING (once per
-    (shape, n) per process) naming the redirected site.
+    Returns True (keep wvSplitK) when n <= 1, the gfx90a automatic-cap
+    exception applies, or the weight is under the cap; otherwise returns
+    False after emitting a census WARNING (once per (shape, n) per process)
+    naming the redirected site.
     """
     if n <= 1:
+        return True
+    from vllm.platforms.rocm import on_gfx90a
+
+    if n <= 3 and on_gfx90a() and envs.VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES <= 0:
         return True
     max_bytes = _skinny_gemm_max_weight_bytes()
     if weight.nbytes <= max_bytes:

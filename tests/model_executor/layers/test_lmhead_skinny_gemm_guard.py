@@ -10,7 +10,8 @@ decode step) hit this collapse. The guard keeps every weight above
 VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES on the generic GEMM fall-through at
 0 < n <= 5; the default cap is the memory-side cache size, read once
 from the hardware (256 MiB on MI355X, 128 MiB on MI300X-class parts),
-with a 256 MiB fallback where that cannot be read. The swap is NOT
+with a 256 MiB fallback where that cannot be read. gfx90a bypasses the
+automatic cap at n=2 and n=3. The swap is NOT
 bit-exact (different GEMM kernel, different accumulation order) -- these
 tests check the decision table, dispatch selection, cap tuning and
 hardware-derivation, and numerical agreement within bf16 GEMM tolerance.
@@ -62,6 +63,7 @@ def _clean_env(monkeypatch):
     monkeypatch.delenv(_MAX_BYTES_VAR, raising=False)
     monkeypatch.setenv("VLLM_ROCM_USE_SKINNY_GEMM", "1")
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx90a", lambda: False)
     _skinny_guard_warned.clear()
     envs.disable_envs_cache()
     _skinny_gemm_max_weight_bytes.cache_clear()
@@ -135,6 +137,20 @@ def test_guard_decision():
 
     _set_cap(None)
     assert not lmhead_skinny_guard_permits(big, 5), "auto cap must gate"
+
+
+def test_gfx90a_large_weight_guard_window(monkeypatch):
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx90a", lambda: True)
+    big = torch.zeros(BIG_SHAPE, dtype=torch.bfloat16)
+    for n in (1, 2, 3):
+        assert lmhead_skinny_guard_permits(big, n)
+    for n in (4, 5):
+        assert not lmhead_skinny_guard_permits(big, n)
+
+    _set_cap(128 * 1024 * 1024)
+    assert not lmhead_skinny_guard_permits(big, 2)
+    assert not lmhead_skinny_guard_permits(big, 3)
+    _set_cap(None)
 
 
 # Canned amdsmi cache lists (amdsmi_get_gpu_cache_info(...)["cache"]),
