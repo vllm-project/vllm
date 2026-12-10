@@ -27,7 +27,10 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_state_dtype,
     gdp_state_shape,
 )
-from vllm.models.nemotron_shortcut.nvidia.gdp_replay import GdpReplayTrackers
+from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
+    GdpReplayPublish,
+    GdpReplayTrackers,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
@@ -93,16 +96,17 @@ def _caches(
 
 
 def _metadata(blocks: torch.Tensor, num_accepted: torch.Tensor) -> SimpleNamespace:
-    """Uniform verify windows of TOKENS tokens; `blocks` is [BATCH, TOKENS]."""
-    tokens = BATCH * TOKENS
+    """Uniform verify windows of TOKENS tokens; `blocks` is [batch, TOKENS]."""
+    batch = blocks.size(0)
+    tokens = batch * TOKENS
     return SimpleNamespace(
         num_actual_tokens=tokens,
-        spec_sequence_masks=torch.ones(BATCH, dtype=torch.bool, device="cuda"),
+        spec_sequence_masks=torch.ones(batch, dtype=torch.bool, device="cuda"),
         num_prefills=0,
         num_decodes=0,
-        num_spec_decodes=BATCH,
+        num_spec_decodes=batch,
         num_spec_decode_tokens=tokens,
-        spec_sequence_masks_cpu=torch.ones(BATCH, dtype=torch.bool),
+        spec_sequence_masks_cpu=torch.ones(batch, dtype=torch.bool),
         spec_token_indx=torch.arange(tokens, device="cuda"),
         non_spec_token_indx=torch.empty(0, dtype=torch.long, device="cuda"),
         spec_state_indices_tensor=blocks,
@@ -589,7 +593,8 @@ def test_commit_step_kernel_matches_the_reference(
                     getattr(kernel, name).cpu(), getattr(reference, name)
                 )
         if after_sampling:
-            assert kernel._commit_compiled, "the commit took Triton's JIT launch"
+            compiled = kernel._compiled
+            assert compiled and all(compiled.values()), "the commit took the JIT launch"
         drawn = kernel.seeds[:, 0].cpu().tolist()
         assert all(0 <= s < 2**32 for s in drawn)
         assert len(set(drawn)) == num_layers and not set(drawn) & seen_seeds
@@ -902,3 +907,226 @@ def test_a_rebind_to_the_committed_prefix_compiles_nothing(forward_context):
     step()
     torch.cuda.synchronize()
     assert _compiled_replay_kernels() == compiled
+
+
+# ---------------------------------------------------------------------------
+# Prefix caching: the publish after sampling.
+
+
+def _publish_case(seed: int, device: str):
+    """A planned step of 300 decode rows (three 128-row chunks of the one
+    program), the last 20 past the plan and some uncommitted, six GDP layers
+    in three KV-cache groups, 8-token windows over blocks of 16 tokens.
+    Cursors are random at every block, so zeroed ones show; a fifth of the
+    boundary blocks are unallocated; a quarter of the rows land exactly on a
+    boundary in their live block (an in-place publish)."""
+    generator = torch.Generator().manual_seed(seed)
+
+    def ints(low, high, size):
+        return torch.randint(low, high, size, generator=generator)
+
+    batch, cols, block_size, tokens, conv_rows = 300, 8, 16, 8, 12
+    num_blocks = 1 + 3 * batch * cols
+    valid = ints(1, tokens + 1, (batch,))
+    accepted = torch.minimum(ints(1, tokens + 1, (batch,)), valid)
+    # Most rows end the step just past a boundary.
+    before = block_size * ints(1, cols - 1, (batch,)) - ints(1, tokens + 1, (batch,))
+    exact = torch.rand(batch, generator=generator) < 0.25
+    accepted = torch.where(exact, valid, accepted)
+    before = torch.where(
+        exact, block_size * ints(1, cols - 1, (batch,)) - valid, before
+    )
+    live_col = (before + valid + block_size - 1) // block_size - 1
+    rows = torch.arange(batch)
+    full = 1 + torch.randperm(3 * batch * cols, generator=generator)
+    full = full.view(3, batch, cols).to(torch.int32)
+    ids = torch.where(torch.rand(3, batch, cols, generator=generator) < 0.2, 0, full)
+    ids[:, rows, live_col] = full[:, rows, live_col]
+
+    trackers = GdpReplayTrackers()
+    trackers.commit_after_sampling = True
+    for layer in range(6):
+        trackers.register(f"layer{layer}")
+    trackers.bind(torch.zeros(num_blocks, conv_rows, 1, device=device))
+    trackers.trackers.copy_(
+        torch.stack(
+            [
+                ints(0, conv_rows, (num_blocks,)),
+                ints(0, 17, (num_blocks,)),
+                ints(0, 2, (num_blocks,)),
+                ints(0, 9, (num_blocks,)),
+            ]
+        )
+    )
+    slots = ids[0, rows, live_col]
+    committed = torch.rand(batch, generator=generator) < 0.9
+    trackers.prev_query_len[slots.long()] = (
+        torch.where(committed, valid, 0).to(torch.int32).to(device)
+    )
+    trackers.step_slots[:batch] = slots.to(device)
+    trackers.step_batch[0] = batch - 20
+    idx_mapping = torch.randperm(batch, generator=generator).to(torch.int32)
+    computed = torch.zeros(batch, dtype=torch.int32)
+    live_cols = torch.zeros(batch, dtype=torch.int32)
+    computed[idx_mapping.long()] = (before + accepted).to(torch.int32)
+    live_cols[idx_mapping.long()] = live_col.to(torch.int32)
+    if device == "cuda" and seed % 2:
+        # A view one element in: the compiled kernel must not assume alignment.
+        buffer = torch.zeros(batch + 1, dtype=torch.int32)
+        buffer[1:] = idx_mapping
+        idx_mapping = buffer.to(device)[1:]
+    publish = GdpReplayPublish(
+        idx_mapping=idx_mapping.to(device),
+        num_computed_tokens=computed.to(device),
+        live_cols=live_cols.to(device),
+        block_tables=[ids[g].to(device) for g in range(3)],
+        layer_groups=torch.tensor([0, 0, 1, 1, 2, 2], dtype=torch.int32).to(device),
+        block_size=block_size,
+    )
+    return trackers, publish, accepted.to(torch.int32).to(device), batch
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_the_publish_kernel_matches_the_reference(seed, monkeypatch):
+    """The commit kernel's publish plan against the CPU reference: the
+    trackers (commits, and the zeroed boundary blocks), the rows to publish in
+    batch order and their count, cursors, prefix lengths, and each layer's
+    block ids. FlashInfer's materialize is not run here."""
+    kernel, publish, num_sampled, batch = _publish_case(seed, "cuda")
+    reference, cpu_publish, cpu_sampled, _ = _publish_case(seed, "cpu")
+    monkeypatch.setattr(kernel, "_materialize", lambda: None)
+
+    kernel.commit_sampled(num_sampled, batch, publish)
+    reference.commit_sampled(cpu_sampled, batch, cpu_publish)
+
+    torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
+    ours, theirs = kernel._publish_metadata(), reference._publish_metadata()
+    count = int(theirs["num_active"][0])
+    assert int(ours["num_active"][0]) == count
+    active = theirs["active"][:count]
+    assert ours["active"][:count].cpu().tolist() == active.tolist()
+    rows = active.long()
+    for name in ("ring_start", "prefix", "ring_bank"):
+        assert ours[name].cpu()[rows].tolist() == theirs[name][rows].tolist()
+    for name in ("src", "dst"):
+        assert ours[name].cpu()[:, rows].tolist() == theirs[name][:, rows].tolist()
+    # The case covers what it claims: many publishes, in-place ones among them,
+    # flushes among them, and prefix lengths within materialize's bound.
+    in_place = (theirs["src"][0, rows] == theirs["dst"][0, rows]).sum()
+    assert count > 40 and 0 < in_place < count
+    prefix = theirs["prefix"][rows]
+    assert bool((prefix >= 1).all()) and bool((prefix <= 16).all())
+    compiled = [v for k, v in kernel._compiled.items() if k[0] == "publish"]
+    assert compiled and all(compiled), "the publish took Triton's JIT launch"
+
+
+def test_a_published_block_continues_like_the_live_request(forward_context):
+    """The real op and FlashInfer's materialize. Three families of requests
+    start from the same post-prefill state and run the same windows; in each,
+    a publishing request reaches a block boundary of 16 tokens mid-window, and
+    a reference twin keeps exactly the tokens up to the boundary and publishes
+    nothing (its block table is unallocated):
+    - F1 crosses 16 at its third step, without a flush, into another block;
+    - F2 crosses it at its fourth step, which flushes, into another block;
+    - F3 lands on 16 exactly in its live block (in place), at a flush.
+    From then on the published block, with zero trackers, and the reference,
+    with live ones, run the same windows; their outputs must agree within the
+    checkpoint's tolerance (the publish folds in another order than a
+    flush)."""
+    torch.manual_seed(5)
+    weights = _shared_weights(HEADS)
+    # Blocks: publishers 1 / 3 / 5, references 2 / 4 / 6, destinations 7 / 8.
+    mixer = _replay_mixer(HEADS, "gdp_publish", weights, 8)
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None
+    trackers.commit_after_sampling = True
+    trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
+    checkpoint = (torch.randn(HEADS, 64, 128, device="cuda") * 0.05).half()
+    taps = torch.randn(3, mixer.conv_dim, device="cuda").to(torch.bfloat16)
+    for block in range(1, 7):
+        mixer.kv_cache[1][block] = checkpoint
+        mixer.kv_cache[0][block, :3] = taps
+
+    # Per family: tokens before its first step, and kept tokens per step for
+    # the publisher and the reference (the same but at the crossing step).
+    families = [
+        (9, [3, 3, 3], [3, 3, 1]),
+        (6, [3, 3, 3, 3], [3, 3, 3, 1]),
+        (0, [4, 4, 4, 4], [4, 4, 4, 4]),
+    ]
+    destinations = [7, 8, None]
+    width = _width(HEADS)
+    steps, follow = 4, 5
+    live = [[1, 2], [3, 4], [5, 6]]  # [publisher, reference] blocks
+    position = [[start, start] for start, _, _ in families]
+    for step in range(steps + follow):
+        blocks, tables, computed, live_cols, kept = [], [], [], [], []
+        windows = []
+        for family, (_, publisher_kept, reference_kept) in enumerate(families):
+            window = torch.randn(TOKENS, width, device="cuda").to(torch.bfloat16)
+            crossing = step == len(publisher_kept) - 1
+            # After the crossing both members keep the same tokens.
+            same = int(torch.randint(1, TOKENS + 1, ()))
+            for member in range(2):
+                if step < len(publisher_kept):
+                    keep = (publisher_kept, reference_kept)[member][step]
+                else:
+                    keep = same
+                before = position[family][member]
+                block = live[family][member]
+                table = [0, 0]
+                column = (before + TOKENS + 15) // 16 - 1
+                if crossing and member == 0:
+                    if destinations[family] is None:
+                        table[column] = block  # in place: the live block
+                    else:
+                        table = [destinations[family], block]
+                blocks.append(block)
+                tables.append(table)
+                computed.append(before + keep)
+                live_cols.append(min(column, 1))
+                kept.append(keep)
+                windows.append(window)
+                position[family][member] = before + keep
+        batch = len(blocks)
+        slots = torch.tensor(blocks, dtype=torch.int32, device="cuda")
+        out = torch.zeros(
+            batch * TOKENS, HEADS, 64, dtype=torch.bfloat16, device="cuda"
+        )
+        md = _metadata(slots.unsqueeze(1).repeat(1, TOKENS), torch.ones_like(slots))
+        mixer._gdn_metadata = _returning(md)
+        mixer._forward_replay(torch.cat(windows), out)
+        outputs = out.view(batch, TOKENS, HEADS, 64).float()
+        for family, (_, publisher_kept, _) in enumerate(families):
+            if step >= len(publisher_kept):
+                ours, theirs = outputs[2 * family], outputs[2 * family + 1]
+                error = (ours - theirs).norm()
+                assert error <= 3e-2 * theirs.norm(), f"F{family + 1} step {step}"
+        publish = GdpReplayPublish(
+            idx_mapping=torch.arange(batch, dtype=torch.int32, device="cuda"),
+            num_computed_tokens=torch.tensor(
+                computed, dtype=torch.int32, device="cuda"
+            ),
+            live_cols=torch.tensor(live_cols, dtype=torch.int32, device="cuda"),
+            block_tables=[torch.tensor(tables, dtype=torch.int32, device="cuda")],
+            layer_groups=torch.zeros(1, dtype=torch.int32, device="cuda"),
+            block_size=16,
+        )
+        trackers.commit_sampled(
+            torch.tensor(kept, dtype=torch.int32, device="cuda"), batch, publish
+        )
+        for family, (_, publisher_kept, _) in enumerate(families):
+            if step != len(publisher_kept) - 1:
+                continue
+            # The published block takes the publisher's place, at the
+            # reference's position, with zero trackers.
+            target = destinations[family] or live[family][0]
+            assert trackers.trackers[:, target].tolist() == [0, 0, 0, 0]
+            reference = live[family][1]
+            assert int(trackers.hist_len[reference]) > 0
+            live[family][0] = target
+            position[family][0] = position[family][1]
+            assert position[family][0] == 16
+    torch.cuda.synchronize()
+    # Every step after the first replayed the captured materialize launch.
+    assert trackers._materialize_graph, "materialize was not captured"

@@ -526,6 +526,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if self.gdp_replay_trackers is None:
             return
         self.gdp_replay_trackers.bind(self.kv_cache[0])
+        self.gdp_replay_trackers.bind_pools(self.gdp_replay_layer, self.kv_cache)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         assert self.model_config is not None and self.cache_config is not None

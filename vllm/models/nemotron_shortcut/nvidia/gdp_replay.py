@@ -30,7 +30,7 @@ the bookkeeping stays inside a captured CUDA graph.
 """
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,6 +53,12 @@ _STEP = "_gdp_replay_step"
 # Rows per program of the after-sampling commit.
 _COMMIT_BLOCK = 128
 
+# `gdp_conv_replay_materialize`'s selection buffers, in the publish kernel's
+# argument order.
+_PUBLISH_BUFFERS = (
+    "src", "dst", "ring_start", "prefix", "ring_bank", "active", "num_active"
+)  # fmt: skip
+
 # KV-cache groups one launch plans; more take a launch per chunk.
 _GROUPS_PER_LAUNCH = 8
 
@@ -73,6 +79,28 @@ class GdpReplayStep:
     dst: torch.Tensor | None = None
     """Where each ragged-window token goes in the `batch * tokens`
     rectangle; None when every window is full."""
+
+
+@dataclass
+class GdpReplayPublish:
+    """What prefix caching's publish needs after sampling, in the model
+    runner's terms (Mamba-2's ReplaySSM postprocess takes the same)."""
+
+    idx_mapping: torch.Tensor
+    """Batch row -> request-state index."""
+    num_computed_tokens: torch.Tensor
+    """Per request-state index, after this step."""
+    live_cols: torch.Tensor
+    """Per request-state index: the block-table column the step ran in."""
+    block_tables: Sequence[torch.Tensor]
+    """Per KV-cache group: its int32 block table, one row per batch row.
+    Every table has the same row stride."""
+    layer_groups: torch.Tensor
+    """int32, per GDP layer in model order: its group's index into
+    `block_tables`. The cursors live in the first layer's group."""
+    block_size: int
+    """Tokens per mamba block: the state after (c + 1) * block_size tokens
+    lives in column c."""
 
 
 @triton.jit
@@ -211,9 +239,46 @@ def _commit_step_kernel(
         )
 
 
-# Launched every step on the host's critical path after sampling: compiled
-# once (`GdpReplayTrackers._commit_launcher`) and launched without Triton's JIT
-# dispatch, so no argument may specialize the compiled code.
+@triton.jit
+def _commit_rows(
+    rows,
+    num_rows,
+    step_batch,
+    step_slots_ptr,
+    num_sampled_ptr,
+    base_ptr,
+    hist_ptr,
+    bank_ptr,
+    prev_ptr,
+    modulus,
+    FLUSH_MIN: tl.constexpr,
+):
+    """`GdpReplayTrackers.commit` of batch `rows` right after sampling: row r
+    of the step's plan is batch row r (decoding rows come first), and kept
+    max(num_sampled[r], 1) tokens. A block commits once: its prev_query_len
+    is cleared. Returns which rows committed, their kept tokens and their
+    cursors after the commit."""
+    live = (rows < num_rows) & (rows < step_batch)
+    slot = tl.load(step_slots_ptr + rows, mask=live, other=0).to(tl.int64)
+    committed = live & (tl.load(prev_ptr + slot, mask=live, other=0) > 0)
+    accepted = tl.maximum(tl.load(num_sampled_ptr + rows, mask=committed, other=1), 1)
+    base = tl.load(base_ptr + slot, mask=committed, other=0)
+    hist = tl.load(hist_ptr + slot, mask=committed, other=0)
+    bank = tl.load(bank_ptr + slot, mask=committed, other=0)
+    flush = hist >= FLUSH_MIN
+    base = tl.where(flush, (base + hist) % modulus, base)
+    bank = tl.where(flush, bank ^ 1, bank)
+    hist = tl.where(flush, 0, hist) + accepted
+    tl.store(base_ptr + slot, base, mask=committed)
+    tl.store(bank_ptr + slot, bank, mask=committed)
+    tl.store(hist_ptr + slot, hist, mask=committed)
+    tl.store(prev_ptr + slot, 0, mask=committed)
+    return committed, accepted, base, hist, bank
+
+
+# The after-sampling kernels launch every step on the host's critical path:
+# each is compiled once (`GdpReplayTrackers._launcher`) and launched without
+# Triton's JIT dispatch, so no argument may specialize the compiled code.
 @triton.jit(
     do_not_specialize=[
         "step_slots_ptr", "step_batch_ptr", "num_sampled_ptr", "base_ptr",
@@ -233,25 +298,170 @@ def _commit_sampled_kernel(
     FLUSH_MIN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """`GdpReplayTrackers.commit` right after sampling: row r of the step's
-    plan is batch row r (decoding rows come first), and kept
-    max(num_sampled[r], 1) tokens. A block commits once: its prev_query_len
-    is cleared."""
-    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    live = (rows < num_rows) & (rows < tl.load(step_batch_ptr))
-    slot = tl.load(step_slots_ptr + rows, mask=live, other=0).to(tl.int64)
-    committed = live & (tl.load(prev_ptr + slot, mask=live, other=0) > 0)
-    accepted = tl.maximum(tl.load(num_sampled_ptr + rows, mask=committed, other=1), 1)
-    base = tl.load(base_ptr + slot, mask=committed, other=0)
-    hist = tl.load(hist_ptr + slot, mask=committed, other=0)
-    bank = tl.load(bank_ptr + slot, mask=committed, other=0)
-    flush = hist >= FLUSH_MIN
-    tl.store(
-        base_ptr + slot, tl.where(flush, (base + hist) % modulus, base), mask=committed
+    """The commit after sampling (`_commit_rows`), BLOCK rows per program."""
+    _commit_rows(
+        tl.program_id(0) * BLOCK + tl.arange(0, BLOCK),
+        num_rows,
+        tl.load(step_batch_ptr),
+        step_slots_ptr,
+        num_sampled_ptr,
+        base_ptr,
+        hist_ptr,
+        bank_ptr,
+        prev_ptr,
+        modulus,
+        FLUSH_MIN,
     )
-    tl.store(bank_ptr + slot, tl.where(flush, bank ^ 1, bank), mask=committed)
-    tl.store(hist_ptr + slot, tl.where(flush, 0, hist) + accepted, mask=committed)
-    tl.store(prev_ptr + slot, 0, mask=committed)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "step_slots_ptr", "step_batch_ptr", "num_sampled_ptr", "base_ptr",
+        "hist_ptr", "bank_ptr", "prev_ptr", "idx_mapping_ptr", "computed_ptr",
+        "live_cols_ptr", "tables_ptr", "layer_groups_ptr", "table_stride",
+        "src_ptr", "dst_ptr", "ring_start_ptr", "prefix_ptr", "ring_bank_ptr",
+        "active_ptr", "num_active_ptr", "num_rows", "modulus", "num_layers",
+        "capacity", "block_size",
+    ]
+)  # fmt: skip
+def _commit_publish_kernel(
+    step_slots_ptr,
+    step_batch_ptr,
+    num_sampled_ptr,
+    base_ptr,
+    hist_ptr,
+    bank_ptr,
+    prev_ptr,
+    idx_mapping_ptr,
+    computed_ptr,
+    live_cols_ptr,
+    tables_ptr,
+    layer_groups_ptr,
+    table_stride,
+    src_ptr,
+    dst_ptr,
+    ring_start_ptr,
+    prefix_ptr,
+    ring_bank_ptr,
+    active_ptr,
+    num_active_ptr,
+    num_rows,
+    modulus,
+    num_layers,
+    capacity,
+    block_size,
+    FLUSH_MIN: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """The commit after sampling (`_commit_rows`), and the plan of
+    `gdp_conv_replay_materialize` for the rows whose kept tokens crossed a
+    block boundary, as Mamba-2's ReplaySSM postprocess does: the state at the
+    boundary goes from the live block to the boundary's block, whose trackers
+    then read zero (a canonical state). One program, so the rows to publish
+    are listed in batch order, first in active_ptr, with their count at
+    num_active_ptr. src_ptr / dst_ptr are [num_layers, capacity]: each layer
+    takes its block ids from its group's block table (tables_ptr holds each
+    group's address, layer_groups_ptr each layer's group); the cursors live
+    in the first layer's group."""
+    step_batch = tl.load(step_batch_ptr)
+    first_table = tl.load(tables_ptr + tl.load(layer_groups_ptr))
+    first_table = first_table.to(tl.pointer_type(tl.int32))
+    published = tl.full((), 0, tl.int32)
+    for start in range(0, num_rows, BLOCK):
+        rows = start + tl.arange(0, BLOCK)
+        committed, accepted, base, hist, bank = _commit_rows(
+            rows,
+            num_rows,
+            step_batch,
+            step_slots_ptr,
+            num_sampled_ptr,
+            base_ptr,
+            hist_ptr,
+            bank_ptr,
+            prev_ptr,
+            modulus,
+            FLUSH_MIN,
+        )
+        request = tl.load(idx_mapping_ptr + rows, mask=committed, other=0)
+        computed = tl.load(computed_ptr + request, mask=committed, other=0)
+        # The last block boundary at or before the new token count, and
+        # whether this step's kept tokens reached it.
+        boundary = computed // block_size * block_size
+        crossed = committed & (boundary > computed - accepted)
+        row_start = rows.to(tl.int64) * table_stride
+        dst_col = boundary // block_size - 1
+        live_col = tl.load(live_cols_ptr + request, mask=crossed, other=0)
+        dst = tl.load(
+            first_table + row_start + dst_col, mask=crossed, other=NULL_BLOCK_ID
+        )
+        # The history entries up to the boundary; all of them when the
+        # boundary block is the live one (an in-place publish).
+        prefix = hist - (computed - boundary)
+        publish = (
+            crossed
+            & (dst != NULL_BLOCK_ID)
+            & ((live_col != dst_col) | (prefix == hist))
+        )
+        flags = publish.to(tl.int32)
+        tl.store(
+            active_ptr + published + tl.cumsum(flags, 0) - flags, rows, mask=publish
+        )
+        tl.store(ring_start_ptr + rows, base, mask=publish)
+        tl.store(prefix_ptr + rows, prefix, mask=publish)
+        tl.store(ring_bank_ptr + rows, bank, mask=publish)
+        count = tl.sum(flags, 0)
+        if count > 0:
+            for layer in range(num_layers):
+                group = tl.load(layer_groups_ptr + layer)
+                table = tl.load(tables_ptr + group).to(tl.pointer_type(tl.int32))
+                out = layer * capacity + rows
+                tl.store(
+                    src_ptr + out,
+                    tl.load(table + row_start + live_col, mask=publish),
+                    mask=publish,
+                )
+                tl.store(
+                    dst_ptr + out,
+                    tl.load(table + row_start + dst_col, mask=publish),
+                    mask=publish,
+                )
+        # Zero after the commit's stores: an in-place publish leaves the live
+        # block canonical too.
+        published_block = dst.to(tl.int64)
+        tl.store(base_ptr + published_block, 0, mask=publish)
+        tl.store(bank_ptr + published_block, 0, mask=publish)
+        tl.store(hist_ptr + published_block, 0, mask=publish)
+        tl.store(prev_ptr + published_block, 0, mask=publish)
+        published += count
+    tl.store(num_active_ptr, published)
+
+
+_COMMIT_CONSTANTS = dict(FLUSH_MIN=FLUSH_MIN, BLOCK=_COMMIT_BLOCK)
+_PUBLISH_CONSTANTS = dict(
+    FLUSH_MIN=FLUSH_MIN, NULL_BLOCK_ID=NULL_BLOCK_ID, BLOCK=_COMMIT_BLOCK
+)
+
+
+def _capture(launch: Callable[[], None]) -> torch.cuda.CUDAGraph | None:
+    """`launch` captured in a CUDA graph on a side stream, or None if it
+    cannot be captured. Thread-local capture, so the engine's other threads
+    are free to call CUDA meanwhile."""
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(stream):
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                launch()
+            finally:
+                graph.capture_end()
+    except Exception:  # noqa: BLE001 (keep launching it eagerly)
+        return None
+    finally:
+        torch.cuda.current_stream().wait_stream(stream)
+    return graph
 
 
 class GdpReplayTrackers:
@@ -287,8 +497,19 @@ class GdpReplayTrackers:
         """The last plan's slot per row (first group), for `commit_sampled`."""
         self.step_batch = torch.zeros(1, dtype=torch.int32)
         """The last plan's live rows."""
-        self._commit_compiled: Any = None
-        """`_commit_sampled_kernel` compiled once; False if unavailable."""
+        self._compiled: dict[tuple, Any] = {}
+        """The after-sampling kernels, compiled once per kernel and argument
+        dtypes; False if unavailable."""
+        self.pools: dict[int, tuple[torch.Tensor, ...]] = {}
+        """Each GDP layer's replay page (`gdp_replay_state_shape` order), for
+        prefix caching's publish."""
+        self._materialize_tables: tuple[torch.Tensor, ...] | None = None
+        self._publish_buffers: dict[str, torch.Tensor] = {}
+        """`gdp_conv_replay_materialize`'s metadata, at fixed addresses."""
+        self._block_table_ptrs: tuple[tuple[int, ...], torch.Tensor] | None = None
+        self._materialize_graph: Any = None
+        """`gdp_conv_replay_materialize`'s launch in a CUDA graph; False if it
+        cannot be captured."""
 
     def register(self, layer: str) -> int:
         """Add a GDP layer; returns its index into the step's seeds. Every
@@ -333,6 +554,13 @@ class GdpReplayTrackers:
         self.step_slots = torch.zeros(num_blocks, dtype=torch.int32, device=device)
         self.step_batch = torch.zeros(1, dtype=torch.int32, device=device)
         self.base_modulus = rows
+
+    def bind_pools(self, layer: int, kv_cache: Sequence[torch.Tensor]) -> None:
+        """Record GDP layer `layer`'s replay page. Every bind replaces it: an
+        extensible cache can move the pools."""
+        self.pools[layer] = tuple(kv_cache)
+        self._materialize_tables = None
+        self._materialize_graph = None
 
     def seed(self, layer: int) -> torch.Tensor:
         """GDP layer `layer`'s stochastic-rounding seed this step, the op's
@@ -548,64 +776,259 @@ class GdpReplayTrackers:
                 BLOCK=block,
             )
 
-    def commit_sampled(self, num_sampled: torch.Tensor, num_rows: int) -> None:
+    def commit_sampled(
+        self,
+        num_sampled: torch.Tensor,
+        num_rows: int,
+        publish: GdpReplayPublish | None = None,
+    ) -> None:
         """Commit this step right after sampling. `num_sampled[r]` is the
         tokens batch row r kept; the model runner calls this once per step
         with the step's `num_rows` batch rows, as it does Mamba-2's ReplaySSM
         postprocess. Rows past the last plan's live rows, and blocks already
-        committed (or reset by a prefill), are skipped."""
+        committed (or reset by a prefill), are skipped.
+
+        With `publish` (prefix caching), a row whose kept tokens reached a
+        block boundary also publishes its state there into the boundary's
+        block (`gdp_conv_replay_materialize`), whose trackers then read zero.
+        Only after sampling are both the boundary and the committed trackers
+        known; a commit in the next forward would also miss a finishing
+        request's last step. On CPU (tests) it plans the publish only."""
+        if publish is not None and not self.commit_after_sampling:
+            raise RuntimeError(
+                "GDP replay publishes prefix-cache states only with the commit "
+                "after sampling (VLLM_GDP_REPLAY_COMMIT=after_sampling)"
+            )
         if not self.commit_after_sampling or self.base.numel() == 0 or num_rows == 0:
             return
-        if self.base.device.type == "cuda":
-            args = (
-                self.step_slots,
-                self.step_batch,
-                num_sampled,
-                self.base,
-                self.hist_len,
-                self.ring_bank,
-                self.prev_query_len,
-                num_rows,
-                self.base_modulus,
-            )
-            grid = (triton.cdiv(num_rows, _COMMIT_BLOCK), 1, 1)
-            launch = self._commit_launcher(args, grid, num_sampled.dtype)
-            if launch is None:
-                _commit_sampled_kernel[grid](
-                    *args, FLUSH_MIN=FLUSH_MIN, BLOCK=_COMMIT_BLOCK
-                )
-            else:
-                launch[grid](*args)
+        if self.base.device.type != "cuda":
+            self._commit_sampled_cpu(num_sampled, num_rows, publish)
             return
+        trackers = (
+            self.step_slots,
+            self.step_batch,
+            num_sampled,
+            self.base,
+            self.hist_len,
+            self.ring_bank,
+            self.prev_query_len,
+        )
+        if publish is None:
+            kernel, constants = _commit_sampled_kernel, _COMMIT_CONSTANTS
+            key: tuple = ("commit", num_sampled.dtype)
+            args: tuple = (*trackers, num_rows, self.base_modulus)
+            grid = (triton.cdiv(num_rows, _COMMIT_BLOCK), 1, 1)
+        else:
+            kernel, constants = _commit_publish_kernel, _PUBLISH_CONSTANTS
+            key = (
+                "publish",
+                num_sampled.dtype,
+                publish.idx_mapping.dtype,
+                publish.num_computed_tokens.dtype,
+                publish.live_cols.dtype,
+                publish.layer_groups.dtype,
+            )
+            args = (*trackers, *self._publish_args(publish), num_rows)
+            args += (self.base_modulus, len(self.layers), self.base.numel())
+            args += (publish.block_size,)
+            # One program lists the rows to publish in batch order.
+            grid = (1, 1, 1)
+        launch = self._launcher(kernel, key, args, grid, constants)
+        if launch is None:
+            kernel[grid](*args, **constants)
+        else:
+            launch[grid](*args)
+        if publish is not None:
+            self._materialize()
+
+    def _launcher(self, kernel, key: tuple, args, grid, constants) -> Any:
+        """`kernel` compiled once per `key` (kernel and argument dtypes) and
+        launched directly: about 6 us of host time per step instead of about
+        10 through Triton's JIT dispatch. None (use the JIT launch) if this
+        Triton cannot hand out its compiled kernel."""
+        if key not in self._compiled:
+            try:
+                self._compiled[key] = kernel.warmup(*args, grid=grid, **constants)
+            except Exception:  # noqa: BLE001 (any Triton without warmup)
+                self._compiled[key] = False
+        return self._compiled[key] or None
+
+    def _publish_args(self, publish: GdpReplayPublish) -> tuple:
+        """`_commit_publish_kernel`'s publish arguments, idx_mapping through
+        num_active."""
+        if publish.layer_groups.numel() != len(self.layers):
+            raise ValueError(
+                f"GDP replay's publish needs a group per GDP layer "
+                f"({len(self.layers)}); got {publish.layer_groups.numel()}"
+            )
+        buffers = self._publish_metadata()
+        return (
+            publish.idx_mapping,
+            publish.num_computed_tokens,
+            publish.live_cols,
+            self._block_table_pointers(publish.block_tables),
+            publish.layer_groups,
+            publish.block_tables[0].stride(0),
+            *(buffers[name] for name in _PUBLISH_BUFFERS),
+        )
+
+    def _commit_sampled_cpu(
+        self,
+        num_sampled: torch.Tensor,
+        num_rows: int,
+        publish: GdpReplayPublish | None,
+    ) -> None:
+        """The PyTorch reference of the after-sampling kernels."""
         batch = min(num_rows, int(self.step_batch[0]))
         index = self.step_slots[:batch].long()
         committed = self.prev_query_len[index] > 0
+        rows = torch.arange(batch)[committed]
         index = index[committed]
         accepted = num_sampled[:batch][committed].clamp_min(1).to(torch.int32)
         hist_len = self.hist_len[index]
         flush = hist_len >= FLUSH_MIN
-        self.base[index] = torch.where(
+        base = torch.where(
             flush, (self.base[index] + hist_len) % self.base_modulus, self.base[index]
         )
-        self.ring_bank[index] = self.ring_bank[index] ^ flush.to(torch.int32)
-        self.hist_len[index] = torch.where(flush, 0, hist_len) + accepted
+        ring_bank = self.ring_bank[index] ^ flush.to(torch.int32)
+        hist_len = torch.where(flush, 0, hist_len) + accepted
+        self.base[index] = base
+        self.ring_bank[index] = ring_bank
+        self.hist_len[index] = hist_len
         self.prev_query_len[index] = 0
+        if publish is None:
+            return
+        request = publish.idx_mapping[rows].long()
+        computed = publish.num_computed_tokens[request].to(torch.int32)
+        boundary = computed // publish.block_size * publish.block_size
+        crossed = boundary > computed - accepted
+        dst_col = (boundary // publish.block_size - 1).long()
+        live_col = publish.live_cols[request].long()
+        tables = [publish.block_tables[int(g)] for g in publish.layer_groups]
+        dst = torch.where(
+            crossed, tables[0][rows, dst_col.clamp_min(0)], NULL_BLOCK_ID
+        ).to(torch.int32)
+        prefix = hist_len - (computed - boundary)
+        go = (
+            crossed
+            & (dst != NULL_BLOCK_ID)
+            & ((live_col != dst_col) | (prefix == hist_len))
+        )
+        buffers = self._publish_metadata()
+        published = rows[go]
+        buffers["active"][: published.numel()] = published.to(torch.int32)
+        buffers["num_active"][0] = published.numel()
+        buffers["ring_start"][published] = base[go]
+        buffers["prefix"][published] = prefix[go]
+        buffers["ring_bank"][published] = ring_bank[go]
+        for layer, table in enumerate(tables):
+            buffers["src"][layer, published] = table[published, live_col[go]]
+            buffers["dst"][layer, published] = table[published, dst_col[go]]
+        self.trackers[:, dst[go].long()] = 0
 
-    def _commit_launcher(self, args, grid, dtype) -> Any:
-        """`_commit_sampled_kernel` compiled once, launched directly: about 6
-        us of host time per step instead of about 10 through Triton's JIT
-        dispatch. None (use the JIT launch) for other `num_sampled` dtypes,
-        or if this Triton cannot hand out its compiled kernel."""
-        if dtype != torch.int32:
-            return None
-        if self._commit_compiled is None:
-            try:
-                self._commit_compiled = _commit_sampled_kernel.warmup(
-                    *args, grid=grid, FLUSH_MIN=FLUSH_MIN, BLOCK=_COMMIT_BLOCK
+    def _publish_metadata(self) -> dict[str, torch.Tensor]:
+        """`gdp_conv_replay_materialize`'s selection, allocated once so its
+        launch keeps its addresses: src / dst block ids [layers, blocks],
+        ring_start, prefix length, ring bank and the rows to publish
+        [blocks], and their count [1]. A step has fewer rows than the cache
+        has blocks."""
+        if not self._publish_buffers:
+            capacity, device = self.base.numel(), self.base.device
+            layers = len(self.layers)
+            self._publish_buffers = {
+                name: torch.full(shape, NULL_BLOCK_ID, dtype=torch.int32, device=device)
+                for name, shape in zip(
+                    _PUBLISH_BUFFERS,
+                    [(layers, capacity)] * 2 + [(capacity,)] * 4 + [(1,)],
+                    strict=True,
                 )
-            except Exception:  # noqa: BLE001 (any Triton without warmup)
-                self._commit_compiled = False
-        return self._commit_compiled or None
+            }
+        return self._publish_buffers
+
+    def _block_table_pointers(
+        self, block_tables: Sequence[torch.Tensor]
+    ) -> torch.Tensor:
+        """Each group's block table address, int64 on the device, built again
+        only when a table moves."""
+        key = tuple(table.data_ptr() for table in block_tables)
+        if self._block_table_ptrs is None or self._block_table_ptrs[0] != key:
+            first = block_tables[0]
+            if any(
+                table.dtype != torch.int32
+                or table.stride(-1) != 1
+                or table.stride(0) != first.stride(0)
+                or table.device != self.base.device
+                for table in block_tables
+            ):
+                raise ValueError(
+                    "GDP replay's publish needs int32 block tables on the "
+                    "trackers' device with contiguous rows of one stride"
+                )
+            pointers = torch.tensor(key, dtype=torch.int64).to(self.base.device)
+            self._block_table_ptrs = (key, pointers)
+        return self._block_table_ptrs[1]
+
+    def _materialize(self) -> None:
+        """Publish the planned rows into their blocks, every GDP layer in one
+        `gdp_conv_replay_materialize` launch; a step that publishes nothing
+        costs one launch whose CTAs exit at once. Every input sits at a fixed
+        address, so the first call also captures the launch in a CUDA graph
+        and later steps replay it: about 2 to 3 us of host time instead of
+        the wrapper's 75 or so."""
+        if self._materialize_graph:
+            self._materialize_graph.replay()
+            return
+        launch = self._materialize_launch()
+        launch()
+        if self._materialize_graph is None:
+            self._materialize_graph = _capture(launch) or False
+
+    def _materialize_launch(self) -> Callable[[], None]:
+        """`gdp_conv_replay_materialize` over this step's selection."""
+        from flashinfer.gdp_conv_replay_decode import (
+            gdp_conv_replay_materialize,
+            gdp_conv_replay_materialize_tables,
+        )
+
+        if self._materialize_tables is None:
+            missing = [i for i in range(len(self.layers)) if i not in self.pools]
+            if missing:
+                raise RuntimeError(
+                    f"GDP layers {[self.layers[i] for i in missing]} bound no "
+                    "replay page, so their states cannot be published"
+                )
+            conv, state, k_ring, u_ring, g_ring = zip(
+                *(self.pools[i] for i in range(len(self.layers)))
+            )
+            self._materialize_tables = tuple(
+                gdp_conv_replay_materialize_tables(state, k_ring, u_ring, g_ring, conv)
+            )
+        tables = self._materialize_tables
+        buffers = self._publish_metadata()
+        conv_state, state, k_ring = self.pools[0][:3]
+        selection = [buffers[name] for name in ("src", "dst", "ring_start", "prefix")]
+        options = dict(
+            num_heads=state.size(1),
+            ring_slots=k_ring.size(2),
+            conv_rows=conv_state.size(1),
+            state_dtype=state.dtype,
+            ring_layout="banked",
+            ring_bank=buffers["ring_bank"],
+            null_block_id=NULL_BLOCK_ID,
+            # The op's checkpoint rounding, with a seed fresh every step.
+            seed=self.seed(0),
+        )
+
+        def launch() -> None:
+            gdp_conv_replay_materialize(
+                *tables,
+                *selection,
+                buffers["active"],
+                buffers["num_active"],
+                **options,
+            )
+
+        return launch
 
     @staticmethod
     def step_of(metadata: object) -> GdpReplayStep | None:

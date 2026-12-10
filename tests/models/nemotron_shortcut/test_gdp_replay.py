@@ -24,6 +24,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     FLUSH_MIN,
+    GdpReplayPublish,
     GdpReplayTrackers,
 )
 
@@ -103,6 +104,104 @@ def test_padding_rows_touch_only_the_null_block():
     trackers.reset(torch.zeros(4, dtype=torch.int32))
 
     assert torch.equal(trackers.hist_len[1:], before)
+
+
+def _publishing_step():
+    """Trackers after a planned step of six decode rows, in three layers (two
+    in group A, one in group B, so block ids differ per group), and what the
+    runner knows after sampling. Blocks of 16 tokens; a row's request is
+    `idx_mapping[row]`. Per row: live block, (base, hist_len, bank), tokens
+    run, tokens kept, tokens computed after the step, and the step's live
+    column."""
+    trackers = GdpReplayTrackers()
+    trackers.commit_after_sampling = True
+    for layer in range(3):
+        trackers.register(f"layer{layer}")
+    trackers.bind(torch.zeros(40, 12, 4))
+    rows = [
+        # crosses 16 three tokens into the step; the live block is column 1
+        (5, (7, 3, 1), 4, 3, 18, 1),
+        # flushes (hist_len 9) and crosses 32 with its second kept token
+        (8, (10, 9, 0), 4, 2, 33, 2),
+        # lands exactly on 16 in its live block: an in-place publish
+        (11, (2, 4, 0), 2, 2, 16, 0),
+        # crosses nothing
+        (13, (1, 2, 0), 4, 1, 20, 1),
+        # crosses 16, but the boundary block is not allocated
+        (14, (0, 1, 0), 4, 4, 18, 1),
+        # claims the boundary block is live without landing on it: skipped
+        (15, (0, 1, 0), 4, 3, 17, 0),
+    ]
+    idx_mapping = torch.tensor([3, 0, 5, 1, 4, 2, 6], dtype=torch.int32)
+    computed = torch.zeros(7, dtype=torch.int32)
+    live_cols = torch.zeros(7, dtype=torch.int32)
+    group_a = torch.zeros(7, 3, dtype=torch.int32)
+    group_a[0, :2] = torch.tensor([4, 5])
+    group_a[1] = torch.tensor([6, 7, 8])
+    group_a[2, 0] = 11
+    group_a[3, :2] = torch.tensor([12, 13])
+    group_a[4, 1] = 14
+    group_a[5, 0] = 15
+    group_b = torch.where(group_a > 0, group_a + 20, 0)
+    for row, (slot, cursors, run, _, after, live_col) in enumerate(rows):
+        for tracker, value in zip(trackers.trackers[:3], cursors):
+            tracker[slot] = value
+        trackers.prev_query_len[slot] = run
+        trackers.step_slots[row] = slot
+        computed[idx_mapping[row]] = after
+        live_cols[idx_mapping[row]] = live_col
+    trackers.step_batch[0] = len(rows)
+    # A stale cursor set at a boundary block, which the publish must clear.
+    trackers.trackers[:, 4] = torch.tensor([3, 5, 1, 2])
+    publish = GdpReplayPublish(
+        idx_mapping=idx_mapping,
+        num_computed_tokens=computed,
+        live_cols=live_cols,
+        block_tables=[group_a, group_b],
+        layer_groups=torch.tensor([0, 0, 1], dtype=torch.int32),
+        block_size=16,
+    )
+    # Every batch row kept these; row 6 is a prefill row past the plan.
+    num_sampled = torch.tensor([r[3] for r in rows] + [7], dtype=torch.int32)
+    return trackers, publish, num_sampled
+
+
+def test_the_commit_after_sampling_publishes_crossed_block_boundaries():
+    trackers, publish, num_sampled = _publishing_step()
+
+    trackers.commit_sampled(num_sampled, 7, publish)
+
+    meta = trackers._publish_metadata()
+    assert int(meta["num_active"][0]) == 3
+    assert meta["active"][:3].tolist() == [0, 1, 2]
+    published = [0, 1, 2]
+    # Cursors after the commit: base, bank; and the history up to the
+    # boundary: row 0 keeps 6 entries, 2 past 16; row 1 flushed and keeps 2,
+    # 1 past 32; row 2 lands on 16, so all 6.
+    assert meta["ring_start"][published].tolist() == [7, (10 + 9) % 12, 2]
+    assert meta["ring_bank"][published].tolist() == [1, 1, 0]
+    assert meta["prefix"][published].tolist() == [4, 1, 6]
+    # Each layer takes its own group's blocks: live block -> boundary block.
+    assert meta["src"][:, published].tolist() == [[5, 8, 11], [5, 8, 11], [25, 28, 31]]
+    assert meta["dst"][:, published].tolist() == [[4, 7, 11], [4, 7, 11], [24, 27, 31]]
+    # Published blocks read canonical: zero trackers. The in-place one is the
+    # live block, which continues from there.
+    for block in (4, 7, 11):
+        assert trackers.trackers[:, block].tolist() == [0, 0, 0, 0]
+    # The others only commit; nothing is published for them.
+    assert trackers.trackers[:, 5].tolist() == [7, 6, 1, 0]
+    assert trackers.trackers[:, 8].tolist() == [7, 2, 1, 0]
+    assert trackers.trackers[:, 13].tolist() == [1, 3, 0, 0]
+    assert trackers.trackers[:, 14].tolist() == [0, 5, 0, 0]
+    assert trackers.trackers[:, 15].tolist() == [0, 4, 0, 0]
+
+
+def test_only_the_commit_after_sampling_can_publish():
+    trackers, publish, num_sampled = _publishing_step()
+    trackers.commit_after_sampling = False
+
+    with pytest.raises(RuntimeError, match="after sampling"):
+        trackers.commit_sampled(num_sampled, 7, publish)
 
 
 def test_binding_sizes_the_trackers_and_keeps_captured_addresses():
