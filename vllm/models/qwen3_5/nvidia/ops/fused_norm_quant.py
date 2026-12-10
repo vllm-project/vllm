@@ -198,9 +198,9 @@ def _gemma_add_rms_norm_quant_kernel(
         amax = tl.max(tl.abs(y32))
         token_scale = tl.math.div_rn(amax, 127.0)
         inv_scale = tl.where(amax == 0.0, 0.0, tl.math.div_rn(127.0, amax))
-        q = tl.clamp(
-            tl.extra.cuda.libdevice.rint(y32 * inv_scale), -128.0, 127.0
-        ).to(tl.int8)
+        q = tl.clamp(tl.extra.cuda.libdevice.rint(y32 * inv_scale), -128.0, 127.0).to(
+            tl.int8
+        )
         tl.store(q_ptr + row * H + cols, q, mask=mask)
         tl.store(sf_ptr + row, token_scale)
 
