@@ -4,9 +4,9 @@
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_chat::{
-    AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
-    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue, GenerationPromptMode,
-    ResolvedToolContext, SamplingParams,
+    AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, ChatContent,
+    ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue,
+    GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
@@ -107,8 +107,11 @@ pub(super) fn prepare_chat_request(
         append_message(&mut messages, message);
     }
     let tool_context = resolve_tool_context(&messages, input.tools, input.tool_choice)?;
+    // A final turn that calls tools is closed history: continuing it cuts the
+    // prompt after its text and drops the calls.
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
-        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty())));
+        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty()))
+            && !content.has_tool_calls());
     Ok(ChatRequest {
         request_id: request_context.request_id,
         messages,
