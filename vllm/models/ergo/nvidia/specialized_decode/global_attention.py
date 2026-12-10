@@ -363,14 +363,7 @@ class ErgoGlobalAttnKernel:
         # K and V each: FP8 ring full / empty, then BF16 stage full / empty.
         k_mbars = (fp8_k_full_mbar, fp8_k_empty_mbar, k_full_mbar, k_empty_mbar)
         v_mbars = (fp8_v_full_mbar, fp8_v_empty_mbar, v_full_mbar, v_empty_mbar)
-        tma_args = (
-            ring,
-            kv_tmap.get_ptr(),
-            block_table,
-            num_tiles,
-            first_tile,
-            new_from,
-        )
+        tma_args = (ring, kv_tmap, block_table, num_tiles, first_tile, new_from)
         dequant_args = (ring, lane, num_tiles, first_tile, seq_len)
         if warp == Int32(TMA_K_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
@@ -541,10 +534,10 @@ class ErgoGlobalAttnKernel:
 
     @cute.jit
     def _tma_loop(
-        self, ring, tmap_ptr, block_table, num_tiles, first_tile, new_from, mbars, kv
+        self, ring, kv_tmap, block_table, num_tiles, first_tile, new_from, mbars, kv
     ) -> None:
         full_mbar, empty_mbar = mbars[0], mbars[1]  # the FP8 ring's
-        kv_tmap = tmap_ptr.toint()
+        tmap_addr = kv_tmap.get_ptr().toint()
         waited = Int32(0)
         for i in range(num_tiles):
             s = i % FP8_STAGES
@@ -560,7 +553,7 @@ class ErgoGlobalAttnKernel:
                 cute.arch.mbarrier_arrive_and_expect_tx(mbar, TILE * self.head_dim)
                 tma_load_2d(
                     ring[None, kv, s].iterator.toint(),
-                    kv_tmap,
+                    tmap_addr,
                     Int32(kv * self.head_dim),
                     row,
                     mbar.toint(),
