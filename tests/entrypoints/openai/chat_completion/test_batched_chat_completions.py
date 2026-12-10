@@ -13,6 +13,8 @@ from tests.entrypoints.openai.chat_completion.test_serving_chat import (
     CHAT_TEMPLATE,
     MockHFConfig,
     MockModelConfig,
+    MockParallelConfig,
+    MockVllmConfig,
     _build_renderer,
 )
 from tests.entrypoints.openai.chat_completion.test_serving_chat import (
@@ -34,11 +36,14 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.reasoning import ReasoningParserManager
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.v1.engine.async_llm import AsyncLLM
 
 # any model with a chat template defined in tokenizer_config should work here
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
+MAX_BATCH_CONVERSATIONS = 2
 
 
 @pytest.fixture(scope="module")
@@ -60,7 +65,10 @@ def default_server_args():
 
 @pytest.fixture(scope="module")
 def server(default_server_args):
-    with RemoteOpenAIServer(MODEL_NAME, default_server_args) as remote_server:
+    env = {"VLLM_MAX_COMPLETION_PROMPTS": str(MAX_BATCH_CONVERSATIONS)}
+    with RemoteOpenAIServer(
+        MODEL_NAME, default_server_args, env_dict=env
+    ) as remote_server:
         yield remote_server
 
 
@@ -142,6 +150,29 @@ async def test_batched_chat_completions(
     # Each conversation should produce a non-empty text response.
     for choice in choices:
         assert choice["message"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_batched_chat_completions_rejects_too_many_conversations(
+    server: RemoteOpenAIServer,
+) -> None:
+    conversation = [{"role": "user", "content": "Hello"}]
+
+    async with httpx.AsyncClient() as http_client:
+        response = await http_client.post(
+            server.url_for("v1/chat/completions/batch"),
+            json={
+                "model": MODEL_NAME,
+                "messages": [conversation] * (MAX_BATCH_CONVERSATIONS + 1),
+                "max_tokens": 1,
+            },
+            timeout=60,
+        )
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["param"] == "body.messages"
+    assert f"at most {MAX_BATCH_CONVERSATIONS} items" in error["message"]
 
 
 @pytest.mark.asyncio
@@ -458,8 +489,6 @@ async def test_batched_harmony_response_format_uses_structural_tag() -> None:
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser="openai_gptoss",
     )
     serving = OpenAIServingChatBatch(
@@ -467,8 +496,6 @@ async def test_batched_harmony_response_format_uses_structural_tag() -> None:
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=None,
-        chat_template_content_format="auto",
         request_logger=None,
     )
 
@@ -506,12 +533,13 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
     )
 
     models = OpenAIServingModels(mock_engine, BASE_MODEL_PATHS)
+    mock_engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+    )
     online_renderer = OnlineRenderer(
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
     )
     request_logger = MagicMock(spec=RequestLogger)
     serving = OpenAIServingChatBatch(
@@ -519,8 +547,6 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=request_logger,
         enable_log_outputs=True,
     )
@@ -593,10 +619,11 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
     serving.enable_prompt_tokens_details = False
     serving._include_reasoning_tokens_details = False
     serving.enable_log_outputs = False
-    serving.chat_template = None
-    serving.chat_template_content_format = "auto"  # type: ignore[misc]  # Final attr
-    serving.default_chat_template_kwargs = {}
-    serving.online_renderer = MagicMock(reasoning_effort_map={})
+    serving.online_renderer = MagicMock()
+    serving.renderer = HfRenderer(
+        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+        tokenizer=None,
+    )
 
     request = BatchChatCompletionRequest(
         model="test-model",
@@ -653,12 +680,13 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
         mock_engine.generate.side_effect = lambda *args, **kwargs: _generator(0, "ok")
 
         models = OpenAIServingModels(mock_engine, BASE_MODEL_PATHS)
+        shared_renderer.set_chat_template_config(
+            ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+        )
         online_renderer = OnlineRenderer(
             model_config=mock_model_config,
             renderer=mock_engine.renderer,
             request_logger=None,
-            chat_template=CHAT_TEMPLATE,
-            chat_template_content_format="auto",
             reasoning_parser=REASONING_PARSER,
         )
         return mock_engine, cls(
@@ -666,8 +694,6 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
             models,
             response_role="assistant",
             online_renderer=online_renderer,
-            chat_template=CHAT_TEMPLATE,
-            chat_template_content_format="auto",
             request_logger=None,
             reasoning_parser=REASONING_PARSER,
         )

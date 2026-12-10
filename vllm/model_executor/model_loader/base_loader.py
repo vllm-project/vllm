@@ -4,6 +4,7 @@ import gc
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn as nn
@@ -51,6 +52,54 @@ class BaseModelLoader(ABC):
         """Load weights into a model. This standalone API allows
         inplace weights loading for an already-initialized model"""
         raise NotImplementedError
+
+    def on_sleep(self, level: int) -> None:  # noqa: B027
+        """Called before `Worker.sleep(level)` frees the GPU memory holding
+        the weights of the model this loader loaded.
+
+        No-op by default. Override to release or pause any external state
+        that depends on that memory remaining valid before it becomes
+        invalid.
+        """
+
+    def on_wake_up(self, tags: list[str] | None) -> None:  # noqa: B027
+        """Called after `Worker.wake_up(tags)` returns.
+
+        No-op by default. Override to resume whatever `on_sleep` paused.
+        `tags` is the same argument `wake_up` was called with; the weights
+        are woken only when it is `None` or includes `"weights"`. Once woken
+        after a level-1 sleep, the weights are valid here. After a level-2
+        sleep they are not: they only become valid once the `reload_model`
+        call that follows has completed.
+        """
+
+    def reload_model(
+        self,
+        vllm_config: VllmConfig,
+        model_config: ModelConfig,
+        model: nn.Module,
+        *,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        """Reload `model`'s weights in place from this loader's source.
+
+        Used by `reload_weights()` when no weights are provided. After a
+        level-2 sleep this is the point where weights become valid again.
+        The default streams `get_all_weights()` through the generic in-place
+        reload. Loaders that write final weights into the model themselves
+        override it; the instance that loaded `model` is then reused, so
+        state it keeps across `on_sleep`/`on_wake_up` sees the reload.
+        """
+        from vllm.model_executor.model_loader.reload.inplace import (
+            reload_weights_from_iterator,
+        )
+
+        reload_weights_from_iterator(
+            vllm_config,
+            model,
+            self.get_all_weights(model_config, model),
+            is_checkpoint_format,
+        )
 
     def create_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
@@ -138,7 +187,29 @@ class BaseModelLoader(ABC):
             gc.collect()
             torch.accelerator.empty_cache()
 
-        return model.eval()
+        model = model.eval()
+        bind_model_loader(model, self)
+        return model
+
+
+_MODEL_LOADERS: WeakKeyDictionary[nn.Module, BaseModelLoader] = WeakKeyDictionary()
+
+
+def bind_model_loader(model: nn.Module, loader: BaseModelLoader) -> None:
+    """Record `loader` as the loader that loaded `model`."""
+    _MODEL_LOADERS[model] = loader
+
+
+def get_bound_model_loader(model: nn.Module | None) -> BaseModelLoader | None:
+    """Return the loader that loaded `model`, if it was recorded."""
+    return None if model is None else _MODEL_LOADERS.get(model)
+
+
+def unbind_model_loader(model: nn.Module | None) -> None:
+    """Forget the loader recorded for `model`. A loader that references its
+    model keeps the entry, and so the model, alive until this is called."""
+    if model is not None:
+        _MODEL_LOADERS.pop(model, None)
 
 
 def log_model_inspection(model: nn.Module) -> None:
@@ -179,6 +250,21 @@ def log_online_quantization(vllm_config: VllmConfig) -> None:
         len(quant_config.quantized_layers),
         "; ".join(quant_config.quantized_layer_summaries),
     )
+    # With pipeline parallelism each rank builds only its own layers, and a
+    # drafter may resolve targets through a separate config, so a pattern can
+    # match nowhere here yet be in use.
+    unmatched = quant_config.unmatched_target_patterns
+    if (
+        unmatched
+        and vllm_config.parallel_config.pipeline_parallel_size == 1
+        and vllm_config.speculative_config is None
+    ):
+        logger.warning(
+            "quantization_config.targets patterns matched no layers and have "
+            "no effect: %s. Check them against the model's layer names; layers "
+            "a model builds without a quantization config cannot be targeted.",
+            ", ".join(unmatched),
+        )
 
 
 def log_online_quantization_time(vllm_config: VllmConfig) -> None:

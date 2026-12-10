@@ -96,8 +96,7 @@ def with_pattern_match_debug(fn: Callable[P, R]) -> Callable[P, R]:
 class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
     """The pass manager for post-grad passes.
     It handles configuration, adding custom passes, and running passes.
-    It supports uuid for the Inductor code cache. That includes torch<2.6
-    support using pickling (in .inductor_pass.CustomGraphPass).
+    It supports uuid for the Inductor code cache.
 
     The order of the post-grad post-passes is:
     1. passes (constructor parameter)
@@ -181,8 +180,13 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
             if self.pass_config.fuse_allreduce_rms:
                 if rocm_aiter_ops.is_enabled():
                     self.passes += [RocmAiterAllReduceFusionPass(config)]
-                else:
+                elif current_platform.is_cuda():
                     self.passes += [AllReduceFusionPass(config)]
+                else:
+                    logger.warning_once(
+                        "Skipping all-reduce RMSNorm fusion: requires CUDA or "
+                        "ROCm with AITER enabled."
+                    )
 
             if enable_transformers_norm_canonicalization:
                 # Let AR+RMS match before moving output reshapes ahead of the
