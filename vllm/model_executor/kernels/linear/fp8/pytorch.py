@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from collections.abc import Sequence
 
 import torch
 
@@ -135,6 +136,14 @@ class PerTensorTorchFp8LinearKernel(TorchFp8LinearKernel):
 
 
 class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
+    def __init__(
+        self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        super().__init__(c, layer_param_names)
+        self._quantizes_with_aiter = (
+            self.quant_fp8.use_aiter and type(self.quant_fp8).enabled()
+        )
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -165,11 +174,9 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
 
     def input_quant_key(self) -> QuantKey | None:
         key = self.config.activation_quant_key
-        quantizes_with_aiter = self.quant_fp8.use_aiter and (
-            getattr(self.quant_fp8._forward_method, "__func__", None)
-            is type(self.quant_fp8).forward_hip
-        )
-        return key if key == kFp8DynamicTokenSym and quantizes_with_aiter else None
+        if key != kFp8DynamicTokenSym:
+            return None
+        return key if self._quantizes_with_aiter else None
 
     def apply_scaled_mm(
         self,
