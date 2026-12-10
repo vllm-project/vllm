@@ -169,6 +169,53 @@ def test_tier_construction_error_fails_startup(
         pass
 
 
+def test_startup_reclaims_region_left_by_an_engine_killed_during_startup(
+    vllm_runner, tmp_path
+):
+    """An engine killed before its scheduler unlinked the shared region leaves
+    the region's files in /dev/shm under an engine_id that no later launch
+    reuses. The next engine must remove them, or a /dev/shm sized for one
+    region cannot fit the next one."""
+    import os
+    import uuid
+
+    from vllm.config import KVTransferConfig
+    from vllm.v1.kv_offload.cpu.shared_offload_region import SHM_PATH
+
+    # What a SIGKILL between region creation and the scheduler's unlink
+    # leaves behind: the first file and its numbered segments, held by nobody.
+    stale = os.path.join(SHM_PATH, f"vllm_offload_{uuid.uuid4()}.mmap")
+    stale_files = [stale, f"{stale}.1", f"{stale}.2"]
+    for path in stale_files:
+        with open(path, "wb") as f:
+            f.truncate(1 << 20)
+    config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": 16 * 1024 * 1024,
+            "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+        },
+    )
+    try:
+        with vllm_runner(
+            "HuggingFaceTB/SmolLM2-135M",
+            dtype="float16",
+            max_model_len=256,
+            enforce_eager=True,
+            gpu_memory_utilization=0.35,
+            kv_transfer_config=config,
+        ) as runner:
+            assert [p for p in stale_files if os.path.exists(p)] == []
+            outputs = runner.generate_greedy(["The capital of France is"], 4)
+            assert outputs[0][1]
+    finally:
+        for path in stale_files:
+            if os.path.exists(path):
+                os.unlink(path)
+
+
 @pytest.fixture
 def p2p_control_peer(reserve_ports, request):
     """A control-only peer: delay its handshake or fail fetches on demand."""

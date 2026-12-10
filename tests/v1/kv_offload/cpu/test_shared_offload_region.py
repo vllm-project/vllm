@@ -5,8 +5,10 @@
 import contextlib
 import ctypes
 import errno
+import fcntl
 import mmap
 import os
+import signal
 import tempfile
 import threading
 import time
@@ -618,6 +620,232 @@ def test_restart_with_orphaned_segment(iid, tmp_path, monkeypatch, custom_path):
                 assert fresh.mmap_obj[-1] == 0
                 fresh.mmap_obj[-1] = 7
             assert old.mmap_obj[-1] == 42
+
+
+# ---------------------------------------------------------------------------
+# Reclaiming regions whose holders all exited (crash during startup)
+# ---------------------------------------------------------------------------
+
+
+def _small_region(engine_id: str, mmap_path: str | None = None):
+    # Four one-page segments, no barrier and no unlink owner: like a tiering
+    # worker before the scheduler has mapped the region.
+    return _make_region(
+        engine_id,
+        num_segments=4,
+        unlink_owner=False,
+        populate=False,
+        mmap_path=mmap_path,
+    )
+
+
+def _hold_region(shm_dir, engine_id, mmap_path, ready, release) -> None:
+    region_module.SHM_PATH = shm_dir
+    region_module._MIN_SEGMENT_BYTES = PAGE_SIZE
+    region = _small_region(engine_id, mmap_path)
+    ready.set()
+    release.wait()
+    region.cleanup()
+
+
+@contextlib.contextmanager
+def _holder(shm_dir, engine_id, mmap_path=None):
+    """A child process that holds a region until the context exits or it is
+    killed with SIGKILL through the yielded process."""
+    ctx = get_mp_context()
+    ready, release = ctx.Event(), ctx.Event()
+    proc = ctx.Process(
+        target=_hold_region,
+        args=(str(shm_dir), engine_id, mmap_path, ready, release),
+        daemon=True,
+    )
+    proc.start()
+    try:
+        assert ready.wait(60), "region holder did not start"
+        yield proc
+    finally:
+        # Setting the event waits for its waiters to wake, which a killed
+        # holder never does.
+        if proc.is_alive():
+            release.set()
+        proc.join(60)
+        if proc.exitcode is None:
+            proc.kill()
+            proc.join(60)
+
+
+def _sigkill(proc) -> None:
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.join(60)
+    assert proc.exitcode == -signal.SIGKILL
+
+
+def _inodes(shm_dir, prefix: str) -> dict[str, int]:
+    return {
+        p.name: p.lstat().st_ino for p in shm_dir.iterdir() if p.name.startswith(prefix)
+    }
+
+
+def _write_region_files(shm_dir, name: str, segments=(1, 2, 3)) -> None:
+    for n in (name, *(f"{name}.{i}" for i in segments)):
+        (shm_dir / n).write_bytes(b"")
+
+
+@pytest.fixture
+def shm_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    return tmp_path
+
+
+def test_sweep_reclaims_region_of_a_killed_holder(shm_dir, iid):
+    name = f"vllm_offload_{iid}.mmap"
+    with _holder(shm_dir, iid) as proc:
+        _sigkill(proc)
+    assert len(_inodes(shm_dir, name)) == 4
+
+    _small_region(f"fresh-{iid}").cleanup()
+    assert _inodes(shm_dir, name) == {}
+
+
+def test_sweep_keeps_region_while_a_joiner_outlives_its_creator(shm_dir, iid):
+    name = f"vllm_offload_{iid}.mmap"
+    with _holder(shm_dir, iid) as creator, _holder(shm_dir, iid):
+        _sigkill(creator)
+        before = _inodes(shm_dir, name)
+        _small_region(f"fresh-{iid}").cleanup()
+        assert _inodes(shm_dir, name) == before
+        assert len(before) == 4
+
+
+def test_custom_path_may_join_but_not_create_a_managed_region(shm_dir, iid):
+    path = str(shm_dir / f"vllm_offload_{iid}.mmap")
+    with pytest.raises(ValueError, match="can only join"):
+        _small_region("unused", mmap_path=path)
+    assert _inodes(shm_dir, os.path.basename(path)) == {}
+
+    # A joiner by path takes the lock too, so it keeps the region alive.
+    with _holder(shm_dir, iid) as creator, _holder(shm_dir, "unused", path):
+        _sigkill(creator)
+        before = _inodes(shm_dir, os.path.basename(path))
+        _small_region(f"fresh-{iid}").cleanup()
+        assert _inodes(shm_dir, os.path.basename(path)) == before
+
+
+def test_custom_join_does_not_recreate_a_region_removed_meanwhile(shm_dir, monkeypatch):
+    path = shm_dir / "vllm_offload_join.mmap"
+    path.touch()
+    real_open = os.open
+
+    def open_after_owner_unlinks(name, flags, *args):
+        if name == str(path) and path.exists():
+            path.unlink()  # the owner's scheduler unlinks it first
+        return real_open(name, flags, *args)
+
+    monkeypatch.setattr(region_module.os, "open", open_after_owner_unlinks)
+    with pytest.raises(ValueError, match="can only join"):
+        _small_region("unused", mmap_path=str(path))
+    assert _inodes(shm_dir, path.name) == {}
+
+
+def test_sweep_finishes_an_interrupted_abort(shm_dir, iid, monkeypatch):
+    """The first file goes last, so an unlink that stops part-way leaves it
+    for the next sweep to lock and finish."""
+    name = f"vllm_offload_{iid}.mmap"
+    region = _small_region(iid)
+    real_unlink = os.unlink
+
+    def unlink_once(path):
+        if len(_inodes(shm_dir, name)) < 4:
+            raise PermissionError(path)
+        real_unlink(path)
+
+    monkeypatch.setattr(region_module.os, "unlink", unlink_once)
+    region.abort_startup_cleanup()
+    assert set(_inodes(shm_dir, name)) == {name, f"{name}.1", f"{name}.2"}
+
+    monkeypatch.setattr(region_module.os, "unlink", real_unlink)
+    region_module._reclaim_orphaned_regions(str(shm_dir))
+    assert _inodes(shm_dir, name) == {}
+
+
+@pytest.mark.parametrize("reason", ["segment-symlink", "other-uid"])
+def test_sweep_keeps_regions_it_does_not_fully_own(shm_dir, monkeypatch, reason):
+    name = "vllm_offload_odd.mmap"
+    _write_region_files(shm_dir, name, segments=(1, 2))
+    (shm_dir / "target").write_bytes(b"")
+    (shm_dir / f"{name}.3").symlink_to(shm_dir / "target")
+    if reason == "other-uid":
+        (shm_dir / f"{name}.3").unlink()
+        (shm_dir / f"{name}.3").write_bytes(b"")
+        other_uid = os.geteuid() + 1
+        monkeypatch.setattr(region_module.os, "geteuid", lambda: other_uid)
+    before = _inodes(shm_dir, name)
+
+    region_module._reclaim_orphaned_regions(str(shm_dir))
+    # Every file is checked before any is removed, so the region stays whole.
+    assert _inodes(shm_dir, name) == before
+    assert (shm_dir / "target").exists()
+
+
+def test_sweep_leaves_unrelated_files(shm_dir):
+    names = [
+        "vllm_offload_x.mmap.tmp.1",
+        "vllm_offload_x.mmap.0",
+        "vllm_offload_x.mmap.01",
+        "vllm_offload_x.mmap.1.bak",
+        "psm_12345",
+        "target",
+    ]
+    for name in names:
+        (shm_dir / name).write_bytes(b"")
+    (shm_dir / "vllm_offload_link.mmap").symlink_to(shm_dir / "target")
+    names.append("vllm_offload_link.mmap")
+    _write_region_files(shm_dir, "vllm_offload_x.mmap")
+
+    region_module._reclaim_orphaned_regions(str(shm_dir))
+    assert sorted(p.name for p in shm_dir.iterdir()) == sorted(names)
+
+
+def test_rejected_engine_id_does_not_sweep(shm_dir):
+    _write_region_files(shm_dir, "vllm_offload_orphan.mmap")
+    before = _inodes(shm_dir, "vllm_offload_orphan.mmap")
+    with pytest.raises(ValueError, match="single path component"):
+        _small_region("../escape")
+    assert _inodes(shm_dir, "vllm_offload_orphan.mmap") == before
+
+
+def test_open_retries_if_a_sweep_reclaims_the_new_file(shm_dir, monkeypatch):
+    path = str(shm_dir / "vllm_offload_race.mmap")
+    real_flock = fcntl.flock
+    raced = []
+
+    def flock_after_a_sweep(fd, op):
+        # A sweep that wins the race unlinks the new file before it is locked.
+        if op & fcntl.LOCK_SH and not raced:
+            raced.append(True)
+            os.unlink(path)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(region_module.fcntl, "flock", flock_after_a_sweep)
+    fd, created = region_module._open_region_fd(path, hold_liveness_lock=True)
+    try:
+        assert raced and created
+        assert os.stat(path).st_ino == os.fstat(fd).st_ino
+    finally:
+        os.close(fd)
+
+
+def test_open_gives_up_if_a_sweep_holds_the_lock(shm_dir):
+    path = str(shm_dir / "vllm_offload_stuck.mmap")
+    (shm_dir / "vllm_offload_stuck.mmap").write_bytes(b"")
+    sweeper = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(sweeper, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError, match="waiting for the lock"):
+            region_module._open_region_fd(path, hold_liveness_lock=True, timeout=0.1)
+    finally:
+        os.close(sweeper)
 
 
 @pytest.mark.parametrize("relative", [False, True])
@@ -1539,6 +1767,9 @@ def test_insufficient_space_raises_clear_error(monkeypatch):
     # A real fd and a real file keep os.fstat/os.stat unpatched: patching those
     # process-wide breaks unrelated machinery that runs during the test.
     fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    # The pre-created file stands in for the one this creator just made;
+    # unlocked, it would look orphaned to the startup sweep.
+    monkeypatch.setattr(region, "_reclaim_orphaned_regions", lambda _: None)
     mock_open = MagicMock(return_value=fd)
     mock_unlink = MagicMock()
     mock_close = MagicMock()
@@ -1588,6 +1819,9 @@ def test_ftruncate_failure_removes_newly_created_file(monkeypatch):
     mock_unlink = MagicMock()
     mock_close = MagicMock()
     fd = os.open(mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    # The pre-created file stands in for the one this creator just made;
+    # unlocked, it would look orphaned to the startup sweep.
+    monkeypatch.setattr(region, "_reclaim_orphaned_regions", lambda _: None)
     monkeypatch.setattr(region.os, "open", MagicMock(return_value=fd))
     monkeypatch.setattr(region.os, "unlink", mock_unlink)
     monkeypatch.setattr(region.os, "close", mock_close)

@@ -3,13 +3,18 @@
 import contextlib
 import ctypes
 import errno
+import fcntl
+import fnmatch
 import functools
+import glob
 import mmap
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable, Iterator
 from ctypes import c_int, c_long, c_size_t, c_void_p
+from stat import S_ISREG
 from typing import Protocol
 
 import numpy as np
@@ -72,6 +77,184 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> N
                 f"Timed out waiting for mmap file to reach {expected_size} bytes"
             )
         time.sleep(0.005)
+
+
+# Files the startup sweep manages: default-path regions and their segments,
+# named "<first file>.<index>" with index >= 1.
+_REGION_GLOB = "vllm_offload_*.mmap"
+_SEGMENT_NAME = re.compile(r"(vllm_offload_.*\.mmap)\.[1-9][0-9]*", re.DOTALL)
+_OPEN_TIMEOUT_S = 30.0
+
+
+def _in_shm_dir(path: str) -> bool:
+    try:
+        return os.path.samefile(os.path.dirname(path) or ".", SHM_PATH)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _in_region_namespace(path: str) -> bool:
+    """Whether `path` names a region's first file that the sweep manages."""
+    return _in_shm_dir(path) and fnmatch.fnmatchcase(
+        os.path.basename(path), _REGION_GLOB
+    )
+
+
+def _names_fd(path: str, fd: int) -> bool:
+    """Whether `path` still names the file open at `fd`."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return False
+    fst = os.fstat(fd)
+    return (st.st_dev, st.st_ino) == (fst.st_dev, fst.st_ino)
+
+
+def _open_region_fd(
+    path: str,
+    hold_liveness_lock: bool,
+    timeout: float = _OPEN_TIMEOUT_S,
+    *,
+    allow_create: bool = True,
+) -> tuple[int, bool]:
+    """Open or create a region's first file. Returns (fd, created).
+
+    With `hold_liveness_lock`, the fd holds a shared flock until it is closed.
+    The kernel drops the lock however the process exits, so a region whose
+    first file can be locked exclusively has no live opener (see
+    `_reclaim_orphaned_regions`). If a sweep reclaimed the file before the
+    lock was taken, the name no longer refers to it and the open is retried.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        fd: int | None = None
+        created = False
+        if allow_create:
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                created = True
+            except FileExistsError:
+                pass
+        if fd is None:
+            try:
+                fd = os.open(path, os.O_RDWR)
+            except FileNotFoundError:
+                if not allow_create:
+                    raise ValueError(
+                        f"{path} is reserved for vLLM-managed KV offload "
+                        "regions; a custom path there can only join one"
+                    ) from None
+                if not hold_liveness_lock:
+                    raise
+                # reclaimed between the two opens; retry
+        if fd is not None:
+            if not hold_liveness_lock:
+                return fd, created
+            try:
+                _lock_shared_until(fd, path, deadline)
+                if _names_fd(path, fd):
+                    return fd, created
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)
+        if time.monotonic() > deadline:
+            raise TimeoutError(
+                f"Gave up opening KV offload region {path} after {timeout} s: "
+                "it kept being reclaimed"
+            )
+
+
+def _lock_shared_until(fd: int, path: str, deadline: float) -> None:
+    # Bounded, so a sweep that stalls while holding LOCK_EX cannot hang startup.
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for the lock on KV offload region {path}"
+                ) from None
+            time.sleep(min(0.005, remaining))
+
+
+def _is_own_regular_file(st: os.stat_result) -> bool:
+    return S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+
+
+def _segment_paths(first: str) -> list[str]:
+    head = os.path.basename(first)
+    paths = []
+    for path in glob.glob(glob.escape(first) + ".*"):
+        match = _SEGMENT_NAME.fullmatch(os.path.basename(path))
+        if match is not None and match.group(1) == head:
+            paths.append(path)
+    return sorted(paths, key=lambda p: int(p.rsplit(".", 1)[1]))
+
+
+def _unlink_own_file(path: str) -> bool:
+    """Unlink `path` if it is a regular file owned by this user, or gone."""
+    try:
+        if not _is_own_regular_file(os.lstat(path)):
+            return False
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    return True
+
+
+def _reclaim_orphaned_regions(shm_dir: str) -> None:
+    """Unlink regions in `shm_dir` that no live process holds.
+
+    A crash between the first worker creating a region and the scheduler
+    unlinking it leaves the files behind, and the next launch uses a new
+    engine_id, so nothing else removes them. A region is reclaimed only if
+    its first file and segments are regular files owned by this user. The
+    first file goes last, here and in `SharedOffloadRegion._unlink()`, so an
+    interrupted unlink is finished by the next sweep. The inode re-check
+    narrows, but cannot close, the window in which another engine re-creates
+    the same name before the unlink; that needs a pinned engine_id.
+    """
+    for path in glob.glob(os.path.join(glob.escape(shm_dir), _REGION_GLOB)):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue  # already gone, a symlink, or not ours to open
+        try:
+            if not _is_own_regular_file(os.fstat(fd)):
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue  # a live process holds this region
+            if not _names_fd(path, fd):
+                continue
+            segments = _segment_paths(path)
+            try:
+                # Check every segment before removing any, so a region with a
+                # file that is not ours is left whole.
+                if all(_is_own_regular_file(os.lstat(p)) for p in segments) and all(
+                    _unlink_own_file(p) for p in segments
+                ):
+                    os.unlink(path)
+                    logger.warning(
+                        "Reclaimed KV offload region %s (%d files) left by a "
+                        "process that exited",
+                        path,
+                        len(segments) + 1,
+                    )
+                else:
+                    logger.warning(
+                        "Kept KV offload region %s: a segment file is not a "
+                        "regular file owned by this user",
+                        path,
+                    )
+            except OSError:
+                logger.warning("Failed to reclaim %s", path, exc_info=True)
+        finally:
+            os.close(fd)
 
 
 @functools.cache
@@ -161,6 +344,12 @@ class SharedOffloadRegion:
 
     Regions opened at the same `mmap_path` share its files.  The caller owns
     files at a custom path: pass no barrier to keep them for later openers.
+    The exception is a custom path that uses the default naming in SHM_PATH
+    (`vllm_offload_*.mmap`): it may only join an existing region, by that
+    first-file name (file symlink and hard-link aliases are unsupported).
+    Default-path openers hold a shared flock on the first file and, before
+    opening, reclaim any such region that no process holds, left by a crash
+    during startup.
 
     `populate_shard=(index, count)` pre-faults only this worker's contiguous
     share, for layouts where every worker maps the same bytes. The barrier
@@ -242,14 +431,29 @@ class SharedOffloadRegion:
         created_path = False
         barriers_remaining = 2 if populate_shard is not None else 1
         try:
-            try:
-                self.fd = os.open(
-                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
-                )
-            except FileExistsError:
-                # Joiner path — another worker won O_EXCL. Reopen and wait
-                # for the file to reach expected size.
-                self.fd = os.open(self.mmap_path, os.O_RDWR)
+            if mmap_path:
+                if _SEGMENT_NAME.fullmatch(os.path.basename(mmap_path)) and _in_shm_dir(
+                    mmap_path
+                ):
+                    raise ValueError(
+                        f"{mmap_path} is reserved for KV offload region segments"
+                    )
+            else:
+                if os.path.basename(engine_id) != engine_id:
+                    raise ValueError("engine_id must be a single path component")
+                _reclaim_orphaned_regions(SHM_PATH)
+            # The sweep reclaims unheld files under these names, so a custom
+            # path there may join a vLLM-managed region but not create one
+            # that the caller keeps for later openers.
+            managed = _in_region_namespace(self.mmap_path)
+            self.fd, created = _open_region_fd(
+                self.mmap_path,
+                hold_liveness_lock=managed,
+                allow_create=not (mmap_path and managed),
+            )
+            if not created:
+                # Joiner path — another worker won O_EXCL. Wait for the file
+                # to reach expected size.
                 _wait_for_file_size(self.fd, self._segments[0][2])
                 if not mmap_path or unlink_owner:
                     for path, _, _ in self._segments:
@@ -268,8 +472,7 @@ class SharedOffloadRegion:
                     # Reclaim orphaned engine files before checking capacity.
                     # Unlinking keeps any surviving workers' mappings intact.
                     for path, _, _ in self._segments[1:]:
-                        with contextlib.suppress(FileNotFoundError):
-                            os.unlink(path)
+                        _unlink_own_file(path)
                 if creator_memory_check is not None:
                     creator_memory_check(self.total_size_bytes)
                 region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
@@ -419,9 +622,13 @@ class SharedOffloadRegion:
                     os.close(fd)
 
     def _unlink(self) -> bool:
-        """Unlink only segment paths that still name this generation."""
+        """Unlink only segment paths that still name this generation.
+
+        The first file goes last: while it exists, its lock keeps the startup
+        sweep away, and once it is unlocked the sweep can finish the rest.
+        """
         unlinked = False
-        for path, _, _ in self._segments:
+        for path, _, _ in reversed(self._segments):
             identity = self._mmap_identities.get(path)
             if identity is None:
                 continue
@@ -648,5 +855,8 @@ class SharedOffloadRegion:
 
     def abort_startup_cleanup(self) -> None:
         """Release local resources and remove a region from failed startup."""
-        self._cleanup_local_resources()
-        self._unlink_for_abort()
+        # Unlink while still holding the region's lock, then release it.
+        try:
+            self._unlink_for_abort()
+        finally:
+            self._cleanup_local_resources()

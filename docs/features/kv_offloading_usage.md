@@ -142,6 +142,26 @@ cause an OOM kill after the server becomes healthy.
 
 An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
+### Shared memory files
+
+The CPU tier lives in files named `/dev/shm/vllm_offload_*.mmap` (plus numbered
+segment files). Every process that maps one holds a shared lock on its first
+file. The engine removes the files once every process that needs them has
+mapped them; an engine killed during startup, before that point, can leave some
+or all of them behind.
+
+During startup, an engine using the default path scans for these first files.
+It reclaims a region only if it can exclusively lock the first file and all of
+the region's files are regular files owned by its effective UID. Numbered
+segments left without their first file are skipped.
+
+This relies on every process using the same `/dev/shm` under the same UID taking
+that lock. On a rolling upgrade from a vLLM version without it, stop the old
+engines that share the `/dev/shm` mount and UID before starting the new ones, or
+give them separate `/dev/shm` mounts. Otherwise the new engine can remove files
+that an old engine still uses. Do not keep your own files under these names: a
+custom `mmap_path` there can only join a region that vLLM manages.
+
 ## Direct Storage Setup
 
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
