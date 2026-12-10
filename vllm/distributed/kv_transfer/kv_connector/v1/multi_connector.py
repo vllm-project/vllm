@@ -197,7 +197,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         assert vllm_config.kv_transfer_config is not None
-        self._engine_id = vllm_config.kv_transfer_config.engine_id
+        # Children without an engine id of their own hold a copy of the engine's.
+        self._engine_id_followers = [
+            config
+            for config, ktc in zip(
+                self._ktc_kv_transfer_config,
+                vllm_config.kv_transfer_config.kv_connector_extra_config["connectors"],
+                strict=True,
+            )
+            if config is not None and "engine_id" not in ktc
+        ]
         self._all_support_hma = MultiConnector.all_children_support_hma(
             vllm_config.kv_transfer_config
         )
@@ -318,12 +327,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.checkpoint_prepare()
 
     def checkpoint_restore(self) -> None:
-        # Children that inherited the engine id hold a copy; give them the new one.
-        engine_id = self._kv_transfer_config.engine_id
-        for config in self._ktc_kv_transfer_config:
-            if config.engine_id == self._engine_id:
-                config.engine_id = engine_id
-        self._engine_id = engine_id
+        for config in self._engine_id_followers:
+            config.engine_id = self._kv_transfer_config.engine_id
         for c in self._connectors:
             c.checkpoint_restore()
 

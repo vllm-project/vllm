@@ -1543,19 +1543,29 @@ def test_checkpoint_hooks_order_and_restored_engine_id():
             "engine_id": "child-engine",
         },
     ]
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": children},
+    )
+    startup_id = vllm_config.kv_transfer_config.engine_id
+    # An explicit id is kept, even one equal to the engine's startup id.
+    vllm_config.kv_transfer_config.kv_connector_extra_config["connectors"].append(
+        {
+            "kv_connector": "MockCheckpointConnector",
+            "kv_role": "kv_both",
+            "engine_id": startup_id,
+        }
+    )
     multi = MultiConnector(
-        vllm_config=create_vllm_config(
-            kv_connector="MultiConnector",
-            kv_connector_extra_config={"connectors": children},
-        ),
+        vllm_config=vllm_config,
         role=KVConnectorRole.WORKER,
         kv_cache_config=KVCacheConfig(
             num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
         ),
     )
     calls: list[str] = []
-    first, second = cast(list[MagicMock], multi._connectors)
-    for name, child in (("first", first), ("second", second)):
+    first, second, third = cast(list[MagicMock], multi._connectors)
+    for name, child in (("first", first), ("second", second), ("third", third)):
         child.checkpoint_prepare.side_effect = lambda n=name: calls.append(
             f"{n} prepare"
         )
@@ -1568,13 +1578,15 @@ def test_checkpoint_hooks_order_and_restored_engine_id():
     multi.checkpoint_restore()
 
     assert calls == [
+        "third prepare",
         "second prepare",
         "first prepare",
         "first restore",
         "second restore",
+        "third restore",
     ]
     engine_ids = [config.engine_id for config in multi._ktc_kv_transfer_config]
-    assert engine_ids == ["restored", "child-engine"]
+    assert engine_ids == ["restored", "child-engine", startup_id]
 
 
 @pytest.mark.cpu_test
