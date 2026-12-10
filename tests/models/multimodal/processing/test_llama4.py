@@ -11,9 +11,11 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
     collect_ec_item_metadata,
 )
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.mllama4 import Mllama4ProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.platforms import current_platform
 from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 
 from ....conftest import ImageTestAssets
@@ -253,3 +255,31 @@ def test_image_metadata_only_rejects_misshaped_embeds():
     }
     with pytest.raises(ValueError, match="image_embeds must have shape"):
         info.parse_mm_data({"image": packed})
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_mm_device_do_normalize(image_assets: ImageTestAssets):
+    """The flag is on by default, and device-side normalisation of the raw
+    uint8 tiles must reproduce the tiles the HF processor normalises. HF
+    rounds to bf16 before normalising, so the two can differ by one bf16 ulp
+    in [-1, 1]."""
+    device = current_platform.device_type
+    ctx = build_model_context(_MODEL_ID, limit_mm_per_prompt={"image": 1})
+    mm_config = ctx.model_config.multimodal_config
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    mm_items = processor.info.parse_mm_data({"image": image_assets[0].pil_image})
+
+    outputs = processor("<|image|>", mm_items=mm_items)
+    raw = outputs["mm_kwargs"].get_data()["pixel_values"]
+    input_norm = build_mm_input_norm(ctx.model_config, layout="bchw").to(device)
+    mm_config.mm_device_do_normalize = False
+    outputs = processor("<|image|>", mm_items=mm_items)
+    expected = outputs["mm_kwargs"].get_data()["pixel_values"]
+
+    assert raw.dtype == torch.uint8
+    torch.testing.assert_close(
+        input_norm(raw.to(device), expected.dtype),
+        expected.to(device),
+        atol=2**-8,
+        rtol=0,
+    )
