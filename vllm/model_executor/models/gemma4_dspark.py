@@ -67,7 +67,6 @@ class Gemma4DSparkAttention(Gemma4MTPAttention):
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
             prefix=prefix,
         )
-        self.is_kv_shared_layer = False
         self.causal = _dflash_layer_causal(config, layer_idx)
         self.kv_size = self.num_kv_heads * self.head_dim
         attn_bias = getattr(config, "attention_bias", False)
@@ -231,6 +230,12 @@ class Gemma4DSparkModel(DFlashQwen3Model):
         self._rms_norm_eps = attn0.q_norm.variance_epsilon
         self._attn_layers = [layer.self_attn.attn for layer in self.layers]
 
+    def context_kv_modules(self) -> list[nn.Module]:
+        modules: list[nn.Module] = [self.fc, self.hidden_norm, *self._attn_layers]
+        if self._fused_k_weight is None:
+            modules.extend(self._context_k_projs)
+        return modules
+
     def _build_context_kv_buffers(
         self, layers_attn: list[nn.Module], has_bias: bool
     ) -> None:
@@ -301,7 +306,6 @@ class Gemma4DSparkModel(DFlashQwen3Model):
 class Gemma4DSparkForCausalLM(Qwen3DSparkForCausalLM):
     """Gemma4 DSpark speculator over a self-contained draft checkpoint."""
 
-    dspark_shares_target_embeddings = False
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:

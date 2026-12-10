@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import ClassVar, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import torch
 import torch._dynamo.decorators
@@ -25,13 +25,11 @@ from torch.nn.attention.flex_attention import (
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
-    is_torch_equal_or_newer,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -42,20 +40,20 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.utils import get_attn_type_from_layers
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    EncoderOnlyAttentionSpec,
     KVCacheLayout,
     is_quantized_kv_cache,
 )
 
-logger = init_logger(__name__)
-
 torch._dynamo.config.recompile_limit = 16
-create_block_mask_compiled = torch.compile(
-    create_block_mask, fullgraph=True, mode="reduce-overhead"
-)
+# Masks can outlive subsequent builds, so their tensors must not be backed by
+# the reusable output buffers of Inductor CUDA graph trees.
+create_block_mask_compiled = torch.compile(create_block_mask, fullgraph=True)
 flex_attention_compiled = torch.compile(flex_attention, fullgraph=True)
+
+_MAX_DIRECT_BUILD_BLOCK_N = 64
 
 
 def _offsets_to_doc_ids_tensor(
@@ -369,7 +367,6 @@ class FlexAttentionMetadata:
     max_seq_len: int
     seq_lens: torch.Tensor
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
 
     # Block info
     total_cache_tokens: int
@@ -399,7 +396,10 @@ class FlexAttentionMetadata:
     transformed_score_mod: _score_mod_signature | None = None
     sliding_window: int | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
+    use_mm_prefix: bool = True
     block_sparsity_hint: BlockSparsityHint | None = None
+    # Shared only by encoder layers in this batch that alternate window sizes.
+    encoder_masks_by_window: dict[int | None, BlockMask] | None = None
     # Reference Sliding Window Attention (R-SWA): per-request prefix length
     # (prompt/image tokens stay globally visible) plus a sliding window over
     # generated tokens. Both must be set to enable.
@@ -507,10 +507,12 @@ class FlexAttentionMetadata:
         if self.sliding_window is None:
             raise ValueError("sliding_window must be set for sliding window attention")
 
+        window = self.sliding_window
+
         def sliding_window_mask_mod(
             b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
         ):
-            return torch.abs(q_idx - kv_idx) < self.sliding_window
+            return torch.abs(q_idx - kv_idx) < window
 
         def final_mask_mod(
             b: torch.Tensor,
@@ -625,7 +627,7 @@ class FlexAttentionMetadata:
             # Add sliding window mask for sliding window attention
             sliding_window_mask_mod = self.get_sliding_window_mask_mod()
             mask_mod = and_masks(mask_mod, sliding_window_mask_mod)
-        if self.mm_prefix_range:
+        if self.use_mm_prefix and self.mm_prefix_range:
             # Add prefix LM mask for vision-language prefix LM attention
             prefix_lm_mask_mod = self.get_prefix_lm_mask_mod()
             mask_mod = or_masks(mask_mod, prefix_lm_mask_mod)
@@ -798,19 +800,19 @@ class FlexAttentionMetadata:
             "full_kv_indices": None,
             "BLOCK_SIZE": (self.q_block_size, self.kv_block_size),
             "mask_mod": self.mask_mod,
+            "compute_q_blocks": False,
         }
-
-        # compute_q_blocks parameter is available in PyTorch 2.9+
-        if is_torch_equal_or_newer("2.9.0.dev0"):
-            block_mask_kwargs["compute_q_blocks"] = False
         return BlockMask.from_kv_blocks(**block_mask_kwargs)
 
     def build_block_mask(self) -> BlockMask:
+        cache = self.encoder_masks_by_window
+        if cache is not None and self.sliding_window in cache:
+            return cache[self.sliding_window]
         mask_mod = self.get_mask_mod()
         kv_len = (
             self.total_cache_tokens if self.uses_paged_kv else self.num_actual_tokens
         )
-        return create_block_mask_compiled(
+        mask = create_block_mask_compiled(
             mask_mod,
             None,
             None,
@@ -819,6 +821,10 @@ class FlexAttentionMetadata:
             device=self.block_table.device,
             BLOCK_SIZE=(self.q_block_size, self.kv_block_size),
         )
+
+        if cache is not None:
+            cache[self.sliding_window] = mask
+        return mask
 
     def __post_init__(self):
         # Create a lookup mapping from query indices -> request number
@@ -855,13 +861,23 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         self.headdim = self.model_config.get_head_size()
         self.block_size = kv_cache_spec.block_size
         self.kv_cache_spec = kv_cache_spec
-        supports_small_blocks = is_torch_equal_or_newer("2.9.0.dev0")
-        uses_paged_kv = not isinstance(kv_cache_spec, EncoderOnlyAttentionSpec)
-        self.direct_build: bool = supports_small_blocks
+        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        self.uses_paged_kv = (
+            get_attn_type_from_layers(vllm_config, layer_names)
+            != AttentionType.ENCODER_ONLY
+        )
+        uses_paged_kv = self.uses_paged_kv
+        sliding_windows = {
+            getattr(layer.impl, "sliding_window", None) for layer in layers.values()
+        }
+        self.mixed_encoder_windows = not uses_paged_kv and len(sliding_windows) > 1
+        self.sliding_window = (
+            sliding_windows.pop() if len(sliding_windows) == 1 else None
+        )
+        self.direct_build: bool = True
 
         self.q_block_size, self.kv_block_size = self._get_block_sizes(
             vllm_config.attention_config,
-            supports_small_blocks,
             self.block_size,
             uses_paged_kv,
         )
@@ -930,7 +946,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
     @staticmethod
     def _get_block_sizes(
         attn_cfg,
-        supports_small_blocks: bool,
         cache_block_size: int,
         uses_paged_kv: bool,
     ) -> tuple[int, int]:
@@ -940,9 +955,8 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         # cache and therefore cannot use that path. Keeping its generic path at
         # 16-token blocks creates very large mask-conversion graphs and makes
         # Inductor compilation dominate the first request.
-        use_small_blocks = supports_small_blocks and uses_paged_kv
-        q_block_size = 16 if use_small_blocks else 128
-        kv_block_size = cache_block_size if use_small_blocks else 128
+        q_block_size = 16 if uses_paged_kv else 128
+        kv_block_size = cache_block_size if uses_paged_kv else 128
 
         q_block_size = attn_cfg.flex_attn_q_block_size or q_block_size
         if (q_block_size & (q_block_size - 1)) != 0 or (
@@ -956,12 +970,12 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             )
 
         kv_block_size = attn_cfg.flex_attn_kv_block_size or kv_block_size
-        if (kv_block_size & (kv_block_size - 1)) != 0 or (
+        if kv_block_size % 16 != 0 or (
             attn_cfg.flex_attn_block_n is not None
             and kv_block_size % attn_cfg.flex_attn_block_n != 0
         ):
             raise ValueError(
-                f"flex_attn_kv_block_size must be a power of 2 "
+                f"flex_attn_kv_block_size must be a multiple of 16 "
                 f"and divisible by flex_attn_block_n, got "
                 f"{kv_block_size}, {attn_cfg.flex_attn_block_n}"
             )
@@ -996,6 +1010,19 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         mode = self.vllm_config.compilation_config.cudagraph_mode
         return mode is not None and mode.has_full_cudagraphs()
 
+    def _make_metadata(self, **kwargs: Any) -> FlexAttentionMetadata:
+        """Create the metadata `build` returns and builds the block mask of. A
+        subclass may return its own subclass, e.g. with another `get_mask_mod`
+        and extra fields filled from this builder."""
+        metadata = FlexAttentionMetadata(**kwargs)
+        if (
+            self.mixed_encoder_windows
+            and not metadata.mm_prefix_range
+            and metadata.rswa_window is None
+        ):
+            metadata.encoder_masks_by_window = {}
+        return metadata
+
     def build(
         self,
         common_prefix_len: int,
@@ -1011,7 +1038,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
         num_blocks_per_seq = cdiv(seq_lens, self.block_size)
 
         block_size = self.kv_cache_spec.block_size
@@ -1076,7 +1102,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             copy_to_persistent(self.persistent_rswa_prefix_lens, rswa_prefix_lens)
             rswa_prefix_lens = self.persistent_rswa_prefix_lens
 
-        uses_paged_kv = not isinstance(self.kv_cache_spec, EncoderOnlyAttentionSpec)
+        uses_paged_kv = self.uses_paged_kv
         logical_mask_mod = (
             bidirectional_mask_mod
             if uses_paged_kv and not common_attn_metadata.causal
@@ -1087,9 +1113,9 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         if self._uses_full_cudagraphs():
             if self.custom_logical_mask_mod is not None:
                 logical_mask_mod = self.custom_logical_mask_mod
-            sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
+            sliding_window = self.sliding_window
 
-        out = FlexAttentionMetadata(
+        out = self._make_metadata(
             causal=common_attn_metadata.causal,
             logical_mask_mod=logical_mask_mod,
             sliding_window=sliding_window,
@@ -1102,7 +1128,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             max_seq_len=max_seq_len,
             seq_lens=self.persistent_seq_lens,
             block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
             block_size=block_size,
             max_possible_sequence_length=max_possible_seq_len,
             num_reqs=num_reqs,
@@ -1207,6 +1232,15 @@ class FlexAttentionImpl(AttentionImpl):
         if block_n is not None:
             self.block_n = block_n
 
+        # Use the smaller Triton configuration reported for 512-wide heads
+        # on B200 (pytorch/pytorch#160018).
+        self.use_small_encoder_tiles = (
+            attn_type == AttentionType.ENCODER_ONLY
+            and head_size == 512
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        )
+
         # Optional post-attention epilogue transform
         self.out_transform = kwargs.get("out_transform")
 
@@ -1297,6 +1331,14 @@ class FlexAttentionImpl(AttentionImpl):
                 attn_metadata.mask_mod = attn_metadata.get_mask_mod()
             needs_rebuild_block_mask = True
 
+        if (
+            attn_metadata.mm_prefix_range
+            and attn_metadata.use_mm_prefix != layer.use_mm_prefix
+        ):
+            attn_metadata.use_mm_prefix = layer.use_mm_prefix
+            attn_metadata.mask_mod = attn_metadata.get_mask_mod()
+            needs_rebuild_block_mask = True
+
         if self.mm_prefix_range != getattr(attn_metadata, "mm_prefix_range", None):
             self.mm_prefix_range = attn_metadata.mm_prefix_range
             attn_metadata.mask_mod = attn_metadata.get_mask_mod()
@@ -1366,6 +1408,10 @@ class FlexAttentionImpl(AttentionImpl):
         kernel_options = get_kernel_options(
             query, block_m, block_n, attn_metadata.direct_build
         )
+        if self.use_small_encoder_tiles:
+            kernel_options["BLOCK_M"] = min(block_m, 16)
+            kernel_options["BLOCK_N"] = 16
+            kernel_options["num_stages"] = 1
 
         if self.block_m is not None:
             kernel_options["BLOCK_M"] = self.block_m
@@ -1419,7 +1465,7 @@ def get_kernel_options(
 
     if use_direct_build:
         kernel_options["BLOCK_M"] = block_m
-        kernel_options["BLOCK_N"] = block_n
+        kernel_options["BLOCK_N"] = math.gcd(block_n, _MAX_DIRECT_BUILD_BLOCK_N)
         return kernel_options
     else:
         preferred_block = 32 if query.dtype == torch.float32 else 64

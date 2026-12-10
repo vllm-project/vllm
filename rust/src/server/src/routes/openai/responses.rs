@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
@@ -34,35 +35,40 @@ use tracing_futures::Instrument as _;
 use vllm_chat::{ChatEvent, ChatEventStream, ChatEventStreamTrait, ChatTokenUsage, FinishReason};
 use vllm_llm::RequestTimestamps;
 
-use self::convert::{build_response, build_usage, prepare_responses_request};
+pub(crate) use self::convert::prepare_responses_request;
+use self::convert::{build_response, build_usage};
 use self::streaming::{OutputItemStreamer, ResponseStreamEvent, SequencedEvent};
 use self::types::{
     IncompleteDetails, ResponseError, ResponseItemStatus, ResponseOutputItem, ResponsesRequest,
     ResponsesResponse,
 };
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, chat_submit_error, engine_error, server_error};
+use crate::error::{ApiError, chat_request_error, engine_error, server_error};
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
-use crate::routes::openai::utils::validated_json::ValidatedJson;
+use crate::routes::openai::utils::validate_max_output_tokens;
+use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_timestamp};
 
 /// Create one response (`POST /v1/responses`).
 pub async fn create_responses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ValidatedJson(body): ValidatedJson<ResponsesRequest>,
-) -> Response {
+    body: Result<Json<ResponsesRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(body) = body?;
     let stream_requested = body.stream.unwrap_or(false);
-    let request_context = resolve_request_context(&headers, body.request_id.as_deref());
+    let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
     let lora_resolution = state
         .resolve_model_with_loras(body.model.as_deref().filter(|model| !model.is_empty()))
         .await;
 
-    let prepared = match prepare_responses_request(body, &lora_resolution, request_context) {
-        Ok(prepared) => prepared,
-        Err(error) => return error.into_response(),
-    };
+    let prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
+    validate_max_output_tokens(
+        "max_output_tokens",
+        prepared.chat_request.sampling_params.max_tokens,
+        state.llm().info().max_model_len,
+    )?;
     let request_span = tracing::info_span!(
         "responses",
         request_id = %prepared.request_id,
@@ -72,14 +78,12 @@ pub async fn create_responses(
     let created_at = unix_timestamp();
     let api_server_options = state.api_server_options;
 
-    let chat_stream =
-        match state.chat.chat(prepared.chat_request).instrument(request_span.clone()).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                return chat_submit_error("failed to submit responses request", error)
-                    .into_response();
-            }
-        };
+    let chat_stream = state
+        .chat
+        .chat(prepared.chat_request)
+        .instrument(request_span.clone())
+        .await
+        .map_err(|error| chat_request_error("failed to submit responses request", error))?;
     // Echo the values the engine uses, as Python does, rather than the request's.
     let response = build_response(
         prepared.meta,
@@ -90,22 +94,17 @@ pub async fn create_responses(
 
     let items = OutputItemStreamer::new(prepared.include_reasoning, prepared.tool_names);
     if stream_requested {
-        let event_stream = responses_event_stream(
-            chat_stream,
-            response,
-            items,
-            api_server_options.enable_per_request_metrics,
-        );
+        let event_stream = responses_event_stream(chat_stream, response, items, api_server_options);
         let sse_stream = responses_sse_stream(event_stream).instrument(request_span);
-        sse_response(sse_stream, api_server_options.sse_keep_alive_interval)
+        Ok(sse_response(
+            sse_stream,
+            api_server_options.sse_keep_alive_interval,
+        ))
     } else {
-        match collect_responses(chat_stream, response, items, &api_server_options)
+        let response = collect_responses(chat_stream, response, items, &api_server_options)
             .instrument(request_span)
-            .await
-        {
-            Ok(response) => Json(response).into_response(),
-            Err(error) => error.into_response(),
-        }
+            .await?;
+        Ok(Json(response).into_response())
     }
 }
 
@@ -141,25 +140,41 @@ async fn collect_responses(
     mut items: OutputItemStreamer,
     ApiServerOptions {
         enable_log_requests,
+        log_outputs,
         enable_per_request_metrics,
         ..
     }: &ApiServerOptions,
 ) -> Result<ResponsesResponse, ApiError> {
+    let mut token_ids = Vec::new();
     let terminal = loop {
         let Some(event) = stream.next().await else {
             return Err(server_error!(
                 "responses stream ended before generation completed"
             ));
         };
-        let event = event.map_err(|error| {
-            server_error!(
-                "failed to collect responses result: {}",
-                error.to_report_string()
-            )
-        })?;
+        let event = event
+            .map_err(|error| chat_request_error("failed to collect responses result", error))?;
+        if log_outputs.logs_complete() {
+            match &event {
+                ChatEvent::LogprobsDelta { token_ids: ids, .. } => token_ids.extend_from_slice(ids),
+                ChatEvent::Done {
+                    message,
+                    finish_reason,
+                    ..
+                } if !matches!(finish_reason, FinishReason::Error(_)) => {
+                    log_outputs.log(
+                        LoggedOutput::Response,
+                        &assistant_output_text(message),
+                        Some(&token_ids),
+                        Some(finish_reason.as_str()),
+                    );
+                }
+                _ => {}
+            }
+        }
         // Only the final output matters here; the item events are discarded.
         items.on_event(&event);
-        if let Some(terminal) = TerminalOutput::from_event(event) {
+        if let Some(terminal) = TerminalOutput::from_event(event, false) {
             break terminal;
         }
     };
@@ -204,11 +219,12 @@ struct TerminalOutput {
     kv_transfer_params: Option<serde_json::Value>,
     ec_transfer_params: Option<serde_json::Value>,
     timestamps: RequestTimestamps,
+    first_content_token_ts: Option<f64>,
 }
 
 impl TerminalOutput {
     /// Take the terminal metadata from a `Done` event.
-    fn from_event(event: ChatEvent) -> Option<Self> {
+    fn from_event(event: ChatEvent, streaming: bool) -> Option<Self> {
         match event {
             ChatEvent::Done {
                 // The output items already carry the parser's final blocks.
@@ -218,6 +234,7 @@ impl TerminalOutput {
                 kv_transfer_params,
                 ec_transfer_params,
                 timestamps,
+                first_content_token_ts,
                 ..
             } => Some(Self {
                 usage,
@@ -225,6 +242,7 @@ impl TerminalOutput {
                 kv_transfer_params: kv_transfer_params.map(|params| *params),
                 ec_transfer_params: ec_transfer_params.map(|params| *params),
                 timestamps,
+                first_content_token_ts: first_content_token_ts.filter(|_| streaming),
             }),
             _ => None,
         }
@@ -241,6 +259,7 @@ fn completed_response(
         kv_transfer_params,
         ec_transfer_params,
         timestamps,
+        first_content_token_ts,
     }: TerminalOutput,
     enable_per_request_metrics: bool,
 ) -> ResponsesResponse {
@@ -252,8 +271,13 @@ fn completed_response(
         }),
         output,
         usage: Some(build_usage(&usage)),
-        metrics: enable_per_request_metrics
-            .then(|| PerRequestMetrics::from_timestamps(timestamps, usage.output_token_count)),
+        metrics: enable_per_request_metrics.then(|| {
+            PerRequestMetrics::from_timestamps(
+                timestamps,
+                usage.output_token_count,
+                first_content_token_ts,
+            )
+        }),
         kv_transfer_params,
         ec_transfer_params,
         ..response
@@ -293,7 +317,11 @@ async fn responses_event_stream(
     mut stream: impl ChatEventStreamTrait + Unpin,
     response: ResponsesResponse,
     mut items: OutputItemStreamer,
-    enable_per_request_metrics: bool,
+    ApiServerOptions {
+        log_outputs,
+        enable_per_request_metrics,
+        ..
+    }: ApiServerOptions,
     mut y: TryYielder<ResponseStreamEvent, Infallible>,
 ) -> Result<(), Infallible> {
     let initial = Arc::new(response);
@@ -307,14 +335,52 @@ async fn responses_event_stream(
     .await;
     let response = Arc::unwrap_or_clone(initial);
 
+    let mut delta_log = log_outputs.logs_deltas().then(|| StreamDeltaLog::new(log_outputs));
     let mut terminal = None;
     while let Some(next) = stream.next().await {
         match next {
             Ok(event) => {
+                match &event {
+                    ChatEvent::BlockDelta { kind, delta, .. } => {
+                        if let Some(delta_log) = delta_log.as_mut()
+                            && items.shows_block_delta(*kind)
+                        {
+                            delta_log.current.push_block_delta(*kind, delta);
+                        }
+                    }
+                    ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
+                        if let Some(delta_log) = delta_log.as_mut() {
+                            delta_log.current.tool_arguments.push_str(delta);
+                        }
+                    }
+                    ChatEvent::LogprobsDelta { token_ids, .. } => {
+                        if let Some(delta_log) = delta_log.as_mut() {
+                            delta_log.end_update(token_ids);
+                        }
+                    }
+                    ChatEvent::Done {
+                        message,
+                        finish_reason,
+                        ..
+                    } if !matches!(finish_reason, FinishReason::Error(_)) => {
+                        if let Some(delta_log) = delta_log.as_mut() {
+                            delta_log.finish(Some(finish_reason.as_str()));
+                        }
+                        if log_outputs.logs_complete() {
+                            log_outputs.log(
+                                LoggedOutput::StreamComplete,
+                                &assistant_output_text(message),
+                                None,
+                                Some(finish_reason.as_str()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 for event in items.on_event(&event) {
                     y.yield_ok(event).await;
                 }
-                if let Some(output) = TerminalOutput::from_event(event) {
+                if let Some(output) = TerminalOutput::from_event(event, true) {
                     terminal = Some(output);
                     break;
                 }
@@ -406,8 +472,7 @@ async fn responses_sse_stream(
         trace!(?event, "responses emitting event");
         let sse_event = Event::default()
             .event(event.event_type())
-            .json_data(SequencedEvent::new(&event, sequence))
-            .expect("Responses stream event must serialize to JSON");
+            .json(&SequencedEvent::new(&event, sequence));
         y.yield_ok(sse_event).await;
         sequence += 1;
     }

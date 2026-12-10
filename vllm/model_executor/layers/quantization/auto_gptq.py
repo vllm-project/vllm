@@ -47,6 +47,7 @@ from vllm.model_executor.layers.quantization.utils import replace_parameter
 from vllm.model_executor.layers.quantization.utils.gptq_utils import (
     get_dynamic_override,
     get_linear_quant_method,
+    is_moe_layer_gptq_quantized,
     normalize_and_validate_gptq_desc_act,
     override_config,
 )
@@ -246,6 +247,14 @@ class AutoGPTQConfig(QuantizationConfig):
         if isinstance(layer, RoutedExperts):
             from vllm.model_executor.layers.quantization.moe_wna16 import MoeWNA16Config
 
+            # Negative `dynamic` rules are checked here so that they also apply
+            # to the WNA16 fallback below, which ROCm always takes.
+            excluded = get_dynamic_override(self, layer_name=prefix) is False
+            if excluded or not is_moe_layer_gptq_quantized(
+                prefix, self.modules_in_block_to_quantize
+            ):
+                return UnquantizedFusedMoEMethod(layer.moe_config)
+
             if not check_moe_marlin_supports_layer(
                 layer, self.group_size, allow_tile_padding=True
             ):
@@ -370,7 +379,7 @@ class AutoGPTQLinearMethod(LinearMethodBase):
             backend_name = kernel_type.__name__
 
         if backend_name not in self._kernel_backends_being_used:
-            logger.info("Using %s for AutoGPTQLinearMethod", backend_name)
+            logger.debug("Using %s for AutoGPTQLinearMethod", backend_name)
             self._kernel_backends_being_used.add(backend_name)
 
         # Normalize group_size
@@ -477,6 +486,10 @@ class AutoGPTQLinearMethod(LinearMethodBase):
             return
 
         assert self.kernel is not None
+        if not self.kernel.config.zero_points:
+            zp_name = self.kernel.w_zp_name
+            if zp_name is not None and hasattr(layer, zp_name):
+                delattr(layer, zp_name)
         self.kernel.process_weights_after_loading(layer)
 
     def apply(
@@ -731,6 +744,7 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
             backend=self.wna16_moe_backend,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         if self.wna16_moe_backend == WNA16MoEBackend.HUMMING:
