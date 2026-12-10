@@ -10,7 +10,9 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
-from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
+from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -66,8 +68,17 @@ class EncoderDecoderModelState(ModelState):
         self.encoder_seq_lens_gpu = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
+        # Encoder length of each request, by request index; set on add_request.
+        self.encoder_seq_lens_by_index = np.zeros(self.max_num_reqs, dtype=np.int32)
 
         self.encoder_outputs: list[torch.Tensor] = []
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        self.encoder_seq_lens_by_index[req_index] = sum(
+            feature.mm_position.get_num_embeds()
+            for feature in new_req_data.mm_features or ()
+        )
 
     def prepare_inputs_embeds(
         self,
@@ -75,6 +86,10 @@ class EncoderDecoderModelState(ModelState):
         input_batch: InputBatch,
         req_states: RequestState,
     ) -> None:
+        if not scheduled_encoder_inputs:
+            # Decode steps: encoder K/V are in cross-attention KV cache.
+            self.encoder_outputs = []
+            return None
         # Ensure encoder inputs are ordered consistently with input_batch.req_ids.
         encoder_inputs: dict[str, list[int]] = {}
         for req_id in input_batch.req_ids:
@@ -125,7 +140,10 @@ class EncoderDecoderModelState(ModelState):
             num_tokens = input_batch.num_tokens
         enc_dec_attn_metadata = EncoderDecoderAttnMetadata(
             self._get_encoder_seq_lens(
-                input_batch.req_ids, attn_groups, for_capture, num_reqs
+                input_batch.idx_mapping_np,
+                kv_cache_config.kv_cache_groups,
+                for_capture,
+                num_reqs,
             )
         )
 
@@ -158,8 +176,8 @@ class EncoderDecoderModelState(ModelState):
 
     def _get_encoder_seq_lens(
         self,
-        req_ids: list[str],
-        attn_groups: list[list[AttentionGroup]],
+        idx_mapping_np: np.ndarray,
+        kv_cache_groups: list[KVCacheGroup],
         for_capture: bool,
         num_reqs: int,
     ) -> dict[int, tuple[torch.Tensor, np.ndarray]]:
@@ -169,11 +187,10 @@ class EncoderDecoderModelState(ModelState):
         encoder_seq_lens_np = encoder_seq_lens.numpy()
         if not for_capture:
             # During normal execution, use actual encoder lengths.
-            for i, req_id in enumerate(req_ids):
-                mm_features = self.encoder_cache.mm_features.get(req_id, [])
-                encoder_seq_lens_np[i] = sum(
-                    feature.mm_position.get_num_embeds() for feature in mm_features
-                )
+            num_scheduled = len(idx_mapping_np)
+            encoder_seq_lens_np[:num_scheduled] = self.encoder_seq_lens_by_index[
+                idx_mapping_np
+            ]
         else:
             # During CUDA graph capture, use max encoder length so max_seqlen_k
             # is captured with the correct value for cross-attention.
@@ -184,12 +201,8 @@ class EncoderDecoderModelState(ModelState):
         encoder_seq_lens_gpu = self.encoder_seq_lens_gpu[:num_reqs]
 
         seq_lens_by_group: dict[int, tuple[torch.Tensor, np.ndarray]] = {}
-        for kv_cache_group_idx, groups in enumerate(attn_groups):
-            has_cross_attn = any(
-                isinstance(attn_group.kv_cache_spec, CrossAttentionSpec)
-                for attn_group in groups
-            )
-            if has_cross_attn:
+        for kv_cache_group_idx, kv_cache_group in enumerate(kv_cache_groups):
+            if issubclass(kv_cache_group.manager_cls, CrossAttentionManager):
                 seq_lens_by_group[kv_cache_group_idx] = (
                     encoder_seq_lens_gpu,
                     encoder_seq_lens_np,

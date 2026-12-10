@@ -3,13 +3,15 @@
 """Mock-based unit tests for ObjectStoreSecondaryTierManager.
 
 These tests replace the NIXL backend with an in-memory mock so they run
-without S3 credentials or a live object store. They verify the manager's
+without storage credentials or a live object store. They verify the manager's
 state machine: job submission, transfer completion polling, and lookup.
 """
 
+import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -25,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
@@ -33,21 +37,35 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+from vllm.v1.kv_offload.tiering.base import (
+    JobResult,
+    ParentContext,
+    TransferJob,
+)
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
+    TieringTransferJob,
 )
-from vllm.v1.kv_offload.tiering.obj.config import ObjStoreConfig
+from vllm.v1.kv_offload.tiering.obj.config import (
+    AzureBlobStoreConfig,
+    InfiniaStoreConfig,
+    ObjStoreConfig,
+)
 from vllm.v1.kv_offload.tiering.obj.manager import (
     _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES,
     ObjectStoreSecondaryTierManager,
     _build_primary_dram_descriptors,
 )
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 # ---------------------------------------------------------------------------
 # Shared stubs
 # ---------------------------------------------------------------------------
+
+
+def _parent_ctx(view, lock=None):
+    return ParentContext(lock or threading.Lock(), view)
 
 
 def _make_offloading_config(
@@ -75,6 +93,7 @@ def _make_offloading_config(
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
+            local_world_size=world_size,
             tp_size=tp_size,
             pp_size=1,
             pcp_size=1,
@@ -90,6 +109,7 @@ def _make_offloading_config(
 
 _OFFLOADING_SPEC = SimpleNamespace(
     config=_make_offloading_config(enable_kv_cache_events=False),
+    async_init=False,
     blocks_per_chunk=1,
 )
 
@@ -98,6 +118,17 @@ _STORE_CONFIG = {
     "endpoint_override": "mock:9000",
     "access_key": "mock-access",
     "secret_key": "mock-secret",
+}
+_AZURE_STORE_CONFIG = {
+    "container_name": "kv-cache",
+    "account_url": "https://example.blob.core.windows.net",
+}
+
+_INFINIA_STORE_CONFIG = {
+    "cluster": "mock-cluster",
+    "tenant": "mock-tenant",
+    "subtenant": "mock-subtenant",
+    "dataset": "mock-dataset",
 }
 
 _BLOCK_ELEMENTS = 256
@@ -114,15 +145,16 @@ def make_job(
     job_id: int,
     keys: list[OffloadKey],
     chunk_ids: list[int] | None = None,
+    req_context: ReqContext = _CTX,
 ) -> TransferJob:
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
-    return TransferJob(
+    return TieringTransferJob(
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
         is_promotion=False,
-        req_context=_CTX,
+        req_context=req_context,
     )
 
 
@@ -149,6 +181,7 @@ class MockNixlAgent:
 
     def __init__(self, agent_name, config):
         self._capture_telemetry = config.capture_telemetry
+        self.backends: dict[str, dict[str, str]] = {}
         self._stored_obj_keys: set[str] = set()
         # handle_id -> (op, [obj_keys])
         self._pending: dict[int, tuple[str, list[str]]] = {}
@@ -163,6 +196,7 @@ class MockNixlAgent:
 
     def create_backend(self, backend_type, params):
         self.created_backends.append((backend_type, params))
+        self.backends[backend_type] = params
 
     def _register_memory(self, descs, mem_type=None, backends=None):
         mock = MagicMock()
@@ -217,7 +251,9 @@ class MockNixlAgent:
             raise RuntimeError("Telemetry capture is disabled")
         return SimpleNamespace(xferDuration=1000)
 
-    def _query_memory(self, queries, mem_type, agent_name):
+    def _query_memory(self, queries, backend, mem_type):
+        assert backend in self.backends
+        assert mem_type == "OBJ"
         return [object() if q[3] in self._stored_obj_keys else None for q in queries]
 
 
@@ -230,6 +266,7 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
     """Offloading spec stub with an explicit global KV events flag."""
     return SimpleNamespace(
         config=_make_offloading_config(enable_kv_cache_events),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=enable_kv_cache_events,
@@ -240,15 +277,19 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
 
 def _make_tier(
     num_blocks: int = 4,
-    offloading_spec: SimpleNamespace = _OFFLOADING_SPEC,
+    offloading_spec: SimpleNamespace | TieringOffloadingSpec = _OFFLOADING_SPEC,
     primary_kv_view: memoryview | None = None,
     store_config: dict | None = None,
+    lock=None,
+    client: str = "nixl-obj",
     **tier_kwargs,
 ) -> tuple[ObjectStoreSecondaryTierManager, MockNixlAgent]:
     """Create a tier backed by a fresh MockNixlAgent."""
     if primary_kv_view is None:
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
+    if store_config is None:
+        store_config = _STORE_CONFIG
     with (
         patch(
             "vllm.v1.kv_offload.tiering.obj.manager.nixl_agent_config",
@@ -263,13 +304,39 @@ def _make_tier(
     ):
         tier = ObjectStoreSecondaryTierManager(
             offloading_spec=offloading_spec,
-            primary_kv_view=primary_kv_view,
+            parent_ctx=_parent_ctx(primary_kv_view, lock),
             tier_type="obj",
-            store_config=store_config or _STORE_CONFIG,
+            store_config=store_config,
+            client=client,
             prefix=_RUN_PREFIX,
             **tier_kwargs,
         )
     return tier, tier._agent
+
+
+_CLIENT_STORE_CONFIGS = {
+    "nixl-obj": _STORE_CONFIG,
+    "nixl-azure-blob": _AZURE_STORE_CONFIG,
+    "nixl-infinia": _INFINIA_STORE_CONFIG,
+}
+
+
+@pytest.fixture(params=sorted(_CLIENT_STORE_CONFIGS))
+def make_tier(request):
+    client = request.param
+    store_config = _CLIENT_STORE_CONFIGS[client]
+    tiers = []
+
+    def create_tier(**kwargs):
+        tier, agent = _make_tier(
+            **{**kwargs, "client": client, "store_config": store_config}
+        )
+        tiers.append(tier)
+        return tier, agent
+
+    yield create_tier
+    for tier in reversed(tiers):
+        tier.shutdown()
 
 
 def drain(
@@ -293,7 +360,9 @@ def lookup_and_wait(
     """Perform a full async lookup cycle and return resolved results."""
     for k in keys:
         tier.lookup(k, ctx)
-    tier.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not tier._lookup_manager._pending_results.empty():
@@ -308,14 +377,77 @@ def lookup_and_wait(
 
 
 @pytest.mark.parametrize("locality", ["local", ""])
-def test_invalid_locality_raises_at_construction(locality):
+def test_invalid_locality_raises_at_construction(locality, make_tier):
     with pytest.raises(ValueError, match="Locality"):
-        _make_tier(locality=locality)
+        make_tier(locality=locality)
+
+
+@pytest.mark.parametrize("async_init", [False, True])
+def test_failed_descriptor_setup_releases_primary_registration(monkeypatch, async_init):
+    from vllm.v1.kv_offload.tiering.obj import manager as obj_module
+
+    agent = MagicMock()
+    registrations = set()
+
+    def register(*args, **kwargs):
+        handle = object()
+        registrations.add(handle)
+        return handle
+
+    agent.query_memory.return_value = [None]
+    agent.register_memory.side_effect = register
+    agent.deregister_memory.side_effect = registrations.remove
+    agent.prep_xfer_dlist.side_effect = RuntimeError("descriptor setup failed")
+    monkeypatch.setattr(obj_module, "nixl_agent", lambda *args: agent)
+    monkeypatch.setattr(obj_module, "nixl_agent_config", lambda **kwargs: None)
+    spec = TieringOffloadingSpec(make_offloading_config())
+    spec.async_init = async_init
+    with (
+        nullcontext()
+        if async_init
+        else pytest.raises(RuntimeError, match="descriptor setup failed")
+    ):
+        tier = ObjectStoreSecondaryTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(memoryview(np.zeros((2, 1024), dtype=np.uint8))),
+            tier_type="obj",
+            store_config=_STORE_CONFIG,
+        )
+        if async_init:
+            assert not tier.is_ready()
+            tier.start_background_init()
+            tier.shutdown()
+            assert not tier.is_ready()
+    assert agent.register_memory.call_count == 1
+    assert not registrations
+
+
+@pytest.mark.parametrize("access_mode", ["both", "ro", ""])
+def test_invalid_access_mode_raises_at_construction(access_mode):
+    with pytest.raises(ValueError, match="Invalid access_mode"):
+        _make_tier(access_mode=access_mode)
+
+
+@pytest.mark.parametrize(
+    "access_mode, can_read, can_write",
+    [
+        (None, True, True),
+        ("readwrite", True, True),
+        ("read", True, False),
+        ("write", False, True),
+    ],
+)
+def test_access_mode_sets_can_read_and_can_write(access_mode, can_read, can_write):
+    kwargs = {} if access_mode is None else {"access_mode": access_mode}
+    tier, _ = _make_tier(**kwargs)
+    assert tier.access_mode.can_read is can_read
+    assert tier.access_mode.can_write is can_write
 
 
 class TestMockObjTierBasic:
-    def setup_method(self):
-        self.tier, self.agent = _make_tier(num_blocks=4)
+    @pytest.fixture(autouse=True)
+    def setup_tier(self, make_tier):
+        self.tier, self.agent = make_tier(num_blocks=4)
 
     def test_lookup_empty_tier(self):
         assert lookup_and_wait(self.tier, [key(1)]) == [LookupResult.MISS]
@@ -353,6 +485,26 @@ class TestMockObjTierBasic:
         self.tier.submit_store(make_job(1, [key(1)], [0]))
         drain(self.tier)
         assert lookup_and_wait(self.tier, [key(999)]) == [LookupResult.MISS]
+
+    def test_empty_promotion_completes_without_registering_memory(self):
+        """NIXL register_memory can raise index errors on empty key set."""
+        job = TieringTransferJob(
+            job_id=1,
+            keys=[],
+            req_context=_CTX,
+            is_promotion=True,
+            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32)),
+        )
+        register_memory = MagicMock(wraps=self.agent.register_memory)
+        self.agent.register_memory = register_memory
+
+        self.tier.submit_load(job)
+
+        assert job.is_materialized()
+        register_memory.assert_not_called()
+        assert list(self.tier.get_finished_jobs()) == [
+            JobResult(job_id=1, success=True)
+        ]
 
     def test_store_then_load_roundtrip(self):
         """Completed stores and loads report transfer timing without an env override."""
@@ -452,8 +604,8 @@ class TestMockObjTierBasic:
 
 
 class TestMockObjTierMultiBlock:
-    def test_store_multiple_blocks(self):
-        tier, _ = _make_tier(num_blocks=8)
+    def test_store_multiple_blocks(self, make_tier):
+        tier, _ = make_tier(num_blocks=8)
         keys = [key(i) for i in range(8)]
         tier.submit_store(make_job(1, keys, list(range(8))))
         results = drain(tier)
@@ -461,8 +613,8 @@ class TestMockObjTierMultiBlock:
         assert results[0].success
         assert lookup_and_wait(tier, keys) == [LookupResult.HIT] * 8
 
-    def test_partial_block_lookup(self):
-        tier, _ = _make_tier(num_blocks=4)
+    def test_partial_block_lookup(self, make_tier):
+        tier, _ = make_tier(num_blocks=4)
         tier.submit_store(make_job(1, [key(0), key(1)], [0, 1]))
         drain(tier)
         assert lookup_and_wait(tier, [key(0), key(1), key(2)]) == [
@@ -473,15 +625,17 @@ class TestMockObjTierMultiBlock:
 
 
 class TestMockObjTierFailures:
-    def test_lookup_exception_returns_false(self):
-        tier, agent = _make_tier(num_blocks=4)
+    def test_lookup_exception_returns_false(self, make_tier):
+        tier, agent = make_tier(num_blocks=4)
         agent.query_memory = lambda *a, **k: (_ for _ in ()).throw(
             RuntimeError("backend error")
         )
         assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
 
-    def test_submit_store_register_memory_failure_reported_in_get_finished(self):
-        tier, agent = _make_tier(num_blocks=4)
+    def test_submit_store_register_memory_failure_reported_in_get_finished(
+        self, make_tier
+    ):
+        tier, agent = make_tier(num_blocks=4)
         agent.register_memory = lambda *a, **k: None
         tier.submit_store(make_job(1, [key(1)], [0]))
         results = list(tier.get_finished_jobs())
@@ -489,8 +643,10 @@ class TestMockObjTierFailures:
         assert results[0].job_id == 1
         assert not results[0].success
 
-    def test_submit_load_register_memory_failure_reported_in_get_finished(self):
-        tier, agent = _make_tier(num_blocks=4)
+    def test_submit_load_register_memory_failure_reported_in_get_finished(
+        self, make_tier
+    ):
+        tier, agent = make_tier(num_blocks=4)
         agent.register_memory = lambda *a, **k: None
         tier.submit_load(make_job(2, [key(1)], [0]))
         results = list(tier.get_finished_jobs())
@@ -498,8 +654,10 @@ class TestMockObjTierFailures:
         assert results[0].job_id == 2
         assert not results[0].success
 
-    def test_submit_store_make_prepped_xfer_failure_reported_in_get_finished(self):
-        tier, agent = _make_tier(num_blocks=4)
+    def test_submit_store_make_prepped_xfer_failure_reported_in_get_finished(
+        self, make_tier
+    ):
+        tier, agent = make_tier(num_blocks=4)
         agent.make_prepped_xfer = lambda *a, **k: None
         tier.submit_store(make_job(3, [key(1)], [0]))
         results = list(tier.get_finished_jobs())
@@ -507,9 +665,9 @@ class TestMockObjTierFailures:
         assert results[0].job_id == 3
         assert not results[0].success
 
-    def test_failure_and_success_both_returned_by_get_finished(self):
+    def test_failure_and_success_both_returned_by_get_finished(self, make_tier):
         # One job fails at submission, another succeeds in flight.
-        tier, agent = _make_tier(num_blocks=4)
+        tier, agent = make_tier(num_blocks=4)
         original_register = agent.register_memory
         call_count = [0]
 
@@ -527,8 +685,10 @@ class TestMockObjTierFailures:
         assert not by_id[1].success
         assert by_id[2].success
 
-    def test_release_xfer_failure_retries_without_losing_result(self, monkeypatch):
-        tier, agent = _make_tier(num_blocks=4)
+    def test_release_xfer_failure_retries_without_losing_result(
+        self, monkeypatch, make_tier
+    ):
+        tier, agent = make_tier(num_blocks=4)
         agent.check_xfer_state = MagicMock(side_effect=RuntimeError("poll failed"))
         release_xfer = MagicMock(
             side_effect=[RuntimeError("transfer is still active"), None]
@@ -557,9 +717,9 @@ class TestMockObjTierFailures:
         "cleanup_method", ["release_dlist_handle", "deregister_memory"]
     )
     def test_post_transfer_cleanup_failure_does_not_lose_result(
-        self, monkeypatch, cleanup_method
+        self, monkeypatch, cleanup_method, make_tier
     ):
-        tier, agent = _make_tier(num_blocks=4)
+        tier, agent = make_tier(num_blocks=4)
         monkeypatch.setattr(
             agent,
             cleanup_method,
@@ -595,7 +755,9 @@ class TestMockObjTierFailures:
         assert not tier._transfers
         assert list(tier.get_finished_jobs()) == []
 
-    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(self, monkeypatch):
+    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
+        self, monkeypatch, manager_lock, make_tier
+    ):
         num_blocks = 4
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
@@ -604,18 +766,25 @@ class TestMockObjTierFailures:
         primary_tier = CPUPrimaryTierOffloadingManager(
             num_chunks=num_blocks, mmap_region=mmap_region
         )
-        obj_tier, agent = _make_tier(
-            num_blocks=num_blocks, primary_kv_view=primary_kv_view
+        obj_tier, agent = make_tier(
+            num_blocks=num_blocks, primary_kv_view=primary_kv_view, lock=manager_lock
         )
         manager = TieringOffloadingManager(
-            primary_tier=primary_tier, secondary_tiers=[obj_tier]
+            lock=manager_lock,
+            primary_tier=primary_tier,
+            secondary_tiers=[obj_tier],
         )
 
         keys = [key(1)]
-        primary_result = primary_tier.prepare_store(keys, _CTX)
+        primary_result = primary_tier.prepare_store(
+            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert primary_result is not None
-        primary_tier.complete_store(keys, _CTX, success=True)
-        job = manager.create_store_job(keys, _CTX)
+        primary_tier.complete_store(
+            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        job = manager._claim(keys, _CTX, 0).job
+        assert job is not None
         obj_tier.submit_store(job)
 
         block = primary_tier._policy.get(keys[0])
@@ -628,7 +797,9 @@ class TestMockObjTierFailures:
             side_effect=[RuntimeError("transfer is still active"), None]
         )
         monkeypatch.setattr(agent, "release_xfer_handle", release_xfer)
-        schedule_context = ScheduleEndContext(new_req_ids=[], preempted_req_ids=())
+        schedule_context = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
 
         manager.on_schedule_end(schedule_context)
 
@@ -648,8 +819,8 @@ class TestMockObjTierFailures:
 
 
 class TestMockObjTierShutdown:
-    def test_shutdown_clears_in_flight_transfers(self):
-        tier, agent = _make_tier(num_blocks=4)
+    def test_shutdown_clears_in_flight_transfers(self, make_tier):
+        tier, agent = make_tier(num_blocks=4)
         # Keep transfer in flight by never completing it
         agent.check_xfer_state = lambda h: "PROC"
         tier.submit_store(make_job(1, [key(1)], [0]))
@@ -659,15 +830,16 @@ class TestMockObjTierShutdown:
         assert tier._dram_prepped_handle is None
         assert tier._primary_reg is None
 
-    def test_shutdown_idempotent(self):
-        tier, _ = _make_tier(num_blocks=4)
+    def test_shutdown_idempotent(self, make_tier):
+        tier, _ = make_tier(num_blocks=4)
         tier.shutdown()
         tier.shutdown()  # must not raise
 
 
 class TestObjTierKVEvents:
-    def setup_method(self):
-        self.tier, self.agent = _make_tier(
+    @pytest.fixture(autouse=True)
+    def setup_tier(self, make_tier):
+        self.tier, self.agent = make_tier(
             offloading_spec=_make_events_spec(enable_kv_cache_events=True),
             enable_kv_events=True,
             locality="REMOTE",
@@ -676,7 +848,10 @@ class TestObjTierKVEvents:
     def test_successful_store_emits_stored_event(self):
         """A completed store transfer emits one stored event with the job's keys."""
         keys = [key(1), key(2)]
-        self.tier.submit_store(make_job(1, keys, [0, 1]))
+        ctx = ReqContext(req_id="obj-writer")
+        ctx.set_offload_key_position(keys[0], 16)
+        ctx.set_offload_key_position(keys[1], 32)
+        self.tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
         assert all(r.success for r in drain(self.tier))
 
         events = list(self.tier.take_events())
@@ -685,17 +860,24 @@ class TestObjTierKVEvents:
         assert events[0].medium == Medium.STORAGE
         assert events[0].locality is Locality.REMOTE
         assert not events[0].removed
-        assert events[0].req_context is _CTX
+        assert events[0].req_id == "obj-writer"
+        assert events[0].positions == [16, 32]
         # take_events drains the buffer.
         assert list(self.tier.take_events()) == []
+
+        self.tier.submit_store(make_job(2, [key(3)], [2]))
+        assert all(r.success for r in drain(self.tier))
+        [unpositioned] = list(self.tier.take_events())
+        assert unpositioned.req_id == _CTX.req_id
+        assert unpositioned.positions == [None]
 
     @pytest.mark.parametrize(
         ("locality", "expected"),
         [(None, None), ("LOCAL", Locality.LOCAL)],
     )
-    def test_store_event_uses_configured_locality(self, locality, expected):
+    def test_store_event_uses_configured_locality(self, locality, expected, make_tier):
         locality_config = {} if locality is None else {"locality": locality}
-        tier, _ = _make_tier(
+        tier, _ = make_tier(
             offloading_spec=_make_events_spec(enable_kv_cache_events=True),
             enable_kv_events=True,
             **locality_config,
@@ -757,8 +939,8 @@ class TestObjTierKVEvents:
         assert list(self.tier.take_events()) == []
         assert self.tier._store_jobs == {}
 
-    def test_events_disabled_by_default(self):
-        tier, _ = _make_tier()
+    def test_events_disabled_by_default(self, make_tier):
+        tier, _ = make_tier()
         tier.submit_store(make_job(1, [key(1)], [0]))
         results = drain(tier)
         assert len(results) == 1
@@ -767,9 +949,9 @@ class TestObjTierKVEvents:
         assert tier._store_jobs == {}
         assert list(tier.take_events()) == []
 
-    def test_events_require_global_kv_events_flag(self):
+    def test_events_require_global_kv_events_flag(self, make_tier):
         """Tier-level opt-in alone is not enough; the global flag gates events."""
-        tier, _ = _make_tier(
+        tier, _ = make_tier(
             offloading_spec=_make_events_spec(enable_kv_cache_events=False),
             enable_kv_events=True,
         )
@@ -881,6 +1063,86 @@ class TestObjStoreConfig:
             cfg.to_nixl_params()
 
 
+class TestInfiniaStoreConfig:
+    def test_required_identity_fields_included(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+        )
+        params = cfg.to_nixl_params()
+        assert params == {
+            "cluster": "c",
+            "tenant": "t",
+            "subtenant": "st",
+            "dataset": "ds",
+        }
+
+    def test_tuning_params_via_backend_params(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={
+                "sthreads": "4",
+                "num_buffers": "16",
+                "num_ring_entries": "256",
+                "coremasks": "0xff",
+                "use_dmabuf": True,
+                "max_retries": "3",
+                "batch_size": "32",
+            },
+        )
+        params = cfg.to_nixl_params()
+        assert params["sthreads"] == "4"
+        assert params["num_buffers"] == "16"
+        assert params["num_ring_entries"] == "256"
+        assert params["coremasks"] == "0xff"
+        assert params["use_dmabuf"] == "true"
+        assert params["max_retries"] == "3"
+        assert params["batch_size"] == "32"
+
+    def test_backend_params_pass_through(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={"custom_string": "value", "custom_bool": True},
+        )
+        params = cfg.to_nixl_params()
+        assert params["custom_string"] == "value"
+        assert params["custom_bool"] == "true"
+
+    def test_backend_params_cannot_override_reserved_keys(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={"cluster": "other"},
+        )
+        with pytest.raises(ValueError, match="reserved object store parameters"):
+            cfg.to_nixl_params()
+
+
+def test_infinia_tier_store_and_lookup_roundtrip():
+    """The infinia client exercises the same submit/lookup state machine
+    as the default nixl-obj client, routed through the INFINIA NIXL backend."""
+    tier, _ = _make_tier(client="nixl-infinia", store_config=_INFINIA_STORE_CONFIG)
+    try:
+        assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        results = drain(tier)
+        assert len(results) == 1
+        assert results[0].success
+        assert lookup_and_wait(tier, [key(1)]) == [LookupResult.HIT]
+    finally:
+        tier.shutdown()
+
+
 def test_obj_tier_passes_accelerated_params_to_nixl_backend():
     store_config = {
         **_STORE_CONFIG,
@@ -963,12 +1225,107 @@ def test_primary_dram_registration_rejects_oversized_block():
         )
 
 
-def test_obj_tier_replicated_layout_collapses_mapper_identity():
+@pytest.mark.parametrize(
+    "store_config",
+    [
+        {
+            "container_name": "kv-cache",
+            "account_url": "https://example.blob.core.windows.net",
+        },
+        {
+            "container_name": "kv-cache",
+            "connection_string": "test-connection-string",
+        },
+        {
+            "container_name": "kv-cache",
+            "account_url": "https://example.blob.core.windows.net",
+            "ca_bundle": "/path/to/ca.pem",
+        },
+    ],
+)
+def test_azure_config_preserves_provider_parameters_and_hides_credentials(store_config):
+    config = AzureBlobStoreConfig(**store_config)
+    assert config.to_nixl_params() == store_config
+    assert "test-connection-string" not in repr(config)
+
+
+@pytest.mark.parametrize(
+    "store_config",
+    [
+        {"container_name": ""},
+        {"container_name": "kv-cache"},
+    ],
+)
+def test_azure_config_rejects_missing_storage_location(store_config):
+    with pytest.raises(ValueError, match="Azure Blob store_config requires"):
+        AzureBlobStoreConfig(**store_config)
+
+
+@pytest.mark.parametrize("client", ["UNKNOWN", "OBJ", "AZURE_BLOB"])
+def test_obj_tier_rejects_unknown_client(client):
+    with pytest.raises(ValueError, match="Unsupported object store client"):
+        _make_tier(client=client)
+
+
+def test_obj_tier_defaults_to_obj_client():
+    tier, agent = _make_tier()
+    try:
+        assert set(agent.backends) == {"OBJ"}
+    finally:
+        tier.shutdown()
+
+
+# Explicit pairings keep the expected hint independent of the manager's client
+# mapping and provide valid connection settings for each provider.
+@pytest.mark.parametrize(
+    ("client", "config_cls", "store_config"),
+    [
+        ("nixl-obj", ObjStoreConfig, _STORE_CONFIG),
+        ("nixl-azure-blob", AzureBlobStoreConfig, _AZURE_STORE_CONFIG),
+        ("nixl-infinia", InfiniaStoreConfig, _INFINIA_STORE_CONFIG),
+    ],
+)
+def test_connectivity_probe_failure_reports_selected_config_hint(
+    client, config_cls, store_config
+):
+    failure = RuntimeError("storage unavailable")
+    with (
+        patch.object(MockNixlAgent, "_query_memory", side_effect=failure),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        _make_tier(client=client, store_config=store_config)
+    assert str(exc_info.value) == (
+        "Object store tier connectivity probe failed — "
+        f"{config_cls.connectivity_hint} Error: {failure}"
+    )
+    assert exc_info.value.__cause__ is failure
+
+
+@pytest.mark.parametrize(
+    ("client", "nixl_backend", "store_config", "expected_params"),
+    [
+        ("nixl-obj", "OBJ", _STORE_CONFIG, {**_STORE_CONFIG, "scheme": "http"}),
+        ("nixl-azure-blob", "AZURE_BLOB", _AZURE_STORE_CONFIG, _AZURE_STORE_CONFIG),
+        ("nixl-infinia", "INFINIA", _INFINIA_STORE_CONFIG, _INFINIA_STORE_CONFIG),
+    ],
+)
+def test_obj_tier_creates_selected_backend(
+    client, nixl_backend, store_config, expected_params
+):
+    tier, agent = _make_tier(client=client, store_config=store_config, io_threads=2)
+    try:
+        assert agent.backends == {nixl_backend: {**expected_params, "num_threads": "2"}}
+    finally:
+        tier.shutdown()
+
+
+def test_obj_tier_replicated_layout_collapses_mapper_identity(make_tier):
     """TP=2 and TP=4 replicated configs share the obj FileMapper namespace."""
     tp2_spec = SimpleNamespace(
         config=_make_offloading_config(
             False, tp_size=2, world_size=2, rank=1, replicated_layout=True
         ),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
@@ -979,14 +1336,15 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         config=_make_offloading_config(
             False, tp_size=4, world_size=4, rank=3, replicated_layout=True
         ),
+        async_init=False,
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
             self_describing_kv_events=False,
         ),
     )
-    tp2_tier, _ = _make_tier(offloading_spec=tp2_spec)
-    tp4_tier, _ = _make_tier(offloading_spec=tp4_spec)
+    tp2_tier, _ = make_tier(offloading_spec=tp2_spec)
+    tp4_tier, _ = make_tier(offloading_spec=tp4_spec)
     try:
         assert tp2_tier._file_mapper.base_path == tp4_tier._file_mapper.base_path
         assert tp2_tier._file_mapper.rank == 0
@@ -999,16 +1357,17 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity():
         tp4_tier.shutdown()
 
 
-def test_obj_tier_namespace_includes_blocks_per_chunk():
+def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):
     """Chunks of different sizes have different layouts, so they must not share
     object keys (the fs tier namespaces by chunk size the same way)."""
     tiers = []
     for blocks_per_chunk in (1, 4):
         spec = SimpleNamespace(
             config=_make_offloading_config(False, blocks_per_chunk=blocks_per_chunk),
+            async_init=False,
             blocks_per_chunk=blocks_per_chunk,
         )
-        tiers.append(_make_tier(offloading_spec=spec)[0])
+        tiers.append(make_tier(offloading_spec=spec)[0])
     try:
         assert tiers[0]._file_mapper.get_file_name(key(1)) != (
             tiers[1]._file_mapper.get_file_name(key(1))

@@ -5,12 +5,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import Any, final
+from typing import TYPE_CHECKING, Any, final
 
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -35,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    check_activation_quant_fallback,
 )
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
@@ -47,7 +47,8 @@ from vllm.v1.worker.ubatching import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-logger = init_logger(__name__)
+if TYPE_CHECKING:
+    pass
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -140,7 +141,17 @@ class FusedMoEActivationFormat(Enum):
         return self == FusedMoEActivationFormat.BatchedExperts
 
 
-@dataclass
+class RouterWeightApplication(Enum):
+    """Stage applying per-token topk weights for input-side router weighting.
+
+    RoutedScaleMode separately controls the layer's routed_scaling_factor.
+    """
+
+    PREPARE = "prepare"
+    GEMM1 = "gemm1"
+
+
+@dataclass(slots=True)
 class ExpertTokensMetadata:
     """Metadata regarding expert-token routing."""
 
@@ -150,6 +161,8 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    expert_input_alignment: int | None = None
+    """Alignment of input rows already grouped by expert, including padding."""
 
     @staticmethod
     def make_from_list(
@@ -303,7 +316,8 @@ class FusedMoEPrepareAndFinalize(ABC):
         return False
 
     def supports_dbo(self) -> bool:
-        """Indicates whether or not this class can run under DBO.
+        """Indicates whether or not this class can run under the
+        `dispatch-combine-overlap` DBO schedule.
 
         Defaults to supports_async(). A class whose synchronous prepare and
         finalize do their own DBO compute/comm handoff can return True here
@@ -493,6 +507,7 @@ class FusedMoEPrepareAndFinalizeMonolithic(FusedMoEPrepareAndFinalize):
         router_logits: torch.Tensor,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
     ) -> PrepareMonolithicResultType:
         """Optional method for subclasses compatible with monolithic
         FusedMoEExpertsModular kernels.
@@ -502,6 +517,7 @@ class FusedMoEPrepareAndFinalizeMonolithic(FusedMoEPrepareAndFinalize):
         - quant_config: Quantization info provided by the fused experts.
         - defer_input_quant: Runtime parameter indicating whether or not to
             defer input quantization to the FusedMoEExpertsModular
+        - a1_scale: The scales of `a1` when the caller already quantized it.
 
         Returns a tuple of:
         - quantized + dispatched a.
@@ -593,6 +609,11 @@ class FusedMoEExperts(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
+    # Experts whose kernels need a load-time FP8 weight layout may define
+    # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
+    # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
+    # It is optional: without it, the loaded weights are used as is.
+
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
 
@@ -639,6 +660,9 @@ class FusedMoEExperts(ABC):
         """
         return False
 
+    def router_weight_application(self) -> RouterWeightApplication:
+        return RouterWeightApplication.PREPARE
+
     @staticmethod
     @abstractmethod
     def activation_format() -> FusedMoEActivationFormat:
@@ -664,15 +688,16 @@ class FusedMoEExperts(ABC):
         def _make_reason(reason: str) -> str:
             return f"kernel does not support {reason}"
 
+        executed_key = cls.executed_activation_key(weight_key, activation_key)
         if not cls._supports_current_device():
             return False, _make_reason(f"current device {current_platform.device_name}")
         elif not (moe_config.is_act_and_mul or cls._supports_no_act_and_mul()):
             return False, _make_reason("no act_and_mul MLP layer")
         elif not cls._supports_activation(moe_config.activation):
             return False, _make_reason(f"{moe_config.activation} activation")
-        elif not cls._supports_quant_scheme(weight_key, activation_key):
+        elif not cls._supports_quant_scheme(weight_key, executed_key):
             return False, _make_reason(
-                f"quantization scheme {weight_key}x{activation_key}"
+                f"quantization scheme {weight_key}x{executed_key}"
             )
         elif not cls._supports_parallel_config(moe_config.moe_parallel_config):
             return False, _make_reason(
@@ -686,8 +711,20 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("hash routing")
         elif moe_config.require_decomposed_backend and cls.is_monolithic():
             return False, _make_reason("routes adjusted after routing")
+        elif (
+            moe_config.require_partial_expert_execution
+            and cls.is_monolithic()
+            and not cls.supports_partial_expert_execution(moe_config)
+        ):
+            return False, _make_reason("partial expert execution")
+        elif (
+            moe_config.require_routing_replay_capture
+            and cls.is_monolithic()
+            and not cls.supports_routing_replay_capture()
+        ):
+            return False, _make_reason("routing replay capture")
         elif not cls._supports_routing_method(
-            moe_config.routing_method, weight_key, activation_key
+            moe_config.routing_method, weight_key, executed_key
         ):
             return False, _make_reason(f"routing method {moe_config.routing_method}")
         elif not cls._supports_router_logits_dtype(
@@ -707,7 +744,31 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("batch invariance")
         elif moe_config.is_lora_enabled and not cls.supports_lora():
             return False, _make_reason("LoRA")
+        elif reason := check_activation_quant_fallback(
+            cls.__name__, activation_key, executed_key
+        ):
+            return False, reason
         return True, None
+
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        """Whether monolithic routing can execute only a local expert range.
+
+        Route over `global_num_experts`, but access weights/scales only for
+        the configured local range. Selected experts outside that range add
+        zero without changing the original routing weights. An entirely
+        nonlocal selection must produce zero output, without dummy weights.
+        """
+        return False
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        """Whether the kernel can capture its selected logical expert IDs.
+
+        Monolithic kernels exposing `routing_replay_out` should override.
+        Captured IDs must include selections outside the local expert range.
+        """
+        return False
 
     @staticmethod
     @abstractmethod
@@ -724,6 +785,17 @@ class FusedMoEExperts(ABC):
         non-gated MoE models like Nemotron-Nano.
         """
         raise NotImplementedError
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        """The activation quantization the kernel runs for a layer requesting
+        `activation_key`. Weight-only kernels return None; `is_supported_config`
+        then warns about, or under VLLM_STRICT_QUANT_SCHEME forbids, the
+        fallback."""
+        return activation_key
 
     @staticmethod
     @abstractmethod
@@ -1127,14 +1199,6 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
     def is_monolithic() -> bool:
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
-        """Whether this expert supports routing replay capture.
-
-        Subclasses backed by a kernel that exposes routed expert IDs
-        (e.g. FlashInfer's `routing_replay_out`) should override.
-        """
-        return False
-
     def supports_precomputed_routing(self) -> bool:
         """Whether `apply_precomputed_routing` is implemented."""
         return False
@@ -1198,6 +1262,8 @@ class FusedMoEKernelModularImpl:
     ):
         self.prepare_finalize = prepare_finalize
         self.fused_experts = fused_experts
+        self.router_weight_application = fused_experts.router_weight_application()
+
         # Experts that globalize recv_topk_idx themselves let a capable prepare
         # stage skip its standalone launch.
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
@@ -1210,6 +1276,7 @@ class FusedMoEKernelModularImpl:
             and hasattr(prepare_finalize, "defer_globalize")
         ):
             prepare_finalize.defer_globalize = True
+
         self.shared_experts: SharedExperts | None = None
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config
         self.moe_parallel_config = moe_parallel_config
@@ -1241,7 +1308,7 @@ class FusedMoEKernelModularImpl:
         Returns the workspace tensors, output tensor, and whether the output
         uses a prepare/finalize-provided allocation.
         """
-        assert M_full > 0 and M_chunk > 0
+        assert M_full >= 0 and M_chunk >= 0
 
         workspace_dtype = self.fused_experts.workspace_dtype(out_dtype)
 
@@ -1283,7 +1350,8 @@ class FusedMoEKernelModularImpl:
         # externally aliased. The workspace manager profiles and locks a
         # process-wide high-water mark; later graph shapes may need this
         # storage for workspace13.
-        max_shape_size = max(prod(workspace13_shape), prod(fused_out_shape))
+        # Idle collective ranks still need the workspace manager initialized.
+        max_shape_size = max(1, prod(workspace13_shape), prod(fused_out_shape))
 
         if current_platform.is_cpu():
             # Every CPU FusedMoEExpertsModular kernel reports zero-sized
@@ -1353,7 +1421,10 @@ class FusedMoEKernelModularImpl:
             # We shouldn't be running an a2a kernel that doesn't
             # support async prepare/finalize
             # TODO(lucas): enable in follow-up
-            assert not dbo_enabled() or self.prepare_finalize.supports_dbo()
+            assert (
+                not dbo_enabled("dispatch-combine-overlap")
+                or self.prepare_finalize.supports_dbo()
+            )
 
             (
                 a1q,
@@ -1439,13 +1510,9 @@ class FusedMoEKernelModularImpl:
             a1q, w1, w2, topk_ids
         )
 
-        # This happens when none of the tokens from the all2all reach this
-        # EP rank. Also, note that this is only relevant for CUDAGraph
-        # incompatible all2all kernels like the DeepEP high-throughput
-        # kernels. CUDAGraph compatible all2all kernels like the DeepEP
-        # low-latency kernels are always batched and can never run into
-        # the tensor.numel() == 0 case.
-        if M_full == 0:
+        # After dispatch, an EP rank may have no work. With passthrough,
+        # dispatch happens inside the experts, so idle ranks must participate.
+        if M_full == 0 and not self.moe_parallel_config.use_passthrough_all2all:
             out_dim = self.fused_experts.output_hidden_dim(a1q.size(-1))
             return a1q.new_empty((*a1q.shape[:-1], out_dim), dtype=in_dtype)
 
@@ -1542,7 +1609,10 @@ class FusedMoEKernelModularImpl:
 
         """
         if not self.prepare_finalize.supports_async():
-            assert not dbo_enabled() or self.prepare_finalize.supports_dbo()
+            assert (
+                not dbo_enabled("dispatch-combine-overlap")
+                or self.prepare_finalize.supports_dbo()
+            )
 
             self.prepare_finalize.finalize(
                 output,
@@ -1617,9 +1687,9 @@ class FusedMoEKernelModularImpl:
             expert_map (Optional[torch.Tensor]): A tensor mapping expert indices
                 from the global expert space to the local expert space of the
                 expert parallel shard.
-            apply_router_weight_on_input (bool): When true, the topk weights are
-                applied directly on the inputs. This is only applicable when
-                topk is 1.
+            apply_router_weight_on_input (bool): Apply router weights before
+                activation. The expert selects whether prepare or GEMM1 applies
+                them; GEMM2 and finalize must not apply them again.
             shared_experts: SharedExperts | None. The shared experts if any.
             shared_experts_input (Optional[torch.Tensor]): Optional separate
                 input for shared experts. For latent MoE, this is the original
@@ -1642,13 +1712,17 @@ class FusedMoEKernelModularImpl:
         if global_num_experts == -1:
             global_num_experts = local_num_experts
 
+        apply_router_weight_in_prepare = (
+            apply_router_weight_on_input
+            and self.router_weight_application == RouterWeightApplication.PREPARE
+        )
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,
             topk_weights,
             topk_ids,
             global_num_experts,
             expert_map,
-            apply_router_weight_on_input,
+            apply_router_weight_in_prepare,
         )
 
         # Stash the original unquantized hidden states on the LoRA context
@@ -1730,10 +1804,12 @@ class FusedMoEKernelMonolithicImpl:
         routing_sink: RoutedExpertsSink | None,
         input_ids: torch.Tensor | None = None,
         hash_indices_table: torch.Tensor | None = None,
+        a1q_scale: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Same as forward(), except uses router_logits as opposed
         to the topk_ids and topk_weights. This is used for kernels
         that have fused router + experts (e.g. FLASHINFER_TRTLLM).
+        `a1q_scale` is given when the caller already quantized `hidden_states`.
         """
         # Only experts with _supports_hash_routing() accept these.
         hash_kwargs: dict[str, Any] = {}
@@ -1747,6 +1823,7 @@ class FusedMoEKernelMonolithicImpl:
             router_logits=router_logits,
             quant_config=self.fused_experts.quant_config,
             defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+            a1_scale=a1q_scale,
         )
 
         routing_replay_out = None
@@ -1932,6 +2009,7 @@ class FusedMoEKernel:
         routing_sink: RoutedExpertsSink | None,
         input_ids: torch.Tensor | None = None,
         hash_indices_table: torch.Tensor | None = None,
+        a1q_scale: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert isinstance(self.impl, FusedMoEKernelMonolithicImpl)
         return self.impl.apply(
@@ -1950,6 +2028,7 @@ class FusedMoEKernel:
             routing_sink=routing_sink,
             input_ids=input_ids,
             hash_indices_table=hash_indices_table,
+            a1q_scale=a1q_scale,
         )
 
     def supports_precomputed_routing(self) -> bool:

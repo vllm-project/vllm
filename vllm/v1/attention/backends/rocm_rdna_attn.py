@@ -273,6 +273,13 @@ class RocmRdnaAttentionBackend(TritonAttentionBackend):
         return head_size in cls.get_supported_head_sizes()
 
     @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        # The kernels are built for 16-token pages, or 32 where a model's KV
+        # groups double the page; at the default 64 most shapes have
+        # no build and every call runs on Triton.
+        return 16
+
+    @classmethod
     def supports_mm_prefix(cls) -> bool:
         return True
 
@@ -506,6 +513,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             )
         assert isinstance(attn_metadata, RocmRdnaMetadata)
         n = attn_metadata.num_actual_tokens
+        mm = layer.use_mm_prefix
         args = {
             "q": query[:n],
             "out": output[:n],
@@ -518,10 +526,10 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             "alibi_slopes": self.alibi_slopes,
             "sinks": self.sinks,
             "softcap": self.logits_soft_cap,
-            "mm_prefix_range": attn_metadata.mm_prefix_range_tensor,
-            "mm_future_keys": attn_metadata.mm_future_keys,
-            "mm_reach": attn_metadata.mm_reach,
-            "mm_ranges_decode": attn_metadata.mm_ranges_decode,
+            "mm_prefix_range": attn_metadata.mm_prefix_range_tensor if mm else None,
+            "mm_future_keys": mm and attn_metadata.mm_future_keys,
+            "mm_reach": attn_metadata.mm_reach if mm else -1,
+            "mm_ranges_decode": attn_metadata.mm_ranges_decode if mm else None,
             "mm_prefix_clamp": getattr(layer, "mm_prefix_clamp_sliding_window", False),
             "rswa_prefix_lens": attn_metadata.rswa_prefix_lens,
             "chunk_lookback": self.chunk_lookback,

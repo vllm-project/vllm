@@ -76,11 +76,11 @@ def create_concrete_args(graph: fx.GraphModule, size: int) -> list[Any]:
     return args
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class RangeEntry:
     compile_range: Range
     compiled: bool = False
-    runnable: Callable[..., Any] = None  # type: ignore
+    runnable: Callable[..., Any] = None
 
 
 class PiecewiseBackend:
@@ -345,14 +345,10 @@ class PiecewiseBackend:
         # that contains the runtime shape.
         if self.compile_sizes is None:
             return None
-
-        if runtime_shape in self.compile_sizes:
-            return self.range_entries[Range(start=runtime_shape, end=runtime_shape)]
-        else:
-            for range in self.compile_ranges:
-                if runtime_shape in range:
-                    return self.range_entries[range]
-        return None
+        compile_range = self.compilation_config.find_compile_range(
+            runtime_shape, self.compile_ranges
+        )
+        return self.range_entries[compile_range] if compile_range is not None else None
 
     def __call__(self, *args: Any) -> Any:
         if self.sym_shape_indices:
