@@ -583,6 +583,8 @@ class GenerateModelInfo(ModelInfo):
     pixel_factor: int = 0
     extra_kwargs: dict | None = None
     image_token_id: int | None = None
+    # Prompt tokens left out of the PPL besides the image token.
+    ignore_token_ids: list[int] | None = None
 
 
 def get_vllm_extra_kwargs(model_info: ModelInfo, vllm_extra_kwargs):

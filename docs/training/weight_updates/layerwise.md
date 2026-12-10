@@ -103,6 +103,9 @@ llm = LLM("Qwen/Qwen3-0.6B")
 llm.collective_rpc("reload_weights", kwargs={"weights_iterator": weights_iterator})
 ```
 
+!!! note
+    `reload_weights` is meant for loading a checkpoint from disk. A trainer that updates an `LLM` in its own process should use the [inproc](engines/inproc.md) weight transfer backend, which reloads directly by default and goes through the same lifecycle as every other backend.
+
 ### Low Level `layerwise` API
 
 [layerwise.py](../../../vllm/model_executor/model_loader/reload/layerwise.py) Implements the following functions to execute its lifecycle:
