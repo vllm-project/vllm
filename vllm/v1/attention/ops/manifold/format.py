@@ -219,7 +219,7 @@ def slot_offsets(head_dim: int, preset: ManifoldPreset) -> dict[str, tuple[int, 
 
 
 def slot_size(head_dim: int, preset: ManifoldPreset | str, block_size: int = 64) -> int:
-    """Total 4-byte-aligned byte size per (token, kv_head) including amortized FP8 DC
+    """Total 4-byte-aligned byte size per (token, kv_head) including amortized FP16 DC
     means."""
     if isinstance(preset, str):
         preset = get_manifold_preset(preset)
@@ -233,7 +233,7 @@ def slot_size(head_dim: int, preset: ManifoldPreset | str, block_size: int = 64)
 def subblock_has_dc_space(
     head_dim: int, preset: ManifoldPreset, sub_blk: int, slot_bytes: int
 ) -> bool:
-    """Check whether `sub_blk * slot_bytes` holds planar codes, scales, and FP8 DC
+    """Check whether `sub_blk * slot_bytes` holds planar codes, scales, and FP16 DC
     means."""
     return (
         sub_blk * slot_bytes

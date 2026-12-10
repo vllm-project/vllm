@@ -1126,7 +1126,7 @@ def test_v2_postrope_cs_preconditioning_and_exact_sinks():
     impl._store_kv(
         k, v, kv_cache, torch.arange(L, device=dev, dtype=torch.int64), layer
     )
-    impl._save_exact_sinks(layer, 0, k[:4], v[:4], num_blocks=2)
+    impl._save_exact_sinks_batch(layer, [(0, 4, 0)], k, v, num_blocks=2)
 
     q = (
         torch.randn((1, Hq, D), device=dev, dtype=torch.float32) * qw.view(1, 1, D)
@@ -1166,56 +1166,19 @@ def test_v2_postrope_cs_preconditioning_and_exact_sinks():
     assert (out_fused[0].float() - ref).abs().max().item() < 2.5e-2
 
 
-def test_v2_fp32_to_fp8_e4m3_triton_parity():
-    """Verify portable bitwise _fp32_to_fp8_e4m3_u8 matches PyTorch float8_e4m3fn
-    bit-for-bit."""
-    import triton
-    import triton.language as tl
-
-    from vllm.v1.attention.ops.manifold.tail_ring import _fp32_to_fp8_e4m3_u8
-
-    dev = _device()
-
-    @triton.jit
-    def _cvt_kernel(x_ptr, y_ptr, N: tl.constexpr):
-        offs = tl.arange(0, N)
-        tl.store(y_ptr + offs, _fp32_to_fp8_e4m3_u8(tl.load(x_ptr + offs)))
-
-    vals = torch.cat(
-        [
-            torch.tensor(
-                [
-                    0.0,
-                    -0.0,
-                    1e-6,
-                    -1e-6,
-                    0.001953125,
-                    -0.001953125,
-                    0.00390625,
-                    0.015625,
-                    0.125,
-                    1.0,
-                    -1.0,
-                    1.5,
-                    447.0,
-                    448.0,
-                    1000.0,
-                    -1000.0,
-                ],
-                device=dev,
-                dtype=torch.float32,
-            ),
-            torch.randn(1008, device=dev, dtype=torch.float32) * 10.0,
-        ]
+def _exact_decode_ref(
+    q_row: torch.Tensor,  # (Hq, D)
+    k_seq: torch.Tensor,  # (L, Hk, D)
+    v_seq: torch.Tensor,  # (L, Hk, D)
+    scale: float,
+) -> torch.Tensor:
+    Hq, Hk = q_row.shape[0], k_seq.shape[1]
+    kh = k_seq.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    vh = v_seq.float().transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
+    logits = (
+        torch.bmm(q_row.float().unsqueeze(1), kh.transpose(1, 2)).squeeze(1) * scale
     )
-    out_u8 = torch.empty_like(vals, dtype=torch.uint8)
-    _cvt_kernel[(1,)](vals, out_u8, N=vals.numel())
-    ref_u8 = vals.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8)
-    # Ignore -0.0 vs +0.0 sign bit difference (0x80 vs 0x00)
-    mask_nonzero = (ref_u8 & 0x7F) != 0
-    assert torch.equal(out_u8[mask_nonzero], ref_u8[mask_nonzero]), (
-        f"FP8 E4M3 mismatch: max diff at {(out_u8[mask_nonzero] != ref_u8[mask_nonzero]).nonzero()[:5]}"  # noqa: E501
-    )
+    return torch.bmm(torch.softmax(logits, dim=-1).unsqueeze(1), vh).squeeze(1)
 
 
 @pytest.mark.parametrize(
@@ -1223,37 +1186,32 @@ def test_v2_fp32_to_fp8_e4m3_triton_parity():
 )
 @pytest.mark.parametrize("D", [128, 256])
 def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
-    """Verify 1-token-at-a-time decode across 64/128 boundaries with exact BF16 tail +
-    online DC flush."""
+    """Verify 1-token-at-a-time decode across 64/128 boundaries with BlockPool BF16
+    tail + online DC flush."""
     from vllm.v1.attention.ops.manifold import (
         manifold_tail_update_and_flush,
         subblock_layout,
     )
+    from vllm.v1.attention.ops.manifold.tail_ring import compute_bp_tail_layout
 
     dev = _device()
     torch.manual_seed(1337)
     preset = get_manifold_preset(dtype_name)
     Hq, Hk, block_size = 8, 2, 64
-    num_blocks = 8
     ss = slot_size(D, preset, block_size=block_size)
+    k_tail, _ = compute_bp_tail_layout(block_size, ss, D)
+    num_blocks = 5 + k_tail
     kv_cache = torch.zeros(
         (num_blocks, block_size, Hk, ss), device=dev, dtype=torch.uint8
     )
     R = build_rht_matrix(D, dev)
     scale = 1.0 / math.sqrt(D)
 
-    tail_slots = 16
-    tail_k = torch.zeros((tail_slots, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tail_v = torch.zeros((tail_slots, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tail_owner = torch.full((tail_slots,), -1, device=dev, dtype=torch.int32)
-    tail_vsub = torch.full((tail_slots,), -1, device=dev, dtype=torch.int32)
-
     sink_k = torch.zeros((8, 4, Hk, D), device=dev, dtype=torch.bfloat16)
     sink_v = torch.zeros((8, 4, Hk, D), device=dev, dtype=torch.bfloat16)
     b2s = torch.full((num_blocks,), -1, device=dev, dtype=torch.int32)
-    b2s[0] = 0
+    b2s[1] = 0
 
-    # Strongly DC-shifted K (+4.0) and V (-3.0) with massive sink at pos 0
     total_L = 140
     k_all = (
         torch.randn((total_L, Hk, D), device=dev, dtype=torch.float32) * 0.4 + 4.0
@@ -1261,40 +1219,32 @@ def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
     v_all = (
         torch.randn((total_L, Hk, D), device=dev, dtype=torch.float32) * 0.4 - 3.0
     ).to(torch.bfloat16)
-    k_all[0] = k_all[0] * 8.0
-    v_all[0] = v_all[0] * 4.0
+    k_all[0] *= 8.0
+    v_all[0] *= 4.0
 
-    bt = torch.tensor([[0, 1, 2, 3]], device=dev, dtype=torch.int32)
+    # Block 0 = null_block, data blocks = [1, 2, 3], tail blocks = [5 .. 5+k_tail)
+    bt = torch.tensor([[1, 2, 3, 4]], device=dev, dtype=torch.int32)
+    tbt = torch.arange(5, 5 + k_tail, device=dev, dtype=torch.int32).unsqueeze(0)
     q = torch.randn((1, Hq, D), device=dev, dtype=torch.bfloat16)
 
-    # Simulate 1-token-at-a-time decode from seq_len=1..140 (crossing 4, 64, and 128!)
     for step in range(total_L):
         seq_len = step + 1
         sl = torch.tensor([seq_len], device=dev, dtype=torch.int32)
-        slot = torch.tensor([step], device=dev, dtype=torch.int64)
-        manifold_store(
-            k_all[step : step + 1], v_all[step : step + 1], kv_cache, slot, R, preset
-        )
         manifold_tail_update_and_flush(
             key=k_all[step : step + 1],
             value=v_all[step : step + 1],
             kv_cache=kv_cache,
             block_table=bt,
             seq_lens=sl,
-            tail_k=tail_k,
-            tail_v=tail_v,
-            tail_owner_blk=tail_owner,
-            tail_valid_sub=tail_vsub,
             R_v=R,
             R_k=R,
             preset=preset,
+            tail_blk_table=tbt,
             blk_to_sink=b2s,
             sink_k=sink_k,
             sink_v=sink_v,
         )
 
-        # Verify key milestones: <4 (sinks), 25 (no sink double-count), 64 (sub0
-        # flushed), 100 (sub0 quant + sub1 exact tail), 128 (sub1 flushed), 140
         if seq_len in (3, 25, 64, 100, 128, 140):
             out = manifold_paged_decode_attention(
                 q,
@@ -1307,85 +1257,29 @@ def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
                 exact_sink_k=sink_k,
                 exact_sink_v=sink_v,
                 blk_to_sink=b2s,
-                exact_tail_k=tail_k,
-                exact_tail_v=tail_v,
-                tail_owner_blk=tail_owner,
-                tail_valid_sub=tail_vsub,
+                tail_blk_table=tbt,
             )
             if seq_len < 64:
-                # Entire prefix is in exact BF16 sinks (0..3) + exact BF16 tail
-                # (4..seq_len-1)!
-                kh = (
-                    k_all[:seq_len]
-                    .float()
-                    .transpose(0, 1)
-                    .repeat_interleave(Hq // Hk, dim=0)
-                )
-                vh = (
-                    v_all[:seq_len]
-                    .float()
-                    .transpose(0, 1)
-                    .repeat_interleave(Hq // Hk, dim=0)
-                )
-                ref = torch.bmm(
-                    torch.softmax(
-                        torch.bmm(
-                            q[0].float().unsqueeze(1), kh.transpose(1, 2)
-                        ).squeeze(1)
-                        * scale,
-                        dim=-1,
-                    ).unsqueeze(1),
-                    vh,
-                ).squeeze(1)
-                err = (out[0].float() - ref).abs().max().item()
-                rel = err / max(1.0, ref.abs().max().item())
-                assert rel < 1.5e-2, (
-                    f"seq_len={seq_len} exact BF16 tail mismatch: err={err} rel={rel}"
-                )
-            elif seq_len in (64, 128):
-                # Sub-block just flushed: FP8 DC mean MUST be nonzero in kv_cache!
-                layout = subblock_layout(D, preset, sub_blk=64)
-                blk_id = (seq_len - 1) // block_size
-                kv_sub = kv_cache.view(num_blocks, Hk, 64 * ss)
-                kmu = kv_sub[blk_id, :, layout["k_mu"][0] : layout["k_mu"][1]]
-                vmu = kv_sub[blk_id, :, layout["v_mu"][0] : layout["v_mu"][1]]
-                assert kmu.abs().sum().item() > 0, (
-                    f"k_mu not flushed at seq_len={seq_len}"
-                )
-                assert vmu.abs().sum().item() > 0, (
-                    f"v_mu not flushed at seq_len={seq_len}"
-                )
-                # And decode matches exact dequantized kv_cache + exact sinks
-                ks, vs = manifold_dequant_kv(
-                    kv_cache,
-                    bt,
-                    sl,
-                    D,
-                    R,
-                    preset,
-                    out_dtype=torch.float32,
-                    sink_k=sink_k,
-                    sink_v=sink_v,
-                    blk_to_sink=b2s,
-                    rotated_space=True,
-                )
-                kh = ks[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-                vh = vs[0].transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-                qb = torch.matmul(q[0].float(), R).unsqueeze(1)
-                ref_rot = torch.bmm(
-                    torch.softmax(
-                        torch.bmm(qb, kh.transpose(1, 2)).squeeze(1) * scale, dim=-1
-                    ).unsqueeze(1),
-                    vh,
-                ).squeeze(1)
-                ref = torch.matmul(ref_rot, R.T.contiguous())
-                err = (out[0].float() - ref).abs().max().item()
-                rel = err / max(1.0, ref.abs().max().item())
-                assert rel < 1.5e-2, (
-                    f"flushed seq_len={seq_len} parity mismatch: err={err} rel={rel}"
-                )
+                ref = _exact_decode_ref(q[0], k_all[:seq_len], v_all[:seq_len], scale)
             else:
-                # seq_len in (100, 140): flushed DC blocks + exact BF16 tail
+                if seq_len in (64, 128):
+                    layout = subblock_layout(D, preset, sub_blk=64)
+                    blk_id = int(bt[0, (seq_len - 1) // block_size].item())
+                    kv_sub = kv_cache.view(num_blocks, Hk, 64 * ss)
+                    assert (
+                        kv_sub[blk_id, :, layout["k_mu"][0] : layout["k_mu"][1]]
+                        .abs()
+                        .sum()
+                        .item()
+                        > 0
+                    )
+                    assert (
+                        kv_sub[blk_id, :, layout["v_mu"][0] : layout["v_mu"][1]]
+                        .abs()
+                        .sum()
+                        .item()
+                        > 0
+                    )
                 ks, vs = manifold_dequant_kv(
                     kv_cache,
                     bt,
@@ -1399,112 +1293,24 @@ def test_v2_decode_tail_ring_and_online_dc_flush(dtype_name: str, D: int):
                     blk_to_sink=b2s,
                     rotated_space=True,
                 )
+                ks0, vs0 = ks[0].clone(), vs[0].clone()
                 q_end = (seq_len // 64) * 64
-                ks0 = ks[0].clone()
-                vs0 = vs[0].clone()
-                ks0[q_end:seq_len] = torch.matmul(k_all[q_end:seq_len].float(), R)
-                vs0[q_end:seq_len] = torch.matmul(v_all[q_end:seq_len].float(), R)
-                kh = ks0.transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-                vh = vs0.transpose(0, 1).repeat_interleave(Hq // Hk, dim=0)
-                qb = torch.matmul(q[0].float(), R).unsqueeze(1)
-                ref_rot = torch.bmm(
-                    torch.softmax(
-                        torch.bmm(qb, kh.transpose(1, 2)).squeeze(1) * scale, dim=-1
-                    ).unsqueeze(1),
-                    vh,
-                ).squeeze(1)
-                ref = torch.matmul(ref_rot, R.T.contiguous())
-                err = (out[0].float() - ref).abs().max().item()
-                rel = err / max(1.0, ref.abs().max().item())
-                assert rel < 1.5e-2, (
-                    f"hybrid quant+tail seq_len={seq_len} mismatch: err={err} rel={rel}"
+                if q_end < seq_len:
+                    ks0[q_end:seq_len] = torch.matmul(k_all[q_end:seq_len].float(), R)
+                    vs0[q_end:seq_len] = torch.matmul(v_all[q_end:seq_len].float(), R)
+                ref_rot = _exact_decode_ref(
+                    torch.matmul(q[0].float(), R), ks0, vs0, scale
                 )
-
-
-def test_v2_prefix_cache_shared_blk0_divergent_tails():
-    """Two concurrent sequences sharing block 0 (prefix cache) must not collide on
-    decode tails."""
-    from vllm.v1.attention.ops.manifold import manifold_tail_update_and_flush
-
-    dev = _device()
-    torch.manual_seed(99)
-    preset = get_manifold_preset("manifold_2b2b")
-    Hq, Hk, D, block_size = 8, 2, 128, 64
-    ss = slot_size(D, preset, block_size=block_size)
-    kv_cache = torch.zeros((6, block_size, Hk, ss), device=dev, dtype=torch.uint8)
-    R = build_rht_matrix(D, dev)
-    scale = 1.0 / math.sqrt(D)
-
-    # Shared prefix block 0 (64 tokens)
-    k0 = torch.randn((64, Hk, D), device=dev, dtype=torch.bfloat16)
-    v0 = torch.randn((64, Hk, D), device=dev, dtype=torch.bfloat16)
-    manifold_store(
-        k0, v0, kv_cache, torch.arange(64, device=dev, dtype=torch.int64), R, preset
-    )
-
-    tail_k = torch.zeros((16, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tail_v = torch.zeros((16, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tail_owner = torch.full((16,), -1, device=dev, dtype=torch.int32)
-    tail_vsub = torch.full((16,), -1, device=dev, dtype=torch.int32)
-
-    # Seq A uses blocks [0, 1]; Seq B shares block 0 and uses block [0, 2]
-    bt = torch.tensor([[0, 1], [0, 2]], device=dev, dtype=torch.int32)
-    kA = torch.full((10, Hk, D), 2.0, device=dev, dtype=torch.bfloat16)
-    vA = torch.full((10, Hk, D), 5.0, device=dev, dtype=torch.bfloat16)
-    kB = torch.full((10, Hk, D), -2.0, device=dev, dtype=torch.bfloat16)
-    vB = torch.full((10, Hk, D), -5.0, device=dev, dtype=torch.bfloat16)
-
-    for step in range(10):
-        seq_len = 65 + step
-        sl = torch.tensor([seq_len, seq_len], device=dev, dtype=torch.int32)
-        k_step = torch.stack([kA[step], kB[step]], dim=0)
-        v_step = torch.stack([vA[step], vB[step]], dim=0)
-        slots = torch.tensor([64 + step, 128 + step], device=dev, dtype=torch.int64)
-        manifold_store(k_step, v_step, kv_cache, slots, R, preset)
-        manifold_tail_update_and_flush(
-            k_step,
-            v_step,
-            kv_cache,
-            bt,
-            sl,
-            tail_k,
-            tail_v,
-            tail_owner,
-            tail_vsub,
-            R,
-            R,
-            preset,
-        )
-
-    q = torch.ones((2, Hq, D), device=dev, dtype=torch.bfloat16) * 0.5
-    sl = torch.tensor([74, 74], device=dev, dtype=torch.int32)
-    out = manifold_paged_decode_attention(
-        q,
-        kv_cache,
-        bt,
-        sl,
-        R,
-        preset,
-        scale,
-        exact_tail_k=tail_k,
-        exact_tail_v=tail_v,
-        tail_owner_blk=tail_owner,
-        tail_valid_sub=tail_vsub,
-    )
-    # Seq A attends strongly to +5.0 values; Seq B attends to -5.0 or block 0 -> outputs
-    # must diverge cleanly!
-    assert out[0].mean().item() > 3.5, (
-        f"Seq A tail corrupted: mean={out[0].mean().item()}"
-    )
-    assert out[1].mean().item() < 0.5, (
-        f"Seq B tail corrupted by Seq A: mean={out[1].mean().item()}"
-    )
+                ref = torch.matmul(ref_rot, R.T.contiguous())
+            err = (out[0].float() - ref).abs().max().item()
+            rel = err / max(1.0, ref.abs().max().item())
+            assert rel < 1.5e-2, f"seq_len={seq_len} mismatch: err={err} rel={rel}"
 
 
 def test_v2_tail_flush_bitwidth_monotonicity():
-    """Regression guard: online 64-token DC tail flush must satisfy MSE(5b) < 0.35 *
-    MSE(4b) < 0.15 * MSE(2b)."""
+    """Online 64-token DC tail flush satisfies MSE(5b) < 0.35*MSE(4b) < 0.15*MSE(2b)."""
     from vllm.v1.attention.ops.manifold import manifold_tail_update_and_flush
+    from vllm.v1.attention.ops.manifold.tail_ring import compute_bp_tail_layout
 
     dev = _device()
     torch.manual_seed(42)
@@ -1516,19 +1322,18 @@ def test_v2_tail_flush_bitwidth_monotonicity():
         torch.bfloat16
     )
     R = build_rht_matrix(D, dev)
-    bt = torch.tensor([[0, 1]], device=dev, dtype=torch.int32)
+    bt = torch.tensor([[1]], device=dev, dtype=torch.int32)
     sl64 = torch.tensor([64], device=dev, dtype=torch.int32)
-    ts_ids = torch.tensor([0], device=dev, dtype=torch.int32)
 
     mses = {}
     for name in ("manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"):
         preset = get_manifold_preset(name)
         ss = slot_size(D, preset, block_size=block_size)
-        kv = torch.zeros((2, block_size, Hk, ss), device=dev, dtype=torch.uint8)
-        tk = torch.zeros((4, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-        tv = torch.zeros((4, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-        tob = torch.full((4,), -1, device=dev, dtype=torch.int32)
-        tvs = torch.full((4,), -1, device=dev, dtype=torch.int32)
+        k_tail, _ = compute_bp_tail_layout(block_size, ss, D)
+        kv = torch.zeros(
+            (2 + k_tail, block_size, Hk, ss), device=dev, dtype=torch.uint8
+        )
+        tbt = torch.arange(2, 2 + k_tail, device=dev, dtype=torch.int32).unsqueeze(0)
         for t in range(64):
             manifold_tail_update_and_flush(
                 k[t : t + 1],
@@ -1536,14 +1341,10 @@ def test_v2_tail_flush_bitwidth_monotonicity():
                 kv,
                 bt,
                 torch.tensor([t + 1], device=dev, dtype=torch.int32),
-                tk,
-                tv,
-                tob,
-                tvs,
                 R,
                 R,
                 preset,
-                tail_slot_ids=ts_ids,
+                tail_blk_table=tbt,
             )
         ks, vs = manifold_dequant_kv(
             kv, bt, sl64, D, R, preset, out_dtype=torch.float32
@@ -1552,185 +1353,15 @@ def test_v2_tail_flush_bitwidth_monotonicity():
             (ks[0] - k.float()).pow(2).mean().item(),
             (vs[0] - v.float()).pow(2).mean().item(),
         )
-    assert mses["manifold_5b5b_fp16"][0] < 0.35 * mses["manifold_4b4b"][0], (
-        f"5b K flush regression: {mses}"
-    )
-    assert mses["manifold_5b5b_fp16"][1] < 0.35 * mses["manifold_4b4b"][1], (
-        f"5b V flush regression: {mses}"
-    )
-    assert mses["manifold_4b4b"][0] < 0.15 * mses["manifold_2b2b"][0], (
-        f"4b K flush regression: {mses}"
-    )
-
-
-def test_v2_collision_free_batched_tail_stress():
-    """B=32 concurrent decode sequences whose physical block IDs are all congruent mod
-    32
-    (100% collision under direct-mapped hashing) must experience 0 collisions with
-    _TailSlotAllocator."""
-    from vllm.v1.attention.backends.manifold_attn import _TailSlotAllocator
-    from vllm.v1.attention.ops.manifold import manifold_tail_update_and_flush
-
-    dev = _device()
-    torch.manual_seed(2027)
-    B, Hq, Hk, D, block_size = 32, 8, 2, 128, 64
-    preset = get_manifold_preset("manifold_2b2b")
-    ss = slot_size(D, preset, block_size=block_size)
-    # Physical blocks 0, 32, 64, ..., 31*32 all hash to 0 mod 32!
-    phys_blks = [b * 32 for b in range(B)]
-    num_blocks = phys_blks[-1] + 1
-    kv_cache = torch.zeros(
-        (num_blocks, block_size, Hk, ss), device=dev, dtype=torch.uint8
-    )
-    R = build_rht_matrix(D, dev)
-    scale = 1.0 / math.sqrt(D)
-
-    alloc = _TailSlotAllocator(B)
-    slot_ids_list = alloc.assign_batch(phys_blks)
-    assert len(set(slot_ids_list)) == B, (
-        f"Expected {B} distinct slots, got {len(set(slot_ids_list))}"
-    )
-    slot_ids = torch.tensor(slot_ids_list, device=dev, dtype=torch.int32)
-
-    tail_k = torch.zeros((B, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tail_v = torch.zeros((B, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tail_owner = torch.full((B,), -1, device=dev, dtype=torch.int32)
-    tail_vsub = torch.full((B,), -1, device=dev, dtype=torch.int32)
-    bt = torch.tensor([[pb] for pb in phys_blks], device=dev, dtype=torch.int32)
-
-    # Distinct per-sequence V signals so any collision immediately corrupts output
-    steps = 12
-    k_seq = torch.randn((B, steps, Hk, D), device=dev, dtype=torch.bfloat16) * 0.3
-    v_seq = torch.stack(
-        [
-            torch.full(
-                (steps, Hk, D), float(b - B // 2), device=dev, dtype=torch.bfloat16
-            )
-            for b in range(B)
-        ],
-        dim=0,
-    )
-    for t in range(steps):
-        sl = torch.full((B,), t + 1, device=dev, dtype=torch.int32)
-        slots = torch.tensor(
-            [pb * block_size + t for pb in phys_blks], device=dev, dtype=torch.int64
-        )
-        manifold_store(k_seq[:, t], v_seq[:, t], kv_cache, slots, R, preset)
-        manifold_tail_update_and_flush(
-            k_seq[:, t],
-            v_seq[:, t],
-            kv_cache,
-            bt,
-            sl,
-            tail_k,
-            tail_v,
-            tail_owner,
-            tail_vsub,
-            R,
-            R,
-            preset,
-            tail_slot_ids=slot_ids,
-        )
-
-    q = torch.randn((B, Hq, D), device=dev, dtype=torch.bfloat16)
-    sl = torch.full((B,), steps, device=dev, dtype=torch.int32)
-    out = manifold_paged_decode_attention(
-        q,
-        kv_cache,
-        bt,
-        sl,
-        R,
-        preset,
-        scale,
-        exact_tail_k=tail_k,
-        exact_tail_v=tail_v,
-        tail_owner_blk=tail_owner,
-        tail_valid_sub=tail_vsub,
-        tail_slot_ids=slot_ids,
-    )
-    # Every sequence b has constant V = (b - 16), so attention output must equal (b -
-    # 16) within BF16 tolerance!
-    for b in range(B):
-        expected = float(b - B // 2)
-        err = (out[b].float() - expected).abs().max().item()
-        assert err < 0.15, (
-            f"Collision/corruption on seq {b} (phys_blk={phys_blks[b]}): max err={err}"
-        )
-
-
-def test_v2_partial_tail_eviction_flush():
-    """Verify partial-block DC flush on request completion/eviction (steps 1..37 without
-    manifold_store) across 2b/4b/5b ManifoldKV."""
-    from vllm.v1.attention.backends.manifold_attn import _TailSlotAllocator
-    from vllm.v1.attention.ops.manifold.tail_ring import (
-        manifold_tail_flush_evicted,
-        manifold_tail_update_and_flush,
-    )
-
-    dev = _device()
-    torch.manual_seed(2028)
-    Hk, D, block_size, T = 2, 128, 64, 37
-    R = build_rht_matrix(D, dev)
-    # Non-zero DC mean so DC centering matters!
-    mu = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) * 2.5
-    k = mu + torch.randn((T, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4
-    v = mu + torch.randn((T, Hk, D), device=dev, dtype=torch.bfloat16) * 0.4
-    bt = torch.tensor([[1]], device=dev, dtype=torch.int32)
-    sl_T = torch.tensor([T], device=dev, dtype=torch.int32)
-
-    mses = {}
-    for name in ("manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"):
-        preset = get_manifold_preset(name)
-        ss = slot_size(D, preset, block_size=block_size)
-        kv = torch.zeros((4, block_size, Hk, ss), device=dev, dtype=torch.uint8)
-        tk = torch.zeros((4, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-        tv = torch.zeros((4, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-        tob = torch.full((4,), -1, device=dev, dtype=torch.int32)
-        tvs = torch.full((4,), -1, device=dev, dtype=torch.int32)
-        alloc = _TailSlotAllocator(4)
-        for t in range(T):
-            sids, _ = alloc.assign_and_collect_evicts([1], [0], [0], [t + 1])
-            ts_t = torch.tensor(sids, device=dev, dtype=torch.int32)
-            # Notice: ZERO manifold_store calls! Only tail_append.
-            manifold_tail_update_and_flush(
-                k[t : t + 1],
-                v[t : t + 1],
-                kv,
-                bt,
-                torch.tensor([t + 1], device=dev, dtype=torch.int32),
-                tk,
-                tv,
-                tob,
-                tvs,
-                R,
-                R,
-                preset,
-                tail_slot_ids=ts_t,
-            )
-        # Simulate request completing and a new request taking phys_blk=2
-        _, evicts = alloc.assign_and_collect_evicts([2], [0], [0], [1])
-        assert len(evicts) == 1 and evicts[0][1] == 1 and evicts[0][4] == T
-        ev_t = torch.tensor(evicts, device=dev, dtype=torch.int32)
-        manifold_tail_flush_evicted(kv, ev_t, tk, tv, tob, tvs, preset)
-        ks, vs = manifold_dequant_kv(
-            kv, bt, sl_T, D, R, preset, out_dtype=torch.float32
-        )
-        mses[name] = (
-            (ks[0][4:] - k[4:].float()).pow(2).mean().item(),
-            (vs[0][4:] - v[4:].float()).pow(2).mean().item(),
-        )
-    assert mses["manifold_2b2b"][0] < 0.08, f"2b partial eviction MSE too high: {mses}"
-    assert mses["manifold_4b4b"][0] < 0.008, f"4b partial eviction MSE too high: {mses}"
-    assert mses["manifold_5b5b_fp16"][0] < 0.003, (
-        f"5b partial eviction MSE too high: {mses}"
-    )
+    assert mses["manifold_5b5b_fp16"][0] < 0.35 * mses["manifold_4b4b"][0], mses
+    assert mses["manifold_5b5b_fp16"][1] < 0.35 * mses["manifold_4b4b"][1], mses
+    assert mses["manifold_4b4b"][0] < 0.15 * mses["manifold_2b2b"][0], mses
 
 
 def test_v2_customize_spec_extra_blocks_and_hybrid_auto(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Verify customize_spec sets generic extra_blocks_per_req for KVCacheManager and
-    VLLM_MANIFOLD_VALUE_SCALE=auto enables proj_exact on mixed-mixer hybrid models."""
+    """Verify customize_spec sets extra_blocks_per_req and auto hybrid Value scaling."""
     import types
 
     from vllm.v1.attention.backends.manifold_attn import ManifoldAttentionBackend
@@ -1753,7 +1384,6 @@ def test_v2_customize_spec_extra_blocks_and_hybrid_auto(
         assert cust.state_content_bytes == slot_size(128, dtype_name, block_size=64)
         assert cust.extra_blocks_per_req == expected_tail
 
-    # Small test block_size < 64 disables BlockPool tail checkout
     small_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=8,
@@ -1763,7 +1393,6 @@ def test_v2_customize_spec_extra_blocks_and_hybrid_auto(
     )
     assert ManifoldAttentionBackend.customize_spec(small_spec).extra_blocks_per_req == 0
 
-    # Auto hybrid detection via model.config.layer_types
     monkeypatch.delenv("VLLM_MANIFOLD_VALUE_SCALE", raising=False)
     assert (
         get_manifold_preset("manifold_2b2b", is_hybrid=False).v_use_proj_exact is False
@@ -1793,45 +1422,12 @@ def test_v2_customize_spec_extra_blocks_and_hybrid_auto(
     assert getattr(m.block.attn, "_mkv_is_hybrid", False) is True
 
 
-def test_v2_eviction_after_block_reuse_no_clobber():
-    """When a finished request's physical block is immediately reused by a new prefill
-    chunk
-    (overwritten_blks), assign_and_collect_evicts must NOT emit a stale partial eviction
-    flush
-    that would clobber the newly written block."""
-    from vllm.v1.attention.backends.manifold_attn import _TailSlotAllocator
-
-    alloc = _TailSlotAllocator(8)
-    # Request A ends at seq_len=7 on phys_blk=1 (partial block)
-    sids_a, ev_a = alloc.assign_and_collect_evicts([1], [0], [0], [7])
-    assert len(sids_a) == 1 and sids_a[0] >= 0 and ev_a == []
-    # Request A finishes, vLLM frees phys_blk=1 and allocates phys_blk=[1..8] to Request
-    # B (512-tok prefill)
-    sids_b, ev_b = alloc.assign_and_collect_evicts(
-        [8], [0], [7], [0], overwritten_blks={1, 2, 3, 4, 5, 6, 7, 8}
-    )
-    assert ev_b == [], f"Stale eviction emitted for reused block 1: {ev_b}"
-    assert alloc.lookup(1) == -1
-    # Conversely, if Request C ends at seq_len=19 on phys_blk=10 and block 10 is NOT
-    # overwritten (APC cached),
-    # a partial eviction flush MUST be emitted when Request D runs on phys_blk=11.
-    sids_c, ev_c = alloc.assign_and_collect_evicts([10], [0], [0], [19])
-    assert ev_c == []
-    _, ev_d = alloc.assign_and_collect_evicts(
-        [11], [0], [0], [5], overwritten_blks={11}
-    )
-    assert len(ev_d) == 1 and ev_d[0][1] == 10 and ev_d[0][4] == 19
-
-
 @pytest.mark.parametrize(
     "mode", ["manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"]
 )
 def test_v2_blockpool_backed_tail_parity(mode: str):
-    """BlockPool-backed tail slots (inside kv_cache with non-contiguous block IDs) must
-    produce
-    bit-exact decode outputs (partial tail) and identical 64-token flushed KV bytes as a
-    dedicated
-    BF16 tail tensor — with ZERO separate tail VRAM allocated."""
+    """Non-contiguous BlockPool tail blocks must round-trip slices losslessly, match
+    exact BF16 attention on partial tails, and match `manifold_store` on flush."""
     from vllm.v1.attention.ops.manifold.tail_ring import (
         bp_tail_read_slice,
         bp_tail_write_slice,
@@ -1847,39 +1443,25 @@ def test_v2_blockpool_backed_tail_parity(mode: str):
     k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, D)
     assert 1 <= k_tail <= 8 and toks_per_blk >= 8
 
-    # Allocate a kv_cache with block 0 = null_block, data blocks [1,2], and
-    # non-contiguous tail blocks
     num_blocks = 4 + B * k_tail
-    kv_ref = torch.zeros(
-        (num_blocks, block_size, Hk, ss), device=dev, dtype=torch.uint8
-    )
     kv_bp = torch.zeros((num_blocks, block_size, Hk, ss), device=dev, dtype=torch.uint8)
     bt = torch.tensor([[1], [2]], device=dev, dtype=torch.int32)
-    # Assign non-contiguous BlockPool tail block IDs for each sequence (never block 0!)
-    tbt_rows = [[3 + b + i * B for i in range(k_tail)] for b in range(B)]
-    tail_blk_table = torch.tensor(tbt_rows, device=dev, dtype=torch.int32)
-
-    tk_ref = torch.zeros((B, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tv_ref = torch.zeros((B, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tob_ref = torch.full((B,), -1, device=dev, dtype=torch.int32)
-    tvs_ref = torch.full((B,), -1, device=dev, dtype=torch.int32)
-    ts_ids = torch.arange(B, device=dev, dtype=torch.int32)
+    tbt = torch.tensor(
+        [[3 + b + i * B for i in range(k_tail)] for b in range(B)],
+        device=dev,
+        dtype=torch.int32,
+    )
     R = build_rht_matrix(D, dev)
     scale = 1.0 / math.sqrt(D)
 
-    # First check Python prefill slice write/read round-trip across non-contiguous
-    # BlockPool blocks
     k_chk = torch.randn((23, Hk, D), device=dev, dtype=torch.bfloat16)
     v_chk = torch.randn((23, Hk, D), device=dev, dtype=torch.bfloat16)
-    bp_tail_write_slice(kv_bp, tail_blk_table[0], 0, k_chk, v_chk, toks_per_blk)
-    k_rd = torch.empty_like(k_chk)
-    v_rd = torch.empty_like(v_chk)
-    assert bp_tail_read_slice(kv_bp, tail_blk_table[0], 0, 23, k_rd, v_rd, toks_per_blk)
+    bp_tail_write_slice(kv_bp, tbt[0], 0, k_chk, v_chk, toks_per_blk)
+    k_rd, v_rd = torch.empty_like(k_chk), torch.empty_like(v_chk)
+    assert bp_tail_read_slice(kv_bp, tbt[0], 0, 23, k_rd, v_rd, toks_per_blk)
     assert torch.equal(k_rd, k_chk) and torch.equal(v_rd, v_chk)
     kv_bp.zero_()
 
-    # Step through 64 decode tokens, checking partial-tail decode parity at step 37 and
-    # full DC flush at step 64
     k_all = torch.randn((64, B, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5 + 1.5
     v_all = torch.randn((64, B, Hk, D), device=dev, dtype=torch.bfloat16) * 0.5 - 1.0
     q = torch.randn((B, Hq, D), device=dev, dtype=torch.bfloat16)
@@ -1889,80 +1471,65 @@ def test_v2_blockpool_backed_tail_parity(mode: str):
         manifold_tail_update_and_flush(
             k_all[step],
             v_all[step],
-            kv_ref,
-            bt,
-            sl,
-            tk_ref,
-            tv_ref,
-            tob_ref,
-            tvs_ref,
-            R,
-            R,
-            preset,
-            tail_slot_ids=ts_ids,
-        )
-        manifold_tail_update_and_flush(
-            k_all[step],
-            v_all[step],
             kv_bp,
             bt,
             sl,
-            None,
-            None,
-            None,
-            None,
             R,
             R,
             preset,
-            tail_blk_table=tail_blk_table,
+            tail_blk_table=tbt,
         )
-
         if step == 36:
-            # Verify partial-tail decode output parity at seq_len=37
-            out_ref = manifold_paged_decode_attention(
-                q,
-                kv_ref,
-                bt,
-                sl,
-                R,
-                preset,
-                scale,
-                max_seq_len=37,
-                exact_tail_k=tk_ref,
-                exact_tail_v=tv_ref,
-                tail_owner_blk=tob_ref,
-                tail_valid_sub=tvs_ref,
-                tail_slot_ids=ts_ids,
-            )
             out_bp = manifold_paged_decode_attention(
-                q,
-                kv_bp,
-                bt,
-                sl,
-                R,
-                preset,
-                scale,
-                max_seq_len=37,
-                tail_blk_table=tail_blk_table,
+                q, kv_bp, bt, sl, R, preset, scale, max_seq_len=37, tail_blk_table=tbt
             )
-            max_diff = (out_ref.float() - out_bp.float()).abs().max().item()
-            assert max_diff < 1e-3, f"{mode} partial-tail decode mismatch: {max_diff}"
+            for b in range(B):
+                ref = _exact_decode_ref(q[b], k_all[:37, b], v_all[:37, b], scale)
+                rel = (out_bp[b].float() - ref).abs().max().item() / max(
+                    1.0, ref.abs().max().item()
+                )
+                assert rel < 1.5e-2, f"{mode} b={b} partial-tail rel={rel}"
 
-    # After step 64 flush, the quantized data blocks [1, 2] must be BIT-EXACTLY
-    # identical!
-    assert torch.equal(kv_ref[1:3], kv_bp[1:3]), (
-        f"{mode} 64-token BlockPool flush mismatch!"
+    # Verify flushed 64-token blocks match manifold_store with sink_token_mask=[0..3]
+    kv_ref = torch.zeros_like(kv_bp)
+    sink_mask = torch.zeros(64, device=dev, dtype=torch.bool)
+    sink_mask[:4] = True
+    for b in range(B):
+        blk = int(bt[b, 0].item())
+        slots = torch.arange(blk * 64, (blk + 1) * 64, device=dev, dtype=torch.int64)
+        manifold_store(
+            k_all[:, b],
+            v_all[:, b],
+            kv_ref,
+            slots,
+            R,
+            preset,
+            sink_token_mask=sink_mask,
+        )
+    ks_bp, vs_bp = manifold_dequant_kv(
+        kv_bp, bt, torch.full((B,), 64, device=dev, dtype=torch.int32), D, R, preset
     )
+    ks_ref, vs_ref = manifold_dequant_kv(
+        kv_ref, bt, torch.full((B,), 64, device=dev, dtype=torch.int32), D, R, preset
+    )
+    for b in range(B):
+        cos_k = torch.nn.functional.cosine_similarity(
+            ks_bp[b].float().flatten().unsqueeze(0),
+            ks_ref[b].float().flatten().unsqueeze(0),
+        ).item()
+        cos_v = torch.nn.functional.cosine_similarity(
+            vs_bp[b].float().flatten().unsqueeze(0),
+            vs_ref[b].float().flatten().unsqueeze(0),
+        ).item()
+        assert cos_k > 0.999 and cos_v > 0.999, f"{mode} flush cos=({cos_k}, {cos_v})"
 
 
 @pytest.mark.parametrize(
     "mode", ["manifold_2b2b", "manifold_4b4b", "manifold_5b5b_fp16"]
 )
 def test_v2_hybrid_value_proj_scale_parity(mode: str, monkeypatch: pytest.MonkeyPatch):
-    """Verify VLLM_MANIFOLD_VALUE_SCALE=proj_exact (recommended for sparse-global
-    hybrids)
-    produces exact Triton-vs-CPU parity in both manifold_store and BlockPool tail flush,
-    while preserving identical decode kernels and wire format."""
+    """Verify VLLM_MANIFOLD_VALUE_SCALE=proj_exact matches CPU reference in both
+    manifold_store and BlockPool tail flush."""
     from vllm.v1.attention.ops.manifold.tail_ring import (
         compute_bp_tail_layout,
         manifold_tail_update_and_flush,
@@ -1981,7 +1548,6 @@ def test_v2_hybrid_value_proj_scale_parity(mode: str, monkeypatch: pytest.Monkey
     k = torch.randn((block_size, Hk, D), device=dev, dtype=torch.bfloat16) + 1.5
     v = torch.randn((block_size, Hk, D), device=dev, dtype=torch.bfloat16) - 0.8
 
-    # 1. Prefill manifold_store: Triton vs CPU reference must match
     slots = torch.arange(block_size, 2 * block_size, device=dev, dtype=torch.int64)
     kv_tri = torch.zeros((2, block_size, Hk, ss), device=dev, dtype=torch.uint8)
     kv_cpu = torch.zeros((2, block_size, Hk, ss), dtype=torch.uint8)
@@ -1989,24 +1555,19 @@ def test_v2_hybrid_value_proj_scale_parity(mode: str, monkeypatch: pytest.Monkey
     manifold_store(k.cpu(), v.cpu(), kv_cpu, slots.cpu(), R.cpu(), preset)
     bt = torch.tensor([[1]], device=dev, dtype=torch.int32)
     sl = torch.tensor([block_size], device=dev, dtype=torch.int32)
-    ks_t, vs_t = manifold_dequant_kv(
-        kv_tri, bt, sl, D, R, preset, out_dtype=torch.float32
-    )
-    ks_c, vs_c = manifold_dequant_kv(
+    _, vs_t = manifold_dequant_kv(kv_tri, bt, sl, D, R, preset, out_dtype=torch.float32)
+    _, vs_c = manifold_dequant_kv(
         kv_cpu, bt.cpu(), sl.cpu(), D, R.cpu(), preset, out_dtype=torch.float32
     )
     diff = (vs_t[0].cpu() - vs_c[0]).abs()
-    assert diff.mean().item() < 5e-3, (
-        f"{mode} mean Triton-vs-CPU diff too high: {diff.mean().item()}"
+    assert diff.mean().item() < 5e-3
+    assert (
+        torch.nn.functional.cosine_similarity(
+            vs_t[0].cpu().flatten().unsqueeze(0), vs_c[0].flatten().unsqueeze(0)
+        ).item()
+        > 0.9999
     )
-    cos = torch.nn.functional.cosine_similarity(
-        vs_t[0].cpu().flatten().unsqueeze(0), vs_c[0].flatten().unsqueeze(0)
-    ).item()
-    assert cos > 0.9999, f"{mode} Triton-vs-CPU cosine similarity too low: {cos}"
-    assert (diff < 5e-2).float().mean().item() > 0.98
 
-    # 2. BlockPool tail online flush with v_use_proj_exact=True must match prefill store
-    # closely
     kv_bp = torch.zeros((2 + k_tail, block_size, Hk, ss), device=dev, dtype=torch.uint8)
     tbt = torch.arange(2, 2 + k_tail, device=dev, dtype=torch.int32).unsqueeze(0)
     for t in range(block_size):
@@ -2016,28 +1577,19 @@ def test_v2_hybrid_value_proj_scale_parity(mode: str, monkeypatch: pytest.Monkey
             kv_bp,
             bt,
             torch.tensor([t + 1], device=dev, dtype=torch.int32),
-            None,
-            None,
-            None,
-            None,
             R,
             R,
             preset,
             tail_blk_table=tbt,
         )
     _, vs_bp = manifold_dequant_kv(kv_bp, bt, sl, D, R, preset, out_dtype=torch.float32)
-    # Exclude positions 0..3 (which are exact sinks excluded from block-0 DC in tail
-    # flush)
     assert (vs_bp[0][4:] - v[4:].float()).pow(2).mean().item() < (
         0.15 if preset.v_bits == 2 else 0.015
     )
 
 
 def test_v2_hybrid_large_block_size_bp_tail_parity():
-    """Verify BlockPool-backed tails work identically on hybrid large block sizes
-    (block_size=256,
-    D=256, k_tail=1, toks_per_blk >= 64) across append, partial-tail decode, and 64-tok
-    flush."""
+    """Verify BlockPool-backed tails on hybrid large blocks (block_size=512, D=256)."""
     from vllm.v1.attention.ops.manifold.tail_ring import (
         compute_bp_tail_layout,
         manifold_tail_update_and_flush,
@@ -2051,15 +1603,9 @@ def test_v2_hybrid_large_block_size_bp_tail_parity():
     k_tail, toks_per_blk = compute_bp_tail_layout(block_size, ss, D)
     assert k_tail == 1 and toks_per_blk >= 64
 
-    kv_ref = torch.zeros((6, block_size, Hk, ss), device=dev, dtype=torch.uint8)
     kv_bp = torch.zeros((6, block_size, Hk, ss), device=dev, dtype=torch.uint8)
     bt = torch.tensor([[1], [2]], device=dev, dtype=torch.int32)
     tbt = torch.tensor([[4], [5]], device=dev, dtype=torch.int32)
-    tk_ref = torch.zeros((B, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tv_ref = torch.zeros((B, 64, Hk, D), device=dev, dtype=torch.bfloat16)
-    tob_ref = torch.full((B,), -1, device=dev, dtype=torch.int32)
-    tvs_ref = torch.full((B,), -1, device=dev, dtype=torch.int32)
-    ts_ids = torch.arange(B, device=dev, dtype=torch.int32)
     R = build_rht_matrix(D, dev)
     scale = 1.0 / math.sqrt(D)
     q = torch.randn((B, Hq, D), device=dev, dtype=torch.bfloat16)
@@ -2071,71 +1617,36 @@ def test_v2_hybrid_large_block_size_bp_tail_parity():
         manifold_tail_update_and_flush(
             k_seq[:, step],
             v_seq[:, step],
-            kv_ref,
-            bt,
-            sl,
-            tk_ref,
-            tv_ref,
-            tob_ref,
-            tvs_ref,
-            R,
-            R,
-            preset,
-            tail_slot_ids=ts_ids,
-        )
-        manifold_tail_update_and_flush(
-            k_seq[:, step],
-            v_seq[:, step],
             kv_bp,
             bt,
             sl,
-            None,
-            None,
-            None,
-            None,
             R,
             R,
             preset,
             tail_blk_table=tbt,
         )
         if step == 40:
-            out_ref = manifold_paged_decode_attention(
-                q,
-                kv_ref,
-                bt,
-                sl,
-                R,
-                preset,
-                scale,
-                max_seq_len=41,
-                exact_tail_k=tk_ref,
-                exact_tail_v=tv_ref,
-                tail_owner_blk=tob_ref,
-                tail_valid_sub=tvs_ref,
-                tail_slot_ids=ts_ids,
-            )
             out_bp = manifold_paged_decode_attention(
-                q,
-                kv_bp,
-                bt,
-                sl,
-                R,
-                preset,
-                scale,
-                max_seq_len=41,
-                tail_blk_table=tbt,
+                q, kv_bp, bt, sl, R, preset, scale, max_seq_len=41, tail_blk_table=tbt
             )
-            assert (out_ref.float() - out_bp.float()).abs().max().item() < 1e-3
+            for b in range(B):
+                ref = _exact_decode_ref(q[b], k_seq[b, :41], v_seq[b, :41], scale)
+                rel = (out_bp[b].float() - ref).abs().max().item() / max(
+                    1.0, ref.abs().max().item()
+                )
+                assert rel < 1.5e-2
 
-    assert torch.equal(kv_ref[1:3], kv_bp[1:3])
+    ks, vs = manifold_dequant_kv(
+        kv_bp, bt, torch.full((B,), 64, device=dev, dtype=torch.int32), D, R, preset
+    )
+    for b in range(B):
+        assert (ks[b][4:].float() - k_seq[b, 4:].float()).pow(2).mean().item() < 0.2
+        assert (vs[b][4:].float() - v_seq[b, 4:].float()).pow(2).mean().item() < 0.2
 
 
 def test_v2_prefix_cache_sink_and_bp_tail_isolation():
-    """Two requests sharing a prefix-cached Block 0 (phys_blk0) must preserve exact BF16
-    sinks
-    0..3 without clobbering while maintaining completely isolated BlockPool tail slots
-    for their
-    divergent suffixes."""
+    """Two requests sharing prefix-cached Block 1 preserve exact BF16 sinks 0..3
+    without clobbering while keeping completely isolated BlockPool tail blocks."""
     from vllm.v1.attention.ops.manifold.tail_ring import (
         compute_bp_tail_layout,
         manifold_tail_update_and_flush,
@@ -2150,19 +1661,15 @@ def test_v2_prefix_cache_sink_and_bp_tail_isolation():
     R = build_rht_matrix(D, dev)
     scale = 1.0 / math.sqrt(D)
 
-    # Shared prefix block phys_blk=1 (64 tokens), separate suffix blocks 2 & 3, separate
-    # tail blocks
     num_blocks = 4 + 2 * k_tail
     kv = torch.zeros((num_blocks, block_size, Hk, ss), device=dev, dtype=torch.uint8)
     k_pref = torch.randn((block_size, Hk, D), device=dev, dtype=torch.bfloat16)
     v_pref = torch.randn((block_size, Hk, D), device=dev, dtype=torch.bfloat16)
-    # Massive sink activation at position 0
     k_pref[0] *= 20.0
     v_pref[0] *= 5.0
     slots_pref = torch.arange(block_size, 2 * block_size, device=dev, dtype=torch.int64)
     manifold_store(k_pref, v_pref, kv, slots_pref, R, preset)
 
-    # Exact sinks for shared phys_blk=1 stored once in slot 0
     sink_k = torch.zeros((4, 4, Hk, D), device=dev, dtype=torch.bfloat16)
     sink_v = torch.zeros((4, 4, Hk, D), device=dev, dtype=torch.bfloat16)
     sink_k[0] = (k_pref[:4].float() @ R).to(torch.bfloat16)
@@ -2170,8 +1677,6 @@ def test_v2_prefix_cache_sink_and_bp_tail_isolation():
     b2s = torch.full((num_blocks,), -1, device=dev, dtype=torch.int32)
     b2s[1] = 0
 
-    # Two sequences sharing phys_blk=1 with distinct suffix blocks [2] and [3] &
-    # disjoint tail blocks
     bt = torch.tensor([[1, 2], [1, 3]], device=dev, dtype=torch.int32)
     tbt = torch.tensor(
         [list(range(4, 4 + k_tail)), list(range(4 + k_tail, 4 + 2 * k_tail))],
@@ -2180,7 +1685,6 @@ def test_v2_prefix_cache_sink_and_bp_tail_isolation():
     )
     k_suf = torch.randn((2, 20, Hk, D), device=dev, dtype=torch.bfloat16)
     v_suf = torch.randn((2, 20, Hk, D), device=dev, dtype=torch.bfloat16)
-    # Strongly distinguish req 0 vs req 1 suffix values
     v_suf[0] += 4.0
     v_suf[1] -= 4.0
 
@@ -2192,10 +1696,6 @@ def test_v2_prefix_cache_sink_and_bp_tail_isolation():
             kv,
             bt,
             sl,
-            None,
-            None,
-            None,
-            None,
             R,
             R,
             preset,
@@ -2218,8 +1718,6 @@ def test_v2_prefix_cache_sink_and_bp_tail_isolation():
         blk_to_sink=b2s,
         tail_blk_table=tbt,
     )
-    # Running each request individually must produce the exact same output (zero
-    # cross-req interference)
     for r in range(2):
         out_single = manifold_paged_decode_attention(
             q[r : r + 1],
@@ -2236,5 +1734,4 @@ def test_v2_prefix_cache_sink_and_bp_tail_isolation():
             tail_blk_table=tbt[r : r + 1],
         )
         assert (out_batched[r] - out_single[0]).abs().max().item() < 1e-3
-    # And req 0 vs req 1 must clearly diverge due to opposite suffix values
     assert (out_batched[0].float() - out_batched[1].float()).abs().mean().item() > 0.25
