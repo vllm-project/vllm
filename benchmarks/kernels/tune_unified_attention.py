@@ -41,8 +41,8 @@ Each pair is [Q, KV]. The file replaces the sequence/batch range options;
 model properties still come from `--model`. No file is needed for CLI inputs.
 
 Set `VLLM_TRITON_USE_TD=0` for pointer loads or `1` for tensor descriptors.
-The default follows serving: tensor descriptors on XPU, pointer loads on CUDA.
-Each run tunes one mode, with separate configs for TD and pointer loads.
+The default follows serving: tensor descriptors on XPU and pointer loads on
+CUDA/HIP. Each run tunes one mode, with separate configs for TD and pointer loads.
 """
 
 from __future__ import annotations
@@ -620,7 +620,7 @@ def parse_args(argv=None):
         default="./",
         help="Profile output folder, or profile input folder when benchmarking",
     )
-    parser.add_argument("--device", default="xpu:0")
+    parser.add_argument("--device", default=f"{current_platform.device_type}:0")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--num-rounds",
@@ -762,8 +762,8 @@ def parse_args(argv=None):
 def main(args: argparse.Namespace):
     print(args)
     device = torch.device(args.device)
-    if device.type not in ("xpu", "cuda") or current_platform.is_rocm():
-        raise ValueError("Offline attention tuning currently supports XPU and CUDA")
+    if device.type not in ("xpu", "cuda"):
+        raise ValueError(f"Unsupported device for offline attention tuning: {device}")
     getattr(torch, device.type).set_device(device)
     workloads = model_workloads(args)
     print(f"{'Tuning' if args.tune else 'Benchmarking'} {len(workloads)} workloads")

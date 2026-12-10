@@ -1511,47 +1511,46 @@ def unified_attention(
     if launch_num_stages is not None:
         launch_kwargs["num_stages"] = launch_num_stages
 
-    if is_xpu or config_module.is_tuning():
-        key = config_module.make_attention_key(
-            q=q,
-            k=k,
-            v=v,
-            out=out,
-            seqused_k=seqused_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            window_size=window_size,
-            softcap=softcap,
-            use_td=use_td,
-            is_3d=use_3d,
-        )
-        profile_eligible = (
-            use_causal
-            and not use_per_seq_causal
-            and kv_quant_mode == KVQuantMode.NONE
-            and config_module.supports_profile_layout(q, k, v)
-            and out.is_contiguous()
-            and not use_alibi_slopes
-            and not use_alibi_sqrt
-            and not use_qq_bias
-            and sinks is None
-            and mm_prefix_range is None
-            and not mm_prefix_clamp_sliding_window
-            and not use_rswa
-            and chunk_lookback == -1
-            and output_scale is None
-            and not is_batch_invariant
-        )
-        config = config_module.resolve_config(key, q.device, eligible=profile_eligible)
-        if config is not None:
-            BLOCK_M = config.block_m
-            BLOCK_Q = BLOCK_M // num_queries_per_kv
-            tile_size = config.tile_size
-            launch_kwargs = config.launch_kwargs(q.device.type)
-            launch_kwargs["MASK_PARTIAL_HEAD_GROUP"] = BLOCK_M % num_queries_per_kv != 0
-            grid = (q.shape[0] // BLOCK_Q + num_seqs, num_kv_heads)
-            if use_3d:
-                grid += (num_segments,)
+    key = config_module.make_attention_key(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        window_size=window_size,
+        softcap=softcap,
+        use_td=use_td,
+        is_3d=use_3d,
+    )
+    profile_eligible = (
+        use_causal
+        and not use_per_seq_causal
+        and kv_quant_mode == KVQuantMode.NONE
+        and config_module.supports_profile_layout(q, k, v)
+        and out.is_contiguous()
+        and not use_alibi_slopes
+        and not use_alibi_sqrt
+        and not use_qq_bias
+        and sinks is None
+        and mm_prefix_range is None
+        and not mm_prefix_clamp_sliding_window
+        and not use_rswa
+        and chunk_lookback == -1
+        and output_scale is None
+        and not is_batch_invariant
+    )
+    config = config_module.resolve_config(key, q.device, eligible=profile_eligible)
+    if config is not None:
+        BLOCK_M = config.block_m
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
+        tile_size = config.tile_size
+        launch_kwargs = config.launch_kwargs(q.device.type)
+        launch_kwargs["MASK_PARTIAL_HEAD_GROUP"] = BLOCK_M % num_queries_per_kv != 0
+        grid = (q.shape[0] // BLOCK_Q + num_seqs, num_kv_heads)
+        if use_3d:
+            grid += (num_segments,)
 
     k_align, v_align, v_cache_delta = 1, 1, 0
     if k_scale_cache is not None and not use_td:

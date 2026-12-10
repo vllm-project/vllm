@@ -174,10 +174,6 @@ def validate_config(
     return not static.dtypes[0].startswith("float8_") or config.tile_size >= 32
 
 
-def is_tuning() -> bool:
-    return _override is not None
-
-
 @contextmanager
 def override_config(config: AttentionConfig | None = None):
     """Capture a workload key and force a config; None selects the heuristic."""
@@ -280,13 +276,13 @@ def resolve_config(
         ):
             raise ValueError("Forced attention config is invalid for this workload")
         return config
-    if not eligible or device.type != "xpu":
+    if not eligible:
         return None
     return load_config(key, device, os.environ.get("VLLM_TUNED_CONFIG_FOLDER"))
 
 
 def load_config(key: AttentionKey, device, folder: str | None = None):
-    """Select a saved config; the tuner can call this for CUDA explicitly."""
+    """Select a saved config for the device and workload."""
     static, workload = key
     index = device.index
     if index is None:
