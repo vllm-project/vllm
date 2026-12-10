@@ -12,6 +12,7 @@ steps:
     - vllm/model_executor/layers/dash_attention.py
     - vllm/model_executor/layers/attention
     - vllm/model_executor/layers/sparse_attn_indexer.py
+    - vllm/models/glm5next/
     - vllm/v1/attention
     - vllm/models/glm5next/nvidia/ops/kpool_compress.py
     - vllm/models/hy_v4/nvidia/flashmla_sparse.py
@@ -37,6 +38,7 @@ steps:
       - vllm/config/attention.py
       - vllm/model_executor/layers/attention
       - vllm/model_executor/layers/dash_attention.py
+      - vllm/models/glm5next/
       - vllm/v1/attention
       - vllm/models/glm5next/amd/ops/kpool_compress.py
       - tests/v1/attention
@@ -63,16 +65,17 @@ steps:
   key: shardq-metadata-b200
   automatic_shard: true
   device: b200-k8s
-  num_gpus: 2
+  num_devices: 2
   timeout_in_minutes: 10
   source_file_dependencies:
     - vllm/config/attention.py
     - vllm/model_executor/layers/attention/
     - vllm/v1/attention/
+    - vllm/v1/hisparse/
     - tests/v1/attention/test_shardq.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects_mqa_after_shardq_split
+    - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
 
 - label: ":nvidia: (B200) V1 Attention"
   key: v1-attention-b200

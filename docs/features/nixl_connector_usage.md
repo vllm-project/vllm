@@ -158,6 +158,12 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
 
+### KV cache checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` on both the prefiller and the decoder to verify transferred KV blocks.
+`NixlConnector` pull mode carries checksums through `kv_transfer_params`, and `NixlPushConnector` carries them on its completion notifications.
+See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration details and limits.
+
 ## Environment Variables
 
 - `VLLM_NIXL_SIDE_CHANNEL_PORT`: Port for NIXL handshake communication
@@ -171,6 +177,7 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Default: "localhost"
     - Set when prefiller and decoder are on different machines
     - Connection info is passed via KVTransferParams from prefiller to decoder for handshake
+    - After a [process checkpoint](../serving/online_serving/README.md#process-checkpoint-apis) restore, an interface address the restored pod lacks becomes its address on the same interface. Process checkpoints need `--checkpoint-prepare-on-startup` and pull mode, and a checkpoint taken after a restore cannot be restored.
 
 - `kv_lease_duration` (via `kv_connector_extra_config`): Lease duration (in seconds) for the prefiller's KV cache blocks. (Optional)
     - Default: 30
@@ -181,6 +188,13 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Default: 480
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
+
+- `mamba_checkpoint_backoff` (via `kv_connector_extra_config`): For a prefix-cached Mamba (recurrent) model, stop the prefiller at the last Mamba prefix-cache checkpoint so the decoder caches that state. (Optional)
+    - Default: `false`
+    - Off, P stops at the plain backoff (N-1 for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.
+    - On, D recomputes the tail past the checkpoint, up to one checkpoint stride, as a prefill chunk inside its decode steps. Turn it on when follow-up turns go straight to D.
+    - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_checkpoint_backoff": true}}'`
 
 ## Bidirectional KV Transfer (Multi-turn)
 

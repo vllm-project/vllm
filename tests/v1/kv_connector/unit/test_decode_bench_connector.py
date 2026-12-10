@@ -1249,5 +1249,35 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
     assert torch.equal(ring_cache, expected_ring)
 
 
+def test_decode_bench_connector_hybrid_model_near_full_pool():
+    """Same-step fills on a hybrid Mamba model must fit the reserved blocks."""
+    from vllm import LLM
+    from vllm.config import KVTransferConfig
+
+    llm = LLM(
+        model="Qwen/Qwen3.5-0.8B",
+        max_model_len=2400,
+        max_num_batched_tokens=4096,
+        num_gpu_blocks_override=20,
+        gpu_memory_utilization=0.2,
+        enable_prefix_caching=True,
+        enforce_eager=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="DecodeBenchConnector", kv_role="kv_both"
+        ),
+    )
+    # The first two prompts nearly fill the pool. The last one fills
+    # 2304 = 4 * 576 tokens (a Mamba block boundary) and computes one more.
+    prompt_lens = [1000, 1500, 2305]
+    prompts = [
+        {"prompt_token_ids": [1000 + (i * 7 + j) % 5000 for j in range(n)]}
+        for i, n in enumerate(prompt_lens)
+    ]
+    outputs = llm.generate(
+        prompts, SamplingParams(max_tokens=4, temperature=0, ignore_eos=True)
+    )
+    assert [len(o.outputs[0].token_ids) for o in outputs] == [4, 4, 4]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

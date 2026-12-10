@@ -177,6 +177,8 @@ class H2OVLMultiModalProcessor(BaseInternVLMultiModalProcessor[H2OVLProcessingIn
     dummy_inputs=BaseInternVLDummyInputsBuilder,
 )
 class H2OVLChatModel(InternVLChatModel):
+    supports_mm_device_do_normalize = False
+
     def _init_vision_model(
         self,
         config: PreTrainedConfig,
