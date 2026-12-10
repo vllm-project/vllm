@@ -42,6 +42,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    MROPE_POSITION_DELTA_KEY,
     EngineTransferInfo,
     KVOutputAggregator,
     TransferTopology,
@@ -101,7 +102,7 @@ from vllm.v1.kv_cache_interface import (
     compute_layer_kv_cache_shape_bytes,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
     create_model_runner_output,
@@ -449,6 +450,59 @@ def test_prefill_exports_cached_tokens_in_kv_transfer_params():
         output.kv_transfer_params["remote_prefill_cached_tokens"]
         == NUM_TOKENS - BLOCK_SIZE
     )
+
+
+def test_transferred_mrope_uses_producer_blocks_instead_of_local_prefix():
+    prefill = create_scheduler(create_vllm_config(kv_role="kv_producer"))
+    decode_config = create_vllm_config()
+    decode = create_scheduler(decode_config)
+    block_size = decode_config.cache_config.block_size
+    prompt_len = 2 * block_size + 1
+    warmup = create_request(
+        num_tokens=prompt_len, common_prefix_len=prompt_len, block_size=block_size
+    )
+    decode.add_request(warmup)
+    decode.update_from_output(
+        decode.schedule(), create_model_runner_output([warmup], use_eos=True)
+    )
+
+    prefill_request = create_request(
+        num_tokens=prompt_len,
+        common_prefix_len=prompt_len,
+        block_size=block_size,
+        do_remote_decode=True,
+    )
+    _, cached_tokens, _ = decode.kv_cache_manager.get_computed_blocks(prefill_request)
+    assert cached_tokens == 2 * block_size
+    prefill.add_request(prefill_request)
+    prefill_output = create_model_runner_output([prefill_request])
+    prefill_output.kv_connector_output = KVConnectorOutput(
+        mrope_position_deltas={prefill_request.request_id: 1}
+    )
+    outputs = prefill.update_from_output(prefill.schedule(), prefill_output)
+    transfer_params = outputs[0].outputs[0].kv_transfer_params
+    assert transfer_params is not None
+
+    request = Request(
+        request_id="decode",
+        prompt_token_ids=prefill_request.prompt_token_ids,
+        sampling_params=SamplingParams(
+            max_tokens=1, extra_args={"kv_transfer_params": transfer_params}
+        ),
+        pooling_params=None,
+        block_hashes=warmup.block_hashes.copy(),
+        transferred_mrope_position_delta=transfer_params[MROPE_POSITION_DELTA_KEY],
+    )
+    decode.add_request(request)
+    metadata = decode.schedule().kv_connector_metadata
+    assert isinstance(metadata, NixlConnectorMetadata)
+    receive = metadata.reqs_to_recv[request.request_id]
+    assert receive.awaiting_kvs
+    assert receive.local_num_computed_blocks == (0,)
+    assert receive.remote is not None
+    assert receive.remote.request_id == prefill_request.request_id
+    assert receive.remote.block_ids == transfer_params["remote_block_ids"]
+    assert len(receive.local_block_ids[0]) == len(receive.remote.block_ids[0])
 
 
 @patch(

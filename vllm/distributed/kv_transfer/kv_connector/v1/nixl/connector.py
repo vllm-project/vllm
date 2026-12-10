@@ -97,6 +97,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_transfer_polling(self) -> bool:
         return True
 
+    @property
+    def supports_mrope_kv_cache_isolation(self) -> bool:
+        return True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
