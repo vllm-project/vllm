@@ -4,8 +4,10 @@
 import os
 from contextlib import nullcontext
 from multiprocessing import connection
+from multiprocessing.process import BaseProcess
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import msgspec
 import pytest
@@ -16,6 +18,7 @@ import vllm.platforms as platforms
 from vllm.config import ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
+from vllm.v1.engine import coordinator as coordinator_module
 from vllm.v1.engine import core as core_module
 from vllm.v1.engine import utils as engine_utils
 from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
@@ -30,6 +33,30 @@ from vllm.v1.engine.utils import (
 from vllm.v1.executor import UniProcExecutor, multiproc_executor
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
+    """The configured timeout bounds the wait, and expiry stops the child."""
+    context = MagicMock()
+    context.Pipe.return_value = (MagicMock(), MagicMock())
+    monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
+    # Nothing becomes ready, which is how an expired wait looks.
+    wait = MagicMock(return_value=[])
+    monkeypatch.setattr(connection, "wait", wait)
+    shutdown = MagicMock()
+    monkeypatch.setattr(coordinator_module, "shutdown", shutdown)
+    parallel_config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        data_parallel_coordinator_startup_timeout_seconds=300,
+    )
+
+    coordinator = coordinator_module.DPCoordinator(parallel_config)
+    with pytest.raises(RuntimeError, match="timeout=300 seconds"):
+        coordinator.wait_for_startup()
+
+    assert wait.call_args.kwargs["timeout"] == 300
+    shutdown.assert_called_once_with([context.Process.return_value])
 
 
 @pytest.mark.parametrize(
@@ -189,7 +216,7 @@ def test_engine_core_process_shutdown_timeout(
     manager = object.__new__(CoreEngineProcManager)
     manager._request_shutdown_timeout = request_timeout
     manager.manager_stopped = Event()
-    manager.processes = [object()]
+    manager.processes = [BaseProcess()]
     detach_results = iter((object(), None))
     manager._finalizer = SimpleNamespace(detach=lambda: next(detach_results))
 
@@ -300,14 +327,19 @@ def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
     assert calls == expected_calls
 
 
-class _FinishedProcess:
+class _FinishedProcess(BaseProcess):
     name = "RustFrontend"
 
-    def __init__(self, sentinel):
-        self.sentinel = sentinel
+    def __init__(self, sentinel: int):
+        super().__init__()
+        self._sentinel_fd = sentinel
 
     @property
-    def exitcode(self):
+    def sentinel(self) -> int:
+        return self._sentinel_fd
+
+    @property
+    def exitcode(self) -> int | None:
         return 1
 
 
@@ -331,7 +363,7 @@ def test_wait_for_engine_startup_reports_watched_process_exit():
             addresses=EngineZmqAddresses(inputs=[], outputs=[]),
             tensor_queue=None,
         )
-        launch.watched_frontend_processes = [_FinishedProcess(recv)]
+        launch.watched_frontend_processes = [_FinishedProcess(recv.fileno())]
         with pytest.raises(RuntimeError) as exc_info:
             wait_for_engine_startup(
                 handshake_socket,
