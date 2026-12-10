@@ -35,8 +35,6 @@ _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
     # Accuracy
     "qwen3_5_text": (100, 120),
     "qwen3_5_moe_text": (100, 120),
-    # Latency
-    "kolibri1": (120,),
 }
 
 
