@@ -14,10 +14,9 @@ from vllm import LLM, ModelRegistry
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
-from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import (
-    get_global_kv_cache_groups,
     get_kv_cache_configs,
+    resolve_kv_cache_layout_and_groups,
 )
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.engine.core import EngineCore as V1EngineCore
@@ -127,12 +126,11 @@ def can_initialize(
     # Avoid calling model.forward()
     def _initialize_kv_caches_v1(self, vllm_config):
         layer_configs = self.model_executor.get_kv_cache_layer_configs()
-        layout = resolve_kv_cache_layout(
+        layout, global_kv_cache_groups = resolve_kv_cache_layout_and_groups(
             vllm_config,
             self.model_executor.get_supported_kv_cache_layouts(),
-            [lc for layers in layer_configs for lc in layers.values()],
+            worker_layer_configs=layer_configs,
         )
-        global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
         vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)
         self.model_executor.set_kv_cache_layout(
             layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size

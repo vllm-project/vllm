@@ -4,7 +4,8 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from copy import copy
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -45,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheStage,
     KVCacheTensor,
     MambaSpec,
+    ManagerConfig,
     MLAAttentionSpec,
     compute_layout_strides,
 )
@@ -111,9 +113,7 @@ def _check_enough_kv_cache_memory(
             "for more details."
         )
 
-    needed_memory = _max_memory_usage_bytes_from_groups(
-        builder, vllm_config, kv_cache_groups
-    )
+    _, needed_memory = _kv_cache_group_bytes(builder, vllm_config, kv_cache_groups)
 
     if needed_memory > available_memory:
         estimated_max_len = _estimate_max_model_len_from_groups(
@@ -781,6 +781,8 @@ def _approximate_gcd(values: Sequence[int], *, lower_bound: int | None = None) -
 def _get_packed_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    widen_sliding: bool = False,
 ) -> list[KVCacheGroup] | None:
     """Group mixed-page-size layers for contiguous block-outermost packing.
 
@@ -849,10 +851,11 @@ def _get_packed_kv_cache_groups(
             cdiv(len(names), n) * page for page, names in page_size_layers.items()
         )
 
-    # Bytes a block must hold however the state buckets end up split: mamba,
-    # circular-buffer and unsplit sliding-window buckets can go down to one
-    # state per group, every other bucket's split is fixed by the repeat pattern.
-    def is_state_bucket(spec: KVCacheGroup) -> bool:
+    # State buckets can shrink to one complete repeat. Unbalanced buckets
+    # stay whole because their layers do not form a 1:1 repeat.
+    def is_splittable_state_bucket(spec: KVCacheGroup, balanced: bool) -> bool:
+        if not balanced:
+            return False
         if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):
             return True
         return repeats_per_group is None and issubclass(
@@ -863,8 +866,8 @@ def _get_packed_kv_cache_groups(
         (
             widest_group_bytes(
                 page_size_layers,
-                len(spec.kv_cache_specs)
-                if is_state_bucket(spec)
+                repeats_in(page_size_layers)
+                if is_splittable_state_bucket(spec, balanced)
                 else num_groups_for(page_size_layers, balanced),
             )
             for spec, page_size_layers, balanced in bucketed
@@ -877,11 +880,13 @@ def _get_packed_kv_cache_groups(
         num_groups = num_groups_for(page_size_layers, balanced)
         # Cap a state group at the states a block already fits rather than let
         # it widen the block.
-        if anchor_bytes and is_state_bucket(spec):
-            state_page = next(iter(spec.kv_cache_specs.values())).page_size_bytes
-            states_per_block = max(anchor_bytes // state_page, 1)
+        if anchor_bytes and is_splittable_state_bucket(spec, balanced):
+            pattern_bytes = sum(page_size_layers)
+            repeats_per_block = max(anchor_bytes // pattern_bytes, 1)
+            if widen_sliding and spec.manager_cls is SlidingWindowManager:
+                repeats_per_block = cdiv(anchor_bytes, pattern_bytes)
             num_groups = max(
-                num_groups, cdiv(len(spec.kv_cache_specs), states_per_block)
+                num_groups, cdiv(repeats_in(page_size_layers), repeats_per_block)
             )
         if num_groups == 1:
             groups.append(spec)
@@ -899,6 +904,74 @@ def _get_packed_kv_cache_groups(
             )
 
     return groups
+
+
+def _can_optimize_sliding_pages(
+    config: VllmConfig, layers: Iterable[KVCacheLayerConfig]
+) -> bool:
+    """A single-stage checkpoint with one native full and one native sliding policy."""
+    quant = getattr(config, "quant_config", None)
+    if (
+        config.cache_config.cache_dtype != "auto"
+        or quant is None
+        or config.model_config is None
+        or not quant.has_layerwise_kv_cache()
+        or config.parallel_config.pipeline_parallel_size != 1
+        or config.cache_config.num_gpu_blocks_override is not None
+        or config.scheduler_config.disable_hybrid_kv_cache_manager
+        or config.model_config.supports_kv_cache_grouping
+        or type(get_kv_cache_config_builder(config)) is not DefaultKVCacheConfigBuilder
+    ):
+        return False
+    policies: dict[ManagerConfig, AttentionSpec] = {}
+    for layer in layers:
+        spec = layer.spec
+        if type(spec) is not AttentionSpec or not layer.supports_native_block_size:
+            return False
+        if policies.setdefault(layer.manager_config, spec) != spec:
+            return False
+
+    if len(policies) != 2 or {p.manager_cls for p in policies} != {
+        FullAttentionManager,
+        SlidingWindowManager,
+    }:
+        return False
+    first, second = sorted(policies.values(), key=lambda s: s.page_size_bytes)
+    # Integer page ratios can already be unified without padding.
+    return (
+        first.kv_quant_mode != second.kv_quant_mode
+        and first.block_size == second.block_size
+        and first.dcp_sharded == second.dcp_sharded
+        and second.page_size_bytes % first.page_size_bytes != 0
+    )
+
+
+def _maybe_widen_sliding_rows(
+    config: VllmConfig,
+    layers: dict[str, KVCacheLayerConfig],
+    groups: list[KVCacheGroup],
+) -> list[KVCacheGroup]:
+    """Compare rounding down and up when packing sliding pages into a full row."""
+    if not _can_optimize_sliding_pages(config, layers.values()):
+        return groups
+
+    wider = _get_packed_kv_cache_groups(config, layers, widen_sliding=True)
+    assert wider is not None
+    if len(wider) == len(groups):
+        return groups
+
+    builder = get_kv_cache_config_builder(config)
+
+    def costs(plan: list[KVCacheGroup]) -> tuple[int, int]:
+        row, request = _kv_cache_group_bytes(builder, config, plan)
+        # Admission reserves a null row. A short prompt uses one row per
+        # group per block. After sliding eviction, a long cached prefix can
+        # instead retain mostly full-attention rows and pay more per row.
+        return row + request, row * len(plan)
+
+    request, prefix = costs(groups)
+    wider_request, wider_prefix = costs(wider)
+    return wider if wider_request <= request and wider_prefix < prefix else groups
 
 
 def _largest_divisor_at_most(value: int, limit: int) -> int:
@@ -988,6 +1061,10 @@ def get_kv_cache_groups(
     }
 
     if packed_groups := _get_packed_kv_cache_groups(vllm_config, filtered_spec):
+        if not hidden_specs:
+            packed_groups = _maybe_widen_sliding_rows(
+                vllm_config, filtered_spec, packed_groups
+            )
         # Block-outermost blocks are strided by the widest group, so hidden
         # groups need no page alignment.
         packed_groups += [
@@ -1087,23 +1164,19 @@ def kv_cache_groups_tp_replicas(
     )
 
 
-def _max_memory_usage_bytes_from_groups(
+def _kv_cache_group_bytes(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
-) -> int:
-    """Calculate maximum memory usage in bytes from KV cache groups.
+) -> tuple[int, int]:
+    """Device bytes per pool row and for one maximum-length request.
 
-    This correctly accounts for padding in hybrid models. For example, if a
-    model has 8 full attention layers and 9 sliding window layers, they will
-    be padded to 9 full + 9 sliding window for uniform group sizes.
-
-    Each group independently claims blocks from the shared pool, so a request consumes
-    the sum of the per-group block counts, i.e. `bytes_per_block * total_blocks`.
+    Each group claims its own block IDs from the shared pool. The builder's row
+    size includes any padding needed to overlay those groups on the same rows.
     """
     kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
     if not kv_cache_groups:
-        return 0
+        return 0, 0
 
     bytes_per_block = _pool_bytes_per_block_from_builder(
         builder, vllm_config, kv_cache_groups
@@ -1112,7 +1185,7 @@ def _max_memory_usage_bytes_from_groups(
         group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
     )
 
-    return bytes_per_block * total_blocks
+    return bytes_per_block, bytes_per_block * total_blocks
 
 
 def _estimate_max_model_len_from_groups(
@@ -1142,10 +1215,8 @@ def _estimate_max_model_len_from_groups(
                 )
             except ValueError:
                 return False
-        return (
-            _max_memory_usage_bytes_from_groups(builder, vllm_config, kv_cache_groups)
-            <= available_memory
-        )
+        _, request_bytes = _kv_cache_group_bytes(builder, vllm_config, kv_cache_groups)
+        return request_bytes <= available_memory
 
     try:
         left, right = 1, original_max
@@ -1336,6 +1407,48 @@ def _project_kv_cache_groups_to_worker(
             )
         )
     return projected_groups
+
+
+def resolve_kv_cache_layout_and_groups(
+    vllm_config: VllmConfig,
+    supported_layouts: list[list[str]],
+    worker_layer_configs: list[dict[str, KVCacheLayerConfig]],
+) -> tuple[KVCacheLayout, list[KVCacheGroup]]:
+    """For mixed sliding/full attention, keep the cheaper single-stage plan."""
+    from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+
+    groups = None
+    layers = [lc for worker in worker_layer_configs for lc in worker.values()]
+
+    def select_layout(default: KVCacheLayout, packed: KVCacheLayout) -> KVCacheLayout:
+        nonlocal groups
+        if not _can_optimize_sliding_pages(vllm_config, layers):
+            return default
+
+        # Evaluate both layouts without recording a provisional choice.
+        builder = get_kv_cache_config_builder(vllm_config)
+        probe = copy(vllm_config)
+        probe.cache_config = copy(vllm_config.cache_config)
+
+        def plan(layout: KVCacheLayout) -> tuple[list[KVCacheGroup], int, int]:
+            probe.cache_config.kv_cache_layout = layout.name
+            plan_groups = get_global_kv_cache_groups(probe, worker_layer_configs)
+            row, request = _kv_cache_group_bytes(builder, probe, plan_groups)
+            return plan_groups, row + request, request
+
+        groups, total, request = plan(default)
+        packed_groups, packed_total, packed_request = plan(packed)
+        if packed_total <= total and packed_request < request:
+            groups = packed_groups
+            return packed
+        return default
+
+    layout = resolve_kv_cache_layout(
+        vllm_config, supported_layouts, layers, select_attention_layout=select_layout
+    )
+    if groups is None:
+        groups = get_global_kv_cache_groups(vllm_config, worker_layer_configs)
+    return layout, groups
 
 
 def get_pipeline_stages(

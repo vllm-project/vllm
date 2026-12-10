@@ -483,28 +483,37 @@ def map_kv_caches_to_kernel_blocks(
     return mapped
 
 
-def customize_attention_spec(
+def _customize_attention_spec(
     backend: type[AttentionBackend], spec: AttentionSpec, layer_name: str
-) -> AttentionSpec:
-    """The backend's spec. Blocks larger than every kernel block size a backend
-    takes are split into kernel blocks, which packed blocks must keep whole."""
+) -> tuple[AttentionSpec, list[int | MultipleOf]]:
     spec = backend.customize_spec(spec)
     sizes = backend.get_supported_kernel_block_sizes_for_layers(spec, [layer_name])
     fixed_sizes = [s for s in sizes if isinstance(s, int)]
     if spec.block_stride_alignment is None and sizes and fixed_sizes == sizes:
         spec = replace(spec, block_stride_alignment=MultipleOf(max(fixed_sizes)))
+    return spec, sizes
+
+
+def customize_attention_spec(
+    backend: type[AttentionBackend], spec: AttentionSpec, layer_name: str
+) -> AttentionSpec:
+    """The backend's spec. Blocks larger than every kernel block size a backend
+    takes are split into kernel blocks, which packed blocks must keep whole."""
+    spec, _ = _customize_attention_spec(backend, spec, layer_name)
     return spec
 
 
 def customize_layer_config(
     backend: type[AttentionBackend], layer_config: KVCacheLayerConfig, layer_name: str
 ) -> KVCacheLayerConfig:
-    """Apply `customize_attention_spec` to an attention layer's spec."""
+    """Report the backend's spec and whether its kernels take the full block."""
     if not isinstance(layer_config.spec, AttentionSpec):
         return layer_config
+    spec, sizes = _customize_attention_spec(backend, layer_config.spec, layer_name)
     return replace(
         layer_config,
-        spec=customize_attention_spec(backend, layer_config.spec, layer_name),
+        spec=spec,
+        supports_native_block_size=_block_size_is_supported([sizes], spec.block_size),
     )
 
 

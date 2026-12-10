@@ -255,6 +255,19 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         if vllm_config.attention_config.hisparse_config is not None:
             return "BLHNC"
+        quant_config = vllm_config.quant_config
+        transfer = vllm_config.kv_transfer_config
+        if (
+            vllm_config.cache_config.cache_dtype == "auto"
+            and quant_config is not None
+            and quant_config.has_layerwise_kv_cache()
+            and transfer is not None
+            and transfer.get_from_extra_config("spec_name", "CPUOffloadingSpec")
+            == "CPUOffloadingSpec"
+            and not transfer.get_from_extra_config("canonical_layout", False)
+        ):
+            # The CPU tier can copy complete packed rows in the worker's layout.
+            return None
         return "LBHNC"
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
