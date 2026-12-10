@@ -94,9 +94,10 @@ def resolve_hisparse_specs(
         )
         for name, lc in sparse_layers.items()
     }
-    page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
+    if vllm_config.attention_config.runs_hisparse:
+        sparse_layers |= get_hisparse_page_layer_configs(vllm_config, sparse_layers)
     return fit_mamba_blocks_to_attention(
-        vllm_config, layer_configs | sparse_layers | page_layer_configs, attn_layers
+        vllm_config, layer_configs | sparse_layers, attn_layers
     )
 
 
