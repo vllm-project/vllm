@@ -55,14 +55,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.encoder_cudagraph_defs import (
-        EncoderCudaGraphCaptureInputs,
-        EncoderCudaGraphConfig,
-        EncoderCudaGraphReplayBuffers,
-        EncoderItemSpec,
-    )
 from vllm.multimodal.image import normalize_image
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -105,6 +97,14 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
 
 logger = init_logger(__name__)
 
@@ -2568,8 +2568,13 @@ class Molmo2ForConditionalGeneration(
         device = self.vision_backbone.device
         pixel_values = mm_kwargs["pixel_values"].to(device, non_blocking=True)
         token_pooling = mm_kwargs["image_token_pooling"].to(device, non_blocking=True)
-        image_tokens = mm_kwargs["image_tokens"].to(device, non_blocking=True)
-        patch_positions = (image_tokens == self.img_patch_id).nonzero(as_tuple=True)[0]
+        raw_image_tokens = mm_kwargs["image_tokens"]
+        patch_positions = (
+            (raw_image_tokens == self.img_patch_id)
+            .nonzero(as_tuple=True)[0]
+            .to(device, non_blocking=True)
+        )
+        image_tokens = raw_image_tokens.to(device, non_blocking=True)
         return EncoderCudaGraphReplayBuffers(
             values={
                 "pixel_values": pixel_values,
@@ -2597,13 +2602,13 @@ class Molmo2ForConditionalGeneration(
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
-        image_input = {
-            "pixel_values": mm_kwargs["pixel_values"],
-            "token_pooling": mm_kwargs["image_token_pooling"],
-            "num_pooled_patches": mm_kwargs["image_num_pooled_patches"],
-            "image_tokens": mm_kwargs["image_tokens"],
-            "num_image_tokens": mm_kwargs["num_image_tokens"],
-        }
+        image_input = Molmo2ImageInputs(
+            pixel_values=mm_kwargs["pixel_values"],
+            token_pooling=mm_kwargs["image_token_pooling"],
+            num_pooled_patches=mm_kwargs["image_num_pooled_patches"],
+            image_tokens=mm_kwargs["image_tokens"],
+            num_image_tokens=mm_kwargs["num_image_tokens"],
+        )
         return torch.cat(list(self._process_image_input(image_input)), dim=0)
 
     def _get_max_crops_per_item(self) -> int:
