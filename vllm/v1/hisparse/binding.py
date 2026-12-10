@@ -25,6 +25,7 @@ from vllm.v1.hisparse.layout import (
     HISPARSE_HOT_SUFFIX,
     get_hisparse_layers,
     get_hisparse_page_layer_configs,
+    packs_hybrid_block,
 )
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
@@ -77,16 +78,17 @@ def resolve_hisparse_specs(
             "HiSparse requires a GPU block size supported by every sparse "
             f"attention and indexer backend: {error}"
         ) from error
-    # A hybrid model's manager block is sized for its state layers, and the
-    # kernel block size divides it (e.g. 64-token pages in a 640-token block).
-    # Keep the manager block, so resident and hot pages fill their pool blocks;
-    # the cores address pages inside it. Other models use the kernel block size.
-    has_state_layers = any(
+    # A model that packs its block rows sizes the manager block for its state
+    # layers, and the kernel block size divides it (e.g. 64-token pages in a
+    # 640-token block). Keep the manager block, so device and hot pages fill their
+    # pool blocks; the cores address pages inside it. Other models, hybrid or not,
+    # use the kernel block size.
+    packed_hybrid = any(
         isinstance(lc.spec, MambaSpec) for lc in layer_configs.values()
-    )
+    ) and packs_hybrid_block(vllm_config)
     block_size = (
         manager_block_size
-        if has_state_layers and manager_block_size % kernel_block_size == 0
+        if packed_hybrid and manager_block_size % kernel_block_size == 0
         else kernel_block_size
     )
     indexer_specs = {
@@ -99,7 +101,7 @@ def resolve_hisparse_specs(
         block_size,
         [attn_layers[name].get_attn_backend() for name in indexer_specs],
         list(indexer_specs.values()),
-        split_manager_block=has_state_layers,
+        split_manager_block=packed_hybrid,
     )
     sparse_layers = {
         name: replace(

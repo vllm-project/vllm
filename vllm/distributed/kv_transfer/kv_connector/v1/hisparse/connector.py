@@ -35,10 +35,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
-from vllm.v1.hisparse.layout import (
-    get_hisparse_kv_cache_layout,
-    get_hisparse_steady_state_concurrency,
-)
+from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
     HiSparseRowMirror,
@@ -230,7 +227,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str:
-        return get_hisparse_kv_cache_layout(vllm_config)
+        return "BLHNC" if vllm_config.model_config.use_mla else "BLNHC"
 
     def __init__(
         self,
