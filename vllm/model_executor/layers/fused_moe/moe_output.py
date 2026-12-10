@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.triton_utils import tl, triton
+
 
 @dataclass(slots=True)
 class UnfinalizedMoEOutput:
@@ -45,24 +47,73 @@ def route_major_moe_output(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     expert_map: torch.Tensor | None,
+    *,
+    expert_mask: torch.Tensor | None = None,
 ) -> UnfinalizedMoEOutput:
     """Wrap one-row-per-route GEMM2 output; remote and padding routes
-    (`topk_ids < 0`) map to `-1`."""
+    (`topk_ids < 0`) map to `-1`. Experts that route with a 0/1 expert mask
+    (AITER) pass it as `expert_mask` in place of `expert_map`."""
     num_tokens, top_k = topk_ids.shape
-    permuted_idx = torch.arange(
-        num_tokens * top_k, dtype=torch.int32, device=routes.device
-    ).view(num_tokens, top_k)
-    skipped = topk_ids < 0
-    if expert_map is not None:
-        skipped |= expert_map[topk_ids.clamp(min=0)] < 0
-    permuted_idx = permuted_idx.masked_fill(skipped, -1)
     return UnfinalizedMoEOutput(
         gemm2_permuted=routes.view(num_tokens * top_k, routes.shape[-1]),
         expert_weights=topk_weights,
-        expanded_idx_to_permuted_idx=permuted_idx,
+        expanded_idx_to_permuted_idx=_route_major_permuted_idx(
+            topk_ids, expert_map, expert_mask
+        ),
         route_major=True,
         topk_ids=topk_ids,
     )
+
+
+_ROUTE_BLOCK = 1024
+
+
+@triton.jit(do_not_specialize=["num_routes", "topk_ids_stride_m"])
+def _route_major_permuted_idx_kernel(
+    topk_ids,
+    expert_map,
+    permuted_idx,
+    num_routes,
+    topk_ids_stride_m,
+    TOP_K: tl.constexpr,
+    IS_MASK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    route = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = route < num_routes
+    ids = tl.load(
+        topk_ids + (route // TOP_K) * topk_ids_stride_m + route % TOP_K,
+        mask=valid,
+        other=-1,
+    )
+    local = ids >= 0
+    if expert_map is not None:
+        experts = tl.load(expert_map + tl.maximum(ids, 0), mask=valid, other=0)
+        local &= experts != 0 if IS_MASK else experts >= 0
+    tl.store(permuted_idx + route, tl.where(local, route, -1), mask=valid)
+
+
+def _route_major_permuted_idx(
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    expert_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    num_tokens, top_k = topk_ids.shape
+    num_routes = num_tokens * top_k
+    permuted_idx = torch.empty(
+        num_tokens, top_k, dtype=torch.int32, device=topk_ids.device
+    )
+    _route_major_permuted_idx_kernel[(triton.cdiv(num_routes, _ROUTE_BLOCK),)](
+        topk_ids,
+        expert_map if expert_mask is None else expert_mask,
+        permuted_idx,
+        num_routes,
+        topk_ids.stride(0),
+        TOP_K=top_k,
+        IS_MASK=expert_mask is not None,
+        BLOCK=_ROUTE_BLOCK,
+    )
+    return permuted_idx
 
 
 def convert_flashinfer_moe_output(

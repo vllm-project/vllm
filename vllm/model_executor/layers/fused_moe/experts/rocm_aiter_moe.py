@@ -865,14 +865,15 @@ class AiterExperts(mk.FusedMoEExpertsModular):
     ) -> None:
         """Hand one unweighted row per route to the post-GEMM2 hook."""
         num_tokens, top_k = topk_ids.shape
+        # AITER takes the 0/1 expert mask, not the -1/local-slot map, and
+        # leaves the rows of routes to other ranks zero.
         unfinalized = route_major_moe_output(
-            routes.view(num_tokens, top_k, -1), topk_weights, topk_ids, None
+            routes.view(num_tokens, top_k, -1),
+            topk_weights,
+            topk_ids,
+            None,
+            expert_mask=expert_map,
         )
-        if expert_map is not None:
-            # AITER takes the 0/1 expert mask, not the -1/local-slot map, so
-            # mark the routes to other ranks here. AITER leaves their rows zero.
-            remote = expert_map[topk_ids.clamp(min=0)] == 0
-            unfinalized.expanded_idx_to_permuted_idx.masked_fill_(remote, -1)
         self._run_post_gemm2_hook(unfinalized, output)
 
 

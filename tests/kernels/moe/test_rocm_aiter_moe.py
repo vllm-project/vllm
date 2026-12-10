@@ -936,6 +936,66 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == expected_dtype
 
 
+def test_aiter_post_gemm2_hook_marks_remote_routes():
+    """The route map handed to the post-GEMM2 hook is `-1` for padding routes
+    and for routes to experts that AITER's 0/1 mask marks as remote."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.config import (
+        mxfp4_w4a16_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+    )
+
+    _assert_aiter_supported()
+    num_experts, top_k, hidden_dim = 4, 2, 256
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden_dim,
+        intermediate_size=512,
+    )
+    quant_config = mxfp4_w4a16_moe_quant_config(
+        w1_scale=torch.empty(0, device="cuda"), w2_scale=torch.empty(0, device="cuda")
+    )
+    experts = AiterMxfp4Experts(moe_config, quant_config)
+    captured = []
+    experts.post_gemm2_hook = lambda unfinalized, output: captured.append(unfinalized)
+    topk_ids = torch.tensor(
+        [[0, 1], [2, 3], [-1, -1], [3, 0]], dtype=torch.int32, device="cuda"
+    )
+    expert_mask = torch.tensor([1, 0, 1, 0, 0], dtype=torch.int32, device="cuda")
+    hidden_states = torch.zeros(4, hidden_dim, dtype=torch.bfloat16, device="cuda")
+    routes = torch.zeros(4 * top_k, hidden_dim, dtype=torch.bfloat16, device="cuda")
+    workspace = torch.empty(0, device="cuda")
+
+    with mock.patch.object(rocm_aiter_ops, "fused_moe", return_value=routes):
+        experts.apply(
+            output=torch.empty_like(hidden_states),
+            hidden_states=hidden_states,
+            w1=torch.empty(0, device="cuda"),
+            w2=torch.empty(0, device="cuda"),
+            topk_weights=torch.ones(4, top_k, device="cuda"),
+            topk_ids=topk_ids,
+            activation=moe_config.activation,
+            global_num_experts=num_experts,
+            expert_map=expert_mask,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=workspace,
+            workspace2=workspace,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+
+    (unfinalized,) = captured
+    expected = torch.tensor(
+        [[0, -1], [2, -1], [-1, -1], [-1, 7]], dtype=torch.int32, device="cuda"
+    )
+    torch.testing.assert_close(unfinalized.expanded_idx_to_permuted_idx, expected)
+
+
 @pytest.mark.skipif(
     # AITER only ships an asm tkw1 build for CDNA 3/4 today; not an
     # architectural limit, so widen this if gfx1250 gets one too.
