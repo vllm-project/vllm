@@ -599,8 +599,7 @@ steps:
       - vllm/model_executor/models/utils.py
       - vllm/model_executor/models/qwen3_next.py
       - vllm/model_executor/models/qwen3_next_mtp.py
-      - vllm/model_executor/models/nemotron_h.py
-      - vllm/model_executor/models/nemotron_h_mtp.py
+      - vllm/models/nemotron_h/
       - vllm/model_executor/model_loader/
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/layers/fused_moe/
@@ -1628,12 +1627,13 @@ steps:
   - vllm/model_executor/layers/mamba/
   - vllm/model_executor/models/gemma4.py
   - vllm/model_executor/models/gemma4_mm.py
-  - vllm/model_executor/models/nemotron_h.py
+  - vllm/models/nemotron_h/
   - tests/evals/gsm8k/
+  working_dir: "/vllm-workspace/"
   commands:
     # Each config sets --gpu-memory-utilization: GB10 memory is shared with the
     # host, and an unset utilization resolves to 1.0.
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-dgx-spark.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-dgx-spark.txt
 
 - label: ":nvidia: (DGX Spark) [Nightly] GSM8K Eval (NVFP4 MTP)"
   key: gsm8k-eval-nvfp4-mtp-dgx-spark
@@ -1656,8 +1656,9 @@ steps:
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
   - tests/evals/gsm8k/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -s -v evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-dgx-spark-spec-decode.txt
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-dgx-spark-spec-decode.txt
 
 - label: ":nvidia: (H200 MIG 35GB) LM Eval KV-Offload"
   key: kv-offload-small

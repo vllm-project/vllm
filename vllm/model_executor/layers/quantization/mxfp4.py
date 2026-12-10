@@ -557,8 +557,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self.max_capture_size = moe.max_capture_size
 
-        self._cache_permute_indices: dict[torch.Size, torch.Tensor] = {}
-
         # Used for triton kernel precision configs
         self.w13_precision_config = None
         self.w2_precision_config = None
@@ -826,6 +824,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = (
             convert_weight_to_mxfp4_moe_kernel_format(
                 mxfp4_backend=self.mxfp4_backend,
+                experts_cls=self.experts_cls,
                 layer=layer,
                 w13_weight=w13,
                 w2_weight=w2,
@@ -833,9 +832,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 w2_weight_scale=w2_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
-                _cache_permute_indices=self._cache_permute_indices,
-                activation=self.moe.activation,
-                use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
                 activation_quant_key=self.activation_key,
             )
         )
@@ -1010,6 +1006,10 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
 
     # Processed weights no longer match the registered checkpoint names.
     supports_pre_processed_weights = False
+
+    @property
+    def supports_expert_substitution(self) -> bool:
+        return True
 
     def _select_backend(
         self,
