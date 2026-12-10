@@ -295,9 +295,10 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         self._unit_scales: dict[torch.device, torch.Tensor] = {}
         self._plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
         self._apply_router_weight_on_input = False
-        # Whether up to NVFP4_MOE_W4A16_MAX_TOKENS tokens run on
+        # Whether batches of up to _small_batch_max_tokens tokens run on
         # ops.nvfp4_moe_w4a16 (set when the weights are prepared).
         self._small_batch = False
+        self._small_batch_max_tokens = ops.NVFP4_MOE_W4A16_MAX_TOKENS
 
     def _unit_scale(self, device: torch.device, num_experts: int) -> torch.Tensor:
         scale = self._unit_scales.get(device)
@@ -541,6 +542,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         if discards_weights or self._csf_scales:
             self._release_source_parameters(layer, weights=discards_weights)
         self._small_batch = self._small_batch and not discards_weights
+        if current_platform.is_device_capability(121):
+            # On SM121 (GB10) b12x is already faster at 16 tokens.
+            self._small_batch_max_tokens = 8
         layer.b12x_warmup_provider = self
 
     def _supports_small_batch(self, layer: torch.nn.Module) -> bool:
@@ -562,7 +566,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         )
 
     def _use_small_batch(self, tokens: int) -> bool:
-        return self._small_batch and 0 < tokens <= ops.NVFP4_MOE_W4A16_MAX_TOKENS
+        return self._small_batch and 0 < tokens <= self._small_batch_max_tokens
 
     @staticmethod
     def is_supported_config(

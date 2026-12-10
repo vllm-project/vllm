@@ -1334,6 +1334,8 @@ def test_b12x_nvfp4_small_batch_matches_torch(
             case.activation,
             case.quant_config,
         )
+        if tokens > kernel.fused_experts._small_batch_max_tokens:
+            pytest.skip("this many tokens run on b12x on this device")
         topk_weights, topk_ids, _ = fused_topk(
             case.hidden_states, case.score, case.topk, renormalize=False
         )
@@ -1413,6 +1415,8 @@ def test_b12x_nvfp4_small_batch_skips_unrouted_slots(
             case.activation,
             case.quant_config,
         )
+        if tokens > kernel.fused_experts._small_batch_max_tokens:
+            pytest.skip("this many tokens run on b12x on this device")
         topk_weights, topk_ids, _ = fused_topk(
             case.hidden_states, case.score, case.topk, renormalize=False
         )

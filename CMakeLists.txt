@@ -1082,8 +1082,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   )
 
   # Small-batch NVFP4 MoE for SM12x (vllm/model_executor/layers/fused_moe/b12x.py).
+  # CUDA 13.0 ptxas rejects cvt.rn.bf16x2.e2m1x2; 13.2 takes it.
   optional_cuda_sources(nvfp4_moe_w4a16
-    ARCHS 12.8: 12.0af 12.1af
+    ARCHS 13.2: 12.0f 12.1f
     SRCS "csrc/moe/nvfp4_moe_w4a16/nvfp4_moe_w4a16.cu"
     EXT VLLM_MOE_EXT
     DEFINES VLLM_ENABLE_NVFP4_MOE_W4A16=1
