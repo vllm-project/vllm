@@ -298,16 +298,14 @@ struct SparseArgs {
 };
 
 template <int VB, bool KC, int G, int QG, typename QT>
-__global__ void __launch_bounds__(128)
-    decode_kernel(const QT* __restrict__ Q, const uint8_t* __restrict__ cache,
-                  const int* __restrict__ block_table,
-                  const int* __restrict__ q_to_req,
-                  const int* __restrict__ q_to_klen, float* __restrict__ mid_o,
-                  const int* __restrict__ k_signs, float sm_scale_log2,
-                  int num_q, int block_size, int max_blocks, int num_reqs,
-                  int num_phys_blocks, int num_splits, int64_t sq0, int64_t sq1,
-                  int64_t scb, int64_t sch, int64_t sct, int64_t smo,
-                  int64_t smh, int64_t sms, SparseArgs sp) {
+__device__ __forceinline__ void decode_body(
+    const QT* __restrict__ Q, const uint8_t* __restrict__ cache,
+    const int* __restrict__ block_table, const int* __restrict__ q_to_req,
+    const int* __restrict__ q_to_klen, float* __restrict__ mid_o,
+    const int* __restrict__ k_signs, float sm_scale_log2, int num_q,
+    int block_size, int max_blocks, int num_reqs, int num_phys_blocks,
+    int num_splits, int64_t sq0, int64_t sq1, int64_t scb, int64_t sch,
+    int64_t sct, int64_t smo, int64_t smh, int64_t sms, SparseArgs sp, int si) {
   using F = Format<VB, KC>;
   constexpr int ROWS = QG * G;
   constexpr int QW = D / 4;  // int8 query words per row
@@ -321,7 +319,6 @@ __global__ void __launch_bounds__(128)
 
   const int qi = blockIdx.x;
   const int kvh = blockIdx.y;
-  const int si = blockIdx.z;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int wave = tid >> 5;
@@ -615,6 +612,23 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+template <int VB, bool KC, int G, int QG, typename QT>
+__global__ void __launch_bounds__(128)
+    decode_kernel(const QT* __restrict__ Q, const uint8_t* __restrict__ cache,
+                  const int* __restrict__ block_table,
+                  const int* __restrict__ q_to_req,
+                  const int* __restrict__ q_to_klen, float* __restrict__ mid_o,
+                  const int* __restrict__ k_signs, float sm_scale_log2,
+                  int num_q, int block_size, int max_blocks, int num_reqs,
+                  int num_phys_blocks, int num_splits, int64_t sq0, int64_t sq1,
+                  int64_t scb, int64_t sch, int64_t sct, int64_t smo,
+                  int64_t smh, int64_t sms, SparseArgs sp) {
+  decode_body<VB, KC, G, QG, QT>(
+      Q, cache, block_table, q_to_req, q_to_klen, mid_o, k_signs, sm_scale_log2,
+      num_q, block_size, max_blocks, num_reqs, num_phys_blocks, num_splits, sq0,
+      sq1, scb, sch, sct, smo, smh, sms, sp, blockIdx.z);
+}
+
 // ---------------------------------------------------------------------------
 // Decode stage 2: combine splits, rotate V back. grid (num_q, num_q_heads),
 // block 256. Up to 1024 splits: their weights at once, then 8 waves take the
@@ -749,6 +763,8 @@ __global__ void __launch_bounds__(32)
 typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
 constexpr int kMaxWindowHits = 128;
 constexpr int kWinRows = 32;  // window rows staged in LDS at a time
+// Up to this many query rows, sparse decode and window share one launch.
+constexpr int kFuseMaxQ = 16;
 
 // One wave per token. The per-entry lock keeps two tokens that share an
 // entry in the same launch from leaving a mixed row behind.
@@ -797,7 +813,7 @@ __global__ void __launch_bounds__(32)
 // space, like the packed-cache splits): block z takes every gridDim.z-th
 // chunk of kWinRows hits. grid (num_q, hkv, window splits), block 256.
 template <typename T>
-__global__ void __launch_bounds__(256) window_attn_kernel(
+__device__ __forceinline__ void window_body(
     const T* __restrict__ query, const int* __restrict__ positions,
     const int* __restrict__ q_to_req, const int* __restrict__ block_table,
     const int* __restrict__ indices, const T* __restrict__ wtab,
@@ -806,7 +822,7 @@ __global__ void __launch_bounds__(256) window_attn_kernel(
     const int* __restrict__ v_signs, float sm_scale, int split, int topk,
     int64_t sidx, int block_size, int max_blocks, int num_reqs,
     int num_phys_blocks, int hq, int hkv, int64_t sq0, int64_t sq1, int64_t smo,
-    int64_t smh, int64_t sms) {
+    int64_t smh, int64_t sms, int wz, int wnz) {
   __shared__ int s_entry[kMaxWindowHits];
   __shared__ float s_q[8][D];  // query rows, pre-scaled by sm_scale * log2(e)
   __shared__ float s_p[8][kWinRows];
@@ -902,9 +918,9 @@ __global__ void __launch_bounds__(256) window_attn_kernel(
             row_of(s_entry[c0 + i / kRow]) + (i % kRow) * kVec);
     }
   };
-  const int step = gridDim.z * kWinRows;
-  if (blockIdx.z * kWinRows < n) fetch(blockIdx.z * kWinRows);
-  for (int c0 = blockIdx.z * kWinRows; c0 < n; c0 += step) {
+  const int step = wnz * kWinRows;
+  if (wz * kWinRows < n) fetch(wz * kWinRows);
+  for (int c0 = wz * kWinRows; c0 < n; c0 += step) {
     const int nc = min(kWinRows, n - c0);
     __syncthreads();  // the previous chunk is consumed (and s_q written)
   #pragma unroll
@@ -954,14 +970,67 @@ __global__ void __launch_bounds__(256) window_attn_kernel(
   }
   if (g < hpk) {
     rotate_full(o, lane, v_signs);
-    float* op =
-        mid_o + qi * smo + head * smh + (int64_t)(split + blockIdx.z) * sms;
+    float* op = mid_o + qi * smo + head * smh + (int64_t)(split + wz) * sms;
   #pragma unroll
     for (int d = 0; d < DPL; ++d) op[lane * DPL + d] = o[d];
     if (lane == 0) {
       op[D] = m;
       op[D + 1] = l;
     }
+  }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256) window_attn_kernel(
+    const T* __restrict__ query, const int* __restrict__ positions,
+    const int* __restrict__ q_to_req, const int* __restrict__ block_table,
+    const int* __restrict__ indices, const T* __restrict__ wtab,
+    const int* __restrict__ wtags, int wmask, const T* __restrict__ stab,
+    const int* __restrict__ stags, int smask, float* __restrict__ mid_o,
+    const int* __restrict__ v_signs, float sm_scale, int split, int topk,
+    int64_t sidx, int block_size, int max_blocks, int num_reqs,
+    int num_phys_blocks, int hq, int hkv, int64_t sq0, int64_t sq1, int64_t smo,
+    int64_t smh, int64_t sms) {
+  window_body<T>(query, positions, q_to_req, block_table, indices, wtab, wtags,
+                 wmask, stab, stags, smask, mid_o, v_signs, sm_scale, split,
+                 topk, sidx, block_size, max_blocks, num_reqs, num_phys_blocks,
+                 hq, hkv, sq0, sq1, smo, smh, sms, blockIdx.z, gridDim.z);
+}
+
+// One launch for small batches: blocks z < packed run the packed-cache split z
+// (first 128 threads), the rest the exact window, so the window's few blocks
+// run beside the decode instead of after it.
+template <int VB, bool KC, int G, typename T>
+__global__ void __launch_bounds__(256) decode_window_kernel(
+    const T* __restrict__ Q, const uint8_t* __restrict__ cache,
+    const int* __restrict__ block_table, const int* __restrict__ q_to_req,
+    const int* __restrict__ q_to_klen, float* __restrict__ mid_o,
+    const int* __restrict__ k_signs, float sm_scale_log2, int num_q,
+    int block_size, int max_blocks, int num_reqs, int num_phys_blocks,
+    int num_splits, int64_t sq0, int64_t sq1, int64_t scb, int64_t sch,
+    int64_t sct, int64_t smo, int64_t smh, int64_t sms, SparseArgs sp,
+    const T* __restrict__ w_query, const int* __restrict__ w_positions,
+    const int* __restrict__ w_q_to_req, const int* __restrict__ w_block_table,
+    const int* __restrict__ w_indices, const T* __restrict__ w_wtab,
+    const int* __restrict__ w_wtags, int w_wmask, const T* __restrict__ w_stab,
+    const int* __restrict__ w_stags, int w_smask, float* __restrict__ w_mid_o,
+    const int* __restrict__ w_v_signs, float w_sm_scale, int w_split,
+    int w_topk, int64_t w_sidx, int w_block_size, int w_max_blocks,
+    int w_num_reqs, int w_num_phys_blocks, int w_hq, int w_hkv, int64_t w_sq0,
+    int64_t w_sq1, int64_t w_smo, int64_t w_smh, int64_t w_sms, int packed) {
+  if ((int)blockIdx.z < packed) {
+    if (threadIdx.x >= 128) return;
+    decode_body<VB, KC, G, 1, T>(
+        Q, cache, block_table, q_to_req, q_to_klen, mid_o, k_signs,
+        sm_scale_log2, num_q, block_size, max_blocks, num_reqs, num_phys_blocks,
+        num_splits, sq0, sq1, scb, sch, sct, smo, smh, sms, sp, blockIdx.z);
+  } else {
+    window_body<T>(w_query, w_positions, w_q_to_req, w_block_table, w_indices,
+                   w_wtab, w_wtags, w_wmask, w_stab, w_stags, w_smask, w_mid_o,
+                   w_v_signs, w_sm_scale, w_split, w_topk, w_sidx, w_block_size,
+                   w_max_blocks, w_num_reqs, w_num_phys_blocks, w_hq, w_hkv,
+                   w_sq0, w_sq1, w_smo, w_smh, w_sms, blockIdx.z - packed,
+                   gridDim.z - packed);
   }
 }
 
@@ -1080,6 +1149,63 @@ static void dispatch_decode(int g, int qg, torch::Tensor& query,
   SQ_DEC(8, 4);
   #undef SQ_DEC
   TORCH_CHECK(false, "octave_decode: unsupported GQA group ", g);
+}
+
+// Sparse decode with the exact window in one launch (decode_window_kernel).
+template <int VB, bool KC, int G, typename T>
+static void launch_decode_window(
+    torch::Tensor& query, torch::Tensor& cache, torch::Tensor& block_table,
+    torch::Tensor& q_to_req, torch::Tensor& indices, torch::Tensor& mid_o,
+    torch::Tensor& k_signs, torch::Tensor& v_signs, float sl2, double sm_scale,
+    int ns, int wn, SparseArgs sp, const torch::Tensor& positions,
+    const torch::Tensor& wtab, const torch::Tensor& wtags, int wmask,
+    const torch::Tensor& stab, const torch::Tensor& stags, int smask,
+    hipStream_t stream) {
+  const int num_q = query.size(0), hq = query.size(1), hkv = cache.size(1);
+  dim3 grid(num_q, hkv, ns + wn);
+  decode_window_kernel<VB, KC, G, T><<<grid, 256, 0, stream>>>(
+      (const T*)query.data_ptr(), (const uint8_t*)cache.data_ptr(),
+      block_table.data_ptr<int>(), q_to_req.data_ptr<int>(),
+      q_to_req.data_ptr<int>(), mid_o.data_ptr<float>(),
+      k_signs.data_ptr<int>(), sl2, num_q, cache.size(2), block_table.size(1),
+      block_table.size(0), cache.size(0), ns, query.stride(0), query.stride(1),
+      cache.stride(0), cache.stride(1), cache.stride(2), mid_o.stride(0),
+      mid_o.stride(1), mid_o.stride(2), sp, (const T*)query.data_ptr(),
+      positions.data_ptr<int>(), q_to_req.data_ptr<int>(),
+      block_table.data_ptr<int>(), indices.data_ptr<int>(),
+      (const T*)wtab.data_ptr(), wtags.data_ptr<int>(), wmask,
+      (const T*)stab.data_ptr(), stags.data_ptr<int>(), smask,
+      mid_o.data_ptr<float>(), v_signs.data_ptr<int>(), (float)sm_scale, ns,
+      (int)indices.size(1), indices.stride(0), cache.size(2),
+      block_table.size(1), block_table.size(0), cache.size(0), hq, hkv,
+      query.stride(0), query.stride(1), mid_o.stride(0), mid_o.stride(1),
+      mid_o.stride(2), ns);
+}
+
+template <int VB, bool KC, typename T>
+static bool dispatch_decode_window(
+    int g, torch::Tensor& query, torch::Tensor& cache,
+    torch::Tensor& block_table, torch::Tensor& q_to_req, torch::Tensor& indices,
+    torch::Tensor& mid_o, torch::Tensor& k_signs, torch::Tensor& v_signs,
+    float sl2, double sm_scale, int ns, int wn, SparseArgs sp,
+    const torch::Tensor& positions, const torch::Tensor& wtab,
+    const torch::Tensor& wtags, int wmask, const torch::Tensor& stab,
+    const torch::Tensor& stags, int smask, hipStream_t stream) {
+  #define SQ_DW(GG)                                                          \
+    if (g == GG) {                                                           \
+      launch_decode_window<VB, KC, GG, T>(                                   \
+          query, cache, block_table, q_to_req, indices, mid_o, k_signs,      \
+          v_signs, sl2, sm_scale, ns, wn, sp, positions, wtab, wtags, wmask, \
+          stab, stags, smask, stream);                                       \
+      return true;                                                           \
+    }
+  SQ_DW(1);
+  SQ_DW(2);
+  SQ_DW(4);
+  SQ_DW(6);
+  SQ_DW(8);
+  #undef SQ_DW
+  return false;
 }
 
 int octave_decode_wmma(torch::Tensor query, torch::Tensor cache,
@@ -1212,6 +1338,7 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
                          win ? positions->data_ptr<int>() : nullptr,
                          win ? wtags->data_ptr<int>() : nullptr, wmask,
                          win ? stags->data_ptr<int>() : nullptr, smask, 4);
+  bool fused = false;  // packed decode and exact window in one launch
   if (ns == 0) {  // no WMMA tier (e.g. CDNA): portable tier, one query per row
     ns = num_kv_splits - wn;
     const SparseArgs sp{indices.data_ptr<int>(),
@@ -1225,6 +1352,25 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
     const int g = query.size(1) / cache.size(1);
     const float sl2 = (float)sm_scale * 1.4426950408889634f;
     const bool bf = query.dtype() == at::kBFloat16;
+    if (win && num_q <= kFuseMaxQ) {
+  #define SQ_DWF(B, KC)                                                       \
+    fused = bf ? dispatch_decode_window<B, KC, __hip_bfloat16>(               \
+                     g, query, cache, block_table, q_to_req, indices, mid_o,  \
+                     k_signs, v_signs, sl2, sm_scale, ns, wn, sp, *positions, \
+                     *wtab, *wtags, wmask, *stab, *stags, smask, stream)      \
+               : dispatch_decode_window<B, KC, half>(                         \
+                     g, query, cache, block_table, q_to_req, indices, mid_o,  \
+                     k_signs, v_signs, sl2, sm_scale, ns, wn, sp, *positions, \
+                     *wtab, *wtags, wmask, *stab, *stags, smask, stream)
+      if (fmt == 4) {
+        SQ_DWF(4, false);
+      } else if (fmt == 3) {
+        SQ_DWF(3, false);
+      } else {
+        SQ_DWF(3, true);
+      }
+  #undef SQ_DWF
+    }
   #define SQ_SP(B, KC)                                                        \
     if (bf)                                                                   \
       dispatch_decode<B, KC, __hip_bfloat16>(g, 1, query, cache, block_table, \
@@ -1234,7 +1380,8 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
       dispatch_decode<B, KC, half>(g, 1, query, cache, block_table, q_to_req, \
                                    q_to_req, mid_o, k_signs, sl2, ns, stream, \
                                    sp)
-    if (fmt == 4) {
+    if (fused) {
+    } else if (fmt == 4) {
       SQ_SP(4, false);
     } else if (fmt == 3) {
       SQ_SP(3, false);
@@ -1249,6 +1396,10 @@ void octave_decode_sparse(torch::Tensor out, torch::Tensor query,
   }
   const int hq = query.size(1), hkv = cache.size(1);
   TORCH_CHECK(hq / hkv <= 8 && wtab->size(1) == hkv && wtab->size(2) == 2 * D);
+  if (fused) {
+    launch_reduce(out, mid_o, v_signs, ns + wn, stream);
+    return;
+  }
   dim3 grid(num_q, hkv, wn);
   #define SQ_WIN(T)                                                         \
     window_attn_kernel<T><<<grid, 256, 0, stream>>>(                        \
