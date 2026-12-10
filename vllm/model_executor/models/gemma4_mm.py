@@ -827,6 +827,8 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                 )
 
                 # Convert frames to PIL images
+                if isinstance(video_array, torch.Tensor):
+                    video_array = video_array.cpu().numpy()
                 if isinstance(video_array, np.ndarray):
                     frames = [
                         PILImage.fromarray(video_array[i])
@@ -1740,17 +1742,6 @@ class Gemma4ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
-
-        # --- Precompute full-attention layer indices for bidi clearing ---
-        self._full_attn_layer_idxs: frozenset[int] = frozenset()
-        self._cached_full_attn_layer_names: dict[tuple[str, ...], list[str]] = {}
-        text_config = config.text_config
-        if getattr(text_config, "use_bidirectional_attention", None) == "vision":
-            layer_types = getattr(text_config, "layer_types", None)
-            if layer_types:
-                self._full_attn_layer_idxs = frozenset(
-                    i for i, lt in enumerate(layer_types) if lt != "sliding_attention"
-                )
 
         # --- MixtureOfExperts delegation to language_model ---
         self.moe_layers = self.language_model.moe_layers
@@ -2934,12 +2925,6 @@ class Gemma4ForConditionalGeneration(
             else None
         )
 
-        # Gemma4 bidi: clear mm_prefix_range for full_attention layers.
-        # Must run here (outside @support_torch_compile boundary) because
-        # _run_decoder_layers is inside a compiled graph where Python
-        # side effects are eliminated.
-        self._clear_mm_prefix_for_full_attn_layers()
-
         hidden_states = self.language_model.model(
             input_ids,
             positions,
@@ -2972,68 +2957,6 @@ class Gemma4ForConditionalGeneration(
                 cache[logits.device] = suppress_idx
             logits.index_fill_(1, suppress_idx, -float("inf"))
         return logits
-
-    # ------------------------------------------------------------------ #
-    # Bidirectional attention helpers
-    # ------------------------------------------------------------------ #
-
-    def _clear_mm_prefix_for_full_attn_layers(self) -> None:
-        """Clear mm_prefix_range for non-sliding layers.
-
-        Gemma4 with use_bidirectional_attention='vision' applies
-        bidirectional attention only to sliding_attention layers.
-        Full attention layers use plain causal masking.
-
-        Uses _full_attn_layer_idxs (precomputed in __init__) for O(1)
-        lookup instead of per-call regex parsing.
-        """
-        if not self._full_attn_layer_idxs:
-            return
-
-        from vllm.forward_context import get_forward_context
-
-        attn_metadata = get_forward_context().attn_metadata
-        if attn_metadata is None:
-            return
-
-        def _process(metadata_dict: dict) -> None:
-            keys_tuple = tuple(metadata_dict.keys())
-            cache = getattr(self, "_cached_full_attn_layer_names", None)
-            if cache is None:
-                cache = {}
-                self._cached_full_attn_layer_names = cache
-            matching_keys = cache.get(keys_tuple)
-            if matching_keys is None:
-                matching_keys = []
-                for layer_name in keys_tuple:
-                    if ".layers." in layer_name:
-                        try:
-                            layer_idx = int(
-                                layer_name.split(".layers.")[1].split(".")[0]
-                            )
-                            if layer_idx in self._full_attn_layer_idxs:
-                                matching_keys.append(layer_name)
-                        except (ValueError, IndexError):
-                            pass
-                if len(cache) >= 8:
-                    cache.clear()
-                cache[keys_tuple] = matching_keys
-
-            for key in matching_keys:
-                metadata = metadata_dict.get(key)
-                if metadata is not None:
-                    if hasattr(metadata, "mm_prefix_range"):
-                        metadata.mm_prefix_range = None
-                    if hasattr(metadata, "mm_prefix_range_tensor"):
-                        metadata.mm_prefix_range_tensor = None
-                    if hasattr(metadata, "mm_prefix_query_range_tensor"):
-                        metadata.mm_prefix_query_range_tensor = None
-
-        if isinstance(attn_metadata, list):
-            for ub_metadata in attn_metadata:
-                _process(ub_metadata)
-        elif isinstance(attn_metadata, dict):
-            _process(attn_metadata)
 
     # ------------------------------------------------------------------ #
     # Weight loading

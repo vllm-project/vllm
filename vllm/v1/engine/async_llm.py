@@ -1358,8 +1358,10 @@ class AsyncLLM(EngineClient):
 
         return fully_awake
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        refusal = await self.engine_core.checkpoint_prepare_async(mode)
+    async def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.
             await self.renderer.clear_mm_cache_async()
