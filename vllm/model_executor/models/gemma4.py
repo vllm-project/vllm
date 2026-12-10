@@ -74,6 +74,11 @@ from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
+from .gemma4_fused_mlp import (
+    Gemma4FusedGateUpLinearMethod,
+    enable_fused_gate_up,
+    gemma4_fused_gate_up,
+)
 from .interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
@@ -324,6 +329,15 @@ class Gemma4MLP(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.gate_up_proj",
         )
+        self._use_fused_gate_up = enable_fused_gate_up(
+            hidden_size,
+            intermediate_size,
+            hidden_activation,
+            quant_config,
+            self.gate_up_proj.weight.dtype,
+        )
+        if self._use_fused_gate_up:
+            self.gate_up_proj.quant_method = Gemma4FusedGateUpLinearMethod()
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
@@ -334,8 +348,11 @@ class Gemma4MLP(nn.Module):
         self.act_fn = get_act_and_mul_fn(hidden_activation)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if self._use_fused_gate_up:
+            x = gemma4_fused_gate_up(x, self.gate_up_proj.fused_gate_up_weight)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
