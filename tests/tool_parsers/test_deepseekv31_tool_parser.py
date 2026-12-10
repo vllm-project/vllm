@@ -5,7 +5,11 @@ import json
 
 import pytest
 
-from tests.tool_parsers.utils import run_tool_extraction
+from tests.tool_parsers.utils import (
+    run_tool_extraction,
+    run_tool_extraction_streaming,
+    split_string_into_token_deltas,
+)
 from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers.deepseekv31_tool_parser import (
     DeepSeekV31ToolParser,
@@ -62,6 +66,34 @@ def test_extract_tool_calls_with_multiple_tools(parser):
 
     # prefix is content
     assert result.content == "some prefix text"
+
+
+@pytest.mark.parametrize("merge_count", [8, 10, 12, 16])
+@pytest.mark.parametrize("args", [{"days": 3}, {"f": {"a": "b"}}, {"city": "Tokyo"}])
+def test_streaming_end_tag_merged_with_call_start(parser, merge_count, args):
+    # Regression test: when several tokens are merged into one delta
+    # (e.g. stream_interval > 1), the end tag can share a delta with the
+    # function name or the start of the arguments, and the call must
+    # still be streamed instead of dropped or sent with empty arguments.
+    model_output = (
+        "<｜tool▁calls▁begin｜>"
+        f"<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>{json.dumps(args)}"
+        "<｜tool▁call▁end｜>"
+        "<｜tool▁calls▁end｜>"
+    )
+    deltas = split_string_into_token_deltas(parser.model_tokenizer, model_output)
+    end = max(i for i, d in enumerate(deltas) if "<｜tool▁call▁end｜>" in d)
+    merged = min(merge_count, end)
+    deltas[end - merged : end + 1] = ["".join(deltas[end - merged : end + 1])]
+
+    reconstructor = run_tool_extraction_streaming(
+        parser, deltas, assert_one_tool_per_delta=False
+    )
+
+    assert len(reconstructor.tool_calls) == 1
+    call = reconstructor.tool_calls[0]
+    assert call.function.name == "get_weather"
+    assert json.loads(call.function.arguments) == args
 
 
 @pytest.mark.parametrize("streaming", [True, False])
