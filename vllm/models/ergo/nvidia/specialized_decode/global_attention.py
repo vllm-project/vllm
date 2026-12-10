@@ -279,7 +279,6 @@ class ErgoGlobalAttnKernel:
         p_hi_full_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
         o_done_mbar = alloc.allocate_array(Int64, 2, byte_alignment=8)
         q_full_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
-        o_final_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
         recv_mbar = alloc.allocate_array(Int64, 1, byte_alignment=8)
 
         softmax_threads = self.softmax_warps * 32
@@ -322,7 +321,6 @@ class ErgoGlobalAttnKernel:
                     cute.arch.mbarrier_init(p_hi_full_mbar + b, softmax_threads)
                     cute.arch.mbarrier_init(o_done_mbar + b, 1)
                 cute.arch.mbarrier_init(q_full_mbar, softmax_threads)
-                cute.arch.mbarrier_init(o_final_mbar, 1)
                 cute.arch.mbarrier_init(recv_mbar, 1)
                 cute.arch.mbarrier_init_fence()
                 cute.arch.mbarrier_arrive_and_expect_tx(
@@ -367,15 +365,15 @@ class ErgoGlobalAttnKernel:
                 # tile i.
                 qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
                 pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar)
+                pv_mbars += (o_done_mbar,)
                 self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
                 for i in range(num_tiles - 1):
                     self._issue_qk(k_smem, tbase, i + 1, *qk_mbars)
-                    done_mbar = o_done_mbar + i % 2
-                    self._issue_pv(v_smem, tbase, i, *pv_mbars, done_mbar)
+                    self._issue_pv(v_smem, tbase, i, *pv_mbars)
                 last = num_tiles - 1
-                self._issue_pv(v_smem, tbase, last, *pv_mbars, o_final_mbar)
+                self._issue_pv(v_smem, tbase, last, *pv_mbars)
                 # recv reuses BF16 K: the last MMA must be done.
-                cute.arch.mbarrier_wait(o_final_mbar, 0)
+                cute.arch.mbarrier_wait(o_done_mbar + last % 2, (last // 2) & 1)
             cute.arch.cluster_arrive()
         elif warp == Int32(IDLE_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
@@ -401,6 +399,8 @@ class ErgoGlobalAttnKernel:
             cute.arch.griddepcontrol_wait()
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
             tcgen05.fence_after_thread_sync()
+            softmax_mbars = (q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar)
+            softmax_mbars += (o_done_mbar,)
             self._softmax(
                 slot,
                 s_tmem_base[0],
@@ -411,14 +411,7 @@ class ErgoGlobalAttnKernel:
                 first_tile,
                 new_from,
                 scale_log2,
-                (
-                    q_full_mbar,
-                    s_full_mbar,
-                    p_lo_full_mbar,
-                    p_hi_full_mbar,
-                    o_done_mbar,
-                    o_final_mbar,
-                ),
+                softmax_mbars,
             )
 
         cute.arch.griddepcontrol_launch_dependents()
@@ -473,7 +466,7 @@ class ErgoGlobalAttnKernel:
             ),
         )
         merge_threads = self.q_tokens * 32
-        if thread_idx < Int32(merge_threads):
+        if warp < Int32(self.q_tokens):
             self._merge_cluster(
                 slot,
                 recv,
@@ -653,7 +646,7 @@ class ErgoGlobalAttnKernel:
         v_empty_mbar,
         p_lo_full_mbar,
         p_hi_full_mbar,
-        done_mbar,
+        o_done_mbar,
     ) -> None:
         """PV over keys [0, 64) as soon as softmax has stored them, then [64, 128)."""
         vs = i % V_STAGES
@@ -681,7 +674,7 @@ class ErgoGlobalAttnKernel:
                 tbase + self.tmem_o, p_tmem + 8 * k, v_desc + 128 * k, idesc, Int32(1)
             )
         tcgen05.commit(v_empty_mbar + vs)
-        tcgen05.commit(done_mbar)
+        tcgen05.commit(o_done_mbar + b)
 
     # --- Softmax warps --------------------------------------------------------
 
@@ -762,16 +755,9 @@ class ErgoGlobalAttnKernel:
         first_tile,
         new_from,
         scale_log2,
-        bars,
+        mbars,
     ) -> None:
-        (
-            q_full_mbar,
-            s_full_mbar,
-            p_lo_full_mbar,
-            p_hi_full_mbar,
-            o_done_mbar,
-            o_final_mbar,
-        ) = bars
+        q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar, o_done_mbar = mbars
         cp16 = cute.make_copy_atom(CopyUniversalOp(), Float32, num_bits_per_copy=128)
         r = 32 * warp + lane
         tmem_lane0 = 32 * warp
@@ -919,7 +905,8 @@ class ErgoGlobalAttnKernel:
                 cute.arch.mbarrier_arrive(p_hi_full_mbar + b)
 
             # Epilogue: normalized O rows and their log2-sum-exp into slot.
-            cute.arch.mbarrier_wait(o_final_mbar, 0)
+            last = num_tiles - 1
+            cute.arch.mbarrier_wait(o_done_mbar + last % 2, (last // 2) & 1)
             tcgen05.fence_after_thread_sync()
             inv_sum = cutlass.select_(
                 row_sum > Float32(0.0), cute.arch.rcp_approx(row_sum), Float32(0.0)
