@@ -888,8 +888,17 @@ def test_b12x_nvfp4_w4a16_can_implement_checks_alignment(shape, ok) -> None:
 
 def _force_b12x_w4a16(monkeypatch) -> None:
     import vllm.model_executor.kernels.linear as linear_mod
+    from vllm.platforms.interface import DeviceCapability
 
     monkeypatch.setattr(linear_mod.current_platform, "_enum", PlatformEnum.CUDA)
+    # SM120, where b12x runs and auto W4A16 selection prefers Marlin. On
+    # SM100/103 auto would pick CuTe-DSL before consulting the registry.
+    monkeypatch.setattr(
+        linear_mod.current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(12, 0),
+    )
+    monkeypatch.setattr(linear_mod, "prefers_humming", lambda cc=None: False)
     monkeypatch.setattr(
         linear_mod, "_get_linear_backend", lambda *, quantization: "b12x"
     )
@@ -960,7 +969,6 @@ def test_forced_b12x_w4a16_fallback_matches_auto_policy(
         "get_device_capability",
         lambda device_id=0: DeviceCapability(capability // 10, capability % 10),
     )
-    monkeypatch.setattr(linear_mod, "prefers_humming", lambda cc=None: False)
 
     kernel = init_nvfp4_linear_kernel(use_a16=True, partition_weight_shape=(4304, 1152))
 
