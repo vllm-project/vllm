@@ -25,6 +25,10 @@ producer, consumer, both, none, or mixed across local data-parallel engines.
 Local KV offloading and storage connectors report none. An older server that
 omits the field decodes as unspecified rather than none.
 
+Custom connectors implementing fixed-role, frontend-orchestrated P/D must
+override `KVConnectorBase_V1.disaggregated_kv_role`. Otherwise, role discovery
+reports none, irrespective of the configured `kv_role`.
+
 ## Rust crate
 
 `vllm-proto` exposes the Prost message types and Tonic client and server modules for all APIs:

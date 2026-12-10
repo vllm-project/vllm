@@ -190,6 +190,21 @@ class HandshakeTestConnector(ExampleConnector):
         self.received_handshake_metadata = metadata
 
 
+class CustomStorageTestConnector(ExampleConnector):
+    """Third-party-style connector that does not opt into fixed-role P/D."""
+
+
+class CustomPDTestConnector(ExampleConnector):
+    """Third-party-style connector that explicitly opts into fixed-role P/D."""
+
+    @property
+    def disaggregated_kv_role(self) -> tuple[bool, bool]:
+        return (
+            self._kv_transfer_config.is_kv_producer,
+            self._kv_transfer_config.is_kv_consumer,
+        )
+
+
 def _handshake_child(agent: str) -> dict[str, Any]:
     return {
         "kv_connector": "HandshakeTestConnector",
@@ -1632,6 +1647,26 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, unordered, pd_r
             ],
             (True, False),
         ),
+        (
+            [
+                {
+                    "kv_connector": "CustomStorageTestConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_module_path": __name__,
+                }
+            ],
+            (False, False),
+        ),
+        (
+            [
+                {
+                    "kv_connector": "CustomPDTestConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_module_path": __name__,
+                }
+            ],
+            (True, False),
+        ),
     ],
     ids=[
         "local-storage",
@@ -1639,6 +1674,8 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, unordered, pd_r
         "consumer-and-storage",
         "producer-and-consumer",
         "nested-producer-and-storage",
+        "custom-default-none",
+        "custom-explicit-producer",
     ],
 )
 def test_multi_connector_disaggregated_role(children, expected):

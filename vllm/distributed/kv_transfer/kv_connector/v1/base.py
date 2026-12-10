@@ -203,7 +203,11 @@ class KVConnectorBase_V1(ABC):
 
     @property
     def disaggregated_kv_role(self) -> tuple[bool, bool]:
-        """Fixed producer and consumer roles for frontend-orchestrated P/D."""
+        """Fixed producer and consumer roles for frontend-orchestrated P/D.
+
+        Connectors participating in this contract must override this property.
+        The default reports no participation, so the engine reports `NONE`.
+        """
         return False, False
 
     @property
