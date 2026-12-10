@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.utils import large_gpu_mark
 from vllm.platforms import current_platform
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -216,6 +217,86 @@ def test_sampling_mask_preserves_top_k_boundary_ties():
     result = tensors.tolists()
 
     assert result.to_nested_list() == [expected_token_ids]
+
+
+@pytest.mark.parametrize("max_num_kept", [64, 2048])
+def test_sampling_mask_tensors_split_vocab(max_num_kept):
+    """Exercise the split-vocab path (vocab_size >= 32768, non-multiple of 8)
+    with multi-row requests, inactive slots, empty rows, dense rows, and
+    non-finite values."""
+    vocab_size = 65_537
+    rows_per_request = 2
+    counts = np.array([2, 1, 0, 2], dtype=np.int32)
+    gen = torch.Generator().manual_seed(42)
+    logits = torch.full((8, vocab_size), float("-inf"))
+    expected = []
+    specs = [
+        (0, 0),  # active, empty
+        (1, 50),  # active, sparse across splits
+        (2, vocab_size),  # active, dense > max_num_kept
+        (6, 2055),  # active, just above MAX_COMPACT_SUPPORT
+        (7, 17),  # active, sparse with +inf and NaN injected
+    ]
+    for row, size in specs:
+        if size == vocab_size:
+            logits[row] = torch.randn(vocab_size, generator=gen)
+            expected.append(list(range(vocab_size)))
+        elif size == 0:
+            expected.append([])
+        else:
+            kept = torch.randperm(vocab_size, generator=gen)[:size].sort().values
+            logits[row, kept] = torch.randn(size, generator=gen)
+            if row == 7:
+                # Inject +inf and NaN at unused indices; they must be excluded.
+                kept_set = set(kept.tolist())
+                non_kept = [i for i in (0, 1, 2, vocab_size - 1) if i not in kept_set]
+                if len(non_kept) >= 2:
+                    logits[row, non_kept[0]] = float("inf")
+                    logits[row, non_kept[1]] = float("nan")
+            expected.append(kept.tolist())
+
+    tensors = SamplingMaskTensors.from_logits(
+        logits.to(DEVICE_TYPE),
+        torch.arange(0, 9, 2, device=DEVICE_TYPE, dtype=torch.int32),
+        torch.from_numpy(counts).to(DEVICE_TYPE),
+        max_num_kept=max_num_kept,
+        rows_per_request=rows_per_request,
+    )
+    cpu_tensors = tensors.to_cpu_nonblocking()
+    torch.accelerator.synchronize()
+    result = cpu_tensors.tolists(counts)
+    assert result.to_nested_list() == expected
+    assert result.cu_num_generated_tokens == [0, 2, 3, 3, 5]
+
+
+@large_gpu_mark(min_gb=24)
+def test_sampling_mask_large_batch_int64_row_offset():
+    """Regression: sampling-mask row offsets must use int64 when
+    batch_size * vocab_size > 2**31."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("int32 row-offset overflow is a GPU kernel issue")
+
+    vocab_size = 131072
+    batch_size = 2**31 // vocab_size + 64
+    required_bytes = batch_size * vocab_size * 4 + (1 << 30)
+    if torch.accelerator.get_memory_info()[0] < required_bytes:
+        pytest.skip(f"needs ~{required_bytes / 1e9:.0f} GB of free GPU memory")
+
+    logits = torch.full(
+        (batch_size, vocab_size), float("-inf"), device=DEVICE_TYPE, dtype=torch.float32
+    )
+    last = batch_size - 1
+    logits[last, 7] = 1.5
+    logits[last, vocab_size - 3] = -0.25
+    tensors = SamplingMaskTensors.from_logits(
+        logits,
+        torch.arange(0, batch_size + 1, device=DEVICE_TYPE, dtype=torch.int32),
+        torch.ones(batch_size, device=DEVICE_TYPE, dtype=torch.int32),
+        max_num_kept=16,
+    )
+    torch.accelerator.synchronize()
+    assert int(tensors.counts[last].item()) == 2
+    assert tensors.token_ids[last, :2].tolist() == [7, vocab_size - 3]
 
 
 class TestLogprobsLists(TestCase):
