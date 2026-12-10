@@ -7,6 +7,7 @@ import torch
 from nvfp4_utils import FLOAT4_E2M1_MAX, FLOAT8_E4M3_MAX, dequantize_nvfp4_to_dtype
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.kernels.linear.base import store_partial_sum_prescaled
 from vllm.model_executor.kernels.linear.nvfp4 import (
     NvFp4LinearKernel,
     NvFp4LinearLayerConfig,
@@ -203,3 +204,40 @@ def test_nvfp4_gemm(
     )
 
     torch.testing.assert_close(out, expected_out.to(dtype=dtype), atol=1e-1, rtol=1e-1)
+
+
+@pytest.mark.parametrize(
+    "kernel_cls", [CutlassNvFp4LinearKernel, FlashInferCutlassNvFp4LinearKernel]
+)
+@torch.inference_mode()
+def test_nvfp4_linear_fp16_partial_sums(kernel_cls: type[NvFp4LinearKernel]) -> None:
+    """With `layer.partial_sum_dtype` set (VLLM_TP_FP16_PARTIAL_SUMS), the kernel
+    writes the 2^-2 prescaled output in FP16, for a plain or pre-quantized
+    input."""
+    if not kernel_cls.is_supported()[0]:
+        pytest.skip(f"{kernel_cls.__name__} is not supported")
+    set_random_seed(0)
+    m, k, n = 64, 2048, 1024
+    x = torch.randn(m, k, device="cuda").bfloat16()
+    w = (torch.randn(n, k, device="cuda") / k**0.5).bfloat16()
+    b = torch.randn(n, device="cuda").bfloat16()
+    x_global = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / x.float().abs().max()).reshape(1)
+    w_global = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / w.float().abs().max()).reshape(1)
+    w_fp4, w_sf = ops.scaled_fp4_quant(w, w_global)  # swizzled, as after loading
+    layer = torch.nn.Module()
+    layer.weight, layer.weight_scale = w_fp4, w_sf
+    layer.alpha = 1.0 / (x_global * w_global)
+    layer.input_global_scale_inv = x_global
+    layer.input_size_per_partition, layer.output_size_per_partition = k, n
+    kernel = kernel_cls(NvFp4LinearLayerConfig())
+
+    ref = kernel.apply_weights(layer, x, b)
+    layer.partial_sum_scale = 0.25
+    store_partial_sum_prescaled(layer, "partial_sum_alpha", layer.alpha)  # loading
+    layer.partial_sum_dtype = torch.float16
+    part = kernel.apply_weights(layer, x, b)
+    assert ref.dtype == torch.bfloat16 and part.dtype == torch.float16
+    rms = float(ref.float().pow(2).mean().sqrt())
+    assert float((part.float() * 4 - ref.float()).abs().mean()) / rms < 1e-2
+    qa = kernel.prepare_input(layer, x)
+    torch.testing.assert_close(kernel.apply_weights(layer, qa, b), part, rtol=0, atol=0)

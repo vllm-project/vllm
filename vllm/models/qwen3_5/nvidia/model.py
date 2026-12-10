@@ -37,13 +37,15 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
-from vllm.config import MultiModalConfig, VllmConfig
+import vllm.envs as envs
+from vllm.config import MultiModalConfig, PassConfig, VllmConfig
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     flashinfer_trtllm_fused_allreduce_norm,
     fused_allreduce_gemma_rms_norm,
@@ -53,7 +55,12 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
 )
-from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.linear import (
+    FP16_PARTIAL_SUM_SCALE,
+    LinearBase,
+    is_fp16_partial_sum,
+    unscale_fp16_partial_sums,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -138,6 +145,8 @@ from .ops.fused_norm_quant import (
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
+
+logger = init_logger(__name__)
 
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
@@ -244,14 +253,25 @@ class Qwen3_5RMSNorm(nn.Module):
         is quantized for it; x is then not modified.
 
         Returns the quantized normed activation (or None), the normed
-        activation in x's dtype (when the quantized one is None, or when
-        `write_y`; else None) and the residual (x when `residual` is None).
+        activation in the residual's dtype (when the quantized one is None,
+        or when `write_y`; else None) and the residual (x when `residual`
+        is None). An `x` with FP16 partial sums is unscaled before the add.
         """
         allreduce = self.reduce_inputs and residual is not None
         key = None if linear is None else _norm_quant_key(linear)
         if key is None:
             if allreduce:
                 assert residual is not None
+                if is_fp16_partial_sum(x, residual):
+                    # Unscaled inside the Triton norm kernel.
+                    y = gemma_add_rms_norm(
+                        tensor_model_parallel_all_reduce(x),
+                        residual,
+                        self.weight,
+                        self.variance_epsilon,
+                        x_unscale=1 / FP16_PARTIAL_SUM_SCALE,
+                    )
+                    return None, y, residual
                 return None, *fused_allreduce_gemma_rms_norm(x, residual, self)
             if residual is None:
                 return None, self(x), x
@@ -264,23 +284,33 @@ class Qwen3_5RMSNorm(nn.Module):
             scale = linear.input_global_scale_inv
         else:
             scale = linear.input_scale
+        fp16 = is_fp16_partial_sum(x, residual)
         if allreduce:
             assert residual is not None
-            out = fused_allreduce_gemma_rms_norm_quant(
-                x, residual, self.weight, self.variance_epsilon, scale, key
-            )
-            if out is not None:
-                return out
+            # FlashInfer's AR+norm takes no FP16 partial sums.
+            if not fp16:
+                out = fused_allreduce_gemma_rms_norm_quant(
+                    x, residual, self.weight, self.variance_epsilon, scale, key
+                )
+                if out is not None:
+                    return out
             # No FlashInfer AR+norm (unavailable or above its workspace
             # budget): explicit all-reduce, then the Triton norm-quant.
             x = tensor_model_parallel_all_reduce(x)
         q, block_scale, y = gemma_add_rms_norm_quant(
-            x, residual, self.weight, self.variance_epsilon, scale, key, write_y
+            x,
+            residual,
+            self.weight,
+            self.variance_epsilon,
+            scale,
+            key,
+            write_y,
+            x_unscale=1 / FP16_PARTIAL_SUM_SCALE if fp16 else None,
         )
         qa = QuantizedActivation(
             data=q,
             scale=block_scale,
-            orig_dtype=x.dtype,
+            orig_dtype=x.dtype if residual is None else residual.dtype,
             orig_shape=x.shape,
             quant_key=key,
         )
@@ -385,6 +415,31 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             )
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")
+
+        # FP16 partial sums for the deferred attention and dense MLP outputs,
+        # unscaled by the norms that all-reduce them; not where FlashInfer's
+        # fused all-reduce + RMSNorm can run, which they would turn off.
+        if (
+            envs.VLLM_TP_FP16_PARTIAL_SUMS
+            and self.use_fused_allreduce_norm
+            # layer_scale multiplies the partial sum in its own dtype.
+            and not getattr(config, "layer_scale", False)
+        ):
+            tp_size = get_tensor_model_parallel_world_size()
+            if PassConfig.default_fi_allreduce_fusion_max_size_mb().get(tp_size):
+                logger.warning_once(
+                    "VLLM_TP_FP16_PARTIAL_SUMS: Qwen3.5 decoder layers keep BF16 "
+                    "partial sums because FlashInfer's fused all-reduce + "
+                    "RMSNorm can run on this GPU.",
+                    scope="global",
+                )
+            else:
+                if self.layer_type == "linear_attention":
+                    self.linear_attn.out_proj.defer_fp16_partial_sums()
+                else:
+                    self.self_attn.o_proj.defer_fp16_partial_sums()
+                if config.model_type == "qwen3_5_text":
+                    self.mlp.down_proj.defer_fp16_partial_sums()
 
         # The previous layer's MLP output is a partial whenever this layer's
         # is (layer-uniform); attention output whenever its all-reduce is
@@ -581,6 +636,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             # hidden_states is an un-reduced TP partial; the aux capture needs
             # the complete hidden state.
             hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+            if is_fp16_partial_sum(hidden_states, residual):
+                hidden_states = unscale_fp16_partial_sums(hidden_states, residual.dtype)
         return super()._maybe_add_hidden_state(
             aux_hidden_states, layer_idx, hidden_states, residual
         )
