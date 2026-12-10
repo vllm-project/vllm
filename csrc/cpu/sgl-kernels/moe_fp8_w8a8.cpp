@@ -200,7 +200,7 @@ void fused_experts_fp8_a8_kernel_impl(
   int64_t num_groups = div_up(K, block_size_K);   // G
   int64_t blocks_k_per_group = block_size_K / BLOCK_K;
   const int64_t stride_e = 2 * N * K;  // per-expert stride for w1 (total elements)
-  bool use_brgemm = true;
+  bool use_brgemm = host_has_amx_tile();
   int64_t num_thread = at::get_num_threads();
 
   // For the BF16 fallback path (no native FP8 brgemm), tinygemm_kernel needs temporary
@@ -248,6 +248,9 @@ void fused_experts_fp8_a8_kernel_impl(
       // Load activation tile for this M-block
       const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
       int64_t m_size = offsets[mb + 1] - offsets[mb];
+      if (m_size == 0) {
+        continue;
+      }
 
       for (int64_t m = 0; m < m_size; ++m) {
         int32_t index = A_ids[m] / topk;
@@ -318,14 +321,15 @@ void fused_experts_fp8_a8_kernel_impl(
   });
 
   // stage 1.5: intermediate_cache1 = activation(ic0[:, :N]) * ic0[:, N:]
+  const int64_t valid_tokens = offsets[MB];
   if (act_func == CPUActMethod::gelu_tanh_and_mul) {
-    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+    at::parallel_for(0, valid_tokens, 0, [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
         gelu_tanh_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
       }
     });
   } else {
-    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+    at::parallel_for(0, valid_tokens, 0, [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
         silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
       }
@@ -352,6 +356,9 @@ void fused_experts_fp8_a8_kernel_impl(
 
     loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N_VAL * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
+      if (m_size == 0) {
+        return;
+      }
       int64_t n_size = std::min(OC - nb * BLOCK_N_VAL, BLOCK_N_VAL);
 
       // A from ic1: [M*topk, N] in sorted order (contiguous after stage 1.5)

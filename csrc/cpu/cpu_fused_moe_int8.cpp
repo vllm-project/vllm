@@ -135,49 +135,49 @@ void fused_moe_int8_impl(
     return std::max(n_size, gemm_n_tile_size);
   }();
 
-  int32_t common_buffer_offset = 0;
-  const int32_t token_num_per_group_buffer_offset = common_buffer_offset;
+  int64_t common_buffer_offset = 0;
+  const int64_t token_num_per_group_buffer_offset = common_buffer_offset;
   common_buffer_offset += cpu_utils::round_up<64>(expert_num * sizeof(int32_t));
-  const int32_t cu_token_num_per_group_buffer_offset = common_buffer_offset;
+  const int64_t cu_token_num_per_group_buffer_offset = common_buffer_offset;
   common_buffer_offset +=
       cpu_utils::round_up<64>((expert_num + 1) * sizeof(int32_t));
-  const int32_t expanded_token_num = token_num * topk_num;
-  const int32_t expand_token_id_buffer_offset = common_buffer_offset;
+  const int64_t expanded_token_num = static_cast<int64_t>(token_num) * topk_num;
+  const int64_t expand_token_id_buffer_offset = common_buffer_offset;
   common_buffer_offset +=
       cpu_utils::round_up<64>(expanded_token_num * sizeof(int32_t));
-  const int32_t expand_token_id_index_buffer_offset = common_buffer_offset;
+  const int64_t expand_token_id_index_buffer_offset = common_buffer_offset;
   common_buffer_offset +=
       cpu_utils::round_up<64>(expanded_token_num * sizeof(int32_t));
-  const int32_t input_quant_buffer_offset = common_buffer_offset;
+  const int64_t input_quant_buffer_offset = common_buffer_offset;
   common_buffer_offset +=
       cpu_utils::round_up<64>(token_num * input_size_13 * sizeof(int8_t));
-  const int32_t input_scale_buffer_offset = common_buffer_offset;
+  const int64_t input_scale_buffer_offset = common_buffer_offset;
   common_buffer_offset += cpu_utils::round_up<64>(token_num * sizeof(float));
-  const int32_t w13_gemm_output_buffer_offset = common_buffer_offset;
+  const int64_t w13_gemm_output_buffer_offset = common_buffer_offset;
   common_buffer_offset += cpu_utils::round_up<64>(
       expanded_token_num * input_size_2 * sizeof(scalar_t));
-  const int32_t w13_output_scale_buffer_offset = common_buffer_offset;
+  const int64_t w13_output_scale_buffer_offset = common_buffer_offset;
   common_buffer_offset +=
       cpu_utils::round_up<64>(expanded_token_num * sizeof(float));
-  const int32_t w2_gemm_output_buffer_offset = common_buffer_offset;
+  const int64_t w2_gemm_output_buffer_offset = common_buffer_offset;
   common_buffer_offset += cpu_utils::round_up<64>(
       expanded_token_num * output_size_2 * sizeof(float));
 
-  int32_t gemm_thread_buffer_offset = 0;
-  const int32_t gemm_input_buffer_offset = gemm_thread_buffer_offset;
+  int64_t gemm_thread_buffer_offset = 0;
+  const int64_t gemm_input_buffer_offset = gemm_thread_buffer_offset;
   gemm_thread_buffer_offset +=
       std::max(w13_input_buffer_size, w2_input_buffer_size);
-  const int32_t gemm_output_buffer_offset = gemm_thread_buffer_offset;
+  const int64_t gemm_output_buffer_offset = gemm_thread_buffer_offset;
   gemm_thread_buffer_offset += cpu_utils::round_up<64>(
       gemm_m_tile_size * std::max(w13_n_tile_size, w2_n_tile_size) *
       sizeof(int32_t));
 
-  const int32_t ws_output_buffer_offset = 0;
-  const int32_t ws_thread_buffer_size =
+  const int64_t ws_output_buffer_offset = 0;
+  const int64_t ws_thread_buffer_size =
       cpu_utils::round_up<64>(output_size_2 * sizeof(float));
-  const int32_t thread_buffer_size =
+  const int64_t thread_buffer_size =
       std::max(gemm_thread_buffer_offset, ws_thread_buffer_size);
-  const int32_t buffer_size =
+  const int64_t buffer_size =
       common_buffer_offset + thread_buffer_size * thread_num;
   cpu_utils::ScratchPadManager::get_scratchpad_manager()->realloc(buffer_size);
   uint8_t* common_buffer_start =
@@ -202,7 +202,11 @@ void fused_moe_int8_impl(
 
   std::memset(token_num_per_group_buffer, 0, expert_num * sizeof(int32_t));
   for (int32_t i = 0; i < expanded_token_num; ++i) {
-    ++token_num_per_group_buffer[topk_id[i]];
+    const int32_t curr_expert_id = topk_id[i];
+    if (curr_expert_id < 0 || curr_expert_id >= expert_num) {
+      continue;
+    }
+    ++token_num_per_group_buffer[curr_expert_id];
   }
 
   int32_t token_num_sum = 0;
@@ -213,11 +217,22 @@ void fused_moe_int8_impl(
     token_num_sum += token_num_per_group_buffer[i];
   }
 
+  if (token_num_sum == 0) {
+    std::memset(
+        static_cast<void*>(output), 0,
+        static_cast<size_t>(token_num) * output_size_2 * sizeof(scalar_t));
+    return;
+  }
+
   for (int32_t i = 0; i < token_num; ++i) {
     const int32_t* curr_topk_id = topk_id + i * topk_num;
     int32_t* curr_index_buffer = expand_token_id_index_buffer + i * topk_num;
     for (int32_t j = 0; j < topk_num; ++j) {
       const int32_t curr_expert_id = curr_topk_id[j];
+      if (curr_expert_id < 0 || curr_expert_id >= expert_num) {
+        curr_index_buffer[j] = -1;
+        continue;
+      }
       const int32_t curr_index = token_index_buffer[curr_expert_id]++;
       expand_token_id_buffer[curr_index] = i;
       curr_index_buffer[j] = curr_index;
@@ -289,32 +304,42 @@ void fused_moe_int8_impl(
         if (act_type == FusedMOEAct::SwigluOAIAndMul) {
           const int32_t output_offset = curr_output_group_id * w13_n_tile_size;
           w13_weight_ptr_0 = w13 +
-                             curr_expert_id * input_size_13 * output_size_13 +
+                             static_cast<int64_t>(curr_expert_id) *
+                                 input_size_13 * output_size_13 +
                              output_offset * input_size_13;
           w13_weight_ptr_1 =
               w13_weight_ptr_0 + actual_n_tile_size / 2 * input_size_13;
           w13_scale_ptr_0 =
-              w13_scales + curr_expert_id * output_size_13 + output_offset;
+              w13_scales +
+              static_cast<int64_t>(curr_expert_id) * output_size_13 +
+              output_offset;
           w13_scale_ptr_1 = w13_scale_ptr_0 + actual_n_tile_size / 2;
           if (w13_bias != nullptr) {
             w13_bias_ptr_0 =
-                w13_bias + curr_expert_id * output_size_13 + output_offset;
+                w13_bias +
+                static_cast<int64_t>(curr_expert_id) * output_size_13 +
+                output_offset;
             w13_bias_ptr_1 = w13_bias_ptr_0 + actual_n_tile_size / 2;
           }
         } else {
           const int32_t output_offset =
               curr_output_group_id * (w13_n_tile_size / 2);
           w13_weight_ptr_0 = w13 +
-                             curr_expert_id * input_size_13 * output_size_13 +
+                             static_cast<int64_t>(curr_expert_id) *
+                                 input_size_13 * output_size_13 +
                              output_offset * input_size_13;
           w13_weight_ptr_1 =
               w13_weight_ptr_0 + output_size_13 / 2 * input_size_13;
           w13_scale_ptr_0 =
-              w13_scales + curr_expert_id * output_size_13 + output_offset;
+              w13_scales +
+              static_cast<int64_t>(curr_expert_id) * output_size_13 +
+              output_offset;
           w13_scale_ptr_1 = w13_scale_ptr_0 + output_size_13 / 2;
           if (w13_bias != nullptr) {
             w13_bias_ptr_0 =
-                w13_bias + curr_expert_id * output_size_13 + output_offset;
+                w13_bias +
+                static_cast<int64_t>(curr_expert_id) * output_size_13 +
+                output_offset;
             w13_bias_ptr_1 = w13_bias_ptr_0 + output_size_13 / 2;
           }
         }
@@ -405,7 +430,7 @@ void fused_moe_int8_impl(
 
 // quantize w2 inputs - in place
 #pragma omp parallel for
-  for (int32_t token_idx = 0; token_idx < expanded_token_num; ++token_idx) {
+  for (int32_t token_idx = 0; token_idx < token_num_sum; ++token_idx) {
     scalar_t* input_row = w13_gemm_output_buffer + token_idx * input_size_2;
     int8_t* output_row = reinterpret_cast<int8_t*>(input_row);
     gemm_t::quantize_row(input_row, output_row,
@@ -463,14 +488,17 @@ void fused_moe_int8_impl(
             cu_token_num_per_group_buffer[curr_expert_id] * output_size_2 +
             curr_output_group_id * w2_n_tile_size;
         const int8_t* __restrict__ w2_weight_ptr =
-            w2 + curr_expert_id * output_size_2 * input_size_2 +
+            w2 +
+            static_cast<int64_t>(curr_expert_id) * output_size_2 *
+                input_size_2 +
             curr_output_group_id * w2_n_tile_size * input_size_2;
         const float* __restrict__ w2_scale_ptr =
-            w2_scales + curr_expert_id * output_size_2 +
+            w2_scales + static_cast<int64_t>(curr_expert_id) * output_size_2 +
             curr_output_group_id * w2_n_tile_size;
         scalar_t* w2_bias_ptr = nullptr;
         if (w2_bias != nullptr) {
-          w2_bias_ptr = w2_bias + curr_expert_id * output_size_2 +
+          w2_bias_ptr = w2_bias +
+                        static_cast<int64_t>(curr_expert_id) * output_size_2 +
                         curr_output_group_id * w2_n_tile_size;
         }
 
@@ -549,29 +577,67 @@ void fused_moe_int8_impl(
             expand_token_id_index_buffer + token_id * topk_num;
         const float* __restrict__ curr_weight =
             topk_weights + token_id * topk_num;
-        const float first_weight = skip_weighted ? 1.0f : curr_weight[0];
         scalar_t* __restrict__ curr_output_buffer =
             output + token_id * output_size_2;
+        int32_t valid_indices[64];
+        std::vector<int32_t> valid_indices_heap;
+        int32_t* valid_idx_ptr = valid_indices;
+        if (topk_num > 64) {
+          valid_indices_heap.resize(topk_num);
+          valid_idx_ptr = valid_indices_heap.data();
+        }
+        int32_t valid_cnt = 0;
+        for (int32_t idx = 0; idx < topk_num; ++idx) {
+          if (curr_expand_token_id_index_buffer[idx] >= 0) {
+            valid_idx_ptr[valid_cnt++] = idx;
+          }
+        }
 
-        if (topk_num > 1) {
-          int32_t w2_output_idx = curr_expand_token_id_index_buffer[0];
+        if (valid_cnt == 0) {
+          std::memset(static_cast<void*>(curr_output_buffer), 0,
+                      static_cast<size_t>(output_size_2) * sizeof(scalar_t));
+        } else if (valid_cnt == 1) {
+          const int32_t idx0 = valid_idx_ptr[0];
+          const int32_t w2_output_idx = curr_expand_token_id_index_buffer[idx0];
           float* w2_output_iter =
-              w2_gemm_output_buffer + w2_output_idx * output_size_2;
-          float* ws_output_buffer_iter = ws_output_buffer;
-          vec_op::FP32Vec16 weight_vec(first_weight);
+              w2_gemm_output_buffer +
+              static_cast<int64_t>(w2_output_idx) * output_size_2;
+          scalar_t* curr_output_buffer_iter = curr_output_buffer;
+          vec_op::FP32Vec16 weight_vec(skip_weighted ? 1.0f
+                                                     : curr_weight[idx0]);
           for (int32_t i = 0; i < output_size_2; i += 16) {
             vec_op::FP32Vec16 vec(w2_output_iter);
-            (vec * weight_vec).save(ws_output_buffer_iter);
+            scalar_vec_t(vec * weight_vec).save(curr_output_buffer_iter);
             w2_output_iter += 16;
-            ws_output_buffer_iter += 16;
+            curr_output_buffer_iter += 16;
+          }
+        } else {
+          {
+            const int32_t idx0 = valid_idx_ptr[0];
+            const int32_t w2_output_idx =
+                curr_expand_token_id_index_buffer[idx0];
+            float* w2_output_iter =
+                w2_gemm_output_buffer +
+                static_cast<int64_t>(w2_output_idx) * output_size_2;
+            float* ws_output_buffer_iter = ws_output_buffer;
+            vec_op::FP32Vec16 weight_vec(curr_weight[idx0]);
+            for (int32_t i = 0; i < output_size_2; i += 16) {
+              vec_op::FP32Vec16 vec(w2_output_iter);
+              (vec * weight_vec).save(ws_output_buffer_iter);
+              w2_output_iter += 16;
+              ws_output_buffer_iter += 16;
+            }
           }
 
-          for (int32_t idx = 1; idx < topk_num - 1; ++idx) {
-            w2_output_idx = curr_expand_token_id_index_buffer[idx];
-            w2_output_iter =
-                w2_gemm_output_buffer + w2_output_idx * output_size_2;
-            ws_output_buffer_iter = ws_output_buffer;
-            weight_vec = vec_op::FP32Vec16(curr_weight[idx]);
+          for (int32_t v = 1; v < valid_cnt - 1; ++v) {
+            const int32_t idx = valid_idx_ptr[v];
+            const int32_t w2_output_idx =
+                curr_expand_token_id_index_buffer[idx];
+            float* w2_output_iter =
+                w2_gemm_output_buffer +
+                static_cast<int64_t>(w2_output_idx) * output_size_2;
+            float* ws_output_buffer_iter = ws_output_buffer;
+            vec_op::FP32Vec16 weight_vec(curr_weight[idx]);
             for (int32_t i = 0; i < output_size_2; i += 16) {
               vec_op::FP32Vec16 vec(w2_output_iter);
               vec_op::FP32Vec16 sum(ws_output_buffer_iter);
@@ -581,32 +647,25 @@ void fused_moe_int8_impl(
             }
           }
 
-          const int32_t last_idx = topk_num - 1;
-          w2_output_idx = curr_expand_token_id_index_buffer[last_idx];
-          w2_output_iter =
-              w2_gemm_output_buffer + w2_output_idx * output_size_2;
-          ws_output_buffer_iter = ws_output_buffer;
-          scalar_t* curr_output_buffer_iter = curr_output_buffer;
-          weight_vec = vec_op::FP32Vec16(curr_weight[last_idx]);
-          for (int32_t i = 0; i < output_size_2; i += 16) {
-            vec_op::FP32Vec16 vec(w2_output_iter);
-            vec_op::FP32Vec16 sum(ws_output_buffer_iter);
-            scalar_vec_t(sum + vec * weight_vec).save(curr_output_buffer_iter);
-            w2_output_iter += 16;
-            ws_output_buffer_iter += 16;
-            curr_output_buffer_iter += 16;
-          }
-        } else {
-          const int32_t w2_output_idx = curr_expand_token_id_index_buffer[0];
-          float* w2_output_iter =
-              w2_gemm_output_buffer + w2_output_idx * output_size_2;
-          scalar_t* curr_output_buffer_iter = curr_output_buffer;
-          vec_op::FP32Vec16 weight_vec(first_weight);
-          for (int32_t i = 0; i < output_size_2; i += 16) {
-            vec_op::FP32Vec16 vec(w2_output_iter);
-            scalar_vec_t(vec * weight_vec).save(curr_output_buffer_iter);
-            w2_output_iter += 16;
-            curr_output_buffer_iter += 16;
+          {
+            const int32_t last_idx = valid_idx_ptr[valid_cnt - 1];
+            const int32_t w2_output_idx =
+                curr_expand_token_id_index_buffer[last_idx];
+            float* w2_output_iter =
+                w2_gemm_output_buffer +
+                static_cast<int64_t>(w2_output_idx) * output_size_2;
+            float* ws_output_buffer_iter = ws_output_buffer;
+            scalar_t* curr_output_buffer_iter = curr_output_buffer;
+            vec_op::FP32Vec16 weight_vec(curr_weight[last_idx]);
+            for (int32_t i = 0; i < output_size_2; i += 16) {
+              vec_op::FP32Vec16 vec(w2_output_iter);
+              vec_op::FP32Vec16 sum(ws_output_buffer_iter);
+              scalar_vec_t(sum + vec * weight_vec)
+                  .save(curr_output_buffer_iter);
+              w2_output_iter += 16;
+              ws_output_buffer_iter += 16;
+              curr_output_buffer_iter += 16;
+            }
           }
         }
       }

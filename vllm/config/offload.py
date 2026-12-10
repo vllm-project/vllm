@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 
-OffloadBackend = Literal["auto", "uva", "prefetch"]
+OffloadBackend = Literal["auto", "uva", "prefetch", "hybrid_moe"]
 
 
 @config
@@ -77,6 +77,22 @@ class PrefetchOffloadConfig:
 
 
 @config
+class HybridMoEOffloadConfig:
+    """Configuration for hybrid CPU-GPU MoE compute offloading."""
+
+    cpu_moe_gpu_experts: int = Field(default=-1, ge=-1)
+    """Number of hot experts per MoE layer to keep in GPU VRAM.
+    -1 (default) automatically allocates as many experts as fit in post-dense
+    free VRAM; 0 places all routed experts on CPU/disk.
+    """
+
+    cpu_moe_mem_utilization: float = Field(default=0.85, gt=0.0, le=1.0)
+    """Fraction of available host RAM usable for warm CPU experts before
+    spilling cold experts to read-only file mmap.
+    """
+
+
+@config
 class OffloadConfig:
     """Configuration for model weight offloading to reduce GPU memory usage."""
 
@@ -86,6 +102,7 @@ class OffloadConfig:
       (prefetch if offload_group_size > 0, uva if cpu_offload_gb > 0).
     - "uva": UVA (Unified Virtual Addressing) zero-copy offloading.
     - "prefetch": Async prefetch with group-based layer offloading.
+    - "hybrid_moe": Hybrid CPU-GPU MoE compute with VRAM/RAM/mmap tiering.
     """
 
     uva: UVAOffloadConfig = Field(default_factory=UVAOffloadConfig)
@@ -93,6 +110,9 @@ class OffloadConfig:
 
     prefetch: PrefetchOffloadConfig = Field(default_factory=PrefetchOffloadConfig)
     """Parameters for prefetch offloading backend."""
+
+    hybrid_moe: HybridMoEOffloadConfig = Field(default_factory=HybridMoEOffloadConfig)
+    """Parameters for hybrid CPU-GPU MoE offloading backend."""
 
     @model_validator(mode="after")
     def validate_offload_config(self) -> "OffloadConfig":
