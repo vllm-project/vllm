@@ -10,7 +10,9 @@ mod engine;
 mod error;
 mod managers;
 
-use pyo3::exceptions::{PyAssertionError, PyKeyError, PyValueError};
+use pyo3::exceptions::{
+    PyAssertionError, PyIndexError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
@@ -21,6 +23,9 @@ impl From<error::KVCacheError> for PyErr {
             error::ErrorKind::Value => PyValueError::new_err(msg),
             error::ErrorKind::Assertion => PyAssertionError::new_err(msg),
             error::ErrorKind::Key => PyKeyError::new_err(msg),
+            error::ErrorKind::Type => PyTypeError::new_err(msg),
+            error::ErrorKind::Index => PyIndexError::new_err(msg),
+            error::ErrorKind::Runtime => PyRuntimeError::new_err(msg),
         }
     }
 }
@@ -28,7 +33,7 @@ impl From<error::KVCacheError> for PyErr {
 #[pymodule]
 fn _rust_kv_cache(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<engine::KVCacheEngine>()?;
-    m.add_class::<managers::ManagerConfig>()?;
-    m.add_class::<block_table::NativeBlockView>()?;
+    m.add_class::<engine::PyManagerConfig>()?;
+    m.add_class::<engine::NativeBlockView>()?;
     Ok(())
 }

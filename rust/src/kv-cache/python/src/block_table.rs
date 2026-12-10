@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Shared block-table primitives, compact request-ID interning, zero-copy
-//! worker export helpers, and Python hash-slice extraction.
+//! Shared pure-Rust block-table primitives, compact request-ID interning, and
+//! the `BlockHashSource` trait decoupling prefix lookup/caching from Python.
 
-use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyList};
 use rustc_hash::FxHashMap;
 
+use crate::block_pool::BlockPool;
 use crate::error::{KVCacheError, Result};
 
 /// Compact copyable request identifier interned once at the engine boundary so
@@ -239,89 +238,22 @@ impl BlockTable {
     }
 }
 
-pub(crate) fn pack_slices_to_pybytes<'py>(
-    py: Python<'py>,
-    slices: &[&[u32]],
-) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
-    let lens: Vec<usize> = slices.iter().map(|s| s.len()).collect();
-    let total_elems: usize = lens.iter().sum();
-    let total_bytes = total_elems * std::mem::size_of::<u32>();
-    let raw = PyBytes::new_with(py, total_bytes, |buf| {
-        let mut byte_offset = 0;
-        for slice in slices {
-            let group_bytes = std::mem::size_of_val(*slice);
-            for (dst, &block_id) in
-                buf[byte_offset..byte_offset + group_bytes].chunks_exact_mut(4).zip(*slice)
-            {
-                dst.copy_from_slice(&block_id.to_ne_bytes());
-            }
-            byte_offset += group_bytes;
-        }
-        Ok(())
-    })?;
-    Ok((raw, lens))
-}
+/// Policy-agnostic, object-safe view over a request's block-hash sequence.
+/// Read-only prefix probes borrow hash bytes inside `lookup_groups` without
+/// heap allocation, while cache insertion copies an owned key via `extract_boxed`.
+pub(crate) trait BlockHashSource {
+    fn len(&self) -> Result<usize>;
 
-/// Immutable native handle carrying per-group block IDs across the
-/// Python boundary without eagerly materializing `list[int]` or `PyInt`s.
-#[pyclass(module = "vllm._rust_kv_cache", frozen)]
-pub(crate) struct NativeBlockView {
-    pub(crate) groups: Vec<BlockTable>,
-}
+    /// Look up `self[hash_idx]` across every group in `group_ids` inside `pool`,
+    /// writing matched block IDs into `out` and returning `true` iff all groups hit.
+    fn lookup_groups(
+        &self,
+        pool: &BlockPool,
+        hash_idx: usize,
+        group_ids: &[usize],
+        out: &mut Vec<u32>,
+    ) -> Result<bool>;
 
-impl NativeBlockView {
-    pub(crate) fn new(groups: Vec<BlockTable>) -> Self {
-        Self { groups }
-    }
-}
-
-#[pymethods]
-impl NativeBlockView {
-    fn is_empty(&self) -> bool {
-        self.groups.iter().all(BlockTable::is_empty)
-    }
-
-    fn num_groups(&self) -> usize {
-        self.groups.len()
-    }
-
-    fn to_packed_bytes<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
-        let slices: Vec<&[u32]> = self.groups.iter().map(|g| g.blocks.as_slice()).collect();
-        pack_slices_to_pybytes(py, &slices)
-    }
-
-    fn to_lists(&self) -> Vec<Vec<u32>> {
-        self.groups.iter().map(|g| g.blocks.clone()).collect()
-    }
-}
-
-/// Borrow a block hash slice from a Python sequence of `bytes` without copying.
-pub(crate) fn with_hash_slice<R, F>(
-    block_hashes: &Bound<'_, PyAny>,
-    index: usize,
-    f: F,
-) -> PyResult<R>
-where
-    F: FnOnce(&[u8]) -> R,
-{
-    let item = if let Ok(list) = block_hashes.cast::<PyList>() {
-        list.get_item(index)?
-    } else {
-        block_hashes.get_item(index)?
-    };
-    if let Ok(py_bytes) = item.cast::<PyBytes>() {
-        Ok(f(py_bytes.as_bytes()))
-    } else {
-        let owned = item.extract::<Vec<u8>>()?;
-        Ok(f(&owned))
-    }
-}
-
-pub(crate) fn extract_hash_boxed(
-    block_hashes: &Bound<'_, PyAny>,
-    index: usize,
-) -> PyResult<Box<[u8]>> {
-    with_hash_slice(block_hashes, index, |slice| {
-        slice.to_vec().into_boxed_slice()
-    })
+    /// Copy `self[hash_idx]` into an owned key when inserting into the cache.
+    fn extract_boxed(&self, hash_idx: usize) -> Result<Box<[u8]>>;
 }

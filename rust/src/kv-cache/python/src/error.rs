@@ -11,6 +11,9 @@ pub(crate) enum ErrorKind {
     Value,
     Assertion,
     Key,
+    Type,
+    Index,
+    Runtime,
 }
 
 /// Compact boxed error (`size_of::<KVCacheError>() == size_of::<usize>()`) so
@@ -34,6 +37,21 @@ impl KVCacheError {
     #[cold]
     pub(crate) fn key(msg: impl Into<String>) -> Self {
         Self(Box::new((ErrorKind::Key, msg.into())))
+    }
+
+    #[cold]
+    pub(crate) fn type_err(msg: impl Into<String>) -> Self {
+        Self(Box::new((ErrorKind::Type, msg.into())))
+    }
+
+    #[cold]
+    pub(crate) fn index(msg: impl Into<String>) -> Self {
+        Self(Box::new((ErrorKind::Index, msg.into())))
+    }
+
+    #[cold]
+    pub(crate) fn runtime(msg: impl Into<String>) -> Self {
+        Self(Box::new((ErrorKind::Runtime, msg.into())))
     }
 
     pub(crate) fn into_parts(self) -> (ErrorKind, String) {

@@ -5,20 +5,17 @@
 //! implementations (mirroring `SlidingWindowManager` /
 //! `DFlashSlidingWindowManager` in `vllm/v1/core/single_type_kv_cache_manager.py`).
 
-use pyo3::prelude::*;
-use pyo3::types::PyAny;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
-use crate::block_table::{BlockTable, ReqId};
+use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
     allocate_external_blocks_in_table, apply_consumer_cow, cache_full_blocks_in_table,
-    capped_required_blocks, estimate_table_cached_tokens, lookup_groups_at,
-    record_table_blocks_for_zeroing, remove_blocks_in_range_early_stop, scan_groups_forward,
-    standard_blocks_to_allocate,
+    capped_required_blocks, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
+    remove_blocks_in_range_early_stop, scan_groups_forward, standard_blocks_to_allocate,
 };
 
 pub(crate) struct SlidingWindowManager {
@@ -284,11 +281,11 @@ impl PrefixCacheManager for SlidingWindowManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_length: usize,
         _num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
+    ) -> Result<(Vec<BlockTable>, usize)> {
         let block_size = self.block_size;
         let alignment_tokens = coord.cache_hit_alignment_tokens;
         let max_blocks =
@@ -307,7 +304,7 @@ impl PrefixCacheManager for SlidingWindowManager {
 
         for index in (0..max_blocks).rev() {
             let hash_idx = coord.group_hash_index(block_size, index);
-            if lookup_groups_at(pool, block_hashes, hash_idx, group_ids, &mut cached)? {
+            if block_hashes.lookup_groups(pool, hash_idx, group_ids, &mut cached)? {
                 if num_contiguous == 0
                     && block_size != alignment_tokens
                     && !((index + 1) * block_size).is_multiple_of(alignment_tokens)
@@ -380,7 +377,7 @@ impl PrefixCacheManager for SlidingWindowManager {
         _outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.prefix_cacheable {
             return Ok(());
         }
@@ -677,11 +674,11 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_length: usize,
         num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
+    ) -> Result<(Vec<BlockTable>, usize)> {
         let block_size = self.inner.block_size;
         let alignment_tokens = coord.cache_hit_alignment_tokens;
         let req_len = num_request_tokens.unwrap_or(max_length);
@@ -744,7 +741,7 @@ impl PrefixCacheManager for DFlashSlidingWindowManager {
         _outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.inner.prefix_cacheable {
             return Ok(());
         }

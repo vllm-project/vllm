@@ -5,12 +5,10 @@
 //! `ChunkedLocalAttentionManager` in
 //! `vllm/v1/core/single_type_kv_cache_manager.py`).
 
-use pyo3::prelude::*;
-use pyo3::types::PyAny;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::BlockPool;
-use crate::block_table::{BlockTable, ReqId};
+use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
@@ -260,11 +258,11 @@ impl PrefixCacheManager for ChunkedLocalManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_length: usize,
         _num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
+    ) -> Result<(Vec<BlockTable>, usize)> {
         let block_size = self.block_size;
         let max_num_blocks = max_length / block_size;
         let loop_end = max_num_blocks.min(num_hashes * coord.hash_block_size / block_size);
@@ -311,7 +309,7 @@ impl PrefixCacheManager for ChunkedLocalManager {
         _outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let state = self.requests.entry(ctx.req_id).or_default();
         cache_full_blocks_in_table(
             pool,

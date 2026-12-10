@@ -7,13 +7,9 @@
 //! reconciliation and two-phase block adoption without touching any policy's
 //! private per-request state.
 
-use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes};
-
 use crate::block_pool::BlockPool;
 use crate::block_table::{
-    BlockTable, NativeBlockView, ReqId, ReqIdInterner, pack_slices_to_pybytes,
-    reusable_prefix_length, with_hash_slice,
+    BlockHashSource, BlockTable, ReqId, ReqIdInterner, reusable_prefix_length,
 };
 use crate::error::{KVCacheError, Result};
 use crate::managers::mamba::{MambaManager, PendingCheckpointGroup};
@@ -221,12 +217,12 @@ impl KVCacheCoordinator {
 
     pub(crate) fn find_longest_cache_hit(
         &self,
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
-    ) -> PyResult<(NativeBlockView, usize, usize)> {
+    ) -> Result<(Vec<BlockTable>, usize, usize)> {
         if !self.config.enable_caching || self.lookup_groups.is_empty() {
-            return Ok((NativeBlockView::new(self.empty_group_tables()), 0, 0));
+            return Ok((self.empty_group_tables(), 0, 0));
         }
         let num_hashes = block_hashes.len()?;
         let num_groups = self.managers.len();
@@ -256,7 +252,7 @@ impl KVCacheCoordinator {
             for (&gid, tbl) in lg.group_ids.iter().zip(tables) {
                 out[gid] = tbl;
             }
-            return Ok((NativeBlockView::new(out), hit_len, 0));
+            return Ok((out, hit_len, 0));
         }
 
         let mut hit_length = max_cache_hit_length;
@@ -313,21 +309,18 @@ impl KVCacheCoordinator {
 
         let num_uncached = longest_hit_length.saturating_sub(hit_length);
         let groups = hit_blocks_by_group.into_iter().map(Option::unwrap_or_default).collect();
-        Ok((NativeBlockView::new(groups), hit_length, num_uncached))
+        Ok((groups, hit_length, num_uncached))
     }
 
     pub(crate) fn find_longest_cache_hit_per_group(
         &self,
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
-    ) -> PyResult<(NativeBlockView, Vec<usize>)> {
+    ) -> Result<(Vec<BlockTable>, Vec<usize>)> {
         let num_groups = self.managers.len();
         if !self.config.enable_caching || self.lookup_groups.is_empty() {
-            return Ok((
-                NativeBlockView::new(self.empty_group_tables()),
-                vec![0; num_groups],
-            ));
+            return Ok((self.empty_group_tables(), vec![0; num_groups]));
         }
         let num_hashes = block_hashes.len()?;
         let req_len = num_request_tokens.or(Some(max_cache_hit_length + 1));
@@ -352,28 +345,29 @@ impl KVCacheCoordinator {
                 hit_lengths[gid] = group_hit;
             }
         }
-        Ok((NativeBlockView::new(out), hit_lengths))
+        Ok((out, hit_lengths))
     }
 
     pub(crate) fn extend_cached_prefix(
         &self,
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         num_tokens: usize,
         max_tokens: usize,
-    ) -> PyResult<usize> {
+    ) -> Result<usize> {
         if !self.config.enable_caching || self.prefix_probe_group_ids.is_empty() {
             return Ok(num_tokens);
         }
         let hash_bs = self.config.hash_block_size;
         let max_blocks = block_hashes.len()?.min(max_tokens / hash_bs);
         let mut num_blocks = num_tokens / hash_bs;
+        let mut scratch = Vec::with_capacity(self.prefix_probe_group_ids.len());
         while num_blocks < max_blocks {
-            let all_hit = with_hash_slice(block_hashes, num_blocks, |hash| {
-                self.prefix_probe_group_ids
-                    .iter()
-                    .all(|&gid| self.pool.find_cached(hash, gid).is_some())
-            })?;
-            if !all_hit {
+            if !block_hashes.lookup_groups(
+                &self.pool,
+                num_blocks,
+                &self.prefix_probe_group_ids,
+                &mut scratch,
+            )? {
                 break;
             }
             num_blocks += 1;
@@ -381,18 +375,18 @@ impl KVCacheCoordinator {
         Ok(num_blocks * hash_bs)
     }
 
-    pub(crate) fn truncate_view(
+    pub(crate) fn truncate_groups(
         &self,
-        view: &NativeBlockView,
+        groups: &[BlockTable],
         num_computed_tokens: usize,
-    ) -> Result<NativeBlockView> {
-        if view.groups.len() != self.managers.len() {
+    ) -> Result<Vec<BlockTable>> {
+        if groups.len() != self.managers.len() {
             return Err(KVCacheError::value(
                 "NativeBlockView group count must match engine group count",
             ));
         }
-        let mut truncated = Vec::with_capacity(view.groups.len());
-        for (mgr, group) in self.managers.iter().zip(&view.groups) {
+        let mut truncated = Vec::with_capacity(groups.len());
+        for (mgr, group) in self.managers.iter().zip(groups) {
             let tbl = match mgr.as_prefix_cache() {
                 Some(pc) => pc.truncate_computed(group, num_computed_tokens)?,
                 None => truncate_computed_table(
@@ -405,7 +399,7 @@ impl KVCacheCoordinator {
             };
             truncated.push(tbl);
         }
-        Ok(NativeBlockView::new(truncated))
+        Ok(truncated)
     }
 
     // -----------------------------------------------------------------------
@@ -585,12 +579,12 @@ impl KVCacheCoordinator {
         outputs: &mut StepOutputs,
         req_id: ReqId,
         request_id: &str,
-        block_hashes: Option<&Bound<'_, PyAny>>,
+        block_hashes: Option<&dyn BlockHashSource>,
         total_computed_tokens: usize,
         num_tokens_main_model: usize,
         prefill_end: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         for mgr in &mut self.managers {
             if let Some(mamba) = mgr.as_mamba_mut() {
                 mamba.prepare_prefill_checkpoints(
@@ -642,12 +636,12 @@ impl KVCacheCoordinator {
         outputs: &mut StepOutputs,
         req_id: ReqId,
         request_id: &str,
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         num_tokens: usize,
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         req_num_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.config.enable_caching || num_tokens == 0 {
             return Ok(());
         }
@@ -687,12 +681,12 @@ impl KVCacheCoordinator {
         &mut self,
         outputs: &mut StepOutputs,
         request_id: &str,
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         num_tokens: usize,
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         req_num_computed_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.config.enable_caching || num_tokens == 0 {
             return Ok(());
         }
@@ -716,12 +710,12 @@ impl KVCacheCoordinator {
         &mut self,
         outputs: &mut StepOutputs,
         request_id: &str,
-        block_hashes: Option<&Bound<'_, PyAny>>,
+        block_hashes: Option<&dyn BlockHashSource>,
         processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
-    ) -> PyResult<Option<ReqId>> {
+    ) -> Result<Option<ReqId>> {
         let Some(req_id) = self.req_ids.get(request_id) else {
             return Ok(None);
         };
@@ -757,12 +751,12 @@ impl KVCacheCoordinator {
         &mut self,
         outputs: &mut StepOutputs,
         request_id: &str,
-        block_hashes: Option<&Bound<'_, PyAny>>,
+        block_hashes: Option<&dyn BlockHashSource>,
         processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let Some(req_id) = self.prepare_free(
             outputs,
             request_id,
@@ -788,12 +782,12 @@ impl KVCacheCoordinator {
         &mut self,
         outputs: &mut StepOutputs,
         request_id: &str,
-        block_hashes: Option<&Bound<'_, PyAny>>,
+        block_hashes: Option<&dyn BlockHashSource>,
         processed_computed_tokens: usize,
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
-    ) -> PyResult<Vec<u32>> {
+    ) -> Result<Vec<u32>> {
         let Some(req_id) = self.prepare_free(
             outputs,
             request_id,
@@ -815,17 +809,9 @@ impl KVCacheCoordinator {
         Ok(popped)
     }
 
-    pub(crate) fn export_request_blocks<'py>(
-        &self,
-        py: Python<'py>,
-        request_id: &str,
-    ) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
-        let Some(req_id) = self.req_ids.get(request_id) else {
-            return Ok((PyBytes::new(py, &[]), vec![0; self.managers.len()]));
-        };
-        let slices: Vec<&[u32]> =
-            self.managers.iter().map(|mgr| mgr.request_block_slice(req_id)).collect();
-        pack_slices_to_pybytes(py, &slices)
+    pub(crate) fn request_block_slices(&self, request_id: &str) -> Option<Vec<&[u32]>> {
+        let req_id = self.req_ids.get(request_id)?;
+        Some(self.managers.iter().map(|mgr| mgr.request_block_slice(req_id)).collect())
     }
 
     pub(crate) fn get_block_ids(&self, request_id: &str) -> Vec<Vec<u32>> {

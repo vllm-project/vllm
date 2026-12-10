@@ -5,18 +5,16 @@
 //! (mirroring `FullAttentionManager` / `RSWAManager` in
 //! `vllm/v1/core/single_type_kv_cache_manager.py`).
 
-use pyo3::prelude::*;
-use pyo3::types::PyAny;
 use rustc_hash::FxHashMap;
 
 use crate::block_pool::{BlockPool, CacheKey};
-use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, reusable_prefix_length};
+use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
     allocate_external_blocks_in_table, apply_consumer_cow, cache_full_blocks_in_table,
-    estimate_table_cached_tokens, lookup_groups_at, record_table_blocks_for_zeroing,
+    estimate_table_cached_tokens, record_table_blocks_for_zeroing,
     remove_blocks_in_range_early_stop, scan_groups_forward, standard_blocks_to_allocate,
 };
 
@@ -236,11 +234,11 @@ impl PrefixCacheManager for FullAttentionManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_length: usize,
         _num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
+    ) -> Result<(Vec<BlockTable>, usize)> {
         let block_size = self.block_size;
         let alignment_tokens = coord.cache_hit_alignment_tokens;
         let fine_grained =
@@ -272,7 +270,7 @@ impl PrefixCacheManager for FullAttentionManager {
                 .min(num_hashes);
             let mut tail_blocks = Vec::with_capacity(group_ids.len());
             for fine_idx in (first_partial_idx..max_partial_idx).rev() {
-                if lookup_groups_at(pool, block_hashes, fine_idx, group_ids, &mut tail_blocks)? {
+                if block_hashes.lookup_groups(pool, fine_idx, group_ids, &mut tail_blocks)? {
                     for (dst, &bid) in matched.iter_mut().zip(&tail_blocks) {
                         dst.push(bid);
                     }
@@ -329,7 +327,7 @@ impl PrefixCacheManager for FullAttentionManager {
         _outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let state = self.requests.entry(ctx.req_id).or_default();
         cache_full_blocks_in_table(
             pool,
@@ -359,7 +357,7 @@ impl PrefixCacheManager for FullAttentionManager {
                 let block_idx = boundary_tokens / self.block_size;
                 if let Some(block_id) = state.table.get(block_idx).filter(|&bid| bid != 0) {
                     let hash_idx = coord.token_hash_index(boundary_tokens);
-                    let block_hash = extract_hash_boxed(ctx.block_hashes, hash_idx)?;
+                    let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
                     pool.cache_partial(
                         block_id,
                         CacheKey::new(self.group_id, block_hash),
@@ -548,11 +546,11 @@ impl PrefixCacheManager for RswaManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_length: usize,
         num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
+    ) -> Result<(Vec<BlockTable>, usize)> {
         self.inner.find_longest_cache_hit_groups(
             pool,
             coord,
@@ -593,7 +591,7 @@ impl PrefixCacheManager for RswaManager {
         outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         self.inner.cache_blocks(pool, outputs, coord, ctx)
     }
 

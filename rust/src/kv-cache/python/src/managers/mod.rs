@@ -13,11 +13,8 @@ pub(crate) mod full_attention;
 pub(crate) mod mamba;
 pub(crate) mod sliding_window;
 
-use pyo3::prelude::*;
-use pyo3::types::PyAny;
-
 use crate::block_pool::{BlockPool, CacheKey};
-use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, with_hash_slice};
+use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{KVCacheError, Result};
 use crate::managers::chunked_local::ChunkedLocalManager;
 use crate::managers::circular_buffer::CircularBufferManager;
@@ -85,7 +82,7 @@ pub(crate) struct AllocCheckContext<'a> {
 pub(crate) struct CacheContext<'a> {
     pub(crate) req_id: ReqId,
     pub(crate) request_id: &'a str,
-    pub(crate) block_hashes: &'a Bound<'a, PyAny>,
+    pub(crate) block_hashes: &'a dyn BlockHashSource,
     pub(crate) hash_len: usize,
     pub(crate) num_cacheable_tokens: usize,
     pub(crate) effective_tokens: usize,
@@ -98,7 +95,7 @@ pub(crate) struct CacheContext<'a> {
 pub(crate) struct FreeContext<'a> {
     pub(crate) req_id: ReqId,
     pub(crate) request_id: &'a str,
-    pub(crate) block_hashes: Option<&'a Bound<'a, PyAny>>,
+    pub(crate) block_hashes: Option<&'a dyn BlockHashSource>,
     pub(crate) hash_len: usize,
     pub(crate) processed_computed_tokens: usize,
     pub(crate) num_prompt_tokens: Option<usize>,
@@ -128,10 +125,9 @@ pub(crate) enum LookupKey {
     Mamba(usize),
 }
 
-/// Typed per-policy configuration passed from Python at engine construction.
-/// Each policy has its own strongly-typed constructor with only its parameters.
+/// Typed per-policy configuration passed at engine construction.
 #[derive(Clone, Debug)]
-pub(crate) enum ManagerConfigKind {
+pub(crate) enum ManagerConfig {
     FullAttention {
         block_size: usize,
         max_admission_blocks: usize,
@@ -179,141 +175,6 @@ pub(crate) enum ManagerConfigKind {
     },
 }
 
-#[pyclass(module = "vllm._rust_kv_cache", from_py_object)]
-#[derive(Clone, Debug)]
-pub(crate) struct ManagerConfig(pub(crate) ManagerConfigKind);
-
-#[pymethods]
-impl ManagerConfig {
-    #[staticmethod]
-    #[pyo3(signature = (block_size, *, max_admission_blocks=0))]
-    fn full_attention(block_size: usize, max_admission_blocks: usize) -> Self {
-        Self(ManagerConfigKind::FullAttention {
-            block_size,
-            max_admission_blocks,
-        })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (block_size, rswa_window, *, max_admission_blocks=0))]
-    fn rswa(block_size: usize, rswa_window: usize, max_admission_blocks: usize) -> Self {
-        Self(ManagerConfigKind::Rswa {
-            block_size,
-            rswa_window,
-            max_admission_blocks,
-        })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (
-        block_size,
-        window_size,
-        *,
-        extra_retained_tokens=0,
-        prefix_cacheable=true,
-        max_admission_blocks=0,
-    ))]
-    fn sliding_window(
-        block_size: usize,
-        window_size: usize,
-        extra_retained_tokens: usize,
-        prefix_cacheable: bool,
-        max_admission_blocks: usize,
-    ) -> Self {
-        Self(ManagerConfigKind::SlidingWindow {
-            block_size,
-            window_size,
-            extra_retained_tokens,
-            prefix_cacheable,
-            max_admission_blocks,
-        })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (
-        block_size,
-        window_size,
-        *,
-        extra_retained_tokens=0,
-        tail_tokens=0,
-        prefix_cacheable=true,
-        max_admission_blocks=0,
-    ))]
-    fn dflash_sliding_window(
-        block_size: usize,
-        window_size: usize,
-        extra_retained_tokens: usize,
-        tail_tokens: usize,
-        prefix_cacheable: bool,
-        max_admission_blocks: usize,
-    ) -> Self {
-        Self(ManagerConfigKind::DFlashSlidingWindow {
-            block_size,
-            window_size,
-            extra_retained_tokens,
-            tail_tokens,
-            prefix_cacheable,
-            max_admission_blocks,
-        })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (block_size, chunk_size, *, max_admission_blocks=0))]
-    fn chunked_local(block_size: usize, chunk_size: usize, max_admission_blocks: usize) -> Self {
-        Self(ManagerConfigKind::ChunkedLocal {
-            block_size,
-            chunk_size,
-            max_admission_blocks,
-        })
-    }
-
-    #[staticmethod]
-    fn circular_buffer(block_size: usize) -> Self {
-        Self(ManagerConfigKind::CircularBuffer { block_size })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (block_size, *, max_admission_blocks=0))]
-    fn cross_attention(block_size: usize, max_admission_blocks: usize) -> Self {
-        Self(ManagerConfigKind::CrossAttention {
-            block_size,
-            max_admission_blocks,
-        })
-    }
-
-    #[staticmethod]
-    #[pyo3(signature = (
-        block_size,
-        *,
-        enable_prefix_caching=false,
-        num_speculative_blocks=0,
-        num_prefill_checkpoint_blocks=0,
-        prefill_checkpoint_alignment=None,
-        shared_prefix_checkpoint=false,
-        max_admission_blocks=0,
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn mamba(
-        block_size: usize,
-        enable_prefix_caching: bool,
-        num_speculative_blocks: usize,
-        num_prefill_checkpoint_blocks: usize,
-        prefill_checkpoint_alignment: Option<usize>,
-        shared_prefix_checkpoint: bool,
-        max_admission_blocks: usize,
-    ) -> Self {
-        Self(ManagerConfigKind::Mamba {
-            block_size,
-            enable_prefix_caching,
-            num_speculative_blocks,
-            num_prefill_checkpoint_blocks,
-            prefill_checkpoint_alignment,
-            shared_prefix_checkpoint,
-            max_admission_blocks,
-        })
-    }
-}
-
 /// Per-request block table + prefix-cache cursor used by standard attention
 /// managers (`FullAttentionManager`, `SlidingWindowManager`, `ChunkedLocalManager`).
 #[derive(Default)]
@@ -340,39 +201,20 @@ pub(crate) fn capped_required_blocks(
     req
 }
 
-pub(crate) fn lookup_groups_at(
-    pool: &BlockPool,
-    block_hashes: &Bound<'_, PyAny>,
-    hash_idx: usize,
-    group_ids: &[usize],
-    out: &mut Vec<u32>,
-) -> PyResult<bool> {
-    out.clear();
-    with_hash_slice(block_hashes, hash_idx, |hash| {
-        for &gid in group_ids {
-            let Some(bid) = pool.find_cached(hash, gid) else {
-                return false;
-            };
-            out.push(bid);
-        }
-        true
-    })
-}
-
 pub(crate) fn scan_groups_forward(
     pool: &BlockPool,
     hash_block_size: usize,
     block_size: usize,
-    block_hashes: &Bound<'_, PyAny>,
+    block_hashes: &dyn BlockHashSource,
     group_ids: &[usize],
     start_block: usize,
     end_block: usize,
-) -> PyResult<Vec<Vec<u32>>> {
+) -> Result<Vec<Vec<u32>>> {
     let mut matched: Vec<Vec<u32>> = group_ids.iter().map(|_| Vec::new()).collect();
     let mut step_blocks = Vec::with_capacity(group_ids.len());
     for index in start_block..end_block {
         let hash_idx = (index + 1) * block_size / hash_block_size - 1;
-        if !lookup_groups_at(pool, block_hashes, hash_idx, group_ids, &mut step_blocks)? {
+        if !block_hashes.lookup_groups(pool, hash_idx, group_ids, &mut step_blocks)? {
             break;
         }
         for (dst, &bid) in matched.iter_mut().zip(&step_blocks) {
@@ -550,10 +392,10 @@ pub(crate) fn cache_full_blocks_in_table<F>(
     table: &BlockTable,
     cached_blocks: &mut usize,
     has_cached_entry: &mut bool,
-    block_hashes: &Bound<'_, PyAny>,
+    block_hashes: &dyn BlockHashSource,
     effective_tokens: usize,
     should_cache: F,
-) -> PyResult<(usize, usize)>
+) -> Result<(usize, usize)>
 where
     F: Fn(usize) -> bool,
 {
@@ -561,8 +403,7 @@ where
     if table.total_len() < num_full_blocks {
         return Err(KVCacheError::assertion(format!(
             "request {request_id:?} group {group_id} does not have {num_full_blocks} cacheable blocks",
-        ))
-        .into());
+        )));
     }
     let before = *cached_blocks;
     if before < num_full_blocks {
@@ -573,7 +414,7 @@ where
                 continue;
             }
             let hash_idx = coord.group_hash_index(block_size, index);
-            let block_hash = extract_hash_boxed(block_hashes, hash_idx)?;
+            let block_hash = block_hashes.extract_boxed(hash_idx)?;
             pool.cache(
                 block_id,
                 CacheKey::new(group_id, block_hash),
@@ -757,11 +598,11 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_length: usize,
         num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)>;
+    ) -> Result<(Vec<BlockTable>, usize)>;
 
     fn truncate_computed(
         &self,
@@ -795,7 +636,7 @@ pub(crate) trait PrefixCacheManager: SingleTypeManager {
         outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
-    ) -> PyResult<()>;
+    ) -> Result<()>;
 
     fn get_num_cached_blocks(&self, req_id: ReqId) -> Option<usize>;
 
@@ -821,8 +662,8 @@ pub(crate) fn create_manager(
     group_id: usize,
     cfg: ManagerConfig,
 ) -> Result<Box<dyn SingleTypeManager>> {
-    match cfg.0 {
-        ManagerConfigKind::FullAttention {
+    match cfg {
+        ManagerConfig::FullAttention {
             block_size,
             max_admission_blocks,
         } => Ok(Box::new(FullAttentionManager::new(
@@ -830,7 +671,7 @@ pub(crate) fn create_manager(
             block_size,
             max_admission_blocks,
         )?)),
-        ManagerConfigKind::Rswa {
+        ManagerConfig::Rswa {
             block_size,
             rswa_window,
             max_admission_blocks,
@@ -840,7 +681,7 @@ pub(crate) fn create_manager(
             rswa_window,
             max_admission_blocks,
         )?)),
-        ManagerConfigKind::SlidingWindow {
+        ManagerConfig::SlidingWindow {
             block_size,
             window_size,
             extra_retained_tokens,
@@ -854,7 +695,7 @@ pub(crate) fn create_manager(
             prefix_cacheable,
             max_admission_blocks,
         )?)),
-        ManagerConfigKind::DFlashSlidingWindow {
+        ManagerConfig::DFlashSlidingWindow {
             block_size,
             window_size,
             extra_retained_tokens,
@@ -870,7 +711,7 @@ pub(crate) fn create_manager(
             prefix_cacheable,
             max_admission_blocks,
         )?)),
-        ManagerConfigKind::ChunkedLocal {
+        ManagerConfig::ChunkedLocal {
             block_size,
             chunk_size,
             max_admission_blocks,
@@ -880,10 +721,10 @@ pub(crate) fn create_manager(
             chunk_size,
             max_admission_blocks,
         )?)),
-        ManagerConfigKind::CircularBuffer { block_size } => {
+        ManagerConfig::CircularBuffer { block_size } => {
             Ok(Box::new(CircularBufferManager::new(group_id, block_size)?))
         }
-        ManagerConfigKind::CrossAttention {
+        ManagerConfig::CrossAttention {
             block_size,
             max_admission_blocks,
         } => Ok(Box::new(CrossAttentionManager::new(
@@ -891,7 +732,7 @@ pub(crate) fn create_manager(
             block_size,
             max_admission_blocks,
         )?)),
-        ManagerConfigKind::Mamba {
+        ManagerConfig::Mamba {
             block_size,
             enable_prefix_caching,
             num_speculative_blocks,

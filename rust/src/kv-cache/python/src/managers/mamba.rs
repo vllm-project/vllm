@@ -7,19 +7,17 @@
 //! boundary state offloads) with zero leakage into other cache managers or the
 //! coordinator.
 
-use pyo3::prelude::*;
-use pyo3::types::PyAny;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block_pool::{BlockPool, CacheKey};
-use crate::block_table::{BlockTable, ReqId, extract_hash_boxed, reusable_prefix_length};
+use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{KVCacheError, Result};
 use crate::managers::{
     AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, PrefixCacheManager,
     SingleTypeManager, SkipEvictionManager, StepOutputs, adopt_local_blocks,
     allocate_external_blocks_in_table, apply_consumer_cow, cache_full_blocks_in_table,
-    estimate_table_cached_tokens, lookup_groups_at, remove_blocks_in_range_early_stop,
-    standard_blocks_to_allocate, truncate_computed_table,
+    estimate_table_cached_tokens, remove_blocks_in_range_early_stop, standard_blocks_to_allocate,
+    truncate_computed_table,
 };
 
 pub(crate) type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
@@ -210,7 +208,7 @@ impl MambaManager {
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
         num_prompt_tokens: usize,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let hash_bs = coord.hash_block_size;
         let num_cacheable_tokens = ctx.num_cacheable_tokens;
         if num_cacheable_tokens == 0
@@ -238,7 +236,7 @@ impl MambaManager {
             return Ok(());
         };
         let hash_idx = coord.token_hash_index(num_cacheable_tokens);
-        let block_hash = extract_hash_boxed(ctx.block_hashes, hash_idx)?;
+        let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
         let cache_key = CacheKey::new(self.group_id, block_hash.clone());
         pool.cache_partial(source_bid, cache_key.clone(), num_cacheable_tokens)?;
         self.cached_this_step.insert(cache_key);
@@ -258,7 +256,7 @@ impl MambaManager {
         pool: &mut BlockPool,
         coord: &CoordConfig,
         ctx: &FreeContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         let Some(state) = self.requests.get_mut(&ctx.req_id) else {
             return Ok(());
         };
@@ -274,7 +272,7 @@ impl MambaManager {
             && let Some(bh) = ctx.block_hashes
         {
             let j_idx = j_tokens / hash_bs - 1;
-            (j_idx < ctx.hash_len).then(|| extract_hash_boxed(bh, j_idx)).transpose()?
+            (j_idx < ctx.hash_len).then(|| bh.extract_boxed(j_idx)).transpose()?
         } else {
             None
         };
@@ -677,11 +675,11 @@ impl PrefixCacheManager for MambaManager {
         pool: &BlockPool,
         coord: &CoordConfig,
         group_ids: &[usize],
-        block_hashes: &Bound<'_, PyAny>,
+        block_hashes: &dyn BlockHashSource,
         max_length: usize,
         _num_request_tokens: Option<usize>,
         num_hashes: usize,
-    ) -> PyResult<(Vec<BlockTable>, usize)> {
+    ) -> Result<(Vec<BlockTable>, usize)> {
         if !self.enable_prefix_caching {
             return Ok((group_ids.iter().map(|_| BlockTable::default()).collect(), 0));
         }
@@ -707,7 +705,7 @@ impl PrefixCacheManager for MambaManager {
                 continue;
             }
             let hash_idx = tokens / coord.hash_block_size - 1;
-            if lookup_groups_at(pool, block_hashes, hash_idx, group_ids, &mut cached)? {
+            if block_hashes.lookup_groups(pool, hash_idx, group_ids, &mut cached)? {
                 let block_idx = (tokens - 1) / block_size;
                 let tables =
                     cached.iter().map(|&bid| BlockTable::from_tail(block_idx, vec![bid])).collect();
@@ -766,7 +764,7 @@ impl PrefixCacheManager for MambaManager {
         outputs: &mut StepOutputs,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.enable_prefix_caching {
             return Ok(());
         }
@@ -947,12 +945,12 @@ impl MambaManager {
         coord: &CoordConfig,
         req_id: ReqId,
         request_id: &str,
-        block_hashes: Option<&Bound<'_, PyAny>>,
+        block_hashes: Option<&dyn BlockHashSource>,
         total_computed_tokens: usize,
         num_tokens_main_model: usize,
         prefill_end: usize,
         num_prompt_tokens: Option<usize>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.enable_prefix_caching
             || !is_prefill_chunk(
                 total_computed_tokens,
@@ -988,7 +986,7 @@ impl MambaManager {
         let offset = ckpt_pos - total_computed_tokens;
         if let Some(block_hashes) = block_hashes {
             let hash_idx = coord.token_hash_index(ckpt_pos);
-            let block_hash = extract_hash_boxed(block_hashes, hash_idx)?;
+            let block_hash = block_hashes.extract_boxed(hash_idx)?;
             let cache_key = CacheKey::new(self.group_id, block_hash.clone());
             pool.cache_partial(block_id, cache_key.clone(), ckpt_pos)?;
             self.cached_this_step.insert(cache_key);
@@ -1012,7 +1010,7 @@ impl MambaManager {
         pool: &mut BlockPool,
         coord: &CoordConfig,
         ctx: &FreeContext<'_>,
-    ) -> PyResult<()> {
+    ) -> Result<()> {
         if !self.enable_prefix_caching {
             return Ok(());
         }
@@ -1034,7 +1032,7 @@ impl MambaManager {
                     && num_hashed_tokens >= (idx + 1) * self.block_size
                 {
                     let hash_idx = coord.group_hash_index(self.block_size, idx);
-                    let block_hash = extract_hash_boxed(bh, hash_idx)?;
+                    let block_hash = bh.extract_boxed(hash_idx)?;
                     pool.cache(
                         block_id,
                         CacheKey::new(self.group_id, block_hash.clone()),

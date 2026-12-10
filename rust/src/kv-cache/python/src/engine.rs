@@ -7,17 +7,301 @@
 //! while keeping `SingleTypeManager` and `KVCacheCoordinator` as Rust-internal
 //! implementation details.
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyAssertionError, PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyList, PyString, PyTuple};
 
-use crate::block_table::{BlockTable, NativeBlockView};
+use crate::block_pool::BlockPool;
+use crate::block_table::{BlockHashSource, BlockTable};
 use crate::coordinator::{CoordAllocCheck, KVCacheCoordinator};
+use crate::error::{KVCacheError, Result as CoreResult};
 use crate::managers::mamba::PendingCheckpointGroup;
 use crate::managers::{ManagerConfig, StepOutputs};
 
 type BlockMetadata = (u32, Option<(usize, Py<PyBytes>)>, usize);
+
+fn py_err_to_kv_error(py: Python<'_>, err: PyErr) -> KVCacheError {
+    let msg = err.to_string();
+    if err.is_instance_of::<PyTypeError>(py) {
+        KVCacheError::type_err(msg)
+    } else if err.is_instance_of::<PyIndexError>(py) {
+        KVCacheError::index(msg)
+    } else if err.is_instance_of::<PyValueError>(py) {
+        KVCacheError::value(msg)
+    } else if err.is_instance_of::<PyKeyError>(py) {
+        KVCacheError::key(msg)
+    } else if err.is_instance_of::<PyAssertionError>(py) {
+        KVCacheError::assertion(msg)
+    } else {
+        KVCacheError::runtime(msg)
+    }
+}
+
+/// Zero-copy adapter implementing `BlockHashSource` over a Python sequence of
+/// `bytes`. Casts to `PyList` once at entry instead of per-block inside loops.
+enum PyBlockHashes<'a, 'py> {
+    List(&'a Bound<'py, PyList>),
+    Sequence(&'a Bound<'py, PyAny>),
+}
+
+impl<'a, 'py> PyBlockHashes<'a, 'py> {
+    fn new(obj: &'a Bound<'py, PyAny>) -> Self {
+        match obj.cast::<PyList>() {
+            Ok(list) => Self::List(list),
+            Err(_) => Self::Sequence(obj),
+        }
+    }
+
+    fn get_item(&self, hash_idx: usize) -> CoreResult<Bound<'py, PyAny>> {
+        match self {
+            Self::List(list) => {
+                list.get_item(hash_idx).map_err(|e| py_err_to_kv_error(list.py(), e))
+            }
+            Self::Sequence(seq) => {
+                seq.get_item(hash_idx).map_err(|e| py_err_to_kv_error(seq.py(), e))
+            }
+        }
+    }
+}
+
+impl BlockHashSource for PyBlockHashes<'_, '_> {
+    fn len(&self) -> CoreResult<usize> {
+        match self {
+            Self::List(list) => Ok(list.len()),
+            Self::Sequence(seq) => seq.len().map_err(|e| py_err_to_kv_error(seq.py(), e)),
+        }
+    }
+
+    fn lookup_groups(
+        &self,
+        pool: &BlockPool,
+        hash_idx: usize,
+        group_ids: &[usize],
+        out: &mut Vec<u32>,
+    ) -> CoreResult<bool> {
+        out.clear();
+        let item = self.get_item(hash_idx)?;
+        let mut lookup = |hash: &[u8]| {
+            for &gid in group_ids {
+                let Some(bid) = pool.find_cached(hash, gid) else {
+                    return false;
+                };
+                out.push(bid);
+            }
+            true
+        };
+        if let Ok(py_bytes) = item.cast::<PyBytes>() {
+            Ok(lookup(py_bytes.as_bytes()))
+        } else {
+            let owned: Vec<u8> = item.extract().map_err(|e| py_err_to_kv_error(item.py(), e))?;
+            Ok(lookup(&owned))
+        }
+    }
+
+    fn extract_boxed(&self, hash_idx: usize) -> CoreResult<Box<[u8]>> {
+        let item = self.get_item(hash_idx)?;
+        if let Ok(py_bytes) = item.cast::<PyBytes>() {
+            Ok(py_bytes.as_bytes().to_vec().into_boxed_slice())
+        } else {
+            let owned: Vec<u8> = item.extract().map_err(|e| py_err_to_kv_error(item.py(), e))?;
+            Ok(owned.into_boxed_slice())
+        }
+    }
+}
+
+fn pack_slices_to_pybytes<'py>(
+    py: Python<'py>,
+    slices: &[&[u32]],
+) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
+    let lens: Vec<usize> = slices.iter().map(|s| s.len()).collect();
+    let total_elems: usize = lens.iter().sum();
+    let total_bytes = total_elems * std::mem::size_of::<u32>();
+    let raw = PyBytes::new_with(py, total_bytes, |buf| {
+        let mut byte_offset = 0;
+        for slice in slices {
+            let group_bytes = std::mem::size_of_val(*slice);
+            for (dst, &block_id) in
+                buf[byte_offset..byte_offset + group_bytes].chunks_exact_mut(4).zip(*slice)
+            {
+                dst.copy_from_slice(&block_id.to_ne_bytes());
+            }
+            byte_offset += group_bytes;
+        }
+        Ok(())
+    })?;
+    Ok((raw, lens))
+}
+
+/// Immutable native handle carrying per-group block IDs across the
+/// Python boundary without eagerly materializing `list[int]` or `PyInt`s.
+#[pyclass(module = "vllm._rust_kv_cache", frozen)]
+pub(crate) struct NativeBlockView {
+    pub(crate) groups: Vec<BlockTable>,
+}
+
+impl NativeBlockView {
+    pub(crate) fn new(groups: Vec<BlockTable>) -> Self {
+        Self { groups }
+    }
+}
+
+#[pymethods]
+impl NativeBlockView {
+    fn is_empty(&self) -> bool {
+        self.groups.iter().all(BlockTable::is_empty)
+    }
+
+    fn num_groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    fn to_packed_bytes<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
+        let slices: Vec<&[u32]> = self.groups.iter().map(|g| g.blocks.as_slice()).collect();
+        pack_slices_to_pybytes(py, &slices)
+    }
+
+    fn to_lists(&self) -> Vec<Vec<u32>> {
+        self.groups.iter().map(|g| g.blocks.clone()).collect()
+    }
+}
+
+/// PyO3 wrapper around pure-Rust `ManagerConfig` exposing typed static
+/// constructors as `vllm._rust_kv_cache.ManagerConfig`.
+#[pyclass(name = "ManagerConfig", module = "vllm._rust_kv_cache", from_py_object)]
+#[derive(Clone, Debug)]
+pub(crate) struct PyManagerConfig(pub(crate) ManagerConfig);
+
+#[pymethods]
+impl PyManagerConfig {
+    #[staticmethod]
+    #[pyo3(signature = (block_size, *, max_admission_blocks=0))]
+    fn full_attention(block_size: usize, max_admission_blocks: usize) -> Self {
+        Self(ManagerConfig::FullAttention {
+            block_size,
+            max_admission_blocks,
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (block_size, rswa_window, *, max_admission_blocks=0))]
+    fn rswa(block_size: usize, rswa_window: usize, max_admission_blocks: usize) -> Self {
+        Self(ManagerConfig::Rswa {
+            block_size,
+            rswa_window,
+            max_admission_blocks,
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        block_size,
+        window_size,
+        *,
+        extra_retained_tokens=0,
+        prefix_cacheable=true,
+        max_admission_blocks=0,
+    ))]
+    fn sliding_window(
+        block_size: usize,
+        window_size: usize,
+        extra_retained_tokens: usize,
+        prefix_cacheable: bool,
+        max_admission_blocks: usize,
+    ) -> Self {
+        Self(ManagerConfig::SlidingWindow {
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            prefix_cacheable,
+            max_admission_blocks,
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        block_size,
+        window_size,
+        *,
+        extra_retained_tokens=0,
+        tail_tokens=0,
+        prefix_cacheable=true,
+        max_admission_blocks=0,
+    ))]
+    fn dflash_sliding_window(
+        block_size: usize,
+        window_size: usize,
+        extra_retained_tokens: usize,
+        tail_tokens: usize,
+        prefix_cacheable: bool,
+        max_admission_blocks: usize,
+    ) -> Self {
+        Self(ManagerConfig::DFlashSlidingWindow {
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            tail_tokens,
+            prefix_cacheable,
+            max_admission_blocks,
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (block_size, chunk_size, *, max_admission_blocks=0))]
+    fn chunked_local(block_size: usize, chunk_size: usize, max_admission_blocks: usize) -> Self {
+        Self(ManagerConfig::ChunkedLocal {
+            block_size,
+            chunk_size,
+            max_admission_blocks,
+        })
+    }
+
+    #[staticmethod]
+    fn circular_buffer(block_size: usize) -> Self {
+        Self(ManagerConfig::CircularBuffer { block_size })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (block_size, *, max_admission_blocks=0))]
+    fn cross_attention(block_size: usize, max_admission_blocks: usize) -> Self {
+        Self(ManagerConfig::CrossAttention {
+            block_size,
+            max_admission_blocks,
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        block_size,
+        *,
+        enable_prefix_caching=false,
+        num_speculative_blocks=0,
+        num_prefill_checkpoint_blocks=0,
+        prefill_checkpoint_alignment=None,
+        shared_prefix_checkpoint=false,
+        max_admission_blocks=0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn mamba(
+        block_size: usize,
+        enable_prefix_caching: bool,
+        num_speculative_blocks: usize,
+        num_prefill_checkpoint_blocks: usize,
+        prefill_checkpoint_alignment: Option<usize>,
+        shared_prefix_checkpoint: bool,
+        max_admission_blocks: usize,
+    ) -> Self {
+        Self(ManagerConfig::Mamba {
+            block_size,
+            enable_prefix_caching,
+            num_speculative_blocks,
+            num_prefill_checkpoint_blocks,
+            prefill_checkpoint_alignment,
+            shared_prefix_checkpoint,
+            max_admission_blocks,
+        })
+    }
+}
 
 #[pyclass(module = "vllm._rust_kv_cache")]
 pub(crate) struct KVCacheEngine {
@@ -70,7 +354,7 @@ impl KVCacheEngine {
         watermark_blocks: usize,
         watermark_statuses: (i64, i64),
         empty_kv_cache_blocks: Py<PyAny>,
-        manager_configs: Vec<ManagerConfig>,
+        manager_configs: Vec<PyManagerConfig>,
     ) -> PyResult<Self> {
         let coordinator = KVCacheCoordinator::new(
             num_blocks,
@@ -82,7 +366,7 @@ impl KVCacheEngine {
             needs_kv_cache_zeroing,
             track_metrics,
             retention_interval,
-            manager_configs,
+            manager_configs.into_iter().map(|c| c.0).collect(),
         )?;
         Ok(Self {
             max_model_len,
@@ -102,11 +386,13 @@ impl KVCacheEngine {
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
     ) -> PyResult<(NativeBlockView, usize, usize)> {
-        self.coordinator.find_longest_cache_hit(
-            block_hashes,
+        let hashes = PyBlockHashes::new(block_hashes);
+        let (groups, hit_len, num_uncached) = self.coordinator.find_longest_cache_hit(
+            &hashes,
             max_cache_hit_length,
             num_request_tokens,
-        )
+        )?;
+        Ok((NativeBlockView::new(groups), hit_len, num_uncached))
     }
 
     #[pyo3(signature = (block_hashes, max_cache_hit_length, num_request_tokens=None))]
@@ -116,11 +402,13 @@ impl KVCacheEngine {
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
     ) -> PyResult<(NativeBlockView, Vec<usize>)> {
-        self.coordinator.find_longest_cache_hit_per_group(
-            block_hashes,
+        let hashes = PyBlockHashes::new(block_hashes);
+        let (groups, hit_lengths) = self.coordinator.find_longest_cache_hit_per_group(
+            &hashes,
             max_cache_hit_length,
             num_request_tokens,
-        )
+        )?;
+        Ok((NativeBlockView::new(groups), hit_lengths))
     }
 
     #[pyo3(signature = (block_hashes, max_cache_hit_length, num_request_tokens=None))]
@@ -130,8 +418,9 @@ impl KVCacheEngine {
         max_cache_hit_length: usize,
         num_request_tokens: Option<usize>,
     ) -> PyResult<usize> {
+        let hashes = PyBlockHashes::new(block_hashes);
         let (_, hit_tokens, _) = self.coordinator.find_longest_cache_hit(
-            block_hashes,
+            &hashes,
             max_cache_hit_length,
             num_request_tokens,
         )?;
@@ -144,7 +433,8 @@ impl KVCacheEngine {
         num_tokens: usize,
         max_tokens: usize,
     ) -> PyResult<usize> {
-        self.coordinator.extend_cached_prefix(block_hashes, num_tokens, max_tokens)
+        let hashes = PyBlockHashes::new(block_hashes);
+        Ok(self.coordinator.extend_cached_prefix(&hashes, num_tokens, max_tokens)?)
     }
 
     fn truncate_view(
@@ -152,7 +442,9 @@ impl KVCacheEngine {
         view: &NativeBlockView,
         num_computed_tokens: usize,
     ) -> PyResult<NativeBlockView> {
-        Ok(self.coordinator.truncate_view(view, num_computed_tokens)?)
+        Ok(NativeBlockView::new(
+            self.coordinator.truncate_groups(&view.groups, num_computed_tokens)?,
+        ))
     }
 
     fn set_reclaim_callback(&mut self, callback: Option<Py<PyAny>>) {
@@ -389,10 +681,9 @@ impl KVCacheEngine {
 
         let mut block_hashes_cache: Option<Bound<'_, PyAny>> = None;
         if coordinator.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
-            let block_hashes = if coordinator.config.enable_caching {
+            let py_hashes = if coordinator.config.enable_caching {
                 let bh = request.getattr(intern!(py, "block_hashes"))?;
-                block_hashes_cache = Some(bh);
-                block_hashes_cache.as_ref()
+                Some(PyBlockHashes::new(block_hashes_cache.insert(bh)))
             } else {
                 None
             };
@@ -400,7 +691,7 @@ impl KVCacheEngine {
                 outputs,
                 req_id,
                 request_id,
-                block_hashes,
+                py_hashes.as_ref().map(|h| h as &dyn BlockHashSource),
                 unclamped_total,
                 num_tokens_main_model,
                 prefill_end,
@@ -426,6 +717,7 @@ impl KVCacheEngine {
                         block_hashes_cache.insert(bh)
                     }
                 };
+                let py_hashes = PyBlockHashes::new(block_hashes);
                 let shared_prefix_boundary = if coordinator.has_mamba_prefix_cached
                     || coordinator.config.retention_interval.is_some()
                 {
@@ -437,7 +729,7 @@ impl KVCacheEngine {
                     outputs,
                     req_id,
                     request_id,
-                    block_hashes,
+                    &py_hashes,
                     num_tokens_to_cache,
                     num_prompt_tokens,
                     shared_prefix_boundary,
@@ -465,15 +757,16 @@ impl KVCacheEngine {
         shared_prefix_boundary: usize,
         req_num_computed_tokens: usize,
     ) -> PyResult<()> {
-        self.coordinator.cache_blocks(
+        let hashes = PyBlockHashes::new(block_hashes);
+        Ok(self.coordinator.cache_blocks(
             &mut self.outputs,
             request_id,
-            block_hashes,
+            &hashes,
             num_tokens,
             num_prompt_tokens,
             shared_prefix_boundary,
             req_num_computed_tokens,
-        )
+        )?)
     }
 
     #[pyo3(signature = (request_id, processed_computed_tokens, num_prompt_tokens=None))]
@@ -507,15 +800,16 @@ impl KVCacheEngine {
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
     ) -> PyResult<()> {
-        self.coordinator.free(
+        let py_hashes = block_hashes.map(PyBlockHashes::new);
+        Ok(self.coordinator.free(
             &mut self.outputs,
             request_id,
-            block_hashes,
+            py_hashes.as_ref().map(|h| h as &dyn BlockHashSource),
             processed_computed_tokens,
             num_prompt_tokens,
             shared_prefix_boundary,
             is_finished_normally,
-        )
+        )?)
     }
 
     #[pyo3(signature = (
@@ -535,15 +829,16 @@ impl KVCacheEngine {
         shared_prefix_boundary: usize,
         is_finished_normally: bool,
     ) -> PyResult<Vec<u32>> {
-        self.coordinator.pop_blocks_for_free(
+        let py_hashes = block_hashes.map(PyBlockHashes::new);
+        Ok(self.coordinator.pop_blocks_for_free(
             &mut self.outputs,
             request_id,
-            block_hashes,
+            py_hashes.as_ref().map(|h| h as &dyn BlockHashSource),
             processed_computed_tokens,
             num_prompt_tokens,
             shared_prefix_boundary,
             is_finished_normally,
-        )
+        )?)
     }
 
     #[pyo3(signature = (block_ids, evict_first=false))]
@@ -579,7 +874,13 @@ impl KVCacheEngine {
         py: Python<'py>,
         request_id: &str,
     ) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
-        self.coordinator.export_request_blocks(py, request_id)
+        let Some(slices) = self.coordinator.request_block_slices(request_id) else {
+            return Ok((
+                PyBytes::new(py, &[]),
+                vec![0; self.coordinator.managers.len()],
+            ));
+        };
+        pack_slices_to_pybytes(py, &slices)
     }
 
     fn filter_unhashed_packed(
