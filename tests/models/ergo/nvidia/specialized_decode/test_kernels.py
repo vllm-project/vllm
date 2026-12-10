@@ -268,47 +268,40 @@ def _check_global(out, ref, seq_len):
     assert not out[: max(0, out.shape[0] - seq_len)].any()
 
 
-# 1, 2 and 3 softmax warps (10 = MAX_QT); seq_len below M, one partial
-# cluster, all clusters with leftover tiles.
+# 1, 2 and 3 softmax warps (10 = MAX_QT).
 @pytest.mark.parametrize("m", [1, 5, 10])
-@pytest.mark.parametrize("seq_len", [1, 129, 32768])
-def test_global_attention(m, seq_len):
-    """Global kernel vs FP32; NaN in unwritten cache slots must not reach the
-    output."""
-    q, kv, bt, kv_seq = _global_case(m, seq_len, m * 1000 + seq_len)
-    _write_kv(kv, bt, kv_seq)
-    _run_global(q, kv, bt, kv_seq, seq_len)
+def test_global_attention(m):
+    """Global kernel vs FP32 at seq_len below M, one partial cluster, and all
+    clusters with leftover tiles. Only the first seq_len rows are written each
+    time, so the FP8 NaN past them must not reach the output."""
+    q, kv, bt, kv_seq = _global_case(m, 32768, m)
+    for seq_len in (1, 129, 32768):
+        _write_kv(kv, bt, kv_seq[:seq_len])
+        _run_global(q, kv, bt, kv_seq, seq_len)
 
 
-def test_global_attention_fp16_range():
-    q, kv, bt, kv_seq = _global_case(10, 2048, 0)
-    kv_seq[:, 128:] = (kv_seq[:, 128:].float().abs() + 2).to(kv_seq.dtype)
-    _write_kv(kv, bt, kv_seq)
-    # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16.
-    ref = _run_global(q, kv, bt, kv_seq, 2048, v_scale=5e4)
-    assert ref.abs().amin() > torch.finfo(torch.float16).max
+def test_global_attention_edge_cases():
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
-
-def test_global_attention_many_tiles_per_cta():
-    # 129 tiles per CTA on one cluster: many wraps of the ring and its phases.
-    q, kv, bt, kv_seq = _global_case(10, 131073, 0)
-    _write_kv(kv, bt, kv_seq)
-    _run_global(q, kv, bt, kv_seq, 131073, num_clusters=1)
-
-
-def test_global_attention_rescale():
-    """A dominant key in a CTA's second tile: the running max moves by more
-    than the rescale threshold after O has accumulated the first tile."""
-    # 16 tiles on one cluster: 2 per CTA; key 200 is in CTA 0's second tile.
+    # Online-softmax rescale after O has accumulated a tile: 16 tiles on one
+    # cluster (2 per CTA) and a dominant key 200 in CTA 0's second tile. Its
+    # score ~ 0.5 * 4 * sum|q| / sqrt(128) ~ 18, others ~ N(0, 0.7).
     q, kv, bt, kv_seq = _global_case(10, 2048, 1)
-    # Score of key 200 ~ 0.5 * 4 * sum|q| / sqrt(128) ~ 18, others ~ N(0, 0.7).
     kv_seq[200, :128] = 4.0
     _write_kv(kv, bt, kv_seq)
     _run_global(q.abs(), kv, bt, kv_seq, 2048, num_clusters=1)
 
+    # V >= 2 everywhere, so every output is >= 2 * v_scale: past FP16.
+    q, kv, bt, kv_seq = _global_case(10, 2048, 0)
+    kv_seq[:, 128:] = (kv_seq[:, 128:].float().abs() + 2).to(kv_seq.dtype)
+    _write_kv(kv, bt, kv_seq)
+    ref = _run_global(q, kv, bt, kv_seq, 2048, v_scale=5e4)
+    assert ref.abs().amin() > torch.finfo(torch.float16).max
 
-def test_global_attention_unsupported():
-    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+    # 129 tiles per CTA on one cluster: many wraps of the ring and its phases.
+    q, kv, bt, kv_seq = _global_case(10, 131073, 0)
+    _write_kv(kv, bt, kv_seq)
+    _run_global(q, kv, bt, kv_seq, 131073, num_clusters=1)
 
     backing = torch.empty(
         8, 1, 128, 256, dtype=torch.float8_e4m3fn, device=torch.device("cuda")
