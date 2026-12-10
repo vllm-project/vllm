@@ -82,7 +82,7 @@ def get_hisparse_kv_cache_groups(
     `layer_configs` (see `resolve_hisparse_specs`) are laid out again
     from the attention specs they belong to."""
     attention_config = getattr(vllm_config, "attention_config", None)
-    if attention_config is None or attention_config.hisparse_config is None:
+    if attention_config is None or not attention_config.plans_hisparse_kv_cache:
         return None
 
     sparse_layers = get_hisparse_layers(layer_configs)

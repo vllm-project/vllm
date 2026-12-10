@@ -28,6 +28,7 @@ from tests.v1.attention.utils import (
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import (
+    AttentionConfig,
     CacheConfig,
     CUDAGraphMode,
     HiSparseConfig,
@@ -567,9 +568,9 @@ def test_prefill_route(seq_len, overrides, expected):
     )
     builder = object.__new__(SparseMLACommonMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(
+        attention_config=AttentionConfig(
             sparse_mla_force_mqa=overrides.get("force_mqa", False),
-            hisparse_config=object() if overrides.get("hisparse") else None,
+            hisparse_config=HiSparseConfig() if overrides.get("hisparse") else None,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
@@ -2853,7 +2854,8 @@ def test_hisparse_index_group_preserves_row_width(
         index_group_module, "create_hisparse_cache_handle", create_handle
     )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object()), model_config=None
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
+        model_config=None,
     )
     builder = SparseMLAIndexGroupBuilder(torch.empty((2, 4), dtype=torch.int32))
     for leader in (True, False):
@@ -4797,7 +4799,7 @@ def test_hisparse_keeps_speculative_rows_as_decodes():
     """
     builder = object.__new__(FlashAttnMLASparseMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object()),
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=0,
@@ -5195,7 +5197,7 @@ def test_hisparse_device_prefill_reads_residency_by_state_row(
 def test_hisparse_flashmla_reorders_full_speculative_window_as_decode():
     builder = object.__new__(FlashMLASparseMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object()),
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=0,

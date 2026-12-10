@@ -22,6 +22,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
+from vllm.config import AttentionConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -499,7 +500,7 @@ def _plan_kv_caches(groups, layout: KVCacheLayout, num_blocks: int, model: str):
             get_resolved_kv_cache_layout=lambda: layout,
             prefix_cache_retention_interval=None,
         ),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
     )
     try:
         cfg = get_kv_cache_config_from_groups(planner_config, groups, num_blocks)

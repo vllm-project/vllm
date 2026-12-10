@@ -234,7 +234,7 @@ class DeepseekV32Model(torch.nn.Module):
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
             and vllm_config.lora_config is None
-            and attention_config.hisparse_config is None
+            and not attention_config.runs_hisparse
             and (
                 speculative_config is None
                 or not speculative_config.uses_aux_hidden_states

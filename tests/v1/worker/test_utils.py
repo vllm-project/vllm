@@ -14,7 +14,7 @@ import torch
 import vllm.v1.attention.backends.mla.index_group as index_group_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import CacheConfig, CUDAGraphMode
+from vllm.config import AttentionConfig, CacheConfig, CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
@@ -1575,7 +1575,7 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
     ]
     config = SimpleNamespace(
         cache_config=CacheConfig(),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
     )
     config.cache_config.kv_cache_layout = layout.name
     kv_config = get_kv_cache_config_from_groups(config, groups, num_blocks=4)

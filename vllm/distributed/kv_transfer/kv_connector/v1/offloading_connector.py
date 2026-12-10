@@ -253,7 +253,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
-        if vllm_config.attention_config.hisparse_config is not None:
+        if vllm_config.attention_config.runs_hisparse:
             return "BLHNC"
         return "LBHNC"
 
