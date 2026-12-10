@@ -86,6 +86,13 @@ def test_mla_draft_backend(cfg, backend):
     )
 
 
+def test_config_without_parallel_config():
+    """A config that carries no parallel config (no DCP): FlashInfer MLA."""
+    spec = _spec()
+    configure_dense_draft(spec, TEXT, SimpleNamespace())
+    assert spec.attention_backend == AttentionBackendEnum.FLASHINFER_MLA
+
+
 def test_explicit_draft_backend_is_kept():
     spec = _spec(AttentionBackendEnum.FLASHINFER_MLA)
     configure_dense_draft(spec, TEXT, _vllm_config(interleave=64))

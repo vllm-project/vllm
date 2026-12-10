@@ -53,10 +53,9 @@ def draft_needs_interleaved_dcp(vllm_config: Any) -> bool:
     """Whether the draft decodes under DCP at a KV interleave other than 1, now or
     once the engine resolves it (`dcp_interleave.interleave_stays_one`: the
     backend is chosen before a NIXL P/D instance's interleave is final)."""
-    if vllm_config is None:
-        return False
-    parallel = vllm_config.parallel_config
-    if getattr(parallel, "decode_context_parallel_size", 1) <= 1:
+    # (a config without a parallel config: no DCP)
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if parallel is None or getattr(parallel, "decode_context_parallel_size", 1) <= 1:
         return False
     from vllm.models.kimi_k3.nvidia.dcp_interleave import interleave_stays_one
 
