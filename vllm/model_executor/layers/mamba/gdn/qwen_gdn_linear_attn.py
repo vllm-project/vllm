@@ -1212,8 +1212,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig
     ) -> str | None:
-        if self.cache_config.use_replayssm:
-            return "ReplaySSM decodes through its own kernel"
+        if self.cache_config.use_replayssm and self.speculative_config is not None:
+            return "ReplaySSM verifies speculative tokens through its own kernel"
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
         if (
             self.beta_scale != 1.0

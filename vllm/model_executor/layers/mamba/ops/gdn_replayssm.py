@@ -32,6 +32,7 @@ the trackers after rejection sampling with the same predicate.
 
 import torch
 
+from vllm.model_executor.layers.mamba.ops.replayssm_config import get_replayssm_config
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (
     _tl_dtype,
 )
@@ -575,45 +576,26 @@ def _gdn_replayssm_verify_fp32_kernel(
             tl.store(p_h0 + o_c[:, None], b_ht.to(p_h0.dtype.element_ty))
 
 
-def gdn_replayssm_verify_fp32_config(
+def gdn_replayssm_verify_variant(
     num_requests: int,
     num_v_heads: int,
+    head_k_dim: int,
     head_v_dim: int,
     query_len: int,
     state_fp32: bool,
-) -> tuple[int, int, int, int] | None:
-    """Launch config `(block_v, block_k, block_k_fold, num_stages)` of
-    `_gdn_replayssm_verify_fp32_kernel`, or None to use the whole-tile kernel.
-
-    Measured on H200 with Qwen3.5/3.6 heads. The fp32 kernel wins for fp32
-    states with up to 4 tokens per row once rows x value heads reach 512; the
-    whole-tile kernel keeps smaller batches (lower latency), longer rows and
-    16-bit states (native tensor-core dots).
-    """
-    head_tiles = num_requests * num_v_heads
-    if not state_fp32 or query_len > 4 or head_tiles < 512:
-        return None
-    if head_tiles < 1024:
-        return min(64, head_v_dim), 8, 8, 3
-    return min(128, head_v_dim), 8, 8, 3
-
-
-def gdn_replayssm_verify_block_v(
-    num_requests: int, num_v_heads: int, head_v_dim: int, state_fp32: bool
-) -> int:
-    """Value-tile width of the verify kernel for `num_requests` rows.
-
-    Measured on H200 with Qwen3.5/3.6 heads. Wider tiles win once the grid fills
-    the GPU; fp32 states keep lo tiles and fp32 rings in registers and stay at 64.
-    """
-    head_tiles = num_requests * num_v_heads
-    if head_tiles <= 64:
-        block_v = 32
-    elif head_tiles <= 128 or state_fp32:
-        block_v = 64
-    else:
-        block_v = head_v_dim
-    return min(block_v, head_v_dim)
+) -> tuple:
+    """The kernel and launch config `gdn_replayssm_verify` runs for
+    `num_requests` rows: `("fp32", block_v, block_k, block_k_fold, num_stages)`
+    for the fp32 FMA kernel or `("tile", block_v)` for the whole-tile kernel
+    (tiers in `replayssm_config`). The warmup compiles every variant."""
+    return get_replayssm_config(
+        "gdn_verify",
+        num_state_heads=num_requests * num_v_heads,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        query_len=query_len,
+        state_fp32=state_fp32,
+    )
 
 
 def gdn_replayssm_verify(
@@ -724,9 +706,9 @@ def gdn_replayssm_verify(
         PAD_SLOT_ID=NULL_BLOCK_ID,
     )
 
-    fp32_config = gdn_replayssm_verify_fp32_config(num_requests, HV, V, T, state_fp32)
-    if fp32_config is not None and K >= 16:
-        block_v, block_k, block_k_fold, num_stages = fp32_config
+    variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
+    if variant[0] == "fp32":
+        _, block_v, block_k, block_k_fold, num_stages = variant
         _gdn_replayssm_verify_fp32_kernel[(head_tiles * (V // block_v),)](
             *args,
             **shape,
@@ -738,7 +720,7 @@ def gdn_replayssm_verify(
         )
         return
 
-    block_v = gdn_replayssm_verify_block_v(num_requests, HV, V, state_fp32)
+    block_v = variant[1]
     _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
         *args,
         **shape,
@@ -749,26 +731,6 @@ def gdn_replayssm_verify(
         RING_FP32=ring_fp32,
         num_warps=4,
         num_stages=1,
-    )
-
-
-def gdn_replayssm_verify_variant(
-    num_requests: int,
-    num_v_heads: int,
-    head_v_dim: int,
-    query_len: int,
-    state_fp32: bool,
-) -> tuple:
-    """The kernel and launch config `gdn_replayssm_verify` picks for
-    `num_requests` rows (the compile variants the warmup covers)."""
-    fp32_config = gdn_replayssm_verify_fp32_config(
-        num_requests, num_v_heads, head_v_dim, query_len, state_fp32
-    )
-    if fp32_config is not None:
-        return ("fp32", *fp32_config)
-    return (
-        "tile",
-        gdn_replayssm_verify_block_v(num_requests, num_v_heads, head_v_dim, state_fp32),
     )
 
 

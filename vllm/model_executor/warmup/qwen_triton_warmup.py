@@ -480,7 +480,7 @@ def _warm_gdn_replayssm_verify_kernel(
     request_counts: dict[tuple, int] = {}
     for num_reqs in range(1, max_num_reqs + 1):
         variant = gdn_replayssm_verify_variant(
-            num_reqs, config.hv, config.v, tokens_per_req, state_fp32
+            num_reqs, config.hv, config.k, config.v, tokens_per_req, state_fp32
         )
         request_counts.setdefault(variant, num_reqs)
 
