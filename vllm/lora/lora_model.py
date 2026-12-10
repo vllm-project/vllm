@@ -221,11 +221,11 @@ class LoRAModel:
                 if (
                     "lora_embedding_A" in tensor_name
                     and model_vocab_size is not None
-                    and model_vocab_size != tensor.shape[1]
+                    and model_vocab_size < tensor.shape[1]
                 ):
                     raise RuntimeError(
-                        f"The embedding LoRA size({tensor.shape[1]}) must be consistent"
-                        f" with the base model's vocabulary size({model_vocab_size})."
+                        f"The embedding LoRA size({tensor.shape[1]}) must not exceed"
+                        f" the base model's vocabulary size({model_vocab_size})."
                     )
                 loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
                 if pin_memory:

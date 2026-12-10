@@ -238,8 +238,16 @@ class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
 class Gemma3TextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        import transformers
+        from packaging.version import Version
+
         hf_config = model_config.hf_config
         hf_config.is_causal = not hf_config.use_bidirectional_attention
+        # Transformers 5.27+ stores the inclusive radius, vLLM uses an exclusive bound
+        if hf_config.use_bidirectional_attention and Version(
+            transformers.__version__
+        ).release >= (5, 27):
+            hf_config.sliding_window += 1
 
 
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
@@ -624,7 +632,8 @@ class Gemma4Config(VerifyAndUpdateConfig):
             backend = AttentionBackendEnum.TRITON_ATTN
             if (
                 vllm_config.cache_config.cache_dtype == "nvfp4"
-                and MODELS_CONFIG_MAP.get(model_config.architecture) is Gemma4Config
+                and MODELS_CONFIG_MAP.get(model_config.architecture)
+                in (Gemma4Config, Gemma4ForConditionalGenerationConfig)
             ):
                 backend = AttentionBackendEnum.FLASHINFER
             vllm_config.attention_config.backend = backend
@@ -633,6 +642,18 @@ class Gemma4Config(VerifyAndUpdateConfig):
                 "%s. FA4 is unavailable for this configuration, forcing %s backend.",
                 head_dims,
                 backend.name,
+            )
+
+
+class Gemma4ForConditionalGenerationConfig(Gemma4Config):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        if getattr(model_config.hf_config, "vision_config", None) is None:
+            raise ValueError(
+                f"The Gemma 4 checkpoint {model_config.model!r} has no vision tower "
+                "(`vision_config` is null), so it cannot be loaded as "
+                "Gemma4ForConditionalGeneration. To load its text-only model, pass "
+                """`--hf-overrides '{"architectures": ["Gemma4ForCausalLM"]}'`."""
             )
 
 
@@ -1095,9 +1116,21 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         # The prompt attends bidirectionally during prefill, so its KV is not a
         # causal function of the prefix.
-        if vllm_config.scheduler_config.enable_chunked_prefill:
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.enable_chunked_prefill:
             logger.info("HRM-Text: disabling chunked prefill (non-causal prefill).")
-            vllm_config.scheduler_config.enable_chunked_prefill = False
+            scheduler_config.enable_chunked_prefill = False
+        # As EngineArgs does with chunked prefill off, raise the step budget to
+        # --max-model-len so a full prompt fits in one step.
+        max_model_len = vllm_config.model_config.max_model_len
+        if scheduler_config.max_num_batched_tokens < max_model_len:
+            logger.info(
+                "HRM-Text: raising max_num_batched_tokens from %d to %d: each "
+                "prompt is prefilled in one step.",
+                scheduler_config.max_num_batched_tokens,
+                max_model_len,
+            )
+            scheduler_config.max_num_batched_tokens = max_model_len
         if vllm_config.cache_config.enable_prefix_caching:
             logger.info("HRM-Text: disabling prefix caching (non-causal prefill).")
             vllm_config.cache_config.enable_prefix_caching = False
@@ -2038,26 +2071,6 @@ class Gemma4ForSlotDecisionConfig(Gemma4Config):
         scheduler_config.disable_hybrid_kv_cache_manager = False
 
 
-class SnowflakeGteNewModelConfig(VerifyAndUpdateConfig):
-    @staticmethod
-    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        config = model_config.hf_config
-
-        assert config.__class__.__name__ == "GteConfig"
-        assert config.hidden_act == "gelu"
-
-        config.hidden_act = "geglu"
-
-        head_dim = config.hidden_size // config.num_attention_heads
-        rotary_dim = getattr(config, "rotary_emb_dim", head_dim)
-        config.rope_parameters["partial_rotary_factor"] = rotary_dim / head_dim
-        config.rotary_kwargs = {
-            "head_size": head_dim,
-            "max_position": config.max_position_embeddings,
-            "rope_parameters": config.rope_parameters,
-        }
-
-
 class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2097,7 +2110,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
-    "Gemma4ForConditionalGeneration": Gemma4Config,
+    "Gemma4ForConditionalGeneration": Gemma4ForConditionalGenerationConfig,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
@@ -2106,7 +2119,6 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
-    "GteModel": SnowflakeGteNewModelConfig,
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,

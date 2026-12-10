@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
     kv_transfer_state,
 )
+from vllm.distributed.kv_transfer.kv_checksum.worker import create_kv_checksum_worker
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.forward_context import (
     get_forward_context,
@@ -23,14 +24,21 @@ from vllm.forward_context import (
     set_forward_context,
 )
 from vllm.logger import init_logger
+from vllm.utils.torch_utils import current_stream
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
+    AsyncModelRunnerOutput,
     KVConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.worker.gpu.async_utils import AsyncKVChecksumOutput, KVChecksumCopy
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+        KVConnectorTransferResults,
+    )
     from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
@@ -91,6 +99,13 @@ class KVConnector:
     def record_mrope_position_delta(self, req_id: str, delta: int) -> None:
         pass
 
+    def add_kv_checksums(
+        self, output: ModelRunnerOutput | AsyncModelRunnerOutput
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        """`output`, made to wait for the KV checksums of the last
+        `post_forward`, which its KV connector output carries."""
+        return output
+
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
         return EMPTY_MODEL_RUNNER_OUTPUT
 
@@ -117,15 +132,24 @@ class KVConnector:
 
 class ActiveKVConnector(KVConnector):
     def __init__(
-        self, vllm_config: VllmConfig, kv_caches_dict: dict[str, torch.Tensor]
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_config: "KVCacheConfig",
+        kv_caches_dict: dict[str, torch.Tensor],
+        output_copy_stream: torch.Stream,
     ):
         self.vllm_config = vllm_config
         self.kv_connector = get_kv_transfer_group()
         # Register kv caches with KV Connector if applicable.
         self.kv_connector.register_kv_caches(kv_caches_dict)
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+        self.kv_checksum_worker = create_kv_checksum_worker(
+            vllm_config, kv_cache_config, kv_caches_dict
+        )
 
         self._pending_load_kwargs: dict[str, Any] | None = None
+        self._output_copy_stream = output_copy_stream
+        self._kv_checksums: KVChecksumCopy | None = None
         self._disabled = False
         # Either to send them (delivery), or to load into them once freed.
         self.requires_step_completion = (
@@ -142,10 +166,13 @@ class ActiveKVConnector(KVConnector):
         self._mrope_position_deltas: dict[str, int] = {}
 
         # With polling, transfer results are held until an output takes them
-        # after its step's GPU work.
+        # after its step's GPU work. Disabled when KV checksums are active so
+        # finished loads are always checksummed on the main stream in
+        # post_forward().
         model_config = vllm_config.model_config
         self._polls = (
             self.kv_connector.supports_transfer_polling
+            and self.kv_checksum_worker is None
             and vllm_config.parallel_config.pipeline_parallel_size == 1
             and (model_config is None or model_config.runner_type != "pooling")
         )
@@ -192,6 +219,8 @@ class ActiveKVConnector(KVConnector):
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata
         )
+        if self.kv_checksum_worker is not None:
+            self.kv_checksum_worker.bind(scheduler_output.kv_checksum_scheduled)
 
         self._has_sync_loads = scheduler_output.has_sync_kv_loads
         if self._has_sync_loads:
@@ -255,7 +284,8 @@ class ActiveKVConnector(KVConnector):
             raise error
         if not defer_finalize:
             self.kv_connector.wait_for_save()
-        output = self._get_transfer_results(finished_req_ids)
+        transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
+        output = self._build_transfer_output(transfer_results)
         output.kv_connector_worker_meta = (
             self.kv_connector.build_connector_worker_meta()
         )
@@ -267,6 +297,18 @@ class ActiveKVConnector(KVConnector):
         if self._mrope_position_deltas:
             output.mrope_position_deltas = self._mrope_position_deltas
             self._mrope_position_deltas = {}
+        if self.kv_checksum_worker is not None:
+            pending = self.kv_checksum_worker.post_forward(
+                transfer_results, finished_req_ids
+            )
+            if pending:
+                # Every post_forward's checksums must reach an output.
+                assert self._kv_checksums is None
+                # Copied on their own event, so other outputs do not wait for them.
+                self._kv_checksums = KVChecksumCopy(
+                    pending, current_stream(), self._output_copy_stream
+                )
+                output.kv_checksums = [self._kv_checksums.record]
         if not defer_finalize:
             self.kv_connector.clear_connector_metadata()
         return output
@@ -280,6 +322,14 @@ class ActiveKVConnector(KVConnector):
             return
         self.kv_connector.wait_for_save()
         self.kv_connector.clear_connector_metadata()
+
+    def add_kv_checksums(
+        self, output: ModelRunnerOutput | AsyncModelRunnerOutput
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        kv_checksums, self._kv_checksums = self._kv_checksums, None
+        if kv_checksums is None:
+            return output
+        return AsyncKVChecksumOutput(output, kv_checksums)
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
         if self._disabled:
@@ -308,7 +358,9 @@ class ActiveKVConnector(KVConnector):
     def poll(self) -> None:
         try:
             with torch.inference_mode():
-                results = self._get_transfer_results(set())
+                results = self._build_transfer_output(
+                    self.kv_connector.get_transfer_results(set())
+                )
                 if not results.is_empty():
                     # Metadata may also record these completions; the scheduler
                     # needs both in the same output.
@@ -324,8 +376,9 @@ class ActiveKVConnector(KVConnector):
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
         self._hold_transfer_results(results)
 
-    def _get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorOutput:
-        results = self.kv_connector.get_transfer_results(finished_req_ids)
+    def _build_transfer_output(
+        self, results: "KVConnectorTransferResults"
+    ) -> KVConnectorOutput:
         return KVConnectorOutput(
             finished_sending=results.finished_sending or None,
             finished_recving=results.finished_recving or None,
@@ -392,10 +445,15 @@ NO_OP_KV_CONNECTOR = KVConnector()
 
 
 def get_kv_connector(
-    vllm_config: VllmConfig, kv_caches_dict: dict[str, torch.Tensor]
+    vllm_config: VllmConfig,
+    kv_cache_config: "KVCacheConfig",
+    kv_caches_dict: dict[str, torch.Tensor],
+    output_copy_stream: torch.Stream,
 ) -> KVConnector:
     if not has_kv_transfer_group():
         # No-op connector.
         return NO_OP_KV_CONNECTOR
 
-    return ActiveKVConnector(vllm_config, kv_caches_dict)
+    return ActiveKVConnector(
+        vllm_config, kv_cache_config, kv_caches_dict, output_copy_stream
+    )
