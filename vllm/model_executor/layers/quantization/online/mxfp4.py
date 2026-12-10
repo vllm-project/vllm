@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from vllm.model_executor.kernels.linear import init_mxfp4_linear_kernel
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.oracle.base import moe_activation_override
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
@@ -165,6 +166,10 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         activation_quant_key: "QuantKey | None" = kMxfp4Dynamic,
     ):
         super().__init__(moe, activation_quant_key)
+        # The activation the self-quantizing backends (Humming, emulation) run
+        # while their weights are converted: the user's override, or None to
+        # keep their default.
+        self.moe_activation_override, _ = moe_activation_override()
         self.weight_block_size: list[int] = [1, MXFP4_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
         # Set in `_setup_kernel` for Triton backends.
@@ -234,6 +239,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = (
             convert_weight_to_mxfp4_moe_kernel_format(
                 mxfp4_backend=self.mxfp4_backend,
+                experts_cls=self.experts_cls,
                 layer=layer,
                 w13_weight=w13,
                 w2_weight=w2,
@@ -241,8 +247,8 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_weight_scale=w2_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
-                activation=self.moe.activation,
-                use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
+                activation_quant_key=self.moe_activation_override,
+                requested_activation_key=self.activation_quant_key,
             )
         )
 

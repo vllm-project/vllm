@@ -195,9 +195,6 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     monkeypatch.setattr(
         "vllm.config.get_current_vllm_config_or_none", lambda: vllm_config
     )
-    monkeypatch.setattr(
-        mxfp4_oracle, "get_current_vllm_config_or_none", lambda: vllm_config
-    )
     # What MI355X selects for these experts, without depending on the device
     # or AITER build the test runs on.
     monkeypatch.setattr(

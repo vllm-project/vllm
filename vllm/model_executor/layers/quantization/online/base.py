@@ -13,6 +13,7 @@ from vllm.config.quantization import (
     _ONLINE_SHORTHANDS,
     QuantizationConfigArgs,
     QuantSpec,
+    layer_target_spec_scope,
 )
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
@@ -509,6 +510,21 @@ class OnlineQuantizationConfig(QuantizationConfig):
             table,
         )
 
+    def get_activation_override(
+        self, layer_cls: type[torch.nn.Module], prefix: str
+    ) -> QuantSpec | None:
+        """Return this layer's explicit activation override, including `null`."""
+        if self.args.targets is not None:
+            matched = self._resolve_targets_quant_method_metadata(prefix, layer_cls)
+            spec = matched[3] if matched is not None else None
+        elif issubclass(layer_cls, RoutedExperts):
+            spec = self.args.moe
+        elif issubclass(layer_cls, (LinearBase, ParallelLMHead)):
+            spec = self.args.linear
+        else:
+            return None
+        return spec if spec is not None and "activation" in spec.fields_set else None
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> "QuantizeMethodBase | None":
@@ -533,17 +549,23 @@ class OnlineQuantizationConfig(QuantizationConfig):
                         "VLLM_RELOAD_MODE=direct"
                     )
                 return method
+            kwargs: dict[str, Any] = {}
             if isinstance(layer, RoutedExperts):
                 assert issubclass(quant_method_cls, OnlineMoEMethodBase)
                 # `quant_spec.activation` is the key resolved for this layer
                 # (its method default, or `quantization_config.moe.activation`),
                 # which the MoE oracle uses to select a backend.
-                return quant_method_cls(
-                    moe=layer.moe_config, activation_quant_key=quant_spec.activation
-                )
+                kwargs["activation_quant_key"] = quant_spec.activation
+                if quant_method_cls is Mxfp4OnlineMoEMethod:
+                    # The normalized spec also marks an inferred default explicit.
+                    # The MXFP4 method also reads the user override while it
+                    # converts weights, so expose this layer's `targets` spec.
+                    override = self.get_activation_override(type(layer), prefix)
+                    with layer_target_spec_scope(override):
+                        return quant_method_cls(moe=layer.moe_config, **kwargs)
+                return quant_method_cls(moe=layer.moe_config, **kwargs)
 
             assert issubclass(quant_method_cls, OnlineLinearBase)
-            kwargs = {}
             if quant_method_cls.accepts_activation_override:
                 kwargs["activation_quant_key"] = quant_spec.activation
             if quant_spec.hadamard_size is not None:
