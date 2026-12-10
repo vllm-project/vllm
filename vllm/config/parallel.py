@@ -173,13 +173,13 @@ class PCLBConfig:
     """Predict-and-correct expert load balancing (PCLB) options."""
 
     predict_load: bool = False
-    """Load-time zero-data EP expert dispersion via parameter-free CKA^2
-    cross-layer routing subspaces and the Plackett-Mehler bivariate normal
-    co-activation kernel (kK=0: zero redundant expert slots, zero extra HBM,
-    zero runtime overhead, and bit-equivalent MoE outputs).
+    """Load-time, zero-data EP expert dispersion (strictly ``kK=0``).
 
-    Works standalone with Static EP (``enable_eplb=False``) and requires
-    ``num_redundant_experts`` to be unset or ``0`` (no ``kk`` replica slots)."""
+    Estimates per-layer expert routing correlations from checkpoint
+    ``gate.weight`` via shared cross-layer routing covariance, minimizes
+    intra-rank variance via 2-opt, and synchronously permutes router and
+    expert FFN weights once at load time (zero extra HBM, zero runtime
+    overhead, bit-equivalent outputs)."""
 
 
 @config
