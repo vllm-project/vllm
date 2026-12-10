@@ -282,236 +282,230 @@ class ErgoGlobalAttnKernel:
             ),
         )
         # Idle clusters just exit: an exiting CTA counts as a PDL trigger.
-        if cluster_idx < active_clusters:
-            alloc = cutlass.memory.SmemAllocator()
-            data_ptr = alloc.allocate(self.smem_bytes, byte_alignment=1024)
-            s_tile_rows = alloc.allocate_tensor(
-                Uint32, cute.make_layout(MAX_TILES), byte_alignment=4
-            )
-            s_tmem_base = alloc.allocate_tensor(
-                Int32, cute.make_layout(1), byte_alignment=8
-            )
-            s_is_last = alloc.allocate_tensor(
-                Int32, cute.make_layout(1), byte_alignment=4
-            )
-            # (active_clusters, cluster_idx) for the merge tail: re-read from
-            # SMEM rather than held in registers across the setmaxnreg changes.
-            s_merge_meta = alloc.allocate_tensor(
-                Int32, cute.make_layout(2), byte_alignment=4
-            )
-            b_fp8_kfull = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
-            b_fp8_kempty = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
-            b_fp8_vfull = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
-            b_fp8_vempty = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
-            b_kfull = alloc.allocate_array(Int64, K_STAGES, byte_alignment=8)
-            b_kempty = alloc.allocate_array(Int64, K_STAGES, byte_alignment=8)
-            b_vfull = alloc.allocate_array(Int64, V_STAGES, byte_alignment=8)
-            b_vempty = alloc.allocate_array(Int64, V_STAGES, byte_alignment=8)
-            b_sfull = alloc.allocate_array(Int64, 2, byte_alignment=8)
-            b_pfull = alloc.allocate_array(Int64, 2, byte_alignment=8)
-            b_pfull_hi = alloc.allocate_array(Int64, 2, byte_alignment=8)
-            b_odone = alloc.allocate_array(Int64, 2, byte_alignment=8)
-            b_qfull = alloc.allocate_array(Int64, 1, byte_alignment=8)
-            b_ofinal = alloc.allocate_array(Int64, 1, byte_alignment=8)
-            b_recv = alloc.allocate_array(Int64, 1, byte_alignment=8)
+        if cluster_idx >= active_clusters:
+            nvvm.exit()
 
-            smem = Int32(data_ptr.toint())  # MMA descriptor addresses
-            soft_threads = self.soft_warps * 32
-            total_ctas = self.num_clusters * self.cluster_size
-            # Fewer active clusters than num_clusters means <= 1 tile per CTA.
-            # Otherwise the first total_tiles % total_ctas CTAs take one extra
-            # tile, so the PDL-gated last tile (on the last CTA) never waits
-            # behind an extra one.
-            first_tile = cta_idx
-            num_tiles = Int32(cta_idx < total_tiles)
-            if active_clusters == Int32(self.num_clusters):
-                base_t = total_tiles // Int32(total_ctas)
-                rem_t = total_tiles % Int32(total_ctas)
-                if cta_idx < rem_t:
-                    first_tile = cta_idx * (base_t + Int32(1))
-                    num_tiles = base_t + Int32(1)
-                else:
-                    first_tile = (
-                        rem_t * (base_t + Int32(1)) + (cta_idx - rem_t) * base_t
-                    )
-                    num_tiles = base_t
+        alloc = cutlass.memory.SmemAllocator()
+        data_ptr = alloc.allocate(self.smem_bytes, byte_alignment=1024)
+        s_tile_rows = alloc.allocate_tensor(
+            Uint32, cute.make_layout(MAX_TILES), byte_alignment=4
+        )
+        s_tmem_base = alloc.allocate_tensor(
+            Int32, cute.make_layout(1), byte_alignment=8
+        )
+        s_is_last = alloc.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
+        # (active_clusters, cluster_idx) for the merge tail: re-read from
+        # SMEM rather than held in registers across the setmaxnreg changes.
+        s_merge_meta = alloc.allocate_tensor(
+            Int32, cute.make_layout(2), byte_alignment=4
+        )
+        b_fp8_kfull = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
+        b_fp8_kempty = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
+        b_fp8_vfull = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
+        b_fp8_vempty = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
+        b_kfull = alloc.allocate_array(Int64, K_STAGES, byte_alignment=8)
+        b_kempty = alloc.allocate_array(Int64, K_STAGES, byte_alignment=8)
+        b_vfull = alloc.allocate_array(Int64, V_STAGES, byte_alignment=8)
+        b_vempty = alloc.allocate_array(Int64, V_STAGES, byte_alignment=8)
+        b_sfull = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        b_pfull = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        b_pfull_hi = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        b_odone = alloc.allocate_array(Int64, 2, byte_alignment=8)
+        b_qfull = alloc.allocate_array(Int64, 1, byte_alignment=8)
+        b_ofinal = alloc.allocate_array(Int64, 1, byte_alignment=8)
+        b_recv = alloc.allocate_array(Int64, 1, byte_alignment=8)
 
-            if warp == Int32(CTRL_WARP0):  # idle warp
-                with cute.arch.elect_one():
-                    nvvm.prefetch(kv_tmap.get_ptr().ir_value(), tensormap=True)
-            if warp == Int32(TMA_K_WARP):
-                self._cache_block_table(
-                    block_table, s_tile_rows, lane, num_tiles, first_tile
+        smem = Int32(data_ptr.toint())  # MMA descriptor addresses
+        soft_threads = self.soft_warps * 32
+        total_ctas = self.num_clusters * self.cluster_size
+        # Fewer active clusters than num_clusters means <= 1 tile per CTA.
+        # Otherwise the first total_tiles % total_ctas CTAs take one extra
+        # tile, so the PDL-gated last tile (on the last CTA) never waits
+        # behind an extra one.
+        first_tile = cta_idx
+        num_tiles = Int32(cta_idx < total_tiles)
+        if active_clusters == Int32(self.num_clusters):
+            base_t = total_tiles // Int32(total_ctas)
+            rem_t = total_tiles % Int32(total_ctas)
+            if cta_idx < rem_t:
+                first_tile = cta_idx * (base_t + Int32(1))
+                num_tiles = base_t + Int32(1)
+            else:
+                first_tile = rem_t * (base_t + Int32(1)) + (cta_idx - rem_t) * base_t
+                num_tiles = base_t
+
+        if warp == Int32(CTRL_WARP0):  # idle warp
+            with cute.arch.elect_one():
+                nvvm.prefetch(kv_tmap.get_ptr().ir_value(), tensormap=True)
+        if warp == Int32(TMA_K_WARP):
+            self._cache_block_table(
+                block_table, s_tile_rows, lane, num_tiles, first_tile
+            )
+        if warp == Int32(TMA_V_WARP):
+            with cute.arch.elect_one():
+                s_merge_meta[0] = active_clusters
+                s_merge_meta[1] = cluster_idx
+                for s in cutlass.range_constexpr(FP8_STAGES):
+                    cute.arch.mbarrier_init(b_fp8_kfull + s, 1)
+                    cute.arch.mbarrier_init(b_fp8_kempty + s, DEQ_WARPS * 32)
+                    cute.arch.mbarrier_init(b_fp8_vfull + s, 1)
+                    cute.arch.mbarrier_init(b_fp8_vempty + s, DEQ_WARPS * 32)
+                for s in cutlass.range_constexpr(K_STAGES):
+                    cute.arch.mbarrier_init(b_kfull + s, DEQ_WARPS * 32)
+                    cute.arch.mbarrier_init(b_kempty + s, 1)
+                for s in cutlass.range_constexpr(V_STAGES):
+                    cute.arch.mbarrier_init(b_vfull + s, DEQ_WARPS * 32)
+                    cute.arch.mbarrier_init(b_vempty + s, 1)
+                for b in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(b_sfull + b, 1)
+                    cute.arch.mbarrier_init(b_pfull + b, soft_threads)
+                    cute.arch.mbarrier_init(b_pfull_hi + b, soft_threads)
+                    cute.arch.mbarrier_init(b_odone + b, 1)
+                cute.arch.mbarrier_init(b_qfull, soft_threads)
+                cute.arch.mbarrier_init(b_ofinal, 1)
+                cute.arch.mbarrier_init(b_recv, 1)
+                cute.arch.mbarrier_init_fence()
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    b_recv, (self.cluster_size - 1) * self.peer_bytes
                 )
-            if warp == Int32(TMA_V_WARP):
-                with cute.arch.elect_one():
-                    s_merge_meta[0] = active_clusters
-                    s_merge_meta[1] = cluster_idx
-                    for s in cutlass.range_constexpr(FP8_STAGES):
-                        cute.arch.mbarrier_init(b_fp8_kfull + s, 1)
-                        cute.arch.mbarrier_init(b_fp8_kempty + s, DEQ_WARPS * 32)
-                        cute.arch.mbarrier_init(b_fp8_vfull + s, 1)
-                        cute.arch.mbarrier_init(b_fp8_vempty + s, DEQ_WARPS * 32)
-                    for s in cutlass.range_constexpr(K_STAGES):
-                        cute.arch.mbarrier_init(b_kfull + s, DEQ_WARPS * 32)
-                        cute.arch.mbarrier_init(b_kempty + s, 1)
-                    for s in cutlass.range_constexpr(V_STAGES):
-                        cute.arch.mbarrier_init(b_vfull + s, DEQ_WARPS * 32)
-                        cute.arch.mbarrier_init(b_vempty + s, 1)
-                    for b in cutlass.range_constexpr(2):
-                        cute.arch.mbarrier_init(b_sfull + b, 1)
-                        cute.arch.mbarrier_init(b_pfull + b, soft_threads)
-                        cute.arch.mbarrier_init(b_pfull_hi + b, soft_threads)
-                        cute.arch.mbarrier_init(b_odone + b, 1)
-                    cute.arch.mbarrier_init(b_qfull, soft_threads)
-                    cute.arch.mbarrier_init(b_ofinal, 1)
-                    cute.arch.mbarrier_init(b_recv, 1)
-                    cute.arch.mbarrier_init_fence()
-                    cute.arch.mbarrier_arrive_and_expect_tx(
-                        b_recv, (self.cluster_size - 1) * self.peer_bytes
-                    )
-            cute.arch.barrier()
+        cute.arch.barrier()
 
-            new_from = seq_len - self.q_tokens
-            tmem_bar_threads = 32 * (self.soft_warps + 1)
+        new_from = seq_len - self.q_tokens
+        tmem_bar_threads = 32 * (self.soft_warps + 1)
 
-            # Peers' bulk copies into recv start once every thread of the cluster
-            # has arrived. recv overlays the FP8 ring and BF16 K: the TMA, dequant
-            # and MMA warps (their writers and readers) arrive only when done.
-            tma_args = (
+        # Peers' bulk copies into recv start once every thread of the cluster
+        # has arrived. recv overlays the FP8 ring and BF16 K: the TMA, dequant
+        # and MMA warps (their writers and readers) arrive only when done.
+        tma_args = (
+            data_ptr,
+            kv_tmap.get_ptr(),
+            block_table,
+            s_tile_rows,
+            num_tiles,
+            first_tile,
+        )
+        if warp == Int32(TMA_K_WARP):
+            cute.arch.setmaxregister_decrease(REG_CTRL)
+            self._tma_loop(*tma_args, new_from, b_fp8_kfull, b_fp8_kempty, 0)
+            cute.arch.cluster_arrive()
+        elif warp == Int32(TMA_V_WARP):
+            cute.arch.setmaxregister_decrease(REG_CTRL)
+            self._tma_loop(*tma_args, new_from, b_fp8_vfull, b_fp8_vempty, 1)
+            cute.arch.cluster_arrive()
+        elif warp == Int32(MMA_WARP):
+            cute.arch.setmaxregister_decrease(REG_CTRL)
+            cute.arch.griddepcontrol_wait()
+            tcgen05.alloc(s_tmem_base.iterator)
+            cute.arch.relinquish_tmem_alloc_permit()
+            tcgen05.fence_before_thread_sync()
+            cute.arch.barrier_arrive(
+                barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads
+            )
+            tbase = s_tmem_base[0]
+            if num_tiles > Int32(0):
+                cute.arch.mbarrier_wait(b_qfull, 0)
+                tcgen05.fence_after_thread_sync()
+                # S is double-buffered: QK of tile i + 1 runs ahead of PV of
+                # tile i.
+                qk_bars = (b_kfull, b_kempty, b_sfull)
+                pv_bars = (b_vfull, b_vempty, b_pfull, b_pfull_hi)
+                self._issue_qk(smem, tbase, Int32(0), *qk_bars)
+                for i in range(num_tiles - 1):
+                    self._issue_qk(smem, tbase, i + 1, *qk_bars)
+                    b_done = b_odone + i % 2
+                    self._issue_pv(smem, tbase, i, Int32(i > 0), *pv_bars, b_done)
+                last = num_tiles - 1
+                self._issue_pv(smem, tbase, last, Int32(last > 0), *pv_bars, b_ofinal)
+                # Merge buffers overlay BF16 K: the last MMA must be done.
+                cute.arch.mbarrier_wait(b_ofinal, 0)
+            cute.arch.cluster_arrive()
+        elif warp >= Int32(CTRL_WARP0):  # idle
+            cute.arch.setmaxregister_decrease(REG_CTRL)
+            cute.arch.cluster_arrive_relaxed()
+        elif warp >= Int32(DEQ_V_WARP0):
+            cute.arch.setmaxregister_decrease(REG_DEQ)
+            self._dequant_loop(
                 data_ptr,
-                kv_tmap.get_ptr(),
-                block_table,
-                s_tile_rows,
+                warp - Int32(DEQ_V_WARP0),
+                lane,
                 num_tiles,
                 first_tile,
+                seq_len,
+                b_fp8_vfull,
+                b_fp8_vempty,
+                b_vfull,
+                b_vempty,
+                1,
             )
-            if warp == Int32(TMA_K_WARP):
-                cute.arch.setmaxregister_decrease(REG_CTRL)
-                self._tma_loop(*tma_args, new_from, b_fp8_kfull, b_fp8_kempty, 0)
-                cute.arch.cluster_arrive()
-            elif warp == Int32(TMA_V_WARP):
-                cute.arch.setmaxregister_decrease(REG_CTRL)
-                self._tma_loop(*tma_args, new_from, b_fp8_vfull, b_fp8_vempty, 1)
-                cute.arch.cluster_arrive()
-            elif warp == Int32(MMA_WARP):
-                cute.arch.setmaxregister_decrease(REG_CTRL)
-                cute.arch.griddepcontrol_wait()
-                tcgen05.alloc(s_tmem_base.iterator)
-                cute.arch.relinquish_tmem_alloc_permit()
-                tcgen05.fence_before_thread_sync()
-                cute.arch.barrier_arrive(
-                    barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads
-                )
-                tbase = s_tmem_base[0]
-                if num_tiles > Int32(0):
-                    cute.arch.mbarrier_wait(b_qfull, 0)
-                    tcgen05.fence_after_thread_sync()
-                    # S is double-buffered: QK of tile i + 1 runs ahead of PV of
-                    # tile i.
-                    qk_bars = (b_kfull, b_kempty, b_sfull)
-                    pv_bars = (b_vfull, b_vempty, b_pfull, b_pfull_hi)
-                    self._issue_qk(smem, tbase, Int32(0), *qk_bars)
-                    for i in range(num_tiles - 1):
-                        self._issue_qk(smem, tbase, i + 1, *qk_bars)
-                        b_done = b_odone + i % 2
-                        self._issue_pv(smem, tbase, i, Int32(i > 0), *pv_bars, b_done)
-                    last = num_tiles - 1
-                    self._issue_pv(
-                        smem, tbase, last, Int32(last > 0), *pv_bars, b_ofinal
-                    )
-                    # Merge buffers overlay BF16 K: the last MMA must be done.
-                    cute.arch.mbarrier_wait(b_ofinal, 0)
-                cute.arch.cluster_arrive()
-            elif warp >= Int32(CTRL_WARP0):  # idle
-                cute.arch.setmaxregister_decrease(REG_CTRL)
-                cute.arch.cluster_arrive_relaxed()
-            elif warp >= Int32(DEQ_V_WARP0):
-                cute.arch.setmaxregister_decrease(REG_DEQ)
-                self._dequant_loop(
-                    data_ptr,
-                    warp - Int32(DEQ_V_WARP0),
-                    lane,
-                    num_tiles,
-                    first_tile,
-                    seq_len,
-                    b_fp8_vfull,
-                    b_fp8_vempty,
-                    b_vfull,
-                    b_vempty,
-                    1,
-                )
-                cute.arch.fence_view_async_shared()
-                cute.arch.cluster_arrive()
-            elif warp >= Int32(DEQ_K_WARP0):
-                cute.arch.setmaxregister_decrease(REG_DEQ)
-                self._dequant_loop(
-                    data_ptr,
-                    warp - Int32(DEQ_K_WARP0),
-                    lane,
-                    num_tiles,
-                    first_tile,
-                    seq_len,
-                    b_fp8_kfull,
-                    b_fp8_kempty,
-                    b_kfull,
-                    b_kempty,
-                    0,
-                )
-                cute.arch.fence_view_async_shared()
-                cute.arch.cluster_arrive()
-            elif warp >= Int32(self.soft_warps):  # idle: q_rows fill fewer warps
-                cute.arch.setmaxregister_increase(REG_SOFT)
-                cute.arch.cluster_arrive_relaxed()
-            else:
-                cute.arch.setmaxregister_increase(REG_SOFT)
-                cute.arch.cluster_arrive_relaxed()
-                cute.arch.griddepcontrol_wait()
-                cute.arch.barrier(
-                    barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads
-                )
-                tcgen05.fence_after_thread_sync()
-                self._softmax(
-                    data_ptr,
-                    s_tmem_base[0],
-                    q,
-                    warp,
-                    lane,
-                    num_tiles,
-                    first_tile,
-                    new_from,
-                    scale_log2,
-                    (b_qfull, b_sfull, b_pfull, b_pfull_hi, b_odone, b_ofinal),
-                )
-
-            cute.arch.griddepcontrol_launch_dependents()
             cute.arch.fence_view_async_shared()
-            tcgen05.fence_before_thread_sync()
-            cute.arch.barrier()
-            if warp == Int32(MMA_WARP):
-                tcgen05.fence_after_thread_sync()
-                tcgen05.dealloc()
-
-            # One register size for every warp, so the merge tail compiles once
-            # at 128 registers without spills.
-            if warp < Int32(SOFT_WARPS):
-                cute.arch.setmaxregister_decrease(REG_MERGE)
-            else:
-                cute.arch.setmaxregister_increase(REG_MERGE)
-            self._merge_tail(
+            cute.arch.cluster_arrive()
+        elif warp >= Int32(DEQ_K_WARP0):
+            cute.arch.setmaxregister_decrease(REG_DEQ)
+            self._dequant_loop(
                 data_ptr,
-                b_recv,
-                s_is_last,
-                thread_idx,
+                warp - Int32(DEQ_K_WARP0),
+                lane,
+                num_tiles,
+                first_tile,
+                seq_len,
+                b_fp8_kfull,
+                b_fp8_kempty,
+                b_kfull,
+                b_kempty,
+                0,
+            )
+            cute.arch.fence_view_async_shared()
+            cute.arch.cluster_arrive()
+        elif warp >= Int32(self.soft_warps):  # idle: q_rows fill fewer warps
+            cute.arch.setmaxregister_increase(REG_SOFT)
+            cute.arch.cluster_arrive_relaxed()
+        else:
+            cute.arch.setmaxregister_increase(REG_SOFT)
+            cute.arch.cluster_arrive_relaxed()
+            cute.arch.griddepcontrol_wait()
+            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
+            tcgen05.fence_after_thread_sync()
+            self._softmax(
+                data_ptr,
+                s_tmem_base[0],
+                q,
                 warp,
                 lane,
-                cta_rank,
-                s_merge_meta[1],
-                s_merge_meta[0],
-                out,
-                workspace,
-                v_scale,
+                num_tiles,
+                first_tile,
+                new_from,
+                scale_log2,
+                (b_qfull, b_sfull, b_pfull, b_pfull_hi, b_odone, b_ofinal),
             )
+
+        cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.fence_view_async_shared()
+        tcgen05.fence_before_thread_sync()
+        cute.arch.barrier()
+        if warp == Int32(MMA_WARP):
+            tcgen05.fence_after_thread_sync()
+            tcgen05.dealloc()
+
+        # One register size for every warp, so the merge tail compiles once
+        # at 128 registers without spills.
+        if warp < Int32(SOFT_WARPS):
+            cute.arch.setmaxregister_decrease(REG_MERGE)
+        else:
+            cute.arch.setmaxregister_increase(REG_MERGE)
+        self._merge_tail(
+            data_ptr,
+            b_recv,
+            s_is_last,
+            thread_idx,
+            warp,
+            lane,
+            cta_rank,
+            s_merge_meta[1],
+            s_merge_meta[0],
+            out,
+            workspace,
+            v_scale,
+        )
 
     def _smem_views(self, data_ptr) -> SimpleNamespace:
         def view(dtype, offset, layout):
