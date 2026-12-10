@@ -123,7 +123,6 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
     builder.dcp_world_size = 1
     builder.compress_ratio = 16
     builder.kernel_block_size = None
-    builder.num_sms = num_sms
     builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
     builder.kv_cache_spec = SimpleNamespace(num_states=64)
     metadata = DeepseekV32IndexerMetadata(
