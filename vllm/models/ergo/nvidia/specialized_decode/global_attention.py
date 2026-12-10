@@ -50,7 +50,6 @@ from cutlass.experimental.cuda import (
 )
 
 from vllm.cute_utils import _tcgen05 as tcgen05
-from vllm.cute_utils import cvt
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import (
     assert_not_capturing,
 )
@@ -698,21 +697,26 @@ class ErgoGlobalAttnKernel:
                 tcgen05.wait_st()
         return delta, neg_max, row_sum
 
-    def _exp_store_p(self, scores, tmem_lane0, s_col, row_sum, p_frag, p_lo_full_mbar):
+    def _exp_store_p(self, scores, tmem_lane0, s_col, row_sum, p_lo_full_mbar):
         """P = exp2(scores) as BF16 over S's first 64 columns; PV of keys
         [0, 64) starts once the first half is stored. `scores(k)` gives keys
         k, k + 1. Each branch inlines its own copy: the unmasked one stays a
         fused FMA -> exp2 stream with no score array."""
+        p = cute.make_rmem_tensor(cute.make_layout((8,)), Float32)
+        p_bf16 = cute.make_rmem_tensor(cute.make_layout((32,)), BFloat16)
         sum0 = Float32(0.0)
         sum1 = Float32(0.0)
         for c in range(4):
-            for e in range(16):
-                x0, x1 = scores(32 * c + 2 * e)
-                p0 = cute.math.exp2(x0, fastmath=True)
-                p1 = cute.math.exp2(x1, fastmath=True)
-                sum0, sum1 = cute.arch.add_packed_f32x2((sum0, sum1), (p0, p1))
-                p_frag[e] = cvt.fp32x2_to_bf16x2(p0, p1).bitcast(Float32)
-            tcgen05.st(tmem_lane0, s_col + 16 * c, "32x32b", 16, p_frag)
+            for g in range(4):  # 8 keys at a time keeps few FP32 values live
+                for e in range(0, 8, 2):
+                    x0, x1 = scores(32 * c + 8 * g + e)
+                    p[e] = cute.math.exp2(x0, fastmath=True)
+                    p[e + 1] = cute.math.exp2(x1, fastmath=True)
+                    sum0, sum1 = cute.arch.add_packed_f32x2(
+                        (sum0, sum1), (p[e], p[e + 1])
+                    )
+                cute.local_tile(p_bf16, (8,), (g,)).store(p.load().to(BFloat16))
+            tcgen05.st(tmem_lane0, s_col + 16 * c, "32x32b", 16, p_bf16)
             if c == 1:
                 tcgen05.wait_st()
                 tcgen05.fence_before_thread_sync()
@@ -779,7 +783,6 @@ class ErgoGlobalAttnKernel:
             neg_max = Float32(0.0)  # -(running max), log2 domain
             row_sum = Float32(0.0)
             s = cute.make_rmem_tensor(cute.make_layout((TILE,)), Float32)
-            p_frag = cute.make_rmem_tensor(cute.make_layout((16,)), Float32)
             row_lim = new_from + token  # causal: last key this row sees
 
             for i in range(num_tiles):
@@ -847,7 +850,6 @@ class ErgoGlobalAttnKernel:
                         tmem_lane0,
                         s_col,
                         row_sum,
-                        p_frag,
                         p_lo_full_mbar + b,
                     )
                 else:
@@ -872,7 +874,7 @@ class ErgoGlobalAttnKernel:
                         )
 
                     row_sum = self._exp_store_p(
-                        scaled, tmem_lane0, s_col, row_sum, p_frag, p_lo_full_mbar + b
+                        scaled, tmem_lane0, s_col, row_sum, p_lo_full_mbar + b
                     )
                 tcgen05.wait_st()
                 tcgen05.fence_before_thread_sync()
