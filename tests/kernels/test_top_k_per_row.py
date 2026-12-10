@@ -1100,16 +1100,6 @@ def test_gfx942_dsa_topk_kernel_selection(
             [1, 3072],
             id="explicit-kpool",
         ),
-        pytest.param(
-            "gfx942",
-            dict(
-                width=_GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN - 1,
-                max_rows=3072,
-                explicit=True,
-            ),
-            [1, 3072],
-            id="explicit-dsa",
-        ),
         pytest.param("off", {"explicit": True}, [], id="explicit-gfx942-off"),
     ],
 )

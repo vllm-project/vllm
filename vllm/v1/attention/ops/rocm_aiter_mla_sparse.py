@@ -1410,6 +1410,8 @@ class Gfx942FlyDslDecodeTopKKernel(
 ):
     """Warm the FlyDSL decode top-k that MI300X/MI325X run for DSA decode.
 
+    The kpool indexer also runs it on an explicit `aiter` backend.
+
     Full decode graphs build it during capture. Any other decode step picks it
     from the batch's context length, so without warmup the first one at 16K+
     context builds it mid-step. AITER builds one module for few rows and one
