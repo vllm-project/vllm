@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.amd import (
     model as _qwen4_exp_model,  # noqa: F401
@@ -514,6 +515,162 @@ def test_qsa_mqa_paged_matches_reference(
     torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
 
 
+def _flydsl_scorer_unavailable() -> bool:
+    if not current_platform.is_rocm() or qsa_ops.get_cdna_version() != 4:
+        return True
+    try:
+        import aiter.ops.qsa  # noqa: F401
+        from aiter.ops.flydsl.kernels.mqa_logits import (  # noqa: F401
+            qsa_flydsl_layout,
+        )
+    except ImportError:
+        return True
+    return False
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    _flydsl_scorer_unavailable(), reason="needs gfx950 and AITER's FlyDSL QSA scorer"
+)
+@pytest.mark.parametrize("case", ["pool", "view", "bounded"])
+def test_qsa_flydsl_layout_scores_match_reference(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """AITER's scorer with `allow_flydsl` over `_flydsl_layout`'s 16-row pages
+    runs its FlyDSL kernel and matches the reference: for a contiguous cache
+    pool, for a cache view it first gathers ("view", with invalid pages past a
+    request's visible columns), and for a column bound below the page-table
+    capacity ("bounded")."""
+    import aiter.ops.qsa as aiter_qsa
+
+    calls = []
+    flydsl_scores = aiter_qsa.qsa_paged_mqa_logits_flydsl
+
+    def counted_scores(*args, **kwargs):
+        calls.append(1)
+        return flydsl_scores(*args, **kwargs)
+
+    monkeypatch.setattr(aiter_qsa, "qsa_paged_mqa_logits_flydsl", counted_scores)
+    set_random_seed(0)
+    # Qwen4MoE's indexer: 4 heads of 128, compress ratio 4. 32-row pages
+    # are read as two of the scorer's 16-row pages.
+    page_size, compress_ratio, table_width, head_dim = 32, 4, 16, 128
+    positions = [range(1700, 2000), range(860, 900)]
+    lengths = torch.tensor([2000, 900], device="cuda", dtype=torch.int32)
+    token_to_req = torch.tensor(
+        [r for r, p in enumerate(positions) for _ in p],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    query_positions = torch.tensor(
+        [i for p in positions for i in p], device="cuda", dtype=torch.int64
+    )
+    num_pages = lengths.numel() * table_width + 8
+    q = _indexer_tensor((token_to_req.numel(), 4, head_dim), "bf16")
+    k_cache = _indexer_tensor((num_pages, page_size, 1, 2 * head_dim), "bf16")
+    k_cache = k_cache[..., head_dim:] if case == "view" else k_cache[..., :head_dim]
+    if case != "view":
+        k_cache = k_cache.contiguous()
+    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32)[
+        : lengths.numel() * table_width
+    ].view(lengths.numel(), table_width)
+    reference_table = page_table.clone()
+    if case == "view":
+        # Request 1 sees 225 blocks (pages 0-7); the gather maps these to -1.
+        page_table[1, 12] = -1
+        page_table[1, 13] = num_pages + 5
+    num_columns = 500 if case == "bounded" else table_width * page_size
+
+    layout = qsa_ops._flydsl_layout(q, k_cache, page_table, compress_ratio)
+    assert layout is not None
+    logits, visible_blocks = aiter_qsa.qsa_paged_mqa_logits(
+        q,
+        *layout,
+        token_to_req,
+        query_positions,
+        lengths,
+        compress_ratio,
+        max_columns=num_columns,
+        stacked_decode=True,
+        allow_flydsl=True,
+    )
+
+    assert calls == [1]
+    expected_visible = torch.minimum(
+        (query_positions + 1) // compress_ratio,
+        lengths[token_to_req.long()] // compress_ratio,
+    ).to(torch.int32)
+    torch.testing.assert_close(visible_blocks, expected_visible, rtol=0, atol=0)
+    columns = torch.arange(logits.shape[1], device="cuda")
+    logits = logits.masked_fill(columns >= expected_visible[:, None], -torch.inf)
+    expected = _qsa_mqa_paged_reference(
+        q, k_cache, reference_table, token_to_req, expected_visible
+    )[:, : logits.shape[1]]
+    torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    _flydsl_scorer_unavailable(), reason="needs gfx950 and AITER's QSA scorer"
+)
+@pytest.mark.parametrize("aiter_enabled", [True, False], ids=["aiter", "no_aiter"])
+def test_qsa_select_takes_flydsl_layout_for_prefill_only(
+    monkeypatch: pytest.MonkeyPatch, aiter_enabled: bool
+) -> None:
+    """Decode batches are scored without the FlyDSL layout however many rows
+    they hold (large or MTP batches); prefill batches build it over only the
+    pages the scored columns reach. With AITER disabled (the default), both
+    score with the Triton kernel."""
+    layouts = []
+    triton_calls = []
+
+    def record_layout(q, k_cache, page_table, compress_ratio):
+        layouts.append(page_table.shape)
+        return None
+
+    real_mqa_paged = qsa_ops.qsa_mqa_paged
+
+    def mqa_paged(*args, **kwargs):
+        triton_calls.append(args[0].shape[0])
+        return real_mqa_paged(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_ops, "_flydsl_layout", record_layout)
+    monkeypatch.setattr(qsa_ops, "qsa_mqa_paged", mqa_paged)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(aiter_enabled)))
+    rocm_aiter_ops.refresh_env_variables()
+    try:
+        set_random_seed(0)
+        page_size, compress_ratio, table_width, rows = 16, 4, 64, 300
+        lengths = torch.full((rows,), 100, device="cuda", dtype=torch.int32)
+        num_pages = rows * table_width
+        args = (
+            _indexer_tensor((rows, 2, 32), "bf16"),
+            _indexer_tensor((num_pages, page_size, 1, 32), "bf16"),
+            torch.arange(num_pages, device="cuda", dtype=torch.int32).view(
+                rows, table_width
+            ),
+            torch.arange(rows, device="cuda", dtype=torch.int32),
+            (lengths - 1).long(),
+            lengths,
+            8,
+            compress_ratio,
+        )
+
+        qsa_ops.qsa_select_paged_tokens(*args, max_seq_len=100, has_prefill=False)
+        assert not layouts
+        qsa_ops.qsa_select_paged_tokens(*args, max_seq_len=100, has_prefill=True)
+    finally:
+        monkeypatch.undo()
+        rocm_aiter_ops.refresh_env_variables()
+    if aiter_enabled:
+        # 100 tokens are 25 compressed blocks: 2 pages of 16.
+        assert layouts == [(rows, 2)]
+        assert not triton_calls
+    else:
+        assert not layouts
+        assert triton_calls == [rows, rows]
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize("single_row_decode", [False, True], ids=["tiled", "rows"])
 @pytest.mark.parametrize(
@@ -544,6 +701,20 @@ def test_qsa_select_bounds_columns_to_max_seq_len(
         return real_mqa_paged(*args, **kwargs)
 
     monkeypatch.setattr(qsa_ops, "qsa_mqa_paged", mqa_paged)
+    # Where AITER's scorer is installed the scores come from its kernel, which
+    # takes the column bound as `max_columns`.
+    try:
+        import aiter.ops.qsa as aiter_qsa
+    except ImportError:
+        aiter_qsa = None
+    if aiter_qsa is not None:
+        real_aiter_logits = aiter_qsa.qsa_paged_mqa_logits
+
+        def aiter_logits(*args, **kwargs):
+            scored_columns.append(kwargs["max_columns"])
+            return real_aiter_logits(*args, **kwargs)
+
+        monkeypatch.setattr(aiter_qsa, "qsa_paged_mqa_logits", aiter_logits)
     set_random_seed(0)
     token_topk = 8
     num_columns = -(-64 // compress_ratio)
@@ -595,7 +766,7 @@ def test_qsa_select_bounds_columns_to_max_seq_len(
 
 @requires_qsa_kernels
 @pytest.mark.parametrize("cdna_version", [3, 4])
-@pytest.mark.parametrize("use_fp8", [False, True])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp16", "fp8"])
 @pytest.mark.parametrize(
     "num_rows,num_query_heads,num_kv_heads,page_size",
     [
@@ -627,7 +798,7 @@ def test_qsa_sparse_paged_attention_matches_reference(
     num_query_heads: int,
     num_kv_heads: int,
     page_size: int,
-    use_fp8: bool,
+    kv_dtype: str,
 ) -> None:
     # Every CDNA version's launch profile runs on any ROCm GPU.
     monkeypatch.setattr(qsa_ops, "get_cdna_version", lambda: cdna_version)
@@ -640,18 +811,17 @@ def test_qsa_sparse_paged_attention_matches_reference(
     indexer_budget = 2048
     indexer_compress_ratio = 4
     selection_width = indexer_budget + indexer_compress_ratio - 1
-    q = torch.randn(
-        num_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
-    )
+    dtype = torch.float16 if kv_dtype == "fp16" else torch.bfloat16
+    q = torch.randn(num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype)
     kv_cache = torch.randn(
         num_cache_blocks,
         page_size,
         num_kv_heads,
         2 * head_dim,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=dtype,
     )
-    if use_fp8:
+    if kv_dtype == "fp8":
         fp8_dtype = current_platform.fp8_dtype()
         # The kernel's contract is that the cache already holds values in
         # the attention dtype's numeric space; quantize the stored cache and

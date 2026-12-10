@@ -2,6 +2,9 @@
 sequence
   optional
     sequence
-      tag `\n<think>` text `</think>`
+      `\n`
+      token `<think>`
+      tokens excluding [`</think>`]
+      token `</think>`
       `\n`
   json({ answer: string })
