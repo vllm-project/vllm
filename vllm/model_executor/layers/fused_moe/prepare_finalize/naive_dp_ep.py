@@ -102,15 +102,6 @@ def _use_mxfp4_dispatch(
     return use_mxfp4_dispatch(num_tokens, a1.shape[1])
 
 
-def _packed_dispatch_manager():
-    """The EP group's all-gather/reduce-scatter all2all manager, which can
-    gather a packed dispatch buffer; None for any other manager."""
-    from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
-
-    manager = getattr(get_ep_group().device_communicator, "all2all_manager", None)
-    return manager if isinstance(manager, AgRsAll2AllManager) else None
-
-
 def _unwrap_scale_and_prepare_for_moe(
     scales: list[torch.Tensor] | None,
     quant_config: FusedMoEQuantConfig,
@@ -237,19 +228,22 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
 
         if not rocm_aiter_ops.is_fused_moe_fp4_dispatch_pack_enabled():
             return None
-        manager = _packed_dispatch_manager()
         # The layout only depends on shapes and dtypes, which every rank
         # shares, so all ranks take the same path.
         layout = pack.mxfp4_dispatch_layout(values, scales, topk_weights, topk_ids)
-        if manager is None or layout is None:
+        if layout is None:
             return None
-        buffer = pack.pack_mxfp4_dispatch(
-            values, scales, topk_weights, topk_ids, layout
+        # Packed only when the EP group would gather the four tensors one by
+        # one; as a BF16 view, which the all-gather backends take.
+        gathered = get_ep_group().dispatch_packed(
+            lambda: pack.pack_mxfp4_dispatch(
+                values, scales, topk_weights, topk_ids, layout
+            ).view(torch.bfloat16),
+            values.shape[0],
+            self.is_sequence_parallel,
         )
-        # Gathered as a BF16 view, which the all-gather backends take.
-        gathered = manager.dispatch_packed(
-            buffer.view(torch.bfloat16), self.is_sequence_parallel
-        )
+        if gathered is None:
+            return None
         a1q, a1q_scale, topk_weights, topk_ids = pack.unpack_mxfp4_dispatch(
             gathered, layout, values.dtype, scales.dtype
         )

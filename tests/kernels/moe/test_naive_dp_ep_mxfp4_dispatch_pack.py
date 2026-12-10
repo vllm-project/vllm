@@ -118,7 +118,7 @@ def test_layout_rejects(change):
     assert pack.mxfp4_dispatch_layout(values, scales, weights, ids) is None
 
 
-def _prepare(packed: bool, manager_ok: bool = True):
+def _prepare(packed: bool, gathered_packed: bool = True):
     torch.manual_seed(0)
     m, topk = 3, 9
     a1 = torch.randn(m, HIDDEN, dtype=torch.bfloat16)
@@ -126,8 +126,9 @@ def _prepare(packed: bool, manager_ok: bool = True):
     ids = torch.randint(0, 16, (m, topk), dtype=torch.int32)
     ep_group = MagicMock()
     ep_group.dispatch.side_effect = _gather
-    manager = MagicMock()
-    manager.dispatch_packed.side_effect = lambda t, sp: torch.cat([t] * NUM_RANKS)
+    ep_group.dispatch_packed.side_effect = lambda pack, n, sp: (
+        torch.cat([pack()] * NUM_RANKS) if gathered_packed else None
+    )
     pf = naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular()
     pf.mxfp4_dispatch = True  # set by the modular kernel for AITER experts
     ops = rocm_aiter_moe.rocm_aiter_ops
@@ -136,11 +137,6 @@ def _prepare(packed: bool, manager_ok: bool = True):
             (naive_dp_ep, "get_ep_group", lambda: ep_group),
             (naive_dp_ep, "_num_dispatched_tokens", lambda: 512),
             (naive_dp_ep, "current_platform", SimpleNamespace(is_rocm=lambda: True)),
-            (
-                naive_dp_ep,
-                "_packed_dispatch_manager",
-                lambda: manager if manager_ok else None,
-            ),
             (rocm_aiter_moe, "quantize_mxfp4_for_dispatch", _fake_quant),
             (pack, "pack_mxfp4_dispatch", _pack_reference),
             (pack, "unpack_mxfp4_dispatch", _unpack_reference),
@@ -161,19 +157,19 @@ def _prepare(packed: bool, manager_ok: bool = True):
             quant_config=SimpleNamespace(use_mxfp4_w4a4=True),
             defer_input_quant=True,
         )
-    return result, ep_group, manager
+    return result, ep_group
 
 
 def test_packed_prepare_matches_unpacked():
-    packed, ep_group, manager = _prepare(packed=True)
+    packed, ep_group = _prepare(packed=True)
     ep_group.dispatch.assert_not_called()
-    manager.dispatch_packed.assert_called_once()
-    (sent, _), _ = manager.dispatch_packed.call_args
-    assert sent.dtype == torch.bfloat16
+    ep_group.dispatch_packed.assert_called_once()
+    (pack_fn, num_tokens, _), _ = ep_group.dispatch_packed.call_args
+    assert num_tokens == 3 and pack_fn().dtype == torch.bfloat16
 
-    unpacked, ep_group, manager = _prepare(packed=False)
+    unpacked, ep_group = _prepare(packed=False)
     ep_group.dispatch.assert_called_once()
-    manager.dispatch_packed.assert_not_called()
+    ep_group.dispatch_packed.assert_not_called()
 
     assert packed[2] is None and unpacked[2] is None
     for i in (0, 1, 3, 4):
@@ -198,7 +194,7 @@ def test_packed_prepare_returns_through_the_common_tail():
         "_dispatch_packed_mxfp4",
         return_value=gathered,
     ):
-        result, ep_group, _ = _prepare(packed=True)
+        result, ep_group = _prepare(packed=True)
     ep_group.dispatch.assert_not_called()
     # Viewed back to the MXFP4 dtypes after the gather, like the separate
     # gathers' BF16 views.
@@ -207,10 +203,56 @@ def test_packed_prepare_returns_through_the_common_tail():
     assert result[3] is gathered[2] and result[4] is gathered[1]
 
 
-def test_packed_prepare_needs_ag_rs_manager():
-    _, ep_group, manager = _prepare(packed=True, manager_ok=False)
+def test_packed_prepare_falls_back_when_the_group_does_not_pack():
+    """The EP group declines (e.g. its gathers are grouped anyway): the four
+    tensors go through the regular dispatch."""
+    _, ep_group = _prepare(packed=True, gathered_packed=False)
+    ep_group.dispatch_packed.assert_called_once()
     ep_group.dispatch.assert_called_once()
-    manager.dispatch_packed.assert_not_called()
+
+
+@pytest.mark.parametrize("per_tensor", [True, False])
+def test_ag_rs_dispatch_packed_only_for_per_tensor_gathers(per_tensor):
+    """The all-gather/reduce-scatter manager packs only when the group's
+    all_gatherv would gather a list tensor by tensor; otherwise it does not
+    call pack."""
+    from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
+
+    manager = AgRsAll2AllManager.__new__(AgRsAll2AllManager)
+    group = MagicMock(rank_in_group=0)
+    group.device_communicator.all_gatherv_is_per_tensor.return_value = per_tensor
+    group.all_gatherv.side_effect = lambda t, dim, sizes: torch.cat([t] * len(sizes))
+    pack_fn = MagicMock(return_value=torch.ones(3, 4))
+    with (
+        patch.object(AgRsAll2AllManager, "_get_comm_group", return_value=group),
+        patch.object(AgRsAll2AllManager, "_get_sizes", return_value=[3, 3]),
+    ):
+        out = manager.dispatch_packed(pack_fn, 3)
+    group.device_communicator.all_gatherv_is_per_tensor.assert_called_once_with([3, 3])
+    if per_tensor:
+        pack_fn.assert_called_once()
+        assert out is not None and out.shape == (6, 4)
+    else:
+        pack_fn.assert_not_called()
+        group.all_gatherv.assert_not_called()
+        assert out is None
+
+
+@pytest.mark.parametrize(
+    "sizes, gate_sizes", [([4, 4, 4, 4], None), ([4, 1, 4, 4], [4, 1, 4, 4])]
+)
+def test_cuda_all_gatherv_is_per_tensor_follows_the_aiter_gate(sizes, gate_sizes):
+    """Equal sizes are passed to the AITER gate as None, as all_gatherv does."""
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    comm = CudaCommunicator.__new__(CudaCommunicator)
+    with patch.object(
+        CudaCommunicator, "_can_use_aiter_ag_rs", return_value=True
+    ) as gate:
+        assert comm.all_gatherv_is_per_tensor(sizes)
+    gate.assert_called_once_with(gate_sizes)
 
 
 def _random_inputs(m, hidden, topk, scale_rows):

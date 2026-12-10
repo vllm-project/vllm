@@ -1521,8 +1521,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # With VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH: pack the MXFP4 hidden states,
     # their scales and the topk ids and weights into one buffer, so each MoE
-    # layer does one all-gather instead of four. Bit-identical inputs to the
-    # experts. By default is disabled.
+    # layer does one all-gather instead of four. Only in steps whose gathers
+    # would run one by one (the AITER custom all-gather); NCCL / RCCL already
+    # group them. Bit-identical inputs to the experts. By default is disabled.
     "VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH_PACK": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_MOE_FP4_DISPATCH_PACK", "False").lower()
         in ("true", "1")
