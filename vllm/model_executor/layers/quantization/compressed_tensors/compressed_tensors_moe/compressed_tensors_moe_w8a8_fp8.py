@@ -51,6 +51,11 @@ from vllm.platforms import current_platform
 class CompressedTensorsW8A8Fp8MoEMethod(CompressedTensorsMoEMethod):
     """W8A8 FP8 MoE quantization using compressed tensors."""
 
+    @property
+    def supports_expert_substitution(self) -> bool:
+        # Weights and scales are allocated and repacked by physical expert row.
+        return True
+
     def __init__(
         self,
         weight_quant: QuantizationArgs,
