@@ -500,10 +500,10 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         breakable = is_breakable_cudagraph_enabled()
         if not vllm_config.model_config.enforce_eager:
-            if compilation.mode not in (None, CompilationMode.NONE):
+            if compilation.mode:
                 raise ValueError("Unlimited-OCR-2 currently requires compile mode NONE")
             compilation.mode = CompilationMode.NONE
-            if compilation.cudagraph_mode is None:
+            if config_utils.is_runtime_default(compilation.cudagraph_mode):
                 compilation.cudagraph_mode = (
                     CUDAGraphMode.FULL_AND_PIECEWISE
                     if breakable
@@ -2089,9 +2089,9 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
         compilation_config = vllm_config.compilation_config
-        if compilation_config.mode is None:
+        if config_utils.is_runtime_default(compilation_config.mode):
             compilation_config.mode = CompilationMode.NONE
-        if compilation_config.cudagraph_mode is None:
+        if config_utils.is_runtime_default(compilation_config.cudagraph_mode):
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
 

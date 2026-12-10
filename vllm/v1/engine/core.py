@@ -2310,8 +2310,13 @@ class EngineCoreProc(EngineCore):
     ):
         """Input socket IO thread."""
         # Msgpack serialization decoding with optional tensor IPC receiver.
+        # An in-process worker reads prompt embeddings from pinned memory.
+        config = self.vllm_config
         add_request_decoder = MsgpackDecoder(
-            EngineCoreRequest, oob_tensor_provider=self.tensor_ipc_receiver
+            EngineCoreRequest,
+            share_mem=not config.model_config.enable_prompt_embeds
+            or config.parallel_config.distributed_executor_backend != "uni",
+            oob_tensor_provider=self.tensor_ipc_receiver,
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
 
@@ -2341,6 +2346,11 @@ class EngineCoreProc(EngineCore):
 
             # Register sockets with poller.
             poller = zmq.Poller()
+            if coord_socket is not None:
+                # Wait for coordinator READY before registering on front-end sockets.
+                assert coord_socket.recv() == b"READY"
+                poller.register(coord_socket, zmq.POLLIN)
+
             ready_response = self._make_ready_response()
             ready_payload = msgspec.msgpack.encode(ready_response)
             for input_socket in input_sockets:
@@ -2349,11 +2359,6 @@ class EngineCoreProc(EngineCore):
                 # back to us.
                 input_socket.send(ready_payload)
                 poller.register(input_socket, zmq.POLLIN)
-
-            if coord_socket is not None:
-                # Wait for ready message from coordinator.
-                assert coord_socket.recv() == b"READY"
-                poller.register(coord_socket, zmq.POLLIN)
 
             ready_event.set()
             del ready_event

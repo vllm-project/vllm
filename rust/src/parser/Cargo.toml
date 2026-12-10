@@ -12,6 +12,7 @@ auto_impl.workspace = true
 easy-ext.workspace = true
 educe.workspace = true
 pcre2.workspace = true
+rand.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
