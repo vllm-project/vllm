@@ -18,7 +18,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::future;
-use tracing_futures::Instrument as _;
+use tracing::Instrument as _;
 use vllm_text::{
     CollectedTextOutput, FinishReason, Prompt, PromptTruncation, PromptTruncationLimit,
     SamplingParams, TextDecodeOptions, TextOutputStreamExt as _, TextRequest, TruncationSide,
