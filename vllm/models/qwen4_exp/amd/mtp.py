@@ -20,7 +20,6 @@ import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.draft_vocab import DraftVocab
@@ -174,15 +173,6 @@ def _make_draft_vllm_config(
     return draft_vllm_config
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": -1,
-        "intermediate_tensors": 0,
-        "inputs_embeds": 0,
-        "hidden_states": 0,
-    }
-)
 class Qwen4ExpMultiTokenPredictor(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
@@ -395,15 +385,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         return loader.load_weights(weights, mapper=mapper)
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": -1,
-        "intermediate_tensors": 0,
-        "inputs_embeds": 0,
-        "hidden_states": 0,
-    }
-)
 class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
     # Declared so the target keeps its input embedding on the last PP rank,
     # where the draft runs (see `spec_decode_needs_target_embed`).
@@ -494,18 +475,18 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
 __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
 
 
-_compiled_call = Qwen4ExpMTP.__call__
+_stock_call = Qwen4ExpMTP.__call__
 
 
 def _mono_call(self, *args, **kwargs):
     """--monokernel: a planned draft step runs the launches; every other step the
-    (compiled) drafter."""
+    stock drafter."""
     pred = self.model
     if pred.mono is False:
-        return _compiled_call(self, *args, **kwargs)
+        return _stock_call(self, *args, **kwargs)
     if pred.mono is None:
         if torch.cuda.is_current_stream_capturing():
-            return _compiled_call(self, *args, **kwargs)
+            return _stock_call(self, *args, **kwargs)
         from .specialized_decode import runtime
 
         pred.mono = False
@@ -514,7 +495,7 @@ def _mono_call(self, *args, **kwargs):
         except ValueError as e:
             logger.warning("%s; the drafter runs unfused", e)
         if pred.mono is False:
-            return _compiled_call(self, *args, **kwargs)
+            return _stock_call(self, *args, **kwargs)
     names = ("input_ids", "positions", "hidden_states", "intermediate_tensors")
     a = dict(zip(names, args)) | kwargs
     if a.get("intermediate_tensors") is None and a.get("inputs_embeds") is None:
@@ -523,7 +504,7 @@ def _mono_call(self, *args, **kwargs):
         )
         if step is not None:
             return pred.mono.forward(step, a["hidden_states"])
-    return _compiled_call(self, *args, **kwargs)
+    return _stock_call(self, *args, **kwargs)
 
 
 Qwen4ExpMTP.__call__ = _mono_call
