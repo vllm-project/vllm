@@ -697,17 +697,18 @@ def test_platform_capture_grid_cannot_exceed_its_limit(capture_platform_config):
         capture_platform_config(InvalidGridPlatform())
 
 
-def test_sm100_capture_defaults_are_cuda_only(capture_platform_config):
-    """Capability 10 on ROCm must not select NVIDIA SM100 capture defaults."""
+@pytest.mark.parametrize("major", [9, 10])
+def test_split_capture_defaults_are_cuda_only(capture_platform_config, major):
+    """Capability 9 or 10 on ROCm must not select NVIDIA capture defaults."""
     from vllm.platforms.interface import DeviceCapability
 
-    class Capability10Platform(NativePlatform):
+    class SplitCapturePlatform(NativePlatform):
         @classmethod
         @lru_cache(maxsize=8)
         def get_device_capability(cls, device_id=0):
-            return DeviceCapability(10, 0)
+            return DeviceCapability(major, 0)
 
-    cc = capture_platform_config(Capability10Platform()).compilation_config
+    cc = capture_platform_config(SplitCapturePlatform()).compilation_config
     assert cc.max_decode_cudagraph_capture_tokens == (
         8192 if current_platform.is_cuda() else None
     )
@@ -790,7 +791,7 @@ def _select_capture_defaults_platform(monkeypatch, sm100):
     class CaptureDefaultsPlatform(CudaPlatformBase):
         @classmethod
         def get_device_capability(cls, device_id=0):
-            return DeviceCapability(10, 0) if sm100 else DeviceCapability(9, 0)
+            return DeviceCapability(10, 0) if sm100 else DeviceCapability(8, 0)
 
     monkeypatch.setattr("vllm.config.vllm.current_platform", CaptureDefaultsPlatform())
 

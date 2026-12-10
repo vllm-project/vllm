@@ -267,7 +267,7 @@ With model runner V2, `cudagraph_capture_sizes` and `max_cudagraph_capture_size`
 - `prefill_cudagraph_capture_token_sizes` and `max_prefill_cudagraph_capture_tokens`, in **tokens**: graphs for batches with a prefill, and for any batch whose requests have different query lengths.
 - `decode_cudagraph_capture_request_sizes` and `max_decode_cudagraph_capture_requests`, in **requests**: FULL graphs for uniform decode batches, whose requests all have the same query length `q` (1 + `num_speculative_tokens` for the target model; K or K + 1 for DSpark, DFlash and multi-module MTP drafters). A graph of `n` requests holds `n * q` tokens.
 
-`max_decode_cudagraph_capture_tokens` (default 8192 on SM100, the default prefill ceiling; no budget elsewhere) also bounds each uniform decode graph at `n * q` tokens, so a large `num_speculative_tokens` does not spend KV cache memory on very wide decode graphs. Wider decode batches take the prefill graphs.
+`max_decode_cudagraph_capture_tokens` (default 8192 on SM90 and SM100, the SM100 default prefill ceiling; no budget elsewhere) also bounds each uniform decode graph at `n * q` tokens, so a large `num_speculative_tokens` does not spend KV cache memory on very wide decode graphs. Wider decode batches take the prefill graphs.
 
 One-token draft decodes (the EAGLE, EAGLE3 and MTP draft steps after the first) take the default request-count grid up to `max_num_seqs`, whatever the decode request sizes are (`[]` still turns them off): their graphs are small, and an eager draft step costs its host launch time.
 

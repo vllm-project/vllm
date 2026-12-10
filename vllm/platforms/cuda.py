@@ -642,11 +642,18 @@ class CudaPlatformBase(Platform):
     ) -> CUDAGraphCaptureDefaults:
         from vllm.config.compilation import CUDAGraphCaptureDefaults
 
+        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         if self.is_device_capability_family(100):
             return CUDAGraphCaptureDefaults(
                 legacy_max_tokens=1024,
                 max_prefill_tokens=8192,
-                max_decode_requests=vllm_config.scheduler_config.max_num_seqs,
+                max_decode_requests=max_num_seqs,
+                max_decode_tokens=8192,
+            )
+        if self.is_device_capability_family(90):
+            return CUDAGraphCaptureDefaults(
+                max_prefill_tokens=512,
+                max_decode_requests=max_num_seqs,
                 max_decode_tokens=8192,
             )
         return super().get_cudagraph_capture_defaults(vllm_config)
