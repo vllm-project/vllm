@@ -80,6 +80,9 @@ from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
 )
+from vllm.model_executor.model_loader.weight_utils import (
+    release_checkpoint_page_cache,
+)
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
@@ -637,6 +640,16 @@ class Worker(WorkerBase):
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
+        if (
+            self.vllm_config.load_config.release_weight_page_cache
+            and not load_dummy_weights
+        ):
+            # After the drafter too, which may read the same checkpoint files,
+            # and after every rank, so that a rank still loading keeps the
+            # pages it prefetched.
+            get_world_group().barrier()
+            release_checkpoint_page_cache()
+
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()
             logger.info(
@@ -708,6 +721,10 @@ class Worker(WorkerBase):
             self.model_runner.reload_weights(
                 weights_iterator, weights_path, is_checkpoint_format
             )
+        if self.vllm_config.load_config.release_weight_page_cache:
+            # No barrier: a reload need not run on every rank of the world
+            # group, which spans engines under MoE data parallelism.
+            release_checkpoint_page_cache()
 
     def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
         """Whether the KV cache holds nothing to keep, so that a weight update
