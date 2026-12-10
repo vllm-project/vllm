@@ -20,18 +20,13 @@ then per row in FP32:
 All weights are FP32. Not bitwise the stock path: the stock all-reduce sums
 in its own order, and the gated add is fused differently.
 
-The MoE boundary first finalizes and publishes this rank's routed partial
-itself: per token, the sum over its local routes of
-`weight * bf16(route * rsqrt(mean(route**2) + eps) * expert_norm[slot])`
-(the stock `fused_post_expert_finalize` with `round_routes`; each route's
-sum of squares is the cluster's 32 warp sums exchanged through distributed
-shared memory), multicast into this rank's slot. Its CTAs are the routed
-mailbox's only producers and consumers, each of its own fragments, so each
-CTA keeps that mailbox's Lamport stage in a counter of its own. It counts the
-shared-expert mailbox's stage the same way rather than reading the
-publisher's ACTIVE_STAGE, so that it need not run after the publisher (on
-another stream): the publisher still takes NEXT_STAGE, which this boundary
-advances.
+The MoE boundary's routed partial is finalized and published by its own
+launch first (`_RoutedPublishKernel`): per token, the sum over this rank's
+routes of `weight * bf16(route * rsqrt(mean(route**2) + eps) * expert_norm[slot])`
+(the stock `fused_post_expert_finalize` with `round_routes`), multicast into
+this rank's slot. Every partial is thus published by a kernel that waits on
+no other rank and runs before the boundary on its rank, so the boundary's
+clusters need not be co-resident: a grid of any size makes progress.
 """
 
 import functools
@@ -54,7 +49,6 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.dual_norm i
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.host import (
     assert_not_capturing,
-    resolve_kernel,
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.mailbox import (
     SPIN_TIMEOUT_NS,
@@ -134,15 +128,13 @@ class _ErgoBoundaryKernel:
         self,
         *,
         tp: int,
-        rank: int,
         capacity: int,
         parts: int,
         eps: float,
-        expert_eps: float,
         timeout_ns: int,
     ) -> None:
-        self.tp, self.rank, self.capacity, self.parts = tp, rank, capacity, parts
-        self.eps, self.expert_eps, self.timeout_ns = eps, expert_eps, timeout_ns
+        self.tp, self.capacity, self.parts = tp, capacity, parts
+        self.eps, self.timeout_ns = eps, timeout_ns
 
     @cute.jit
     def __call__(
@@ -158,15 +150,6 @@ class _ErgoBoundaryKernel:
         next_weight: cute.Tensor,
         shared_scale: cute.Tensor,
         out: cute.Tensor,
-        routes: cute.Tensor,
-        permuted_idx: cute.Tensor,
-        topk_ids: cute.Tensor,
-        topk_weights: cute.Tensor,
-        norm_scale: cute.Tensor,
-        cta_stages: cute.Tensor,
-        multicast: Int64,
-        local_offset: Int32,
-        num_local: Int32,
         m: Int32,
         stream: cuda.CUstream,
     ) -> None:
@@ -182,20 +165,11 @@ class _ErgoBoundaryKernel:
             next_weight,
             shared_scale,
             out,
-            routes,
-            permuted_idx,
-            topk_ids,
-            topk_weights,
-            norm_scale,
-            cta_stages,
-            multicast,
-            local_offset,
-            num_local,
         ).launch(
             grid=(m, CLUSTER_N, 1),
             block=(THREADS, 1, 1),
             cluster=(1, CLUSTER_N, 1),
-            smem=SMEM_BYTES + (FINALIZE_SMEM_BYTES if self.parts == 2 else 0),
+            smem=SMEM_BYTES,
             stream=stream,
             use_pdl=True,
         )
@@ -221,15 +195,6 @@ class _ErgoBoundaryKernel:
         next_weight: cute.Tensor,
         shared_scale: cute.Tensor,
         out: cute.Tensor,
-        routes: cute.Tensor,
-        permuted_idx: cute.Tensor,
-        topk_ids: cute.Tensor,
-        topk_weights: cute.Tensor,
-        norm_scale: cute.Tensor,
-        cta_stages: cute.Tensor,
-        multicast: Int64,
-        local_offset: Int32,
-        num_local: Int32,
     ) -> None:
         tp, parts = self.tp, self.parts
         mailboxes = (mailbox, shared_mailbox)
@@ -243,9 +208,6 @@ class _ErgoBoundaryKernel:
             cute.make_layout((4, NSLOT * ROUNDS), stride=(1, 4)),
             byte_alignment=16,
         )
-        squares = None
-        if const_expr(parts == 2):
-            squares = smem.allocate_array(Float32, num_elems=TOP_K * NSLOT)
         fragment = cy * THREADS + tidx
         column = Int64(fragment) * VEC_BF16
         row_element = Int64(token) * H + column
@@ -277,17 +239,6 @@ class _ErgoBoundaryKernel:
             load_volatile_u32(stage_states[p].iterator + ACTIVE_STAGE)
             for p in range(parts)
         ]
-        own_stage = Int64(token) * CLUSTER_N + cy
-        if const_expr(parts == 2):
-            stages = [
-                Uint32(cta_stages[p * self.capacity * CLUSTER_N + own_stage])
-                for p in range(parts)
-            ]
-            self.finalize(
-                routes, permuted_idx, topk_ids, topk_weights, norm_scale,
-                multicast, local_offset, num_local, stages[0], token, column,
-                squares, tidx, lane, warp, rank,
-            )  # fmt: skip
         packed = cute.make_rmem_tensor(cute.make_layout((parts, tp, 4)), Uint32)
         packed.fill(Uint32(0))
         deadline = Int64(0)
@@ -312,21 +263,10 @@ class _ErgoBoundaryKernel:
                 deadline = spin_deadline(deadline, self.timeout_ns)
         if token == 0 and fragment == 0:
             for p in cutlass.range_constexpr(parts):
-                if const_expr(p == 1 or parts == 1):
-                    store_global_u32(
-                        stage_states[p].iterator + NEXT_STAGE,
-                        (stages[p] + Uint32(1)) % Uint32(LAMPORT_GENERATIONS),
-                    )
-        if const_expr(parts == 2):  # noqa: SIM102 (compile-time, then runtime)
-            if tidx == 0:
-                # Also the rows this step does not run (token + m, ...): every
-                # counter stays at the publisher's NEXT_STAGE whatever m is.
-                m, _, _ = cute.arch.grid_dim()
-                for row in cutlass.range(token, self.capacity, m, unroll=1):
-                    for p in cutlass.range_constexpr(parts):
-                        cta_stages[(p * self.capacity + row) * CLUSTER_N + cy] = Int32(
-                            (stages[p] + Uint32(1)) % Uint32(LAMPORT_GENERATIONS)
-                        )
+                store_global_u32(
+                    stage_states[p].iterator + NEXT_STAGE,
+                    (stages[p] + Uint32(1)) % Uint32(LAMPORT_GENERATIONS),
+                )
         sums = [
             rank_order_sum(packed[p, None, None], tp, FP32_ADDS, self.capacity, False)
             .load()
@@ -342,9 +282,7 @@ class _ErgoBoundaryKernel:
                     Int64((mailboxes[p].iterator + src).toint())
                 )
 
-        if const_expr(parts == 1):
-            # (The finalize's exchange already waited for every peer.)
-            cute.arch.cluster_wait()
+        cute.arch.cluster_wait()
         row_sum = tree_row_sum(buf, mbar, tidx, lane, warp, rank)
         eps = Float32(self.eps)
         if const_expr(parts == 2):
@@ -370,22 +308,76 @@ class _ErgoBoundaryKernel:
             bf16x8_to_packed_u32x4(result.to(BFloat16)),
         )
 
+
+class _RoutedPublishKernel:
+    """This rank's routed partial of each row (grid `(m, 8)`, clusters of 8
+    CTAs, 8 columns per thread; each route's sum of squares is the cluster's
+    32 warp sums exchanged through distributed shared memory), multicast into
+    the routed mailbox at NEXT_STAGE, which then becomes ACTIVE_STAGE."""
+
+    def __init__(self, *, tp: int, rank: int, capacity: int, expert_eps: float):
+        self.tp, self.rank, self.capacity = tp, rank, capacity
+        self.expert_eps = expert_eps
+
     @cute.jit
-    def finalize(
+    def __call__(
         self,
-        routes, permuted_idx, topk_ids, topk_weights, norm_scale, multicast,
-        local_offset, num_local, stage, token, column, squares, tidx, lane, warp,
-        rank,
-    ) -> None:  # fmt: skip
-        """This rank's routed partial of row `token`, columns `column` .. + 7,
-        multicast into the routed mailbox at `stage`;
-        waits for every peer of the cluster."""
+        routes: cute.Tensor,
+        permuted_idx: cute.Tensor,
+        topk_ids: cute.Tensor,
+        topk_weights: cute.Tensor,
+        norm_scale: cute.Tensor,
+        stage_state: cute.Tensor,
+        multicast: Int64,
+        local_offset: Int32,
+        num_local: Int32,
+        m: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            routes, permuted_idx, topk_ids, topk_weights, norm_scale,
+            stage_state, multicast, local_offset, num_local,
+        ).launch(
+            grid=(m, CLUSTER_N, 1),
+            block=(THREADS, 1, 1),
+            cluster=(1, CLUSTER_N, 1),
+            smem=FINALIZE_SMEM_BYTES,
+            stream=stream,
+            use_pdl=True,
+        )  # fmt: skip
+
+    @cute.kernel
+    def kernel(
+        self,
+        routes: cute.Tensor,
+        permuted_idx: cute.Tensor,
+        topk_ids: cute.Tensor,
+        topk_weights: cute.Tensor,
+        norm_scale: cute.Tensor,
+        stage_state: cute.Tensor,
+        multicast: Int64,
+        local_offset: Int32,
+        num_local: Int32,
+    ) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        token, cy, _ = cute.arch.block_idx()
+        smem = cu_utils.SmemAllocator()
+        squares = smem.allocate_array(Float32, num_elems=TOP_K * NSLOT)
+        column = Int64(cy * THREADS + tidx) * VEC_BF16
+        lane = cute.arch.lane_idx()
+        warp = cute.arch.warp_idx()
+        rank = cute.arch.block_idx_in_cluster()
+        cute.arch.cluster_arrive_relaxed()
+        cute.arch.griddepcontrol_wait()
+        # The boundary may start its weight loads; it reads the mailbox only
+        # after its own wait (for our completion).
+        cute.arch.griddepcontrol_launch_dependents()
+        cute.arch.cluster_wait()
         values = cute.make_rmem_tensor(cute.make_layout((TOP_K, VEC_BF16)), Float32)
         scales = cute.make_rmem_tensor(cute.make_layout((TOP_K, VEC_BF16)), Float32)
         rows = cute.make_rmem_tensor(cute.make_layout((TOP_K,)), Int32)
         slots = cute.make_rmem_tensor(cute.make_layout((TOP_K,)), Int32)
         route_weights = cute.make_rmem_tensor(cute.make_layout((TOP_K,)), Float32)
-        cute.arch.cluster_wait()
         # Every load is issued before the first exchange: the routes' indices,
         # then their rows, norm scales and weights.
         for k in cutlass.range_constexpr(TOP_K):
@@ -430,6 +422,7 @@ class _ErgoBoundaryKernel:
                 y = values[k, None].load() * cute.math.rsqrt(total * INV_H + eps)
                 y = (y * scales[k, None].load()).to(BFloat16).to(Float32)
                 acc.store(acc.load() + y * route_weights[k])
+        stage = load_volatile_u32(stage_state.iterator + NEXT_STAGE)
         element = (
             (Int64(stage) * self.tp + self.rank) * self.capacity + Int64(token)
         ) * H + column
@@ -440,32 +433,19 @@ class _ErgoBoundaryKernel:
             ),
         )
 
+        if token == 0 and cy == 0 and tidx == 0:
+            store_global_u32(stage_state.iterator + ACTIVE_STAGE, stage)
+
 
 @functools.cache
-def _compile(
-    tp: int,
-    rank: int,
-    capacity: int,
-    parts: int,
-    eps: float,
-    expert_eps: float,
-    mailbox_numel: int,
-    local_experts: int,
-):
+def _compile(tp: int, capacity: int, parts: int, eps: float, mailbox_numel: int):
     assert_not_capturing("the Ergo boundary")
     vector = make_fake_compact_tensor(Float32, (H,), assumed_align=32)
     mailbox = make_fake_compact_tensor(BFloat16, (mailbox_numel,), assumed_align=16)
     stage = make_fake_compact_tensor(Int32, (2,), assumed_align=4)
-    index = make_fake_dynamic_compact_tensor(Int32, alignment=4, divisibility=TOP_K)
     return cute.compile(
         _ErgoBoundaryKernel(
-            tp=tp,
-            rank=rank,
-            capacity=capacity,
-            parts=parts,
-            eps=eps,
-            expert_eps=expert_eps,
-            timeout_ns=SPIN_TIMEOUT_NS,
+            tp=tp, capacity=capacity, parts=parts, eps=eps, timeout_ns=SPIN_TIMEOUT_NS
         ),
         mailbox,
         stage,
@@ -478,41 +458,33 @@ def _compile(
         vector,
         vector,
         make_fake_dynamic_compact_tensor(BFloat16, alignment=16, divisibility=H),
-        make_fake_dynamic_compact_tensor(BFloat16, alignment=16, divisibility=H),
-        index,
-        index,
-        make_fake_dynamic_compact_tensor(Float32, alignment=4, divisibility=TOP_K),
-        make_fake_compact_tensor(Float32, (local_experts * H,), assumed_align=32),
-        make_fake_compact_tensor(Int32, (2 * capacity * CLUSTER_N,), assumed_align=4),
-        Int64(0),
-        Int32(0),
-        Int32(local_experts),
         Int32(capacity),
         current_cu_stream(),
     )
 
 
 @functools.cache
-def moe_resident_rows(tp: int, local_experts: int) -> int:
-    """Rows the MoE boundary keeps co-resident on an idle GPU (one 8-CTA
-    cluster per row). Its clusters publish their routed rows and spin on the
-    peers' clusters of the same rows, so a grid that needs a second wave could
-    wait on clusters a peer has not started. The same on every rank."""
-    compiled = _compile(tp, 0, 1, 2, 1e-6, 1e-6, 3 * tp * H, local_experts)
-    _, function = resolve_kernel(compiled, torch.accelerator.current_device_index())
-    config = cuda.CUlaunchConfig()
-    config.gridDimX, config.gridDimY, config.gridDimZ = 1, CLUSTER_N, 1
-    config.blockDimX, config.blockDimY, config.blockDimZ = THREADS, 1, 1
-    config.sharedMemBytes = SMEM_BYTES + FINALIZE_SMEM_BYTES
-    cluster = cuda.CUlaunchAttribute()
-    cluster.id = cuda.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-    cluster.value.clusterDim.x, cluster.value.clusterDim.y = 1, CLUSTER_N
-    cluster.value.clusterDim.z = 1
-    config.attrs, config.numAttrs = [cluster], 1
-    status, clusters = cuda.cuOccupancyMaxActiveClusters(function, config)
-    if status != cuda.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(f"boundary occupancy query failed: {status}")
-    return int(clusters)
+def _compile_publish(
+    tp: int, rank: int, capacity: int, expert_eps: float, local_experts: int
+):
+    assert_not_capturing("the Ergo routed publisher")
+    index = make_fake_dynamic_compact_tensor(Int32, alignment=4, divisibility=TOP_K)
+    return cute.compile(
+        _RoutedPublishKernel(
+            tp=tp, rank=rank, capacity=capacity, expert_eps=expert_eps
+        ),
+        make_fake_dynamic_compact_tensor(BFloat16, alignment=16, divisibility=H),
+        index,
+        index,
+        make_fake_dynamic_compact_tensor(Float32, alignment=4, divisibility=TOP_K),
+        make_fake_compact_tensor(Float32, (local_experts * H,), assumed_align=32),
+        make_fake_compact_tensor(Int32, (2,), assumed_align=4),
+        Int64(0),
+        Int32(0),
+        Int32(local_experts),
+        Int32(capacity),
+        current_cu_stream(),
+    )
 
 
 class FusedBoundary:
@@ -532,10 +504,6 @@ class FusedBoundary:
             for _ in range(parts)
         )
         self.publisher = self.mailboxes[0].compile_publish()
-        # Each consumer CTA's Lamport stage of both mailboxes (two parts).
-        self.cta_stages = torch.zeros(
-            2 * capacity * CLUSTER_N, dtype=torch.int32, device=device
-        )
 
     def bind(
         self,
@@ -550,21 +518,8 @@ class FusedBoundary:
         if (experts is not None) != (self.parts == 2):
             raise ValueError("the experts' finalize goes with two parts")
         mailbox = self.mailboxes[0]
-        norm_scale, local_offset, expert_eps = (
-            experts
-            if experts is not None
-            else (torch.zeros(1, H, device=self.cta_stages.device), 0, 0.0)
-        )
-        local = norm_scale.numel() // H
         consumer = _compile(
-            mailbox.tp,
-            mailbox.rank,
-            self.capacity,
-            self.parts,
-            float(eps),
-            float(expert_eps),
-            mailbox.tensor.numel(),
-            local,
+            mailbox.tp, self.capacity, self.parts, float(eps), mailbox.tensor.numel()
         )
         *weights, shared_scale = layer_weights
         if (shared_scale is not None) != (self.parts == 2):
@@ -577,23 +532,29 @@ class FusedBoundary:
             if weight is None or weight.shape != (H,) or weight.dtype != torch.float32:
                 raise ValueError(f"boundary weights must be FP32 [{H}]")
             views.append(to_cute(weight.contiguous(), 32))
-        if experts is not None and (
-            norm_scale.dtype != torch.float32 or norm_scale.shape != (local, H)
-        ):
-            raise ValueError(f"expert norm scales must be FP32 [local, {H}]")
-        finalize = (
-            to_cute(norm_scale.contiguous().view(-1), 32),
-            to_cute(self.cta_stages, 4),
-            Int64(mailbox.multicast),
-            Int32(local_offset),
-            Int32(local),
-        )
+        finalize = None
+        if experts is not None:
+            norm_scale, local_offset, expert_eps = experts
+            local = norm_scale.numel() // H
+            if norm_scale.dtype != torch.float32 or norm_scale.shape != (local, H):
+                raise ValueError(f"expert norm scales must be FP32 [local, {H}]")
+            publisher = _compile_publish(
+                mailbox.tp, mailbox.rank, self.capacity, float(expert_eps), local
+            )
+            finalize = (
+                publisher,
+                to_cute(norm_scale.contiguous().view(-1), 32),
+                mailbox.stage_view,
+                Int64(mailbox.multicast),
+                Int32(local_offset),
+                Int32(local),
+            )
         return BoundBoundary(self, consumer, tuple(views), finalize)
 
 
 class BoundBoundary:
     def __init__(
-        self, owner: FusedBoundary, consumer, views: tuple, finalize: tuple
+        self, owner: FusedBoundary, consumer, views: tuple, finalize: tuple | None
     ) -> None:
         self.owner, self.consumer, self.views = owner, consumer, views
         self.finalize = finalize
@@ -604,64 +565,51 @@ class BoundBoundary:
             last.view,
             last.stage_view,
         )
-        # The two-part arguments of a one-part boundary (unused).
-        device = owner.cta_stages.device
-        index = torch.zeros(TOP_K, dtype=torch.int32, device=device)
-        self.no_routes = (
-            to_cute_dynamic(
-                torch.zeros(H, dtype=torch.bfloat16, device=device), 16, divisibility=H
-            ),
-            to_cute_dynamic(index, 4, divisibility=TOP_K),
-            to_cute_dynamic(index, 4, divisibility=TOP_K),
-            to_cute_dynamic(index.float(), 4, divisibility=TOP_K),
+
+    def publish(self, rows, permuted, ids, weights) -> None:
+        """Two parts: finalize this rank's routes into the routed mailbox:
+        the expert GEMM2 rows BF16 `[rows, H]`, the routes' permuted rows int32
+        `[m, 8]`, ids int32 `[m, 8]` and weights FP32 `[m, 8]`."""
+        m = ids.shape[0]
+        assert self.finalize is not None and 1 <= m <= self.owner.capacity
+        assert rows.shape[1] == H and rows.is_contiguous()
+        assert permuted.shape == ids.shape == weights.shape == (m, TOP_K)
+        assert permuted.dtype == ids.dtype == torch.int32
+        assert weights.dtype == torch.float32
+        publisher, *finalize = self.finalize
+        publisher(
+            to_cute_dynamic(rows.view(-1), 16, divisibility=H),
+            to_cute_dynamic(permuted.contiguous().view(-1), 4, divisibility=TOP_K),
+            to_cute_dynamic(ids.contiguous().view(-1), 4, divisibility=TOP_K),
+            to_cute_dynamic(weights.contiguous().view(-1), 4, divisibility=TOP_K),
+            *finalize,
+            Int32(m),
+            current_cu_stream(),
         )
 
     def run(
-        self,
-        partial: torch.Tensor | None,
-        stream: torch.Tensor,
-        out: torch.Tensor,
-        routes: tuple[torch.Tensor, ...] | None = None,
+        self, partial: torch.Tensor | None, stream: torch.Tensor, out: torch.Tensor
     ) -> None:
         """All-reduce this rank's partials and run the boundary: `stream`
-        (FP32 `[m, H]`) in place, `out` (BF16 `[m, H]`). One part: `partial`
-        (BF16 `[m, H]`) is published into the mailbox, or None when its
-        producer has already written this rank's slot. Two parts: `routes`
-        (this rank's expert GEMM2 rows BF16 `[rows, H]`, the routes' permuted
-        rows int32 `[m, 8]`, ids int32 `[m, 8]` and weights FP32 `[m, 8]`)
-        are finalized into the routed mailbox here; the shared expert's
-        producer always publishes its own."""
+        (FP32 `[m, H]`) in place, `out` (BF16 `[m, H]`). `partial` (one part,
+        BF16 `[m, H]`) is published into the mailbox, or None when its
+        producer has already written this rank's slot. Two parts: `publish`
+        and the shared expert's publish must be ordered before this call (on
+        this stream, or joined into it)."""
         owner = self.owner
         m = stream.shape[0]
         assert 1 <= m <= owner.capacity
         assert stream.shape == (m, H) and stream.dtype == torch.float32
         assert out.shape == (m, H) and out.dtype == torch.bfloat16
-        assert (routes is not None) == (owner.parts == 2)
         if partial is not None:
             assert owner.parts == 1
             assert partial.shape == (m, H) and partial.is_contiguous()
             owner.mailboxes[0].publish(owner.publisher, partial)
-        if routes is None:
-            route_views = self.no_routes
-        else:
-            rows, permuted, ids, weights = routes
-            assert rows.shape[1] == H and rows.is_contiguous()
-            assert permuted.shape == ids.shape == weights.shape == (m, TOP_K)
-            assert permuted.dtype == ids.dtype == torch.int32
-            assert weights.dtype == torch.float32
-            route_views = (
-                to_cute_dynamic(rows.view(-1), 16, divisibility=H),
-                to_cute_dynamic(permuted.contiguous().view(-1), 4, divisibility=TOP_K),
-                to_cute_dynamic(ids.contiguous().view(-1), 4, divisibility=TOP_K),
-                to_cute_dynamic(weights.contiguous().view(-1), 4, divisibility=TOP_K),
-            )
         self.consumer(
             *self.mailbox_views,
             to_cute_dynamic(stream.flatten(), 32, divisibility=H),
             *self.views,
             to_cute_dynamic(out.flatten(), 16, divisibility=H),
-            *route_views,
-            *self.finalize,
             Int32(m),
             current_cu_stream(),
         )

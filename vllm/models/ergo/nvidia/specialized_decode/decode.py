@@ -20,8 +20,8 @@ Per layer, on b = requests * q rows:
                TRT-LLM routing metadata) and this rank's routed experts (the
                stock EP experts from that metadata, stopped after GEMM2)
     boundary   MoE: the routed partial finalized (per-expert norms, top-k
-               sum) and published, then
-               all-reduce of both partials + the shared-expert norm +
+               sum) and published in its own launch, then, after the shared
+               expert, all-reduce of both partials + the shared-expert norm +
                post_ffn_norm + gated residual + the next attention_norm
                (model.norm after the last layer)
 
@@ -63,7 +63,6 @@ from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
 from ..moe import ErgoMLP, ErgoMoE
 from . import DecodeConfig
-from . import boundary as boundary_kernels
 from . import global_attention as ga
 from . import qkv_front as qf
 from . import swa_attention as swa
@@ -231,16 +230,9 @@ class SpecializedDecode:
         self.layers = layers
         self.first_norm = layers[0].attention_norm
 
-        moe = next(
-            layer.feed_forward
-            for layer in layers
-            if isinstance(layer.feed_forward, ErgoMoE)
-        ).experts.routed_experts
-        local = moe.w13_weight.size(0)
         # The captured row counts every kernel takes.
         self.decode_rows = config.rows
-        max_rows = min(qf.MAX_ROWS, boundary_kernels.moe_resident_rows(self.tp, local))
-        self.rows = tuple(b for b in config.rows if b <= max_rows)
+        self.rows = tuple(b for b in config.rows if b <= qf.MAX_ROWS)
         capacity = max(self.rows, default=self.q)
 
         def buffer(name: str, width: int, dtype: torch.dtype) -> torch.Tensor:
@@ -269,6 +261,12 @@ class SpecializedDecode:
             MAX_TOKENS, TOP_K, dtype=torch.int32, device=self.device
         )
         self.topk_weights = torch.zeros(MAX_TOKENS, TOP_K, device=self.device)
+        moe = next(
+            layer.feed_forward
+            for layer in layers
+            if isinstance(layer.feed_forward, ErgoMoE)
+        ).experts.routed_experts
+        local = moe.w13_weight.size(0)
         self.routing = ErgoRouting(
             moe.moe_config.ep_rank * local, local, ROUTING_TILE, self.device
         )
@@ -433,15 +431,14 @@ class SpecializedDecode:
             )
         layer.wo.run(attn_out, self.partial[:b])
 
-    def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> tuple:
-        """This rank's FFN: (the dense partial to publish, None) or, for MoE,
-        (None, the routes for the boundary's finalize); the shared expert
-        publishes its own partial."""
+    def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> torch.Tensor | None:
+        """This rank's FFN: the dense partial to publish, or None for MoE,
+        whose routed and shared partials are published here."""
         ffn = layer.ffn
         b = x.shape[0]
         if not layer.moe:
             up, _ = ffn.up(x)
-            return torch.mm(ffn.act_fn(up), ffn.down.weight.t()), None
+            return torch.mm(ffn.act_fn(up), ffn.down.weight.t())
         # On the aux stream: the experts' MXFP8 input, then the shared expert
         # (its down GEMM publishing into the shared mailbox), beside the fused
         # router.
@@ -473,12 +470,12 @@ class SpecializedDecode:
             slot = self.routing.slot(weights)
             rows, *_ = self.routed_experts(layer, xq, x_scale, ids, weights, slot)
             permuted = slot.expanded_idx_to_permuted_idx
-        if b > MAX_M:
-            # The boundary's spinning clusters can take the SMs the shared
-            # expert's cuBLAS down GEMM and publish still need: start it once
-            # they are done.
-            self.shared_done.wait()
-        return None, (rows, permuted.view(b, -1), ids, weights)
+        layer.ffn_boundary.publish(rows, permuted.view(b, -1), ids, weights)
+        # The boundary spins until every rank's shared partial is published:
+        # it starts after this rank's, so its clusters never hold SMs the
+        # shared expert still needs.
+        self.shared_done.wait()
+        return None
 
     def routed_experts(
         self,
@@ -554,9 +551,6 @@ class SpecializedDecode:
                 aux.append(stream.to(attention_input.dtype))
             self.attention(layer, positions, attention_input)
             layer.attention_boundary.run(None, stream, ffn_input)
-            partial, routes = self.ffn(layer, ffn_input)
-            layer.ffn_boundary.run(partial, stream, attention_input, routes)
-        # Up to 16 rows the aux stream joins once, here: each MoE boundary
-        # reads its shared partial from the mailbox, not after the aux stream.
-        self.shared_done.wait()
+            partial = self.ffn(layer, ffn_input)
+            layer.ffn_boundary.run(partial, stream, attention_input)
         return (attention_input, aux) if aux else attention_input

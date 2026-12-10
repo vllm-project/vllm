@@ -22,14 +22,6 @@ GEMM_ROWS = [1, 8, 9, 16, 18, 27, 36, 45, 54, 64]
 LAYOUTS = [(0, 256, 8), (32, 32, 8), (224, 32, 16), (64, 32, 8)]
 
 
-def test_moe_resident_rows():
-    from vllm.models.ergo.nvidia.specialized_decode.boundary import (
-        moe_resident_rows,
-    )
-
-    assert moe_resident_rows(8, 32) >= 16  # covers the 16-row kernels
-
-
 def _stock_routing(logits, bias):
     b = logits.shape[0]
     w = torch.empty(b, K, device=logits.device)
