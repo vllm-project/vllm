@@ -3902,6 +3902,11 @@ class VllmConfig:
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
         """
+        # Whatever sets the interleave, it must divide the blocks of the groups
+        # DCP shards; record them for `validate_block_size`.
+        sharded_blocks = [g.block_size for g in kv_cache_groups if g.dcp_sharded]
+        if sharded_blocks:
+            self.parallel_config._cp_interleave_group_block_size = min(sharded_blocks)
         if (
             not kv_cache_groups
             or self.kv_transfer_config is None
@@ -3942,7 +3947,6 @@ class VllmConfig:
         # Get the kernel block_size, but don't use resolve_kv_cache_block_size to avoid
         # scaling by dcp_size (we need the local block_size here).
         local_block_size = min(g.block_size for g in kv_cache_groups)
-        self.parallel_config._cp_interleave_group_block_size = local_block_size
         if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
             return
         if self.parallel_config.cp_kv_cache_interleave_size != local_block_size:
