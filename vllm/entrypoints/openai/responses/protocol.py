@@ -152,7 +152,9 @@ ResponseInputOutputMessage: TypeAlias = (
     list[ChatCompletionMessageParam] | list[ResponseRawMessageAndToken]
 )
 ResponseInputOutputItem: TypeAlias = ResponseInputItemParam | ResponseOutputItem
-ServiceTier: TypeAlias = Literal["auto", "default", "flex", "scale", "priority"]
+ServiceTier: TypeAlias = Literal[
+    "auto", "default", "flex", "scale", "priority", "fast", "ultrafast"
+]
 
 
 def _default_input_image_details(value: Any) -> Any:
