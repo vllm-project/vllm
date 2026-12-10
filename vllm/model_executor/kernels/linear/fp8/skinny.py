@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import cache
+
 import torch
 
 import vllm._custom_ops as ops
@@ -16,6 +18,15 @@ from .flashinfer import FlashInferFp8LinearKernel
 # faster alone when K <= 2048, but serving with 17 to 32 tokens per step was
 # slower end to end than with FlashInfer.
 MAX_SKINNY_TOKENS = 16
+
+
+@cache
+def _max_skinny_tokens(k: int) -> int:
+    # On SM121 (GB10) FlashInfer catches up sooner when K is large: with
+    # K = 14336 it is level at 8 tokens and ~5% faster at 12 to 16.
+    if k > 8192 and current_platform.is_device_capability(121):
+        return 8
+    return MAX_SKINNY_TOKENS
 
 
 class SkinnyFp8LinearKernel(FlashInferFp8LinearKernel):
@@ -66,7 +77,7 @@ def _skinny_fp8_mm(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     # b is the [K, N] view of the [N, K] checkpoint weight.
-    if a.shape[0] <= MAX_SKINNY_TOKENS:
+    if a.shape[0] <= _max_skinny_tokens(a.shape[1]):
         return ops.fp8_skinny_mm(a, b.t(), a_scale, b_scale, bias)
     return flashinfer_scaled_fp8_mm(
         a, b, out_dtype=torch.bfloat16, scale_a=a_scale, scale_b=b_scale, bias=bias
