@@ -299,14 +299,15 @@ def _require_prq_padding(prefix: str) -> None:
     """Fail at load time when the installed B12X cannot run padded PRQ rows
     (see `_stored_width`): dense layers pass the logical K as
     `pack_weight(in_features=)`, routed experts the logical I in
-    `MoEGeometry`. Both came in one FlashInfer change; the dense argument
-    marks it."""
+    `MoEGeometry`. Both need a FlashInfer change beyond
+    flashinfer-ai/flashinfer#10683; the dense argument marks it."""
     pack = getattr(get_b12x_blockscaled(), "pack_weight", None)
     if pack is None or "in_features" not in inspect.signature(pack).parameters:
         raise ValueError(
             f"PRQ {prefix}: padded rows (K not a multiple of the scale group) "
             "need a FlashInfer whose B12X PRQ API takes the logical K "
-            "(pack_weight(in_features=...)); the installed one does not"
+            "(pack_weight(in_features=...)), a change beyond "
+            "flashinfer-ai/flashinfer#10683; the installed one does not"
         )
 
 
@@ -1136,13 +1137,14 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         **extra_weight_attrs,
     ):
         n, k = sum(output_partition_sizes), input_size_per_partition
-        if params_dtype != torch.bfloat16 or k % 64 or n % 8:
-            raise ValueError(
-                f"PRQ dense weights require BF16, K divisible by 64 and N by 8: "
-                f"{self.prefix} has K{k} N{n}"
-            )
         group = self.group_size
         kp = _stored_width(self.prefix, self.codec, k, input_size, group)
+        # B12X needs the stored (padded) width Kp divisible by 64.
+        if params_dtype != torch.bfloat16 or kp % 64 or n % 8:
+            raise ValueError(
+                f"PRQ dense weights require BF16, a stored K divisible by 64 and N "
+                f"by 8: {self.prefix} has K{k} (stored {kp}) N{n}"
+            )
         if kp != k:
             _require_prq_padding(self.prefix)
         self.in_features = k
@@ -1204,7 +1206,12 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         _enable_device_split(layer)
         # prq_linear_out finds the layer through the forward context, or without
         # one (a compiled multimodal encoder) by its prefix in this process.
-        config.compilation_config.static_forward_context[self.prefix] = layer
+        forward_context = config.compilation_config.static_forward_context
+        if forward_context.get(self.prefix, layer) is not layer:
+            raise ValueError(
+                f"Duplicate layer name in the forward context: {self.prefix}"
+            )
+        forward_context[self.prefix] = layer
         _register_linear_layer(self.prefix, layer)
 
     def _tensor_check(self, dtype: torch.dtype, width: int):
@@ -1432,8 +1439,8 @@ class PrqMoERuntime:
                     "does not"
                 )
             static = {
-                "w13_input_scale": input_scales[0],
-                "w2_input_scale": input_scales[1],
+                "w13_input_scale": input_scales[0].to(self.device),
+                "w2_input_scale": input_scales[1].to(self.device),
             }
         if weight_scales_2 is not None:
             # Per-expert weight scales (ModelOpt weight_scale_2), float32 [E].
@@ -1451,8 +1458,8 @@ class PrqMoERuntime:
                 {}
                 if prefill_globals is None
                 else {
-                    "w13_prefill_global": prefill_globals[0],
-                    "w2_prefill_global": prefill_globals[1],
+                    "w13_prefill_global": prefill_globals[0].to(self.device),
+                    "w2_prefill_global": prefill_globals[1].to(self.device),
                 }
             ),
             **static,

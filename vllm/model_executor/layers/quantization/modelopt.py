@@ -352,9 +352,10 @@ class ModelOptQuantConfigBase(QuantizationConfig):
         if "quantization" in hf_quant_cfg:
             quant_config = hf_quant_cfg["quantization"]
             if isinstance(quant_config, dict):
-                return str(quant_config.get("quant_algo", "")).upper()
+                return prq_quant_algo(str(quant_config.get("quant_algo", "")).upper())
             return None
-        return str(hf_quant_cfg.get("quant_algo", "")).upper()
+        # Old NRV names of PRQ formats resolve to their PRQ names.
+        return prq_quant_algo(str(hf_quant_cfg.get("quant_algo", "")).upper())
 
     @staticmethod
     def get_config_filenames() -> list[str]:
@@ -414,8 +415,9 @@ class ModelOptQuantConfigBase(QuantizationConfig):
         if not quant_method:
             raise ValueError("Missing 'quant_algo' in quantization config")
 
-        # Normalize quant_algo for robust matching (ModelOpt may emit lowercase).
-        quant_method = str(quant_method).upper()
+        # Normalize quant_algo for robust matching (ModelOpt may emit lowercase;
+        # old NRV names of PRQ formats resolve to their PRQ names).
+        quant_method = prq_quant_algo(str(quant_method).upper())
 
         if kv_cache_quant_method is None:
             # No KV cache quantization, keep this branch just to have this comment
@@ -2406,6 +2408,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             # ModelOpt writes a uniform PRQ recipe at the top level, without
             # quantized_layers.
             uniform_recipe = {"quant_algo": quant_method, "group_size": group_size}
+            # Recipe fields beside quant_algo get the checks of a
+            # MIXED_PRECISION entry (prq_recipe), so unsupported values fail.
+            top = original_config.get("quantization", original_config)
+            for key in ("scale_kind", "seed_decode_codebook", "moe_w2_group_size"):
+                if key in top:
+                    uniform_recipe[key] = top[key]
             quantized_layers = {}
         elif "quantization" in original_config:
             quantized_layers = original_config["quantization"].get(
