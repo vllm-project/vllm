@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from math import lcm
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -151,6 +152,7 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        self._decode_tail_tokens: dict[str, int] = {}
 
     def get_num_blocks_to_allocate(
         self,
@@ -382,6 +384,11 @@ class KVCacheCoordinator(ABC):
             manager.reset_prefix_cache()
         return True
 
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Publish retained checkpoints while the request still owns its blocks."""
+        for manager in self.single_type_managers:
+            manager.cache_blocks_on_free(request)
+
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
 
@@ -389,8 +396,9 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         """
+        self.cache_blocks_on_free(request)
+        self._decode_tail_tokens.pop(request.request_id, None)
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
@@ -408,8 +416,9 @@ class KVCacheCoordinator(ABC):
 
         """
         blocks: list[KVCacheBlock] = []
+        self.cache_blocks_on_free(request)
+        self._decode_tail_tokens.pop(request.request_id, None)
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 
@@ -656,7 +665,66 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+        cacheable = [
+            manager
+            for manager, group in zip(
+                self.single_type_managers, kv_cache_config.kv_cache_groups
+            )
+            if group.prefix_cacheable
+        ]
+        self._decode_tail_mamba = tuple(
+            manager for manager in cacheable if isinstance(manager, MambaManager)
+        )
+        self._decode_tail_attention = tuple(
+            manager for manager in cacheable if type(manager) is FullAttentionManager
+        )
+        self._decode_tail_alignment = 0
+        if (
+            self.enable_partial_hash_hits
+            and dcp_world_size > 1
+            and self._decode_tail_mamba
+            and self._decode_tail_attention
+            and len(self._decode_tail_mamba) + len(self._decode_tail_attention)
+            == len(cacheable)
+            and all(
+                manager.keep_decode_resume_state for manager in self._decode_tail_mamba
+            )
+        ):
+            alignment = lcm(
+                *(manager.block_size for manager in self._decode_tail_mamba)
+            )
+            if alignment < scheduler_block_size:
+                self._decode_tail_alignment = alignment
+                for manager in self._decode_tail_mamba:
+                    manager.decode_tail_alignment = alignment
         self.verify_and_split_kv_cache_groups()
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        super().cache_blocks(request, num_computed_tokens)
+        if self._decode_tail_alignment:
+            self._decode_tail_tokens[request.request_id] = num_computed_tokens
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        if self._decode_tail_alignment:
+            # Exclude in-flight tokens and async external loads that reached the
+            # block table but have yet to reach cache_blocks.
+            processed = min(
+                request.num_computed_tokens - request.num_in_flight_tokens,
+                self._decode_tail_tokens.get(request.request_id, 0),
+                len(request.block_hashes) * self.hash_block_size,
+            )
+            boundary = round_down(processed, self._decode_tail_alignment)
+            if (
+                boundary > request.num_prompt_tokens
+                and boundary % self.scheduler_block_size
+                and all(
+                    manager.cache_decode_checkpoint(request, boundary)
+                    for manager in self._decode_tail_mamba
+                )
+            ):
+                for manager in self._decode_tail_attention:
+                    manager.cache_decode_boundary(request, boundary)
+        super().cache_blocks_on_free(request)
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:

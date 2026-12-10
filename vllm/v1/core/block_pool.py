@@ -463,6 +463,8 @@ class BlockPool:
         num_tokens: int,
         kv_cache_group_id: int,
         block_size: int,
+        *,
+        keep_shorter_hashes: bool = False,
     ) -> BlockHashWithGroupId | None:
         """Register a partial prefix-cache entry for an existing block.
 
@@ -490,6 +492,7 @@ class BlockPool:
                 entry hash itself is always the prefix-chain hash at
                 `num_tokens`; `block_size` must be a multiple of the hash
                 block size.
+            keep_shorter_hashes: Preserve earlier keys when registering this one.
 
         Returns:
             The hash key with group ID if a partial entry can be registered;
@@ -512,6 +515,7 @@ class BlockPool:
         )
         if (
             not already_cached
+            and not keep_shorter_hashes
             and block.block_hash is not None
             and block.block_hash_num_tokens is not None
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
