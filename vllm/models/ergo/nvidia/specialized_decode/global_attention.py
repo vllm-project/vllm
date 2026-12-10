@@ -318,21 +318,19 @@ class ErgoGlobalAttnKernel:
         smem = Int32(data_ptr.toint())  # MMA descriptor addresses
         soft_threads = self.soft_warps * 32
         total_ctas = self.num_clusters * self.cluster_size
-        # Fewer active clusters than num_clusters means <= 1 tile per CTA.
-        # Otherwise the first total_tiles % total_ctas CTAs take one extra
-        # tile, so the PDL-gated last tile (on the last CTA) never waits
-        # behind an extra one.
-        first_tile = cta_idx
-        num_tiles = Int32(cta_idx < total_tiles)
-        if active_clusters == Int32(self.num_clusters):
-            base_t = total_tiles // Int32(total_ctas)
-            rem_t = total_tiles % Int32(total_ctas)
-            if cta_idx < rem_t:
-                first_tile = cta_idx * (base_t + Int32(1))
-                num_tiles = base_t + Int32(1)
-            else:
-                first_tile = rem_t * (base_t + Int32(1)) + (cta_idx - rem_t) * base_t
-                num_tiles = base_t
+        # The first total_tiles % total_ctas CTAs take one extra tile, so the
+        # PDL-gated last tile (on the last CTA) never waits behind an extra one.
+        # With fewer tiles than CTAs, CTA i takes tile i.
+        base_t = total_tiles // Int32(total_ctas)
+        rem_t = total_tiles % Int32(total_ctas)
+        first_tile = Int32(0)
+        num_tiles = Int32(0)
+        if cta_idx < rem_t:
+            first_tile = cta_idx * (base_t + Int32(1))
+            num_tiles = base_t + Int32(1)
+        else:
+            first_tile = rem_t * (base_t + Int32(1)) + (cta_idx - rem_t) * base_t
+            num_tiles = base_t
 
         if warp == Int32(CTRL_WARP0):  # idle warp
             with cute.arch.elect_one():
