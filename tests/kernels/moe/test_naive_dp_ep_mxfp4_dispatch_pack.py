@@ -126,9 +126,16 @@ def _prepare(packed: bool, gathered_packed: bool = True):
     ids = torch.randint(0, 16, (m, topk), dtype=torch.int32)
     ep_group = MagicMock()
     ep_group.dispatch.side_effect = _gather
-    ep_group.dispatch_packed.side_effect = lambda pack, n, sp: (
-        torch.cat([pack()] * NUM_RANKS) if gathered_packed else None
-    )
+    sent: list[torch.Tensor] = []
+
+    def dispatch_packed(pack_fn, num_tokens, is_sequence_parallel):
+        if not gathered_packed:
+            return None
+        sent.append(pack_fn())
+        return torch.cat([sent[-1]] * NUM_RANKS)
+
+    ep_group.dispatch_packed.side_effect = dispatch_packed
+    ep_group.sent = sent
     pf = naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular()
     pf.mxfp4_dispatch = True  # set by the modular kernel for AITER experts
     ops = rocm_aiter_moe.rocm_aiter_ops
@@ -164,8 +171,8 @@ def test_packed_prepare_matches_unpacked():
     packed, ep_group = _prepare(packed=True)
     ep_group.dispatch.assert_not_called()
     ep_group.dispatch_packed.assert_called_once()
-    (pack_fn, num_tokens, _), _ = ep_group.dispatch_packed.call_args
-    assert num_tokens == 3 and pack_fn().dtype == torch.bfloat16
+    (_, num_tokens, _), _ = ep_group.dispatch_packed.call_args
+    assert num_tokens == 3 and ep_group.sent[0].dtype == torch.bfloat16
 
     unpacked, ep_group = _prepare(packed=False)
     ep_group.dispatch.assert_called_once()
