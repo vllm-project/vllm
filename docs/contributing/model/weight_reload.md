@@ -11,16 +11,13 @@ configuration is refused (see the
 [Support Matrix](../../training/weight_updates/direct_reload.md#support-matrix)
 for what is tested and what is refused).
 
-Direct reload replaces the older [layerwise reload](../../training/weight_updates/layerwise.md),
-which is deprecated. Layerwise buffers each layer's incoming weights until an
-element count says the layer is complete, materializes fresh copies of the
-layer's tensors, runs post-load processing on them, then copies the results
-into the live tensors. Direct reload writes the incoming weights straight
-into the live tensors, so it:
+Direct reload replaces the deprecated
+[layerwise reload](../../training/weight_updates/layerwise.md), which `auto`
+still falls back to for refused configurations. Direct reload writes the
+incoming weights straight into the live tensors, so it:
 
-- needs no staging memory for buffered layers or their fresh copies;
-- checks completeness once, at finish, by name, instead of per-layer
-  element counts that miscount partial or repeated writes;
+- needs no staging memory;
+- checks completeness once, at finish, by name;
 - supports [load plans](#load-plans), which skip the Python loaders and let
   engines send each rank only its shards.
 
@@ -80,8 +77,11 @@ The helpers live in `vllm.model_executor.utils` (`copy_weight_`,
   replayed by a [load plan](#load-plans); one that computes still works,
   but its tensors are sent in full.
 - **Return the loaded parameter names.** Return a `set[str]` of the
-  parameters you wrote. Finish raises if an update skipped one that cold
-  start loaded. Returning `None` turns the check off.
+  parameters this call wrote on this rank: add a name right after its loader
+  runs, not for a name you skipped (another EP rank's expert, a dropped
+  scale). Finish raises if an update skipped one that cold start loaded;
+  a name reported but never written hides a gap. Returning `None` turns the
+  check off.
 - **Accept partial calls.** An update may call `load_weights` once per chunk,
   so an "every weight arrived" check inside it fails on the first chunk.
   Instead, skip such checks while `weight_update_active()` is true and rely
@@ -119,9 +119,10 @@ ways:
   it can send or read only those instead of every full tensor.
 
 The plan is compiled from your loaders. At the first update the engine runs
-`load_weights` once on the real tensors, between `start_reload` and
-`finish_reload`, and records each `copy_` as a box of the checkpoint tensor
-and a region of live memory; that record serves every later update. Only
+`load_weights` once (`plan_loads`, between `start_reload` and
+`finish_reload`) on data-free stand-ins for the checkpoint tensors, against
+the live parameters, and records each `copy_` as a box of the checkpoint
+tensor and a region of live memory; that record serves every later update. Only
 what a loader does as copies can be recorded: a name whose loader does
 anything else stays on the loader path (a *fallback*). The
 [NCCL](../../training/weight_updates/engines/nccl.md) engine with
@@ -168,11 +169,17 @@ Check that log when you add a model or change a loader.
 
 `check_plannable` refuses a configuration no plan supports, before the first
 update: a rank that reloads layerwise (see
-[Refused Configurations](../../training/weight_updates/direct_reload.md#refused-configurations)),
+[Known Limitations](../../training/weight_updates/direct_reload.md#known-limitations)),
 EPLB, and online quantization (layers that quantize on load). The engine
 raises at init. Instead, use the NCCL engine without `use_load_plan`, which
 sends every tensor through `load_weights` (with EPLB, see the
-[known issue](../../training/weight_updates/direct_reload.md#known-issues)).
+[known limitation](../../training/weight_updates/direct_reload.md#known-limitations)).
+
+Not yet supported on main: several checkpoint tensors that view one fused
+storage (the sparse-attention indexer's `wk` and `weights_proj`). The plan
+writes the right bytes but reports them all under the first tensor, so a
+planned update fails finish's completeness check (fix:
+[#69074](https://github.com/vllm-project/vllm/pull/69074)).
 
 ## Layers and Quant Methods: Post-Load Processing
 
@@ -182,13 +189,16 @@ modules.
 - **Create checkpoint tensors in `create_weights` / `__init__`,** in the
   layout their weight loader writes, each with its own storage (no `expand`
   views). Cold start records this layout before post-load processing.
-- **Keep parameter objects.** Change a parameter with
+- **Keep parameter objects and their storage.** Change a parameter with
   `replace_parameter(layer, name, new)` (not for tied or shared weights). It
   keeps the object and its loader attributes, and copies into its storage
   when the result fits. To add a derived parameter of a vLLM parameter class,
   use `register_or_replace_parameter`. Don't assign `layer.weight = Parameter(...)` or
-  `register_parameter` under a checkpoint name: begin raises. Keep buffers as
-  buffers.
+  `register_parameter` under a checkpoint name: begin raises. Don't free a
+  checkpoint tensor's storage (`param.data = param.data.new_empty(0)`): begin
+  views the checkpoint layout back onto it. To reuse that memory for a kernel
+  layout, write the result into it with `replace_parameter`. Keep buffers as
+  buffers, in the dtype you refill them with.
 - **Don't delete checkpoint parameters.** If post-load processing consumes a
   tensor (a folded scale, unused zero points), call
   `retire_parameter(layer, name)`. It stays loadable, and
@@ -283,18 +293,20 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
 
 | Anti-pattern | Symptom | Fix | Examples |
 | - | - | - | - |
-| New tensor for a weight or derived tensor in post-load processing | Garbage after an update: graphs read the freed tensor | `replace_parameter`, `refill_derived` | [#40390], [#60389], [#71541] |
+| New tensor for a weight or derived tensor in post-load processing | Garbage after an update: graphs read the freed tensor | `replace_parameter`, `refill_derived` | [#40390], [#60389], [#71541], [#73175] |
 | Rerun reaches a different layout than cold start | Graphs read wrong rows | Keep the cold-start layout (padding) in place | [#71171] |
 | Kernel objects own their constants, workspaces or state | Stale constants or workspace | `kept_constants`, allocate once, keep state on the layer | [#64692], [#48438], [#59455] |
 | `Parameter(...)` re-created, deleted or renamed in post-load processing | Loader can't find the parameter, or loses its metadata | `replace_parameter`, `retire_parameter`, `move_parameter` | [#62405], [#62407] |
 | A buffer rebound as a `Parameter`, or a `Parameter` stored as an attribute | NaNs after sleep; `KeyError` on reload | Keep buffers as buffers; store plain tensors | [#57163], [#65296] |
-| "Already processed" flags | Transform skipped on reload | Drop the flag: transform each tensor in its loader, or rerun every time | [#60080], [#60064] |
+| "Already processed" flags | Transform skipped on reload | Drop the flag: transform each tensor in its loader, or rerun every time | [#60080], [#60064], [#69037] |
 | Out-of-place conversion that changes the parameter's shape | Extra copies; rerun unstable | Convert in place, keep the checkpoint shape | [#54699] |
 | Derived state built in `load_weights` or `forward` | Built from partial chunks, or never after a dummy start | Module `process_weights_after_loading()` hook | [#64357], [#51368], [#61207] |
 | Loader bypasses `weight_loader` | Some shards never updated | Call `param.weight_loader` | [#57797], [#71540] |
 | Loader keeps state across calls or derives from values | Wrong or stale scales on split updates | Copy each tensor on its own; derive later | [#65254], [#66118] |
-| Completeness checked in each `load_weights` call | Partial update rejected | `weight_update_active()`; finish checks once | [#71546], [#64357] |
+| Completeness checked in each `load_weights` call | Partial update rejected | `weight_update_active()`; finish checks once | [#71546], [#64357], [#73186] |
 | Padding left to allocation or loader fills | Stale padding bytes | `fill_on_reload`, `padding_size` | [#64352], [#67563], [#66784] |
+| Checkpoint storage freed after conversion | Begin raises: storage has 0 bytes | Write the converted tensor into it with `replace_parameter` | [#73186] |
+| Loader reports names it did not write (other EP ranks' experts) | Completeness check misses gaps; a load plan's update fails it | Add each name after its loader runs | [#72955] |
 | Engine side streams not ordered after the caller | Padding fill erases loaded weights | `wait_stream(caller_stream)` | [#65487] |
 | Loader mutates the incoming tensor | Trainer buffer zeroed | `zeros_like` instead of `zero_()` | [#65353] |
 | Parameters sharing memory through `expand` (stride 0) | Reload write fails | Give each its own storage | [#49489] |
@@ -323,10 +335,14 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
 [#66118]: https://github.com/vllm-project/vllm/pull/66118
 [#66784]: https://github.com/vllm-project/vllm/pull/66784
 [#67563]: https://github.com/vllm-project/vllm/pull/67563
+[#69037]: https://github.com/vllm-project/vllm/pull/69037
 [#71171]: https://github.com/vllm-project/vllm/pull/71171
 [#71540]: https://github.com/vllm-project/vllm/pull/71540
 [#71541]: https://github.com/vllm-project/vllm/pull/71541
 [#71546]: https://github.com/vllm-project/vllm/pull/71546
+[#72955]: https://github.com/vllm-project/vllm/pull/72955
+[#73175]: https://github.com/vllm-project/vllm/pull/73175
+[#73186]: https://github.com/vllm-project/vllm/pull/73186
 
 ## How to Test
 
@@ -357,8 +373,8 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
    covers each hazard on a small model, without a checkpoint.
 4. **Strict mode.** Run with `VLLM_RELOAD_MODE=direct`, which raises on most
    refused configurations (see
-   [Refused Configurations](../../training/weight_updates/direct_reload.md#refused-configurations))
-   instead of silently reloading layerwise.
+   [Known Limitations](../../training/weight_updates/direct_reload.md#known-limitations))
+   instead of logging and reloading layerwise.
 5. **On your deployment.** The
    [Weight Checker](../../training/weight_updates/weight_checker.md) is a
    smoke test of your trainer and transport: it hashes the parameters, zeroes

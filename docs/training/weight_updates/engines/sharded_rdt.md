@@ -123,7 +123,7 @@ For example, a 235B model with `pp=2` and one TP=2 deployment has two workers pu
 ## Limitations
 
 - **Separate fleets only.** The trainer and the inference workers run on different GPUs; colocated setups need [IPC](ipc.md).
-- **Direct reload only**, with its [refused configurations](../direct_reload.md#refused-configurations); the load plan also refuses EPLB and online quantization.
+- **Direct reload only**, with its [refusals](../direct_reload.md#known-limitations); the load plan also refuses EPLB and online quantization.
 - **GPU staging only.** Pulls land in GPU memory.
 - Ray's RDT APIs used here are alpha. With many trainer ranks, keep Ray's NIXL remote-agent cache (`RAY_NIXL_REMOTE_AGENT_CACHE_MAXSIZE`, default 1000) at least the number of trainer ranks.
 

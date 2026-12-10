@@ -3,14 +3,15 @@
 Direct reload updates a running model's weights in place. It is the default
 (`VLLM_RELOAD_MODE=auto`), with or without `--weight-transfer-config`:
 weight-transfer updates and disk `reload_weights` calls both reload directly.
-Each update must cover the model's own checkpoint weights. Anything listed
-under [Refused Configurations](#refused-configurations) reloads layerwise
-instead (see [Layerwise (Re)loading](layerwise.md)) with a log saying why.
+Each update must cover the model's own checkpoint weights. A configuration
+direct reload refuses (see [Known Limitations](#known-limitations)) reloads
+layerwise instead (see [Layerwise (Re)loading](layerwise.md)) with a log
+saying why.
 `VLLM_RELOAD_MODE=direct` raises an error for those refusals instead, except
 where noted; `VLLM_RELOAD_MODE=layerwise` turns direct reload off.
 
-The [Support Matrix](#support-matrix) lists what is tested, refused and
-known to fail. To make a model, layer, quant method or kernel reload-safe, see
+The [Support Matrix](#support-matrix) lists what is supported, in progress
+and refused. To make a model, layer, quant method or kernel reload-safe, see
 [Reload-Safe Weights](../../contributing/model/weight_reload.md).
 
 ## How It Works
@@ -36,63 +37,86 @@ refuses, the server refuses to start or the engine init fails.
 ## Support Matrix
 
 Any model whose layers, quant methods and kernels follow the
-[reload contract](../../contributing/model/weight_reload.md) reloads directly.
-The models below have been tested: each reloaded new weights, in chunks,
-into an engine with captured CUDA graphs, and every tensor matched a fresh
-start on those weights with no tensor moved. A model not listed is
-untested, not unsupported; to test yours, see
+[reload contract](../../contributing/model/weight_reload.md) is expected to
+reload directly; please report one that doesn't. The families below have
+passed the refit test: they reloaded new weights, in chunks, into an engine
+with captured CUDA graphs, and every tensor matched a fresh start on those
+weights with no tensor moved. A model not listed is untested, not
+unsupported; to test yours, see
 [How to Test](../../contributing/model/weight_reload.md#how-to-test).
 
-### Tested Models
+- ✅︎ in the CI column: the family has a case in
+  [test_reload_refit.py](../../../tests/model_executor/model_loader/test_reload_refit.py),
+  run by one of the `(B200) Model Loading and Weight Reload` (per PR),
+  `(B200) [Nightly] Weight Reload Refit Extra Cases` and `(2xB200) [Nightly]
+  Weight Reload Refit` Buildkite steps. Its case list is the source of truth for the
+  checkpoints, quantizations and parallel layouts tested.
+- Blank: the same test passed on main once, on full checkpoints or on
+  checkpoints cut to a few layers, but nothing guards it.
 
-| Model | Example checkpoints | Quantization | Parallelism |
-| - | - | - | - |
-| DeepSeek-V3 | `inference-optimization/DeepSeek-V3-debug-empty` (small config) | BF16, FP8, NVFP4A16 | TP2, TP2+EP, TP2+EP+EPLB, DP2+EP |
-| DeepSeek-V3.2 | `deepseek-ai/DeepSeek-V3.2`, `nvidia/DeepSeek-V3.2-NVFP4` | FP8, NVFP4 | TP8+EP, TP4+EP |
-| GLM-5.3 | `nvidia/GLM-5.3-NVFP4` | NVFP4 | TP4+EP |
-| GLM-5.3-Flash | `zai-org/GLM-5.3-Flash` | FP8 | TP4 |
-| gpt-oss | `openai/gpt-oss-20b` | MXFP4 | 1 GPU |
-| Inkling | `thinkingmachines/Inkling-NVFP4` | NVFP4 | TP8+EP |
-| Kimi-K3 | `moonshotai/Kimi-K3` | MXFP4 | TP16+EP |
-| Nemotron-H | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` | BF16 | 1 GPU |
-| Qwen3 | `Qwen/Qwen3-0.6B` | BF16, FP8 block, W4A16 | 1 GPU |
-| Qwen3-MoE | `Qwen/Qwen3-30B-A3B-FP8` | FP8 block | TP2+EP |
-| Qwen3.8 | `Inferact/Qwen3.8-2.4T-A95B-NVFP4` | NVFP4 | TP16+EP |
+### Supported
 
-Draft-model speculative decoding (DFlash) reloads the drafter alone. Kernels
-tested one layer at a time: MXFP4 MoE (TRT-LLM, Marlin), NVFP4 MoE (CuteDSL,
-TRT-LLM, CUTLASS), FP8 MoE (CUTLASS, TRT-LLM), W4A16 (Marlin), INT8 W8A8
-(CUTLASS, Triton) and W4A8-FP8 (CUTLASS).
+| Architecture | Models | Example HF Models | CI |
+| ------------ | ------ | ----------------- | -- |
+| `BeamForCausalLM` | Beam | `reflection/Beam-1.0-501B-A23B-NVFP4`, etc. | |
+| `DeepseekV3ForCausalLM` | DeepSeek-V3 | `deepseek-ai/DeepSeek-V3`, etc. | ✅︎ |
+| `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | `deepseek-ai/DeepSeek-V3.2`, etc. | |
+| `DeepseekV4ForCausalLM`, `DeepseekV41ForCausalLM` | DeepSeek-V4, DeepSeek-V4.1 | `deepseek-ai/DeepSeek-V4-Pro`, `deepseek-ai/DeepSeek-V4.1-Flash`, etc. | |
+| `ErgoForCausalLM` | Ergo | `Amazon-FMR/Ergo-bf16`, etc. | |
+| `GlmMoeDsaForCausalLM` | GLM-5, GLM-5.3 | `nvidia/GLM-5.3-NVFP4`, etc. | |
+| `Glm5NextForCausalLM`, `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | `zai-org/GLM-5.3-Flash` | |
+| `GptOssForCausalLM` | GPT-OSS | `openai/gpt-oss-20b`, `openai/gpt-oss-120b` | ✅︎ |
+| `InklingForCausalLM`, `InklingForConditionalGeneration` | Inkling | `thinkingmachines/Inkling-NVFP4` | |
+| `KimiK3ForConditionalGeneration` | Kimi-K3 | `moonshotai/Kimi-K3` | |
+| `MuseSparkForConditionalGeneration` | Muse Spark | `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`, etc. | |
+| `NemotronHForCausalLM` | Nemotron-H | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16`, etc. | ✅︎ |
+| `Qwen3ForCausalLM` | Qwen3 | `Qwen/Qwen3-0.6B`, etc. | ✅︎ |
+| `Qwen3MoeForCausalLM` | Qwen3-MoE | `Qwen/Qwen3-30B-A3B-FP8`, etc. | ✅︎ |
+| `Qwen3_5ForCausalLM`, `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForCausalLM`, `Qwen3_5MoeForConditionalGeneration` | Qwen3.5, Qwen3.8 | `Qwen/Qwen3.8-27B`, `Inferact/Qwen3.8-2.4T-A95B-NVFP4`, etc. | |
 
-### Refused Configurations
+A draft-only update is supported: with draft-model speculative decoding (DFlash), the drafter can be reloaded alone.
 
-Under `auto`, these reload layerwise and log
+The refit CI cases cover BF16, FP8 (per-block and dynamic), W4A16,
+NVFP4A16 and MXFP4 checkpoints; see the case list for the rest.
+
+### In Progress
+
+| Architecture | Models | Status |
+| ------------ | ------ | ------ |
+| `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` | Inkling 2 | Reloads directly; no refit test has run yet |
+| `MiniMaxM3SparseForCausalLM`, `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | Values match after a reload, but NVFP4 TRT-LLM experts reallocate two kernel constants on every reload: [#72546](https://github.com/vllm-project/vllm/pull/72546) |
+
+### Known Limitations
+
+Family support assumes the quantization methods, kernels and parallel
+layouts that family was validated with. Other combinations are expected to
+work, except those below. Direct reload refuses configurations it knows it
+cannot handle, with the reason: `direct_reload_refusal`,
+`direct_reload_enabled` (LoRA), `_module_refusal` and
+`record_checkpoint_layout` (pre-processed weights) in
+[reload/direct.py](../../../vllm/model_executor/model_loader/reload/direct.py),
+and for load plans `check_plannable` in
+[reload/plan.py](../../../vllm/model_executor/model_loader/reload/plan.py).
+Under `auto`, a refused configuration falls back to layerwise reload and logs
 `Direct reload does not support <reason>: weight updates reload layerwise.`
 
-| Configuration | `auto` | `direct` |
-| - | - | - |
-| Weight offloading: `--cpu-offload-gb`, prefetch offloading, or any `offload_backend` other than `auto` | Layerwise | Error at startup |
-| `--quantization torchao` | Layerwise | Error at startup |
-| Speculative `draft_lm_head_quantization` | Layerwise | Error at startup |
-| LoRA | Layerwise | Not refused, not tested |
-| [Online quantization](#online-quantization) of a high-precision checkpoint | Layerwise | Quantizes on load for the schemes in that table; error at model load for the rest |
-| Humming quant methods: `--quantization humming`, and INC checkpoints' 2, 3, 5, 6 and 7-bit layers on CUDA | Layerwise | Error at model load |
-| `--load-format ipc_cache` (weights already in runtime layout) | Layerwise | Layerwise, with the same log |
-
-Load plans need direct reload: the NCCL backend with `use_load_plan`, and the
-[sharded RDT](engines/sharded_rdt.md), `nccl_m2n` and `sparse_disk` backends
-fail at engine init on every configuration above that reloads layerwise, and
-also on EPLB and online quantization.
-
-### Known Issues
-
-Not refused on main, and wrong or failing.
-
-| Configuration | Platform | What happens |
-| - | - | - |
-| Humming kernels picked by kernel selection, when Humming is installed. On Hopper (SM90), where Humming outranks Marlin: INT4 MoE, NVFP4 and MXFP4 weight-only linear and MoE (gpt-oss MXFP4 MoE excepted), MXFP8 linear and MoE, and INT4 linear that Machete cannot run. On every CUDA GPU: W8A16 FP8, MXFP6, and NVFP4 W4A16 linear with `VLLM_BATCH_INVARIANT=1`. Also `--linear-backend humming` / `--moe-backend humming` | NVIDIA | Post-load processing retires checkpoint parameters it reads again when it reruns: the reload fails in `finish` |
-| EPLB, after a rebalance | All | Loaders map experts through the cold-start placement, not EPLB's current one: moved experts get the wrong weights, silently |
-| Muse Spark with MegaMoE experts (`--moe-backend deep_gemm_mega_moe`) | NVIDIA | Expert repacking runs once and drops or rebinds the checkpoint tensors: the reload fails or the kernels keep reading the old experts |
+| Area | Configuration | Behavior | Tracking |
+| ---- | ------------- | -------- | -------- |
+| Feature | Weight offloading: `--cpu-offload-gb`, prefetch offloading, or any `offload_backend` other than `auto` | **Falls back** under `auto`; **refused at startup** under `direct` | |
+| Quantization | `--quantization torchao` | **Falls back** under `auto`; **refused at startup** under `direct` | |
+| Feature | Speculative `draft_lm_head_quantization` | **Falls back** under `auto`; **refused at startup** under `direct` | |
+| Feature | LoRA | **Falls back** under `auto` (**refused at startup** with `sharded_rdt`); not refused under `direct`, where a model with tied embeddings **raises at finish** | [#69036](https://github.com/vllm-project/vllm/pull/69036) |
+| Quantization | [Online quantization](#online-quantization) of a high-precision checkpoint | **Falls back** under `auto`; under `direct`, quantizes on load for the schemes listed there, **refused at model load** for the rest (gpt-oss included) | [#71471](https://github.com/vllm-project/vllm/pull/71471), [#70901](https://github.com/vllm-project/vllm/pull/70901) |
+| Quantization | `--quantization humming`, and INC checkpoints' 2, 3, 5, 6 and 7-bit layers on CUDA | **Falls back** under `auto`; **refused at model load** under `direct` | [#72626](https://github.com/vllm-project/vllm/pull/72626) |
+| Feature | `--load-format ipc_cache` (weights already in runtime layout) | **Falls back** in both modes | |
+| Kernel | Humming kernels chosen inside other quant methods, when Humming is installed: on Hopper INT4 MoE, NVFP4 and MXFP4 weight-only linear and MoE (gpt-oss MXFP4 MoE excepted), MXFP8, and INT4 linear that Machete cannot run; on every CUDA GPU W8A16 FP8, MXFP6, and NVFP4 W4A16 linear with `VLLM_BATCH_INVARIANT=1`; `--linear-backend humming` / `--moe-backend humming` | **Reload raises** in finish (e.g. `KeyError: 'weight_scale_inv'`) | [#72626](https://github.com/vllm-project/vllm/pull/72626) |
+| Kernel | NVFP4 TRT-LLM MoE experts (MiniMax-M3, Step-5) | Values are correct, but two kernel constants (`_gemm1_*_unfolded`) are reallocated on every reload | [#72546](https://github.com/vllm-project/vllm/pull/72546) |
+| Parallelism | EPLB, after a rebalance | **Incorrect after reload**, silently: experts are written to their cold-start slots | [#71474](https://github.com/vllm-project/vllm/pull/71474) |
+| Parallelism | EPLB with DeepGEMM MegaMoE experts | **Incorrect after reload**, silently, as above | [#73455](https://github.com/vllm-project/vllm/pull/73455) (refuses it) |
+| Load plan | A rank that reloads layerwise, EPLB, or online quantization | **Refused at engine init** by the NCCL engine with `use_load_plan`, [sharded RDT](engines/sharded_rdt.md), `nccl_m2n` and `sparse_disk` | |
+| Load plan | A name whose loader does more than view and copy | Sent through `load_weights` for that name, still a direct reload; see [Load Plans](../../contributing/model/weight_reload.md#load-plans) | |
+| Load plan | Models whose sparse-attention indexer's `wk` and `weights_proj` share one storage: DeepSeek-V3.2, GLM-5.x (GLM-5.3-Flash included), HY-V4, dots3 | **Reload raises** at finish (completeness check) | [#69074](https://github.com/vllm-project/vllm/pull/69074) |
+| Feature | FP8 KV cache whose checkpoint `k_scale`/`v_scale` change between updates, on FlashInfer and FlashInfer MLA (bmm scales), or FULL-graph decode with host-only scales | **Incorrect after reload:** kernels keep the cold-start scales | [#68032](https://github.com/vllm-project/vllm/pull/68032), [#69050](https://github.com/vllm-project/vllm/pull/69050), [#69051](https://github.com/vllm-project/vllm/pull/69051) (deferred fixes) |
 
 ### Model and Kernel Refusals
 
@@ -100,16 +124,18 @@ Some layers refuse weight updates themselves.
 
 | Configuration | Platform | What happens |
 | - | - | - |
-| Specialized decode (`decode_backend=latency_specialized`) of Kimi-K3, Mistral Large 4 and Qwen3.5; `--kernel-config.monokernel` of Muse Spark | AMD; Qwen3.5 on XPU | Error at startup with `--weight-transfer-config` |
-| MiniMax-M3 `--kernel-config.monokernel` (mono and specialized decode) | AMD | Decode kernels refused with `--weight-transfer-config`: error at startup, unless only the DSpark drafter kernels are selected and supported, which start without a check |
+| Specialized decode (`decode_backend=latency_specialized`) of Kimi-K3, Mistral Large 4 and Qwen3.5; `--kernel-config.monokernel` of Muse Spark | AMD | Error at startup with `--weight-transfer-config` |
+| Qwen3.5 specialized decode | XPU | Error at startup with `--weight-transfer-config` |
+| MiniMax-M3 `--kernel-config.monokernel` (mono and specialized decode) | AMD | Error at startup with `--weight-transfer-config`. The DSpark drafter kernels alone are not checked and start |
 | DeepSeek-V4.1 specialized decode (`decode_backend=latency_specialized`) | NVIDIA | Error at startup with `--weight-transfer-config` |
 | Muse Spark and its DSpark draft, specialized decode | NVIDIA | Starts; every reload raises in post-load processing |
 | FlashInfer MoE-EP backends (`flashinfer_moe_ep_cutedsl`, `flashinfer_moe_ep_mega_deep_gemm`) | NVIDIA | Unsupported with `--weight-transfer-config` (an error at startup when requested); on SM107 a reload also raises |
 | b12x NVFP4 MoE with CSF-compressed scales | NVIDIA | Reload raises |
 | MoonEP all2all with unquantized MoE | NVIDIA | Reload raises |
 | Step5 MegaMoE (`--moe-backend deep_gemm_mega_moe`) | NVIDIA | Reload raises |
+| Conch W4A16 linear whose output width is not a multiple of 64 | NVIDIA | Reload raises; use `--linear-backend triton` |
 | Qwen4Exp Engram pool (`peer_group_size`) | All | Error at startup with `--weight-transfer-config`; disk `reload_weights` raises |
-| Qwen4Exp Engram disk offload | NVIDIA, XPU | Reload raises |
+| Qwen4Exp PLE disk offload | NVIDIA, XPU | Reload raises |
 
 ## Online Quantization
 
