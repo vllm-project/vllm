@@ -255,7 +255,7 @@ def is_aiter_found_and_supported() -> bool:
 
     Checks: platform (ROCm), device arch is CDNA 3 or better or RDNA (gfx11 +
     gfx12), and library existence. RDNA has only aiter's Triton kernels (no CK
-    build); callers that need more use `is_aiter_supported_on_cdna()`.
+    build), so callers that need more also check `not on_rdna()`.
     Does NOT check environment variables - that's handled by rocm_aiter_ops.is_enabled().
 
     This function determines if aiter CAN be used, not if it SHOULD be used.
@@ -275,14 +275,12 @@ def is_aiter_found_and_supported() -> bool:
     return False
 
 
-def is_aiter_supported_on_cdna() -> bool:
-    """`is_aiter_found_and_supported()`, except that it is False on RDNA."""
-    if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_rdna
+def _on_rdna() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_rdna
 
-        if on_rdna():
-            return False
-    return is_aiter_found_and_supported()
+    return on_rdna()
 
 
 def _triton_gemm_config_is_tuned(
@@ -338,7 +336,7 @@ def if_aiter_supported(func: Callable) -> Callable:
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        if is_aiter_supported_on_cdna():
+        if is_aiter_found_and_supported() and not _on_rdna():
             return func(*args, **kwargs)
 
         return None
@@ -3230,7 +3228,8 @@ class rocm_aiter_ops:
         """
         return (
             cls._AITER_ENABLED
-            and is_aiter_supported_on_cdna()
+            and is_aiter_found_and_supported()
+            and not _on_rdna()
             and cls._gdn_flydsl_prefill_kernels_importable()
         )
 

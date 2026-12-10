@@ -7,7 +7,7 @@ from torch import Tensor
 from torch.library import Library
 
 from vllm import ir
-from vllm._aiter_ops import is_aiter_supported_on_cdna
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -36,7 +36,7 @@ direct_register_aiter_op = functools.partial(
 AITER_SUPPORTED = is_aiter_found()
 """Most kernels in this file are supported if AITER is installed."""
 
-AITER_ROTARY_SUPPORTED = is_aiter_supported_on_cdna()
+AITER_ROTARY_SUPPORTED = is_aiter_found_and_supported()
 """AITER rotary kernels need a supported ROCm arch; enablement is by priority."""
 
 
