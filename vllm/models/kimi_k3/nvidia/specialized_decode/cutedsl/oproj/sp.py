@@ -93,7 +93,9 @@ SP_OPROJ = {4: "4-64:warp,65-:gemm"}
 # R480 -31.4 us per 24L vs "mxfp8" + SpReduceScatter(push=True).
 # 513-768 (slice ABBA): B72/80/88/96 -40/-63/-64/-91 us
 # per 24L vs "mxfp8" + SpRS push.
-SP_OPROJ_MX = {4: "17-768:pre_push"}
+# 769-896 (high-B decode B97-B112): the 1-CTA (128, 256) pre tile (196 CTAs, one tile
+# each) keeps the push above 768 rows; 897+ stays "mxfp8" + SpRS push.
+SP_OPROJ_MX = {4: "17-896:pre_push"}
 # Overlapped push: "pre_push" with the served tile's
 # N halved, each tile's rows staged in their own SMEM region and pushed while the CTA's next
 # tile streams (Mxfp8PreGemm push_tiles=2): "2" = grid of the served CTA count (2 tiles per

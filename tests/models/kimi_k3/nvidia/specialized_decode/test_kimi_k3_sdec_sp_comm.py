@@ -454,7 +454,7 @@ def _pre_push_worker(env: dict[str, str]) -> None:
             )
         # (the test's own seam: every row on the pushing GEMM; the tuned table keeps it
         # where it wins)
-        sp.SP_OPROJ_MX[world] = "17-768:pre_push"
+        sp.SP_OPROJ_MX[world] = "17-%d:pre_push" % max(768, max(MX_ROWS))
         oproj = sp.SpOproj(projections[rank], comm, MX_ROWS, ctx)
         tactics = {r: oproj.choice(r).tactic for r in MX_ROWS}
         assert all(t == ("pre_push", "pre") for t in tactics.values()), tactics

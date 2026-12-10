@@ -81,6 +81,14 @@ PRE_TACTICS: dict[tuple[int, int], tuple] = {
         # ABBA vs scaled_mm + SpReduceScatter (n=4/arm): B72/80/88/96 -40/-63/-64/-91 us per 24L; output
         # bitwise scaled_mm's (2 weight seeds, every row).
         (513, 768, ((256, 256), (2, 1), False, 256), 4),
+        # R769-896 (high-B decode B97-B112 at q8): the (256, 256) 2-CTA tile needs 4 M
+        # tiles x 28 = 112 pairs > 106 co-resident 2-CTA clusters, so the push form did
+        # not fit and the rows fell to scaled_mm + SpReduceScatter (+0.4 ms/step at 840
+        # rows). The 1-CTA (128, 256) tile gives 7 M tiles x 28 = 196 CTAs <= one per SM
+        # (212), one tile per CTA as the push epilogue needs. R897+ (8 x 28 = 224 > 212)
+        # stay on scaled_mm. Bitwise scaled_mm (test_specialized_decode_sm107_oproj_pre_gpu,
+        # every row 769-896, two weight seeds).
+        (769, 896, ((128, 256), (1, 1), False, 128), 4),
     ),
 }
 
@@ -113,7 +121,7 @@ MX_TUNED: dict[tuple[int, int], dict] = {
     (12448, 7168): {"*": "1-768:pre,769-:scaled_mm"},
     # (o_proj 385-512: "pre" so the SP o-projection pushes from its epilogue there:
     # step -31.4 us/24L at R480 vs scaled_mm + SpReduceScatter push)
-    (7168, 3072): {"*": "1-16:fi_cute,17-768:pre,769-:scaled_mm"},
+    (7168, 3072): {"*": "1-16:fi_cute,17-896:pre,897-:scaled_mm"},
     (12288, 7168): {"*": "1-80:fi_cute,81-:scaled_mm"},
     (7168, 6144): {"*": "1-80:fi_cute,81-:scaled_mm"},
     # TP16 per-rank shapes (DA, NVFP4 checkpoint; TP16NV mx8bench, 1 VR200 GPU, CUDA
