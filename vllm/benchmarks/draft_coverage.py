@@ -196,43 +196,63 @@ def coverage_report(
     }
 
 
-def _resolve_dir(name_or_path: str, revision: str | None) -> Path:
+def _resolve_dir(name_or_path: str, revision: str | None, patterns: list[str]) -> Path:
     path = Path(name_or_path).expanduser()
     if path.is_dir():
         return path
     from huggingface_hub import snapshot_download
 
     return Path(
-        snapshot_download(
-            name_or_path,
-            revision=revision,
-            allow_patterns=["*.json", "*.safetensors"],
-        )
+        snapshot_download(name_or_path, revision=revision, allow_patterns=patterns)
     )
+
+
+def _find_d2t(path: Path) -> Any:
+    """The `d2t` tensor of a draft checkpoint (safetensors or pytorch_model.bin)."""
+    import torch
+    from safetensors import safe_open
+
+    for file in sorted(path.glob("*.safetensors")):
+        with safe_open(file, framework="pt") as f:
+            names = list(f.keys())
+            key = next((n for n in names if n.split(".")[-1] == "d2t"), None)
+            if key is not None:
+                return f.get_tensor(key)
+    for file in sorted(path.glob("pytorch_model*.bin")):
+        state = torch.load(file, map_location="cpu", weights_only=True)
+        key = next((n for n in state if n.split(".")[-1] == "d2t"), None)
+        if key is not None:
+            return state[key]
+    return None
 
 
 def load_draft(name_or_path: str, revision: str | None = None) -> dict[str, Any]:
     """Draft vocabulary (target ids) and declared languages of a draft head.
 
     Returns `draft_ids=None` when the head has no `d2t`, i.e. drafts over the
-    full target vocabulary.
+    full target vocabulary. Raises ValueError for a malformed `d2t`.
     """
-    from safetensors import safe_open
-
-    path = _resolve_dir(name_or_path, revision)
+    path = _resolve_dir(name_or_path, revision, ["*.json", "*.safetensors"])
+    d2t = _find_d2t(path)
+    if d2t is None and not Path(name_or_path).expanduser().is_dir():
+        # older EAGLE-3 heads ship pytorch_model.bin instead of safetensors
+        d2t = _find_d2t(_resolve_dir(name_or_path, revision, ["pytorch_model*.bin"]))
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
-    languages = declared_languages(config)
-    d2t = None
-    for file in sorted(path.glob("*.safetensors")):
-        with safe_open(file, framework="pt") as f:
-            names = list(f.keys())
-            key = next((n for n in names if n.split(".")[-1] == "d2t"), None)
-            if key is not None:
-                d2t = f.get_tensor(key).tolist()
-                break
+    draft_ids = None
+    if d2t is not None:
+        if d2t.dim() != 1 or d2t.is_floating_point():
+            raise ValueError(
+                f"d2t must be a 1-D integer tensor, got {d2t.dtype} with shape "
+                f"{tuple(d2t.shape)}"
+            )
+        offsets = d2t.tolist()
+        draft_ids = draft_target_ids(offsets)
+        if len(draft_ids) != len(offsets):
+            raise ValueError("d2t maps several draft ids to the same target id")
     return {
-        "draft_ids": draft_target_ids(d2t) if d2t is not None else None,
-        "languages": languages,
+        "draft_ids": draft_ids,
+        "draft_vocab_size": config.get("draft_vocab_size"),
+        "languages": declared_languages(config),
     }
 
 
@@ -242,8 +262,12 @@ def _read_texts(specs: Sequence[str]) -> dict[str, list[str]]:
         lang, sep, file = spec.partition("=")
         if not sep or not lang or not file:
             raise ValueError(f"--text expects LANG=FILE, got {spec!r}")
+        if lang in texts:
+            raise ValueError(f"--text gives language {lang!r} more than once")
         lines = Path(file).expanduser().read_text(encoding="utf-8").splitlines()
         texts[lang] = [line for line in lines if line.strip()]
+        if not texts[lang]:
+            raise ValueError(f"--text {spec!r}: the file has no non-blank lines")
     return texts
 
 
@@ -288,6 +312,8 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
 def main(args: argparse.Namespace) -> None:
     from transformers import AutoTokenizer
 
+    if args.num_speculative_tokens < 1:
+        raise ValueError("--num-speculative-tokens must be at least 1")
     texts = _read_texts(args.text)
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     draft = load_draft(args.draft, args.draft_revision)
@@ -295,9 +321,20 @@ def main(args: argparse.Namespace) -> None:
     declared = draft["languages"]
     vocab = tokenizer.get_vocab()
     if draft_ids is None:
+        size = draft["draft_vocab_size"]
+        if size is not None and size < len(vocab):
+            raise ValueError(
+                f"config.json gives draft_vocab_size {size}, smaller than the "
+                f"target's {len(vocab)} tokens, but the draft has no d2t"
+            )
         print("The draft has no d2t: it drafts over the full target vocabulary.")
         draft_ids = set(vocab.values())
     else:
+        if min(draft_ids) < 0 or max(draft_ids) >= len(vocab):
+            raise ValueError(
+                f"d2t maps to ids outside the target's {len(vocab)} tokens; "
+                "is --model the draft's target model?"
+            )
         print(f"Draft vocabulary: {len(draft_ids)} of {len(vocab)} target tokens.")
     print(f"Declared languages: {declared if declared else 'not declared (unknown)'}")
     raw = vocab_bytes(vocab)

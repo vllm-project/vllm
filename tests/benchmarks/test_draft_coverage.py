@@ -119,6 +119,28 @@ def test_load_draft_reads_d2t_and_languages(tmp_path):
     assert draft["languages"] == ["en"]
 
 
+def test_load_draft_reads_d2t_from_pytorch_bin(tmp_path):
+    # older EAGLE-3 heads ship pytorch_model.bin instead of safetensors
+    torch.save({"d2t": torch.tensor([0, 2, 2])}, tmp_path / "pytorch_model.bin")
+    (tmp_path / "config.json").write_text("{}")
+    assert load_draft(str(tmp_path))["draft_ids"] == {0, 3, 4}
+
+
+@pytest.mark.parametrize(
+    "d2t,match",
+    [
+        (torch.tensor([0, 2, 2], dtype=torch.bfloat16), "1-D integer"),  # rounded
+        (torch.tensor([[0, 2, 2]]), "1-D integer"),
+        (torch.tensor([1, 0, 2]), "same target id"),  # 0 + 1 == 1 + 0
+    ],
+)
+def test_load_draft_rejects_malformed_d2t(tmp_path, d2t, match):
+    save_file({"d2t": d2t}, str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match=match):
+        load_draft(str(tmp_path))
+
+
 EN = "the cat sat on the mat and the dog sat on the log"
 TA = "தமிழ் ஒரு மொழி தமிழ் ஒரு மொழி"
 
@@ -171,6 +193,40 @@ def test_cli_args_defaults_and_text_forms():
 def test_text_spec_must_be_lang_equals_file(tmp_path):
     with pytest.raises(ValueError, match="LANG=FILE"):
         main(_parse(["--model", "m", "--draft", "d", "--text", "en.txt"]))
+
+
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("pruned config without d2t", "has no d2t"),
+        ("d2t beyond the target vocabulary", "outside the target"),
+        ("language file without text", "no non-blank lines"),
+        ("same language twice", "more than once"),
+        ("zero draft tokens", "at least 1"),
+    ],
+)
+def test_main_rejects_inputs_that_would_give_wrong_numbers(
+    tmp_path, tiny_target, case, match
+):
+    target_dir, _ = tiny_target
+    tensors, config = {"d2t": torch.tensor([0, 0])}, {}
+    texts = [f"en={tmp_path / 'en.txt'}"]
+    extra = []
+    if case == "pruned config without d2t":
+        tensors, config = {"fc.weight": torch.zeros(2, 2)}, {"draft_vocab_size": 2}
+    elif case == "d2t beyond the target vocabulary":
+        tensors = {"d2t": torch.tensor([0, 100_000])}
+    elif case == "language file without text":
+        (tmp_path / "blank.txt").write_text("\n  \n", encoding="utf-8")
+        texts.append(f"ta={tmp_path / 'blank.txt'}")
+    elif case == "same language twice":
+        texts.append(f"en={tmp_path / 'ta.txt'}")
+    else:
+        extra = ["--num-speculative-tokens", "0"]
+    _write_draft(tmp_path / "draft", tensors, config)
+    argv = ["--model", str(target_dir), "--draft", str(tmp_path / "draft")]
+    with pytest.raises(ValueError, match=match):
+        main(_parse(argv + extra + ["--text", *texts]))
 
 
 def test_main_flags_language_the_draft_cannot_draft(tmp_path, capsys, tiny_target):
