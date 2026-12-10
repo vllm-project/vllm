@@ -1285,16 +1285,21 @@ def test_read_linger_default_on_only_for_kv_producer_or_kv_both_step_queue(
     """The worker arms its step-queue reader's linger by default only on a
     KV-producing instance (kv_producer or kv_both); kv_consumer and no-KV
     workers, the opt-out, stock queues and the worker's own response queue (a
-    writer) keep the ordinary wait."""
+    writer) keep the ordinary wait. Only a worker that may linger reads the
+    slice policy."""
     from vllm.config import KVTransferConfig
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
     envs.disable_envs_cache()
     # The default, auto, takes its slice from the slice policy: pin its bounds,
     # whatever this host's idle states are.
-    monkeypatch.setattr(
-        shm_event_queue, "default_slice_bounds", lambda: CONSTANT_BOUNDS
-    )
+    calls = []
+
+    def bounds():
+        calls.append(None)
+        return CONSTANT_BOUNDS
+
+    monkeypatch.setattr(shm_event_queue, "default_slice_bounds", bounds)
     monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
     if linger is None:
         monkeypatch.delenv("VLLM_SHM_READ_LINGER", raising=False)
@@ -1316,6 +1321,8 @@ def test_read_linger_default_on_only_for_kv_producer_or_kv_both_step_queue(
         WorkerProc._init_message_queues(worker, step.export_handle(), vllm_config)
         assert worker.rpc_broadcast_mq._read_linger == expected
         assert worker.worker_response_mq._read_linger is None
+        may_linger = kv_role in ("kv_producer", "kv_both") and linger != "off"
+        assert len(calls) == may_linger
     finally:
         for queue in (
             getattr(worker, "rpc_broadcast_mq", None),
