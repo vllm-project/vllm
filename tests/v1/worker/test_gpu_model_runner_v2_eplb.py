@@ -105,6 +105,7 @@ def _make_runner(**overrides: Any) -> Any:
     runner.kv_connector = SimpleNamespace(
         set_disabled=lambda *_: None,
         post_forward=lambda *_, **__: None,
+        close=lambda: None,
     )
     runner.eplb = eplb.EPLBController(runner.parallel_config, runner.device)
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)

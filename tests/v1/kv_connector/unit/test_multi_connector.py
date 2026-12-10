@@ -446,11 +446,10 @@ def test_multi_example_connector_consistency():
     events = get_connector_events()
     storage1_scheduler_events = _ignore_event_collection(events["storage1-SCHEDULER"])
     storage2_scheduler_events = _ignore_event_collection(events["storage2-SCHEDULER"])
-    # The cache manager is bound, completion counts queried, and handshake
-    # metadata exchanged before the request is enqueued.
-    assert storage1_scheduler_events[:7] == [
+    # The cache manager is bound and handshake metadata exchanged before the
+    # request is enqueued.
+    assert storage1_scheduler_events[:6] == [
         "bind_kv_cache_manager",
-        "get_finished_count",
         "set_xfer_handshake_metadata_pp_aware",
         "on_new_request",
         "get_num_new_matched_tokens 0",
@@ -475,9 +474,8 @@ def test_multi_example_connector_consistency():
         assert worker_events.index("start_load_kv") > worker_events.index(
             "save_kv_layer"
         )
-    assert storage2_scheduler_events[:7] == [
+    assert storage2_scheduler_events[:6] == [
         "bind_kv_cache_manager",
-        "get_finished_count",
         "set_xfer_handshake_metadata_pp_aware",
         "on_new_request",
         "get_num_new_matched_tokens 0",

@@ -471,6 +471,8 @@ def _mock_batch_queue_core() -> MagicMock:
     core.deferred_step = None
     core._pp_admission = False
     core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
+    core.kv_channel = None
+    core.update_from_output = partial(EngineCore.update_from_output, core)
     return core
 
 
