@@ -29,7 +29,7 @@ INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
 # the character's first byte within 3 more tokens.
 _MAX_UTF8_SEED_EXTENSION = 3
 # Bounds the walk over prompt tokens that decode to no text (e.g. long runs of
-# skipped special tokens); such prompts are seeded with the full prompt.
+# skipped special tokens); such prompts are seeded with the trailing window.
 _MAX_SEED_WINDOW = 256
 
 
@@ -48,18 +48,35 @@ def get_decode_stream_seed(
     """
     if not prompt_token_ids:
         return prompt_token_ids
-    start = len(prompt_token_ids)
-    min_start = max(0, start - _MAX_SEED_WINDOW)
+
+    def decodes_to_text(token_id: int) -> bool:
+        return bool(
+            tokenizer.decode([token_id], skip_special_tokens=skip_special_tokens)
+        )
+
+    total = len(prompt_token_ids)
+    start = total
+    min_start = max(0, total - _MAX_SEED_WINDOW)
     needed = INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
     for _ in range(_MAX_UTF8_SEED_EXTENSION + 1):
         while start > min_start and needed > 0:
             start -= 1
-            if tokenizer.decode(
-                [prompt_token_ids[start]], skip_special_tokens=skip_special_tokens
-            ):
+            if decodes_to_text(prompt_token_ids[start]):
                 needed -= 1
         if needed > 0:
-            break
+            # The window is filled with tokens that decode to no text, e.g. a
+            # run of skipped special tokens. Keep the text that precedes the
+            # run for the decoder's start-of-text handling, and only the tail
+            # of the run that fits the window; seeding the full prompt would
+            # decode the whole prompt again on every step.
+            text_start = min_start
+            while text_start > 0 and needed > 0:
+                text_start -= 1
+                if decodes_to_text(prompt_token_ids[text_start]):
+                    needed -= 1
+            head = prompt_token_ids[text_start:min_start]
+            budget = _MAX_SEED_WINDOW - len(head)
+            return head + prompt_token_ids[max(min_start, total - budget) :]
         window = prompt_token_ids[start:]
         text = tokenizer.decode(window, skip_special_tokens=skip_special_tokens)
         if not text.endswith("\ufffd"):
