@@ -385,7 +385,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
-        self.weight_sharing_session: Any = None
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
 
@@ -418,11 +417,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         time_before_load = time.perf_counter()
         if model is None and load_dummy_weights:
             self.load_config.load_format = "dummy"
-        ws_cfg = self.load_config.weight_sharing_config
-        if not load_dummy_weights and ws_cfg is not None and ws_cfg.export:
-            from vllm.preload.weight_seed.engine import WeightSharingSession
-
-            self.weight_sharing_session = WeightSharingSession(self.vllm_config)
         self.eplb.prepare_load()
         eplb_models_added = False
         with DeviceMemoryProfiler() as m:
@@ -591,8 +585,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         eplb_models_added |= self.eplb.maybe_register_model(
             self.model, self.model_config
         )
-        if self.weight_sharing_session is not None:
-            self.weight_sharing_session.after_load_model(self.model)
         self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
 
         if not self.is_first_pp_rank:
@@ -2576,9 +2568,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         memory is reclaimable when running in the same process."""
         if self.eplb_state is not None:
             self.eplb_state.stop_async_loop()
-        if self.weight_sharing_session is not None:
-            self.weight_sharing_session.close()
-            self.weight_sharing_session = None
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:

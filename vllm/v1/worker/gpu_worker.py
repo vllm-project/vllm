@@ -257,6 +257,7 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+        self.weight_sharing_session: Any = None
 
     def _validate_triton(self) -> None:
         """Validate Triton availability for the runner used by this worker."""
@@ -620,6 +621,11 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        ws_cfg = self.load_config.weight_sharing_config
+        if not load_dummy_weights and ws_cfg is not None and ws_cfg.export:
+            from vllm.preload.weight_seed.engine import WeightSharingSession
+
+            self.weight_sharing_session = WeightSharingSession(self.vllm_config)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
@@ -1049,8 +1055,8 @@ class Worker(WorkerBase):
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
             compilation_times = self._compile_or_warm_up_model()
-        if self.model_runner.weight_sharing_session is not None:
-            self.model_runner.weight_sharing_session.share_weights_when_ready()
+        if self.weight_sharing_session is not None:
+            self.weight_sharing_session.share(self.model_runner.get_model())
         return compilation_times
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1876,6 +1882,10 @@ class Worker(WorkerBase):
 
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
+
+        if (session := getattr(self, "weight_sharing_session", None)) is not None:
+            session.close()
+            self.weight_sharing_session = None
 
         self.elastic_ep_executor.shutdown()
 

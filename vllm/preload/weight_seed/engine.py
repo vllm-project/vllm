@@ -29,7 +29,6 @@ def global_rank() -> int:
 class WeightSharingSession:
     transport: SeedTransport | None = None
     weight_seed: seed.WeightShardSeed | None = None
-    _model: torch.nn.Module | None = None
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config = vllm_config
@@ -40,13 +39,9 @@ class WeightSharingSession:
             vllm_config, vllm_config.model_config
         )
 
-    def after_load_model(self, model: torch.nn.Module) -> None:
-        self._model = model
-
-    def share_weights_when_ready(self) -> None:
-        if self._model is None:
+    def share(self, model: torch.nn.Module) -> None:
+        if self.transport is not None:
             return
-        model, self._model = self._model, None
         try:
             parallel_config = self.vllm_config.parallel_config
             if parallel_config.enable_elastic_ep or parallel_config.enable_eplb:
@@ -107,7 +102,6 @@ class WeightSharingSession:
         )
 
     def close(self) -> None:
-        self._model = None
         transport, self.transport = self.transport, None
         weight_seed, self.weight_seed = self.weight_seed, None
         if transport is not None:
