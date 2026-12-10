@@ -93,6 +93,10 @@ def maybe_attach_mono(lm: nn.Module) -> None:
     if model.mono is not None:
         model.mono.refresh_weights(model)
         return
+    if not lm.vllm_config.parallel_config.enable_expert_parallel:
+        from .fused_layer import attach
+
+        return attach(lm)
     group = get_tp_group()
     rank, world_size = group.rank_in_group, group.world_size
     text_config = lm.vllm_config.model_config.hf_text_config

@@ -898,3 +898,27 @@ def test_other_steps_run_stock(tiny_model, query_lens, mode) -> None:
     launches, mono = _run_mono(tiny_model, step, 0, [8, 16, 32, 64, 96, 128], mode)
     assert launches.calls == []
     _assert_same_step(stock, mono)
+
+
+def test_fused_layer_unpooler_layout_round_trips_on_every_rank() -> None:
+    """TP8 fused layers: the stock path of a repacked weight runs on its unpacked
+    copy, so every in-place layout must invert exactly."""
+    from vllm.models.muse_spark.amd.mono import fused_layer as F
+
+    w = torch.randn(F.HID, F.PH).to(torch.bfloat16)
+    for rank in range(8):
+        packed = F._unpool_pack(rank, w)
+        assert not torch.equal(packed, w)
+        assert torch.equal(F._unpool_unpack(rank, packed), w)
+
+
+def test_fused_layer_pooler_and_qkv_layouts_round_trip() -> None:
+    pytest.importorskip("flydsl")
+    from vllm.models.muse_spark.amd.mono import fused_layer as F
+
+    K = F._kernels()
+    w = torch.randn(F.PH, F.HID).to(torch.bfloat16)
+    assert torch.equal(F._pool_unpack(K, F._pool_pack(K, w)), w)
+    w = torch.randn(F.NQKV, F.HID).to(torch.bfloat16)
+    packed = K.slabs.repack_w(w, layout="gdense")
+    assert torch.equal(F._qkv_unpack(F._gdense_inverse(K), packed), w)
