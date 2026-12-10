@@ -684,6 +684,8 @@ def _layer_worker(
             )
             # (ShardQ v2: the indexer-rows-only push of rank-major steps too.)
             push_key["push_mla"] = (True, False) if v2 else (True,)
+            # The local shards' KV interleave, read when the builder is built.
+            push_key["interleave"] = config.parallel_config.cp_kv_cache_interleave_size
             assert registry._registrations[DCP_CONTEXT_PUSH_KERNEL] == [((), push_key)]
             registry.warmup()
 

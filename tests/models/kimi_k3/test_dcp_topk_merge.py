@@ -168,7 +168,8 @@ def test_init_fails_closed(monkeypatch):
         ("auto", False, 1, False),  # stock: no multicast memory
         ("one_round", False, 1, True),
         ("one_round", True, 1, False),  # a prefill-only instance never decodes
-        ("one_round", False, 64, False),  # no decode step takes the merge
+        # Any interleave: the packed rows carry local positions.
+        ("one_round", False, 64, True),
     ],
 )
 def test_mailbox_only_with_one_round(
@@ -176,8 +177,10 @@ def test_mailbox_only_with_one_round(
 ):
     """The rescue workspace is set up as before; the round-1 multicast
     mailbox (and its memory) only with sparse_indexer_dcp_topk_exchange=
-    one_round on a decode instance whose interleave stays 1. Its warmup
-    registers the mailbox variants exactly then."""
+    one_round on a decode instance, at any interleave. Its warmup registers
+    the mailbox variants exactly then, and reads the interleave of the stock
+    op's global ids from the parallel config when it runs (a P/D instance's
+    is final only after the model is built)."""
     from types import SimpleNamespace
 
     import vllm.distributed as distributed
@@ -237,14 +240,19 @@ def test_mailbox_only_with_one_round(
     assert gate.init_dcp_topk_merge(config, TOPK) == 384
     assert len(calls["rescue"]) == 1
     assert len(calls["mailbox"]) == int(mailbox)
-    assert calls["warmup"] == [{"mailbox": mailbox}]
+    assert calls["warmup"] == [
+        {"mailbox": mailbox, "interleave": config.parallel_config}
+    ]
+    assert calls["warmup"][0]["interleave"] is config.parallel_config
 
 
 def test_one_round_exchange_covers_step(monkeypatch):
     """A covered step (bf16 logits DeepSelect reads, rows within the rescue
-    workspace, interleave 1) runs the merge once with the local row ends and
-    the local length bound, and reports it (True): the stock op then skips
-    its own top-k and merge."""
+    workspace, local positions within LOCAL_INDEX_BITS) runs the merge once
+    with the local row ends, the local length bound cdiv(L, W * I) * I and the
+    interleave of its global ids, and reports it (True): the stock op then
+    skips its own top-k and merge. A step whose local positions can pass
+    2**17 is declined (None) before any kernel runs."""
     from vllm.models.kimi_k3.nvidia.ops import dcp_topk_merge as gate
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import kernels
 
@@ -256,26 +264,38 @@ def test_one_round_exchange_covers_step(monkeypatch):
     out = torch.full((4, TOPK), -7, dtype=torch.int32, device="cuda")
     calls = []
 
-    def merge(logits_, row_ends, topk_indices, local_topk, max_local_len=None):
-        calls.append((row_ends.tolist(), local_topk, max_local_len))
+    def merge(
+        logits_, row_ends, topk_indices, local_topk, max_local_len=None, interleave=1
+    ):
+        calls.append((row_ends.tolist(), local_topk, max_local_len, interleave))
         assert logits_ is logits and topk_indices is out
 
     monkeypatch.setattr(gate, "_MERGE_INIT", {TOPK: n})
     monkeypatch.setattr(gate, "_MERGE_MAX_ROWS", {(TOPK, n): 4})
     monkeypatch.setattr(kernels, "dcp_topk_merge", merge)
-    covered = gate.one_round_dcp_topk_exchange(
-        logits=logits,
-        topk_indices=out,
-        seq_lens=seq_lens,
-        next_n=1,
-        topk_tokens=TOPK,
-        max_model_len=max_model_len,
-        dcp_rank=0,
-        dcp_world_size=world,
-        cp_interleave=1,
-    )
-    assert covered is True
-    assert calls == [([5_000, 3_000, 1, 0], n, max_model_len // world)]
+
+    def step(interleave):
+        return gate.one_round_dcp_topk_exchange(
+            logits=logits,
+            topk_indices=out,
+            seq_lens=seq_lens,
+            next_n=1,
+            topk_tokens=TOPK,
+            max_model_len=max_model_len,
+            dcp_rank=0,
+            dcp_world_size=world,
+            cp_interleave=interleave,
+        )
+
+    assert step(1) is True
+    assert step(64) is True  # cdiv(2**20, 8 * 64) * 64 = 2**17 local keys
+    # cdiv(2**20, 8 * 896) * 896 = 131712 > 2**17: declined
+    assert step(896) is None
+    rows = [5_000, 3_000, 1, 0]
+    assert calls == [
+        (rows, n, max_model_len // world, 1),
+        (rows, n, max_model_len // world, 64),
+    ]
 
 
 # --- Packed layout ---------------------------------------------------------
