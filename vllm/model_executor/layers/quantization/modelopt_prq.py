@@ -49,8 +49,10 @@ An optional `weight_scale_2` (float32 scalar per weight tensor, ModelOpt name)
 multiplies the group scales: weight = seed value x weight_scale x
 weight_scale_2. Absent means 1, and all-1 values load as absent, so direct-scale
 checkpoints keep their numerics. It is not folded into the E4M3 group scales:
-B12X applies it. The projections of one fused GEMM (QKV, gate/up) must carry
-the same value; routed experts carry one per expert projection.
+B12X applies it; on SM100 (CuTe DSL) it becomes the FlashInfer per-expert
+alphas (A16 alpha = weight_scale_2, A4 alpha = weight_scale_2 x the activation
+global). The projections of one fused GEMM (QKV, gate/up) must carry the same
+value; routed experts carry one per expert projection.
 
 An optional `input_scale` (float32 scalar, ModelOpt name and meaning: A_x / 2688
 of a saved activation range) makes the A4 activation global static: B12X
@@ -1494,6 +1496,11 @@ class PrqCuteDslSharedMethod(ModelOptPrqLinearMethod):
                     "(CuTe DSL shared experts)"
                 )
             delattr(layer, buffer)
+        # The 1-expert call takes weight_scale_2 as its per-expert alphas.
+        self.weight_scale_2 = _loaded_weight_scale_2(
+            layer.weight_scale_2, f"{self.prefix}.weight_scale_2"
+        )
+        del layer.weight_scale_2
         parent, name = self.prefix.rsplit(".", 1)
         parts = _SHARED_PARTS.setdefault(parent, {})
         parts[name] = (layer, self)
@@ -1511,6 +1518,7 @@ class PrqCuteDslSharedMethod(ModelOptPrqLinearMethod):
                 f"PRQ shared experts on SM100 need down_proj without its own "
                 f"all-reduce (reduce_results=False): {parent}"
             )
+        scales_2 = (up_method.weight_scale_2, down_method.weight_scale_2)
         runtime = prq_cutedsl.PrqCuteDslMoE(
             up.weight.data.unsqueeze(0),
             up.weight_scale.data.unsqueeze(0),
@@ -1518,6 +1526,11 @@ class PrqCuteDslSharedMethod(ModelOptPrqLinearMethod):
             down.weight_scale.data.unsqueeze(0),
             recipe=self.recipe,
             split=prq_cutedsl.RowSplit(self.config),
+            weight_scales_2=None
+            if scales_2 == (None, None)
+            else tuple(
+                torch.ones(1) if v is None else v.reshape(1).float() for v in scales_2
+            ),
         )
         sizes = [s for s in self.graph_sizes if s <= self.decode_capacity]
         if sizes:
@@ -2399,8 +2412,16 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         expert_id,
         return_success=False,
     ):
-        """One expert projection's W2-s prefill global (float32 scalar). Gated
-        experts run one FC1 global: gate and up must carry the same value."""
+        """One expert projection's float32 scalar (W2-s prefill global, input
+        scale or weight_scale_2). Gated experts run one FC1 value: gate and up
+        must carry the same value."""
+        if self.moe.moe_parallel_config.use_ep:
+            # Checkpoint expert IDs are global: skip the other ranks' experts.
+            if not 0 <= expert_id < self.moe.num_experts:
+                raise ValueError(f"invalid PRQ expert index: {expert_id}")
+            expert_id -= self.expert_offset
+            if not 0 <= expert_id < param.shape[0]:
+                return False if return_success else None
         if not 0 <= expert_id < param.shape[0]:
             raise ValueError(f"invalid PRQ expert index: {expert_id}")
         _store_prefill_global(param, loaded_weight, shard_id, expert_id, weight_name)
@@ -2483,7 +2504,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
                     f"PRQ {self.prefix}: W2-s prefill globals and static input "
                     "scales are not supported on SM100 (CuTe DSL)"
                 )
-            self._load_cutedsl(layer)
+            self._load_cutedsl(layer, self._weight_scales_2(layer))
             return
         self.runtime = PrqMoERuntime(
             layer.w13_weight.data,
@@ -2530,9 +2551,10 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             compile=lambda: runtime.warmup(self.moe.experts_per_token),
         )
 
-    def _load_cutedsl(self, layer):
+    def _load_cutedsl(self, layer, weight_scales_2=None):
         """SM100: the CuTe DSL kernels read the loaded seeds and scales as they
-        are (views, no copy)."""
+        are (views, no copy); `weight_scales_2` (w13, w2) set the per-expert
+        alphas."""
         config = get_current_vllm_config()
         dp = self.moe.moe_parallel_config.dp_size
         self.runtime = prq_cutedsl.PrqCuteDslMoE(
@@ -2545,6 +2567,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             num_experts=self.moe.num_experts,
             local_expert_offset=self.expert_offset,
             top_k=self.moe.experts_per_token,
+            weight_scales_2=weight_scales_2,
         )
         # FULL graphs hold decode batches of at most the decode capacity; with
         # DP their MoE call holds the gathered rows of all DP ranks.

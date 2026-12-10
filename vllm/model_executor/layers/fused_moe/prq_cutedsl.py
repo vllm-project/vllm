@@ -369,9 +369,12 @@ class PrqCuteDslMoE:
         num_experts: int | None = None,
         local_expert_offset: int = 0,
         top_k: int = 1,
+        weight_scales_2: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         """Seeds and scales hold the local experts in the ModelOpt PRQ layout;
-        `num_experts` is the global expert count (expert parallelism)."""
+        `num_experts` is the global expert count (expert parallelism).
+        `weight_scales_2` are the per-expert ModelOpt weight_scale_2 values
+        (w13, w2; float32 [local experts] each), None for 1."""
         from flashinfer.fused_moe.cute_dsl.fused_moe import CuteDslMoEWrapper
         from flashinfer.fused_moe.cute_dsl.tuner import CuteDslFusedMoEW4A16Runner
         from flashinfer.tllm_enums import ActivationType
@@ -416,11 +419,24 @@ class PrqCuteDslMoE:
         )
         suffix = f"::{recipe.codebook}" if algo == "PRQ1" else ""
         self.a16_op = f"vllm::prq_cutedsl::{self.a16_mode}::Relu2{suffix}"
-        self.alpha = torch.ones(
-            self.local_experts, dtype=torch.float32, device=self.device
-        )
         # Unit activation global scale: block scale = amax / 6.
         self.unit = torch.ones(1, dtype=torch.float32, device=self.device)
+        # Per-expert alphas. A16: weight_scale_2. A4: weight_scale_2 x the
+        # activation global of the GEMM input (unit for x and for the FC2
+        # input).
+        if weight_scales_2 is None:
+            ones = torch.ones(self.local_experts, dtype=torch.float32)
+            weight_scales_2 = (ones, ones)
+        self.w13_alpha, self.w2_alpha = (
+            s.to(self.device, torch.float32).reshape(-1).contiguous()
+            for s in weight_scales_2
+        )
+        if self.w13_alpha.numel() != self.local_experts or (
+            self.w2_alpha.numel() != self.local_experts
+        ):
+            raise ValueError("PRQ CuTe DSL MoE: one weight_scale_2 per local expert")
+        self.w13_alpha_a4 = self.w13_alpha * self.unit
+        self.w2_alpha_a4 = self.w2_alpha * self.unit
         self.a16_tuned = False
 
     def run_a4(self, x, topk_weights, topk_ids):
@@ -440,11 +456,11 @@ class PrqCuteDslMoE:
             topk_weights,
             self.w13,
             self.w13_scale,
-            self.alpha,
+            self.w13_alpha_a4,
             self.unit,
             self.w2,
             self.w2_scale,
-            self.alpha,
+            self.w2_alpha_a4,
         )
 
     def run_a16(self, x, topk_weights, topk_ids):
@@ -455,10 +471,10 @@ class PrqCuteDslMoE:
             topk_weights,
             self.w13,
             self.w13_scale,
-            self.alpha,
+            self.w13_alpha,
             self.w2,
             self.w2_scale,
-            self.alpha,
+            self.w2_alpha,
             out,
         ]
         return self.a16(inputs, tactic=choose_a16_tactic(self.a16_op, self.a16, inputs))
