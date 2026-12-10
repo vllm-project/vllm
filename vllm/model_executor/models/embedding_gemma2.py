@@ -6,6 +6,7 @@ import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
+import numpy as np
 import torch
 from torch import nn
 from transformers import AutoModel, BatchFeature, PreTrainedConfig
@@ -21,6 +22,7 @@ from transformers.models.embedding_gemma2.video_processing_embedding_gemma2 impo
 )
 from transformers.video_utils import VideoMetadata
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.config.multimodal import VideoDummyOptions
@@ -465,6 +467,10 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
             video_max_soft = _VIDEO_MAX_SOFT_TOKENS
         return video_max_soft
 
+    def get_video_frame_tokens(self, video_kwargs: Mapping[str, Any]) -> int:
+        ts_slack = 7 if video_kwargs.get("add_timestamps", False) else 0
+        return self.get_video_max_soft_tokens(video_kwargs) + 2 + ts_slack
+
     def get_mm_max_tokens_per_item(
         self, seq_len: int, mm_counts: Mapping[str, int]
     ) -> Mapping[str, int] | None:
@@ -486,16 +492,15 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
             "videos_kwargs", {}
         )
         max_frames = self.get_max_video_frames(video_kwargs)
-        video_max_soft = self.get_video_max_soft_tokens(video_kwargs)
 
         # Token allocation per video frame verified against HF EmbeddingGemma2Processor:
         # - Without timestamps: boi (1) + video_token * num_soft_tokens + eoi (1)
         #   Total = num_soft_tokens + 2
         # - With timestamps: timestamp prefix string (e.g. ' 01:23 ' = up to 7 tokens)
         #   Total = num_soft_tokens + 2 + 7
-        add_ts = video_kwargs.get("add_timestamps", False)
-        ts_slack = 7 if add_ts else 0
-        tokens["video"] = min(seq_len, max_frames * (video_max_soft + 2 + ts_slack))
+        tokens["video"] = min(
+            seq_len, max_frames * self.get_video_frame_tokens(video_kwargs)
+        )
         return tokens
 
     def get_video_frame_size_with_most_features(
@@ -660,9 +665,25 @@ class EmbeddingGemma2DummyInputsBuilder(Gemma4DummyInputsBuilder):
         video_kwargs = self.info._get_effective_mm_processor_kwargs({}).get(
             "videos_kwargs", {}
         )
-        num_frames = self.info.get_max_video_frames(video_kwargs)
         width, height = self.info.get_video_frame_size_with_most_features(
             video_kwargs, overrides
+        )
+        max_frames = self.info.get_max_video_frames(video_kwargs)
+        frame_bytes = 2 * _video_patch_bytes(
+            np.zeros((1, height, width, 3), dtype=np.uint8),
+            1,
+            self.info.get_hf_processor().video_processor,
+            video_kwargs,
+        )
+        max_bytes = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        num_frames = max(
+            1,
+            min(
+                max_frames,
+                self.info.ctx.model_config.max_model_len
+                // self.info.get_video_frame_tokens(video_kwargs),
+                max_bytes // frame_bytes if max_bytes > 0 else max_frames,
+            ),
         )
         videos = super(Gemma4DummyInputsBuilder, self)._get_dummy_videos(
             width=width,

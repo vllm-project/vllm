@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from transformers import AutoConfig, AutoProcessor
 
+from vllm import envs
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -131,6 +132,32 @@ def test_dummy_video_fills_video_budget(
     assert dummy["mm_placeholders"]["video"][0].length == _video_budget(
         mm_processor_kwargs, video_media_io_kwargs
     )
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "max_preprocessing_bytes", "num_frames"),
+    [(2048, None, 14), (None, 40_000_000, 20)],
+)
+def test_dummy_video_stays_within_context_and_preprocessing_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    max_model_len: int | None,
+    max_preprocessing_bytes: int | None,
+    num_frames: int,
+):
+    if max_preprocessing_bytes is not None:
+        monkeypatch.setattr(
+            envs, "VLLM_MAX_MEDIA_PREPROCESSING_BYTES", max_preprocessing_bytes
+        )
+    ctx = build_model_context(
+        MODEL_ID,
+        mm_processor_kwargs={"videos_kwargs": {"max_frames": 128}},
+        model_config_kwargs={"max_model_len": max_model_len} if max_model_len else None,
+        limit_mm_per_prompt={"image": 0, "audio": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
+
+    assert dummy["mm_kwargs"].get_data()["pixel_values_videos"].shape[0] == num_frames
 
 
 def _processor(
