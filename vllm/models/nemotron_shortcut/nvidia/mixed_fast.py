@@ -47,7 +47,9 @@ logger = init_logger(__name__)
 # SDSA core: trtllm-gen token-sparse decode launched with a prebuilt argument
 # list.
 # ---------------------------------------------------------------------------
-_FMHA_CHECK: dict[str, Any] = {"state": None}  # None: unchecked, True/False
+# state: None until decided, then True / False; check: the first launch's
+# comparison while it is in flight (only where the host may not wait).
+_FMHA_CHECK: dict[str, Any] = {"state": None, "check": None}
 # device -> (SM count, PDL support, the trtllm-gen decode entry point)
 _DEVICE_INFO: dict[Any, tuple] = {}
 # Integer views of 1-, 2- and 4-byte elements, to compare outputs bit for bit.
@@ -57,6 +59,37 @@ _BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32}
 def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
     bits = _BITS[a.element_size()]
     return a.dtype == b.dtype and torch.equal(a.view(bits), b.view(bits))
+
+
+def _host_may_wait() -> bool:
+    """Whether the host may wait for the GPU here: torch's sync debug mode is
+    off. vLLM's VLLM_GPU_SYNC_CHECK turns it on only inside the forwards it
+    checks after warm-up, and reports any wait there; warm-up, CUDA graph
+    capture and serving without the check run with it off."""
+    return torch.cuda.get_sync_debug_mode() == 0
+
+
+class _BitCheck:
+    """`_same_bits` for a host that may not wait for the GPU: the GPU compares
+    the bits and copies the answer into pinned host memory behind an event,
+    and the host reads it once the event has completed."""
+
+    def __init__(self, a: torch.Tensor, b: torch.Tensor) -> None:
+        bits = _BITS[a.element_size()]
+        same = torch.eq(a.view(bits), b.view(bits)).all()
+        self.flag = torch.empty((), dtype=torch.bool, pin_memory=True)
+        self.flag.copy_(same, non_blocking=True)
+        self.event = torch.cuda.Event()
+        self.event.record(torch.cuda.current_stream(a.device))
+
+    def result(self, wait: bool) -> bool | None:
+        """The answer; None while the GPU has not produced it, unless `wait`
+        lets the host wait for it."""
+        if wait:
+            self.event.synchronize()
+        elif not self.event.query():
+            return None
+        return bool(self.flag)
 
 
 class SparseDecodeLauncher:
@@ -74,7 +107,9 @@ class SparseDecodeLauncher:
     argument assembly are skipped. The process's first launch outside a CUDA
     graph capture goes through the wrapper, then once more with this argument
     list into a copy of its output; unless the two outputs are bit-identical,
-    the wrapper is used from then on.
+    the wrapper is used from then on. Where the host may not wait for the GPU,
+    the GPU compares them and launches go through the wrapper until that
+    answer reaches the host.
     """
 
     def __init__(
@@ -200,22 +235,41 @@ class SparseDecodeLauncher:
         )
 
     def _checked_launch(self, query, out, tables, lengths) -> None:
-        """The process's first launch outside a CUDA graph capture: through the
-        wrapper into `out`, then with this launcher's argument list into a copy
-        of `out` made before it; the direct launches are used from then on only
-        if both outputs are bit-identical. Under a capture the wrapper runs and
-        the check waits for an eager launch (it reads the outputs)."""
+        """A launch before the decision: through the wrapper into `out`. The
+        process's first one outside a CUDA graph capture also launches this
+        launcher's argument list into a copy of `out` made before it; the
+        direct launches are used from then on only if both outputs are
+        bit-identical. A host that may wait for the GPU compares them at once.
+        Otherwise the GPU compares them, and a later launch outside a capture
+        decides once that answer has reached the host. Under a capture the
+        wrapper runs alone (a capture can neither wait nor query the answer's
+        event)."""
         if torch.cuda.is_current_stream_capturing():
+            self._wrapper(query, out, tables, lengths)
+            return
+        wait = _host_may_wait()
+        check = _FMHA_CHECK["check"]
+        if check is not None:  # the first launch's comparison is in flight
+            same = check.result(wait)
+            if same is not None:
+                self._decide(same, "their outputs differ")
             self._wrapper(query, out, tables, lengths)
             return
         mine = out.clone()  # rows the kernel does not write stay alike
         self._wrapper(query, out, tables, lengths)
         try:
             self.run_func(*self.args(query, mine, tables, lengths))
+            if not wait:  # the GPU compares; a later launch decides
+                _FMHA_CHECK["check"] = _BitCheck(out, mine)
+                return
             ok, why = _same_bits(out, mine), "their outputs differ"
         except Exception as e:  # e.g. an argument the kernel's binding rejects
             ok, why = False, repr(e)
-        _FMHA_CHECK["state"] = ok
+        self._decide(ok, why)
+
+    @staticmethod
+    def _decide(ok: bool, why: str) -> None:
+        _FMHA_CHECK["state"], _FMHA_CHECK["check"] = ok, None
         if ok:
             logger.info(
                 "mixed fast: direct SDSA FMHA launches give the FlashInfer "
@@ -262,7 +316,9 @@ class CakeMtpLauncher:
     plus the alignment bits the wrapper tests on base addresses. On the first
     call of a key its launch runs once with no state writes into a copy of
     the output, then the wrapper's call runs; the key keeps the direct launch
-    only if both outputs are bit-identical. Later calls of the key make that
+    only if both outputs are bit-identical. Where the host may not wait for
+    the GPU, the GPU compares them and the key's calls go through the wrapper
+    until that answer reaches the host. Later calls of the key make that
     launch: the same kernel, the same arguments. Any other call goes through
     the wrapper.
     """
@@ -281,6 +337,8 @@ class CakeMtpLauncher:
         self.cuda_dl_type = tvm_ffi.device("cuda", 0).dlpack_device_type()
         self.raw_stream = torch._C._cuda_getCurrentRawStream
         self.entries: dict[tuple, Any] = {}
+        # key -> (its entry, the first call's comparison) until decided
+        self.checks: dict[tuple, tuple[Any, _BitCheck]] = {}
 
     @staticmethod
     def _values(q, k, v, state, A_log, a, dt_bias, b, out, read, scatter):
@@ -455,10 +513,22 @@ class CakeMtpLauncher:
         return fn, plan, dict(zip(("grid_x", "grid_y", "grid_z"), grid))
 
     def _checked(self, key, kwargs):
-        """The first call of a key, outside a CUDA graph capture: this
-        launcher's launch with no state writes into a copy of the output, then
-        the wrapper's call (the one that counts); the key keeps the direct
-        launch only if both outputs are bit-identical."""
+        """A call of a key not decided yet, outside a CUDA graph capture: the
+        wrapper's call (the one that counts). The key's first call runs this
+        launcher's launch with no state writes into a copy of the output
+        before it; the key keeps the direct launch only if both outputs are
+        bit-identical. A host that may wait for the GPU compares them at once.
+        Otherwise the GPU compares them, and a later call decides once that
+        answer has reached the host."""
+        wait = _host_may_wait()
+        pending = self.checks.get(key)
+        if pending is not None:  # the first call's comparison is in flight
+            entry, check = pending
+            same = check.result(wait)
+            if same is not None:
+                self.checks.pop(key, None)
+                self._decide(key, entry if same else False)
+            return self.wrapper(**kwargs)
         output = kwargs["output"]
         entry: Any = False
         mine: torch.Tensor | None = None
@@ -486,15 +556,21 @@ class CakeMtpLauncher:
         except Exception:  # a module or an argument the loader refuses
             entry = False
         result = self.wrapper(**kwargs)
-        if not (mine is not None and result[0] is output and _same_bits(output, mine)):
-            entry = False
+        if not entry or mine is None or result[0] is not output:
+            self._decide(key, False)
+        elif wait:
+            self._decide(key, entry if _same_bits(output, mine) else False)
+        else:  # the GPU compares; a later call decides
+            self.checks[key] = (entry, _BitCheck(output, mine))
+        return result
+
+    def _decide(self, key, entry) -> None:
         self.entries[key] = entry
         if not entry:
             logger.warning_once(
                 "mixed fast: CAKE MTP direct launch rejected for a call "
                 "signature (wrapper used for it)"
             )
-        return result
 
 
 # ---------------------------------------------------------------------------
