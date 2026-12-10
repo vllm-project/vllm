@@ -4,6 +4,7 @@ import contextlib
 import gc
 import time
 from collections.abc import Generator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache
 
@@ -13,6 +14,7 @@ import torch.types
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.platforms.interface import in_wsl
 
 from .mem_constants import GiB_bytes, KiB_bytes, MiB_bytes
 
@@ -101,6 +103,28 @@ class DeviceMemoryProfiler:
         gc.collect()
 
 
+def device_memory_info(device: torch.types.Device = None) -> tuple[int, int]:
+    """Free and total device memory in bytes, like
+    `torch.accelerator.get_memory_info`, with the free memory corrected on
+    integrated GPUs.
+
+    On UMA (Unified Memory Architecture) platforms where CPU and GPU share
+    physical memory (e.g. GH200, DGX Spark, Jetson Orin), cudaMemGetInfo
+    underreports free memory because it does not account for reclaimable OS
+    memory (page cache, buffers), which a device allocation does reclaim.
+    psutil reports the true available memory there.
+    https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/#estimating-total-allocatable-device-memory-on-an-integrated-gpu-device
+    """
+    free_memory, total_memory = torch.accelerator.get_memory_info(device)
+    index = torch.device(device).index if device is not None else None
+    # WSL guest RAM does not describe CUDA's memory allocation budget.
+    if current_platform.is_integrated_gpu(index) and not (
+        current_platform.is_cuda() and in_wsl()
+    ):
+        free_memory = psutil.virtual_memory().available
+    return free_memory, total_memory
+
+
 @dataclass
 class MemorySnapshot:
     """Memory snapshot."""
@@ -140,15 +164,7 @@ class MemorySnapshot:
         self.torch_peak = stats.get("allocated_bytes.all.peak", 0)
         self.torch_allocated = stats.get("allocated_bytes.all.current", 0)
 
-        self.free_memory, self.total_memory = torch.accelerator.get_memory_info(device)
-        if current_platform.is_integrated_gpu(device.index):
-            # On UMA (Unified Memory Architecture) platforms where CPU and
-            # GPU share physical memory (e.g. GH200, DGX Spark, Jetson Orin),
-            # cudaMemGetInfo underreports free memory because it does not
-            # account for reclaimable OS memory (page cache, buffers).
-            # Use psutil to get the true available memory.
-            # https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/#estimating-total-allocatable-device-memory-on-an-integrated-gpu-device
-            self.free_memory = psutil.virtual_memory().available
+        self.free_memory, self.total_memory = device_memory_info(device)
 
         self.cuda_memory = self.total_memory - self.free_memory
 
@@ -226,6 +242,38 @@ class MemoryProfilingResult:
         )
 
 
+class PeakTracker:
+    """Allocator peak of a measurement window, without the steps it excludes."""
+
+    def __init__(self, device: torch.types.Device) -> None:
+        self.device = device
+        self.excluded_floor = 0
+        torch.accelerator.reset_peak_memory_stats(device)
+
+    def allocated_peak(self) -> int:
+        stats = torch.accelerator.memory_stats(self.device)
+        return stats.get("allocated_bytes.all.peak", 0)
+
+    def exclude_since(self, peak_before: int) -> None:
+        """Drop the peak reached since `peak_before` was read."""
+        self.excluded_floor = max(self.excluded_floor, peak_before)
+        torch.accelerator.reset_peak_memory_stats(self.device)
+
+    def peak(self) -> int:
+        return max(self.excluded_floor, self.allocated_peak())
+
+    def take_excluded_floor(self) -> int:
+        """Return the peak carried over excluded steps and clear it."""
+        floor, self.excluded_floor = self.excluded_floor, 0
+        return floor
+
+
+# Set while a measurement window is open, e.g. by memory_profiling().
+active_peak_tracker: ContextVar[PeakTracker | None] = ContextVar(
+    "active_peak_tracker", default=None
+)
+
+
 @contextlib.contextmanager
 def memory_profiling(
     baseline_snapshot: MemorySnapshot,
@@ -283,7 +331,7 @@ def memory_profiling(
     """
     gc.collect()
     torch.accelerator.empty_cache()
-    torch.accelerator.reset_peak_memory_stats(baseline_snapshot.device_)
+    tracker = PeakTracker(baseline_snapshot.device_)
 
     result = MemoryProfilingResult(
         before_create=baseline_snapshot,
@@ -293,12 +341,19 @@ def memory_profiling(
 
     result.before_profile.measure()
 
-    yield result
+    token = active_peak_tracker.set(tracker)
+    try:
+        yield result
+    finally:
+        active_peak_tracker.reset(token)
 
     gc.collect()
     torch.accelerator.empty_cache()
 
     result.after_profile.measure()
+    # Excluding a step resets the allocator peak; the tracker keeps the peak
+    # from before it, such as a multimodal encoder pass.
+    result.after_profile.torch_peak = tracker.peak()
 
     diff_profile = result.after_profile - result.before_profile
     diff_from_create = result.after_profile - result.before_create

@@ -17,6 +17,17 @@ from vllm.utils.system_utils import update_environment_variables
 from ..utils import multi_gpu_test
 
 
+def test_stateless_many_to_one_messages_keep_each_senders_rounds():
+    store = torch.distributed.HashStore()
+    groups = [StatelessProcessGroup(rank, 3, store) for rank in range(3)]
+    for round_id in range(2):
+        groups[1].send_obj((1, round_id), 0)
+        groups[2].send_obj((2, round_id), 0)
+    for round_id in range(2):
+        assert groups[0].recv_obj(1) == (1, round_id)
+        assert groups[0].recv_obj(2) == (2, round_id)
+
+
 @ray.remote
 class _CUDADeviceCountStatelessTestActor:
     def get_count(self):
@@ -34,9 +45,7 @@ def test_cuda_device_count_stateless():
     CUDA_VISIBLE_DEVICES is changed."""
     if current_platform.is_rocm():
         pytest.skip("Skip for ROCm because Ray uses HIP_VISIBLE_DEVICES.")
-    actor = _CUDADeviceCountStatelessTestActor.options(  # type: ignore
-        num_gpus=2
-    ).remote()
+    actor = _CUDADeviceCountStatelessTestActor.options(num_gpus=2).remote()
     assert len(sorted(ray.get(actor.get_cuda_visible_devices.remote()).split(","))) == 2
     assert ray.get(actor.get_count.remote()) == 2
     ray.get(actor.set_cuda_visible_devices.remote("0"))

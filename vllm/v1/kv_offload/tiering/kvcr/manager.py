@@ -7,11 +7,10 @@ import mmap
 import socket
 import time
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-import msgspec
 from kvcr import (
     DURATION_METRIC,
     KVCR,
@@ -20,6 +19,7 @@ from kvcr import (
     TRANSFER_BLOCKS_METRIC,
     TRANSFER_BYTES_METRIC,
     KVCRBindings,
+    ZmqPeerControlChannel,
 )
 from kvcr.config import (
     G3Options,
@@ -30,7 +30,6 @@ from kvcr.config import (
     LocalDramOptions,
     RemoteFWDramOptions,
 )
-from kvcr.control_channels import ZmqPeerControlChannel
 from kvcr.policy import (
     FIFOPolicy,
     G3FIFOPolicy,
@@ -56,6 +55,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -71,13 +71,15 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     get_offload_block_hash,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
+    ParentContext,
     ParentManager,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 
@@ -135,6 +137,11 @@ def _kvcr_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
             documentation="KV blocks transferred by successful KVCR operations.",
             labelnames=("operation",),
         ),
+        # Literal name: kvcr 0.2.0 does not export UNSERVED_BLOCKS_METRIC.
+        _vllm_metric_name("kvcr_unserved_blocks"): OffloadingCounterMetadata(
+            documentation="KV blocks a KVCR remote operation could not serve.",
+            labelnames=("scope", "reason"),
+        ),
         _vllm_metric_name(STATE_METRIC): OffloadingGaugeMetadata(
             documentation="Current KVCR metadata and operation counts.",
             labelnames=("resource",),
@@ -190,32 +197,30 @@ class _FrameworkPinAdapter:
         try:
             parent.on_new_request(req_context)
             started = True
-            hit_keys = tuple(
-                key
-                for key in offload_keys
-                if parent.lookup(key, req_context) is LookupResult.HIT
-            )
-            if not hit_keys:
+            # KVCR can only use a chunk that is already readable, so it never
+            # promotes; the claim reports secondary-only keys as missing.
+            claim = parent.claim_hits(offload_keys, req_context, promote=False)
+            job = claim.job
+            if job is None:
                 return None
 
-            job = parent.create_store_job(hit_keys, req_context)
             job_keys = tuple(job.keys)
-            chunk_ids = tuple(int(chunk_id) for chunk_id in job.chunk_ids)
-            if len(job_keys) != len(chunk_ids) or set(job_keys) != set(hit_keys):
+            job_key_set = set(job_keys)
+            if len(job_keys) != len(job.chunk_ids) or not job_key_set.issubset(
+                offload_keys
+            ):
                 return None
 
-            descriptors: dict[BlockKey, list[MemoryRef] | None] = {
-                BlockKey(bytes(key)): None for key in offload_keys
-            }
-            descriptors.update(
-                (
-                    BlockKey(bytes(key)),
-                    [self._tier._make_descriptor(chunk_id)],
-                )
-                for key, chunk_id in zip(job_keys, chunk_ids)
+            descriptors: dict[BlockKey, list[MemoryRef] | None] = dict.fromkeys(
+                cast(tuple[BlockKey, ...], offload_keys)
             )
+            make_descriptor = self._tier._make_descriptor
+            for key, chunk_id in zip(job_keys, job.chunk_ids.tolist()):
+                descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
+            # A pin request is the demand; the read itself happens remotely.
+            parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
         except Exception:
             logger.warning("KVCR source acquisition failed", exc_info=True)
@@ -247,20 +252,26 @@ class _FrameworkPinAdapter:
 
 
 class _VllmKeyAdapter:
-    """Adapt vLLM's local key format to KVCR."""
+    """Convert between KVCR keys and vLLM key representations."""
 
-    def encode(self, framework_key: object) -> BlockKey:
+    def encode_to_framework(self, key: BlockKey) -> object:
+        raise NotImplementedError("Not used")
+
+    def decode_from_framework(self, framework_key: object) -> BlockKey:
         if not isinstance(framework_key, bytes):
             raise TypeError("vLLM offload keys must be bytes")
         return BlockKey(framework_key)
 
-    def decode(self, key: BlockKey) -> int | bytes:
+    def encode_to_router(self, key: BlockKey) -> int | bytes:
         block_hash = BlockHash(get_offload_block_hash(OffloadKey(key)))
         return maybe_convert_block_hash(block_hash)
 
+    def decode_from_router(self, router_key: int | bytes) -> BlockKey:
+        raise NotImplementedError("Not used")
 
-# Job ID, remaining blocks, aggregate success, and successful load keys.
-_JobState = tuple[int, int, bool, set[OffloadKey] | None]
+
+# Job metadata, remaining blocks, aggregate success, and successful load keys.
+_JobState = tuple[TransferJob, int, bool, set[OffloadKey] | None]
 
 
 # Held for the process lifetime after a startup failure that could not stop
@@ -290,7 +301,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
+        parent_ctx: "ParentContext",
         tier_type: str,
         router_capabilities: Iterable[str] | None = None,
         control_host: str = "0.0.0.0",
@@ -310,10 +321,16 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         local_dram_backend: str = "UCX",
         remote_fw_dram_backend: str = "UCX",
         backpressure_detector: "BackpressureDetector | None" = None,
+        access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
         super().__init__(
-            offloading_spec, primary_kv_view, tier_type, backpressure_detector
+            offloading_spec,
+            parent_ctx,
+            tier_type,
+            backpressure_detector,
+            access_mode=access_mode,
         )
+        primary_kv_view = parent_ctx.kv_view
         selected_policy = _resolve_policy(policy)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
             raise ValueError(
@@ -388,6 +405,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 local_mapping = mmap.mmap(
                     -1, secondary_g2_slots * self.block_size_bytes
                 )
+                exclude_from_core_dump(local_mapping)
                 local_dram = LocalDramOptions(
                     pools=[
                         (
@@ -475,13 +493,14 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             if local_mapping is not None:
                 local_mapping.close()
             raise
+        self._nixl_agent_name = self._kvcr.config.nixl_agent_name
         self._local_dram_mmap = local_mapping
         self._finished_jobs: list[JobResult] = []
         self._jobs_by_op: dict[OpHandle, _JobState] = {}
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        block_key = self._key_adapter.encode(key)
+        block_key = self._key_adapter.decode_from_framework(key)
         status, _ = self._kvcr.query((block_key,), req_context.req_id)[0]
         if status is QueryStatus.FETCHING:
             return LookupResult.RETRY
@@ -491,10 +510,18 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
+        if not job_metadata.materialize():
+            # Materialization / Allocation failed.
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=True)
+            )
+            return
         blocks = {
-            self._key_adapter.encode(key): [self._make_descriptor(int(chunk_id))]
+            self._key_adapter.decode_from_framework(key): [
+                self._make_descriptor(chunk_id)
+            ]
             for key, chunk_id in zip(
-                job_metadata.keys, job_metadata.chunk_ids, strict=True
+                job_metadata.keys, job_metadata.chunk_ids.tolist(), strict=True
             )
         }
         if not blocks:
@@ -507,7 +534,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             blocks, request_id=job_metadata.req_context.req_id
         )
         self._jobs_by_op[op_handle] = (
-            job_metadata.job_id,
+            job_metadata,
             len(blocks),
             True,
             set(),
@@ -516,9 +543,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         blocks = {
-            self._key_adapter.encode(key): [self._make_descriptor(int(chunk_id))]
+            self._key_adapter.decode_from_framework(key): [
+                self._make_descriptor(chunk_id)
+            ]
             for key, chunk_id in zip(
-                job_metadata.keys, job_metadata.chunk_ids, strict=True
+                job_metadata.keys, job_metadata.chunk_ids.tolist(), strict=True
             )
         }
         if not blocks:
@@ -528,7 +557,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             return
         op_handle = self._kvcr.deposit(blocks)
         self._jobs_by_op[op_handle] = (
-            job_metadata.job_id,
+            job_metadata,
             len(blocks),
             True,
             None,
@@ -557,14 +586,16 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _poll_finished_jobs(self) -> list[JobResult]:
         results: list[JobResult] = []
+        completed_prefixes: list[tuple[list[ReqContext], int]] = []
+        last_req_id = None
         for op_handle, entries in self._kvcr.poll_completed():
             job_state = self._jobs_by_op.get(op_handle)
             if job_state is None:
                 continue
-            job_id, remaining, success, successful_keys = job_state
+            job, remaining, success, successful_keys = job_state
             remaining -= len(entries)
             success = success and all(entry.success for entry in entries.values())
-            if successful_keys is not None:
+            if successful_keys is not None and (remaining > 0 or not success):
                 successful_keys.update(
                     OffloadKey(bytes(key))
                     for key, entry in entries.items()
@@ -572,20 +603,53 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 )
             if remaining > 0:
                 self._jobs_by_op[op_handle] = (
-                    job_id,
+                    job,
                     remaining,
                     success,
                     successful_keys,
                 )
                 continue
             self._jobs_by_op.pop(op_handle, None)
+            ctx = job.req_context
+            end_token = max(
+                (
+                    pos
+                    for key in job.keys
+                    if (pos := ctx.get_offload_key_position(key)) is not None
+                ),
+                default=-1,
+            )
+            # Preserve ordering across requests, which may share prefix keys.
+            if ctx.req_id == last_req_id:
+                contexts, prev_end_token = completed_prefixes.pop()
+                if contexts[-1] is not ctx:
+                    contexts.append(ctx)
+                end_token = max(end_token, prev_end_token)
+            else:
+                contexts = [ctx]
+                last_req_id = ctx.req_id
+            completed_prefixes.append((contexts, end_token))
             results.append(
                 JobResult(
-                    job_id=job_id,
+                    job_id=job.job_id,
                     success=success,
                     successful_keys=successful_keys if not success else None,
                 )
             )
+        for contexts, end_token in completed_prefixes:
+            # Include earlier resident keys, even when only the tail transferred.
+            if len(contexts) == 1:
+                keys = contexts[0].get_prefix_keys(end_token)
+            else:
+                # Distinct contexts for one request can cover overlapping prefixes.
+                positions = {
+                    key: pos
+                    for ctx in contexts
+                    for key in ctx.get_prefix_keys(end_token)
+                    if (pos := ctx.get_offload_key_position(key)) is not None
+                }
+                keys = sorted(positions, key=positions.__getitem__)
+            self._align_sequence(keys)
         results.extend(self._framework_pin_adapter.take_pin_job_results())
         return results
 
@@ -601,16 +665,49 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return events
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         if (hint := req_context.kv_hints) is not None:
             self._kvcr.submit_hint(
                 request_id=req_context.req_id,
-                hints=msgspec.to_builtins(hint),
+                hints=hint,
             )
-        return RequestOffloadingContext()
+        return SecondaryTierRequestContext()
+
+    def _align_sequence(
+        self,
+        keys: Sequence[OffloadKey],
+        use_current_time: bool = False,
+    ) -> None:
+        if not keys:
+            return
+        self._kvcr.align_sequence(
+            [self._key_adapter.decode_from_framework(key) for key in keys],
+            use_current_time=use_current_time,
+        )
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
+        # The scheduler finalizes request recency instead of issuing touches.
+        computed_tokens = req_context.num_computed_tokens
+        in_flight = req_context.num_in_flight_tokens
+        prompt_tokens = req_context.num_prompt_tokens
+        num_tokens = req_context.num_tokens
+        processed_tokens = None
+        if (
+            computed_tokens is not None
+            and in_flight is not None
+            and prompt_tokens is not None
+            and num_tokens is not None
+        ):
+            # Exclude in-flight work and the uncommitted final sampled token.
+            processed_tokens = min(
+                max(0, computed_tokens - in_flight),
+                max(prompt_tokens, num_tokens - 1),
+            )
+        self._align_sequence(
+            req_context.get_prefix_keys(processed_tokens),
+            use_current_time=True,
+        )
         self._kvcr.discard_hint(req_context.req_id)
 
     @override
@@ -650,6 +747,6 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     def _make_descriptor(self, chunk_id: int) -> MemoryRef:
         return MemoryRef(
-            end_point_name=self._kvcr.config.nixl_agent_name,
+            end_point_name=self._nixl_agent_name,
             element_index=chunk_id,
         )

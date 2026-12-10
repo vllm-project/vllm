@@ -61,7 +61,7 @@ class MultiModalProcessorFactory(Protocol[_I]):  # type: ignore[misc]
     ) -> BaseMultiModalProcessor[_I]: ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ProcessorFactories(Generic[_I]):
     info: ProcessingInfoFactory[_I]
     processor: MultiModalProcessorFactory[_I]
@@ -123,6 +123,19 @@ class MultiModalRegistry:
                 "multimodal processor"
             )
         return cast("SupportsMultiModal", model_cls)
+
+    def requires_rust_frontend(self, model_config: "ModelConfig") -> bool:
+        """Whether the model's processor declares
+        `BaseMultiModalProcessor.requires_rust_frontend`. False when no
+        processor is registered, which the engine reports itself."""
+        # Avoid circular import
+        from vllm.model_executor.model_loader import get_model_architecture
+
+        model_cls, _ = get_model_architecture(model_config)
+        factories = getattr(model_cls, "_processor_factory", None)
+        if factories is None:
+            return False
+        return getattr(factories.processor, "requires_rust_frontend", False)
 
     def _create_processing_ctx(
         self,

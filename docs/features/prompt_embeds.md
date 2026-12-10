@@ -6,6 +6,14 @@ This page teaches you how to pass prompt embedding inputs to vLLM.
 
 The traditional flow of text data for a Large Language Model goes from text to token ids (via a tokenizer) then from token ids to prompt embeddings. For a traditional decoder-only model (such as meta-llama/Llama-3.1-8B-Instruct), this step of converting token ids to prompt embeddings happens via a look-up from a learned embedding matrix, but the model is not limited to processing only the embeddings corresponding to its token vocabulary.
 
+## Memory Usage
+
+Workers keep the prompt embeddings of requests in pinned host memory, which the GPU reads directly, so they take no GPU memory. Workers are sent only the embeddings of positions not computed yet, so prefix-cache hits and KV loaded by a KV connector take no memory, and they free a request's embeddings once its prompt is computed. With `kv_load_failure_policy="recompute"`, which can roll a running request back into its prompt, they keep all of a request's embeddings until it finishes.
+
+With a single worker in the engine core process (`tensor_parallel_size=1`), embeddings are instead pinned as requests arrive and kept until each request finishes, so pinned memory also grows with the requests waiting to be scheduled. PyTorch keeps the pinned memory it frees for reuse, so the peak stays reserved while the server runs.
+
+Without unified virtual addressing (UVA), for example under NVIDIA Confidential Computing, embeddings are copied to GPU memory instead. This memory is not accounted for when sizing the KV cache, so many concurrent requests with long prompt embeddings can run the GPU out of memory. If this happens, lower `--gpu-memory-utilization` or `--max-num-seqs`.
+
 ## Offline Inference
 
 To input multi-modal data, follow this schema in [vllm.inputs.EmbedsPrompt][]:
@@ -59,7 +67,25 @@ Prompt embeddings can be included as content parts in chat messages, interleaved
 
 Each `prompt_embeds` content part contains a `data` field with a base64-encoded `torch.Tensor` of shape `(num_tokens, hidden_size)`. Multiple `prompt_embeds` parts can appear in any message, in any position relative to text parts. The server expands each part into the correct number of placeholder tokens during chat template rendering, then splices the pre-computed embeddings into the model's input at the corresponding positions.
 
+For multimodal models, `prompt_embeds` parts can also be mixed with image content parts. Their placeholder token IDs are replaced with safe dummy IDs before model execution; the supplied embeddings replace the dummy embeddings at those positions.
+
 Unlike the Completions API, a `prompt_embeds` content part should encode **only** the content, not a templated conversation. The server wraps the chat template around the embedded content at request time, the same way it would for a plain text `content` string. Embedding a full templated conversation here would double-apply the template and produce incorrect inputs to the model.
+
+Assistant messages can also pass a single `prompt_embeds` part as `reasoning` instead of a string:
+
+```json
+{
+  "messages": [
+    {
+      "role": "assistant",
+      "reasoning": {"type": "prompt_embeds", "data": "<base64_encoded_tensor>"},
+      "content": ""
+    }
+  ]
+}
+```
+
+The tensor represents only the reasoning content. Use a chat template that renders `reasoning` (or its legacy alias `reasoning_content`); the server inserts the reasoning delimiters through the template. This uses the existing Hugging Face chat-template rendering path. The same `--enable-prompt-embeds` flag and tensor shape requirements apply.
 
 !!! warning
     The vLLM engine may crash if incorrect shape of embeddings is passed.
