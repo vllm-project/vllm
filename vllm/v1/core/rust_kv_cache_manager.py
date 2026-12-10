@@ -47,8 +47,8 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 try:
-    from vllm._rust_kv_cache import GroupConfig as _NativeGroupConfig
     from vllm._rust_kv_cache import KVCacheEngine as _NativeKVCacheEngine
+    from vllm._rust_kv_cache import ManagerConfig as _NativeManagerConfig
     from vllm._rust_kv_cache import NativeBlockView as _NativeBlockView
 except ImportError as exc:  # pragma: no cover - depends on the build configuration.
     raise ImportError(
@@ -57,15 +57,6 @@ except ImportError as exc:  # pragma: no cover - depends on the build configurat
     ) from exc
 
 logger = init_logger(__name__)
-
-_GROUP_FULL = 0
-_GROUP_MAMBA = 1
-_GROUP_SLIDING = 2
-_GROUP_CIRCULAR = 3
-_GROUP_RSWA = 4
-_GROUP_DFLASH = 5
-_GROUP_CHUNKED_LOCAL = 6
-_GROUP_CROSS_ATTENTION = 7
 
 _METRIC_ALLOCATED = 0
 _METRIC_ACCESSED = 1
@@ -982,7 +973,7 @@ class RustKVCacheManager:
         enable_caching: bool,
         dcp_world_size: int,
         enable_mamba_shared_prefix_checkpoint: bool,
-    ) -> tuple[list[_NativeGroupConfig], list[int], list[int], bool, bool]:
+    ) -> tuple[list[_NativeManagerConfig], list[int], list[int], bool, bool]:
         groups = kv_cache_config.kv_cache_groups
         if any(g.host_resident for g in groups):
             raise ValueError(
@@ -1029,7 +1020,7 @@ class RustKVCacheManager:
             enable_mamba_shared_prefix_checkpoint and enable_partial_hash_hits
         )
 
-        group_configs: list[_NativeGroupConfig] = []
+        manager_configs: list[_NativeManagerConfig] = []
         effective_block_sizes: list[int] = []
         group_dcp_world_sizes: list[int] = []
 
@@ -1051,71 +1042,63 @@ class RustKVCacheManager:
                 or 0
             )
 
-            kind = _GROUP_FULL
-            cacheable = group.prefix_cacheable
-            window_size = 0
-            extra_retained = 0
-            tail_tokens = 0
-            num_spec_blocks = 0
-            num_ckpt_blocks = 0
-            ckpt_align: int | None = None
-            shared_ckpt = False
-
             if mgr_cls is MambaManager:
                 assert isinstance(params, MambaManager.Params)
                 assert params.enable_prefix_caching or not enable_caching, (
                     "Mamba prefix caching requires a group built with prefix caching"
                 )
-                kind = _GROUP_MAMBA
-                cacheable = params.enable_prefix_caching
-                num_spec_blocks = params.num_speculative_blocks
-                num_ckpt_blocks = params.num_prefill_checkpoint_blocks
-                ckpt_align = params.prefill_checkpoint_alignment
-                shared_ckpt = mamba_shared_prefix_checkpoint
+                cfg = _NativeManagerConfig.mamba(
+                    eff_bs,
+                    enable_prefix_caching=params.enable_prefix_caching,
+                    num_speculative_blocks=params.num_speculative_blocks,
+                    num_prefill_checkpoint_blocks=params.num_prefill_checkpoint_blocks,
+                    prefill_checkpoint_alignment=params.prefill_checkpoint_alignment,
+                    shared_prefix_checkpoint=mamba_shared_prefix_checkpoint,
+                    max_admission_blocks=cap,
+                )
             elif mgr_cls is CircularBufferManager:
-                kind = _GROUP_CIRCULAR
-                cacheable = False
+                cfg = _NativeManagerConfig.circular_buffer(eff_bs)
             elif mgr_cls is CrossAttentionManager:
-                kind = _GROUP_CROSS_ATTENTION
-                cacheable = False
+                cfg = _NativeManagerConfig.cross_attention(
+                    eff_bs, max_admission_blocks=cap
+                )
             elif mgr_cls is DFlashSlidingWindowManager:
                 assert isinstance(params, DFlashSlidingWindowManager.Params)
-                kind = _GROUP_DFLASH
-                window_size = params.sliding_window
-                extra_retained = params.extra_retained_tokens
-                tail_tokens = params.tail_tokens
+                cfg = _NativeManagerConfig.dflash_sliding_window(
+                    eff_bs,
+                    params.sliding_window,
+                    extra_retained_tokens=params.extra_retained_tokens,
+                    tail_tokens=params.tail_tokens,
+                    prefix_cacheable=group.prefix_cacheable,
+                    max_admission_blocks=cap,
+                )
             elif mgr_cls is SlidingWindowManager:
                 assert isinstance(params, SlidingWindowManager.Params)
-                kind = _GROUP_SLIDING
-                window_size = params.sliding_window
-                extra_retained = params.extra_retained_tokens
+                cfg = _NativeManagerConfig.sliding_window(
+                    eff_bs,
+                    params.sliding_window,
+                    extra_retained_tokens=params.extra_retained_tokens,
+                    prefix_cacheable=group.prefix_cacheable,
+                    max_admission_blocks=cap,
+                )
             elif mgr_cls is ChunkedLocalAttentionManager:
                 assert isinstance(params, ChunkedLocalAttentionManager.Params)
-                kind = _GROUP_CHUNKED_LOCAL
-                window_size = params.attention_chunk_size
+                cfg = _NativeManagerConfig.chunked_local(
+                    eff_bs, params.attention_chunk_size, max_admission_blocks=cap
+                )
             elif mgr_cls is RSWAManager:
                 assert isinstance(params, RSWAManager.Params)
-                kind = _GROUP_RSWA
-                window_size = params.rswa_window
-            elif mgr_cls is SinkFullAttentionManager:
-                assert isinstance(params, SinkFullAttentionManager.Params)
-                assert params.sink_len > 0 and params.sink_len % eff_bs == 0
-
-            group_configs.append(
-                _NativeGroupConfig(
-                    kind,
-                    eff_bs,
-                    cacheable=cacheable,
-                    window_size=window_size,
-                    extra_retained_tokens=extra_retained,
-                    tail_tokens=tail_tokens,
-                    max_admission_blocks=cap,
-                    num_speculative_blocks=num_spec_blocks,
-                    num_prefill_checkpoint_blocks=num_ckpt_blocks,
-                    prefill_checkpoint_alignment=ckpt_align,
-                    shared_prefix_checkpoint=shared_ckpt,
+                cfg = _NativeManagerConfig.rswa(
+                    eff_bs, params.rswa_window, max_admission_blocks=cap
                 )
-            )
+            else:
+                if mgr_cls is SinkFullAttentionManager:
+                    assert isinstance(params, SinkFullAttentionManager.Params)
+                    assert params.sink_len > 0 and params.sink_len % eff_bs == 0
+                cfg = _NativeManagerConfig.full_attention(
+                    eff_bs, max_admission_blocks=cap
+                )
+            manager_configs.append(cfg)
 
         if enable_caching and len(groups) == 1:
             assert hash_block_size == effective_block_sizes[0], (
@@ -1123,7 +1106,7 @@ class RustKVCacheManager:
             )
 
         return (
-            group_configs,
+            manager_configs,
             effective_block_sizes,
             group_dcp_world_sizes,
             enable_partial_hash_hits,

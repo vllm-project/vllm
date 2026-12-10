@@ -3,18 +3,19 @@
 
 //! Self-contained KV-cache metadata engine exposed to Python.
 
-mod allocator;
 mod block_pool;
-mod mamba;
-mod prefix_index;
+mod block_table;
+mod coordinator;
+mod engine;
+mod managers;
 
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
 #[pymodule]
 fn _rust_kv_cache(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<allocator::KVCacheEngine>()?;
-    m.add_class::<prefix_index::GroupConfig>()?;
-    m.add_class::<prefix_index::NativeBlockView>()?;
+    m.add_class::<engine::KVCacheEngine>()?;
+    m.add_class::<managers::ManagerConfig>()?;
+    m.add_class::<block_table::NativeBlockView>()?;
     Ok(())
 }
