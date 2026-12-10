@@ -208,8 +208,8 @@ def test_ergo_native_expert_adapter_loading(tmp_path, ep_rank):
         "wo",
         "up",
         "down",
-        "shared_up_proj",
-        "shared_down_proj",
+        "up_proj",
+        "down_proj",
         *(
             f"experts.{expert}.{projection}"
             for expert in range(4)
@@ -231,9 +231,9 @@ def test_ergo_native_expert_adapter_loading(tmp_path, ep_rank):
             expert = int(name.split(".experts.")[1].split(".")[0])
             if expert // 2 != ep_rank:
                 continue
-        mapped = "model." + name.replace(".shared.up", ".shared_up_proj").replace(
-            ".shared.down", ".shared_down_proj"
-        )
+        mapped = "model." + name.replace(
+            ".shared.up", ".shared_expert.up_proj"
+        ).replace(".shared.down", ".shared_expert.down_proj")
         expected_names.add(mapped)
         lora = adapter.loras[mapped]
         assert lora.scaling == 2
@@ -294,7 +294,7 @@ def test_ergo_public_peft_adapter_loading(ergo_peft_checkpoint):
     _, path, _ = ergo_peft_checkpoint
     adapter = LoRAModel.from_local_checkpoint(
         str(path),
-        {"wqkv", "wo", "up", "down", "shared_up_proj", "shared_down_proj"},
+        {"wqkv", "wo", "up", "down", "up_proj", "down_proj"},
         peft_helper=PEFTHelper.from_local_dir(str(path), 128),
         lora_model_id=1,
         device="cpu",
@@ -311,10 +311,10 @@ def test_ergo_public_peft_adapter_loading(ergo_peft_checkpoint):
         "model.layers.0.mlp.up_proj": "model.layers.0.feed_forward.up",
         "model.layers.0.mlp.down_proj": "model.layers.0.feed_forward.down",
         "model.layers.1.mlp.shared_experts.up_proj": (
-            "model.layers.1.feed_forward.shared_up_proj"
+            "model.layers.1.feed_forward.shared_expert.up_proj"
         ),
         "model.layers.1.mlp.shared_experts.down_proj": (
-            "model.layers.1.feed_forward.shared_down_proj"
+            "model.layers.1.feed_forward.shared_expert.down_proj"
         ),
     }
     tensors = load_file(path / "adapter_model.safetensors")

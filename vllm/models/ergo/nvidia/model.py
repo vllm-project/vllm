@@ -294,12 +294,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, SupportsLoRA, MixtureOfExperts)
         orig_to_new_substr={
             ".self_attn.qkv_proj.": ".attention.wqkv.",
             ".self_attn.o_proj.": ".attention.wo.",
-            ".mlp.shared_experts.up_proj.": ".feed_forward.shared_up_proj.",
-            ".mlp.shared_experts.down_proj.": ".feed_forward.shared_down_proj.",
+            ".mlp.shared_experts.up_proj.": ".feed_forward.shared_expert.up_proj.",
+            ".mlp.shared_experts.down_proj.": ".feed_forward.shared_expert.down_proj.",
             ".mlp.up_proj.": ".feed_forward.up.",
             ".mlp.down_proj.": ".feed_forward.down.",
-            ".feed_forward.shared.up.": ".feed_forward.shared_up_proj.",
-            ".feed_forward.shared.down.": ".feed_forward.shared_down_proj.",
+            ".feed_forward.shared.up.": ".feed_forward.shared_expert.up_proj.",
+            ".feed_forward.shared.down.": ".feed_forward.shared_expert.down_proj.",
         },
         orig_to_new_suffix={
             ".gate_kernel": ".gate.weight",
