@@ -7695,9 +7695,7 @@ def test_mamba_sync_external_hit_fits_its_prediction(
         for n in (num_local_tokens, 3):
             assert manager.allocate_slots(warm, n) is not None
             warm.num_computed_tokens += n
-        for group in manager.coordinator.single_type_managers:
-            if isinstance(group, MambaManager):
-                group.cached_blocks_this_step.clear()
+        manager.new_step_starts()
         if evictable_hit:
             # No request holds the hit blocks, so taking them costs free blocks.
             warm.status = RequestStatus.FINISHED_STOPPED
