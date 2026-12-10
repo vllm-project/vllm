@@ -419,6 +419,25 @@ Supported models:
 
 Flags: `--tool-call-parser deepseek_v31 --chat-template {see_above}`
 
+### DeepSeek-V3.2, V4 and V4.1 Models (`deepseek_v32`, `deepseek_v4`, `deepseek_v41`)
+
+These models use their own chat encoding instead of a Jinja template, so pass the `--tokenizer-mode` that matches the tool parser.
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V3.2`
+
+Flags: `--tokenizer-mode deepseek_v32 --enable-auto-tool-choice --tool-call-parser deepseek_v32 --reasoning-parser deepseek_v3`
+
+* `deepseek-ai/DeepSeek-V4-Flash`
+* `deepseek-ai/DeepSeek-V4-Pro`
+
+Flags: `--tokenizer-mode deepseek_v4 --enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
+
+* `deepseek-ai/DeepSeek-V4.1-Flash`
+
+Flags: `--tokenizer-mode deepseek_v41 --enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41`
+
 ### OpenAI OSS Models (`openai`)
 
 Supported models:
@@ -435,6 +454,14 @@ Supported models:
 * `moonshotai/Kimi-K2-Instruct`
 
 Flags: `--tool-call-parser kimi_k2`
+
+### Kimi-K3 Models (`kimi_k3`)
+
+Supported models:
+
+* `moonshotai/Kimi-K3`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3`
 
 ### Kolibri 1 Models (`hf`)
 
@@ -645,6 +672,18 @@ Ripple emits Hermes-style JSON tool calls inside `<tool_call>` tags after an
 optional `<think>` block. Pair it with `--reasoning-parser ripple`.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ripple --reasoning-parser ripple`
+
+### Ergo Models (`ergo`)
+
+Supported models:
+
+* `Amazon-FMR/Ergo`
+* `Amazon-FMR/Ergo-mxfp8`
+* `Amazon-FMR/Ergo-bf16`
+
+The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
+
+Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
 ### Models with Pythonic Tool Calls (`pythonic`)
 
