@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -24,12 +24,17 @@ from vllm.inputs import (
     MultiModalHashes,
     MultiModalInput,
     MultiModalPlaceholders,
+    mm_input,
 )
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
+    MultiModalKwargsItems,
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
+
+if TYPE_CHECKING:
+    from vllm.multimodal.cache.base import BaseMultiModalProcessorCache
 
 
 def merge_mm_kwargs_items(
@@ -91,6 +96,23 @@ def _encode_mm_metadata(
     return metadata_by_modality
 
 
+def _decode_mm_item(item: str) -> MultiModalKwargsItem:
+    """Decode one serialized item, mapping any decode failure to ValueError.
+
+    A payload that is valid base64 and valid MessagePack can still fail
+    `MultiModalKwargsItem` reconstruction (e.g. a tensor field carrying a
+    non-tensor value raises `KeyError`), and `pybase64` raises
+    `binascii.Error` on bad base64. Both callers convert `ValueError` to
+    HTTP 400; without this wrapper such payloads would surface as 500s.
+    """
+    try:
+        return decode_mm_kwargs_item(item)
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError(f"malformed multimodal item payload: {error}") from error
+
+
 def mm_kwargs_from_features(
     features: MultiModalFeatures,
     *,
@@ -115,7 +137,7 @@ def mm_kwargs_from_features(
             strict=True,
         ):
             if item is not None:
-                kwargs_items.append(decode_mm_kwargs_item(item))
+                kwargs_items.append(_decode_mm_item(item))
             elif ref is not None:
                 if reference_loader is None:
                     raise ValueError("kwargs_refs require a reference loader")
@@ -123,7 +145,7 @@ def mm_kwargs_from_features(
             else:
                 kwargs_items.append(None)
         metadata_items = [
-            decode_mm_kwargs_item(item) if item is not None else None
+            _decode_mm_item(item) if item is not None else None
             for item in mm_metadata.get(modality, [None] * n)
         ]
         # A referenced item was validated against the model as loaded, so
@@ -169,6 +191,130 @@ def rebuild_mm_placeholders(
         ]
         for modality, ranges in mm_placeholders.items()
     }
+
+
+def validate_feature_bounds(
+    token_ids: Sequence[int], features: MultiModalFeatures
+) -> None:
+    """Check placeholder ranges stay within the token-id sequence.
+
+    Shared by the `GenerateRequest` parse-time validator and
+    `engine_input_from_features` so the two paths cannot drift.
+    """
+    prompt_len = len(token_ids)
+    for ranges in features.mm_placeholders.values():
+        for placeholder in ranges:
+            if placeholder.offset + placeholder.length > prompt_len:
+                raise ValueError(
+                    "mm_placeholders must remain within the token_ids sequence"
+                )
+
+
+def engine_input_from_features(
+    token_ids: Sequence[int],
+    features: MultiModalFeatures,
+    *,
+    cache_salt: str | None = None,
+    mm_cache: BaseMultiModalProcessorCache | None = None,
+    ec_transfer_params: dict[str, Any] | None = None,
+    remote_prefill: bool = False,
+    kv_consumer: bool = False,
+    allow_missing_mm_embeddings: bool = False,
+    mm_kwargs: dict[str, list[MultiModalKwargsItem | None]] | None = None,
+) -> MultiModalInput:
+    """Build a multimodal engine input from forwarded render features.
+
+    Single implementation shared by the generate endpoint and the chat
+    reuse path, so the two cannot drift:
+
+    1. Placeholder ranges remain within `token_ids`
+       (`validate_feature_bounds`).
+    2. Metadata-only items (no inline tensor, no reference) require a
+       transfer mechanism: `ec_transfer_params`, or the remote-prefill
+       handoff (`kv_transfer_params.do_remote_prefill`) on a multimodal
+       KV consumer with `--allow-missing-mm-embeddings` (#70011). The
+       accepted set matches the `GenerateRequest` parse-time validator.
+    3. Items rebuilt from `features` are marked `skip_mm_cache` (#69392):
+       the receiver's processor cache replaces its entry for a hash
+       whenever data arrives, so a rebuilt item under a caller-chosen
+       hash must not evict or overwrite another image's cached entry.
+    4. Deserialized items pass the multimodal processor cache's handle
+       authentication when a cache is configured. SHM cache handles are
+       untrusted client input (cf. #59357): `address`, `monotonic_id`
+       and `signature` must match what this process actually published.
+
+    `mm_kwargs` lets a caller that decodes items itself (the generate
+    endpoint's tensor-refs path, with its read slots and reservations)
+    pass the decoded items instead of a `reference_loader`; when it is
+    None the items are decoded from `kwargs_data` here.
+
+    Raises `ValueError` on the first violation so callers can map it
+    to an HTTP 400.
+    """
+    validate_feature_bounds(token_ids, features)
+
+    # Metadata-only items: same acceptance set as the parse-time gate
+    # (_require_transfer_for_metadata_only), plus the engine requirement
+    # that a KV consumer with allow_missing_mm_embeddings receives them.
+    kv_only_items: dict[str, set[int]] = {}
+    if not ec_transfer_params:
+        kv_only_items = features.metadata_only_indices()
+        if kv_only_items:
+            if not remote_prefill:
+                raise ValueError(
+                    "metadata-only multimodal items require ec_transfer_params "
+                    "or kv_transfer_params with do_remote_prefill=true"
+                )
+            if not (kv_consumer and allow_missing_mm_embeddings):
+                raise ValueError(
+                    "Metadata-only remote prefill requires a multimodal KV consumer."
+                )
+
+    # Deserialize full tensor data and optional metadata-only data.
+    if mm_kwargs is None:
+        mm_kwargs = mm_kwargs_from_features(features)
+
+    # Items rebuilt from the forwarded payload skip the receiver cache
+    # (#69392); a `None` entry keeps the cache lookup.
+    kwargs_data = features.kwargs_data or {}
+    kwargs_refs = features.kwargs_refs or {}
+    for modality, items in mm_kwargs.items():
+        full_tensor_items = kwargs_data.get(modality, [None] * len(items))
+        tensor_references = kwargs_refs.get(modality, [None] * len(items))
+        for item, full_tensor_data, tensor_reference in zip(
+            items, full_tensor_items, tensor_references, strict=True
+        ):
+            if full_tensor_data is None and tensor_reference is None:
+                continue
+            if item is not None:
+                for elem in item.values():
+                    elem.skip_mm_cache = True
+
+    if mm_cache is not None:
+        for modality, items in mm_kwargs.items():
+            for mm_hash, item in zip(features.mm_hashes[modality], items, strict=True):
+                if item is not None:
+                    mm_cache.validate_input_item(item, mm_hash)
+
+    # Convert PlaceholderRangeInfo -> PlaceholderRange per modality,
+    # preserving is_embed through the round-trip.
+    mm_placeholders: MultiModalPlaceholders = rebuild_mm_placeholders(
+        features.mm_placeholders
+    )
+
+    engine_input = mm_input(
+        prompt_token_ids=list(token_ids),
+        mm_kwargs=MultiModalKwargsItems(mm_kwargs),
+        # Copy, not alias: callers (e.g. the generate endpoint's
+        # content_parts merge) extend these per modality, and mutating the
+        # request's own features in place would surprise later readers.
+        mm_hashes={m: list(h) for m, h in features.mm_hashes.items()},
+        mm_placeholders=mm_placeholders,
+        cache_salt=cache_salt,
+    )
+    if kv_only_items:
+        engine_input["mm_metadata_only"] = kv_only_items
+    return engine_input
 
 
 def placeholder_ranges_from_engine_input(
