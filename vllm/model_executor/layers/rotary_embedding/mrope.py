@@ -554,7 +554,7 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
             import vllm._xpu_ops  # noqa: F401
 
             cos_sin_cache = self._match_cos_sin_cache_dtype(query)
-            torch.ops._xpu_C.multimodal_rotary_embedding(
+            torch.ops.vllm.xpu_multimodal_rotary_embedding(
                 positions,
                 query,
                 key,
