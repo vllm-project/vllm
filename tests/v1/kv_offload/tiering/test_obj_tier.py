@@ -49,6 +49,7 @@ from vllm.v1.kv_offload.tiering.manager import (
 )
 from vllm.v1.kv_offload.tiering.obj.config import (
     AzureBlobStoreConfig,
+    InfiniaStoreConfig,
     ObjStoreConfig,
 )
 from vllm.v1.kv_offload.tiering.obj.manager import (
@@ -123,6 +124,13 @@ _AZURE_STORE_CONFIG = {
     "account_url": "https://example.blob.core.windows.net",
 }
 
+_INFINIA_STORE_CONFIG = {
+    "cluster": "mock-cluster",
+    "tenant": "mock-tenant",
+    "subtenant": "mock-subtenant",
+    "dataset": "mock-dataset",
+}
+
 _BLOCK_ELEMENTS = 256
 _DTYPE = torch.float32
 _RUN_PREFIX = f"test/{uuid.uuid4().hex[:8]}"
@@ -137,6 +145,7 @@ def make_job(
     job_id: int,
     keys: list[OffloadKey],
     chunk_ids: list[int] | None = None,
+    req_context: ReqContext = _CTX,
 ) -> TransferJob:
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
@@ -145,7 +154,7 @@ def make_job(
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
         is_promotion=False,
-        req_context=_CTX,
+        req_context=req_context,
     )
 
 
@@ -272,12 +281,15 @@ def _make_tier(
     primary_kv_view: memoryview | None = None,
     store_config: dict | None = None,
     lock=None,
+    client: str = "nixl-obj",
     **tier_kwargs,
 ) -> tuple[ObjectStoreSecondaryTierManager, MockNixlAgent]:
     """Create a tier backed by a fresh MockNixlAgent."""
     if primary_kv_view is None:
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
+    if store_config is None:
+        store_config = _STORE_CONFIG
     with (
         patch(
             "vllm.v1.kv_offload.tiering.obj.manager.nixl_agent_config",
@@ -294,17 +306,25 @@ def _make_tier(
             offloading_spec=offloading_spec,
             parent_ctx=_parent_ctx(primary_kv_view, lock),
             tier_type="obj",
-            store_config=_STORE_CONFIG if store_config is None else store_config,
+            store_config=store_config,
+            client=client,
             prefix=_RUN_PREFIX,
             **tier_kwargs,
         )
     return tier, tier._agent
 
 
-@pytest.fixture(params=["nixl-obj", "nixl-azure-blob"])
+_CLIENT_STORE_CONFIGS = {
+    "nixl-obj": _STORE_CONFIG,
+    "nixl-azure-blob": _AZURE_STORE_CONFIG,
+    "nixl-infinia": _INFINIA_STORE_CONFIG,
+}
+
+
+@pytest.fixture(params=sorted(_CLIENT_STORE_CONFIGS))
 def make_tier(request):
     client = request.param
-    store_config = _STORE_CONFIG if client == "nixl-obj" else _AZURE_STORE_CONFIG
+    store_config = _CLIENT_STORE_CONFIGS[client]
     tiers = []
 
     def create_tier(**kwargs):
@@ -828,7 +848,10 @@ class TestObjTierKVEvents:
     def test_successful_store_emits_stored_event(self):
         """A completed store transfer emits one stored event with the job's keys."""
         keys = [key(1), key(2)]
-        self.tier.submit_store(make_job(1, keys, [0, 1]))
+        ctx = ReqContext(req_id="obj-writer")
+        ctx.set_offload_key_position(keys[0], 16)
+        ctx.set_offload_key_position(keys[1], 32)
+        self.tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
         assert all(r.success for r in drain(self.tier))
 
         events = list(self.tier.take_events())
@@ -837,9 +860,16 @@ class TestObjTierKVEvents:
         assert events[0].medium == Medium.STORAGE
         assert events[0].locality is Locality.REMOTE
         assert not events[0].removed
-        assert events[0].req_context is _CTX
+        assert events[0].req_id == "obj-writer"
+        assert events[0].positions == [16, 32]
         # take_events drains the buffer.
         assert list(self.tier.take_events()) == []
+
+        self.tier.submit_store(make_job(2, [key(3)], [2]))
+        assert all(r.success for r in drain(self.tier))
+        [unpositioned] = list(self.tier.take_events())
+        assert unpositioned.req_id == _CTX.req_id
+        assert unpositioned.positions == [None]
 
     @pytest.mark.parametrize(
         ("locality", "expected"),
@@ -1033,6 +1063,86 @@ class TestObjStoreConfig:
             cfg.to_nixl_params()
 
 
+class TestInfiniaStoreConfig:
+    def test_required_identity_fields_included(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+        )
+        params = cfg.to_nixl_params()
+        assert params == {
+            "cluster": "c",
+            "tenant": "t",
+            "subtenant": "st",
+            "dataset": "ds",
+        }
+
+    def test_tuning_params_via_backend_params(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={
+                "sthreads": "4",
+                "num_buffers": "16",
+                "num_ring_entries": "256",
+                "coremasks": "0xff",
+                "use_dmabuf": True,
+                "max_retries": "3",
+                "batch_size": "32",
+            },
+        )
+        params = cfg.to_nixl_params()
+        assert params["sthreads"] == "4"
+        assert params["num_buffers"] == "16"
+        assert params["num_ring_entries"] == "256"
+        assert params["coremasks"] == "0xff"
+        assert params["use_dmabuf"] == "true"
+        assert params["max_retries"] == "3"
+        assert params["batch_size"] == "32"
+
+    def test_backend_params_pass_through(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={"custom_string": "value", "custom_bool": True},
+        )
+        params = cfg.to_nixl_params()
+        assert params["custom_string"] == "value"
+        assert params["custom_bool"] == "true"
+
+    def test_backend_params_cannot_override_reserved_keys(self):
+        cfg = InfiniaStoreConfig(
+            cluster="c",
+            tenant="t",
+            subtenant="st",
+            dataset="ds",
+            backend_params={"cluster": "other"},
+        )
+        with pytest.raises(ValueError, match="reserved object store parameters"):
+            cfg.to_nixl_params()
+
+
+def test_infinia_tier_store_and_lookup_roundtrip():
+    """The infinia client exercises the same submit/lookup state machine
+    as the default nixl-obj client, routed through the INFINIA NIXL backend."""
+    tier, _ = _make_tier(client="nixl-infinia", store_config=_INFINIA_STORE_CONFIG)
+    try:
+        assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        results = drain(tier)
+        assert len(results) == 1
+        assert results[0].success
+        assert lookup_and_wait(tier, [key(1)]) == [LookupResult.HIT]
+    finally:
+        tier.shutdown()
+
+
 def test_obj_tier_passes_accelerated_params_to_nixl_backend():
     store_config = {
         **_STORE_CONFIG,
@@ -1172,6 +1282,7 @@ def test_obj_tier_defaults_to_obj_client():
     [
         ("nixl-obj", ObjStoreConfig, _STORE_CONFIG),
         ("nixl-azure-blob", AzureBlobStoreConfig, _AZURE_STORE_CONFIG),
+        ("nixl-infinia", InfiniaStoreConfig, _INFINIA_STORE_CONFIG),
     ],
 )
 def test_connectivity_probe_failure_reports_selected_config_hint(
@@ -1195,6 +1306,7 @@ def test_connectivity_probe_failure_reports_selected_config_hint(
     [
         ("nixl-obj", "OBJ", _STORE_CONFIG, {**_STORE_CONFIG, "scheme": "http"}),
         ("nixl-azure-blob", "AZURE_BLOB", _AZURE_STORE_CONFIG, _AZURE_STORE_CONFIG),
+        ("nixl-infinia", "INFINIA", _INFINIA_STORE_CONFIG, _INFINIA_STORE_CONFIG),
     ],
 )
 def test_obj_tier_creates_selected_backend(

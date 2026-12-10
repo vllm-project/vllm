@@ -75,6 +75,7 @@ steps:
   timeout_in_minutes: 45
   source_file_dependencies: &v1-core-kv-metrics-deps
     - vllm/config/
+    - vllm/env_override.py
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
@@ -970,6 +971,7 @@ steps:
   - vllm/model_executor/layers
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/determinism
+  - vllm/v1/worker/gpu/sample
   - tests/v1/determinism/
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
@@ -992,6 +994,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1018,6 +1021,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -1042,6 +1046,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1070,6 +1075,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
