@@ -14,7 +14,7 @@ use super::super::MediaPartSource;
 use super::super::tool_reference::run_schema_lines;
 use super::KimiK3Variant;
 use crate::EffortValue;
-use crate::error::{Error, Result, invalid_messages};
+use crate::error::{Error, Result, bail_invalid_continue_final_message, invalid_messages};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
@@ -87,6 +87,22 @@ pub(super) fn render_request_with_media_order(
     let tools = request_tools(request);
     let tool_context = &request.tool_context;
     let mut out = K3TokenWriter::new(tokenizer);
+    let (preceding_messages, assistant_prefix) = if request.chat_options.continue_final_message() {
+        let Some((ChatMessage::Assistant { content }, preceding_messages)) =
+            request.messages.split_last()
+        else {
+            bail_invalid_continue_final_message!("Kimi K3 requires a final assistant message");
+        };
+        let (reasoning, response, tool_calls) = assistant_content(content);
+        if !tool_calls.is_empty() {
+            bail_invalid_continue_final_message!(
+                "Continuing an assistant message with tool calls is not supported by Kimi K3"
+            );
+        }
+        (preceding_messages, Some((reasoning, response)))
+    } else {
+        (request.messages.as_slice(), None)
+    };
 
     if !tools.is_empty() {
         write_tool_declare(&mut out, tools, false)?;
@@ -168,7 +184,7 @@ pub(super) fn render_request_with_media_order(
         Ok(())
     };
 
-    for (message_index, message) in request.messages.iter().enumerate() {
+    for (message_index, message) in preceding_messages.iter().enumerate() {
         match message {
             ChatMessage::ToolResponse { .. } => {
                 pending_tool_run.push((message_index, message.clone()));
@@ -261,7 +277,27 @@ pub(super) fn render_request_with_media_order(
 
     write_response_format(&mut out, request)?;
 
-    if request.chat_options.add_generation_prompt() {
+    if let Some((reasoning, response)) = assistant_prefix {
+        write_open_tag(&mut out, "message", &[("role", "assistant")])?;
+        // Match the checkpoint encoder (`encoding_k3.py`): only an empty
+        // string counts as absent reasoning, so non-empty whitespace prefixes
+        // are preserved verbatim while an empty think channel is omitted before
+        // a response continuation.
+        if response.is_empty() {
+            write_open_tag(&mut out, if thinking { "think" } else { "response" }, &[])?;
+            if thinking && !reasoning.is_empty() {
+                out.ordinary(&reasoning)?;
+            }
+        } else {
+            if thinking && !reasoning.is_empty() {
+                write_open_tag(&mut out, "think", &[])?;
+                out.ordinary(&reasoning)?;
+                write_close_tag(&mut out, "think")?;
+            }
+            write_open_tag(&mut out, "response", &[])?;
+            out.ordinary(&response)?;
+        }
+    } else if request.chat_options.add_generation_prompt() {
         write_open_tag(&mut out, "message", &[("role", "assistant")])?;
         write_open_tag(&mut out, if thinking { "think" } else { "response" }, &[])?;
     }
@@ -413,16 +449,7 @@ fn write_assistant_message(
 ) -> Result<()> {
     write_open_tag(out, "message", &[("role", "assistant")])?;
 
-    let mut reasoning = String::new();
-    let mut response = String::new();
-    let mut tool_calls = Vec::new();
-    for block in content {
-        match block {
-            AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
-            AssistantContentBlock::Text { text, .. } => response.push_str(text),
-            AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
-        }
-    }
+    let (reasoning, response, tool_calls) = assistant_content(content);
 
     // The think channel is structural: in thinking mode every assistant
     // message carries open/close tags even when there is no reasoning content.
@@ -449,6 +476,22 @@ fn write_assistant_message(
 
     write_close_tag(out, "message")?;
     out.control(END_OF_MSG)
+}
+
+fn assistant_content(
+    content: &[AssistantContentBlock],
+) -> (String, String, Vec<&AssistantToolCall>) {
+    let mut reasoning = String::new();
+    let mut response = String::new();
+    let mut tool_calls = Vec::new();
+    for block in content {
+        match block {
+            AssistantContentBlock::Reasoning { text } => reasoning.push_str(text),
+            AssistantContentBlock::Text { text, .. } => response.push_str(text),
+            AssistantContentBlock::ToolCall(call) => tool_calls.push(call),
+        }
+    }
+    (reasoning, response, tool_calls)
 }
 
 fn write_assistant_tool_call(
