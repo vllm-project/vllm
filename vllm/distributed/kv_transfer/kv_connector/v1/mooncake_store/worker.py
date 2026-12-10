@@ -29,7 +29,7 @@ import torch
 import zmq
 
 import vllm.envs as envs
-from vllm.config import ModelConfig, VllmConfig, get_layers_from_vllm_config
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.utils import hash_config, hash_factors
 from vllm.distributed import (
     get_dcp_group,
@@ -39,7 +39,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    CircuitBreaker,
+    draft_layer_names,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
@@ -92,7 +95,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service i
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_socket
@@ -148,17 +150,6 @@ def _store_spec_family(spec: KVCacheSpec) -> Literal["attention", "mamba"] | Non
 
 def _group_layer_specs(group: KVCacheGroup) -> tuple[KVCacheSpec, ...]:
     return tuple(group.kv_cache_specs[name] for name in group.layer_names)
-
-
-def _draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
-    """Layers of the speculative decoding draft model."""
-    if vllm_config.speculative_config is None:
-        return frozenset()
-    layers = get_layers_from_vllm_config(
-        vllm_config,
-        AttentionLayerBase,  # type: ignore[type-abstract]
-    )
-    return frozenset(name for name, layer in layers.items() if layer.is_draft_layer)
 
 
 def _decoder_layer_index(layer_name: str) -> int:
@@ -1898,7 +1889,7 @@ class MooncakeStoreWorker:
             metadata,
             store_group_plans,
             store_layer_ranges,
-            _draft_layer_names(vllm_config),
+            draft_layer_names(vllm_config),
         )
         if store_layer_ranges is not None:
             # Every object costs a Store operation per save, load and lookup.
