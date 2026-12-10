@@ -22,10 +22,12 @@ from vllm.model_executor.layers.activation import (
 )
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
@@ -103,25 +105,30 @@ def test_silu_and_mul(
 def test_gelu_tanh_mul_fp8_per_token_quant(
     default_vllm_config, num_tokens: int, d: int
 ):
+    set_random_seed(0)
     x = (torch.randn(num_tokens, 2 * d, device="cuda") * 3).to(torch.bfloat16)
-    ref = GeluAndMul(approximate="tanh").forward_cuda(x).float()
-    fp8_info = torch.finfo(current_platform.fp8_dtype())
-    scale_ref = ref.abs().amax(dim=-1, keepdim=True) / fp8_info.max
-    q_ref = (
-        (ref / scale_ref)
-        .clamp(fp8_info.min, fp8_info.max)
-        .to(current_platform.fp8_dtype())
-    )
+    ref = GeluAndMul(approximate="tanh").forward_cuda(x)
+    q_ref, scale_ref = QuantFP8(
+        static=False, group_shape=GroupShape.PER_TOKEN
+    ).forward_cuda(ref)
 
     q, scale = torch.ops.vllm.gelu_tanh_mul_fp8_per_token_quant(x)
 
     assert q.dtype == current_platform.fp8_dtype()
     assert q.shape == (num_tokens, d) and scale.shape == (num_tokens, 1)
-    torch.testing.assert_close(scale, scale_ref, rtol=1e-3, atol=0)
-    # Allow for FP8 rounding and the reciprocal-based GELU evaluation.
-    torch.testing.assert_close(
-        q.float() * scale, q_ref.float() * scale_ref, rtol=0.14, atol=1e-3
-    )
+    torch.testing.assert_close(scale, scale_ref, rtol=2e-7, atol=0)
+
+    q_bits = q.view(torch.uint8)
+    ref_bits = q_ref.view(torch.uint8)
+    byte_agreement = (q_bits == ref_bits).float().mean()
+    assert byte_agreement >= 0.995
+
+    # Reciprocal rounding can change one FP8 code; compare in signed code order.
+    q_codes = q_bits.to(torch.int16)
+    ref_codes = ref_bits.to(torch.int16)
+    q_ordered = torch.where(q_codes >= 128, -(q_codes & 127), q_codes)
+    ref_ordered = torch.where(ref_codes >= 128, -(ref_codes & 127), ref_codes)
+    torch.testing.assert_close(q_ordered, ref_ordered, rtol=0, atol=1)
     opcheck(torch.ops.vllm.gelu_tanh_mul_fp8_per_token_quant, (x,), cond=d == 1024)
 
 

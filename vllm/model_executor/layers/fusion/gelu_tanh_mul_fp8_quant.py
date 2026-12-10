@@ -6,13 +6,14 @@ import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_fp8_min_max,
     kFp8DynamicTokenSym,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-_FP8_MAX = torch.finfo(current_platform.fp8_dtype()).max
+_FP8_MIN, _FP8_MAX = get_fp8_min_max()
 _BETA = tl.constexpr(0.7978845608028654)  # sqrt(2 / pi)
 _KAPPA = tl.constexpr(0.044715)
 _LOG2E = tl.constexpr(1.4426950408889634)
