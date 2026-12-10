@@ -3,13 +3,16 @@
 
 use std::sync::Arc;
 
+use expect_test::expect;
 use serde_json::json;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_tokenizer::test_utils::TestTokenizer;
 
 use super::Qwen4ChatRenderer;
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, GenerationPromptMode};
 use crate::{AssistantContentBlock, AssistantToolCall, ChatRenderer, EffortValue};
 
@@ -269,4 +272,36 @@ fn invalid_reasoning_effort_is_a_request_error() {
     .unwrap();
     let error = renderer.render(&request).unwrap_err();
     assert!(error.kind().is_invalid_request());
+}
+
+/// Qwen4 has no form of a tool reference: a tool search result is written as
+/// the referenced tools' schema lines, and media after them keep their part
+/// index.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let mut request = tool_search_request(&["get_weather", "get_time"]);
+    request.chat_options.template_kwargs.clear();
+    let ChatMessage::ToolResponse {
+        content: ChatContent::Parts(parts),
+        ..
+    } = &mut request.messages[2]
+    else {
+        unreachable!();
+    };
+    parts.push(ChatContentPart::image_url("image"));
+
+    let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+    let (token_ids, media_order) = render(&request);
+    let prompt = tokenizer.decode(&token_ids, false).unwrap();
+    let result = prompt.split_once("<|im_start|>tool\n").unwrap().1;
+    let result = result.split_once("<|im_end|>").unwrap().0;
+    expect![[r#"
+        {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}<|vision_start|><|image_pad|><|vision_end|>
+    "#]].assert_eq(result);
+    let sources: Vec<(usize, usize)> = media_order
+        .into_iter()
+        .map(|source| (source.message_index, source.content_part_index))
+        .collect();
+    assert_eq!(sources, [(2, 2)]);
 }

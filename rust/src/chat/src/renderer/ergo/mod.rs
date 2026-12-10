@@ -155,7 +155,7 @@ impl ErgoChatRenderer {
                     }
                 }
                 ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                    let mut text = content_text(content)?;
+                    let mut text = content_text(request, content)?;
                     if let Some(block) = tool_block.take() {
                         // One string, so a system prompt ending in "\n" merges with
                         // the block's leading "\n" as in training.
@@ -164,7 +164,7 @@ impl ErgoChatRenderer {
                     out.text(&text)?;
                 }
                 ChatMessage::User { content } | ChatMessage::ToolResponse { content, .. } => {
-                    out.text(&content_text(content)?)?;
+                    out.text(&content_text(request, content)?)?;
                 }
                 ChatMessage::Custom { .. } => unreachable!("`label` rejects custom roles"),
             }
@@ -247,9 +247,10 @@ fn label(message: &ChatMessage) -> Result<&'static str> {
 
 /// The text of a message; Ergo messages accept only text content. The
 /// Responses `input_text`, `output_text`, and `refusal` parts arrive here as
-/// text parts, lowered by `vllm-server`.
-fn content_text(content: &ChatContent) -> Result<String> {
-    match content {
+/// text parts, lowered by `vllm-server`, and a tool reference as the tool's
+/// schema line.
+fn content_text(request: &ChatRequest, content: &ChatContent) -> Result<String> {
+    match content.tool_references_as_schema_lines(request).as_ref() {
         ChatContent::Text(text) => Ok(text.clone()),
         ChatContent::Parts(parts) => parts.iter().map(ChatContentPart::as_text).collect(),
     }

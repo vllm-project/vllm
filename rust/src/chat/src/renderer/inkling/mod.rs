@@ -268,10 +268,11 @@ impl InklingChatRenderer {
     fn write_chat_content(
         &self,
         out: &mut Vec<u32>,
+        request: &ChatRequest,
         role_token_id: u32,
         content: &ChatContent,
     ) -> Result<()> {
-        match content {
+        match content.tool_references_as_schema_lines(request).as_ref() {
             ChatContent::Text(text) => {
                 if !text.is_empty() {
                     self.write_text_block(out, role_token_id, None, text)?;
@@ -309,7 +310,7 @@ impl InklingChatRenderer {
                 Err(Error::UnsupportedMultimodalContent("video_url"))
             }
             ChatContentPart::ToolReference { .. } => {
-                Err(Error::UnsupportedContentPart("tool_reference"))
+                unreachable!("tool references are written as schema lines")
             }
         }
     }
@@ -359,13 +360,15 @@ impl InklingChatRenderer {
     fn write_tool_response(
         &self,
         out: &mut Vec<u32>,
+        request: &ChatRequest,
         content: &ChatContent,
         tool_call_id: &str,
         tool_call_id_to_name: &HashMap<String, String>,
     ) -> Result<()> {
         let role_token_id = self.special.message_tool;
         let tool_name = tool_call_id_to_name.get(tool_call_id).map(String::as_str).unwrap_or("");
-        let parts = match content {
+        let content = content.tool_references_as_schema_lines(request);
+        let parts = match content.as_ref() {
             ChatContent::Text(text) => {
                 return self.write_text_block(out, role_token_id, Some(tool_name), text);
             }
@@ -444,13 +447,23 @@ impl ChatRenderer for InklingChatRenderer {
 
             match message {
                 ChatMessage::System { content } => {
-                    self.write_chat_content(&mut out, self.special.message_system, content)?;
+                    self.write_chat_content(
+                        &mut out,
+                        request,
+                        self.special.message_system,
+                        content,
+                    )?;
                 }
                 ChatMessage::Developer { content, .. } => {
-                    self.write_chat_content(&mut out, self.special.message_system, content)?;
+                    self.write_chat_content(
+                        &mut out,
+                        request,
+                        self.special.message_system,
+                        content,
+                    )?;
                 }
                 ChatMessage::User { content } => {
-                    self.write_chat_content(&mut out, self.special.message_user, content)?;
+                    self.write_chat_content(&mut out, request, self.special.message_user, content)?;
                 }
                 ChatMessage::Assistant { content } => {
                     self.write_assistant_content(&mut out, content, &mut tool_call_id_to_name)?;
@@ -461,6 +474,7 @@ impl ChatRenderer for InklingChatRenderer {
                 } => {
                     self.write_tool_response(
                         &mut out,
+                        request,
                         content,
                         tool_call_id,
                         &tool_call_id_to_name,

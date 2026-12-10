@@ -72,7 +72,7 @@ pub(super) fn render_request(
     for (message_index, message) in request.messages.iter().enumerate() {
         render_message(
             &mut prompt,
-            request.messages.as_slice(),
+            request,
             message_index,
             message,
             render_offset,
@@ -104,7 +104,7 @@ fn find_last_user_render_index(messages: &[ChatMessage], render_offset: isize) -
 /// synthetic tool-only system turn that was already emitted before the loop.
 fn render_message(
     out: &mut String,
-    messages: &[ChatMessage],
+    request: &ChatRequest,
     message_index: usize,
     message: &ChatMessage,
     render_offset: isize,
@@ -115,24 +115,31 @@ fn render_message(
     continue_final_message: bool,
     add_generation_prompt: bool,
 ) -> Result<()> {
+    let messages = request.messages.as_slice();
     let render_index = message_index as isize + render_offset;
     let opens_thinking = render_index == last_user_render_index;
     let after_last_user_turn = render_index > last_user_render_index;
     let after_or_at_last_user_turn = render_index >= last_user_render_index;
     let add_generation_prompt = message_index + 1 != messages.len() || add_generation_prompt;
 
+    // V3.2 has no form of a tool reference: it is written as the tool's
+    // schema line.
     match message {
-        ChatMessage::System { content } => render_system_message(out, Some(content), &[]),
+        ChatMessage::System { content } => render_system_message(
+            out,
+            Some(&content.tool_references_as_schema_lines(request)),
+            &[],
+        ),
         ChatMessage::Developer { content, tools } => render_developer_message(
             out,
-            content,
+            &content.tool_references_as_schema_lines(request),
             tools.as_deref().unwrap_or(&[]),
             thinking_mode == ThinkingMode::Thinking && opens_thinking,
             add_generation_prompt,
         ),
         ChatMessage::User { content } => render_user_message(
             out,
-            content,
+            &content.tool_references_as_schema_lines(request),
             thinking_mode == ThinkingMode::Thinking && opens_thinking,
             add_generation_prompt,
         ),
@@ -150,7 +157,7 @@ fn render_message(
         ),
         ChatMessage::ToolResponse { content, .. } => render_tool_message(
             out,
-            messages,
+            request,
             message_index,
             thinking_mode == ThinkingMode::Thinking && after_or_at_last_user_turn,
             content,
@@ -252,11 +259,12 @@ fn write_user_like_suffix(out: &mut String, opens_thinking: bool, add_generation
 /// `<function_results>` block for the preceding assistant tool-call message.
 fn render_tool_message(
     out: &mut String,
-    messages: &[ChatMessage],
+    request: &ChatRequest,
     message_index: usize,
     resumes_thinking: bool,
     _content: &ChatContent,
 ) -> Result<()> {
+    let messages = request.messages.as_slice();
     let (block_start, block_end) = tool_response_block_bounds(messages, message_index);
     if message_index != block_start {
         return Ok(());
@@ -328,7 +336,7 @@ fn render_tool_message(
             .get(tool_call.id.as_str())
             .expect("validated tool_call_id set should be complete");
         out.push_str("\n<result>");
-        write_chat_content(out, content)?;
+        write_chat_content(out, &content.tool_references_as_schema_lines(request))?;
         out.push_str("</result>");
     }
 

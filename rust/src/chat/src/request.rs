@@ -74,7 +74,7 @@ pub enum ChatContentPart {
     },
     /// A reference to a tool by name, as tool search returns it in a tool
     /// result. Renderers that support it expand or name the referenced tool;
-    /// the others reject it.
+    /// the others write the tool's schema line in its place.
     ToolReference { name: String },
     // ImageData...
     // VideoData...
