@@ -561,7 +561,7 @@ def _support_torch_compile(
             serialized backend artifacts), then we need to generate a new AOT
             compile artifact from scratch.
             """
-            from .caching import aot_compile_hash_factors
+            from .caching import aot_compile_hash_factors, rank_cache_dir_name
 
             factors: list[str] = aot_compile_hash_factors(self.vllm_config)
 
@@ -584,9 +584,7 @@ def _support_torch_compile(
             # /tmp default during import, making setdefault a no-op.
             os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
 
-            rank = self.vllm_config.parallel_config.rank
-            dp_rank = self.vllm_config.parallel_config.data_parallel_index
-            cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}")
+            cache_dir = os.path.join(cache_dir, rank_cache_dir_name(self.vllm_config))
             aot_compilation_path = os.path.join(cache_dir, "model")
             if not envs.VLLM_DISABLE_COMPILE_CACHE:
                 loaded_fn = _try_load_aot_compiled_fn(self, aot_compilation_path)

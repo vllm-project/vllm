@@ -24,6 +24,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 try:
     from torch._dynamo.aot_compile import SerializableCallable
@@ -581,6 +582,19 @@ def reconstruct_serializable_fn_from_mega_artifact(
         vllm_backend=None,
     )
     return fn
+
+
+def rank_cache_dir_name(vllm_config: VllmConfig) -> str:
+    """Per-rank cache subdirectory. Inductor code hardcodes its device index, so
+    the same rank on another device (e.g. a second Ray replica) gets its own."""
+    parallel_config = vllm_config.parallel_config
+    name = f"rank_{parallel_config.rank}_{parallel_config.data_parallel_index}"
+    device_agnostic = envs.VLLM_COMPILE_ON_ONE_RANK and is_torch_equal_or_newer(
+        "2.14.0.dev"
+    )
+    if device_agnostic or not torch.accelerator.is_available():
+        return name
+    return f"{name}_dev{torch.accelerator.current_device_index()}"
 
 
 def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:

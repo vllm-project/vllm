@@ -219,7 +219,10 @@ steps:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - pytest -v -s tests/compile/test_wrapper.py
-  - pytest -v -s tests/compile/test_aot_compile.py::test_load_on_another_device
+  - >-
+    pytest -v -s
+    tests/compile/test_aot_compile.py::test_load_on_another_device
+    tests/compile/test_aot_compile.py::test_same_rank_on_another_device_compiles
   mirror:
     amd:
       automatic_shard: true

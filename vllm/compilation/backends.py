@@ -38,6 +38,7 @@ from .caching import (
     VllmSerializableFunction,
     compute_env_and_config_hashes,
     get_code_factors,
+    rank_cache_dir_name,
     read_code_files,
 )
 from .compiler_interface import (
@@ -1050,9 +1051,9 @@ class VllmBackend:
         cache_dir = self.compilation_config.cache_dir
         os.makedirs(cache_dir, exist_ok=True)
         self.compilation_config.cache_dir = cache_dir
-        rank = vllm_config.parallel_config.rank
-        dp_rank = vllm_config.parallel_config.data_parallel_index
-        local_cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}", self.prefix)
+        local_cache_dir = os.path.join(
+            cache_dir, rank_cache_dir_name(vllm_config), self.prefix
+        )
         os.makedirs(local_cache_dir, exist_ok=True)
         self.compilation_config.local_cache_dir = local_cache_dir
 
