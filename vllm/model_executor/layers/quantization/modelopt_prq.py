@@ -2082,7 +2082,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         del layer.w13_weight_scale_2, layer.w2_weight_scale_2
         if (s13 is None) != (s2 is None):
             raise ValueError(f"PRQ {self.prefix}: weight_scale_2 for FC1 or FC2 only")
-        if s13 is None or bool((s13 == 1).all() and (s2 == 1).all()):
+        if s13 is None or s2 is None or bool((s13 == 1).all() and (s2 == 1).all()):
             return None
         return s13, s2
 
