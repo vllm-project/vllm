@@ -2412,6 +2412,7 @@ class MooncakeConnectorWorker:
         host, port = get_mooncake_bootstrap_addr(self.vllm_config)
         url = make_zmq_path("http", host, port) + "/register"
         worker_addr = make_zmq_path("tcp", self.hostname, self.side_channel_port)
+        assert self.dp_rank is not None
         payload = RegisterWorkerPayload(
             engine_id=self.engine_id,
             dp_rank=self.dp_rank,

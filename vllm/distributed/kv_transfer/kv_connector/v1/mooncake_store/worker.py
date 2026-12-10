@@ -1416,22 +1416,18 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self.request_queue.task_done()
 
     def _load_request(self, req_meta: ReqMeta):
-        token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
+        load_spec = req_meta.load_spec
+        assert load_spec is not None
+        token_len = load_spec.token_len
         req_id = req_meta.req_id
-        mask_num = (
-            req_meta.load_spec.vllm_cached_tokens  # type: ignore[union-attr]
-            // self.block_size
-            * self.block_size
-        )
+        mask_num = load_spec.vllm_cached_tokens // self.block_size * self.block_size
 
         # Skip chunks the consumer's per-group spec wouldn't populate
         # locally (e.g. SWA pre-window) even if the producer stored them.
         load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
         tail_key_boundaries = {
             boundary.group_id: boundary.num_tokens
-            for boundary in (
-                req_meta.load_spec.tail_key_boundaries  # type: ignore[union-attr]
-            )
+            for boundary in load_spec.tail_key_boundaries
         }
 
         addr_list: list[list[int]] = []
