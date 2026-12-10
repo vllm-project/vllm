@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, get_type_hints, 
 
 import torch
 from pydantic import ConfigDict, WrapSerializer, WrapValidator
-from pydantic.dataclasses import dataclass
+from pydantic.dataclasses import dataclass, is_pydantic_dataclass
 from pydantic.fields import Field as PydanticField
 from pydantic.fields import FieldInfo
 from typing_extensions import dataclass_transform, runtime_checkable
@@ -139,7 +139,7 @@ def assert_runtime_defaults_resolved(obj: Any) -> None:
     seen: set[int] = set()
 
     def visit(node: Any, path: str = "") -> None:
-        if not is_dataclass(node) or isinstance(node, type) or id(node) in seen:
+        if not is_pydantic_dataclass(type(node)) or id(node) in seen:
             return
         seen.add(id(node))
         for f in fields(node):

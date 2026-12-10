@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 import pytest
@@ -595,3 +595,28 @@ def test_runtime_default_is_none_for_engine_args_and_cli():
 def test_assert_runtime_defaults_resolved_names_nested_fields():
     with pytest.raises(ValueError, match=r"pass_config\.fuse_norm_quant"):
         assert_runtime_defaults_resolved(CompilationConfig())
+
+
+@dataclass
+class PerLayerHFConfig:
+    """Mimics a transformers config whose global per-layer fields raise."""
+
+    head_dim: int = 0
+
+    def __getattribute__(self, name):
+        if name == "head_dim":
+            raise AttributeError("per-layer attribute")
+        return super().__getattribute__(name)
+
+
+@config
+class HFConfigHolder:
+    size: int = RuntimeDefault()
+    hf_config: PerLayerHFConfig = field(default_factory=PerLayerHFConfig)
+
+
+def test_assert_runtime_defaults_resolved_skips_foreign_dataclasses():
+    """Only vLLM configs are walked, so per-layer HF config fields are never
+    read."""
+    with pytest.raises(ValueError, match=r"\['size'\]"):
+        assert_runtime_defaults_resolved(HFConfigHolder())
