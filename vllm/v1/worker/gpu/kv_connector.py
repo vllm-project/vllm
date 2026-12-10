@@ -109,8 +109,11 @@ class KVConnector:
     def close(self) -> None:
         pass
 
-    def output_poller(self) -> Callable[[ModelRunnerOutput], None] | None:
-        """A function for an output to call once its step's GPU work is done."""
+    def transfer_results_taker(
+        self,
+    ) -> Callable[[ModelRunnerOutput], None] | None:
+        """For an output whose step's GPU work is pending: a function that adds
+        transfers finished meanwhile to it once that work is done."""
         return None
 
     def set_disabled(self, disabled: bool) -> None:
@@ -377,7 +380,7 @@ class ActiveKVConnector(KVConnector):
             assert self._channel is not None
             self._channel.send(results)
 
-    def output_poller(self) -> Callable[[ModelRunnerOutput], None] | None:
+    def transfer_results_taker(self) -> Callable[[ModelRunnerOutput], None] | None:
         if not self._polls or self._disabled:
             return None
         # Created before the post_forward() of the output's step.
