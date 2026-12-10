@@ -1050,10 +1050,10 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     self.supports_dcp_shardq
                     and not decode_instance
                     and dcp_size == parallel_config.tensor_parallel_size
-                    # The gathered context is laid out for interleave 1, in
-                    # one workspace that micro-batches would share, and its
-                    # exchanges need symmetric memory.
-                    and parallel_config.cp_kv_cache_interleave_size == 1
+                    # The gathered context (any KV interleave: the planner
+                    # reads the final one when the metadata builders are
+                    # built) is one workspace that micro-batches would share,
+                    # and its exchanges need symmetric memory.
                     and not parallel_config.use_ubatching
                     and current_platform.is_device_capability_family(100)
                     and symm_mem_available
@@ -1334,7 +1334,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                 prefill_workspace_rank_stride=plan.region_rows,
                 dcp_size=plan.world,
                 dcp_rank=plan.rank,
-                cp_kv_cache_interleave_size=1,
+                cp_kv_cache_interleave_size=plan.interleave,
             )
         lse_kwargs: dict[str, Any] = (
             {"return_lse": False} if self.supports_dcp_shardq_v2 else {}

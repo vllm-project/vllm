@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Push a DCP rank's KV shard into every rank's gathered context workspace.
 
-Under DCP (interleave 1) rank `r` of `W` stores global token `t` iff
-`t % W == r`, at local position `t // W` of its MLA and indexer caches. This
-kernel copies the rank's tokens byte for byte to their global positions in
-every rank's workspace, which holds each request's tokens in order in dense
-64-token pages of the same formats. CTA (x, y) moves eight local tokens of
-request y.
+Under DCP rank `r` of `W` stores global token `t` iff `(t // I) % W == r`, at
+local position `(t // (W * I)) * I + t % I` of its MLA and indexer caches (I the
+KV interleave; `t % W`, `t // W` at 1). This kernel copies the rank's tokens
+byte for byte to their global positions in every rank's workspace, which holds
+each request's tokens in order in dense 64-token pages of the same formats.
+CTA (x, y) moves eight local tokens of request y.
 """
 
 from dataclasses import dataclass
@@ -115,6 +115,8 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         # False: the indexer rows only; the MLA rows move by the copy engine
         # (ShardQ v2's rank-major layout, `rank_major`).
         push_mla: bool = True
+        # The KV cache's DCP interleave.
+        interleave: int = 1
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -122,6 +124,8 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         tokens_per_cta = DcpContextPushKernel.tokens_per_cta
         ctas_per_page = PAGE_TOKENS // tokens_per_cta
         world = compile_key.world
+        interleave = compile_key.interleave
+        span = world * interleave
         mla_bytes = compile_key.mla_token_bytes
         push_mla = compile_key.push_mla
         index_bytes = compile_key.index_token_bytes - 4
@@ -137,21 +141,30 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             dst: list,
             dst_page: Int64,
             rank: Int32,
+            page: Int32,
             local0: Int32,
             num_tokens: Int32,
             page_bytes: int,
             section: int,
             token_bytes: int,
         ):
-            # Vector v: local token local0 + v // vecs, chunk v % vecs of 16 B
-            # (4 B for the scales). Local token i is global token world * i + rank.
+            # Vector v: local token local0 + v // vecs of local page `page`, chunk
+            # v % vecs of 16 B (4 B for the scales). Local position l is global
+            # token ((l // I) * W + rank) * I + l % I (world * l + rank at I = 1),
+            # on workspace page dst_page + token // 64.
             width = 4 if token_bytes == 4 else 16
             vecs = token_bytes // width
             v = Int32(cute.arch.thread_idx()[0])
             while v < num_tokens * vecs:
                 i = local0 + v // vecs
                 col = Int64((v % vecs) * width)
-                token = i * world + rank
+                local = page * PAGE_TOKENS + i
+                if cutlass.const_expr(interleave == 1):
+                    token = local * world + rank
+                else:
+                    token = (
+                        (local // interleave) * world + rank
+                    ) * interleave + local % interleave
                 src_addr = src + section + Int64(i) * token_bytes + col
                 dst_offset = (
                     (dst_page + Int64(token // PAGE_TOKENS)) * page_bytes
@@ -188,13 +201,21 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             bidx, req, _ = cute.arch.block_idx()
             page = bidx // ctas_per_page
             local0 = (bidx % ctas_per_page) * tokens_per_cta
-            # The request's local tokens: t < n with t % world == rank. Its MLA
-            # entries stop at the prior context, since every rank writes the
-            # new tokens' MLA entries itself.
+            # The request's local tokens: t < n with (t // I) % world == rank
+            # (get_dcp_local_seq_lens). Its MLA entries stop at the prior
+            # context, since every rank writes the new tokens' MLA entries itself.
             seq_len = seq_lens[req]
             context_len = seq_len - (query_start_loc[req + 1] - query_start_loc[req])
-            local_seq_len = cutlass.max(seq_len - rank + world - 1, 0) // world
-            local_context_len = cutlass.max(context_len - rank + world - 1, 0) // world
+            full = seq_len // span
+            rest = seq_len - full * span - rank * interleave
+            local_seq_len = full * interleave + cutlass.min(
+                cutlass.max(rest, 0), interleave
+            )
+            full = context_len // span
+            rest = context_len - full * span - rank * interleave
+            local_context_len = full * interleave + cutlass.min(
+                cutlass.max(rest, 0), interleave
+            )
             first_local = page * PAGE_TOKENS + local0
             num_index = cutlass.max(
                 cutlass.min(local_seq_len - first_local, tokens_per_cta), 0
@@ -203,8 +224,8 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                 cutlass.min(local_context_len - first_local, tokens_per_cta), 0
             )
             if num_index > 0:
-                # Local page j holds global tokens [W * 64 * j, W * 64 * (j + 1)).
-                dst_page = Int64(dst_block_table[req, 0]) + Int64(world * page)
+                # The request's workspace pages are consecutive from its first.
+                dst_page = Int64(dst_block_table[req, 0])
                 mla_dst = [Int64(dst_addrs[d]) for d in range(world)]
                 index_dst = [
                     Int64(dst_addrs[d]) + dst_index_offset for d in range(world)
@@ -223,6 +244,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                         mla_dst,
                         dst_page,
                         rank,
+                        page,
                         local0,
                         num_mla,
                         mla_page,
@@ -240,6 +262,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                         index_dst,
                         dst_page,
                         rank,
+                        page,
                         local0,
                         num_index,
                         index_page,
@@ -338,6 +361,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         dst_index_offset: int,
         rank: int,
         push_mla: bool = True,
+        interleave: int = 1,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         """Push this rank's KV of each request's `seq_lens` tokens (MLA entries
         of its context only) to the workspace pages from `dst_block_table[:, 0]`
@@ -355,6 +379,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             mla_token_bytes=mla_cache.shape[-1],
             index_token_bytes=index_cache.shape[-1],
             push_mla=push_mla,
+            interleave=interleave,
         )
         return compile_key, (
             mla_cache.data_ptr(),

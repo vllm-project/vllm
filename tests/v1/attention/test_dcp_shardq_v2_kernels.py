@@ -104,11 +104,17 @@ def test_query_quant_pad_matches_cat_and_static_quant(
     assert not got[:, num_heads:].view(torch.uint8).any()
 
 
+@pytest.mark.parametrize("interleave", [1, 64, 896, 1024])
 @pytest.mark.parametrize("world,rank", [(2, 1), (4, 0), (8, 5)])
 @torch.inference_mode()
-def test_rank_major_pack_addresses_every_context_row(world, rank):
+def test_rank_major_pack_addresses_every_context_row(world, rank, interleave):
     from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS
-    from vllm.v1.attention.ops.dcp_shardq.rank_major import pack, plan_rank_major
+    from vllm.v1.attention.ops.dcp_shardq.rank_major import (
+        local_lens,
+        pack,
+        plan_rank_major,
+        rank_major_slots,
+    )
 
     device = torch.device("cuda")
     row_bytes = NOPE + ROPE
@@ -121,13 +127,30 @@ def test_rank_major_pack_addresses_every_context_row(world, rank):
         return torch.from_numpy(np.ascontiguousarray(array)).to(dtype).to(device)
 
     plan = plan_rank_major(
-        seq_lens, query_lens, num_decodes, pages, PAGE_TOKENS, world, rank, to_device
-    )
+        seq_lens, query_lens, num_decodes, pages, PAGE_TOKENS, world, rank, to_device,
+        interleave=interleave,
+    )  # fmt: skip
     assert plan is not None
+    # Every rank's context rows: its tokens of each context.
+    for r in range(world):
+        for q, (s_len, q_len) in enumerate(zip(seq_lens, query_lens)):
+            t = np.arange(s_len - q_len)
+            owned = int(((t // interleave) % world == r).sum())
+            assert plan.context_rows[q, r] == owned
+    # The new tokens' rows: their owner's region, at their local positions.
+    slots = rank_major_slots(plan, seq_lens, query_lens)
+    t = np.concatenate([np.arange(s - n, s) for s, n in zip(seq_lens, query_lens)])
+    req = np.repeat(np.arange(len(seq_lens)), query_lens)
+    owner = (t // interleave) % world
+    local = (t // (world * interleave)) * interleave + t % interleave
+    np.testing.assert_array_equal(
+        slots, owner * plan.region_rows + plan.starts[req] + local
+    )
+    assert (local < local_lens(seq_lens[req], owner, world, interleave)).all()
     # A DCP-local paged cache of 64-row blocks: local row i of request q in
     # block block_table[q, i // 64]; each row holds (q, i) in its first bytes.
     rows_per_block = 64
-    local_rows = -(-seq_lens // world)
+    local_rows = local_lens(seq_lens, rank, world, interleave)
     blocks_per_req = -(-local_rows // rows_per_block)
     width = int(blocks_per_req.max())
     num_blocks = int(blocks_per_req.sum()) + 1

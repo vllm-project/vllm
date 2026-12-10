@@ -10,8 +10,10 @@ the indexer. So a step whose context fits lays the workspace's MLA pages out
 rank-major, the layout the top-k remap's prefill-workspace mode addresses
 (`triton_convert_req_index_to_global_index` with `HAS_PREFILL_WORKSPACE`):
 rank `r`'s region of `region_rows` rows holds, for each prefill request
-`q` from row `starts[q]` on, the request's rows of global tokens
-`t % W == r` at `t // W`, its context rows and then its new tokens' rows.
+`q` from row `starts[q]` on, the request's rows of the global tokens `t` it
+owns, `(t // I) % W == r`, at their local positions
+`(t // (W * I)) * I + t % I` (I the DCP interleave; `t % W`, `t // W` at 1),
+its context rows and then its new tokens' rows.
 
 Per layer, each rank
 
@@ -52,6 +54,15 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.triton_utils import tl, triton
 
 
+def local_lens(lens: np.ndarray, rank, world: int, interleave: int = 1) -> np.ndarray:
+    """Tokens of each prefix `[0, n)` held by `rank` (`get_dcp_local_seq_lens`);
+    `rank` broadcasts (e.g. `np.arange(world)[None, :]`)."""
+    span = world * interleave
+    full = lens // span
+    rest = np.clip(lens - full * span - np.asarray(rank) * interleave, 0, interleave)
+    return full * interleave + rest
+
+
 @dataclass
 class RankMajorPlan:
     """One step's rank-major MLA rows (host values are identical on every
@@ -79,6 +90,8 @@ class RankMajorPlan:
     # bool [R, W]: the ranks that attend some rows of each prefill request; the
     # copies skip the others (None: every rank).
     needs: np.ndarray | None = None
+    # The KV cache's DCP interleave.
+    interleave: int = 1
 
 
 def plan_rank_major(
@@ -90,19 +103,20 @@ def plan_rank_major(
     world: int,
     rank: int,
     to_device,
+    interleave: int = 1,
 ) -> RankMajorPlan | None:
     """The rank-major plan of a step's prefill requests (`seq_lens`,
     `query_lens`: theirs only) over a workspace of `pages` MLA pages, or
     None when some region would overflow."""
     region_rows = pages * page_tokens // world
-    rows = -(-seq_lens // world)  # rank 0 holds the most rows of a request
+    # rank 0 holds the most rows of a request
+    rows = local_lens(seq_lens, 0, world, interleave)
     starts = np.concatenate(([0], np.cumsum(rows)[:-1])).astype(np.int64)
     if int(starts[-1] + rows[-1]) > region_rows:
         return None
     context_lens = seq_lens - query_lens
     ranks = np.arange(world)
-    context_rows = np.maximum(context_lens[:, None] - ranks[None, :] + world - 1, 0)
-    context_rows //= world
+    context_rows = local_lens(context_lens[:, None], ranks[None, :], world, interleave)
     starts_by_req = np.zeros(num_decodes + len(seq_lens), dtype=np.int64)
     starts_by_req[num_decodes:] = starts
     return RankMajorPlan(
@@ -115,6 +129,7 @@ def plan_rank_major(
         starts_gpu=to_device(starts, torch.int32),
         context_lens_gpu=to_device(context_lens, torch.int32),
         max_context_rows=int(context_rows.max(initial=0)),
+        interleave=interleave,
     )
 
 
@@ -122,13 +137,15 @@ def rank_major_slots(
     plan: RankMajorPlan, seq_lens: np.ndarray, query_lens: np.ndarray
 ) -> np.ndarray:
     """int64 workspace row of each new prefill token (all requests, in order)."""
-    world = plan.world
+    world, interleave = plan.world, plan.interleave
     context_lens = seq_lens - query_lens
     tokens = np.concatenate(
         [np.arange(c, s) for c, s in zip(context_lens.tolist(), seq_lens.tolist())]
     ) if len(seq_lens) else np.empty(0, np.int64)
     starts = np.repeat(plan.starts, query_lens)
-    return (tokens % world) * plan.region_rows + starts + tokens // world
+    owner = (tokens // interleave) % world
+    local = (tokens // (world * interleave)) * interleave + tokens % interleave
+    return owner * plan.region_rows + starts + local
 
 
 class RankMajorPackKernel(VllmTritonJitKernel["RankMajorPackKernel.CompileKey"]):
@@ -141,6 +158,7 @@ class RankMajorPackKernel(VllmTritonJitKernel["RankMajorPackKernel.CompileKey"])
     class CompileKey:
         row_words: int
         world: int
+        interleave: int = 1
 
     @staticmethod
     @triton.jit(
@@ -169,11 +187,15 @@ class RankMajorPackKernel(VllmTritonJitKernel["RankMajorPackKernel.CompileKey"])
         ROW_WORDS: tl.constexpr,
         WORDS: tl.constexpr,
         ROWS: tl.constexpr,
+        INTERLEAVE: tl.constexpr = 1,
     ):
         req = tl.program_id(0)
         rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
         context_len = tl.load(context_lens + req)
-        num_rows = tl.maximum(context_len - rank + WORLD - 1, 0) // WORLD
+        # This rank's tokens of the context (get_dcp_local_seq_lens).
+        full = context_len // (WORLD * INTERLEAVE)
+        rest = context_len - full * WORLD * INTERLEAVE - rank * INTERLEAVE
+        num_rows = full * INTERLEAVE + tl.minimum(tl.maximum(rest, 0), INTERLEAVE)
         live = rows < num_rows
         block = tl.load(
             block_table
@@ -194,14 +216,16 @@ class RankMajorPackKernel(VllmTritonJitKernel["RankMajorPackKernel.CompileKey"])
     kernel = dcp_shardq_rank_major_pack_kernel
 
     def dispatch(  # type: ignore[override]
-        self, *, row_words: int, world: int
+        self, *, row_words: int, world: int, interleave: int = 1
     ) -> CompileKey:
-        return self.CompileKey(row_words=row_words, world=world)
+        return self.CompileKey(row_words=row_words, world=world, interleave=interleave)
 
     def get_warmup_keys(  # type: ignore[override]
-        self, *, row_bytes: int, world: int
+        self, *, row_bytes: int, world: int, interleave: int = 1
     ) -> list[CompileKey]:
-        return [self.dispatch(row_words=row_bytes // 4, world=world)]
+        return [
+            self.dispatch(row_words=row_bytes // 4, world=world, interleave=interleave)
+        ]
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         return dict(
@@ -219,6 +243,7 @@ class RankMajorPackKernel(VllmTritonJitKernel["RankMajorPackKernel.CompileKey"])
             world=compile_key.world,
             row_words=compile_key.row_words,
             max_rows=1,
+            interleave=compile_key.interleave,
         )
 
     @kernel_launcher
@@ -238,6 +263,7 @@ class RankMajorPackKernel(VllmTritonJitKernel["RankMajorPackKernel.CompileKey"])
         world: int,
         row_words: int,
         max_rows: int,
+        interleave: int = 1,
     ) -> LaunchSpec:
         grid = (context_lens.shape[0], triton.cdiv(max_rows, self.ROWS))
         return grid, dict(
@@ -245,6 +271,7 @@ class RankMajorPackKernel(VllmTritonJitKernel["RankMajorPackKernel.CompileKey"])
             ROW_WORDS=row_words,
             WORDS=triton.next_power_of_2(row_words),
             ROWS=self.ROWS,
+            INTERLEAVE=interleave,
             num_warps=4,
         )
 
@@ -331,6 +358,7 @@ def pack(
         plan.world,
         row_bytes // 4,
         plan.max_context_rows,
+        plan.interleave,
     )
 
 

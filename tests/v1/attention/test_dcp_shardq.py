@@ -95,13 +95,20 @@ class Replicated:
         self.index = cache(INDEX_ENTRY)
 
 
-def _shard(rep: Replicated, world: int, rank: int, seed: int):
+def _local_len(n: int, rank: int, world: int, interleave: int) -> int:
+    """Tokens of `[0, n)` that DCP rank `rank` holds (get_dcp_local_seq_lens)."""
+    full, rest = divmod(n, world * interleave)
+    return full * interleave + min(max(rest - rank * interleave, 0), interleave)
+
+
+def _shard(rep: Replicated, world: int, rank: int, seed: int, interleave: int = 1):
     """`rank`'s DCP-local (MLA cache, its block table, indexer cache, its
-    block table) of `rep`: MLA blocks of MLA_BLOCK tokens and indexer pages,
-    padded apart (as other layers' pages in a packed cache) and permuted."""
+    block table) of `rep` at KV interleave `interleave`: MLA blocks of
+    MLA_BLOCK tokens and indexer pages, padded apart (as other layers' pages in
+    a packed cache) and permuted."""
     lens = rep.lens
     gen = torch.Generator().manual_seed(seed)
-    local_lens = [max(c + n - rank + world - 1, 0) // world for c, n in lens]
+    local_lens = [_local_len(c + n, rank, world, interleave) for c, n in lens]
 
     def paged(block_tokens, token_bytes, pad):
         blocks = [-(-n // block_tokens) for n in local_lens]
@@ -128,9 +135,12 @@ def _shard(rep: Replicated, world: int, rank: int, seed: int):
     rep_mla = rep.mla.view(-1, mla_bytes)
     rep_index = _index_tokens(rep.index).view(-1, INDEX_ENTRY)
     for q, n_local in enumerate(local_lens):
-        # Local token i is the request's token world * i + rank.
+        # Local token i is the request's token ((i // I) * W + rank) * I + i % I.
         start = int(_page_start(lens)[q]) * PAGE
-        tokens = start + torch.arange(n_local, device="cuda") * world + rank
+        i = torch.arange(n_local, device="cuda")
+        tokens = (
+            start + ((i // interleave) * world + rank) * interleave + i % interleave
+        )
         blocks = mla_table[q, : -(-n_local // MLA_BLOCK)]
         local = mla[blocks].view(-1, mla_bytes)
         local[:n_local] = rep_mla[tokens]
@@ -184,7 +194,9 @@ def _split(lens, world, num_decodes=0):
     )
 
 
-def _build_context(lens, mla_bytes, world, rank, max_pages=None, split=None):
+def _build_context(
+    lens, mla_bytes, world, rank, max_pages=None, split=None, interleave=1
+):
     from vllm.v1.attention.ops.dcp_shardq.context import build_dcp_shardq_context
 
     return build_dcp_shardq_context(
@@ -198,6 +210,7 @@ def _build_context(lens, mla_bytes, world, rank, max_pages=None, split=None):
         world=world,
         rank=rank,
         device=torch.device("cuda"),
+        interleave=interleave,
     )
 
 
@@ -217,10 +230,13 @@ def _local_workspace(plan):
     return raw, mla, index
 
 
-def _push_all(rep: Replicated, world: int, num_dst: int = 2):
-    """Push every simulated rank's KV shard into `num_dst` local workspaces;
-    returns them and the plans."""
-    plans = [_build_context(rep.lens, rep.mla_bytes, world, r) for r in range(world)]
+def _push_all(rep: Replicated, world: int, num_dst: int = 2, interleave: int = 1):
+    """Push every simulated rank's KV shard (at KV interleave `interleave`) into
+    `num_dst` local workspaces; returns them and the plans."""
+    plans = [
+        _build_context(rep.lens, rep.mla_bytes, world, r, interleave=interleave)
+        for r in range(world)
+    ]
     workspaces = [_local_workspace(plans[0]) for _ in range(num_dst)]
     # The kernel stores to `world` destinations; spread them over the copies.
     dst_addrs = torch.tensor(
@@ -229,7 +245,8 @@ def _push_all(rep: Replicated, world: int, num_dst: int = 2):
         device="cuda",
     )
     for rank, plan in enumerate(plans):
-        plan.push(*_shard(rep, world, rank, seed=rank), dst_addrs)
+        shard = _shard(rep, world, rank, seed=rank, interleave=interleave)
+        plan.push(*shard, dst_addrs)
     torch.accelerator.synchronize()
     return workspaces, plans
 
@@ -262,17 +279,19 @@ def _check_workspace(
             assert (ws[num_pages:] == FILL).all()
 
 
+@pytest.mark.parametrize("interleave", [1, 64, 896, 1024])
 @pytest.mark.parametrize("cache_dtype", list(MLA_TOKEN_BYTES))
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
-def test_push_rebuilds_the_replicated_cache(cache_dtype, scenario):
+def test_push_rebuilds_the_replicated_cache(cache_dtype, scenario, interleave):
     """The pushes rebuild the replicated caches in token order and write
-    nothing else; the indexer's prefill key gather then reads the workspace
-    exactly as the replicated cache, with causal bounds over whole sequences."""
+    nothing else, from local shards at any KV interleave; the indexer's prefill
+    key gather then reads the workspace exactly as the replicated cache, with
+    causal bounds over whole sequences."""
     from vllm import _custom_ops as ops
 
     lens = SCENARIOS[scenario]
     rep = Replicated(lens, MLA_TOKEN_BYTES[cache_dtype])
-    workspaces, plans = _push_all(rep, 8)
+    workspaces, plans = _push_all(rep, 8, interleave=interleave)
     for _, ws_mla, ws_index in workspaces:
         # Prior context in full and the new tokens' indexer entries; the new
         # MLA entries and page tails stay untouched.
@@ -565,8 +584,9 @@ def _layer_worker(
     step (ShardQ v2: one of the steps its planner leaves on the DCP path).
     DCP ShardQ steps (short pieces and leading decodes included) then match
     the DCP path, top-k included, without compiling any kernel after warmup.
-    Small steps, steps beyond the workspace (stock layout), interleave-64 DCP
-    and disaggregated decode instances keep the DCP path. Under ShardQ v2 a
+    Small steps, steps beyond the workspace (stock layout) and disaggregated
+    decode instances keep the DCP path (an interleave-64 layer selects ShardQ).
+    Under ShardQ v2 a
     workspace that holds one request at a time runs every step in request
     groups, with the same top-k and output, bit for bit.
     """
@@ -902,10 +922,11 @@ def _layer_worker(
                 step = _common_metadata(lens, dcp=(world, rank))
                 assert builder.build(0, step).shardq is None
 
-            # The gathered context holds DCP interleave-1 shards only.
+            # The gathered context takes local shards at any interleave (the
+            # pushes: test_push_rebuilds_the_replicated_cache).
             config.parallel_config.cp_kv_cache_interleave_size = 64
             next_attn = _dsa_layer(config, topk_buffer, layer_index=1)
-            assert not next_attn.mla_attn.mla_attn.use_shardq
+            assert next_attn.mla_attn.mla_attn.use_shardq
             # A disaggregated decode instance reserves no workspace.
             config.parallel_config.cp_kv_cache_interleave_size = 1
             config.kv_transfer_config = KVTransferConfig(

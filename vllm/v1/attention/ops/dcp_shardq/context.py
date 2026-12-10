@@ -385,6 +385,9 @@ class DcpShardQContext:
     # place, then this rank's ShardQ tokens.
     gather_indices: torch.Tensor
 
+    # The KV cache's DCP interleave (the local shards the pushes read).
+    interleave: int = 1
+
     # ShardQ v2 --------------------------------------------------------------
     world: int = 1
     # The token split the step runs with, when the planner chose it (e.g.
@@ -522,6 +525,7 @@ class DcpShardQContext:
                 dst_addrs=dst_addrs,
                 dst_index_offset=self._index_offset,
                 rank=self.rank,
+                interleave=self.interleave,
                 **kwargs,
             )
 
@@ -762,8 +766,10 @@ def build_dcp_shardq_context(
     world: int,
     rank: int,
     device: torch.device,
+    interleave: int = 1,
 ) -> DcpShardQContext | None:
-    """The context plan of `split`'s step on DCP rank `rank` of `world`, or
+    """The context plan of `split`'s step on DCP rank `rank` of `world`
+    (KV interleave `interleave`), or
     None when its prefill requests do not fit `max_pages` workspace pages.
     Every rank derives the same plan."""
     num_reqs = common_attn_metadata.num_reqs
@@ -786,8 +792,11 @@ def build_dcp_shardq_context(
         return None
     page_start = np.cumsum(pages) - pages
 
-    # Rank 0 holds the most tokens: ceil(seq_len / world).
-    max_local_pages = -(-int(seq_lens.max()) // (world * PAGE_TOKENS))
+    # Rank 0 holds the most tokens: cdiv(seq_len, W * I) * I (ceil(seq_len / W)
+    # at interleave 1).
+    span = world * interleave
+    longest_local = -(-int(seq_lens.max()) // span) * interleave
+    max_local_pages = -(-longest_local // PAGE_TOKENS)
     # Columns past a request's pages are never addressed.
     width = -(-int(pages.max()) // TABLE_PAGES_ALIGN) * TABLE_PAGES_ALIGN
     block_table = np.zeros((num_reqs, width), dtype=np.int64)
@@ -866,6 +875,7 @@ def build_dcp_shardq_context(
             if chunk is not None
         ],
         gather_indices=to_device(gather_indices, torch.int64),
+        interleave=interleave,
     )
 
 
@@ -1010,6 +1020,7 @@ def build_dcp_shardq_context_v2(
     device: torch.device,
     request_local: bool = False,
     prefetch: bool = False,
+    interleave: int = 1,
 ) -> DcpShardQContext | None:
     """The ShardQ v2 context plan of `split`'s step on DCP rank `rank` of
     `world` (see the module docstring), or None when its decode rows do not
@@ -1069,8 +1080,11 @@ def build_dcp_shardq_context_v2(
     rows = _rank_rows_per_request(per_rank, rel_qsl)
     local_token_ids = per_rank[rank]
 
-    # Rank 0 holds the most tokens: ceil(seq_len / world).
-    max_local_pages = -(-int(seq_lens.max()) // (world * PAGE_TOKENS))
+    # Rank 0 holds the most tokens: cdiv(seq_len, W * I) * I (ceil(seq_len / W)
+    # at interleave 1).
+    span = world * interleave
+    longest_local = -(-int(seq_lens.max()) // span) * interleave
+    max_local_pages = -(-longest_local // PAGE_TOKENS)
     # Columns past a request's pages are never addressed.
     width = -(-int(pages.max()) // TABLE_PAGES_ALIGN) * TABLE_PAGES_ALIGN
     block_table = np.zeros((num_reqs, width), dtype=np.int64)
@@ -1144,6 +1158,7 @@ def build_dcp_shardq_context_v2(
             world=world,
             rank=rank,
             to_device=to_device,
+            interleave=interleave,
         )
         if prefetch:
             half_pages = max_pages // 2
@@ -1189,6 +1204,7 @@ def build_dcp_shardq_context_v2(
         rank_major=rank_major_plan,
         prefetch=prefetch,
         half_pages=half_pages if rank_major_plan is not None else 0,
+        interleave=interleave,
     )
 
 
@@ -1210,6 +1226,9 @@ def make_dcp_shardq_planner(
 
     vllm_config = mla_layer._vllm_config
     world = get_dcp_group().world_size
+    # Built with the attention metadata builders, after the engine finalized
+    # the interleave (a NIXL P/D instance's is the KV block).
+    interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
     v2 = shardq_v2_enabled(vllm_config) and getattr(
         mla_layer.impl, "supports_dcp_shardq_v2", False
     )
@@ -1218,6 +1237,7 @@ def make_dcp_shardq_planner(
         mla_token_bytes=mla_bytes,
         index_token_bytes=index_bytes,
         push_mla=(True, False) if v2 else (True,),
+        interleave=interleave,
     )
     if v2:
         from vllm.v1.attention.ops.dcp_shardq import rank_major
@@ -1225,7 +1245,7 @@ def make_dcp_shardq_planner(
         attention_config = vllm_config.attention_config
         rank_major.set_own_stream(attention_config.shard_q_own_stream)
         rank_major.RANK_MAJOR_PACK_KERNEL.register_warmup(
-            row_bytes=mla_bytes, world=world
+            row_bytes=mla_bytes, world=world, interleave=interleave
         )
         rank_major.RANK_MAJOR_SIGNAL_KERNEL.register_warmup(world=world)
         return partial(
@@ -1242,6 +1262,7 @@ def make_dcp_shardq_planner(
             device=device,
             request_local=attention_config.shard_q_split == "request_local",
             prefetch=attention_config.shard_q_prefetch,
+            interleave=interleave,
         )
     if shardq_v2_enabled(vllm_config):
         logger.warning_once(
@@ -1258,4 +1279,5 @@ def make_dcp_shardq_planner(
         world=world,
         rank=get_dcp_group().rank_in_group,
         device=device,
+        interleave=interleave,
     )
