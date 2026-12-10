@@ -929,6 +929,7 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Schedule newly needed KV blocks for the request.
+            waits_for_in_flight = False
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
@@ -956,6 +957,15 @@ class Scheduler(SchedulerInterface):
                         )
                     else:
                         preempted_req = self.running[-1]
+
+                    # Under async scheduling the outputs of the previous step
+                    # are not applied yet, so a request that finished in that
+                    # step still holds its blocks. If the request would preempt
+                    # itself, wait for that step instead: the allocation may
+                    # succeed once its output is processed.
+                    if preempted_req is request and request.num_in_flight_tokens > 0:
+                        waits_for_in_flight = True
+                        break
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
@@ -1022,6 +1032,10 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if waits_for_in_flight:
+                    # Keep the request and its blocks; retry in the next step.
+                    req_index += 1
+                    continue
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
