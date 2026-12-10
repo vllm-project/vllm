@@ -73,8 +73,8 @@ def test_gemma_add_rms_norm_quant_matches_chain(
 
     nvfp4 = key == kNvfp4Dynamic
     int8 = key == kInt8DynamicTokenSym
-    if not int8 and not current_platform.has_device_capability(100):
-        pytest.skip("fused Gemma norm + FP8/NVFP4 quant targets SM100+")
+    if nvfp4 and not current_platform.has_device_capability(100):
+        pytest.skip("scaled_fp4_quant reference needs SM100+")
     per_token = key in (kFp8DynamicTokenSym, kInt8DynamicTokenSym)
     codes = (lambda t: t.int()) if int8 else _fp8_codes
     g = torch.Generator(device="cuda").manual_seed(num_tokens)
