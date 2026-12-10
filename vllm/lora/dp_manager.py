@@ -19,34 +19,47 @@ def validate_dp_lora_request(request: LoRARequest) -> None:
 
 
 class DPLoRALoader:
-    def __init__(self):
-        self._loaded: set[tuple[int, int | None]] = set()
+    def __init__(self, max_loras: int):
+        self._max_loras = max_loras
+        self._slots: dict[int, int] = {}
         self._lock = asyncio.Lock()
         self._load_failed = False
+
+    def _validate_slot(self, lora_id: int, slot: int) -> None:
+        if not 0 <= slot < self._max_loras:
+            raise VLLMValidationError(
+                f"lora_slot_index must be in [0, {self._max_loras})."
+            )
+        if lora_id in self._slots:
+            raise VLLMValidationError(f"LoRA {lora_id} is loaded in another slot.")
+        if slot in self._slots.values():
+            raise VLLMValidationError(f"LoRA slot {slot} is occupied.")
 
     async def ensure_loaded(
         self, request: LoRARequest, load: Callable[[LoRARequest], Awaitable[bool]]
     ) -> None:
         validate_dp_lora_request(request)
-        key = (request.lora_int_id, request.lora_slot_index)
-        if key in self._loaded:
+        lora_id, slot = request.lora_int_id, request.lora_slot_index
+        assert slot is not None
+        if self._slots.get(lora_id) == slot:
             return
         async with self._lock:
-            if key in self._loaded:
+            if self._slots.get(lora_id) == slot:
                 return
             if self._load_failed:
                 raise RuntimeError(
                     "A previous LoRA load may have left DP ranks out of sync. "
                     "Restart the engine before loading another adapter."
                 )
+            self._validate_slot(lora_id, slot)
             # A failed or cancelled RPC can still install weights on some ranks.
             self._load_failed = True
             if not await load(request):
                 raise RuntimeError(
-                    f"Failed to load LoRA {request.lora_int_id} on all DP ranks. "
+                    f"Failed to load LoRA {lora_id} on all DP ranks. "
                     "Restart the engine before loading another adapter."
                 )
-            self._loaded.add(key)
+            self._slots[lora_id] = slot
             self._load_failed = False
 
 

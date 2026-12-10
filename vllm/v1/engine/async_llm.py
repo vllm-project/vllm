@@ -215,10 +215,13 @@ class AsyncLLM(EngineClient):
             client_index=client_index,
             renderer=renderer,
         )
-        lora_mode = resolve_dp_lora_mode(
-            vllm_config.lora_config, vllm_config.parallel_config
+        lora_config = vllm_config.lora_config
+        lora_mode = resolve_dp_lora_mode(lora_config, vllm_config.parallel_config)
+        self.lora_loader = (
+            DPLoRALoader(lora_config.max_loras)
+            if lora_config is not None and lora_mode == "static"
+            else None
         )
-        self.lora_loader = DPLoRALoader() if lora_mode == "static" else None
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
