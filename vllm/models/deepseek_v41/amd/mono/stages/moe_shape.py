@@ -15,7 +15,12 @@ import flydsl.expr as fx
 from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, WAVES
 from vllm.models.deepseek_v41.amd.mono.stages import moe_plan as mplan
 from vllm.models.deepseek_v41.amd.mono.stages.dims import UG_PART, Dims
-from vllm.models.deepseek_v41.amd.mono.stages.gemv import ROWS, TILE, token_tiles
+from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
+    ROWS,
+    SHARED_TILES,
+    TILE,
+    token_tiles,
+)
 from vllm.models.deepseek_v41.amd.mono.stages.router import PARTS as ROUTER_PARTS
 
 EXPERTS, TOPK = 384, 6  # the target's routing (a build's: ``MoeBuild``)
@@ -55,6 +60,9 @@ class MoeBuild:
     ug_groups: int = 2
     # a tuned build's paths (``layer.MonoBuild.tuned``)
     tuned: bool = False
+    # gfx942's generic builds: the arch-independent parts of the tuned paths
+    # (the router's and the shared expert's weights in flight before x's wait)
+    fast: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +84,7 @@ class RouteShape:
     # the target's (48 rows +3 us; the runners pick)
     ug_groups: int = 2
     tuned: bool = False  # ``MoeBuild.tuned``
+    fast: bool = False  # ``MoeBuild.fast``
 
     @property
     def dims(self) -> Dims:
@@ -111,7 +120,11 @@ class RouteShape:
         tile, as many as one round of CTAs holds (a CTA running two serialized
         them: the route waited on the 32 that did at 48 rows)."""
         per_group = self.experts // ROWS * ROUTER_PARTS
-        groups = max(1, min(len(token_tiles(self.tokens)), BLOCKS // per_group))
+        groups = (
+            1
+            if self.fast and self.tokens >= 36
+            else max(1, min(len(token_tiles(self.tokens)), BLOCKS // per_group))
+        )
         tokens = -(-self.tokens // groups)
         assert (groups - 1) * tokens < self.tokens
         return groups, tokens
@@ -136,8 +149,10 @@ class RouteShape:
 
     @property
     def shared_units(self) -> int:
-        """The shared expert's (task, token tile) units (`stage_shared`)."""
-        return self.dims.shared_tasks * len(token_tiles(self.tokens))
+        """The shared expert's (task, `SHARED_TILES` token tiles) units
+        (`stage_shared`)."""
+        nt = len(token_tiles(self.tokens))
+        return self.dims.shared_tasks * ((nt + SHARED_TILES - 1) // SHARED_TILES)
 
     @property
     def ug0(self) -> int:
@@ -241,5 +256,11 @@ class RouteShape:
 
 def route_shape(key: MoeBuild) -> RouteShape:
     return RouteShape(
-        key.experts, key.topk, key.tokens, key.tp, key.ug_groups, key.tuned
+        key.experts,
+        key.topk,
+        key.tokens,
+        key.tp,
+        key.ug_groups,
+        key.tuned,
+        key.fast,
     )

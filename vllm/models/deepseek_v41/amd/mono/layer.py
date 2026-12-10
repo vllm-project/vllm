@@ -45,10 +45,10 @@ from .attention.plan import (
     index_qx_bytes,
 )
 from .common.arch import GFX942
-from .common.mx import clamp_fp8
+from .common.mx import udiv
 from .common.ops import bf16_pair, butterfly, fp8_pack4, fresh, peer_bases, traced
 from .common.plan import first_task, key_tuple
-from .common.sync import Mailbox, preg, publish, sreg
+from .common.sync import Mailbox, preg, sreg
 from .sources import SOURCES
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
@@ -149,6 +149,22 @@ class MonoBuild:
         generic scratch layout at TP4 / TP8)."""
         return self.tuned_front
 
+    @property
+    def fast(self) -> bool:
+        """gfx942's generic target builds take the arch-independent parts of
+        the tuned paths: the fused seam reduce / slice (per-tile mixes, so the
+        generic 64 KB scratch stays), the batched polls, the norm's preloaded
+        weights, the MoE's gate / shared weights in flight before x's wait.
+        Bit-exact against the generic code."""
+        return (
+            GFX942
+            and not self.generic
+            and not self.plain_fp8_kv
+            and self.tp in (4, 8)
+            and (self.experts, self.topk, self.ug_groups, self.swa_width)
+            == (EXPERTS, TOPK, 2, WINDOW)
+        )
+
 
 def _moe_key(key: MonoBuild) -> MoeBuild:
     return MoeBuild(
@@ -158,6 +174,7 @@ def _moe_key(key: MonoBuild) -> MoeBuild:
         tp=key.tp,
         ug_groups=key.ug_groups,
         tuned=key.tuned,
+        fast=key.fast,
     )
 
 
@@ -180,6 +197,7 @@ def _front_key(key: MonoBuild):
         key.swa_width,
         key.tuned_front,
         key.plain_fp8_kv,
+        key.fast,
     )
 
 
@@ -200,6 +218,13 @@ def _symbol_params(key: MonoBuild) -> dict:
     return out
 
 
+def _fast(tp: int, experts: int, topk: int, ug_groups: int) -> bool:
+    """`MonoBuild.fast` from the dims a runner's scratch allocation carries (the
+    runner passes no build): a gfx942 target layer's scratch takes the tuned
+    flags' copies (`attention.plan.back_scratch`'s `fcopy`)."""
+    return GFX942 and tp in (4, 8) and (experts, topk, ug_groups) == (EXPERTS, TOPK, 2)
+
+
 def _back_key(key: MonoBuild):
     return mb_back.BackBuild(
         key.tokens,
@@ -215,6 +240,7 @@ def _back_key(key: MonoBuild):
         and key.swa_width == WINDOW
         and key.tp in (4, 8)
         and mb_back.chunk_keys(Dims(key.tp), key.tokens) >= WINDOW,
+        fast=key.fast,
     )
 
 
@@ -226,6 +252,7 @@ def scratch_layout(
     ug_groups: int = 2,
     tuned: bool = False,
     front: bool = False,
+    fast: bool = False,
 ) -> dict:
     """Every region of step width s's launches -> (byte offset, bytes), disjoint:
     K1's front and seam, K2's back, the MoE's regions, the normed rows and their
@@ -250,21 +277,35 @@ def scratch_layout(
         off = max(off, base + max(o + n for o, n in regions.values()))
         off = -(-off // 256) * 256
 
-    place(front_scratch(s, d, tuned or front))
+    place(front_scratch(s, d, tuned or front, fast))
     place(seam.scratch_layout(s))
-    place(back_scratch(s, d, start=0, tuned=tuned))
+    place(back_scratch(s, d, start=0, tuned=tuned, fcopy=fast))
     mkey = MoeBuild(
-        tokens=s, experts=experts, topk=topk, tp=tp, ug_groups=ug_groups, tuned=tuned
+        tokens=s,
+        experts=experts,
+        topk=topk,
+        tp=tp,
+        ug_groups=ug_groups,
+        tuned=tuned,
+        fast=fast,
     )
     regions = moe.scratch_layout(mkey).items()
     mr = {n: v for n, v in regions if n not in COUNTERS}
     lo = min(o for o, _ in mr.values())
     place({n: (o - lo, n_) for n, (o, n_) in mr.items()})
-    place({"normed": (0, s * HIDDEN * 2), "xrdy_moe": (s * HIDDEN * 2 + 256, s * 8)})
+    xstride = -(-s // 16) * 16  # the polled x flags' copy stride (pairs)
+    place(
+        {
+            "normed": (0, s * HIDDEN * 2),
+            "xrdy_moe": (
+                s * HIDDEN * 2 + 256,
+                (COPIES * xstride if fast else s) * 8,
+            ),
+        }
+    )
     place({"krdy": (0, s * 8)})
     place({"fmix": (0, s * seam.MIX * 8)})
-    if not GFX942:
-        place({"qx8b": (0, index_qx_bytes(s))})
+    place({"qx8b": (0, index_qx_bytes(s))})
     return out
 
 
@@ -277,7 +318,16 @@ def scratch_bytes(
     tuned: bool = False,
     front: bool = False,
 ) -> int:
-    layout = scratch_layout(s, tp, experts, topk, ug_groups, tuned, front)
+    layout = scratch_layout(
+        s,
+        tp,
+        experts,
+        topk,
+        ug_groups,
+        tuned,
+        front,
+        _fast(tp, experts, topk, ug_groups),
+    )
     return max(o + n for o, n in layout.values())
 
 
@@ -290,6 +340,7 @@ def _layout(key: MonoBuild) -> dict:
         key.ug_groups,
         key.tuned,
         key.tuned_front,
+        key.fast,
     )
 
 
@@ -327,8 +378,8 @@ def store_x8(c, t, col, ys, live):
         amax = fx.max(amax, abs(y))
     code = moe.vllm_mx_code(butterfly(amax, (1, 2), fx.max))
     mul = ((254 - code) << 23).bitcast(fx.Float32)
-    w0 = fp8_pack4(*[clamp_fp8(ys[i] * mul) for i in range(4)])
-    w1 = fp8_pack4(*[clamp_fp8(ys[4 + i] * mul) for i in range(4)])
+    w0 = fp8_pack4(*[ys[i] * mul for i in range(4)])
+    w1 = fp8_pack4(*[ys[4 + i] * mul for i in range(4)])
     if live:
         bo.buffer_store(
             fx.Vector.from_elements([w0, w1], fx.Int32),
@@ -347,7 +398,7 @@ def publish_x8(c, t):
     """Token t's two XRDY flags (one a wqkv K half) once its X8 / X8S landed."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if const_expr(c["tuned"]):
+    if const_expr(c["tuned"] or c.get("fast", False)):
         # every copy (``plan.COPIES``): thread 2 j + h copy j's flag of half h
         if c["tid"] < 2 * COPIES:
             at = c["tid"] // 2 * flag_stride(2 * c["S"]) + 2 * t + c["tid"] % 2
@@ -360,7 +411,7 @@ def publish_x8(c, t):
 def _k1_tasks(key: MonoBuild):
     s = key.tokens
     NORM0 = SLICES  # the norms on the CTAs past the slices: the wqkv waits on them
-    GATE0 = SLICES + s
+    GATE0 = SLICES + s + (8 if key.fast and SLICES + 2 * s + 8 <= BLOCKS else 0)
     n_wqkv = mb_front.WQKV_TASKS * mb_front.WQKV_KPARTS
     if key.tuned_front and n_wqkv + 2 * s <= BLOCKS:
         # the gates on CTAs without a wqkv part (past the front's key-table /
@@ -381,7 +432,13 @@ def _k1_lds(key: MonoBuild):
 
     @fx.struct
     class SeamLds:
-        red: fx.Array[fx.Float32, seam.red_words(s, key.tuned_front), 16]
+        red: fx.Array[
+            fx.Float32,
+            seam.red_words(
+                s, key.tuned_front or (key.fast and len(seam.token_tiles(s)) <= 2)
+            ),
+            16,
+        ]
         rl: fx.Array[fx.Float32, s * stride, 16]
         fl: fx.Array[fx.Float32, seam.MIX * stride, 16]
 
@@ -430,7 +487,9 @@ def _k1_body(
         "kv_scale": A["kv_scale"],
         "q_scale_inv": A["q_scale_inv"],
     }
-    flayout = {n: layout[n] for n in front_scratch(s, Dims(tp), key.tuned_front)}
+    flayout = {
+        n: layout[n] for n in front_scratch(s, Dims(tp), key.tuned_front, key.fast)
+    }
     if not GFX942:
         flayout["qx8b"] = layout["qx8b"]
     c = mb_front.front_context(fkey, front_view(), fargs, scratch, tag, flayout)
@@ -473,6 +532,7 @@ def _k1_body(
         "d": StageDims(tp),
         "fold": key.fold,
         "tuned": key.tuned_front,
+        "fast": key.fast,
     }
     if const_expr(fused is not None):
         assert key.tuned_front and key.fold
@@ -484,10 +544,16 @@ def _k1_body(
 
     def seam_slice():
         for task in range(first_task(bid, 0), SLICES, BLOCKS):
-            if const_expr(key.tuned_front and key.fold):
+            if const_expr((key.tuned_front or key.fast) and key.fold):
                 # the fold and the slice fused, a thread's columns in
-                # registers throughout
-                seam.stage_reduce_slice(ca, task, reduce=False)
+                # registers throughout (a fast build keeps ``slice_mix``'s
+                # small LDS ``red``)
+                seam.stage_reduce_slice(
+                    ca,
+                    task,
+                    False,
+                    key.tuned_front or (key.fast and len(seam.token_tiles(s)) <= 2),
+                )
             else:
                 seam.stage_slice(ca, task)
         gpu.barrier()
@@ -499,14 +565,28 @@ def _k1_body(
 
     def seam_rest():
         for t in range(first_task(bid, NORM0), s, BLOCKS):
-            seam.stage_norm(ca, t, store)
+            # ``publish_x8`` drains and barriers before the flag, so this norm
+            # needs no tail barrier of its own
+            seam.stage_norm(ca, t, store, tail_barrier=False)
             publish_x8(c, t)
+        gpu.barrier()
+
+    def seam_gate():
+        # The gate's outputs (the next step's mixes) nothing in this launch
+        # waits on: past the q / kv norms, so it does not hold up the wqkv
+        # partials (and qrdy) that the whole front's wq_b waits on.
         for t in range(first_task(bid, GATE0), s, BLOCKS):
             seam.stage_gate(ca, t)
         gpu.barrier()
 
     mb_front.run_front(
-        c, fkey, bid, x8_given=True, before_wqkv=seam_slice, after_wqkv=seam_rest
+        c,
+        fkey,
+        bid,
+        x8_given=True,
+        before_wqkv=seam_slice,
+        after_wqkv=seam_rest,
+        after_qkv=seam_gate,
     )
 
 
@@ -794,10 +874,19 @@ def run_ffn(
     # target's layout.
     if const_expr(part is None):
         layout = scratch_layout(
-            s, tp, key.experts, key.topk, key.ug_groups, key.tuned, key.tuned_front
+            s,
+            tp,
+            key.experts,
+            key.topk,
+            key.ug_groups,
+            key.tuned,
+            key.tuned_front,
+            key.fast,
         )
     else:
-        layout = scratch_layout(s, tp)
+        layout = scratch_layout(
+            s, tp, fast=not key.generic and _fast(tp, EXPERTS, TOPK, 2)
+        )
     mkey = _moe_key(key)
     rs = route_shape(mkey)
     GATE0 = SLICES
@@ -850,6 +939,7 @@ def run_ffn(
         "red": sl.red.ptr,
         "pend_lds": sl.pl.ptr,
         "tuned": key.tuned_seam,
+        "fast": key.fast,
         "put": amb.put,
         "put_bf": amb.put_bf,
         "put_words": amb.put_words,
@@ -893,35 +983,75 @@ def run_ffn(
         s, rs, lds.moe.peek(), amb, bases, mlayout, scratch, margs, rank, own
     )
     cb["x_cm"], cb["x_ready"] = CM_DEV, True
-    cb["early_bias"] = key.tuned_seam
+    # a fast build: the polled x flags in copies, CTA b polling copy b % COPIES
+    cb["xstride"] = -(-s // 16) * 16
+    cb["xcopy"] = fx.block_idx.x % COPIES * cb["xstride"] if key.fast else 0
+    cb["early_bias"] = key.tuned_seam or key.fast
     cb["push_bases"] = a.get("push_bases") if tp in (4, 8) else None
     cb["tag"] = ep & 255
     for i, region in enumerate(COUNTERS):
         cb[region] = sreg(a["epoch"], 4 * (EPOCH_COUNTERS + i * moe.TAGS), region)
     cb["skip_reduce"] = fuse
+    cb["xq_fused"] = key.fast
+
+    def store_norm(t, col, ys, live):
+        store_normed(normed, t, col, ys, live, wide=True)
+        if const_expr(key.fast):
+            moe.store_norm_x8(
+                cb["x8"], cb["x8s"], cb["x8r"], cb["x8rs"], t, col, ys, live
+            )
+
     # In K2 the attention back half stamps point 0. The FFN launch has no
     # attention, so it stamps its own start here.
     if const_expr(part is not None):
         mark(0)
-    if const_expr(key.tuned_seam):
+    summed = key.fast and part is None
+    if const_expr(key.fast and part is None):
+        # The all-reduce's fold: rank `rank` owns hidden columns
+        # [rank * HIDDEN/tp, (rank + 1) * HIDDEN/tp) and sums the four ranks'
+        # partials of its quarter in rank order (local reads), then pushes the
+        # bf16 sums to every rank (`stage_reduce_slice`'s threads then read one
+        # spec instead of summing four).
+        n_sum = seam.sum_quarter_tasks(tp)
+        for q in range(first_task(bid, 0), n_sum, BLOCKS):
+            seam.stage_sum_quarter(ca, q, rank)
+        gpu.barrier()
+    if const_expr(key.tuned_seam or key.fast):
         # reduce and slice fused, then the norms (the MoE waits on them), then
         # the gates, whose outputs nothing in this launch waits on: past one
         # router group on the route CTAs after the route (``after_route``)
+        bank = key.fast and part is None
         for task in range(first_task(bid, 0), SLICES, BLOCKS):
             if const_expr(part is not None):
                 seam.stage_push(ca, task, part)
-            seam.stage_reduce_slice(ca, task)
+            # a fast build banks the mix: only `lin` is on the critical path
+            # (the norm, then the router), so the fn weights, `rl` and the mix
+            # run past the router task (`stage_slice_mix`)
+            seam_all = key.tuned_seam or (key.fast and len(seam.token_tiles(s)) <= 2)
+            seam.stage_reduce_slice(
+                ca,
+                task,
+                True,
+                seam_all,
+                summed=summed,
+                rest=not bank,
+            )
+        if const_expr(bank):
+
+            def seam_mix():
+                for task in range(first_task(bid, 0), SLICES, BLOCKS):
+                    seam.stage_slice_mix(ca, task)
+
+            cb["after_router"] = seam_mix
         mark(K2_SEAM_POINT)
         for t in range(first_task(bid, NORM0), s, BLOCKS):
-            seam.stage_norm(
-                ca,
-                t,
-                lambda *v: store_normed(normed, *v, wide=True),
-                tail_barrier=False,
-            )
-            publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
+            seam.stage_norm(ca, t, store_norm, tail_barrier=False)
+            if const_expr(key.fast):
+                moe.publish_x_flags(cb, cb["xrdy"], cb["x8rdy"], t)
+            else:
+                moe.publish_x_flag(cb, cb["xrdy"], t)
         mark(K2_SEAM_POINT + 1)
-        if const_expr(rs.router_groups[0] > 1):
+        if const_expr(bank or rs.router_groups[0] > 1):
             cb["after_route"] = lambda t: seam.stage_gate(ca, t)
         else:
             for t in range(first_task(bid, GATE0), s, BLOCKS):
@@ -938,7 +1068,7 @@ def run_ffn(
         mark(K2_SEAM_POINT + 1)
         for t in range(first_task(bid, NORM0), s, BLOCKS):
             seam.stage_norm(ca, t, lambda *v: store_normed(normed, *v))
-            publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
+            moe.publish_x_flag(cb, cb["xrdy"], t)
     gpu.barrier()
     mark(K2_SEAM_POINT + 2)
 
@@ -993,7 +1123,8 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
     }
     bargs.update(out=0, out_stride=0, zrec=A["zrec"])
     blayout = {
-        n: layout[n] for n in back_scratch(s, Dims(tp), start=0, tuned=key.tuned)
+        n: layout[n]
+        for n in back_scratch(s, Dims(tp), start=0, tuned=key.tuned, fcopy=key.fast)
     }
     # the split unit's first loads go out ahead of the epoch and peer table
     # loads (gfx950 TP4 / TP8)
@@ -1024,11 +1155,24 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         c["mb"] = mb_back.Mailbox(tag)
     amb = Mailbox(tag)
 
+    own_cols = seam.sum_quarter_cols(tp)  # hidden columns a rank folds
+
     def push(t, col, v0, v1):
-        # this rank's bf16 partial pair to every rank's ATTN region
-        for p in range_constexpr(tp):
-            dst = preg(bases[p], 0, "attn")
-            amb.put_bf(dst, 2 * seam.attn_region_pair(rank, t, s, col), [v0, v1])
+        # This rank's bf16 partial pair to the ATTN region of the rank that owns
+        # these columns (`stage_sum_quarter` folds the four ranks' partials in
+        # rank order and pushes the sum to all): only a quarter of the pushed
+        # bytes of a copy in every rank's region.
+        if const_expr(key.fast):
+            b = bases[0]
+            for p in range_constexpr(1, tp):
+                b = (udiv(col, own_cols) == p).select(bases[p], b)
+            amb.put_bf(
+                preg(b, 0, "attn"), 2 * seam.attn_region_pair(rank, t, s, col), [v0, v1]
+            )
+        else:
+            for p in range_constexpr(tp):
+                dst = preg(bases[p], 0, "attn")
+                amb.put_bf(dst, 2 * seam.attn_region_pair(rank, t, s, col), [v0, v1])
 
     c["wob_out"] = push
     if const_expr(key.timeline):
@@ -1126,7 +1270,11 @@ def build_mono_k2(key: MonoBuild):
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
+    SeamLds = _seam_lds(
+        s,
+        key.tuned_seam or (key.fast and len(seam.token_tiles(s)) <= 2),
+        _rls(key.tp),
+    )
 
     @fx.union
     class K2Lds:
@@ -1404,7 +1552,11 @@ def build_mono_ffn(key: MonoBuild):
     MoeLds = moe.moe_smem(s, rs, False)
     half = peer_half_bytes(tp)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
+    SeamLds = _seam_lds(
+        s,
+        key.tuned_seam or (key.fast and len(seam.token_tiles(s)) <= 2),
+        _rls(key.tp),
+    )
 
     @fx.union
     class FfnLds:
@@ -1644,7 +1796,11 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
+    SeamLds = _seam_lds(
+        s,
+        key.tuned_seam or (key.fast and len(seam.token_tiles(s)) <= 2),
+        _rls(key.tp),
+    )
     Seam1Lds, FrontLds = _k1_lds(nkey)
     _k1_tasks(nkey)
 

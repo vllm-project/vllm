@@ -1625,3 +1625,77 @@ def test_deferred_aux_means_keep_the_means_an_akr_seam_emitted():
         else:
             assert torch.equal(o, s.mean(dim=1))
     assert glue.mean_hc([streams[1]])[0] is streams[1]
+
+
+def test_mono_build_fast_gating_and_k1_tasks(monkeypatch):
+    """`MonoBuild.fast` turns on only for gfx942 target TP4/TP8 builds over
+    fp8_ds_mla caches, and `_k1_tasks` keeps every width within `BLOCKS`."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono import layer
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    monkeypatch.setattr(layer, "GFX942", False)
+    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0).fast
+    assert not layer.MonoBuild(tokens=24, tp=8, ratio=1).fast
+
+    monkeypatch.setattr(layer, "GFX942", True)
+    assert layer.MonoBuild(tokens=24, tp=4, ratio=0).fast
+    assert layer.MonoBuild(tokens=42, tp=8, ratio=2).fast
+    assert not layer.MonoBuild(tokens=24, tp=2, ratio=0).fast
+    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, generic=True).fast
+    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, plain_fp8_kv=True).fast
+    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, experts=128, topk=3).fast
+    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, ug_groups=1).fast
+    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, swa_width=192).fast
+
+    for s in (1, 6, 12, 18, 24, 36, 42, 48):
+        for tp in (4, 8):
+            key = layer.MonoBuild(tokens=s, tp=tp, ratio=0)
+            _, gate0 = layer._k1_tasks(key)
+            assert gate0 + s <= BLOCKS
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+@pytest.mark.parametrize("rows", [6, 12, 18, 24, 36, 42])
+def test_mono_fast_scratch_layout_and_ffn_alignment(tp, rows):
+    """Fast-path scratch regions fit `scratch_bytes`, and both target and draft
+    MoE regions fit inside the FFN launch's target scratch layout."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono import layer
+    from vllm.models.deepseek_v41.amd.mono.stages import moe
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import (
+        EXPERTS,
+        TOPK,
+        MoeBuild,
+    )
+
+    is_fast = layer._fast(tp, EXPERTS, TOPK, 2)
+    layout = layer.scratch_layout(rows, tp, fast=is_fast)
+    total = layer.scratch_bytes(rows, tp)
+    assert max(o + n for o, n in layout.values()) <= total
+
+    for experts, topk, mfast in ((EXPERTS, TOPK, is_fast), (128, 3, False)):
+        mkey = MoeBuild(tokens=rows, experts=experts, topk=topk, tp=tp, fast=mfast)
+        for region, (_, size) in moe.scratch_layout(mkey).items():
+            if region not in layer.COUNTERS:
+                assert size <= layout[region][1], (region, size, layout[region][1])
+
+
+def test_route_shape_fast_router_groups_and_shared_units():
+    """`RouteShape.router_groups` collapses to one group at `fast` widths >= 36
+    while leaving non-fast and narrow widths unchanged."""
+    pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.stages.gemv import SHARED_TILES, token_tiles
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import MoeBuild, route_shape
+
+    for rows in (36, 42):
+        rs_fast = route_shape(MoeBuild(tokens=rows, tp=4, fast=True))
+        rs_base = route_shape(MoeBuild(tokens=rows, tp=4, fast=False))
+        assert rs_fast.router_groups == (1, rows)
+        assert rs_base.router_groups[0] >= 1
+
+    rs_small = route_shape(MoeBuild(tokens=24, tp=4, fast=True))
+    nt = len(token_tiles(24))
+    assert rs_small.shared_units == rs_small.dims.shared_tasks * (
+        (nt + SHARED_TILES - 1) // SHARED_TILES
+    )

@@ -34,6 +34,8 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from ..common.arch import GFX942
+from ..common.ops import bf16_pair, fmax
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -84,6 +86,7 @@ from .plan import (
     WQKV_KPARTS,
     WQKV_TASKS,
     Dims,
+    fast_copy,
     flag_copy,
     flag_stride,
     front_scratch,
@@ -117,6 +120,9 @@ class FrontBuild:
     # plain fp8 KV rows (`plan.PLAIN_ROW`) and fp8 q, instead of fp8_ds_mla
     # records and bf16 q
     plain_fp8_kv: bool = False
+    # gfx942's generic builds: the arch-independent parts of the tuned paths
+    # (batched polls, the ready flag before the KV record)
+    fast: bool = False
 
 
 def plus(t0, v):
@@ -129,7 +135,7 @@ def publish(c, region, i, stride=0):
     a tuned build with `stride`: each of its copies (`back.publish`)."""
     rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if const_expr(c["tuned"] and stride):
+    if const_expr((c["tuned"] or c.get("fast", False)) and stride):
         if c["tid"] < COPIES:
             c["mb"].put(region, c["tid"] * stride + i, fx.Int32(1))
     elif c["tid"] == 0:
@@ -137,11 +143,11 @@ def publish(c, region, i, stride=0):
 
 
 @traced
-def await_flags(c, region, n, index):
+def await_flags(c, region, n, index, sleep=1):
     """Thread u < n polls flag `index(u)`; then the CTA proceeds."""
     tid = c["tid"]
     if tid < n:
-        c["mb"].poll([(region, index(fx.min(tid, n - 1)), 1)])
+        c["mb"].poll([(region, index(fx.min(tid, n - 1)), 1)], sleep=sleep)
     gpu.barrier()
 
 
@@ -168,12 +174,12 @@ def stage_xq(c, unit, w, live):
         vals += [bf_lo(w[d]), bf_hi(w[d])]
     amax = abs(vals[0])
     for v in vals[1:]:
-        amax = fx.max(amax, abs(v))
+        amax = fmax(amax, abs(v))
     amax = butterfly(amax, (1, 2), fx.max)
     code = mx_code(amax)
     mul = mx_mul(code)
-    w0 = fp8_pack4(*[clamp_fp8(vals[q] * mul) for q in range(4)])
-    w1 = fp8_pack4(*[clamp_fp8(vals[4 + q] * mul) for q in range(4)])
+    w0 = fp8_pack4(*[vals[q] * mul for q in range(4)])
+    w1 = fp8_pack4(*[vals[4 + q] * mul for q in range(4)])
     t = unit >> 1
     part = unit & 1
     if live & (tid < XQ_ITEMS):
@@ -262,6 +268,11 @@ def quant_x_half(c, regs, n):
     x_row, s_row = lds_row(KWORDS), lds_row(KGROUPS)
     hr0, col = tile_map(tid, XH_COLS)
     act = tid < XH_RPR * XH_COLS
+    # the LDS rows advance by XH_RPR / 2 tokens a step: hoist the store bases
+    x_step = (XH_RPR // 2) * x_row
+    s_step = (XH_RPR // 2) * s_row
+    x_base = (hr0 >> 1) * x_row + (hr0 & 1) * (KWORDS // 2) + col * 2
+    s_base = (hr0 >> 1) * s_row + (hr0 & 1) * (KGROUPS // 2) + (col >> 2)
     for i in range_constexpr(len(regs)):
         hr = hr0 + XH_RPR * i
         w = regs[i]
@@ -270,43 +281,50 @@ def quant_x_half(c, regs, n):
             vals += [bf_lo(w[d]), bf_hi(w[d])]
         amax = abs(vals[0])
         for v in vals[1:]:
-            amax = fx.max(amax, abs(v))
+            amax = fmax(amax, abs(v))
         amax = butterfly(amax, (1, 2), fx.max)
         code = mx_code(amax)
         mul = mx_mul(code)
-        w0 = fp8_pack4(*[clamp_fp8(vals[q] * mul) for q in range(4)])
-        w1 = fp8_pack4(*[clamp_fp8(vals[4 + q] * mul) for q in range(4)])
-        tok = hr >> 1
-        half = hr & 1
+        w0 = fp8_pack4(*[vals[q] * mul for q in range(4)])
+        w1 = fp8_pack4(*[vals[4 + q] * mul for q in range(4)])
         if act & (hr < 2 * n):
             fx.ptr_store(
                 fx.Vector.from_elements([w0, w1], fx.Int32),
-                c["xl"] + (tok * x_row + half * (KWORDS // 2) + col * 2),
+                c["xl"] + x_base + x_step * i,
             )
             if lane % 4 == 0:
-                fx.ptr_store(
-                    code, c["xsl"] + (tok * s_row + half * (KGROUPS // 2) + (col >> 2))
-                )
+                fx.ptr_store(code, c["xsl"] + s_base + s_step * i)
     gpu.barrier()
 
 
 @traced
-def stage_wqkv(c, task, part, ops, t0, n, live, settle=False):
+def stage_wqkv(c, task, part, ops, t0, n, live, settle=False, ph=0, tail=True):
     """Rows 16 task .. of wqkv over K half `part` against tokens t0 .. t0 + n
     -> fp32 partials QKVP[part] (`live`: a CTA with a wqkv part; `settle`:
-    `back.stage_woa`'s)."""
-    tid, red = c["tid"], c["red"]
+    `back.stage_woa`'s). Accumulators in `red`'s half `ph` (2*RED+16 words:
+    wq_b's two tasks fit the other half), so a later token tile's pass runs its
+    GEMV while this one's rows are summed, `tail` its barrier."""
+    tid, red = c["tid"], c["red"] + ph * RED
     gemv_mfmas(c, HIDDEN, c["xl"], c["xsl"], red, ops, rows=n, nsteps=KSTEPS)
     if const_expr(settle):
         rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
-    if (tid < ROWS * n) & live:
-        r = tid % ROWS
-        tl = tid // ROWS
+    # a thread's two rows land as one 16 B store (two tagged pairs): the same
+    # values at the same pair indices, and the two pairs `stage_qkv`'s 16 B
+    # specs (`n = 2`) read
+    if (tid < ROWS * n // 2) & live:
+        r = 2 * (tid % (ROWS // 2))
+        tl = tid // (ROWS // 2)
         t = plus(t0, tl)
-        v = row_sum(red, r, tl)
-        c["mb"].put(c["qkvp"], (part * c["S"] + t) * QKV_ROWS + task * ROWS + r, v)
-    gpu.barrier()
+        v0 = row_sum(red, r, tl)
+        v1 = row_sum(red, r + 1, tl)
+        c["mb"].put_words(
+            c["qkvp"],
+            (part * c["S"] + t) * QKV_ROWS + task * ROWS + r,
+            [v0.bitcast(fx.Int32), v1.bitcast(fx.Int32)],
+        )
+    if const_expr(tail):
+        gpu.barrier()
 
 
 # ---------------------------------------------------------------- q / kv norms
@@ -334,7 +352,7 @@ def stage_qkv(c, t):
     jj = fx.max(jr, 0)
     cs = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + jj), fx.Float32(1.0))
     sn = is_rope.select(ld_f32(a["cos_sin"], pos * ROPE + HALF + jj), fx.Float32(0.0))
-    if const_expr(c["tuned"]):
+    if const_expr(c["tuned"] or c.get("fast", False)):
         # the partials as 16 B (two-pair) loads: one poll batch, one round trip
         # (threads past the q columns read the last ones, their values unused)
         q0 = fx.min(tt * 8, Q_RANK - 8)
@@ -421,8 +439,8 @@ def stage_qkv(c, t):
                 t * (Q_RANK // 2) + 4 * tt,
             )
     if mine & (tt * 8 < Q_RANK):
-        w0 = fp8_pack4(*[clamp_fp8(ys[i] * mul) for i in range(4)])
-        w1 = fp8_pack4(*[clamp_fp8(ys[4 + i] * mul) for i in range(4)])
+        w0 = fp8_pack4(*[ys[i] * mul for i in range(4)])
+        w1 = fp8_pack4(*[ys[4 + i] * mul for i in range(4)])
         bo.buffer_store(
             fx.Vector.from_elements([w0, w1], fx.Int32),
             rsrc(c["qx8"]),
@@ -436,7 +454,7 @@ def stage_qkv(c, t):
                 t * (Q_RANK // 32) + tt // 4,
                 cache_modifier=CM_DEV,
             )
-    if const_expr(c["tuned"]):
+    if const_expr(c["tuned"] or c.get("fast", False)):
         # QX8 is all wq_b waits on: its flags before the kv record (K2 reads
         # that, past the launch boundary), whose quant and stores follow
         publish(c, c["qrdy"], t, flag_stride(c["S"]))
@@ -459,8 +477,12 @@ def stage_qkv(c, t):
             )
         )
         inv = mx_mul(rcode)
-        q0 = clamp_fp8(e0 * inv)
-        q1 = clamp_fp8(e1 * inv)
+        if const_expr(GFX942):
+            q0 = e0 * inv
+            q1 = e1 * inv
+        else:
+            q0 = clamp_fp8(e0 * inv)
+            q1 = clamp_fp8(e1 * inv)
         n0 = xshfl(q0, 1)
         n1 = xshfl(q1, 1)
         word = fp8_pack4(q0, q1, n0, n1)
@@ -489,7 +511,7 @@ def stage_qkv(c, t):
                 w1 = sb[4] | (sb[5] << 8) | (sb[6] << 16)
                 sc = base + fx.Int64(blk * DATA + soff * 8)
                 gstore(sc, fx.Vector.from_elements([w0, w1], fx.Int32), words=2)
-    if const_expr(not c["tuned"]):
+    if const_expr(not (c["tuned"] or c.get("fast", False))):
         publish(c, c["qrdy"], t)
 
 
@@ -539,10 +561,11 @@ def wqb_pos(c, t0, n):
 
 
 @traced
-def stage_wqb(c, task0, bops, t0, n, rope, settle=False):
+def stage_wqb(c, task0, bops, t0, n, rope, settle=False, tail=True):
     """Rows 16 (task0 + BLOCKS k) .. of the rank's H x 512 query rows, every
     task k of the CTA: GEMVs -> bf16 -> GPT-J RoPE of a head's dims 448..
-    (fp32) -> bf16 -> q (`settle`: `back.stage_woa`'s)."""
+    (fp32) -> bf16 -> q (`settle`: `back.stage_woa`'s; `tail`: the barrier a
+    later use of the accumulators needs, none after the last token tile)."""
     tid, red, d = c["tid"], c["red"], c["d"]
     a = c["args"]
     nt = len(bops)
@@ -578,13 +601,10 @@ def stage_wqb(c, task0, bops, t0, n, rope, settle=False):
             if rp % 2 == 0:
                 bo.buffer_store(word, rsrc(a["q"]), (t * d.q_rows + r0) // 4)
         else:
-            word = (
-                fx.Vector.from_elements([e0, e1], fx.Float32)
-                .to(fx.BFloat16)
-                .bitcast(fx.Int32)[0]
-            )
+            word = bf16_pair(e0, e1).bitcast(fx.Int32)
             bo.buffer_store(word, rsrc(a["q"]), (t * d.q_rows + r0) // 2)
-    gpu.barrier()
+    if const_expr(tail):
+        gpu.barrier()
 
 
 # ---------------------------------------------------------------- kernel
@@ -597,9 +617,11 @@ def front_lds(s: int, d: Dims):
 
     @fx.struct
     class FrontLds:
+        # A CTA's two wq_b tasks on two accumulator sets (their MFMA ILP), and
+        # the q tile aliased onto the wqkv x tile: wq_b runs after every wqkv
+        # pass and the q / kv norms, so the x tile is dead then (each of its
+        # rows is longer than a q row's), and 9.5 KB of LDS stay free.
         red: fx.Array[fx.Float32, wqb_per_cta * RED + 16, 16]
-        qxl: fx.Array[fx.Int32, rows * lds_row(QX_WORDS), 16]
-        qxsl: fx.Array[fx.Int32, rows * lds_row(Q_RANK // 32), 16]
         xl: fx.Array[fx.Int32, rows * lds_row(KWORDS), 16]
         xsl: fx.Array[fx.Int32, rows * lds_row(KGROUPS), 16]
 
@@ -620,14 +642,15 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "red": lds.red.ptr,
         "xl": lds.xl.ptr,
         "xsl": lds.xsl.ptr,
-        "qxl": lds.qxl.ptr,
-        "qxsl": lds.qxsl.ptr,
+        "qxl": lds.xl.ptr,
+        "qxsl": lds.xsl.ptr,
         "mb": Mailbox(tag),
         "d": d,
         "ratio": key.ratio,
         "swa_width": key.swa_width,
         "tuned": key.tuned,
         "plain_fp8_kv": key.plain_fp8_kv,
+        "fast": key.fast,
         "ldbf": lambda ptr, i: fx.Float32(
             fx.BFloat16(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.bf16))
         ),
@@ -639,11 +662,15 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
 
 
 @traced
-def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
+def run_front(
+    c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None, after_qkv=None
+):
     """The front's stages on this CTA. `x8_given`: a stage before this one
     (the mono layer's seam norm) publishes X8 / XRDY for every token (no input
     quantization here). `before_wqkv()` runs ahead of the wqkv weights' loads
-    (a latency-critical stage of the caller's), `after_wqkv()` right after."""
+    (a latency-critical stage of the caller's), `after_wqkv()` right after,
+    `after_qkv()` once the q / kv norms are published (a stage of the
+    caller's nothing before wq_b waits on)."""
     s = key.tokens
     wqb_tasks = Dims(key.tp).wqb_tasks
     a = c["args"]
@@ -657,7 +684,7 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
     # The q / kv norms run on wqkv CTAs, their partials' wait behind the wq_b
     # weights that are due by then anyway; tuned on the CTAs without a wqkv
     # part, whose wq_b weights land long before the partials.
-    QKV0 = n_wqkv if key.tuned else 0
+    QKV0 = n_wqkv if (key.tuned or key.fast) else 0
     WQB0 = 0
     in_cta_quant = s <= TILE and not x8_given
     xq_stage = s > TILE and not x8_given
@@ -709,11 +736,15 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
                 )
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
-            # tuned: thread j xq_per + i copy j's flag of unit i
-            if tid < xq_per * (COPIES if key.tuned else 1):
-                u = free + n_free * (tid % xq_per if key.tuned else tid)
+            # tuned / fast: thread j xq_per + i copy j's flag of unit i
+            if tid < xq_per * (COPIES if key.tuned or key.fast else 1):
+                u = free + n_free * (tid % xq_per if key.tuned or key.fast else tid)
                 if u < xq_units:
-                    cp = tid // xq_per * flag_stride(xq_units) if key.tuned else 0
+                    cp = (
+                        tid // xq_per * flag_stride(xq_units)
+                        if key.tuned or key.fast
+                        else 0
+                    )
                     c["mb"].put(c["xrdy"], on_copy(cp, u), fx.Int32(1))
     if const_expr(not c.get("index", False)):
         # an index source's top-k comes after this launch: K2 builds its table
@@ -755,10 +786,22 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
                     t1, n1 = tiles[ti + 1]
                     regs = rows_loads(c, *xw, *xg, t1, n1, pred=has_wqkv)
                 settle = ti + 1 < len(tiles)
-                stage_wqkv(c, task, part, kops, t0, n, has_wqkv, settle=settle)
+                stage_wqkv(
+                    c,
+                    task,
+                    part,
+                    kops,
+                    t0,
+                    n,
+                    has_wqkv,
+                    settle=settle,
+                    ph=(ti % 2) if wqb_per_cta >= 2 else 0,
+                    tail=(ti + 1 == len(tiles)) if wqb_per_cta >= 2 else True,
+                )
         bops = wqb_weights()
     else:
-        await_flags(c, c["xrdy"], s, lambda u: WQKV_KPARTS * u + part)
+        xcopy = fast_copy(c, bid, flag_stride(xq_units))
+        await_flags(c, c["xrdy"], s, lambda u: on_copy(xcopy, WQKV_KPARTS * u) + part)
         xr = (
             c["x8"],
             c["x8s"],
@@ -780,18 +823,33 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
                 regs = rows_loads(c, *xr, t1, n1, pred=has_wqkv)
             if const_expr(ti + 2 == len(tiles)):
                 bops = wqb_weights()
-            stage_wqkv(c, task, part, kops, t0, n, has_wqkv)
+            settle = key.fast and ti + 1 < len(tiles)
+            stage_wqkv(
+                c,
+                task,
+                part,
+                kops,
+                t0,
+                n,
+                has_wqkv,
+                settle=settle,
+                ph=(ti % 2) if wqb_per_cta >= 2 else 0,
+                tail=(ti + 1 == len(tiles)) if wqb_per_cta >= 2 else True,
+            )
     stamp(c, 2)
 
     # ---- q / kv norms, KV insert
     for t in range(first_task(bid, QKV0), s, BLOCKS):
         stage_qkv(c, t)
+    if const_expr(after_qkv is not None):
+        assert after_qkv is not None
+        after_qkv()
     stamp(c, 3)
 
     # ---- wq_b: every task's rows of a token tile at a time, the next
     # tile's rows in flight
     ropes = [wqb_rope(c, wqb_task, poss[ti], tiles[ti][1]) for ti in range(len(tiles))]
-    qcopy = flag_copy(c, bid, flag_stride(s))
+    qcopy = fast_copy(c, bid, flag_stride(s))
     await_flags(c, c["qrdy"], s, lambda u: on_copy(qcopy, u))
     qx = (c["qx8"], c["qx8s"], QX_WORDS, 0, QX_WORDS, Q_RANK // 32, 0, Q_RANK // 32)
     regs = rows_loads(c, *qx, *tiles[0])
@@ -800,6 +858,15 @@ def run_front(c, key, bid, x8_given=False, before_wqkv=None, after_wqkv=None):
         rows_store(c, regs, QX_WORDS, Q_RANK // 32, c["qxl"], c["qxsl"], n)
         if const_expr(ti + 1 < len(tiles)):
             regs = rows_loads(c, *qx, *tiles[ti + 1])
-        settle = key.tuned and ti + 1 < len(tiles)
-        stage_wqb(c, wqb_task, bops, t0, n, ropes[ti], settle=settle)
+        settle = (key.tuned or key.fast) and ti + 1 < len(tiles)
+        stage_wqb(
+            c,
+            wqb_task,
+            bops,
+            t0,
+            n,
+            ropes[ti],
+            settle=settle,
+            tail=ti + 1 == len(tiles),
+        )
     stamp(c, 4)

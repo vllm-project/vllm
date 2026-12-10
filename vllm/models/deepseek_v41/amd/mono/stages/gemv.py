@@ -40,15 +40,23 @@ MFMA_N = 16
 # there. So a gfx942 pass takes 6 tokens, the rows of one request with 5 DSpark
 # drafts, and a step of 12 to 42 rows runs 2 to 7 passes on weights loaded once.
 TILE = 6 if GFX942 else MFMA_N
+# The token tiles a shared-expert unit (one task's 32 rows) runs on one CTA:
+# its weights stay in registers across them, so gfx942's two-tile groups read
+# the shared expert's weights twice a layer instead of once a tile (4x; the
+# copies are non-temporal, so they are HBM traffic). Needs TILE divide the
+# tile count, and enough CTAs left for the ug queue.
+SHARED_TILES = 2 if GFX942 else 1
 
 
 def ld_f32(ptr, i):
     return fx.Float32(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.f32))
 
 
-def ld_bf(ptr, i):
+def ld_bf(ptr, i, cm=0):
     return fx.Float32(
-        fx.BFloat16(bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.bf16))
+        fx.BFloat16(
+            bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.bf16, cache_modifier=cm)
+        )
     )
 
 
@@ -59,15 +67,15 @@ def ld_vec(ptr, i, n, f32=False, cm=0):
     return fx.Vector(v) if n > 1 else v
 
 
-def token_tiles(s):
+def token_tiles(s, tile=TILE):
     """A step's tokens in GEMV passes: [(first token, tokens)]. A GEMV loads its
     weights once and runs every pass on them, an x tile in LDS at a time."""
-    return [(t0, min(TILE, s - t0)) for t0 in range(0, s, TILE)]
+    return [(t0, min(tile, s - t0)) for t0 in range(0, s, tile)]
 
 
-def tile_rows(s):
+def tile_rows(s, tile=TILE):
     """The LDS rows an x tile holds."""
-    return min(s, TILE)
+    return min(s, tile)
 
 
 # a token's LDS row of MXFP8 words / E8M0 codes, 16 of which a MFMA B operand
@@ -80,8 +88,9 @@ def lds_row(words):
 
 
 def lds_at(u, row):
-    """Element u of a span of rows `row` wide, at the `lds_row` stride."""
-    return u + u // row * LDS_PAD
+    """Element u of a span of rows `row` wide, at the `lds_row` stride (`u` a
+    non-negative element index: an unsigned division, not a traced signed one)."""
+    return u + fx.Int32(fx.Uint32(u) // row) * LDS_PAD
 
 
 def lds_tail(k):
@@ -97,7 +106,7 @@ def plus(t0, v):
 
 
 # ---------------------------------------------------------------- GEMV
-def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False):
+def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False, w_cm=CM_NT):
     """K step st's global operands of rows 16 rg ..: the two 64-column weight
     chunks (the upper clamped into the row) and the raw scale word. The (16, 16)
     shuffle lays a row group out in 32-column blocks of 16 rows, a chunk two of
@@ -112,7 +121,7 @@ def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False):
     kg = k // 32
     if const_expr(GFX942):
         assert row_major, "gfx942 reads the runner's row-major FP8 copies only"
-        return _fp8_step_load_942(r_w, r_ws, k, rg, st, lane)
+        return _fp8_step_load_942(r_w, r_ws, k, rg, st, lane, w_cm)
     if const_expr(row_major):
         assert k % 32 == 0
         row = rg * 16 + lane % 16
@@ -152,7 +161,7 @@ def _fp8_step_load(c, r_w, r_ws, k, rg, st, row_major=False):
     return lo, hi, (word >> (wsi % 4 * 8)) & 0xFF
 
 
-def _fp8_step_load_942(r_w, r_ws, k, rg, st, lane):
+def _fp8_step_load_942(r_w, r_ws, k, rg, st, lane, w_cm=CM_NT):
     """gfx942: K step `st` of rows 16 `rg` .. of the runner's tile-major
     FP8 copy (`weights942.dense_copy`): K padded to a multiple of 128, the
     step's four FNUZ scale codes in one dword. Lane 16 j + r takes row r's
@@ -164,13 +173,15 @@ def _fp8_step_load_942(r_w, r_ws, k, rg, st, lane):
     # the second halves.
     base = (rg * 16 * kp + 2048 * st) // 4 + 4 * lane
     lo = fx.Vector(
-        bo.buffer_load(r_w, base, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+        bo.buffer_load(r_w, base, vec_width=4, dtype=T.i32, cache_modifier=w_cm)
     )
     hi = fx.Vector(
-        bo.buffer_load(r_w, base + 256, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
+        bo.buffer_load(r_w, base + 256, vec_width=4, dtype=T.i32, cache_modifier=w_cm)
     )
     wsi = (rg // 2) * (kp // 32) + st * 4
-    word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
+    word = fx.Int32(
+        bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32, cache_modifier=CM_NT)
+    )
     return lo, hi, word
 
 
@@ -303,7 +314,9 @@ def _gemv_steps(c, k, split, tiled=False):
     return [(part * per + i, None) for i in range(per)]
 
 
-def gemv_fp8_loads(c, w, ws, k, rg, split=None, tiled=False, row_major=False):
+def gemv_fp8_loads(
+    c, w, ws, k, rg, split=None, tiled=False, row_major=False, w_cm=CM_NT
+):
     """The weight operands of `gemv_fp8`'s rows for this wave, every one in
     flight at once (a step's latency each would put them in series): loads
     only. A step past the end loads the last step. `tiled` (split x tiles =
@@ -322,6 +335,7 @@ def gemv_fp8_loads(c, w, ws, k, rg, split=None, tiled=False, row_major=False):
             rg,
             st if live is None else fx.min(st, steps - 1),
             row_major,
+            w_cm,
         )
         for st, live in _gemv_steps(c, k, split, tiled)
     ]
